@@ -71,6 +71,7 @@ export function netUsageOwnersSql(hostId: string, finalIds: string[], input: str
   return sql`
       SELECT id, org_id, created_by, host_id,
              EXTRACT(EPOCH FROM now() - created_at)::float8 AS age_secs,
+             COALESCE(metadata->>'pool' = 'true', false) AS pool,
              CASE WHEN id IN (SELECT jsonb_array_elements_text(${JSON.stringify(finalIds)}::jsonb))
                   THEN EXISTS (SELECT 1 FROM host_commands hc WHERE hc.sandbox_id = sandboxes.id AND hc.host_id = ${hostId} OFFSET 0)
                   ELSE false END AS ran_here
@@ -108,10 +109,10 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     // ran_here is only asked for sandboxes with a final record in the batch.
     const finalIds = [...new Set(recs.filter((r) => r.final).map((r) => r.sandboxId))];
     const owners = await tx.execute(netUsageOwnersSql(hostId, finalIds, input)) as any[];
-    const owner = new Map<string, { org: string; user: string | null; host: string | null; ageSecs: number; ranHere: boolean }>(
+    const owner = new Map<string, { org: string; user: string | null; host: string | null; ageSecs: number; ranHere: boolean; pool: boolean }>(
       owners.map((o: any) => [String(o.id), {
         org: String(o.org_id), user: o.created_by ?? null, host: o.host_id ?? null,
-        ageSecs: Number(o.age_secs), ranHere: o.ran_here === true,
+        ageSecs: Number(o.age_secs), ranHere: o.ran_here === true, pool: o.pool === true,
       }]));
     const known = recs.filter((r) => {
       if (owner.has(r.sandboxId)) return true;
@@ -187,7 +188,9 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
       // counter again on the next report.
       moves.push({ sandbox_id: r.sandboxId, epoch: r.epoch, bytes: Math.max(c.last, r.egressBytes),
         resi: Math.max(c.lastResi, r.residentialBytes) });
-      if ((delta > 0 || resiDelta > 0) && recording) {
+      // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no org's spend until its
+      // claim: its cursor moves, nothing is billed, so bytes sent before the claim never are.
+      if ((delta > 0 || resiDelta > 0) && recording && !owner.get(r.sandboxId)!.pool) {
         const a = adds.get(r.sandboxId) ?? { egress: 0, resi: 0 };
         adds.set(r.sandboxId, { egress: a.egress + Math.max(0, delta), resi: a.resi + resiDelta });
       }

@@ -319,6 +319,7 @@ class VolumeUploader:
         self._files: List[_Planned] = []
         self._dirs: List[str] = []
         self._removes: List[str] = []
+        self._base_id: Optional[str] = None
 
     def file(self, src: Union[str, "os.PathLike[str]", bytes, bytearray, memoryview], dst: str, *,
              mode: Optional[int] = None, mtime: Optional[int] = None) -> "VolumeUploader":
@@ -462,6 +463,36 @@ def _confirm_removes(body: Dict[str, Any], plan: Dict[str, Any]) -> None:
         raise ConflictError(409, {"code": "removes_unsupported", "removes": n},
                             "this API does not take removes in an upload; nothing was planned or changed",
                             "removes_unsupported")
+
+
+def _upload_batches(up: "VolumeUploader") -> List[List[_Planned]]:
+    """The upload's plans. base_id needs one: a second plan would be built
+    on the first one's commit, not on base_id."""
+    out = _batches(up._files)
+    b = up._base_id
+    if b is not None:
+        if not isinstance(b, str) or not b:
+            raise _bad("base_id must be a commit id", "base_id")
+        if len(out) > 1:
+            raise _bad(f"base_id needs an upload that is one commit: at most {_PLAN_MAX_FILES} files", "base_id")
+    return out
+
+
+def _with_base_id(up: "VolumeUploader", body: Dict[str, Any]) -> Dict[str, Any]:
+    if up._base_id is not None:
+        body["base_id"] = up._base_id
+    return body
+
+
+def _confirm_base_id(body: Dict[str, Any], plan: Dict[str, Any]) -> None:
+    """An API that does not echo base_id did not check it, and its commit could
+    merge with another write: refuse it, so the plan is cancelled, never
+    committed."""
+    b = body.get("base_id")
+    if b is not None and plan.get("base_id") != b:
+        raise ConflictError(409, {"code": "base_id_unsupported", "base_id": b},
+                            "this API does not check base_id on an upload; nothing was planned or changed",
+                            "base_id_unsupported")
 
 
 def _missing_from(e: PlatinumError) -> List[str]:
@@ -976,7 +1007,7 @@ class _VolumeFiles:
             timeout=timeout if timeout is not None else _LONG_CALL_S))
 
     def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
-               concurrency: int = _BLOCK_PUT_CONCURRENCY) -> Any:
+               concurrency: int = _BLOCK_PUT_CONCURRENCY, base_id: Optional[str] = None) -> Any:
         """Upload many files, one commit per 10,000, sending only the 1 MiB
         blocks the org does not already hold::
 
@@ -993,10 +1024,20 @@ class _VolumeFiles:
         and 5xx), and fewer go at once on a slow link. A plan refused because
         the org's upload slots are all taken waits for one (up to 10 minutes).
         If the upload fails or is interrupted (Ctrl-C), its plan is cancelled
-        so it holds no slot and reserves no bytes."""
+        so it holds no slot and reserves no bytes.
+
+        ``base_id`` (a commit id): the upload lands only with that commit as its
+        parent, on the volume's head, never merged with another write. When the
+        head is another commit it raises ``ConflictError`` with code
+        ``head_moved`` and nothing changes: read the head and upload again. An
+        API that does not check it raises ``base_id_unsupported`` and its plan
+        is cancelled. It needs an upload that fits one plan (10,000 files)."""
         if fill is None:
-            return _VolumeUpload(self, overwrite, concurrency)
+            u = _VolumeUpload(self, overwrite, concurrency)
+            u._base_id = base_id
+            return u
         up = VolumeUploader()
+        up._base_id = base_id
         fill(up)
         return self._run_upload(up, overwrite, concurrency)
 
@@ -1010,10 +1051,11 @@ class _VolumeFiles:
         pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
         interrupted = False
         try:
-            for i, batch in enumerate(_batches(up._files)):
+            for i, batch in enumerate(_upload_batches(up)):
                 hashes = list(pool.map(_hash_blocks, batch))
                 body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite,
                                          up._removes if i == 0 else [])
+                _with_base_id(up, body)
 
                 def put(uid: str, sha: str) -> None:
                     if sha not in where:
@@ -1078,11 +1120,13 @@ class _VolumeFiles:
                     left = n_left
                     try:
                         _confirm_removes(body, plan)
+                        _confirm_base_id(body, plan)
                         put_all(uid, plan.get("missing") or [])
                         attempt = 0
                         while True:
                             try:
-                                commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit"))
+                                commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit",
+                                                                   _with_base_id(up, {})))
                                 break
                             except PlatinumError as e:
                                 missing = _missing_from(e)
@@ -1121,9 +1165,9 @@ class _VolumeFiles:
         except Exception:
             pass
 
-    def _commit_upload(self, route: str) -> Dict[str, Any]:
+    def _commit_upload(self, route: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return dict(_sync_commit_retry(lambda: _sync_while_refused(
-            lambda: self._c._request_once("POST", route, json={}, timeout=_LONG_CALL_S),
+            lambda: self._c._request_once("POST", route, json=body or {}, timeout=_LONG_CALL_S),
             _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
 
     def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
@@ -1737,14 +1781,19 @@ class _AsyncVolumeFiles:
             pass
 
     def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
-               concurrency: int = _BLOCK_PUT_CONCURRENCY) -> _AsyncVolumeUpload:
+               concurrency: int = _BLOCK_PUT_CONCURRENCY, base_id: Optional[str] = None) -> _AsyncVolumeUpload:
         """``await vol.files.upload(lambda up: up.dir("./d", "/d"))``, or::
 
             async with vol.files.upload(overwrite=True) as up:
                 up.file("./a.bin", "/a.bin")
             print(up.result)
+
+        ``base_id``: as for the sync client, the upload lands only on that
+        commit, on the head, or raises ``head_moved``.
         """
-        return _AsyncVolumeUpload(self, fill, overwrite, concurrency)
+        u = _AsyncVolumeUpload(self, fill, overwrite, concurrency)
+        u._base_id = base_id
+        return u
 
     async def _run_upload(self, up: VolumeUploader, overwrite: bool, concurrency: int) -> Dict[str, Any]:
         base = self._v._base
@@ -1752,10 +1801,11 @@ class _AsyncVolumeFiles:
         counts = [0, 0]
         pacer = _AsyncPacer(concurrency)
         width = asyncio.Semaphore(max(1, concurrency))
-        for i, batch in enumerate(_batches(up._files)):
+        for i, batch in enumerate(_upload_batches(up)):
             hashes = await asyncio.gather(*(asyncio.to_thread(_hash_blocks, f) for f in batch))
             body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite,
                                      up._removes if i == 0 else [])
+            _with_base_id(up, body)
             failed: List[BaseException] = []
 
             async def put(uid: str, sha: str, where: _Where = where, failed: List[BaseException] = failed) -> None:
@@ -1815,12 +1865,13 @@ class _AsyncVolumeFiles:
                 left = n_left
                 try:
                     _confirm_removes(body, plan)
+                    _confirm_base_id(body, plan)
                     await put_all(uid, plan.get("missing") or [])
                     attempt = 0
                     while True:
                         try:
                             commits.append(await _async_commit_retry(lambda: _async_while_refused(
-                                lambda: self._c._request_once("POST", route, json={}, timeout=_LONG_CALL_S),
+                                lambda: self._c._request_once("POST", route, json=_with_base_id(up, {}), timeout=_LONG_CALL_S),
                                 _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
                             break
                         except PlatinumError as e:
