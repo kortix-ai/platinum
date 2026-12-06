@@ -499,7 +499,14 @@ func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, 
 			c.putInodeL(req.Ino, in)
 		}
 		in.Ver++
-		in.Size, in.Mtime, in.Ctime = req.Size, req.Mtime, nowNs()
+		in.Size, in.Mtime = req.Size, req.Mtime
+		// the write's time (localAttr showed it while the file was dirty),
+		// as metad keeps it (writeTime): the publish changes no attribute
+		if req.Mtime > in.Ctime {
+			in.Ctime = req.Mtime
+		} else if req.Mtime == 0 {
+			in.Ctime = nowNs()
+		}
 		in.NChunks = len(req.Chunks)
 		if req.BaseRoot != "" {
 			in.NChunks = nchunks(req.Size, cs)

@@ -368,6 +368,9 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 		in.Size = fd.size
 		if fd.mtime > 0 {
 			in.Mtime = fd.mtime
+			if fd.mtime > in.Ctime { // a write changes the ctime too
+				in.Ctime = fd.mtime
+			}
 		}
 	case fd.have && fd.last != nil && fd.last.Ver == fd.ver && in.Ver < fd.ver:
 		l := fd.last
