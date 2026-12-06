@@ -140,6 +140,8 @@ type lease struct {
 	renewedAt   time.Time
 	loaded      map[uint64]bool     // dirs authoritative in the local cache
 	negs        map[negKey]struct{} // negative entries given to the kernel with a lease-long TTL (fastpaths.go)
+	subUntil    time.Time           // a guest relies on the lease until then (sublease.go)
+	subSeq      uint64              // terms given (sublease.go)
 	// tree delete (rmtree.go): dir ino → absolute queue positions of queued
 	// ops naming it as a parent; queued ops that are removals; the trash dir
 	byParent   map[uint64][]int
@@ -425,6 +427,56 @@ func (c *Client) noteOp(dir uint64) {
 	}
 }
 
+// noteRead counts a read this mount had to send to metad for an entry of
+// dir (an open's close-to-open check, a lookup) like a namespace op
+// (noteOp): a subtree read busily by this mount earns a lease as one
+// written busily does. Under its own lease the mount answers the opens and
+// lookups of a loaded dir from its cache (no round trip each). Reads never
+// recall anyone (metad/lease.go): a lease held by another mount answers
+// the request EBUSY (30 s backoff), and a lease of ours is recalled by
+// another mount's write or open as any lease is, after which the subtree
+// is hot here (no new request for 30 s).
+func (c *Client) noteRead(dir uint64) {
+	if dir != 0 {
+		c.noteOp(dir)
+	}
+}
+
+// readLoadMin: reads of a dir (noteRead, within autoLeaseWin) before an open
+// or lookup in it loads the whole dir under our covering lease, so a single
+// open of one name in a large dir does not read its full listing.
+const readLoadMin = 4
+
+// readLoad: dir is inside a subtree we hold a usable lease on but has not
+// been loaded; if this mount is reading it busily, load it now (one listing
+// with attrs, as a readdir under the lease does) so the reads that follow
+// are answered locally. Reports whether dir is loaded.
+func (c *Client) readLoad(dir uint64) bool {
+	if dir == 0 {
+		return false
+	}
+	l := c.leaseFor(dir)
+	if l == nil || !l.usableNow() {
+		return false
+	}
+	l.mu.Lock()
+	done := l.loaded[dir]
+	l.mu.Unlock()
+	if done {
+		return true
+	}
+	d := c.dl
+	d.lmu.RLock()
+	oc := d.counts[dir]
+	busy := oc != nil && oc.n >= readLoadMin && time.Since(oc.since) <= autoLeaseWin
+	d.lmu.RUnlock()
+	if !busy {
+		return false
+	}
+	c.stats.readLoads.Add(1)
+	return c.loadDir(l, dir) == 0
+}
+
 // requestLease asks for a lease on dir asynchronously.
 func (c *Client) requestLease(dir uint64, why string) {
 	if c.cfg.NoLeases || dir == 0 || dir == wire2.RootIno {
@@ -525,6 +577,9 @@ func (c *Client) grant(dir uint64, why string) {
 		ok = c.loadDir(l, dir) == 0
 	}
 	if ok {
+		if h := testGrantHook.Load(); h != nil {
+			(*h)(c, dir)
+		}
 		go c.flusher(l)
 		d.lmu.Lock()
 		if d.recalled[dir] { // recalled before we could register it
@@ -534,6 +589,21 @@ func (c *Client) grant(dir uint64, why string) {
 			d.leases[dir] = l
 		}
 		d.lmu.Unlock()
+	}
+	if ok {
+		// The cache budget's evictor keeps what a registered lease covers
+		// (cachebudget.go keepInodeL); until the registration above, the
+		// listing loadDir installed was not covered, and an eviction then
+		// dropped it. A loaded dir whose listing is gone would answer every
+		// lookup in it ENOENT: it is not authoritative, and loads again on
+		// its next use under the lease.
+		l.mu.Lock()
+		c.mu.Lock()
+		if dc := c.dirs[dir]; dc == nil || !dc.complete {
+			delete(l.loaded, dir)
+		}
+		c.mu.Unlock()
+		l.mu.Unlock()
 	}
 	if !ok {
 		close(l.done)
@@ -562,6 +632,10 @@ func respOf(r *wire2.RespL) *wire2.Resp {
 // testLoadHook: tests only: runs in a lease load between its listing read
 // and its install.
 var testLoadHook atomic.Pointer[func(c *Client, dir uint64)]
+
+// testGrantHook, if set, runs between a granted lease's first load of its dir
+// and the lease's registration (requestLease).
+var testGrantHook atomic.Pointer[func(c *Client, dir uint64)]
 
 func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 	l.mu.Lock()
@@ -1704,6 +1778,9 @@ func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno
 	}
 	first := l.active
 	l.active = false
+	if first {
+		l.subRecalled()
+	}
 	l.cond.Broadcast()
 	l.mu.Unlock()
 	errno := c.syncLeaseBy(l, deadline, false)
@@ -1727,6 +1804,13 @@ func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno
 
 func (c *Client) finishRelease(l *lease, why string) {
 	l.mu.Lock()
+	if l.finished || l.lost {
+		l.mu.Unlock()
+		return
+	}
+	// A guest's relay may still answer lookups from the lease (sublease.go):
+	// metad must not hand the subtree on before it has stopped.
+	l.subleaseWait()
 	if l.finished || l.lost {
 		l.mu.Unlock()
 		return

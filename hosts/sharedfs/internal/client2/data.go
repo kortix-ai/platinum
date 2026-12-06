@@ -368,6 +368,9 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 		in.Size = fd.size
 		if fd.mtime > 0 {
 			in.Mtime = fd.mtime
+			if fd.mtime > in.Ctime { // a write changes the ctime too
+				in.Ctime = fd.mtime
+			}
 		}
 	case fd.have && fd.last != nil && fd.last.Ver == fd.ver && in.Ver < fd.ver:
 		l := fd.last
@@ -1696,6 +1699,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			fd.c.unholdCreate(fd.ino)
 		}
 		return 0
+	}
+	if fd.c.pubFault() {
+		return syscall.EIO // as a publish that failed before it sent anything: data stays dirty
 	}
 	defer track("c:publish").done()
 	c := fd.c

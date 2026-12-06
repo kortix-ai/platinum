@@ -46,6 +46,9 @@ type node struct {
 	// openedAt: the session's event number when an open that dropped the
 	// guest's cached pages and attributes of this file began (attr_linux.go).
 	openedAt atomic.Uint64
+	// grantAt: not before then (unix ns) is a lease on this directory,
+	// which has names already, tried again (lease_linux.go grantDir).
+	grantAt atomic.Int64
 }
 
 var (
@@ -238,6 +241,9 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 		ch, e = n.lookupAt(ctx, dfd, name, out)
 		return e
 	})
+	if errno == syscall.ENOENT {
+		n.s.noteMiss(ctx, n)
+	}
 	return ch, errno
 }
 
@@ -307,6 +313,8 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 	if n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
+	p := n.volPath()
+	defer n.s.touch(true, parentOf(p), p)()
 	if fh, ok := f.(*file); ok && fh != nil {
 		return fh.Setattr(ctx, in, out)
 	}
@@ -373,6 +381,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	if n.s.opts.ReadOnly && (flags&syscall.O_ACCMODE != syscall.O_RDONLY || flags&syscall.O_TRUNC != 0) {
 		return nil, 0, syscall.EROFS
 	}
+	if writable(flags) {
+		defer n.s.touchKid(n)()
+	}
 	// The root stays referenced until the handle is in the session's table,
 	// so a Reroot that waits for the old root's ops finds it there.
 	r := n.s.rootGet()
@@ -380,6 +391,10 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	seen := n.s.evSeq.Load() // before the file is looked at (coveredByOpen)
 	var fh *file
 	keep := false
+	var cur attrKey // the file's attributes at the open, and whether settled
+	var curSettled bool
+	var store bool // send the file's bytes ahead of the reply (store_linux.go)
+	var at syscall.Stat_t
 	var errno syscall.Errno
 	for try := 0; ; try++ {
 		var again bool
@@ -416,11 +431,16 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 				return fs.ToErrno(err)
 			}
 			fh = newFile(n, hfd, r, flags)
+			cur, curSettled = keyOfStat(st), !replaced && settled(st)
 			if flags&syscall.O_APPEND == 0 {
 				// The stamp is the file's before an O_TRUNC: the truncation
 				// changes it, and the next open drops what this one cached.
 				// A replaced file's pages are never the guest's cached ones.
-				fh.hold, keep, _ = n.cache.opened(st, !replaced && flags&syscall.O_TRUNC == 0)
+				fh.hold, keep, _, store = n.cache.openedStore(st, !replaced && flags&syscall.O_TRUNC == 0,
+					n.mayStore(flags, st, replaced))
+				at = *st
+			} else {
+				n.cache.usedBy()
 			}
 			return 0
 		})
@@ -436,13 +456,32 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	}
 	n.s.staleDone(ctx, n.rel())
 	if errno := n.s.addFile(fh); errno != 0 {
+		if store {
+			fh.hold.storeDone(false)
+		}
 		fh.close()
 		return nil, 0, errno
 	}
 	if flags&syscall.O_TRUNC != 0 {
 		n.s.changedInode(n.volPath(), nil)
 	}
-	n.s.openedInval(n, seen, keep)
+	// Only a read-only open may leave the guest's attributes: any other
+	// may change them (O_TRUNC) or be followed by changes of its own.
+	id := n.s.openNodeID(ctx)
+	current := flags&(syscall.O_ACCMODE|syscall.O_TRUNC|syscall.O_APPEND) == syscall.O_RDONLY &&
+		n.s.guestHas(id, cur, curSettled)
+	n.s.openedInval(n, seen, keep, id, current)
+	if store {
+		// Only when the guest's attributes are current: its size is the
+		// file's, so the bytes stored are all it can read (a stale larger
+		// size would expose pages past them, and a size refresh would
+		// drop the stored pages anyway).
+		if current && n.storeAhead(fh, id, &at) {
+			keep = true
+		} else {
+			fh.hold.storeDone(false)
+		}
+	}
 	return fh, openReplyFlags(flags, keep), 0
 }
 
@@ -691,6 +730,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if n.s.handlesFull() {
 		return nil, nil, 0, syscall.EMFILE // before the file is made, as a local open would
 	}
+	defer n.s.touch(true, n.volPath())()
 	var ch *fs.Inode
 	var fh *file
 	r := n.s.rootGet() // until the handle is in the table (Open)
@@ -731,6 +771,8 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		fh = newFile(cn, hfd, r, flags)
 		if flags&syscall.O_APPEND == 0 {
 			fh.hold, _, _ = cn.cache.opened(&st, false)
+		} else {
+			cn.cache.usedBy()
 		}
 		return 0
 	})
@@ -754,6 +796,7 @@ func (n *node) makeEntry(ctx context.Context, name string, out *fuse.EntryOut, m
 	if !validName(name) {
 		return nil, syscall.EINVAL
 	}
+	defer n.s.touch(true, n.volPath())()
 	var ch *fs.Inode
 	errno := n.withDir(func(dfd int) syscall.Errno {
 		if err := mk(dfd); err != nil {
@@ -775,9 +818,13 @@ func (n *node) makeEntry(ctx context.Context, name string, out *fuse.EntryOut, m
 }
 
 func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	return n.makeEntry(ctx, name, out, func(dfd int) error {
+	ch, errno := n.makeEntry(ctx, name, out, func(dfd int) error {
 		return unix.Mkdirat(dfd, name, mode&07777)
 	})
+	if errno == 0 {
+		n.s.noteMkdir(ctx, path.Join(n.volPath(), name), ch)
+	}
+	return ch, errno
 }
 
 func (n *node) Mknod(ctx context.Context, name string, mode, dev uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
@@ -812,6 +859,7 @@ func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 	if !validName(name) {
 		return nil, syscall.EINVAL
 	}
+	defer n.s.touch(true, n.volPath(), parentOf(t.volPath()))()
 	var ch *fs.Inode
 	r := n.s.rootGet()
 	defer r.put()
@@ -844,6 +892,11 @@ func (n *node) remove(name string, flags int) syscall.Errno {
 	if !validName(name) {
 		return syscall.EINVAL
 	}
+	dir := n.volPath()
+	if flags&unix.AT_REMOVEDIR != 0 {
+		defer n.s.touchTree(path.Join(dir, name))()
+	}
+	defer n.s.touch(true, dir)()
 	errno := n.withDir(func(dfd int) syscall.Errno {
 		return fs.ToErrno(unix.Unlinkat(dfd, name, flags))
 	})
@@ -853,10 +906,20 @@ func (n *node) remove(name string, flags int) syscall.Errno {
 	return errno
 }
 
-func (n *node) Unlink(ctx context.Context, name string) syscall.Errno { return n.remove(name, 0) }
+func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
+	errno := n.remove(name, 0)
+	if errno == 0 {
+		n.s.noteMiss(ctx, n)
+	}
+	return errno
+}
 
 func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
-	return n.remove(name, unix.AT_REMOVEDIR)
+	errno := n.remove(name, unix.AT_REMOVEDIR)
+	if errno == 0 {
+		n.s.noteMiss(ctx, n)
+	}
+	return errno
 }
 
 func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
@@ -870,6 +933,10 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if !validName(name) || !validName(newName) || flags&unix.RENAME_WHITEOUT != 0 {
 		return syscall.EINVAL
 	}
+	od, nd := n.volPath(), np.volPath()
+	defer n.s.touchTree(path.Join(od, name))()
+	defer n.s.touchTree(path.Join(nd, newName))()
+	defer n.s.touch(true, od, nd)()
 	r := n.s.rootGet()
 	defer r.put()
 	errno := n.withDirAt(r, func(odfd int) syscall.Errno {
@@ -996,6 +1063,8 @@ func (n *node) Setxattr(ctx context.Context, attr string, data []byte, flags uin
 	if n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
+	vp := n.volPath()
+	defer n.s.touch(true, parentOf(vp), vp)()
 	errno := n.withXattrFd(func(p string) syscall.Errno {
 		return fs.ToErrno(unix.Setxattr(p, attr, data, int(flags)))
 	})
@@ -1012,6 +1081,8 @@ func (n *node) Removexattr(ctx context.Context, attr string) syscall.Errno {
 	if n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
+	vp := n.volPath()
+	defer n.s.touch(true, parentOf(vp), vp)()
 	errno := n.withXattrFd(func(p string) syscall.Errno {
 		return fs.ToErrno(unix.Removexattr(p, attr))
 	})

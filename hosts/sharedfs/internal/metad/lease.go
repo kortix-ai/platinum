@@ -1375,9 +1375,34 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 		}
 		out := resultL(res, err)
 		out.ID = r.ID
+		if r.PlusRaw && out.Errno == 0 && len(out.Inodes) > 0 {
+			moveInlineToPayload(out)
+		}
 		v.srv.stats.record("readdirplus", time.Since(t0), 1, out.Errno)
 		return out
 	}
+}
+
+// moveInlineToPayload: a readdirplus answer to a client that takes the
+// inline bytes raw (ReqL.PlusRaw): every inode's Inline goes, in order, into
+// the frame payload, its length into InlineLens, and leaves the JSON.
+func moveInlineToPayload(out *wire2.RespL) {
+	n := 0
+	for i := range out.Inodes {
+		n += len(out.Inodes[i].Inline)
+	}
+	if n == 0 {
+		return
+	}
+	data := make([]byte, 0, n)
+	lens := make([]int, len(out.Inodes))
+	for i := range out.Inodes {
+		in := &out.Inodes[i]
+		lens[i] = len(in.Inline)
+		data = append(data, in.Inline...)
+		in.Inline = nil
+	}
+	out.Data, out.InlineLens = data, lens
 }
 
 // kicks: in-process wake-ups keyed by a string (a holder session's recall
