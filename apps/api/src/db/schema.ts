@@ -2247,6 +2247,12 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // its commit records them unless the commit call names its own.
   onBehalfOf: jsonb('on_behalf_of').$type<{ kind: string; id: string; label: string }>(),
   message: text('message'),
+  // An upload plan's base_id check (vol/files.ts commitUpload): 'bound', the
+  // plan named base_id and its commit lands only on that commit, on the head;
+  // 'head_moved', it was released because the head was not its base, and
+  // every later commit call answers 409 head_moved. NULL: no base_id, and
+  // every intent before 0240.
+  baseCheck: text('base_check').$type<'bound' | 'head_moved'>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),

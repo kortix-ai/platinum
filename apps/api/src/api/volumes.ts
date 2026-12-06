@@ -58,7 +58,7 @@ import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { envInt, rateCheck } from '../rateLimit';
 import {
-  assertNoSharedAttribution, assertNotLostFound, attributionFromBody, attributionFromQuery, boolField, cappedText, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue,
+  assertNoSharedAttribution, assertNotLostFound, attributionFromBody, attributionFromQuery, baseIdField, boolField, cappedText, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue,
   pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange, type Attribution,
 } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
@@ -1253,9 +1253,11 @@ export const volumesRoute = new Hono<Env>()
     const plan = normalizePlan(body);
     // Kept on the plan's intent until its commit lands.
     const said = attributionFromBody(body);
+    // The commit the upload must land on: checked now and again at the commit.
+    const baseId = baseIdField(body.base_id);
     // What the plan adds under each mounted folder (overwrites counted in full).
     const release = await assertPlanFits(vol, plan);
-    const r = await planUpload(vol, plan, { attribution: said }).catch((e) => { release(); throw e; });
+    const r = await planUpload(vol, plan, { attribution: said, ...(baseId ? { baseId } : {}) }).catch((e) => { release(); throw e; });
     holdPlan(vol.id, r.upload_id, release, r.expires_at);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
     return c.json(r);
@@ -1301,9 +1303,12 @@ export const volumesRoute = new Hono<Env>()
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     // An empty body is {}; anything else must be a JSON object. When it names
-    // on_behalf_of or message, its pair replaces the plan's whole.
-    const said = attributionFromBody(await jsonObjectBody(cappedText(c.req.raw)));
-    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth, said), c.req.param('uploadId'))).finally(() => releasePlan(vol.id, c.req.param('uploadId')));
+    // on_behalf_of or message, its pair replaces the plan's whole. base_id:
+    // land on that commit, on the head, or answer 409 head_moved.
+    const body = await jsonObjectBody(cappedText(c.req.raw));
+    const said = attributionFromBody(body);
+    const baseId = baseIdField(body.base_id);
+    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth, said), c.req.param('uploadId'), baseId ? { baseId } : {})).finally(() => releasePlan(vol.id, c.req.param('uploadId')));
     await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
     return c.json({ ...withoutExtra(r), files: r.files });
   }))

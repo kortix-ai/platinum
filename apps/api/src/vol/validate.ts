@@ -208,6 +208,18 @@ export function parseMessage(v: unknown): string | null {
   return textField(v, 'message', ATTRIBUTION_LIMITS.message, MESSAGE);
 }
 
+/**
+ * base_id in an upload plan or commit body: the commit the upload must land
+ * on. Absent (or null) is no check. Any other value than a non-empty string
+ * is a 400; a string that names no commit of the volume is answered where it
+ * is checked (404 commit_not_found).
+ */
+export function baseIdField(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string' || !v) throw bad('base_id must be a commit id');
+  return v;
+}
+
 /** `on_behalf_of` and `message` from a JSON request body. */
 export function attributionFromBody(body: Record<string, unknown>): Attribution {
   return { onBehalfOf: parseOnBehalfOf(body.on_behalf_of), message: parseMessage(body.message) };

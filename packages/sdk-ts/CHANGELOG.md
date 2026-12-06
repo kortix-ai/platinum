@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `files.upload(fill, { base_id })` lands the upload only with that commit as its parent, on the volume's head: another
+  write that landed first raises a `ConflictError` (`head_moved`) and nothing changes. It is never merged. An API that does
+  not echo `base_id` in its plan answer is refused with `base_id_unsupported` and the plan is cancelled. It needs an
+  upload of one plan (10,000 files).
 - `client.sandboxes.fromSnapshot(snapshotId, { waitForRunning })`: a new sandbox from one of your organization's
   snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
   snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a

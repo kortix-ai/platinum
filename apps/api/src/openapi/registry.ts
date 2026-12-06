@@ -2059,6 +2059,8 @@ const messageField: JSON = {
   description: 'Why, recorded as the commit\'s message. Not blank, by the rule of OnBehalfOf\'s fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message.',
 };
 const SMALL_BODY = 'The body is read up to 64 KiB (413 payload_too_large past it).';
+const UPLOAD_BASE_ID_PLAN = 'A commit id: plan only while it is the volume\'s head, and bind the upload to it. Another commit of the volume, or a merge queued or running on it (merge_pending: true), answers 409 head_moved, a value that names no commit of the volume (a tag or "head" included) answers 404 commit_not_found, and nothing is planned. The answer echoes base_id. The plan binds its commit: it lands with that commit as its parent, on the head, or answers 409 head_moved, also when the commit call leaves base_id out; it is never merged with another write. Without base_id the plan is not checked and a commit on a head that moved since is merged, as before.';
+const UPLOAD_BASE_ID_COMMIT = 'A commit id: land only with that commit as the parent, on the head, never merged (outcome fast or noop). The head moved, or a merge is pending (merge_pending: true): 409 head_moved, nothing changed, and the upload is released (upload_released), so plan again; every later call of the upload answers head_moved. An upload planned with base_id is bound to it also when this call leaves base_id out. It must be the commit the upload was planned on (the plan\'s base_id), or 400 base_mismatch and the upload is kept. Without base_id the commit merges with what moved the head, as before.';
 const UPLOAD_PAIR = 'on_behalf_of and message are one pair: the commit call\'s pair when it names either one (the other is then null), else the plan\'s pair.';
 
 export const REQUEST_BODIES: Record<string, JSON> = {
@@ -2453,6 +2455,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         type: 'array', maxItems: 10000, items: { type: 'string' },
         description: 'Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan\'s base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned.',
       },
+      base_id: { type: 'string', description: UPLOAD_BASE_ID_PLAN },
       on_behalf_of: { ...onBehalfOfField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
       message: { ...messageField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
     },
@@ -2461,7 +2464,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     type: 'object',
     description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} Two commit calls of one upload, at the same time or one after the other, make at most one commit. A call of an upload that another call committed records nothing new: it answers that commit, with the pair that commit was recorded with, and the outcome as it stands: fast after fast, merged after merged, queued while the merge has not landed, noop after noop. ${SMALL_BODY}`,
-    properties: { on_behalf_of: onBehalfOfField, message: messageField },
+    properties: { base_id: { type: 'string', description: UPLOAD_BASE_ID_COMMIT }, on_behalf_of: onBehalfOfField, message: messageField },
   },
   'POST /v1/volumes/{v}/files/copy': {
     type: 'object',
@@ -3427,12 +3430,14 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         reserved_bytes: { type: 'integer', description: 'Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends.' },
         codecs: { type: 'array', items: { type: 'string' }, description: 'Block encodings accepted besides raw (send with x-pt-block-codec).' },
         removes: { type: 'integer', description: 'How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them.' },
+        base_id: { type: 'string', description: 'The base_id the request named, echoed only then: the plan was checked against it. An API that does not check base_id leaves it out: a client that sent base_id and reads none must cancel the plan.' },
       },
       required: ['upload_id', 'missing', 'expires_at'],
     },
     '400': ref('ApiError'),
     '403': { ...ref('ApiError'), description: 'quota_exceeded, limit names which. bytes: the plan\'s files are larger than the volume, or, without overwrite, what the volume holds less what the plan\'s removes free, plus what it writes, is (used, max, requested; the message says what the removes free, "at least" when the gateway\'s count stopped at a bound: 100,000 paths or 262,144 extents). stored_bytes: the volume\'s or the organization\'s stored-bytes budget (scope). organization_suspended: the organization is suspended. Nothing was planned.' } as JSON,
-    '409': { ...ref('ApiError'), description: 'path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them. Nothing was planned.' } as JSON,
+    '404': { ...ref('ApiError'), description: 'commit_not_found: base_id names no commit of this volume (a malformed id, a tag or "head" included; ref names it), as GET /v1/volumes/{v}/commits/{ref} answers. Nothing was planned.' } as JSON,
+    '409': { ...ref('ApiError'), description: 'head_moved: base_id is a commit of this volume but not its head (head_commit_id names the head), or a merge is queued or running on the volume (merge_pending: true). path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them. Nothing was planned.' } as JSON,
     '413': { ...ref('ApiError'), description: 'file_too_large: a file of the plan is larger than the volume (limit file_bytes; path names it). payload_too_large: the request body is over the API\'s cap (max_request_body_bytes in GET /v1/volumes/limits). Nothing was planned.' } as JSON,
     '429': { ...ref('ApiError'), description: 'rate_limited, with Retry-After. The organization holds every upload in progress its volume gateway allows (reason org_uploads; uploads names them; next_lapse_seconds; upload.max_in_progress in GET /v1/volumes/limits), or it is past its volume file request rate (retry_after; file_requests_per_second) or its write request rate (bucket org_mutation). Nothing was planned.' } as JSON,
   },
@@ -3467,8 +3472,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
       message: { type: ['string', 'null'], description: 'Paired with on_behalf_of: read from the same commit.' },
     } }] },
+    '400': { ...ref('ApiError'), description: 'base_mismatch: base_id is not the commit the upload was planned on (base_id and plan_base_id name both); nothing changed and the upload is kept. bad_request: the body or base_id is not valid.' } as JSON,
     '404': ref('ApiError'),
-    '409': { ...ref('ApiError'), description: 'path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes.' } as JSON,
+    '409': { ...ref('ApiError'), description: 'head_moved: the upload is bound to a base (the plan\'s or this call\'s base_id) and the volume\'s head is not that commit (head_commit_id names the head), or a merge is pending (merge_pending: true); nothing changed, upload_released is true, and every later call of the upload answers head_moved. path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes.' } as JSON,
   },
   'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
   'POST /v1/volumes/{v}/files/move': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome moved).' } },

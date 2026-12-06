@@ -1,5 +1,5 @@
 {
-  "id": "e39b1015-1192-4136-ba41-2b89947e4b41",
+  "id": "8e2d49b1-beec-47f8-b754-bb9fca9e5d41",
   "prevId": "6449b200-7bfc-4707-8610-6644001cfca9",
   "version": "7",
   "dialect": "postgresql",
@@ -19112,12 +19112,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "held": {
-          "name": "held",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": false
-        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp with time zone",
@@ -25517,6 +25511,12 @@
         },
         "message": {
           "name": "message",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "base_check": {
+          "name": "base_check",
           "type": "text",
           "primaryKey": false,
           "notNull": false

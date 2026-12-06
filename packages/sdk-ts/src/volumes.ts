@@ -990,6 +990,15 @@ export interface VolumeUploadOptions {
   concurrency?: number;
   /** Aborts the upload and cancels its plan. */
   signal?: AbortSignal;
+  /**
+   * A commit id: the upload lands only with that commit as its parent, on the
+   * volume's head, never merged with another write. When the head is another
+   * commit the upload raises a `ConflictError` with code `head_moved` and
+   * nothing changes: read the head and upload again. An API that does not
+   * check it raises `base_id_unsupported` and its plan is cancelled. Needs an
+   * upload that fits one plan (10,000 files).
+   */
+  base_id?: string;
 }
 
 /** An upload plan that is still open (`files.uploads()`). */
@@ -1415,6 +1424,12 @@ export class Volume {
       cur.push(f); curBlocks += blocks;
     }
     if (cur.length || batches.length === 0) batches.push(cur);
+    const baseId = opts?.base_id;
+    if (baseId !== undefined) {
+      if (typeof baseId !== 'string' || !baseId) throw bad('base_id must be a commit id', 'base_id');
+      // A second plan would be built on the first one's commit, not on base_id.
+      if (batches.length > 1) throw bad(`base_id needs an upload that is one commit: at most ${PLAN_MAX_FILES} files`, 'base_id');
+    }
 
     const signal = opts?.signal;
     const concurrency = Math.max(1, opts?.concurrency ?? BLOCK_PUT_CONCURRENCY);
@@ -1475,8 +1490,9 @@ export class Volume {
       let left = Infinity;
       for (let stale = 0; !result;) {
         const removes = i === 0 ? up._removes : [];
-        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[]; removes?: number }>('POST', `${this.base}/files/upload`, {
+        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[]; removes?: number; base_id?: string }>('POST', `${this.base}/files/upload`, {
           overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [], ...(removes.length ? { removes } : {}),
+          ...(baseId !== undefined ? { base_id: baseId } : {}),
         }, long), PLAN_WAIT_BUDGET_MS, signal, 3);
         const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
         // An API that predates removes plans the files alone: it does not
@@ -1486,6 +1502,13 @@ export class Volume {
           throw new ConflictError(409, { code: 'removes_unsupported', removes: removes.length },
             'this API does not take removes in an upload; nothing was planned or changed', 'removes_unsupported');
         }
+        // An API that does not echo base_id did not check it, and its commit
+        // could merge with another write. Its plan is cancelled, never committed.
+        if (baseId !== undefined && plan.base_id !== baseId) {
+          await this.cancelPlan(uploadId);
+          throw new ConflictError(409, { code: 'base_id_unsupported', base_id: baseId },
+            'this API does not check base_id on an upload; nothing was planned or changed', 'base_id_unsupported');
+        }
         stale = (plan.missing ?? []).length < left ? 0 : stale + 1;
         left = (plan.missing ?? []).length;
         try {
@@ -1493,7 +1516,7 @@ export class Volume {
           for (let attempt = 0; ; attempt++) {
             try {
               result = await withCommitRetry(() => whileRefused(() => this.client.requestOnce<CommitResult & { files?: number }>('POST',
-                `${this.base}/files/upload/${uploadId}/commit`, {}, long), RETRY_WAIT_CAP_MS * UPLOAD_RETRIES, signal));
+                `${this.base}/files/upload/${uploadId}/commit`, baseId !== undefined ? { base_id: baseId } : {}, long), RETRY_WAIT_CAP_MS * UPLOAD_RETRIES, signal));
               break;
             } catch (e) {
               // A block that went missing between plan and commit (for example a
