@@ -35,7 +35,7 @@ type Vars = { auth: AuthCtx };
  * these back (serviceMetadataOf). Only this dispatcher can put them in a
  * request's env: an HTTP request's env is the Bun server.
  */
-export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; residentialSession?: number; residentialExitRaceUntil?: number };
+export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; residentialSession?: number; residentialExitRaceUntil?: number; browserBillingHeld?: true };
 /**
  * A delete the expiry sweep sends (sandboxTtl.ts): admitted only while the
  * sandbox's expires_at is still this value (ISO text, full precision) and past.

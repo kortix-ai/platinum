@@ -12,6 +12,7 @@ import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, asc, count, desc, eq, inArray, isNotNull, isNull, like, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { forfeitUnbilled, startBilling } from '../billingHold';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
 import { dbGlobal } from '../db/global';
@@ -585,7 +586,7 @@ async function checkThenRelease(
       const now = new Date();
       const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
         .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
-      if (readied.length) await recordBrowserEvent(id, 'browser.ready', 'running');
+      if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
     });
   } catch (e) {
     console.warn(`[browsers] ${id}: released, but its ready mark was not written: ${(e as Error).message}`);
@@ -686,6 +687,9 @@ async function liveSandboxIds(b: Pick<Row, 'id' | 'orgId' | 'sandboxId'>): Promi
 // browser deleted, the owner's retry with the same Idempotency-Key.
 async function deleteSandboxes(auth: AuthCtx, b: Row): Promise<void> {
   for (const sid of await liveSandboxIds(b)) {
+    // Never handed out: nothing of its start is billed (billingHold.ts). One handed out is billed
+    // from its hand-out, as before, held or not.
+    if (!b.readyAt) await forfeitUnbilled(sid).catch((e) => console.warn(`[browsers] ${b.id}: unbilled start not forfeited: ${(e as Error).message}`));
     // DESTROY(browser-sandbox-delete): the browser's own sandbox, in its owner's request.
     const res = await sbxCall(auth, 'DELETE', `/${sid}`);
     if (res.status >= 400 && res.status !== 404) throw passthrough(res);
@@ -1417,6 +1421,8 @@ async function initializeSteps(
       ...sandboxNetwork(proxy),
     }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}), ...(startSession ? { residentialSession: startSession } : {}),
       ...(race ? { residentialExitRaceUntil: race.until } : {}),
+      // Not billed until the browser is handed out (billingHold.ts): a create that fails costs nothing.
+      browserBillingHeld: true,
     });
     let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
     // The live template went between the lookup and the create (the keeper retired it, or it is no
@@ -1571,7 +1577,7 @@ async function initializeSteps(
       const now = new Date();
       const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored ? {} : { chromiumAnsweredAt: now }) })
         .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
-      if (readied.length) await recordBrowserEvent(id, 'browser.ready', 'running');
+      if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
     }
   })();
   steps.catch(() => {});   // past the deadline nobody awaits it; its failures are handled in it or guarded
@@ -2250,6 +2256,7 @@ async function deleteNeverReadySandboxes(id: string): Promise<void> {
   if (!b) return;
   const auth: AuthCtx = { orgId: b.org_id, apiKeyId: null, role: 'org', orgRole: 'owner', scopes: ['*'] };
   for (const sid of await liveSandboxIds({ id: b.id, orgId: b.org_id, sandboxId: b.sandbox_id })) {
+    await forfeitUnbilled(sid).catch((e) => console.warn(`[browsers] ${b.id}: unbilled start not forfeited: ${(e as Error).message}`));
     // DESTROY(browser-never-ready-sandbox): never handed out; the read above proves ready_at IS NULL.
     const res = await sbxCall(auth, 'DELETE', `/${sid}`);
     if (res.status >= 400 && res.status !== 404) throw passthrough(res);
@@ -2309,6 +2316,34 @@ export async function cleanFailedStarts(): Promise<string[]> {
 }
 
 let staleStartSweepStarted = false;
+/**
+ * Billing starts at the browser's hand-out (billingHold.ts startBilling). A failure here leaves
+ * the sandbox held; startHeldBilling starts it from the same instant within a minute, so nothing
+ * of the browser's run goes unbilled.
+ */
+async function billFromHandOut(id: string, sandboxId: string | null, at: Date): Promise<void> {
+  if (!sandboxId) return;
+  await startBilling(sandboxId, at)
+    .catch((e) => console.warn(`[browsers] ${id}: billing not started at its hand-out (the sweep starts it from then): ${(e as Error).message}`));
+}
+
+/**
+ * The browsers handed out whose sandbox is still held (a start that failed in billFromHandOut, or a
+ * control plane that stopped between the ready mark and it): billing started from their ready mark.
+ */
+export async function startHeldBilling(): Promise<string[]> {
+  const rows = await db.execute(sql`
+    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+     WHERE b.ready_at IS NOT NULL AND s.deleted_at IS NULL AND s.metadata ? 'browserBillingHeld'
+     LIMIT 100`) as unknown as { id: string; sandbox_id: string; ready_at: Date | string }[];
+  const started: string[] = [];
+  for (const r of rows) {
+    if (await startBilling(r.sandbox_id, new Date(r.ready_at)).catch(() => false)) started.push(r.id);
+  }
+  if (started.length) console.warn(`[browsers] billing started late, from their hand-out, for ${started.length} browser(s): ${started.join(', ')}`);
+  return started;
+}
+
 /** Region leader only: browsers is regional. Every minute: mark, then clean. */
 export function startBrowserStaleStartSweep(isLeader: () => boolean): void {
   if (staleStartSweepStarted) return;
@@ -2319,7 +2354,7 @@ export function startBrowserStaleStartSweep(isLeader: () => boolean): void {
     // passed is marked ready, never failed on its age alone. What it leaves (a silent guest, a
     // sandbox not running) is failed here as an interrupted create.
     reapStrandedStarts().catch((e: any) => console.warn(`[browsers] stranded-start reaper failed: ${e?.message ?? e}`))
-      .then(() => failStaleStarts()).then(() => cleanFailedStarts())
+      .then(() => failStaleStarts()).then(() => cleanFailedStarts()).then(() => startHeldBilling())
       .catch((e: any) => console.warn(`[browsers] stale-start sweep failed: ${e?.message ?? e}`));
   }, 60_000).unref?.();
 }
@@ -2392,10 +2427,10 @@ export async function reapStrandedStarts(now = new Date()): Promise<{ ready: str
   const out = { ready: [] as string[], failed: [] as string[], skipped: [] as string[] };
   const leave = (id: string) => { out.skipped.push(id); leftUntil.set(id, now.getTime() + STRANDED.leaveMs); };
   const stillStarting = (id: string) => and(eq(browsers.id, id), isNull(browsers.readyAt), isNull(browsers.failedAt), isNull(browsers.deletedAt));
-  const markReady = async (id: string) => {
+  const markReady = async (id: string, sandboxId: string | null) => {
     const at = new Date();
     const marked = await db.update(browsers).set({ readyAt: at, updatedAt: at }).where(stillStarting(id)).returning({ id: browsers.id });
-    if (marked.length) { out.ready.push(id); await recordBrowserEvent(id, 'browser.ready', 'running'); }
+    if (marked.length) { out.ready.push(id); await billFromHandOut(id, sandboxId, at); await recordBrowserEvent(id, 'browser.ready', 'running'); }
   };
   for (const { row: b, state, sbxDeleted } of rows) {
     const gone = !b.sandboxId || !state || !!sbxDeleted || state === 'deleted';
@@ -2403,10 +2438,10 @@ export async function reapStrandedStarts(now = new Date()): Promise<{ ready: str
       if (state !== 'running') { leave(b.id); continue; }
       const seen = await exitState(b.sandboxId!);
       if (seen === null) { leave(b.id); continue; }
-      if (seen === 'released') { await markReady(b.id); continue; }
+      if (seen === 'released') { await markReady(b.id, b.sandboxId); continue; }
       if (seen === 'held' && (b.proxy as { exit_ip?: unknown } | null)?.exit_ip) {
         const released = await retried(() => releaseExitHold(b.sandboxId!)).then(() => true, () => false);
-        if (released) await markReady(b.id); else leave(b.id);
+        if (released) await markReady(b.id, b.sandboxId); else leave(b.id);
         continue;
       }
     }
