@@ -631,6 +631,8 @@ export const AgentEventBody = z.object({
   url: S(4096),
   method: z.enum(['waited']).optional(),
   ms: z.number().int().min(0).max(3_600_000).optional(),
+  // A free pass the click rung earned: how many clicks on the challenge page's checkbox it took.
+  clicks: z.number().int().min(0).max(10).optional(),
   code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated']).optional(),
   solve_id: S(64).optional(),
   reason: S(300).optional(),
@@ -648,7 +650,8 @@ function allowReport(id: string, now = Date.now()): boolean {
   return ++w.n <= REPORTS_PER_MINUTE;
 }
 
-/** A free pass (the wait rung) is kept as a row of its own, for the encounter counts; the rest are events only. */
+/** A free pass (the wait rung, or the click rung: `clicks`) is kept as a row of its own, for the encounter counts;
+ *  it is never billed. The rest are events only. */
 async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>): Promise<void> {
   const host = hostOf(ev.url);
   if (ev.event === 'captcha.detected') { emit(b, 'browser.captcha_detected', { type: ev.type, host, mode: b.captcha.solve }); return; }
@@ -656,7 +659,7 @@ async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>):
     const id = `cap_${ulid()}`;
     await db.insert(browserCaptchaSolves).values({ id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ev.type, host,
       mode: b.captcha.solve, status: 'passed', latencyMs: ev.ms ?? null, settledAt: new Date() });
-    emit(b, 'browser.captcha_solved', { solve_id: id, type: ev.type, host, mode: b.captcha.solve, method: 'waited', price_usd: 0 });
+    emit(b, 'browser.captcha_solved', { solve_id: id, type: ev.type, host, mode: b.captcha.solve, method: 'waited', price_usd: 0, ...(ev.clicks ? { clicks: ev.clicks } : {}) });
     return;
   }
   if (ev.event === 'captcha.failed' && ev.code) {
@@ -780,7 +783,9 @@ export async function installCaptchaAgent(sandboxId: string, token: string, s: C
   // `egress`: an auto browser's egress at start; the agent then watches every page for blocks
   // (auto.ts) and resets Chromium's connections after a change. Absent for a fixed egress.
   const egress = auto && auto.egress !== 'fixed' ? auto.egress : undefined;
-  const config = JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait, ...(egress ? { egress, reset_sockets: true } : {}) });
+  // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
+  const config = JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
+    ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(egress ? { egress, reset_sockets: true } : {}) });
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);

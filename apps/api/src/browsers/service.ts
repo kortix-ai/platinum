@@ -34,7 +34,7 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -893,6 +893,11 @@ export async function createBrowser(
   }
   try { checkCaptchaCreate(auth.orgId, input.captcha ?? null, { webBotAuth: !!input.web_bot_auth }); }
   catch (e) { if (e instanceof CaptchaError) throw new BrowserError(e.status, e.code, e.message); throw e; }
+  // The auto ladder's click on a Cloudflare challenge page's checkbox (captchaClickEnabled), fixed for the
+  // browser's life. Never beside solve_captchas: its own solver, in the CDP proxy, clicks that checkbox.
+  if (input.captcha?.solve === 'auto' && !input.solve_captchas && captchaClickEnabled(auth.orgId)) {
+    input = { ...input, captcha: { ...input.captcha, click: true } };
+  }
   if (input.viewport) {
     if (input.headful) throw new BrowserError(400, 'bad_request', 'viewport is for headless browsers: a headful browser\'s window fills its 1920x1080 display');
     const why = viewportError(input.viewport);

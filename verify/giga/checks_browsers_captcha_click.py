@@ -1,0 +1,176 @@
+"""Browser CAPTCHA click rung: a browser with captcha "auto" gets past Cloudflare's challenge page by itself.
+
+A browser serves, from inside its own guest on localhost, a page shaped like Cloudflare's challenge page in its
+2025 layout: answered 403, titled "Just a moment...", its window._cf_chl_opt and its platform script, and
+Cloudflare's real Turnstile widget (challenges.cloudflare.com, the always-interactive test sitekey: a checkbox that
+needs one click, on any hostname). The widget's callback sets a cookie and loads the page again, which then answers
+200 "welcome". A CDP client that only navigates and reads the title (no input, never Runtime.enable) must see
+"welcome" within 60 s from a browser whose org has the click (limits.org_overrides[org].captchaClick, with
+captchaSolving), and still "Just a moment..." after 25 s from one whose org has only captchaSolving (the agent
+waits, asks the solver, which refuses a challenge page without the browser's own exit: needs_own_exit). Neither
+is billed: GET /v1/browsers/:id/captcha says spend 0, and the click's pass is one free passed row.
+The widget loads from challenges.cloudflare.com, so the browser needs the internet, as every browser has.
+"""
+import base64
+import contextlib
+import os
+import time
+
+from checks_browsers import _Cdp, _operator_key, browsers_on, failure_metric
+from core import Fail, Skip, check, clock
+
+PORT = 18125
+SETTLE_S = 90  # app_config refreshes every ~20 s on every control-plane node: a create before that has no click
+_PAGE_SERVER = r"""
+const http = require('http'), fs = require('fs');
+const chl = '<!doctype html><html><head><title>Just a moment...</title></head><body><div class="main-wrapper" role="main">'
+  + '<div class="main-content"><h1>giga.example</h1><p>Performing security verification</p><div id="w"></div></div></div>'
+  + '<script>(function(){window._cf_chl_opt={cvId: \'3\',cType: \'interactive\'};var a=document.createElement(\'script\');'
+  + 'a.src=\'/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1?ray=giga\';document.head.appendChild(a);}());</script>'
+  + '<script>window.ptGo = function () { turnstile.render(document.getElementById("w"), { sitekey: "3x00000000000000000000FF",'
+  + ' callback: function () { document.cookie = "giga_clr=1; path=/"; location.reload(); } }); };</script>'
+  + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=ptGo&render=explicit" async defer></script></body></html>';
+http.createServer((req, res) => {
+  if (req.url.startsWith('/cdn-cgi/challenge-platform/')) { res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(''); }
+  if (/(^|;\s*)giga_clr=1/.test(req.headers.cookie || '')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<!doctype html><title>welcome</title><h1>welcome</h1>'); }
+  res.writeHead(403, { 'content-type': 'text/html' }); res.end(chl);
+}).listen(PORT, '127.0.0.1', () => fs.writeFileSync('/tmp/giga-cfchl.ready', 'ok'));
+""".replace("PORT", str(PORT))
+# The agent's config says whether the create turned the click on (root's, 0600; only the count is read, never the token).
+_CLICK_ON = "grep -c '\"click\":true' /var/lib/pt-browser-launch/captcha.json 2>/dev/null || true"
+
+
+@check("browsers.captcha_challenge_click", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_captcha_challenge_click(ctx):
+    """With captchaClick the browser clicks a Cloudflare challenge page's checkbox itself and passes, free; without it nothing clicks."""
+    with browsers_on(ctx), failure_metric(ctx):
+        with _granted(ctx, {"captchaSolving": True, "captchaClick": True}):
+            bid, sid, cdp = _create_with_click(ctx, True)
+            try:
+                ms = _welcome_ms(ctx, sid, cdp, 60)
+                if ms is None:
+                    raise Fail("captchaClick: the challenge page was still there after 60 s, and the client never clicked")
+                ctx.time("browsers_captcha_challenge_click_pass", ms)
+                # The agent reports the pass once it has read the page gone twice, a second apart: shortly after "welcome".
+                end, rep, passed = clock() + 20, {}, []
+                while not passed and clock() < end:
+                    rep = _report(ctx, bid)
+                    passed = [s for s in rep.get("solves", []) if s.get("type") == "cloudflare_challenge" and s.get("status") == "passed"]
+                    if not passed:
+                        time.sleep(1)
+                if not passed or rep.get("totals", {}).get("spend_usd") != 0 or rep.get("totals", {}).get("solved") != 0:
+                    raise Fail(f"the click's pass is not one free passed row: {str(rep)[:300]}")
+            finally:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        with _granted(ctx, {"captchaSolving": True, "captchaClick": False}):
+            bid, sid, cdp = _create_with_click(ctx, False)
+            try:
+                if _welcome_ms(ctx, sid, cdp, 25) is not None:
+                    raise Fail("without captchaClick the challenge page passed: something else clicked it")
+                rep = _report(ctx, bid)
+                if rep.get("totals", {}).get("spend_usd") != 0:
+                    raise Fail(f"without captchaClick a solve was billed: {str(rep)[:300]}")
+                ctx.metric("browsers_captcha_challenge_click_without", "still challenged after 25 s, $0")
+            finally:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+
+
+@contextlib.contextmanager
+def _granted(ctx, grants):
+    """The check's org has `grants` (limits.org_overrides) for the block, each put back as it was after. Skip without
+    an operator credential."""
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip("no operator credential (meta.admin_key_file) to grant captchaSolving and captchaClick to the check's org")
+    code, me, _ = ctx.req("GET", "/v1/me", retry_503=False)
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}: no orgId")
+    auth = {"Authorization": f"Bearer {key}"}
+
+    def patch(body):
+        c, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", body, retry_503=False, headers=auth)
+        if c != 200 or not isinstance(b, dict):
+            raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {c}: {str(b)[:200]}")
+        return b
+
+    old = patch({"set": grants}).get("old")
+    had = {k: (old.get(k) if isinstance(old, dict) else None) for k in grants}
+    try:
+        yield
+    finally:
+        keep = {k: v for k, v in had.items() if isinstance(v, bool)}
+        gone = [k for k, v in had.items() if not isinstance(v, bool)]
+        if keep:
+            patch({"set": keep})
+        if gone:
+            patch({"unset": gone})
+
+
+def _create_with_click(ctx, want):
+    """A running browser with captcha "auto" whose agent's config has the click as `want`: the grant reaches every
+    control-plane node within a config refresh, so a create before it is deleted and made again. (id, sandbox, cdp url)."""
+    end = clock() + SETTLE_S
+    while True:
+        ctx.reserve()
+        code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-cfclick-{os.urandom(4).hex()}", "captcha": {"solve": "auto", "max_solves": 2}},
+                                timeout=240, retry_503=False)
+        if code == 503 and isinstance(made, dict) and made.get("code") in ("captcha_solving_unavailable", "browser_template_unavailable"):
+            raise Skip(f"this target cannot make the browser: {made.get('code')}")
+        if code == 400 and "Unrecognized key" in str(made):
+            raise Skip("this target runs a control plane without CAPTCHA solving (it does not know the captcha field)")
+        sid = made.get("sandbox_id") if isinstance(made, dict) else None
+        if sid:
+            ctx.adopt(sid)
+        if code == 403 and isinstance(made, dict) and made.get("code") == "captcha_solving_not_enabled" and clock() < end:
+            time.sleep(3)
+            continue
+        if code != 201 or not isinstance(made, dict) or made.get("status") != "running" or not sid:
+            raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:160]}")
+        on = ctx.exec(sid, _CLICK_ON)[0].strip() not in ("", "0")
+        if on == want:
+            return made["id"], sid, made.get("cdp_url") or ""
+        ctx.req("DELETE", f"/v1/browsers/{made['id']}", timeout=120)
+        if clock() > end:
+            raise Fail(f"captchaClick={want} granted, but a create's agent config still says click={on} after {SETTLE_S} s")
+        time.sleep(3)
+
+
+def _welcome_ms(ctx, sid, cdp, within_s):
+    """The challenge-shaped page served in the guest, opened by a client that never clicks: ms until it is "welcome", or None."""
+    script = base64.b64encode(_PAGE_SERVER.encode()).decode()
+    ctx.exec(sid, f"echo {script} | base64 -d > /tmp/giga-cfchl.js && rm -f /tmp/giga-cfchl.ready && "
+                  "(setsid node /tmp/giga-cfchl.js </dev/null >/tmp/giga-cfchl.log 2>&1 &) && "
+                  "i=0; until [ -f /tmp/giga-cfchl.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done; "
+                  "[ -f /tmp/giga-cfchl.ready ] || { tail -c 300 /tmp/giga-cfchl.log; exit 1; }", timeout_ms=30000)
+    c = _Cdp(cdp)
+    try:
+        t = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+        a = c.call("Target.attachToTarget", {"targetId": t.get("targetId"), "flatten": True}) or {}
+        s = a.get("sessionId")
+        if not s:
+            raise Fail(f"no session on a new tab: {t} {a}")
+        t0 = clock()
+        c.call("Page.navigate", {"url": f"http://localhost:{PORT}/"}, session=s, timeout=30)
+        while clock() - t0 < within_s:
+            time.sleep(1)
+            if _title(c, s) == "welcome":
+                return (clock() - t0) * 1000
+        return None
+    finally:
+        c.close()
+
+
+def _title(c, session):
+    """The tab's title as its history has it (no Runtime, no DOM)."""
+    h = c.call("Page.getNavigationHistory", {}, session=session) or {}
+    entries = h.get("entries") or []
+    i = h.get("currentIndex", -1)
+    return entries[i].get("title") if 0 <= i < len(entries) else None
+
+
+def _report(ctx, bid):
+    code, rep, _ = ctx.req("GET", f"/v1/browsers/{bid}/captcha")
+    if code != 200 or not isinstance(rep, dict):
+        raise Fail(f"GET /v1/browsers/{bid}/captcha -> {code}: {str(rep)[:200]}")
+    return rep

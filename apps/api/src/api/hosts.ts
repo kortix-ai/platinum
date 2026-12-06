@@ -692,6 +692,21 @@ const HeartbeatBody = z.object({
     error: z.string().max(512).nullish(),
     counters: z.record(z.string(), z.number()).nullish(),
   }).passthrough().nullable().optional().catch(undefined),
+  // The per-sandbox flood guard (host-agent floodguard.go floodStatus): on or
+  // off, the configured mode, and whether drop mode really drops: only for
+  // sources the bridge's anti-spoof pins to one TAP (pinned); every other
+  // running sandbox is log-only (logOnly), and reason says why drop is not
+  // armed. Observability only, as tolerant as guestInput above.
+  floodGuard: z.object({
+    on: z.boolean().nullish(),
+    mode: z.string().max(16).nullish(),
+    pinned: z.number().nullish(),
+    logOnly: z.number().nullish(),
+    reason: z.string().max(512).nullish(),
+    overPackets: z.number().nullish(),
+    droppedPackets: z.number().nullish(),
+    removePending: z.boolean().nullish(),
+  }).passthrough().nullable().optional().catch(undefined),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.
   // Omission from an older agent preserves the last known version; unlike a
@@ -2056,7 +2071,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2119,6 +2134,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         else {
           md.guestInput = body.guestInput;
           md.guestInputAt = new Date().toISOString();
+        }
+      }
+      if (body.floodGuard !== undefined) {
+        if (body.floodGuard === null) { delete md.floodGuard; delete md.floodGuardAt; }
+        else {
+          md.floodGuard = body.floodGuard;
+          md.floodGuardAt = new Date().toISOString();
         }
       }
       if (body.volUnflushed !== undefined) {

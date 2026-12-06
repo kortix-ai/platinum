@@ -11,7 +11,7 @@
 import { expect, beforeAll, afterAll, beforeEach, mock } from 'bun:test';
 import { generateKeyPairSync } from 'crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
+import { makeOrg, makeTemplate, makeSandbox, makeHost, cleanupOrg } from '../test/factories';
 import { RUN_JOB, RUNNER_TEMPLATES } from './image';
 
 const pg = intPg();
@@ -23,8 +23,10 @@ type Call = { method: string; path: string; body?: any };
 const calls: Call[] = [];
 const stdin = new Map<string, string>();                  // sandbox id → what run-job.sh was fed
 let refuseStdin = false;
-let refuseDisk = false;                                    // a create that asks for a volume answers 409 template_lacks_volume_support
+let refuseDisk = false;
+let paceCreates = 0;                                       // the next N creates answer 429 pool_exceeded                                    // a create that asks for a volume answers 409 template_lacks_volume_support
 const exited = new Set<string>();                          // sandbox ids whose run-job.sh has exited 0
+const guestTrace = new Map<string, () => string>();        // sandbox id → what the start trace's exec prints
 
 mock.module('../compat/core/dispatch', () => ({
   internalRequestRaw: async () => { throw new Error('unused'); },
@@ -32,6 +34,7 @@ mock.module('../compat/core/dispatch', () => ({
     calls.push({ method, path, body });
     const id = path.split('/')[1] ?? '';
     if (method === 'POST' && path === '/') {
+      if (paceCreates > 0) { paceCreates--; return { status: 429, body: { error: 'org resource pool exhausted', code: 'pool_exceeded' } }; }
       if (refuseDisk && body.volumes) return { status: 409, body: { error: 'no volumes on this template', code: 'template_lacks_volume_support' } };
       const sid = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
       await pg`UPDATE sandboxes SET metadata = ${pg.json(body.metadata)} WHERE id = ${sid}`;
@@ -48,6 +51,10 @@ mock.module('../compat/core/dispatch', () => ({
       return { status: 200, body: { written: body.data.length, closed: true } };
     }
     if (method === 'GET' && path === `/${id}/processes`) return { status: 200, body: { procs: [{ cmd: [RUN_JOB], running: !exited.has(id), exit_code: 0 }] } };
+    if (method === 'POST' && path === `/${id}/exec`) {
+      const out = guestTrace.get(id);
+      return out ? { status: 200, body: { result: { ok: true, stdout: out(), exit_code: 0 } } } : { status: 409, body: { code: 'sandbox_not_running' } };
+    }
     return { status: 404, body: { error: 'not faked', code: 'not_found' } };
   },
 }));
@@ -175,14 +182,15 @@ beforeEach(async () => {
   await seedRepos();
   await pg`DELETE FROM runner_sticky_leases WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_sticky_disks WHERE org_id = ${org}`;
-  calls.length = 0; stdin.clear(); registered.clear(); busyAtGitHub.clear(); exited.clear(); refuseStdin = false;
-  refuseDisk = false; volOps.length = 0;
+  calls.length = 0; stdin.clear(); registered.clear(); busyAtGitHub.clear(); exited.clear(); guestTrace.clear(); refuseStdin = false;
+  refuseDisk = false; paceCreates = 0; volOps.length = 0;
 });
 afterAll(async () => {
   globalThis.fetch = realFetch;
   if (!DB_READY) return;
   await spawnsSettled();
   await configure(false);
+  await pg`DELETE FROM runner_trace_spans WHERE org_id = ${org}`;
   for (const t of ['runner_test_tokens', 'runner_test_settings', 'runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_runs', 'runner_repos', 'runner_installations']) {
     await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
   }
@@ -404,7 +412,7 @@ async function withRunnerConfig(hostPool: string, entry: Record<string, unknown>
 }
 const createBodies = () => calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body);
 
-dbTest('a runner VM asks for runners.host_pool first, with the general fleet behind it, only when the org is granted the pool', async () => {
+dbTest('a runner VM asks for runners.host_pool first, with the general fleet behind it unless runners.host_pool_fallback is off, only when the org is granted the pool', async () => {
   // No pool configured: the general fleet, no pool in the create.
   await queue();
   await pass();
@@ -430,7 +438,24 @@ dbTest('a runner VM asks for runners.host_pool first, with the general fleet beh
     expect(createBodies().length).toBe(1);
     expect(createBodies()[0]).toMatchObject({ pool: 'fast', pool_fallback: 'any' });
   });
-  expect((await vms()).map((r: any) => r.state)).toEqual(['idle', 'idle', 'idle']);
+
+  // Granted, with runners.host_pool_fallback off: the pool only. A full pool is then the
+  // no-capacity 503, which the controller paces (controllerHardening.int.test.ts).
+  await withRunnerConfig('fast', { pools: ['fast'] }, async () => {
+    await setConfig(K.RUNNERS_HOST_POOL_FALLBACK, false, 'controller.int.test');
+    await loadConfig();
+    try {
+      calls.length = 0;
+      await queue();
+      await pass();
+      expect(createBodies().length).toBe(1);
+      expect(createBodies()[0]).toMatchObject({ pool: 'fast', pool_fallback: 'none' });
+    } finally {
+      await setConfig(K.RUNNERS_HOST_POOL_FALLBACK, true, 'controller.int.test');
+      await loadConfig();
+    }
+  });
+  expect((await vms()).map((r: any) => r.state)).toEqual(['idle', 'idle', 'idle', 'idle']);
 }, 30_000);
 
 dbTest("an org's maxRunners limit replaces the default cap", async () => {
@@ -625,6 +650,22 @@ dbTest('the spawn rate limit of a restricted org caps the VMs a pass starts; the
   }
 }, 30_000);
 
+dbTest("a paced spawn gives its spawn-rate grant back: retrying it does not use up a restricted org's minute", async () => {
+  await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, 1, 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue(1);
+    paceCreates = 3;
+    for (let i = 0; i < 3; i++) await pass();             // three creates, each paced: no VM
+    expect(await vms()).toHaveLength(0);
+    await pass();                                          // the one spawn of the minute is still there
+    expect((await vms()).map((v: any) => v.state)).toEqual(['idle']);
+  } finally {
+    await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, 1000, 'controller.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
 dbTest('the heartbeat stamps each org at its runner cap when its pass saw it, and a suspension ends the stretch', async () => {
   const beat = async () => (await pg`SELECT value FROM region_state WHERE key = ${HEARTBEAT_KEY}`)[0]?.value ?? null;
   await pg`DELETE FROM region_state WHERE key = ${HEARTBEAT_KEY}`;
@@ -723,8 +764,9 @@ dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config
     const [vm] = await vms();
     const lines = String(stdin.get(vm.sandbox_id)).split('\n');
     expect(lines[0]).toBe(`jit-for-${vm.runner_name}`);
+    // No CI_DOCKER_MIRROR: the VM's host has no guest input report offering the mirror's port (caches.int.test.ts).
     expect(lines.slice(1).filter(Boolean).sort()).toEqual([
-      'CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_ESLINT_CACHE=safe', 'CI_GIT_MIRROR=1', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1',
+      'CI_ACTION_CACHE=1', 'CI_ESLINT_CACHE=safe', 'CI_GIT_MIRROR=1', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1',
     ]);
 
     // acme/web (12) is neither listed for git nor for ESLint.
@@ -732,7 +774,7 @@ dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config
     await pass();
     const web = (await vms()).find((r: any) => r.repo === 'acme/web')!;
     expect(String(stdin.get(web.sandbox_id)).split('\n').slice(1).filter(Boolean).sort())
-      .toEqual(['CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1']);
+      .toEqual(['CI_ACTION_CACHE=1', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1']);
 
     // An organization's repositories share runners: no mirror at boot, the job's repository's at job start.
     await seedRepos('Organization');
@@ -816,4 +858,101 @@ dbTest('a spawn failure and a label refusal record the repository id', async () 
   await pass();
   const f = await pg`SELECT repo, repo_id, job_id FROM runner_spawn_failures WHERE org_id = ${org}`;
   expect(f.map((r) => [r.repo, r.repo_id])).toEqual([['acme/web', '12']]);
+}, 30_000);
+
+dbTest('a job\'s start trace: the webhook, the controller, the host command, the host\'s and the guest\'s spans, each clock aligned', async () => {
+  const { jobTrace, flushSpans, traceCollectionsSettled } = await import('./trace');
+  const id = 7700 + Math.floor(Math.random() * 1000);
+  const queuedAt = Date.now() - 3_000;
+  const receivedAt = Date.now() - 2_000;
+  const job = (status: string, extra: Record<string, unknown> = {}) => ({
+    action: status, installation: { id: INST }, repository: { id: 11, full_name: 'acme/api', owner: { id: 900, type: 'User' } },
+    workflow_job: { id, run_id: 9100, name: 'build', status, labels: [LABEL], created_at: new Date(queuedAt).toISOString(), ...extra },
+  });
+  expect(await handleDelivery({ id: `dlv-trace-q-${org}`, event: 'workflow_job', payload: job('queued'), receivedAt })).toMatchObject({ job: id, status: 'queued' });
+  await pass();
+  const [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'idle', trace_id: `job-${id}` });
+
+  // The host made the sandbox: its command, its clock 40 ms behind the control plane's.
+  const host = await makeHost(pg, { state: 'ready' });
+  const sentAt = Date.now();
+  const hostMs = (cp: number) => (cp - 40) * 1000;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, picked_at, acked_at, finished_at, result)
+           VALUES (${`cmd_trace_${id}`}, ${host}, ${vm.sandbox_id}, 'sandbox.create', '{}'::jsonb, 'done',
+                   ${new Date(sentAt - 900)}, ${new Date(sentAt - 890)}, ${new Date(sentAt - 880)}, ${new Date(sentAt - 10)},
+                   ${pg.json({ trace: { v: 1, clock: 'host', attempts: 1, dials: 4, marks: {
+                     recv: hostMs(sentAt - 885), launch: hostMs(sentAt - 700), launched: hostMs(sentAt - 650), 'guest.ready': hostMs(sentAt - 60), done: hostMs(sentAt - 50),
+                   } } })})`;
+  // The guest: its clock 1.5 s ahead; run-job.sh's lines; PID 1 made 120 ms after the kernel, init exec'd at 0.3 s.
+  const g = (cp: number) => ((cp + 1500) / 1000).toFixed(6);
+  guestTrace.set(vm.sandbox_id, () => [
+    `now ${g(Date.now())}`, 'uptime 5.00 4.00', `pid1 12 100`, 'initexec 0.300000',
+    `runjob.start ${g(sentAt + 20)}`, `runjob.stdin ${g(sentAt + 30)}`, `cache_probe ${g(sentAt + 40)}`,
+    `runner_exec ${g(sentAt + 100)}`, `runner.listening ${g(sentAt + 4100)}`, `runner.job ${g(sentAt + 5100)}`, '',
+  ].join('\n'));
+  exited.add(vm.sandbox_id);
+  await pass();
+  await traceCollectionsSettled();
+  await flushSpans();
+
+  const t = (await jobTrace(String(id)))!;
+  expect(t.traceId).toBe(`job-${id}`);
+  const by = new Map(t.spans.map((x) => [x.span, x]));
+  for (const n of ['github.queued', 'webhook.received', 'job.recorded', 'controller.pass', 'spawn.row', 'sandbox.create.answered', 'hostcmd.queued',
+    'hostcmd.picked', 'hostcmd.acked', 'hostcmd.finished', 'host.recv', 'host.launch', 'host.guest.ready', 'host.done', 'sandbox.running.seen',
+    'jit.minted', 'runjob.started', 'runjob.fed', 'guest.kernel', 'guest.pid1', 'guest.init', 'guest.runjob.start', 'guest.cache_probe', 'guest.runner.listening', 'guest.runner.job']) {
+    expect(by.has(n)).toBe(true);
+  }
+  expect(by.get('github.queued')!.t_ms).toBe(0);
+  expect(by.get('webhook.received')!.t_ms).toBe(1000);
+  expect(by.get('github.queued')!.source).toBe('github');
+  // The host's clock: 40 ms behind. It got the command 5 ms after the database
+  // picked it by its own clock, which only a clock at least 35 ms behind allows:
+  // corrected by the nearest bound, 35 ms (of the 40)...
+  expect(t.clocks[`host:${host}`]).toMatchObject({ method: 'bounds', attempts: 1, dials: 4 });
+  expect(Number(t.clocks[`host:${host}`]!.offset_ms)).toBeGreaterThan(30);
+  expect(Number(t.clocks[`host:${host}`]!.offset_ms)).toBeLessThanOrEqual(40);
+  // ...the guest's: measured over the exec's round trip, 1.5 s ahead.
+  const off = Number(t.clocks[`guest:${vm.sandbox_id}`]!.offset_ms);
+  expect(off).toBeGreaterThan(-1600);
+  expect(off).toBeLessThan(-1400);
+  const aligned = (n: string) => Date.parse(by.get(n)!.aligned);
+  expect(Math.abs(aligned('guest.runner.listening') - (sentAt + 4100))).toBeLessThan(100);
+  expect(aligned('guest.pid1') - aligned('guest.kernel')).toBe(120);
+  expect(aligned('guest.init') - aligned('guest.kernel')).toBe(300);
+  // Segments run between neighbouring stages, in order.
+  const seg = t.segments.find((x) => x.from === 'github.queued')!;
+  expect(seg).toEqual({ from: 'github.queued', to: 'webhook.received', ms: 1000 });
+  expect(t.segments.find((x) => x.from === 'guest.runner.listening' && x.to === 'guest.runner.job')).toBeTruthy();
+  expect(t.total_ms).toBeGreaterThan(0);
+
+  // GitHub's start and first step, from the in_progress and completed deliveries.
+  const started = new Date(sentAt + 6000).toISOString();
+  await handleDelivery({ id: `dlv-trace-p-${org}`, event: 'workflow_job', payload: job('in_progress', { started_at: started, runner_name: vm.runner_name }) });
+  await handleDelivery({ id: `dlv-trace-c-${org}`, event: 'workflow_job', payload: job('completed', {
+    started_at: started, completed_at: new Date(sentAt + 9000).toISOString(), conclusion: 'success', runner_name: vm.runner_name,
+    steps: [{ name: 'Set up job', number: 1, started_at: started }, { name: 'build', number: 2, started_at: new Date(sentAt + 7000).toISOString() }],
+  }) });
+  await flushSpans();
+  const t2 = (await jobTrace(String(id)))!;
+  const by2 = new Map(t2.spans.map((x) => [x.span, x]));
+  expect(by2.get('github.setup')!.at).toBe(started);
+  expect(by2.get('github.first_step')!.at).toBe(new Date(sentAt + 7000).toISOString());
+  expect(t2.total_ms).toBe(Date.parse(by2.get('github.first_step')!.aligned) - queuedAt);
+}, 30_000);
+
+dbTest('a paced spawn and its retry are both in the job\'s start trace', async () => {
+  const { jobTrace, flushSpans, traceCollectionsSettled } = await import('./trace');
+  const [job] = await queue();
+  paceCreates = 1;
+  await pass();
+  expect((await vms()).length).toBe(0);
+  await pass();
+  const [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'idle', trace_id: `job-${job}` });
+  await flushSpans();
+  const names = (await jobTrace(String(job)))!.spans.map((x) => x.span);
+  for (const n of ['controller.pass', 'spawn.row', 'spawn.paced', 'spawn.retry.pass', 'spawn.retry', 'sandbox.create.answered']) expect(names).toContain(n);
+  expect(names.indexOf('spawn.paced')).toBeLessThan(names.indexOf('spawn.retry'));
 }, 30_000);

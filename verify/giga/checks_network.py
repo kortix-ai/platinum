@@ -117,6 +117,62 @@ def expose_burst_leaves_stop(ctx):
     ctx.wait_state(sid, {"stopped"}, timeout=180)
 
 
+def _flood_guard_problem(fg):
+    """What is wrong with one host's heartbeat metadata.floodGuard (host-agent floodguard.go
+    floodStatus), or None. Off: no counts, and no table an earlier run left still pending removal.
+    On: a known mode, dropped <= over, and counter mode never drops."""
+    if not isinstance(fg, dict) or not isinstance(fg.get("on"), bool):
+        return f"no floodGuard status in its heartbeat metadata ({str(fg)[:120]})"
+    over, dropped = fg.get("overPackets") or 0, fg.get("droppedPackets") or 0
+    if not fg["on"]:
+        if fg.get("removePending"):
+            return "guard off, but a stale inet pt_flood table is still pending removal"
+        if over or dropped:
+            return f"guard off, yet it reports over={over} dropped={dropped}"
+        return None
+    mode = fg.get("mode")
+    if mode not in ("drop", "counter"):
+        return f"guard on with mode {mode!r}, expected drop or counter"
+    if dropped > over:
+        return f"dropped {dropped} > over {over}"
+    if mode == "counter" and dropped:
+        return f"counter mode dropped {dropped} packets"
+    if mode == "drop" and not fg.get("pinned") and not fg.get("reason") and fg.get("logOnly"):
+        return "drop mode pins no source and gives no reason for running log-only"
+    return None
+
+
+@check("network.flood_guard_status", "network", kind="correctness", cost="light")
+def flood_guard_status(ctx):
+    """Every ready host reports its per-sandbox flood guard (PT_VM_FLOOD_*) in each heartbeat and
+    the control plane keeps it in hosts.metadata.floodGuard: on or off, the mode, and whether drop
+    mode really drops (pinned) or is log-only, and why. With the flags unset (the default) the guard
+    is off with no counts and no stale table pending removal; on, it is drop or counter mode with
+    dropped <= over. A ready host without the block runs an agent or a control plane without the
+    guard: a Fail, since the lane runs the candidate on the CP and every host."""
+    from checks_load_cp import admin_req
+    hosts = admin_req(ctx, "GET", "/internal/admin/hosts.json")
+    if hosts is None:
+        raise Skip("needs the target's admin credential (meta.admin_key_file) to read /internal/admin/hosts.json")
+    if not isinstance(hosts, list):
+        raise Fail(f"GET /internal/admin/hosts.json -> {str(hosts)[:160]}")
+    ready = [h for h in hosts if isinstance(h, dict) and h.get("state") == "ready"]
+    if not ready:
+        raise Skip("no ready host on this target")
+    bad, on = [], 0
+    for h in ready:
+        md = h.get("metadata") or {}
+        why = _flood_guard_problem(md.get("floodGuard"))
+        if why:
+            bad.append(f"{h.get('id')}: {why}")
+        elif md["floodGuard"]["on"]:
+            on += 1
+    ctx.metric("flood_guard_hosts_ready", len(ready))
+    ctx.metric("flood_guard_hosts_on", on)
+    if bad:
+        raise Fail("; ".join(bad)[:600])
+
+
 # Bulk download sources for the fair-share check, first that answers wins (GIGA_NET_FAIR_URLS overrides).
 FAIR_URLS = [u for u in os.environ.get("GIGA_NET_FAIR_URLS",
                                        "http://ping.online.net/1000Mo.dat,"

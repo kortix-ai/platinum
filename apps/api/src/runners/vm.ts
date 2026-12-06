@@ -159,3 +159,23 @@ export const surplusOf = (queued: number, unbound: number): number => Math.max(0
 
 /** The cooldown after `failures` failed spawns in a row. */
 export const cooldownMs = (failures: number): number => Math.min(SPAWN_COOLDOWN_MAX_MS, SPAWN_COOLDOWN_BASE_MS * 2 ** Math.max(0, failures - 1));
+
+/**
+ * The next org of a pass (controller.ts pass): an org a wake named goes ahead
+ * of the rest of the line, once per pass. A wake for an org that already went
+ * ahead in this pass waits in `woken` for the next pass, so a steady stream of
+ * wakes cannot hold back the orgs in the line (or the pass's end). Mutates
+ * `line`, `woken` and `jumped`; null once the line is empty and no wake can jump.
+ */
+export function nextOrgOfPass(line: string[], woken: Set<string>, jumped: Set<string>): { orgId: string; woken: boolean } | null {
+  for (const w of woken) {
+    if (jumped.has(w)) continue;
+    woken.delete(w);
+    jumped.add(w);
+    const i = line.indexOf(w);
+    if (i >= 0) line.splice(i, 1);
+    return { orgId: w, woken: true };
+  }
+  const orgId = line.shift();
+  return orgId === undefined ? null : { orgId, woken: false };
+}

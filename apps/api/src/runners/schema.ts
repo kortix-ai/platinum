@@ -178,9 +178,35 @@ export const runnerVms = pgTable('runner_vms', {
   pool: text('pool'),
   // Guest vCPUs the VM booted with; null reads as the label's size.
   guestVcpu: integer('guest_vcpu'),
+  // The start trace this VM's spans go under (runners/trace.ts): the trace of
+  // the queued job it was started for. Null: started before traces, or for no job.
+  traceId: text('trace_id'),
 }, (t) => ({
   orgCreated: index('runner_vms_org_created_idx').on(t.orgId, t.createdAt.desc()),
   state: index('runner_vms_org_repo_label_state_idx').on(t.orgId, t.repo, t.label, t.state),
+}));
+
+/**
+ * Start traces (runners/trace.ts): one row per span of a job's way from
+ * queued to its first step, each with the clock it was read on (the control
+ * plane's, the database's, the host's, the guest's or GitHub's) as it was
+ * read. Clock offsets are spans of their own (`clock.<name>`), applied when
+ * the trace is read. A span is recorded once: the first write wins.
+ */
+export const runnerTraceSpans = pgTable('runner_trace_spans', {
+  traceId: text('trace_id').notNull(),
+  span: text('span').notNull(),
+  orgId: text('org_id'),
+  at: ts('at').notNull(),
+  // cp | db | host | guest | github
+  source: text('source').notNull(),
+  // The clock read: 'cp', 'db', 'host:<host id>', 'guest:<sandbox id>', 'github'.
+  clock: text('clock').notNull(),
+  attrs: jsonb('attrs'),
+  recordedAt: ts('recorded_at').defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.traceId, t.span], name: 'runner_trace_spans_pkey' }),
+  recorded: index('runner_trace_spans_recorded_idx').on(t.recordedAt),
 }));
 
 /** Webhook deliveries already handled (`sha256:` and the signed body's hash, else X-GitHub-Delivery), so a redelivery is acknowledged and dropped. */

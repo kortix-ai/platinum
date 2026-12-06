@@ -369,6 +369,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			return "", fmt.Errorf("clone setupTAP: %w", err)
 		}
 		meterBindTap(sandboxID, tapName, ip)
+		rcRelayEnsure(sandboxID, ip)
 		// The fork comes up holding the SNAPSHOT's baked address and only moves
 		// to its own after the reconfigure_net below, so bind the baked pair too
 		// or every frame it sends in that window is dropped as spoofed. The
@@ -451,6 +452,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 				return "", fmt.Errorf("setupTAP %s: %w", tapName, err)
 			}
 			meterBindTap(sandboxID, tapName, ip) // no-op when ip did not decode
+			rcRelayEnsure(sandboxID, ip)
 			if decoded {
 				ipMu.Lock()
 				collided := usedIPs[ipOct]
@@ -1494,6 +1496,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Bound to the NEW address only: the baked one is the source sandbox's,
 	// and mapping it here would take its counter's element away.
 	meterBindTap(sandboxID, tapName, newIP)
+	rcRelayEnsure(sandboxID, newIP)
 	if err := attachTAPBridge(tapName, binds...); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)

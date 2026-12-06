@@ -27,6 +27,13 @@
 // The escalation ladder for each CAPTCHA it finds (docs/browsers-captcha.md):
 //   (a) the browser's identity alone: many widgets pass without asking anything;
 //   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it;
+//   (b2) Cloudflare's challenge page only, where the control plane turned the click on (config.click,
+//       captchaClickEnabled, off by default): the page's own checkbox, clicked as a person clicks it once it
+//       shows (an interactive challenge shows it 10 to 25 s in and then waits for the click forever:
+//       Glassdoor on Dev, 2026-12-06). A headful browser clicks with its display's pointer (X11 XTest,
+//       xdotool: the window system's own input), a headless one with Chromium's input along a human path.
+//       Free, as the wait is; at most CLICKS_PER_PAGE clicks a page and CLICK_HOUR an hour, none while a
+//       person has the browser (HOLD_FILE);
 //   (c) the control plane's solver; IP-bound types only through a proxy of the customer's own
 //       (captcha.ts solverExitFor: a managed exit is never given to the solver);
 //   (d) when the site is rejecting this exit (MOVE_AFTER hard challenges, no wait passed them, on
@@ -37,8 +44,9 @@
 //       exit in the same country and timezone; a challenge page is then loaded again from it. A
 //       clearance rejected again (or with no move) leaves the site alone for REPEAT_HOLD_MS;
 //       widgets keep being solved within the caps.
-// Anything that fails leaves the page as it was: the agent never blocks a client and never
-// clicks; a solver that is down or out of balance is reported, and the page stays untouched.
+// Anything that fails leaves the page as it was: the agent never blocks a client and clicks nothing
+// but a challenge page's checkbox (b2); a solver that is down or out of balance is reported, and the
+// page stays untouched.
 //
 // Mode "auto" (browsers/auto.ts; config.egress names the browser's egress at start): each top
 // document also gets a verdict (VERDICT) once it settles. A page the site blocked (a 403 or 429, an
@@ -67,20 +75,30 @@ const DETECT = `(() => {
   const filled = (sel) => all(sel).some((e) => (e.value || '').length > 20);
   const scripts = Array.from(document.scripts);
   const href = location.href, ua = navigator.userAgent;
-  // Cloudflare's challenge page ("Just a moment..."), never the bot-management script on a normal page.
-  if (/^(just a moment|un instant|einen moment|attention required|un momento|один момент)/i.test(document.title)
-    && document.querySelector('#challenge-form, #challenge-stage, #challenge-error-text, script[src*="/cdn-cgi/challenge-platform/"]:not([src*="/scripts/jsd/"])')) {
-    add({ type: 'cloudflare_challenge', url: href, user_agent: ua, solved: false });
-  }
+  // Cloudflare's challenge page ("Just a moment..."), never the bot-management script on a normal page
+  // (/cdn-cgi/challenge-platform/scripts/jsd/). By its title (six languages) with its form or its
+  // platform script; or, in any language and either layout (the 2025 page has no #challenge-form),
+  // by the page's own challenge config (window._cf_chl_opt, an inline script) beside the platform's
+  // script, on the status Cloudflare answers the page with: the in-page side of its documented
+  // cf-mitigated: challenge header (403; 429 and 503 on older pages).
+  const nav = performance.getEntriesByType('navigation')[0];
+  const status = nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : 0;
+  const cfPlatform = document.querySelector('script[src*="/cdn-cgi/challenge-platform/"]:not([src*="/scripts/jsd/"])');
+  const cfOpt = scripts.some((s) => !s.src && /\\b_cf_chl_opt\\s*=/.test(s.textContent || ''));
+  const cfChallenge = !!((/^(just a moment|un instant|einen moment|attention required|un momento|один момент)/i.test(document.title)
+    && (cfPlatform || document.querySelector('#challenge-form, #challenge-stage, #challenge-error-text')))
+    || (cfOpt && cfPlatform && [0, 403, 429, 503].includes(status)));
+  if (cfChallenge) add({ type: 'cloudflare_challenge', url: href, user_agent: ua, solved: false });
   // Turnstile: the widget's markup, or its frame (the sitekey is in the frame's path).
   const tsSolved = filled('input[name="cf-turnstile-response"], .cf-turnstile input[name="g-recaptcha-response"]');
-  for (const e of all('.cf-turnstile[data-sitekey], [data-sitekey^="0x4"]')) {
+  // The challenge page's own widget is the challenge page's: not a Turnstile of its own.
+  for (const e of cfChallenge ? [] : all('.cf-turnstile[data-sitekey], [data-sitekey^="0x4"]')) {
     add({ type: 'turnstile', url: href, sitekey: e.getAttribute('data-sitekey'), action: e.getAttribute('data-action') || undefined,
       cdata: e.getAttribute('data-cdata') || undefined, callback: e.getAttribute('data-callback') || undefined, solved: tsSolved });
   }
   for (const f of all('iframe[src*="challenges.cloudflare.com"]')) {
     const m = /\\/(0x[0-9A-Za-z_-]{16,})\\//.exec(f.src || '');
-    if (m && !/^(just a moment)/i.test(document.title)) add({ type: 'turnstile', url: href, sitekey: m[1], solved: tsSolved });
+    if (m && !cfChallenge) add({ type: 'turnstile', url: href, sitekey: m[1], solved: tsSolved });
   }
   // reCAPTCHA: v3 is the key api.js renders; an anchor frame with any other key is v2 (invisible
   // when its size says so). Enterprise when it loads from /enterprise.
@@ -149,7 +167,11 @@ const VERDICT = `(() => {
   const scripts = srcs('script[src]'), frames = srcs('iframe[src]');
   const from = (list, host, path) => list.some((x) => host.test(x.hostname) && (!path || path.test(x.pathname)));
   out.signal = (() => {
-    if (/^(just a moment|attention required|un instant|einen moment|un momento)/.test(title) && q('#challenge-form, #challenge-stage, #challenge-error-text')) { out.challenge = true; return null; }
+    // Cloudflare's challenge page, either layout (DETECT says how it is told apart).
+    const cfPlatform = from(scripts, /./, /^\\/cdn-cgi\\/challenge-platform\\/(?!scripts\\/jsd\\/)/);
+    const cfOpt = Array.from(document.scripts).some((s) => !s.src && /\\b_cf_chl_opt\\s*=/.test(s.textContent || ''));
+    if ((/^(just a moment|attention required|un instant|einen moment|un momento)/.test(title) && (cfPlatform || q('#challenge-form, #challenge-stage, #challenge-error-text')))
+      || (cfOpt && cfPlatform && [0, 403, 429, 503].includes(status))) { out.challenge = true; return null; }
     if (title === 'reddit - prove your humanity') { out.challenge = true; return null; }
     // Each block needs the bot manager's response (the status, or the URL it answers on) and its own
     // script or frame together: an element id alone (a docs heading "PX Captcha" gets id="px-captcha")
@@ -431,6 +453,132 @@ async function stillOpen(c, sessionId, cap) {
   return !!same && !same.solved;
 }
 
+// ── the click rung: Cloudflare's challenge page asks for a click on its own checkbox ──
+
+/** Whether the top document is not a challenge page, as read now: true or false from a read that worked, null
+ *  when the read failed (a document between two states, a frame going away: neither gone nor there). */
+async function challengeGoneNow(c, sessionId) {
+  try {
+    const tree = await c.send('Page.getFrameTree', {}, sessionId);
+    const w = await c.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: WORLD, grantUniveralAccess: false }, sessionId);
+    const r = await c.send('Runtime.evaluate', { expression: DETECT, contextId: w.executionContextId, returnByValue: true, silent: true }, sessionId);
+    const found = r && r.result && r.result.value;
+    return Array.isArray(found) ? !found.some((x) => x.type === 'cloudflare_challenge') : null;
+  } catch { return null; }
+}
+/** A challenge page gone for good: two reads that worked, GONE_GAP_MS apart, both without it (a challenge that
+ *  loads itself again, or a read that failed while it changed, is not a pass). */
+const GONE_GAP_MS = 1000;
+async function challengeGone(c, sessionId) {
+  if (await challengeGoneNow(c, sessionId) !== true) return false;
+  await sleep(GONE_GAP_MS);
+  return await challengeGoneNow(c, sessionId) === true;
+}
+
+/** The frame Cloudflare's challenge page shows its checkbox in (captcha-solver.cjs FRAME). */
+const CF_FRAME = /^https:\/\/challenges\.cloudflare\.com\/cdn-cgi\/challenge-platform\//;
+/** From the challenge's detection: the checkbox is clicked no sooner (a person reads the page first), and
+ *  looked for no longer (Glassdoor's showed 10 to 25 s in, Dev 2026-12-06). */
+const CLICK_AFTER_MS = 2500;
+const CLICK_WINDOW_MS = 45_000;
+/** Clicks on one challenge page, and the time each gives the page to go before the next. */
+const CLICKS_PER_PAGE = 2;
+const CLICK_SETTLE_MS = 10_000;
+/** Clicks per browser, and per site, within an hour (captcha-solver.cjs CAP_HOUR, SITE_HOUR). */
+const CLICK_HOUR = 10, CLICK_SITE_HOUR = 5;
+/** While a person has the browser (a handoff, live.ts), the control plane writes this (image.ts CAPTCHA_HOLD_FILE). */
+const HOLD_FILE = '/var/lib/pt-browser-launch/captcha-hold';
+/** A headful browser's display and its socket (image.ts X_DISPLAY, X_SOCKETS): its pointer takes XTest input. */
+const X_DISPLAY = ':1', X_SOCKET = '/tmp/.X11-unix/X1';
+/** The window manager's config in force (image.ts HEADFUL_DISPLAY writes it from guest/openbox-rc.xml). */
+const WM_CONFIG = '/run/pt-browser/openbox.xml';
+/** Whether the window manager takes the display's button presses: openbox grabs the button for any mouse
+ *  binding in its Frame or Client context (both cover the browser's own window), and an XTest press then
+ *  never reaches Chromium. Dev, 2026-12-06, a headful guest: with the Focus/Raise press bindings of the
+ *  templates before this, no xdotool click reached a page (moves did); without them, every one did, trusted,
+ *  with the screen's coordinates. No config: no window manager's bindings. */
+function wmTakesPresses(file = WM_CONFIG) {
+  let x;
+  try { x = fs.readFileSync(file, 'utf8'); } catch { return false; }
+  return (x.match(/<context\s+name="(?:Frame|Client)"\s*>[\s\S]*?<\/context>/g) || []).some((c) => /<mousebind\b/.test(c));
+}
+/** A CDP press's pressure: an X11 mouse button's, as Chromium reports it (captcha-solver.cjs PRESS_FORCE). */
+const PRESS_FORCE = 0.5;
+
+/** Whether a handoff holds the clicks at time t: the file says until when (epoch ms); no file, or a time past, does not. */
+function held(t, file) {
+  let v;
+  try { v = fs.readFileSync(file, 'utf8'); } catch { return false; }
+  const until = Number(v.trim().split(/\s+/)[0]);
+  return !Number.isFinite(until) || t < until;
+}
+
+const attr = (n, k) => { const a = n.attributes || []; for (let i = 0; i < a.length; i += 2) if (a[i] === k) return a[i + 1]; return undefined; };
+const SKIP_NODES = new Set(['STYLE', 'SCRIPT', 'HEAD', 'TITLE', 'NOSCRIPT', 'TEMPLATE']);
+/** The widget's visible checkbox, from its frame's document (DOM.getDocument, shadow roots pierced), or null. */
+function checkboxOf(root) {
+  let box = null;
+  const walk = (n, hidden) => {
+    if (box || SKIP_NODES.has(n.nodeName)) return;
+    const h = hidden || /display:\s*none|visibility:\s*hidden/.test(attr(n, 'style') || '');
+    if (!h && n.nodeName === 'INPUT' && attr(n, 'type') === 'checkbox') box = n;
+    for (const c of n.children || []) walk(c, h);
+    for (const c of n.shadowRoots || []) walk(c, h);
+    if (n.contentDocument) walk(n.contentDocument, h);
+  };
+  walk(root, false);
+  return box;
+}
+
+/** A box from a box model's quad: `content` for a frame (where its document starts), `border` for the checkbox. */
+const boxOf = (m, q = 'border') => m && m[q] && { x: Math.min(m[q][0], m[q][6]), y: Math.min(m[q][1], m[q][3]), w: Math.abs(m[q][2] - m[q][0]), h: Math.abs(m[q][5] - m[q][1]) };
+/** How far a point is from a box (0 inside it). */
+const offBox = (p, b) => Math.hypot(Math.max(b.x - p.x, 0, p.x - (b.x + b.w)), Math.max(b.y - p.y, 0, p.y - (b.y + b.h)));
+
+/** A human pointer path from a to b (captcha-solver.cjs path): a bowed curve, eased in and out, a little tremor
+ *  on the way and none at the end, a Fitts-like duration, in whole pixels. Each step { x, y, dt } (CSS px, ms). */
+function path(a, b, size, rnd = Math.random) {
+  const d = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+  const ms = 220 + 110 * Math.log2(1 + d / Math.max(8, size)) + rnd() * 180;
+  const n = Math.max(10, Math.min(60, Math.round(ms / 16)));
+  const bow = (rnd() - 0.5) * 0.5 * Math.min(d, 400);
+  const c = { x: (a.x + b.x) / 2 - ((b.y - a.y) / d) * bow, y: (a.y + b.y) / 2 + ((b.x - a.x) / d) * bow };
+  const out = [];
+  let px = Math.round(a.x), py = Math.round(a.y);
+  for (let i = 1; i <= n; i++) {
+    const s = i / n, t = s < 0.5 ? 2 * s * s : 1 - (2 - 2 * s) ** 2 / 2;
+    const jx = i < n ? (rnd() - 0.5) * 1.4 : 0, jy = i < n ? (rnd() - 0.5) * 1.4 : 0;
+    const x = Math.round((1 - t) ** 2 * a.x + 2 * (1 - t) * t * c.x + t * t * b.x + jx);
+    const y = Math.round((1 - t) ** 2 * a.y + 2 * (1 - t) * t * c.y + t * t * b.y + jy);
+    if (x === px && y === py) { if (out.length) out[out.length - 1].dt += ms / n; continue; }
+    out.push({ x, y, dt: ms / n });
+    px = x; py = y;
+  }
+  return out;
+}
+
+/** Where the display's pointer starts its approach: a point of the page's own document (never the frame, whose
+ *  moves the page does not see), below and right of the frame as a pointer from the page's middle would be. */
+function startPoint(to, fb, vp, rnd = Math.random) {
+  const clamp = (v, hi) => Math.max(5, Math.min(hi - 5, Math.round(v)));
+  const p = { x: clamp(to.x + 60 + rnd() * 300, vp.clientWidth), y: clamp(fb.y + fb.h + 40 + rnd() * 200, vp.clientHeight) };
+  return offBox(p, fb) >= 20 ? p : { x: p.x, y: clamp(fb.y - 40 - rnd() * 100, vp.clientHeight) };
+}
+
+/** xdotool's arguments for a path on the screen: each step a move to a whole pixel, then its time. */
+const xdoPath = (steps) => steps.flatMap((s) => ['mousemove', String(Math.round(s.x)), String(Math.round(s.y)), 'sleep', (s.dt / 1000).toFixed(3)]);
+/** One xdotool command line (chained commands) on `display`: XTest input, as the display's mouse gives. */
+function xdo(display, args, timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    execFile('xdotool', args, { env: { ...process.env, DISPLAY: display }, timeout: timeoutMs }, (e, out) => (e ? reject(e) : resolve(String(out || ''))));
+  });
+}
+/** Run in an isolated world of the top document: the last trusted pointer move it got, { n, x, y } (client px). The
+ *  listener is the isolated world's: the page's scripts never see it. */
+const TRACK = `(() => { if (!window.__ptPtr) { const p = window.__ptPtr = { n: 0, x: -1, y: -1 };
+  addEventListener('mousemove', (e) => { if (e.isTrusted) { p.x = e.clientX; p.y = e.clientY; p.n++; } }, true); }
+  return JSON.stringify(window.__ptPtr); })()`;
+
 const DEFAULT_WAIT = { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 1500, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 };
 /** Types whose solve is a cookie bound to the exit: a page that comes back after one rejected it. */
 const CLEARANCE = new Set(['cloudflare_challenge', 'aws_waf']);
@@ -471,8 +619,15 @@ const RESET_EVERY_MS = 15_000;
  * the guest, the harness's in tests). `once`: one pass over the pages, the result returned.
  */
 class Agent {
-  constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets }) {
+  constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
+    click = false, display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
+    // `click`: the click rung on Cloudflare's challenge page (the control plane's captcha.click); `display`: the
+    // headful browser's X display, whose pointer it clicks with (null: Chromium input). `challengeFrame`: the
+    // checkbox's frame URL (tests serve their own); `holdFile`: a handoff's hold.
+    Object.assign(this, { click: !!click, display, holdFile, challengeFrame, wmConfig, rnd });
+    this.clicks = []; // { t, site }: the clicks of the last hour
+    this.pointer = new Map(); // page session → where its CDP pointer is
     // `solving`: CAPTCHAs are worked on by this agent (captcha auto, or a manual pass).
     // `egress`: mode "auto"'s egress now ('direct' | 'residential'), null when the browser's egress is
     // fixed; then reportBlock(body) → the control plane's answer, reportWorked(body), resetSockets().
@@ -520,7 +675,8 @@ class Agent {
       const t = p.targetInfo || {};
       if (t.type !== 'page' && t.type !== 'iframe') return;
       // `done`: the CAPTCHAs worked on in this document; a navigation (a reload included) starts afresh.
-      const s = { targetId: t.targetId, type: t.type, url: t.url, navAt: Date.now(), nav: 0, done: new Set(), timer: 0, judged: -1 };
+      // `parent`: the session whose auto-attach brought it (an out-of-process frame's page).
+      const s = { targetId: t.targetId, type: t.type, url: t.url, parent: m.sessionId || null, navAt: Date.now(), nav: 0, done: new Set(), timer: 0, judged: -1 };
       this.targets.set(p.sessionId, s);
       const q = (method, params) => this.c.send(method, params, p.sessionId).catch(() => null);
       // Page events on this session only (a client's sessions do not see them), and this target's
@@ -719,23 +875,225 @@ class Agent {
     return r;
   }
 
+  /** The challenge frame under a page target (an out-of-process frame on Cloudflare's challenge platform) with
+   *  its checkbox showing: { session, targetId, checkbox } (the checkbox's backend node), or null. */
+  async challengeBox(sessionId) {
+    for (const [fs, f] of this.targets) {
+      if (f.type !== 'iframe' || f.parent !== sessionId) continue;
+      if (!await this.challengeFrameNow(f.targetId)) continue;
+      const doc = await this.c.send('DOM.getDocument', { depth: -1, pierce: true }, fs).catch(() => null);
+      const box = doc && doc.root ? checkboxOf(doc.root) : null;
+      await this.c.send('DOM.disable', {}, fs).catch(() => {});
+      if (box) return { session: fs, targetId: f.targetId, checkbox: box.backendNodeId };
+    }
+    return null;
+  }
+
+  /** Whether a frame is on Cloudflare's challenge platform now (its URL read now, not at its attach). */
+  async challengeFrameNow(targetId) {
+    const info = await this.c.send('Target.getTargetInfo', { targetId }).catch(() => null);
+    return !!info && this.challengeFrame.test((info.targetInfo && info.targetInfo.url) || '');
+  }
+
+  /** A click's slot within the hour's budget (the browser's, the site's), taken now; null when there is none. */
+  takeClick(site) {
+    const now = Date.now();
+    this.clicks = this.clicks.filter((c) => now - c.t < 3_600_000);
+    if (this.clicks.length >= CLICK_HOUR || this.clicks.filter((c) => c.site === site).length >= CLICK_SITE_HOUR) return null;
+    const slot = { t: now, site };
+    this.clicks.push(slot);
+    return slot;
+  }
+
+  /**
+   * The click rung (b2) on one challenge page: its checkbox clicked once it shows (CLICK_AFTER_MS after the
+   * detection at t0 at the soonest), at most CLICKS_PER_PAGE times CLICK_SETTLE_MS apart, while the hour's budget
+   * allows and no person has the browser, until the page goes ({ passed: true }) or CLICK_WINDOW_MS from t0 (and
+   * the last click's settle) ends it. { passed, clicks }.
+   */
+  async clickRung(sessionId, cap, t0) {
+    const site = siteOf(cap.url);
+    let clicks = 0, last = 0;
+    for (;;) {
+      if (this.stopped || !this.targets.has(sessionId)) return { passed: false, clicks };
+      if (await challengeGone(this.c, sessionId)) return { passed: true, clicks };
+      const now = Date.now();
+      if (last && now - last < CLICK_SETTLE_MS) { await sleep(1000); continue; }
+      if (clicks >= CLICKS_PER_PAGE || now - t0 >= CLICK_WINDOW_MS) {
+        this.log(`captcha click on ${hostOf(cap.url)}: still challenged after ${clicks} click(s)${clicks ? '' : ' (no checkbox showed)'}`);
+        return { passed: false, clicks };
+      }
+      const box = now - t0 >= CLICK_AFTER_MS && !held(now, this.holdFile) ? await this.challengeBox(sessionId) : null;
+      if (!box) { await sleep(1000); continue; }
+      const slot = this.takeClick(site);
+      if (!slot) { this.log(`captcha click on ${hostOf(cap.url)}: the hour's clicks are used up`); return { passed: false, clicks }; }
+      // One press at a time in the whole browser: one pointer, whatever tabs and windows are challenged.
+      const r = await this.oneAtATime(() => this.press(sessionId, box).catch((e) => ({ ok: false, why: e.message })));
+      this.log(`captcha click on ${hostOf(cap.url)}: ${r.ok ? `clicked (${r.via})` : `none (${r.why})`}`);
+      if (!r.ok) {
+        this.clicks = this.clicks.filter((c) => c !== slot);
+        if (r.stop) return { passed: false, clicks };
+        await sleep(1000);
+        continue;
+      }
+      clicks++;
+      last = Date.now();
+    }
+  }
+
+  /** Runs fn once no other press of this browser is under way. */
+  oneAtATime(fn) {
+    const run = (this.pressing || Promise.resolve()).then(fn, fn);
+    this.pressing = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /** One click on the checkbox: with the display's own pointer where there is one (headful), else with Chromium's
+   *  input. { ok, via } or { ok: false, why, stop } (stop: no more tries on this page). */
+  async press(sessionId, box) {
+    const c = this.c;
+    try {
+      const owner = await c.send('DOM.getFrameOwner', { frameId: box.targetId }, sessionId);
+      await c.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.backendNodeId }, sessionId).catch(() => {});
+      const fb = boxOf(((await c.send('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }, sessionId)) || {}).model, 'content');
+      const cb = boxOf(((await c.send('DOM.getBoxModel', { backendNodeId: box.checkbox }, box.session)) || {}).model);
+      if (!fb || !cb || cb.w < 4) return { ok: false, why: 'no box' };
+      // One whole pixel inside the checkbox: the point of the hit test and the press alike.
+      const to = { x: Math.round(fb.x + cb.x + cb.w * (0.3 + this.rnd() * 0.4)), y: Math.round(fb.y + cb.y + cb.h * (0.3 + this.rnd() * 0.4)) };
+      const tree = await c.send('Page.getFrameTree', {}, sessionId);
+      const world = (await c.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: WORLD, grantUniveralAccess: false }, sessionId)).executionContextId;
+      const ev = async (expression) => {
+        const r = await c.send('Runtime.evaluate', { expression, contextId: world, returnByValue: true, silent: true }, sessionId);
+        return r && r.result ? r.result.value : undefined;
+      };
+      // A tab in the background takes no input.
+      if (await ev('document.visibilityState') !== 'visible') return { ok: false, why: 'the tab is not in front' };
+      const at = { sessionId, box, owner, fb, cb, to, ev };
+      if (this.display && await this.hasX()) {
+        const r = await this.pressX(at).catch((e) => ({ ok: false, why: `display input: ${e.message}` }));
+        if (r.ok || r.stop) return r;
+        this.log(`captcha click: ${r.why}; Chromium input instead`);
+      }
+      return await this.pressCdp(at);
+    } finally {
+      await c.send('DOM.disable', {}, box.session).catch(() => {});
+      await c.send('DOM.disable', {}, sessionId).catch(() => {});
+    }
+  }
+
+  /** Whether the display's pointer can click (asked once): xdotool reaches the display, and the window manager
+   *  does not take its presses (a template from before the click rung: Chromium input then). */
+  async hasX() {
+    if (this.xOk === undefined) {
+      if (wmTakesPresses(this.wmConfig)) {
+        this.xOk = false;
+        this.log('captcha click: the window manager takes the display\'s presses; Chromium input instead');
+      } else this.xOk = await xdo(this.display, ['getmouselocation'], 5000).then(() => true, () => false);
+    }
+    return this.xOk;
+  }
+
+  /** Just before a press: why not, or null. The point must be the frame's (nothing drawn over it), twice a frame
+   *  apart (captcha-solver.cjs), the frame still Cloudflare's, and no person holding the browser. */
+  async blocked({ sessionId, to, owner, box }) {
+    const hits = async () => {
+      const v = ((await this.c.send('Page.getLayoutMetrics', {}, sessionId)) || {}).cssLayoutViewport;
+      if (!v) return false;
+      const hit = await this.c.send('DOM.getNodeForLocation', { x: Math.round(to.x + v.pageX), y: Math.round(to.y + v.pageY), includeUserAgentShadowDOM: true, ignorePointerEventsNone: false }, sessionId).catch(() => null);
+      return !!hit && hit.backendNodeId === owner.backendNodeId;
+    };
+    if (!await hits()) return 'covered';
+    await sleep(17);
+    if (!await hits()) return 'covered';
+    if (!await this.challengeFrameNow(box.targetId)) return 'the frame left the challenge platform';
+    if (held(Date.now(), this.holdFile)) return 'a person has the browser';
+    return null;
+  }
+
+  /**
+   * The click with the display's own pointer (X11 XTest, as a mouse gives): what reaches the page is input from
+   * the window system, screen coordinates and all. Where the viewport sits on the screen is first taken from the
+   * window's bounds (the page fills the window's width, below its toolbars), then corrected by where the page's
+   * own document saw the pointer land, and checked once more; the approach is a human path, and the page must have
+   * seen it up to the frame's edge (no other window over the browser's there). Anything off: not pressed here.
+   */
+  async pressX(at) {
+    const { sessionId, fb, cb, to, ev } = at;
+    const c = this.c, t = this.targets.get(sessionId);
+    const win = await c.send('Browser.getWindowForTarget', { targetId: t.targetId }).catch(() => null);
+    const vp = ((await c.send('Page.getLayoutMetrics', {}, sessionId)) || {}).cssVisualViewport;
+    if (!win || !win.bounds || !vp) return { ok: false, why: 'no window bounds' };
+    let o = { x: win.bounds.left, y: win.bounds.top + Math.max(0, win.bounds.height - vp.clientHeight) };
+    const seen = async () => JSON.parse(await ev(TRACK) || '{"n":0}');
+    const moveTo = async (p) => { await xdo(this.display, ['mousemove', String(o.x + p.x), String(o.y + p.y)]); await sleep(80); return seen(); };
+    const before = await seen();
+    const start = startPoint(to, fb, vp, this.rnd);
+    let s = await moveTo(start);
+    if (s.n === before.n) { start.x += 2; start.y += 1; s = await moveTo(start); }
+    if (s.n === before.n) return { ok: false, why: 'the page saw no pointer move' };
+    o = { x: o.x + start.x - s.x, y: o.y + start.y - s.y };
+    const check = { x: start.x - 3, y: start.y + 2 };
+    s = await moveTo(check);
+    if (Math.abs(s.x - check.x) > 1 || Math.abs(s.y - check.y) > 1) return { ok: false, why: `the pointer landed at ${s.x},${s.y}, not ${check.x},${check.y}` };
+    await xdo(this.display, xdoPath(path(check, to, cb.w, this.rnd).map((p) => ({ x: o.x + p.x, y: o.y + p.y, dt: p.dt }))), 30_000);
+    s = await seen();
+    if (offBox(s, fb) > 40) return { ok: false, why: `the page saw the pointer last at ${s.x},${s.y}, away from the frame` };
+    await sleep(90 + this.rnd() * 220);
+    const why = await this.blocked(at);
+    if (why) return { ok: false, why, stop: true };
+    await xdo(this.display, ['mousedown', '1', 'sleep', (0.06 + this.rnd() * 0.07).toFixed(3), 'mouseup', '1']);
+    return { ok: true, via: 'display' };
+  }
+
+  /** The click with Chromium's input (headless, or no display): the moves along a human path to the page, then the
+   *  press and the release to the widget's own frame at the point in it, with an X11 button's pressure
+   *  (captcha-solver.cjs, which measured those events equal to the ones a press routed from the page gives). */
+  async pressCdp(at) {
+    const { sessionId, box, fb, cb, to } = at;
+    const c = this.c;
+    const vp = ((await c.send('Page.getLayoutMetrics', {}, sessionId)) || {}).cssVisualViewport || { clientWidth: 1280, clientHeight: 720 };
+    const from = this.pointer.get(sessionId) || { x: Math.round(Math.min(vp.clientWidth - 5, to.x + 120 + this.rnd() * 400)), y: Math.round(Math.min(vp.clientHeight - 5, to.y + 60 + this.rnd() * 250)) };
+    for (const p of path(from, to, cb.w, this.rnd)) {
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: 0 }, sessionId);
+      this.pointer.set(sessionId, { x: p.x, y: p.y });
+      await sleep(p.dt);
+    }
+    await sleep(90 + this.rnd() * 220);
+    const why = await this.blocked(at);
+    if (why) return { ok: false, why, stop: true };
+    const local = { x: to.x - fb.x, y: to.y - fb.y };
+    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: local.x, y: local.y, button: 'left', buttons: 1, clickCount: 1, force: PRESS_FORCE }, box.session);
+    await sleep(60 + this.rnd() * 70);
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: local.x, y: local.y, button: 'left', buttons: 0, clickCount: 1 }, box.session);
+    return { ok: true, via: 'chromium input' };
+  }
+
   /** The ladder for one CAPTCHA. Returns { type, outcome, rung, ms, ... }. */
   async work(sessionId, cap, key, opts) {
     const t0 = Date.now(), site = siteOf(cap.url);
     const nav = (this.targets.get(sessionId) || {}).nav;
     const view = { type: cap.type, url: cap.url, sitekey: cap.sitekey, ...(cap.version ? { version: cap.version } : {}) };
     this.report({ event: 'captcha.detected', ...view });
-    // (b) the pass the identity may earn by itself, given its time.
+    const passed = (clicks) => {
+      this.markDone(sessionId, key, nav);
+      this.hard.delete(site);
+      const r = { ...view, outcome: 'passed', rung: clicks ? 'click' : 'wait', ms: Date.now() - t0, ...(clicks ? { clicks } : {}) };
+      this.report({ event: 'captcha.solved', method: 'waited', ...r });
+      return r;
+    };
+    // (b2) is on: a challenge page that shows its checkbox (Cloudflare's interactive challenge waits for a click).
+    const clicking = !opts.manual && this.click && cap.type === 'cloudflare_challenge';
+    // (b) the pass the identity may earn by itself, given its time; a checkbox shown cuts it short.
     const waitMs = opts.manual ? 0 : this.wait[cap.type] ?? 0;
     for (const end = t0 + waitMs; Date.now() < end;) {
       await sleep(Math.min(1000, Math.max(0, end - Date.now())));
-      if (!await stillOpen(this.c, sessionId, cap)) {
-        this.markDone(sessionId, key, nav);
-        this.hard.delete(site);
-        const r = { ...view, outcome: 'passed', rung: 'wait', ms: Date.now() - t0 };
-        this.report({ event: 'captcha.solved', method: 'waited', ...r });
-        return r;
-      }
+      if (clicking ? await challengeGone(this.c, sessionId) : !await stillOpen(this.c, sessionId, cap)) return passed(0);
+      if (clicking && Date.now() - t0 >= CLICK_AFTER_MS && await this.challengeBox(sessionId)) break;
+    }
+    // (b2) the page's own checkbox, clicked as a person clicks it: free, as the wait is.
+    if (clicking) {
+      const k = await this.clickRung(sessionId, cap, t0);
+      if (k.passed) return passed(k.clicks);
     }
     // Left alone after it kept rejecting the browser.
     const until = this.held.get(site);
@@ -937,7 +1295,9 @@ async function main(argv) {
     // The reset only where the control plane said so (the guest's config): it ends every web
     // connection of the machine it runs on.
     solving: once || cfg.mode === 'auto', egress, reportBlock: (b) => cp.egress(b), reportWorked: (b) => cp.worked(b), reportClean: (b) => cp.clean(b),
-    readEgress: () => cp.state(), resetSockets: cfg.reset_sockets === true ? resetChromiumSockets : null });
+    readEgress: () => cp.state(), resetSockets: cfg.reset_sockets === true ? resetChromiumSockets : null,
+    // The click rung where the control plane turned it on; a headful browser's display, when its socket is there.
+    click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null });
   await agent.start();
   if (!once && egress) setInterval(() => { agent.checkEgress().catch((e) => log('auto: egress check:', e.message)); }, STATE_EVERY_MS);
   if (once) {
@@ -947,10 +1307,12 @@ async function main(argv) {
     process.exit(0);
   }
   log(startLine(cfg, egress));
+  if (agent.click) log(`clicking challenge pages with ${agent.display ? 'the display\'s pointer' : 'Chromium input'}`);
   await new Promise((r) => { const t = setInterval(() => { if (agent.closed) { clearInterval(t); r(); } }, 1000); });
   log('the CDP connection closed; exiting (the supervisor starts it again)');
   process.exit(0);
 }
 
-module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, startLine, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
+module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, startLine, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
+  CF_FRAME, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });
