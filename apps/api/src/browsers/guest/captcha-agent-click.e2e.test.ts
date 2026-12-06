@@ -66,7 +66,16 @@ const site = Bun.serve({
     const u = new URL(req.url);
     const html = (b: string, status = 200) => new Response(b, { status, headers: { 'content-type': 'text/html' } });
     // ?after=<ms>: the checkbox shows that long after the frame loads (1.5 s otherwise).
-    if (u.pathname === '/frame') return html(FRAME.replace('}, 1500);', `}, ${Number(u.searchParams.get('after')) || 1500});`));
+    if (u.pathname === '/frame' || u.pathname.startsWith('/frame/')) return html(FRAME.replace('}, 1500);', `}, ${Number(u.searchParams.get('after')) || 1500});`));
+    if (u.pathname === '/explicit') {
+      // turnstile.render's shape: the widget's frame (its URL names the sitekey) in a closed shadow root, the response
+      // field in the page. A pass (the click) fills it and runs the callback; a token put in the field changes it.
+      return html(`<!doctype html><title>Checkout</title><body><form><input name="card"><div id="w"></div><input type="hidden" name="cf-turnstile-response"></form><script>
+        const root = document.getElementById('w').attachShadow({ mode: 'closed' }); const f = document.createElement('iframe');
+        f.src = 'http://localhost:${site.port}/frame/turnstile/f/av0/rch/abc12/0x4AAAAAAAexplicitWidget00/auto/fbE/new/normal'; f.style = 'width:300px;height:65px;border:0'; root.appendChild(f);
+        const field = document.querySelector('[name=cf-turnstile-response]'); field.addEventListener('change', () => { if (field.value.length > 20) document.title = 'explicit filled'; });
+        addEventListener('message', (e) => { if (e.data.cleared) { field.value = 'EXPLICIT-CLICK-TOKEN-0123456789'; document.title = 'explicit passed'; } });</script></body>`);
+    }
     if (u.pathname.startsWith('/cdn-cgi/challenge-platform/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
     if (u.pathname === '/widget') {
       // A Turnstile widget in a sign-in form: its frame (Cloudflare's, here this site's other origin) shows its checkbox.
@@ -110,11 +119,16 @@ async function launch(display?: string): Promise<string> {
 }
 
 /** The agent as main() builds it (auto, solving), with a solver that answers as for a managed exit. */
-async function agentOn(ws: string, o: { click: boolean; display?: string; holdFile?: string; wait?: Record<string, number> }) {
+async function agentOn(ws: string, o: { click: boolean; display?: string; holdFile?: string; wait?: Record<string, number>; token?: boolean }) {
   const seen = { solves: [] as any[], events: [] as any[], log: [] as string[] };
   const a = new Agent({
     url: ws, auto: true, wait: o.wait ?? { cloudflare_challenge: 3000 },
-    solve: async (ch: any) => { seen.solves.push({ ...ch, at: Date.now() }); return { error: 'bound to the browser\'s IP', code: 'needs_own_exit' }; },
+    solve: async (ch: any) => {
+      seen.solves.push({ ...ch, at: Date.now() });
+      // token: a Turnstile solve answers a token, as the solver does; anything else is refused as for a managed exit.
+      if (o.token && ch.type === 'turnstile') return { id: 'cap_TEST', solution: { token: 'SOLVED-TURNSTILE-TOKEN-0123456789' } };
+      return { error: 'bound to the browser\'s IP', code: 'needs_own_exit' };
+    },
     moveExit: async () => ({ moved: false, code: 'exit_move_off' }),
     report: (e: any) => seen.events.push({ ...e, at: Date.now() }), log: (...m: unknown[]) => seen.log.push(m.join(' ')),
     click: o.click, display: o.display ?? null, holdFile: o.holdFile ?? join(tmpdir(), `pt-no-hold-${process.pid}`),
@@ -255,6 +269,31 @@ suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with 
       await visit(c, '/widget?late', 'never', 6000);
       expect(seen.solves.map((x) => x.type), JSON.stringify({ log: seen.log, events: seen.events })).toEqual(['turnstile']);
       expect(seen.log.some((l) => /captcha click/.test(l))).toBe(false);
+    } finally { c.close(); }
+  }, 60_000);
+
+  test('a Turnstile widget rendered into a closed shadow root (turnstile.render) is found by its frame: clicked and passed free', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: true, wait: { turnstile: 6000 } });
+      const v = await visit(c, '/explicit', 'explicit passed', 15_000);
+      expect(v.title, JSON.stringify({ log: seen.log, events: seen.events })).toBe('explicit passed');
+      expect(seen.events.find((e) => e.event === 'captcha.detected')).toMatchObject({ type: 'turnstile', sitekey: '0x4AAAAAAAexplicitWidget00' });
+      expect(seen.solves).toEqual([]);
+      expect(await passEvent(seen)).toMatchObject({ type: 'turnstile', rung: 'click', clicks: 1 });
+    } finally { c.close(); }
+  }, 60_000);
+
+  test('the same widget with the click off: solved, and the token put into the page\'s response field', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: false, token: true, wait: { turnstile: 1000 } });
+      const v = await visit(c, '/explicit', 'explicit filled', 15_000);
+      expect(v.title, JSON.stringify({ log: seen.log, events: seen.events })).toBe('explicit filled');
+      expect(seen.solves).toMatchObject([{ type: 'turnstile', sitekey: '0x4AAAAAAAexplicitWidget00' }]);
+      expect(seen.solves[0].via).toBeUndefined();
     } finally { c.close(); }
   }, 60_000);
 
