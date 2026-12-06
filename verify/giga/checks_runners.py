@@ -555,6 +555,41 @@ def runners_apt_proxy_settings(ctx):
     ctx.metric("runners_caches_apt_proxy_field", True)
 
 
+# The shell scripts the runner image ships (recipe.ts script()), under a root ($R: "" in the VM).
+SHIPPED_SCRIPTS = ("/opt/ci/run-job.sh", "/opt/ci/run-job.sticky.sh", "/opt/ci/run-job.archive.sh",
+                   "/opt/ci/run-job.git.sh", "/opt/ci/run-job.actions.sh", "/opt/ci/run-job.eslint.sh", "/opt/ci/bake-actions.sh",
+                   "/opt/ci/bin/wait-warm-images", "/opt/platinum/tests/upload.sh",
+                   "/opt/platinum/tests/job-completed.sh", "/home/runner/.docker/cli-plugins/docker-buildx")
+# Whole-line comments after line 1 left in all of them: here-document bodies only (20 at #4039; 564 before).
+SHIPPED_COMMENT_MAX = 60
+SCRIPTS_PROBE = (
+    "c=0; for f in " + " ".join(SHIPPED_SCRIPTS) + "; do bash -n \"$R$f\" || { echo \"parse: $f\"; exit 3; }; "
+    "n=$(tail -n +2 \"$R$f\" | grep -c '^[[:space:]]*#'); c=$((c+n)); done; "
+    "head -1 \"$R/opt/ci/run-job.sh\" | grep -q '^#!' || { echo 'no shebang'; exit 4; }; echo \"comments=$c\""
+)
+
+
+@check("runners.image_scripts_stripped", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_image_scripts_stripped(ctx):
+    """The runner image this commit's recipe builds (runner_image_2404.json, built here if missing) ships
+    its shell scripts without their comments (recipe.ts script(), bundle.ts stripShellComments), which
+    keeps the template spec under its 100 KiB budget: every shipped script still parses (bash -n),
+    run-job.sh keeps its shebang and still refuses to start without a JIT config, and at most
+    SHIPPED_COMMENT_MAX whole-line '#' lines are left, all here-document bodies. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, rc, _ = ctx.exec(sid, "R=; " + SCRIPTS_PROBE, check_rc=False, timeout_ms=60000)
+    m = re.search(r"comments=(\d+)", out)
+    if rc != 0 or not m:
+        raise Fail(f"{name}: a shipped script does not parse or lost its shebang (rc {rc}): {out[-300:]!r}")
+    if int(m.group(1)) > SHIPPED_COMMENT_MAX:
+        raise Fail(f"{name}: the shipped scripts still carry {m.group(1)} comment lines, want at most {SHIPPED_COMMENT_MAX}")
+    out, rc, _ = ctx.exec(sid, "/opt/ci/run-job.sh </dev/null 2>&1", check_rc=False)
+    if rc != 2 or "no JIT config" not in out:
+        raise Fail(f"stripped run-job.sh without a JIT config exited {rc}: {out[:200]!r}, want 2 and a refusal")
+    ctx.metric("runner_shipped_comment_lines", int(m.group(1)))
+
+
 # run-job.sh's runner cache probe, alone, as root in the VM: CI_RUNNER_CACHE from the environment.
 CACHE_PROBE = (
     cache_code() + "cd \"$(mktemp -d)\" && "
