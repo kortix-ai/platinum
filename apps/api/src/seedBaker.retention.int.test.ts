@@ -89,3 +89,50 @@ dbTest('the pinned current browser templates stay warm however long they sit idl
     __setCurrentBrowserTemplatesForTest(null);
   }
 });
+
+dbTest('a live browser template past browsers.live_image_max_age_hours is warmed nowhere, whatever paused browsers it has; within it, it is', async () => {
+  const { K, __setConfigValueForTest } = await import('./config');
+  const live = async (hours: number) => {
+    const id = await makeTemplate(pg);
+    templates.push(id);
+    await pg`UPDATE templates SET org_id = NULL, capture = 'stateful', name = ${`live-browser-us-en-bare-zztest-${id.slice(-8).toLowerCase()}`},
+      created_at = now() - make_interval(hours => ${hours}) WHERE id = ${id}`;
+    // A paused browser on it (a stopped sandbox pins its template), as an old live template has.
+    sandboxes.push(await makeSandbox(pg, { orgId, templateId: id }, { state: 'stopped' }));
+    return id;
+  };
+  __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS, 24);
+  try {
+    await wanted(await live(30), false);
+    await wanted(await live(2), true);
+    // A regular template with the same paused sandbox stays warm, as before.
+    const regular = await template(30);
+    sandboxes.push(await makeSandbox(pg, { orgId, templateId: regular }, { state: 'stopped' }));
+    await wanted(regular, true);
+  } finally { __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS, undefined); }
+});
+
+dbTest('a fractional browsers.live_image_max_age_hours stored by hand never fails the warm set of every stateful template', async () => {
+  const { K, loadConfig } = await import('./config');
+  // What a write before the integer rule, or a hand edit, leaves: the query took it untyped and cast
+  // "1.5" to int, which failed refreshStatefulTemplates for every template, the flag off or not.
+  await pg`INSERT INTO app_config (key, value) VALUES (${K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS}, ${pg.json(1.5)})
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  try {
+    await loadConfig();
+    await wanted(await template(0), true);
+    await wanted(await template(8), false);
+  } finally {
+    await pg`DELETE FROM app_config WHERE key = ${K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS}`;
+    await loadConfig();
+  }
+});
+
+dbTest('an org\'s own template named live-browser-... is an ordinary template: a paused sandbox keeps it warm, whatever its age', async () => {
+  const id = await makeTemplate(pg);
+  templates.push(id);
+  await pg`UPDATE templates SET org_id = ${orgId}, capture = 'stateful', name = ${`live-browser-org-own-${id.slice(-8).toLowerCase()}`},
+    created_at = now() - interval '30 days' WHERE id = ${id}`;
+  sandboxes.push(await makeSandbox(pg, { orgId, templateId: id }, { state: 'stopped' }));
+  await wanted(id, true);
+});

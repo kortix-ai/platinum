@@ -23,3 +23,15 @@ export function portSegment(value: unknown): string {
   }
   return String(value);
 }
+
+/** A browser file's name (one name: no slash, no leading dot, no control character, at most 255
+ *  bytes), percent-encoded into one URL segment. Refused here before any request. */
+export function fileNameSegment(value: string): string {
+  const name = String(value ?? '');
+  // eslint-disable-next-line no-control-regex
+  if (!name || name.startsWith('.') || name.includes('/') || /[\x00-\x1f\x7f]/.test(name) || new TextEncoder().encode(name).length > 255) {
+    throw new ValidationError(0, { field: 'name' },
+      'a file name is one name of at most 255 bytes, without a slash, a leading dot or a control character', 'invalid_file_name');
+  }
+  return encodeURIComponent(name);
+}

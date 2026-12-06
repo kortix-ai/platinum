@@ -35,8 +35,9 @@ import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
+import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 // Count an org's owners behind a row lock on every owner row, inside the
 // caller's transaction. Shared with better-auth's own organization routes
@@ -284,6 +285,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.
       residentialProxyEnabled: residentialProxyConfigured() && cfgBool(K.RESIDENTIAL_PROXY),
+      // The residential bytes saver for this org's managed-proxy browsers (flags.browser_proxy_saver
+      // / the org's `proxySaver` override): the same answer a create reads (browsers/service.ts).
+      browserProxySaver: browserProxySaver(auth.orgId),
+      // Its ad and tracker sub-flag (flags.browser_proxy_saver_ads / `proxySaverAds`).
+      browserProxySaverAds: browserProxySaverAds(auth.orgId),
+      // Residential targeting (residential.targeting_enabled, or the org's residentialTargeting
+      // override): the browser panel offers a state, city, ASN and the mobile pool only then, by the
+      // same rule, so it never offers what create refuses.
+      residentialTargetingEnabled: residentialProxyConfigured() && cfgBool(K.RESIDENTIAL_PROXY) && residentialTargetingEnabled(auth.orgId),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a

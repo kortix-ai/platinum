@@ -10,13 +10,15 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE } from '../browsers/image';
+import { BROWSER_TEMPLATE, HEADFUL_TEMPLATE } from '../browsers/image';
 import { ulid } from 'ulid';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
 const pg = intPg();
 const gen = new Map<string, number>();
+// Sandboxes resumed through the sandbox layer.
+const resumes: string[] = [];
 
 mock.module('../compat/core/dispatch', () => ({
   internalRequestRaw: async () => { throw new Error('unused'); },
@@ -42,6 +44,12 @@ mock.module('../compat/core/dispatch', () => ({
                  metadata = metadata || ${pg.json({ exposures: { 3000: { public: false, has_token: true, generation: gen.get(m[1]!) ?? 0 } } })} WHERE id = ${m[1]!}`;
       return { status: 200, body: {} };
     }
+    const resume = /^\/(sbx_[^/]+)\/resume$/.exec(path);
+    if (resume && method === 'POST') {
+      resumes.push(resume[1]!);
+      await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${resume[1]!}`;
+      return { status: 200, body: { id: resume[1], state: 'running' } };
+    }
     if (method === 'DELETE') {
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
@@ -49,10 +57,17 @@ mock.module('../compat/core/dispatch', () => ({
     return { status: 404, body: { error: 'not faked', code: 'not_found' } };
   },
 }));
+// Every guest command, and whether the CAPTCHA hold's guest call cannot reach the guest.
+const guestCmds: { sid: string; cmd: string[] }[] = [];
+let guestDown = false;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
-  execInvm: async () => ({ ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }),
+  execInvm: async (sid: string, cmd: string[]) => {
+    guestCmds.push({ sid, cmd });
+    if (guestDown && cmd.some((a) => a.includes('captcha-hold'))) throw new Error('host unreachable');
+    return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
+  },
   writeFile: async () => {},
   deletePath: async () => ({ ok: true }),
 }));
@@ -62,7 +77,7 @@ const { browserLiveRoute } = await import('./browserLive');
 const { liveUpgrade, cdpMessage, tagCdpSocket, _test } = await import('../browsers/liveRelay');
 const { HANDOFF_SETTLE_MS, mintLiveToken, readLiveToken } = await import('../browsers/live');
 const { flushAudit } = await import('../audit');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, loadConfig, setConfig, __setConfigValueForTest } = await import('../config');
 
 let orgA = '', orgB = '', templateId = '';
 const call = async (org: string, method: string, path: string, body?: unknown) => {
@@ -182,6 +197,78 @@ dbTest('the upgrade: a good link goes on with a preview token of ours; a raised 
   expect(await upgrade(r.body.cdp_url.replace(t, 'abc.def'))).toBeNull();
 });
 
+dbTest('the display stream: a headful browser\'s link opens it on /.pt/screen; a headless one, a preview token or a misspelling do not', async () => {
+  const screenOf = (u: string) => { const x = new URL(u); x.pathname = '/.pt/screen'; return x.toString(); };
+  // Headless: no stream, and its link's token on the stream's path is refused.
+  const plain = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'view' });
+  expect(plain.status).toBe(200);
+  expect(plain.body.screen_url).toBeNull();
+  expect(verdict(await upgrade(screenOf(plain.body.cdp_url)))).toBe('live-no-display');
+  // The same sandbox on a headful template.
+  const headful = await makeTemplate(pg);
+  await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE}, org_id = NULL WHERE id = ${headful}`;
+  const [{ template_id: was }] = await pg`SELECT template_id FROM sandboxes WHERE id = ${sandboxId}`;
+  await pg`UPDATE sandboxes SET template_id = ${headful} WHERE id = ${sandboxId}`;
+  try {
+    // flags.browser_display_stream off (the default): no stream, and the path refuses the link.
+    __setConfigValueForTest(K.BROWSER_DISPLAY_STREAM, false);
+    const off = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control' });
+    expect(off.status).toBe(200);
+    expect(off.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(off.body.cdp_url)))).toBe('live-screen-off');
+    expect(await upgrade(off.body.cdp_url)).toMatchObject({ screen: false, display: false });
+    // On for this org only (limits.org_overrides): the stream.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserDisplayStream: true } });
+    const r = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control' });
+    expect(r.status).toBe(200);
+    expect(r.body.screen_url).toBe(screenOf(r.body.cdp_url));
+    const ok = await upgrade(r.body.screen_url);
+    expect(verdict(ok)).toBe('through');
+    expect(ok).toMatchObject({ screen: true, display: true, link: { m: 'control' } });
+    expect(new URL((ok as { req: Request }).req.url).pathname).toBe('/.pt/screen');
+    // Its CDP link says the browser streams (Platinum.getLiveInfo `screen`).
+    expect(await upgrade(r.body.cdp_url)).toMatchObject({ screen: false, display: true });
+    // A drive link has no stream (live.ts screenFor): no screen_url, its token refused on the path, and its
+    // CDP link says so.
+    const drive = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'drive' });
+    expect(drive.status).toBe(200);
+    expect(drive.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(drive.body.cdp_url)))).toBe('live-screen-drive');
+    expect(await upgrade(drive.body.cdp_url)).toMatchObject({ screen: false, display: false, link: { m: 'drive' } });
+    // Nor does a control link limited to origins: the display shows every tab and the address bar, its
+    // CDP view only the tabs on its origins. Its CDP link says it has none, so its page uses the screencast.
+    const limited = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control', allowed_origins: ['https://www.linkedin.com'] });
+    expect(limited.status).toBe(200);
+    expect(limited.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(limited.body.cdp_url)))).toBe('live-screen-limited');
+    expect(await upgrade(limited.body.cdp_url)).toMatchObject({ screen: false, display: false, link: { m: 'control' } });
+    // A view link has it.
+    const view = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'view' });
+    expect(verdict(await upgrade(view.body.screen_url))).toBe('through');
+    // Another spelling of the path with a live token: refused, never sent on as a CDP path.
+    for (const p of ['/.pt/screen/', '/.PT/screen', '/x/.pt/screen']) {
+      const u = new URL(r.body.screen_url); u.pathname = p;
+      expect(verdict(await upgrade(u.toString()))).toBe('live-bad-screen-path');
+    }
+    // The browser's own CDP URL (a preview token) never opens the stream: in the query or a header.
+    const cdp = await call(orgA, 'POST', `/v1/browsers/${browserId}/cdp-url`, {});
+    expect(cdp.status).toBe(200);
+    expect(verdict(await upgrade(screenOf(cdp.body.cdp_url)))).toBe('live-screen-needs-live-link');
+    const bare = new URL(screenOf(cdp.body.cdp_url).replace(/^ws/, 'http'));
+    const token = bare.searchParams.get('t')!;
+    bare.search = '';
+    expect(verdict(await liveUpgrade(new Request(bare.toString(), { headers: { host: bare.host, upgrade: 'websocket', 'x-pt-token': token } }))))
+      .toBe('live-screen-needs-live-link');
+    // A revoked link's stream is refused like its CDP link.
+    expect((await call(orgA, 'DELETE', `/v1/browsers/${browserId}/live-url/${r.body.id}`)).status).toBe(200);
+    expect(verdict(await upgrade(r.body.screen_url))).toBe('live-revoked');
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    await pg`UPDATE sandboxes SET template_id = ${was} WHERE id = ${sandboxId}`;
+    await pg`DELETE FROM templates WHERE id = ${headful}`;
+  }
+});
+
 dbTest('revocation: one link by its id, and every link by rotating the CDP URL', async () => {
   const a = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, {});
   const b = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, {});
@@ -293,6 +380,73 @@ dbTest('handoff: complete by the API with a result, and a timeout ends one by it
   expect(JSON.stringify(rows)).not.toContain('lv1.');
 });
 
+dbTest('handoff on a solve_captchas browser: the guest holds its solver (the end and the id) before the link is out; complete and timeout clear only their own hold; a paused browser is resumed first; a guest that cannot take the hold fails the start', async () => {
+  const { CAPTCHA_HOLD_FILE, captchaHoldClearCmd, captchaHoldCmd } = await import('../browsers/image');
+  const holds = () => guestCmds.filter((g) => g.cmd.includes(CAPTCHA_HOLD_FILE));
+  const settle = () => Bun.sleep(100);
+  _test.reset();
+  try {
+    // Without solve_captchas: no guest call for it, and nothing resumed.
+    guestCmds.length = 0; resumes.length = 0;
+    expect((await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 })).status).toBe(200);
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await settle();
+    expect(holds()).toEqual([]);
+
+    await pg`UPDATE browsers SET solve_captchas = true WHERE id = ${browserId}`;
+    guestCmds.length = 0;
+    const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
+    expect(h.status).toBe(200);
+    // Written before the start answered, with the handoff's end and id; root's, moved into place.
+    expect(holds()).toEqual([{ sid: sandboxId, cmd: captchaHoldCmd(Date.parse(h.body.handoff.expires_at), h.body.handoff.id) }]);
+    expect(holds()[0].cmd[2]).toContain('chown root:root');
+    // The record says so, the read does not.
+    expect(h.body.handoff.captcha_hold).toBeUndefined();
+    expect((await call(orgA, 'GET', `/v1/browsers/${browserId}`)).body.handoff.captcha_hold).toBeUndefined();
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await settle();
+    // The clear names its handoff: the guest removes the file only while it still names that one.
+    expect(holds().at(-1)).toEqual({ sid: sandboxId, cmd: captchaHoldClearCmd(h.body.handoff.id) });
+
+    // A timeout lets go too, of its own hold only.
+    guestCmds.length = 0;
+    const t = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 30 });
+    expect(t.status).toBe(200);
+    await pg`UPDATE region_state SET value = value || ${pg.json({ expires_at: new Date(Date.now() - 1000).toISOString() })}
+             WHERE key = ${`browser.handoff.${sandboxId}`}`;
+    expect((await call(orgA, 'GET', `/v1/browsers/${browserId}`)).body.handoff.status).toBe('timeout');
+    await settle();
+    expect(holds().map((g) => g.cmd)).toEqual([captchaHoldCmd(Date.parse(t.body.handoff.expires_at), t.body.handoff.id), captchaHoldClearCmd(t.body.handoff.id)]);
+
+    // A paused browser: resumed before the start, so its guest takes the hold.
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sandboxId}`;
+    expect((await call(orgA, 'GET', `/v1/browsers/${browserId}`)).body.status).toBe('paused');
+    guestCmds.length = 0; resumes.length = 0;
+    const p = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
+    expect(p.status).toBe(200);
+    expect(resumes).toEqual([sandboxId]);
+    expect(holds().map((g) => g.cmd)).toEqual([captchaHoldCmd(Date.parse(p.body.handoff.expires_at), p.body.handoff.id)]);
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await settle();
+
+    // A guest that cannot take the hold fails the start: 503, and the handoff it began ended as failed.
+    guestDown = true;
+    const down = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
+    expect([down.status, down.body.code]).toEqual([503, 'browser_not_ready']);
+    const after = (await call(orgA, 'GET', `/v1/browsers/${browserId}`)).body.handoff;
+    expect(after.status).toBe('failed');
+    guestDown = false;
+    expect((await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 })).status).toBe(200);
+  } finally {
+    guestDown = false;
+    // A failed check above must not leave a handoff active, or the browser paused, for the next test.
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await settle();
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${sandboxId}`;
+    await pg`UPDATE browsers SET solve_captchas = false WHERE id = ${browserId}`;
+  }
+});
+
 dbTest('another process: a handoff started or ended elsewhere reaches this one by the poll, and so does a revoke', async () => {
   const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
   // This process forgets everything, as a second control-plane process would never have known, and
@@ -331,4 +485,54 @@ dbTest('another process: a handoff started or ended elsewhere reaches this one b
   await _test.pollOnce();
   await _test.tidied();
   expect(closed).toEqual([1008, 'live link revoked']);
+});
+
+dbTest('allowed_origins: a control or drive link carries its origin rules in its token, and its upgrade asks the guest for them', async () => {
+  const path = `/v1/browsers/${browserId}/live-url`;
+  const r = await call(orgA, 'POST', path, { mode: 'drive', allowed_origins: ['https://www.LinkedIn.com/', 'https://accounts.google.com'], allow_subdomains: true });
+  expect(r.status).toBe(200);
+  expect(r.body).toMatchObject({ mode: 'drive', allow_subdomains: true,
+    allowed_origins: ['https://www.linkedin.com', 'https://accounts.google.com'], origin_rules: ['https://*.linkedin.com', 'https://*.google.com'] });
+  const t = new URL(r.body.cdp_url.replace(/^ws/, 'http')).searchParams.get('t')!;
+  expect(readLiveToken(t)!.a).toEqual(['https://*.linkedin.com', 'https://*.google.com']);
+  // The upgrade sends the rules on to the guest; one the client put in its URL is replaced.
+  const up = await upgrade(`${r.body.cdp_url}&pt_origins=${encodeURIComponent('https://evil.example')}&PT_ORIGINS=x`);
+  expect(verdict(up)).toBe('through');
+  const q = new URL((up as { req: Request }).req.url).searchParams;
+  expect(q.getAll('pt_origins')).toEqual(['https://*.linkedin.com,https://*.google.com']);
+  expect(q.has('PT_ORIGINS')).toBe(false);
+  // An unlimited link asks the guest for nothing, whatever its client adds.
+  const plain = await call(orgA, 'POST', path, { mode: 'drive' });
+  expect(plain.body.allowed_origins).toBeUndefined();
+  const pu = await upgrade(`${plain.body.cdp_url}&pt_origins=${encodeURIComponent('https://evil.example')}`);
+  expect(new URL((pu as { req: Request }).req.url).searchParams.has('pt_origins')).toBe(false);
+  // The rules cannot be changed: the signature covers them.
+  const [p, body, sig] = t.split('.');
+  const wider = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body!, 'base64url').toString()), a: ['https://*.example.com'] })).toString('base64url');
+  expect(verdict(await upgrade(r.body.cdp_url.replace(t, `${p}.${wider}.${sig}`)))).toBe('live-bad-token');
+  // Exact origins without allow_subdomains; a control link takes them too.
+  const c = await call(orgA, 'POST', path, { mode: 'control', allowed_origins: ['https://www.linkedin.com'] });
+  expect(c.status).toBe(200);
+  expect(c.body).toMatchObject({ allow_subdomains: false, origin_rules: ['https://www.linkedin.com'] });
+  // Refused: a view link, allow_subdomains alone, paths, private or local hosts, a public suffix with subdomains, other schemes, too many.
+  for (const [body, why] of [
+    [{ mode: 'view', allowed_origins: ['https://a.example'] }, 'a view link cannot navigate'],
+    [{ mode: 'drive', allow_subdomains: true }, 'needs allowed_origins'],
+    [{ mode: 'drive', allowed_origins: [] }, 'allowed_origins'],
+    [{ mode: 'drive', allowed_origins: ['https://www.linkedin.com/login'] }, 'is not an origin'],
+    [{ mode: 'drive', allowed_origins: ['https://user:pw@www.linkedin.com'] }, 'carries credentials'],
+    [{ mode: 'drive', allowed_origins: ['http://localhost:3000'] }, 'not on the public web'],
+    [{ mode: 'drive', allowed_origins: ['http://10.0.0.5'] }, 'not on the public web'],
+    [{ mode: 'drive', allowed_origins: ['https://example.com:9222'] }, 'not on the public web'],
+    [{ mode: 'drive', allowed_origins: ['https://github.io'], allow_subdomains: true }, 'public suffix'],
+    [{ mode: 'drive', allowed_origins: ['data:text/html,x'] }, 'not an http(s) origin'],
+    [{ mode: 'drive', allowed_origins: Array.from({ length: 21 }, (_, i) => `https://s${i}.example.com`) }, 'allowed_origins'],
+  ] as const) {
+    const res = await call(orgA, 'POST', path, body);
+    expect([why, res.status]).toEqual([why, 400]);
+    expect(String(res.body.error)).toContain(why);
+  }
+  // A site on a private suffix is that site, not the suffix.
+  const gh = await call(orgA, 'POST', path, { mode: 'drive', allowed_origins: ['https://acme.github.io'], allow_subdomains: true });
+  expect(gh.body.origin_rules).toEqual(['https://*.acme.github.io']);
 });

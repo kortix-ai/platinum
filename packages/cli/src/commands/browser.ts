@@ -32,6 +32,13 @@ export function metadataPairs(v: unknown): Record<string, string> | undefined {
 export const metadataQuery = (v: unknown): Record<string, string> =>
   Object.fromEntries(Object.entries(metadataPairs(v) ?? {}).map(([k, val]) => [`metadata[${k}]`, val]));
 
+/** `--viewport 1280x720`: the API checks the bounds and words them. */
+export function viewportArg(v: unknown): { width: number; height: number } {
+  const m = /^(\d{1,5})x(\d{1,5})$/i.exec(String(v).trim());
+  if (!m) throw new CliError(`--viewport ${String(v)}: expected WIDTHxHEIGHT, e.g. 1280x720`);
+  return { width: Number(m[1]), height: Number(m[2]) };
+}
+
 /** Print the CDP URL alone on stdout in table mode so it pipes; it is a credential. */
 function printCdp(ctx: { output: string }, r: any): void {
   if (ctx.output !== 'table') return render(r, ctx.output);
@@ -55,6 +62,23 @@ const list = defineCommand({
     morePages(ctx, r, args.offset);
   }),
 });
+/** `--captcha auto|manual|off` and its caps, as the create's `captcha` object. */
+export function captchaArg(args: { captcha?: unknown; 'captcha-max-solves'?: unknown; 'captcha-max-spend'?: unknown }): Record<string, unknown> {
+  const solve = String(args.captcha);
+  if (solve !== 'auto' && solve !== 'manual' && solve !== 'off') throw new CliError('--captcha must be auto, manual or off');
+  const out: Record<string, unknown> = { solve };
+  if (args['captcha-max-solves'] !== undefined) {
+    const n = Number(args['captcha-max-solves']);
+    if (!Number.isInteger(n) || n < 1) throw new CliError('--captcha-max-solves must be a positive whole number');
+    out.max_solves = n;
+  }
+  if (args['captcha-max-spend'] !== undefined) {
+    const n = Number(args['captcha-max-spend']);
+    if (!(n > 0)) throw new CliError('--captcha-max-spend must be a positive number of USD');
+    out.max_spend_usd = n;
+  }
+  return out;
+}
 const create = defineCommand({
   meta: { name: 'create', description: 'Create a browser and print its CDP URL (a credential).' },
   args: {
@@ -68,20 +92,40 @@ const create = defineCommand({
     'console-events': { type: 'boolean', description: 'CDP clients get the page\'s console calls and uncaught errors; pages can then tell a client is attached (default off)' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
+    persist: { type: 'boolean', description: 'With --browser-profile: save into the profile at every pause, delete, idle timeout and max-duration stop; it holds the profile until deleted' },
     'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
     'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
+    'start-url': { type: 'string', description: 'An http(s) URL the browser opens before it is returned (committed; it may still be loading)' },
+    'solve-captchas': { type: 'boolean', description: 'The browser clicks Cloudflare Turnstile and challenge checkboxes itself' },
+    captcha: { type: 'string', description: 'Solve CAPTCHAs: auto (recommended, the browser solves what it meets), manual (only on `pt browser captcha solve`) or off. Granted per organization; billed per success' },
+    'captcha-max-solves': { type: 'string', description: 'With --captcha: at most this many solves in the browser\'s life' },
+    'captcha-max-spend': { type: 'string', description: 'With --captcha: at most this many USD spent on solves in the browser\'s life' },
+    record: { type: 'boolean', description: 'Record every running period as an H.264 MP4 (pt browser recording list)' },
+    viewport: { type: 'string', description: 'The page viewport of a headless browser, WIDTHxHEIGHT (e.g. 1280x720)' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    if (args['start-url'] !== undefined) {
+      if (!/^https?:\/\//i.test(args['start-url'])) throw new CliError('--start-url must be an http or https URL');
+      body.start_url = args['start-url'];
+    }
+    if (args.record) body.record = true;
+    if (args.viewport !== undefined) body.viewport = viewportArg(args.viewport);
     if (args['web-bot-auth-key']) body.web_bot_auth = { key_id: resourceIdSegment(args['web-bot-auth-key'], 'signing key id') };
     else if (args['web-bot-auth']) body.web_bot_auth = true;
     if (args.headful) body.headful = true;
+    if (args['solve-captchas']) body.solve_captchas = true;
+    if (args.captcha !== undefined) body.captcha = captchaArg(args);
     const metadata = metadataPairs(args.metadata);
     if (metadata) body.metadata = metadata;
     if (args.name) body.name = args.name;
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
+    if (args.persist) {
+      if (!body.profile_id) throw new CliError('--persist needs --browser-profile: the profile the browser saves into');
+      body.persist = true;
+    }
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
     if (args['max-duration'] !== undefined) body.max_duration_minutes = Number(args['max-duration']);
     if (args['on-expire'] !== undefined) body.on_expire = args['on-expire'];
@@ -153,6 +197,68 @@ const rm = defineCommand({
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/browsers/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
 });
 
+// ── session recordings: each running period of a browser created with --record, as an MP4 ──
+
+const RID = { type: 'positional', required: true, description: 'Recording id (brec_…)' } as const;
+const REC_COLS: Column[] = [
+  { key: 'id' },
+  { key: 'status', get: (r) => (r.status === 'recording' ? paint.green(r.status) : String(r.status)) },
+  { key: 'started_at' },
+  { key: 'seconds', get: (r) => (Number(r.duration_ms) / 1000).toFixed(1) },
+  { key: 'size', get: (r) => bytes(Number(r.size_bytes) || 0) },
+  { key: 'end_reason', get: (r) => r.end_reason ?? '-' },
+];
+const recordingList = defineCommand({
+  meta: { name: 'list', description: 'List a browser\'s recordings, newest first.' },
+  args: { ...GLOBAL_ARGS, id: ID, limit: { type: 'string', description: 'Page size (1-200, default 50)' }, before: { type: 'string', description: 'Only recordings that started before this time (a started_at)' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/${args.id}/recordings`, { limit: args.limit, before: args.before });
+    render(ctx.output === 'table' ? r.rows : r, ctx.output, REC_COLS);
+    if (ctx.output === 'table' && r?.has_more && r.rows?.length) note(ctx, `more: --before ${termSafe(r.rows[r.rows.length - 1].started_at)}`);
+  }),
+});
+const recordingGet = defineCommand({
+  meta: { name: 'get', description: 'Show one recording; in table mode its MP4 URL (plays without a credential until it expires) alone on stdout.' },
+  args: { ...GLOBAL_ARGS, id: ID, rid: RID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/${args.id}/recordings/${resourceIdSegment(args.rid, 'recording id')}`);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (!r.url) { note(ctx, `${termSafe(r.id)}: nothing of it is stored yet`); return; }
+    process.stdout.write(String(r.url) + '\n');
+    note(ctx, `${termSafe(r.status)}, ${(Number(r.duration_ms) / 1000).toFixed(1)} s, ${bytes(Number(r.size_bytes) || 0)}; link expires ${termSafe(r.url_expires_at)}`);
+  }),
+});
+const recordingDownload = defineCommand({
+  meta: { name: 'download', description: 'Write a recording\'s MP4 to a file (or stdout with --out -).' },
+  args: { ...GLOBAL_ARGS, id: ID, rid: RID, out: { type: 'string', description: 'File to write (default <recording id>.mp4; - for stdout)' } },
+  run: handler(async (ctx, args) => {
+    const rid = resourceIdSegment(args.rid, 'recording id');
+    const r = await ctx.client.get(`/v1/browsers/${args.id}/recordings/${rid}`);
+    if (!r.url) throw new CliError(`${rid}: nothing of it is stored yet`);
+    const res = await fetch(String(r.url), { headers: { 'user-agent': 'platinum-cli' } });
+    if (!res.ok) throw new CliError(`download ${rid}: HTTP ${res.status}`);
+    const data = new Uint8Array(await res.arrayBuffer());
+    const out = args.out ?? `${rid}.mp4`;
+    if (out === '-') { process.stdout.write(data); return; }
+    const fd = openSync(out, 'w', 0o600);
+    try { fchmodSync(fd, 0o600); writeSync(fd, data); } finally { closeSync(fd); }
+    note(ctx, paint.green('✓') + ` wrote ${termSafe(out)} (${bytes(data.length)})`);
+  }),
+});
+const recordingRm = defineCommand({
+  meta: { name: 'rm', description: 'Delete a recording now (its key, then its stored video).' },
+  args: { ...GLOBAL_ARGS, id: ID, rid: RID },
+  run: handler(async (ctx, args) => {
+    const rid = resourceIdSegment(args.rid, 'recording id');
+    await ctx.client.del(`/v1/browsers/${args.id}/recordings/${rid}`);
+    note(ctx, paint.green('✓') + ` deleted ${rid}`);
+  }),
+});
+const recording = defineCommand({
+  meta: { name: 'recording', description: 'Session recordings of a browser created with --record.' },
+  subCommands: { list: recordingList, ls: recordingList, get: recordingGet, download: recordingDownload, rm: recordingRm, delete: recordingRm },
+});
+
 // ── live links and the handoff: the browser's screen for someone without its CDP URL ──
 
 const oneOf = (flag: string, v: unknown, allowed: string[]) => {
@@ -160,10 +266,12 @@ const oneOf = (flag: string, v: unknown, allowed: string[]) => {
   if (!allowed.includes(String(v))) throw new CliError(`--${flag} must be ${allowed.join(' or ')}`);
   return String(v);
 };
-/** In table mode, the page URL alone on stdout (or the CDP URL with --cdp), so it pipes; it is a credential. */
-function printLive(ctx: { output: string }, r: any, cdp: boolean): void {
+/** In table mode, the page URL alone on stdout (or the CDP URL with --cdp, the display stream's with
+ *  --screen), so it pipes; it is a credential. A headless browser has no display stream. */
+function printLive(ctx: { output: string }, r: any, cdp: boolean, screen = false): void {
   if (ctx.output !== 'table') return render(r, ctx.output);
-  process.stdout.write(String(cdp ? r.cdp_url : r.url) + '\n');
+  if (screen && !r.screen_url) throw new CliError('this link has no display stream: the browser is headless, display streaming is off for your organization, or it is a drive link (mint a view link for the screen; --cdp for the screencast)');
+  process.stdout.write(String(screen ? r.screen_url : cdp ? r.cdp_url : r.url) + '\n');
 }
 const liveUrl = defineCommand({
   meta: { name: 'live-url', description: 'A link to the browser\'s screen: view (watch) or control (watch and type). Prints the page to embed.' },
@@ -173,13 +281,19 @@ const liveUrl = defineCommand({
     mode: { type: 'string', description: 'view (default), control, or drive (also opens, closes and moves tabs)' },
     ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
+    'allowed-origins': { type: 'string', description: 'control or drive: comma-separated http(s) origins the browser\'s pages stay on while the link is connected' },
+    'allow-subdomains': { type: 'boolean', description: 'With --allowed-origins: also each origin\'s site and every host under it' },
+    screen: { type: 'boolean', description: 'Print the display stream\'s URL (RFB in a WebSocket; headful browsers) instead of the page' },
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
     const mode = oneOf('mode', args.mode, ['view', 'control', 'drive']);
     if (mode) body.mode = mode;
     if (args.ttl) body.ttl_seconds = Number(args.ttl);
-    printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp);
+    const origins = args['allowed-origins'];
+    if (origins !== undefined) body.allowed_origins = String(origins).split(',').map((o) => o.trim()).filter(Boolean);
+    if (args['allow-subdomains']) body.allow_subdomains = true;
+    printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp, !!args.screen);
   }),
 });
 const revokeLiveUrl = defineCommand({
@@ -251,13 +365,20 @@ const PROFILE_COLS: Column[] = [
   { key: 'origins', get: (r) => (r.origins?.length ?? 0) },
   { key: 'saved_at', get: (r) => r.saved_at ?? '-' },
   { key: 'sealed', get: (r) => (r.exportable === false ? 'yes' : '-') },
+  { key: 'format', get: (r) => (r.format === 'full' ? `full v${r.archive?.version ?? '-'}` : 'state') },
 ];
 
 const PROFILE_ID = { type: 'positional', required: true, description: 'Profile id (bpf_…)' } as const;
 
 /** What a save or upload stored: counts and origins, never a cookie value. */
-function printStored(ctx: { output: string }, p: any): void {
+function printStored(ctx: { output: string }, p: any, why: 'copy' | 'load' = 'copy'): void {
   if (ctx.output !== 'table') return render(p, ctx.output);
+  if (p.format === 'full') {
+    const a = p.archive ?? {};
+    process.stdout.write(`${p.id}: full profile version ${a.version}, ${a.bytes} bytes (${a.files} files, Chromium ${termSafe(String(a.chromium_version))})\n`);
+    if (p.chromium_restarted) process.stdout.write(`Chromium was restarted to ${why} the profile: its open tabs closed and CDP clients must reconnect.\n`);
+    return;
+  }
   const origins = (p.origins ?? []).map(termSafe);
   process.stdout.write(`${p.id}: ${p.cookie_count} cookies, ${origins.length} origins${origins.length ? ' (' + origins.join(', ') + ')' : ''}\n`);
 }
@@ -268,10 +389,12 @@ const profileCreate = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Profile name' },
     sealed: { type: 'boolean', description: 'Never downloadable: it loads into browsers and takes saves, and `download` is refused for every key. Permanent' },
+    full: { type: 'boolean', description: 'A full profile: the whole Chromium profile directory (IndexedDB, service workers, saved passwords), not just cookies + localStorage' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = { name: args.name };
+    if (args.full) body.format = 'full';
     if (args.sealed) body.exportable = false;
     const metadata = metadataPairs(args.metadata);
     if (metadata) body.metadata = metadata;
@@ -307,10 +430,18 @@ const profileRm = defineCommand({
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/browsers/profiles/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
 });
 const profileUpload = defineCommand({
-  meta: { name: 'upload', description: 'Replace a profile with a Playwright storageState JSON file.' },
-  args: { ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: true, description: 'storageState JSON file' } },
+  meta: { name: 'upload', description: 'Replace a profile with a Playwright storageState JSON file, or (--archive) add a version to a full profile from a tar.zst of a Chromium user-data-dir.' },
+  args: {
+    ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: true, description: 'storageState JSON file, or the tar.zst with --archive' },
+    archive: { type: 'boolean', description: 'The file is a tar.zst of a Chromium user-data-dir: tar -C <dir> -cf - . | zstd' },
+  },
   run: handler(async (ctx, args) => {
     const file = String(args.file);
+    if (args.archive) {
+      let bytes: Uint8Array;
+      try { bytes = readFileSync(file); } catch (e) { throw new CliError(`cannot read ${file}: ${(e as Error).message}`); }
+      return printStored(ctx, await ctx.client.put(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}/archive`, bytes));
+    }
     let state: unknown;
     try { state = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { throw new CliError(`cannot read ${file}: ${(e as Error).message}`); }
     if (!state || typeof state !== 'object' || Array.isArray(state)) throw new CliError(`${file} is not a storageState object ({cookies, origins})`);
@@ -318,26 +449,91 @@ const profileUpload = defineCommand({
   }),
 });
 const profileDownload = defineCommand({
-  meta: { name: 'download', description: 'Write a profile\'s storageState JSON (a credential: live session cookies) to a file (mode 0600), or stdout.' },
-  args: { ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: false, description: 'Output file (default: stdout)' } },
+  meta: { name: 'download', description: 'Write a profile\'s storageState JSON, or (--archive) a full profile\'s tar.zst (a credential: live session cookies), to a file (mode 0600), or stdout.' },
+  args: {
+    ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: false, description: 'Output file (default: stdout)' },
+    archive: { type: 'boolean', description: 'Download a full profile\'s current version as a tar.zst' },
+  },
   run: handler(async (ctx, args) => {
-    const text = JSON.stringify(await ctx.client.get(`/v1/browsers/profiles/${args.id}/state`), null, 2) + '\n';
-    if (!args.file) return void process.stdout.write(text);
+    const pid = resourceIdSegment(args.id, 'profile id');
+    const data: Uint8Array = args.archive
+      ? await ctx.client.getBuffer(`/v1/browsers/profiles/${pid}/archive`)
+      : Buffer.from(JSON.stringify(await ctx.client.get(`/v1/browsers/profiles/${pid}/state`), null, 2) + '\n');
+    if (!args.file) return void process.stdout.write(data);
     const fd = openSync(String(args.file), 'w', 0o600);
-    try { fchmodSync(fd, 0o600); writeSync(fd, text); } finally { closeSync(fd); }
+    try { fchmodSync(fd, 0o600); writeSync(fd, data); } finally { closeSync(fd); }
     note(ctx, paint.green('✓') + ` wrote ${args.file} (mode 0600)`);
   }),
 });
+const VERSION_COLS: Column[] = [
+  { key: 'version' }, { key: 'bytes' }, { key: 'files' }, { key: 'chromium', get: (r) => r.chromium_version },
+  { key: 'source' }, { key: 'saved_at' },
+];
+const profileVersions = defineCommand({
+  meta: { name: 'versions', description: 'List the versions a full profile keeps (the current one marked *).' },
+  args: { ...GLOBAL_ARGS, id: PROFILE_ID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}/versions`);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render(r.versions.map((v: any) => ({ ...v, version: v.version === r.current ? `${v.version} *` : String(v.version) })), ctx.output, VERSION_COLS);
+  }),
+});
+const profileRollback = defineCommand({
+  meta: { name: 'rollback', description: 'Make a kept version of a full profile the one browsers start from.' },
+  args: { ...GLOBAL_ARGS, id: PROFILE_ID, version: { type: 'positional', required: true, description: 'A kept version (see `profile versions`)' } },
+  run: handler(async (ctx, args) => {
+    const version = Number(args.version);
+    if (!Number.isInteger(version) || version < 1) throw new CliError(`version ${args.version}: expected a positive integer`);
+    printStored(ctx, await ctx.client.post(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}/rollback`, { version }));
+  }),
+});
+const profileRelease = defineCommand({
+  meta: { name: 'release', description: 'Take a profile back from the browser that holds it; that browser saves nothing more into it.' },
+  args: { ...GLOBAL_ARGS, id: PROFILE_ID },
+  run: handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id, 'profile id');
+    const r = await ctx.client.del(`/v1/browsers/profiles/${id}/lease`);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    note(ctx, paint.green('✓') + ` released ${id}`);
+  }),
+});
 const profile = defineCommand({
-  meta: { name: 'profile', description: 'Manage saved profiles (cookies + localStorage a browser starts with).' },
-  subCommands: { create: profileCreate, list: profileList, ls: profileList, get: profileGet, seal: profileSeal, rm: profileRm, delete: profileRm, upload: profileUpload, download: profileDownload },
+  meta: { name: 'profile', description: 'Manage saved profiles (cookies + localStorage, or the whole profile directory, a browser starts with).' },
+  subCommands: {
+    create: profileCreate, list: profileList, ls: profileList, get: profileGet, seal: profileSeal, rm: profileRm, delete: profileRm,
+    upload: profileUpload, download: profileDownload, versions: profileVersions, rollback: profileRollback, release: profileRelease,
+  },
 });
 const saveProfile = defineCommand({
-  meta: { name: 'save-profile', description: 'Save a browser\'s cookies + localStorage into a profile.' },
+  meta: { name: 'save-profile', description: 'Save a browser\'s cookies + localStorage, or (--full) its whole profile directory, into a profile.' },
+  args: {
+    ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID,
+    full: { type: 'boolean', description: 'Save the whole profile directory as a new version. Restarts the browser\'s Chromium: open tabs close' },
+    'service-worker-cache': { type: 'boolean', description: 'With --full: keep the Cache API storage of service workers' },
+    'require-origins': { type: 'string', description: 'Comma-separated origins (https://example.com) the jar must hold cookies for, or the save is refused and the profile kept' },
+    'min-cookies': { type: 'string', description: 'Cookies each --require-origins origin needs (default 1); alone, the whole jar' },
+  },
+  run: handler(async (ctx, args) => {
+    const profileId = resourceIdSegment(args['profile-id'], 'profile id');
+    const body: Record<string, unknown> = { profile_id: profileId };
+    if (args['require-origins'] !== undefined) body.require_origins = String(args['require-origins']).split(',').map((o) => o.trim()).filter(Boolean);
+    if (args['min-cookies'] !== undefined) {
+      const n = Number(args['min-cookies']);
+      if (!Number.isInteger(n) || n < 1) throw new CliError('--min-cookies must be a whole number from 1');
+      body.min_cookies = n;
+    }
+    if (args.full) body.format = 'full';
+    if (args['service-worker-cache']) body.service_worker_cache = true;
+    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/save-profile`, body));
+  }),
+});
+
+const loadProfile = defineCommand({
+  meta: { name: 'load-profile', description: 'Load a profile into a running browser, replacing its cookies + localStorage, or (a full profile) its whole profile directory.' },
   args: { ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID },
   run: handler(async (ctx, args) => {
     const profileId = resourceIdSegment(args['profile-id'], 'profile id');
-    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/save-profile`, { profile_id: profileId }));
+    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/load-profile`, { profile_id: profileId }), 'load');
   }),
 });
 
@@ -415,6 +611,32 @@ const keyRm = defineCommand({
     note(ctx, paint.green('✓') + ` deleted ${id}`);
   }),
 });
+const captchaSolve = defineCommand({
+  meta: { name: 'solve', description: 'Solve the CAPTCHAs open in a browser now (billed per success).' },
+  args: { ...GLOBAL_ARGS, id: ID, type: { type: 'string', description: 'Only this kind: recaptcha_v2, recaptcha_v3, turnstile, cloudflare_challenge, aws_waf, geetest' }, action: { type: 'string', description: 'reCAPTCHA v3: the action the site asks its token for' } },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    if (args.type) body.type = args.type;
+    if (args.action) body.action = args.action;
+    const r = await ctx.client.post(`/v1/browsers/${resourceIdSegment(args.id, 'browser id')}/captcha/solve`, body);
+    render(ctx.output === 'table' ? (r.captchas ?? []).map((c: any) => ({ type: c.type, outcome: c.outcome, code: c.code ?? '', ms: c.ms ?? '' })) : r, ctx.output);
+  }),
+});
+const captchaShow = defineCommand({
+  meta: { name: 'show', description: 'What a browser solved, passed and spent on CAPTCHAs.' },
+  args: { ...GLOBAL_ARGS, id: ID, limit: { type: 'string', description: 'Most solves to list (1-200, default 50)' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/${resourceIdSegment(args.id, 'browser id')}/captcha`, { limit: args.limit });
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render((r.solves ?? []).map((c: any) => ({ id: c.id, type: c.type, status: c.status, host: c.host ?? '', usd: c.price_usd, created: c.created_at })), ctx.output);
+    const t = r.totals ?? {};
+    note(ctx, `${r.settings?.solve ?? 'off'}: ${t.solved ?? 0} solved, ${t.passed ?? 0} passed by themselves, ${t.failed ?? 0} failed (free), $${Number(t.spend_usd ?? 0).toFixed(4)} spent${t.exit_moves ? `, exit moved ${t.exit_moves}x` : ''}`);
+  }),
+});
+const captcha = defineCommand({
+  meta: { name: 'captcha', description: 'CAPTCHA solving for a browser created with --captcha.' },
+  subCommands: { solve: captchaSolve, show: captchaShow },
+});
 const signingKey = defineCommand({
   meta: { name: 'signing-key', description: 'Manage your organization\'s Web Bot Auth signing keys.' },
   subCommands: { create: keyCreate, list: keyList, ls: keyList, get: keyGet, rotate: keyRotate, rm: keyRm, delete: keyRm },
@@ -422,8 +644,8 @@ const signingKey = defineCommand({
 
 export const browserCommand = defineCommand({
   meta: { name: 'browser', description: 'Manage browsers (headless Chromium driven over CDP).' },
-  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, profile, 'signing-key': signingKey, rm, delete: rm },
+  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, 'load-profile': loadProfile, captcha, profile, 'signing-key': signingKey, rm, delete: rm },
 });
 
 // Live links and the handoff (defined above, beside cdp-url).
-Object.assign(browserCommand.subCommands as Record<string, unknown>, { 'live-url': liveUrl, 'revoke-live-url': revokeLiveUrl, handoff });
+Object.assign(browserCommand.subCommands as Record<string, unknown>, { 'live-url': liveUrl, 'revoke-live-url': revokeLiveUrl, handoff, recording });

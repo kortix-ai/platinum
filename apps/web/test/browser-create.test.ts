@@ -6,28 +6,29 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  API_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, PLATFORMS,
-  PROXY_COUNTRIES, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
+  API_CREATE_FIELDS, API_ONLY_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, MAX_EXTENSIONS, PLATFORMS,
+  PROXY_COUNTRIES, PROXY_STATES, START_URL_MAX, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
   countryName, durationLabel, fieldCount, flagOf, money, noLocaleNote, regionChoices, residentialCostLine, residentialNote,
   runCost, startSeconds, timeoutMinutes, type CreateForm,
 } from '../app/dashboard/browser-create';
+import { snippet } from '../app/dashboard/browser-connect';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
-/** The whole body the form posts. */
-const full = (form: Partial<CreateForm>) => {
-  const out = buildCreateBody(form);
+/** The whole body the form posts. The org may target (me.features.residentialTargetingEnabled) unless a test says otherwise. */
+const full = (form: Partial<CreateForm>, targeting = true) => {
+  const out = buildCreateBody(form, { targeting });
   assert.equal(out.error, undefined, `unexpected refusal: ${out.error}`);
   return out.body!;
 };
 // Every create carries the timeout (max_duration_minutes, 15 unless set). body() checks it is there and
 // leaves it out, so each test below reads as the options it sets.
-const body = (form: Partial<CreateForm>) => {
-  const { max_duration_minutes, ...rest } = full(form);
+const body = (form: Partial<CreateForm>, targeting = true) => {
+  const { max_duration_minutes, ...rest } = full(form, targeting);
   assert.equal(max_duration_minutes, timeoutMinutes(form) ?? 15);
   return rest;
 };
 const refused = (form: Partial<CreateForm>, field: keyof CreateForm, says: RegExp, row?: number) => {
-  const out = buildCreateBody(form);
+  const out = buildCreateBody(form, { targeting: true });
   assert.equal(out.body, undefined, `expected a refusal for ${JSON.stringify(form)}`);
   assert.equal(out.field, field);
   assert.match(out.error!, says);
@@ -36,13 +37,15 @@ const refused = (form: Partial<CreateForm>, field: keyof CreateForm, says: RegEx
 
 // Every option set, the way a user who opened every section would leave the panel.
 const FULL: Partial<CreateForm> = {
-  name: 'checkout-bot', profileId: 'bpf_01', display: 'headful',
+  name: 'checkout-bot', profileId: 'bpf_01', display: 'headful', startUrl: ' https://example.com/login?next=%2Fcart ',
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
-  region: 'eu-west', idle: '15', webBotAuth: true,
+  region: 'eu-west', idle: '15', webBotAuth: true, record: true, extensions: ['bex_01KZ00000000000000000000AA'],
   timeout: 'custom', timeoutCustom: '90', onExpire: 'delete', cdpRestricted: true, consoleEvents: true,
   metadata: [{ key: 'user.id', value: 'u_1' }, { key: '', value: '  ' }, { key: 'tier', value: 'pro' }],
 };
+// The same with a headless display and a viewport, which a headful browser cannot take.
+const FULL_HEADLESS: Partial<CreateForm> = { ...FULL, display: 'headless', viewportWidth: '1280', viewportHeight: '720' };
 
 test('a form left at its defaults asks only for the 15-minute timeout', () => {
   assert.deepEqual(full({}), { max_duration_minutes: 15 });
@@ -59,6 +62,9 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ profileId: 'bpf_01JABC' }), { profile_id: 'bpf_01JABC' });
   assert.deepEqual(body({ display: 'headful' }), { headful: true });
   assert.deepEqual(body({ display: 'headless' }), {});
+  assert.deepEqual(body({ startUrl: ' https://example.com/login ' }), { start_url: 'https://example.com/login' });
+  assert.deepEqual(body({ startUrl: 'HTTP://intranet.example:8080/a?b=c#d' }), { start_url: 'HTTP://intranet.example:8080/a?b=c#d' });
+  assert.deepEqual(body({ startUrl: '   ' }), {});
   assert.deepEqual(body({ network: 'managed' }), { proxy: { type: 'managed' } });
   assert.deepEqual(body({ network: 'managed', managedCountry: 'us' }), { proxy: { type: 'managed', country: 'US' } });
   // An exit country the identity has no table for is still an exit country (proxy.ts takes every ISO code).
@@ -74,6 +80,9 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ idle: '5' }), { idle_timeout_minutes: 5 });
   assert.deepEqual(body({ idle: '15' }), { idle_timeout_minutes: 15 });
   assert.deepEqual(body({ idle: '60' }), { idle_timeout_minutes: 60 });
+  assert.deepEqual(body({ solveCaptchas: true }), { solve_captchas: true });
+  assert.deepEqual(body({ captchaAuto: true }), { captcha: { solve: 'auto' } });
+  refused({ captchaAuto: true, webBotAuth: true }, 'captchaAuto', /not with request signing/);
   assert.deepEqual(body({ idle: 'custom', idleCustom: '120' }), { idle_timeout_minutes: 120 });
   assert.deepEqual(body({ idle: 'custom', idleCustom: String(IDLE_MAX) }), { idle_timeout_minutes: IDLE_MAX });
   assert.deepEqual(body({ webBotAuth: true }), { web_bot_auth: true });
@@ -88,6 +97,11 @@ test('each option alone sets exactly its field', () => {
   assert.equal(JSON.stringify(body({ metadata: [{ key: '__proto__', value: 'x' }] })), '{"metadata":{"__proto__":"x"}}');
   assert.equal(Object.getPrototypeOf(body({ metadata: [{ key: '__proto__', value: 'x' }] }).metadata), Object.prototype);
   assert.deepEqual(body({ profileId: 'bpf_01', persist: true }), { profile_id: 'bpf_01', persist: true });
+  assert.deepEqual(body({ record: true }), { record: true });
+  assert.deepEqual(body({ viewportWidth: ' 1280 ', viewportHeight: '720' }), { viewport: { width: 1280, height: 720 } });
+  const L = VIEWPORT_LIMITS;
+  assert.deepEqual(body({ viewportWidth: String(L.minWidth), viewportHeight: String(L.minHeight) }), { viewport: { width: L.minWidth, height: L.minHeight } });
+  assert.deepEqual(body({ viewportWidth: String(L.maxWidth), viewportHeight: String(L.maxHeight) }), { viewport: { width: L.maxWidth, height: L.maxHeight } });
 });
 
 test('a choice equal to the API default is left out', () => {
@@ -99,12 +113,17 @@ test('a choice equal to the API default is left out', () => {
   assert.deepEqual(body({ webBotAuth: false }), {});
   // pause is what the API does at the timeout when told nothing; restricted CDP is off by default.
   assert.deepEqual(body({ onExpire: 'pause', cdpRestricted: false, persist: false }), {});
+  assert.deepEqual(body({ record: false }), {});
+  assert.deepEqual(body({ viewportWidth: ' ', viewportHeight: '' }), {});
 });
 
 test('fields of a mode the user did not pick are ignored', () => {
   const leftovers = { proxyServer: 'nonsense', proxyPassword: 'x', managedCountry: 'USA', fpCountry: 'XX', fpTimezone: 'Mars/Base', timeoutCustom: 'abc', idleCustom: '-1' };
   assert.deepEqual(body({ ...leftovers, network: 'direct', identity: 'auto' }), {});
   assert.deepEqual(body({ ...leftovers, network: 'direct', identity: 'off' }), { fingerprint: false });
+  // A viewport typed before switching to headful is not sent: the API refuses one with headful.
+  assert.deepEqual(body({ viewportWidth: '1280', viewportHeight: '720', display: 'headful' }), { headful: true });
+  assert.deepEqual(body({ viewportWidth: 'x', display: 'headful' }), { headful: true });
 });
 
 test('managed proxy with the automatic fingerprint: the fingerprint is left to follow the proxy', () => {
@@ -127,17 +146,27 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
     { proxy: { type: 'custom', server: 'http://p.example:8080' }, fingerprint: false, headful: true });
   const all = full(FULL);
   assert.deepEqual(all, {
-    name: 'checkout-bot', profile_id: 'bpf_01', headful: true,
+    name: 'checkout-bot', profile_id: 'bpf_01', headful: true, start_url: 'https://example.com/login?next=%2Fcart',
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
     region: 'eu-west', idle_timeout_minutes: 15, max_duration_minutes: 90, on_expire: 'delete', cdp_access: 'restricted',
-    console_events: true, metadata: { 'user.id': 'u_1', tier: 'pro' }, web_bot_auth: true,
+    console_events: true, metadata: { 'user.id': 'u_1', tier: 'pro' }, web_bot_auth: true, record: true, extensions: ['bex_01KZ00000000000000000000AA'],
   });
-  assert.equal(fieldCount(all), 13);
+  assert.equal(fieldCount(all), 16);
+  const { headful: _, ...headless } = all;
+  assert.deepEqual(full(FULL_HEADLESS), { ...headless, viewport: { width: 1280, height: 720 } });
 });
 
 test('the checks refuse what the API would, and name the field', () => {
   refused({ name: 'x'.repeat(65) }, 'name', /at most 64/);
+  // CreateBody start_url: an http(s) URL of at most START_URL_MAX characters (startUrl.ts).
+  for (const bad of ['example.com/login', 'ftp://example.com/', 'javascript:alert(1)', 'file:///etc/passwd', 'https://', 'http://exa mple.com/']) {
+    refused({ startUrl: bad }, 'startUrl', /http or https address/);
+  }
+  refused({ startUrl: `https://example.com/${'a'.repeat(START_URL_MAX)}` }, 'startUrl', new RegExp(`at most ${START_URL_MAX} characters`));
+  assert.equal(body({ startUrl: `https://example.com/${'a'.repeat(START_URL_MAX - 20)}` }).start_url!.length, START_URL_MAX);
+  refused({ solveCaptchas: true, webBotAuth: true }, 'solveCaptchas', /request signing/);
+  refused({ solveCaptchas: true, identity: 'off' }, 'solveCaptchas', /identity on/);
   refused({ network: 'managed', managedCountry: 'USA' }, 'managedCountry', /2-letter/);
   refused({ network: 'managed', managedCountry: 'U1' }, 'managedCountry', /2-letter/);
   refused({ network: 'managed', managedCountry: 'uk' }, 'managedCountry', new RegExp(`UK is not one of the ${PROXY_COUNTRIES.length} countries`));
@@ -162,6 +191,15 @@ test('the checks refuse what the API would, and name the field', () => {
   refused({ identity: 'custom', fpLocale: 'english' }, 'fpLocale', /BCP 47/);
   refused({ identity: 'custom', fpPlatform: 'beos' as never }, 'fpPlatform', /linux, windows, mac/);
   refused({ region: 'r'.repeat(65) }, 'region', /region/);
+  // The API's VIEWPORT_LIMITS, whole pixels, and both sides.
+  refused({ viewportWidth: '390', viewportHeight: '844' }, 'viewportWidth', /Viewport width: whole pixels from 500 to 1920/);
+  refused({ viewportWidth: '1921', viewportHeight: '720' }, 'viewportWidth', /from 500 to 1920/);
+  refused({ viewportWidth: '1280.5', viewportHeight: '720' }, 'viewportWidth', /whole pixels/);
+  refused({ viewportWidth: '-1280', viewportHeight: '720' }, 'viewportWidth', /whole pixels/);
+  refused({ viewportWidth: '1280', viewportHeight: '4000' }, 'viewportHeight', /Viewport height: whole pixels from 300 to 1080/);
+  refused({ viewportWidth: '1280', viewportHeight: '299' }, 'viewportHeight', /from 300 to 1080/);
+  refused({ viewportWidth: '1280' }, 'viewportHeight', /Viewport height/);
+  refused({ viewportHeight: '720' }, 'viewportWidth', /Viewport width/);
   for (const bad of ['', ' ', '-1', '1.5', 'abc', String(IDLE_MAX + 1)]) {
     refused({ idle: 'custom', idleCustom: bad }, 'idleCustom', /whole minutes from 0 to 43200/);
   }
@@ -183,8 +221,19 @@ test('the checks refuse what the API would, and name the field', () => {
 // commit's own CreateBody): solve_captchas (#3996) and persist (#3994). Each maps to these form fields.
 const GATED: Record<string, Partial<CreateForm>> = {
   solve_captchas: { solveCaptchas: true },
+  captcha: { captchaAuto: true },
   persist: { profileId: 'bpf_01', persist: true },
+  credentials: { credentials: 'shop' },
 };
+
+test('saved logins: names, deduplicated; refused on a headful browser and behind your own proxy, as the API refuses them', () => {
+  assert.deepEqual(body({ credentials: ' shop, mail  shop ' }), { credentials: ['shop', 'mail'] });
+  assert.deepEqual(body({ credentials: 'shop', network: 'managed' }), { credentials: ['shop'], proxy: { type: 'managed' } });
+  refused({ credentials: 'shop', display: 'headful' }, 'credentials', /not on a headful/);
+  refused({ credentials: 'shop', network: 'custom', proxyServer: 'http://p.example.com:8080' }, 'credentials', /own proxy/);
+  refused({ credentials: 'shop/../x' }, 'credentials', /letters, digits/);
+  refused({ credentials: Array.from({ length: 21 }, (_, i) => `c${i}`).join(',') }, 'credentials', /at most 20/);
+});
 
 // The copies of the API's lists and limits must agree with apps/api. The panel never offers what the
 // API refuses (a field, platform or country it does not have), and every create field the API has is
@@ -224,13 +273,19 @@ test('the panel follows the API contract on main', () => {
   const createKeys = [...new Set([...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).concat(extKeys))].sort();
   assert.deepEqual([...API_CREATE_FIELDS].sort(), createKeys, 'API_CREATE_FIELDS is exactly the API\'s CreateBody');
   const gated = Object.entries(GATED).filter(([k]) => apiHas(k)).flatMap(([, form]) => Object.keys(full(form)));
-  const panelKeys = [...new Set([...Object.keys(full(FULL)), ...gated])].sort();
+  // Headful and a viewport exclude each other, so the panel's fields are those of both full forms.
+  const panelKeys = [...new Set([...Object.keys(full(FULL)), ...Object.keys(full(FULL_HEADLESS)), ...gated])].sort();
   assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
-  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k)), [], 'every CreateBody field is settable from the panel');
+  const apiOnly: readonly string[] = API_ONLY_CREATE_FIELDS;
+  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !apiOnly.includes(k)), [],
+    'every CreateBody field is settable from the panel, or listed in API_ONLY_CREATE_FIELDS with why');
+  assert.deepEqual(apiOnly.filter((k) => panelKeys.includes(k) || !createKeys.includes(k)), [],
+    'an API-only field is a CreateBody field the panel does not set');
   for (const k of Object.keys(GATED)) assert.equal(apiHas(k), createKeys.includes(k), `${k}: offered exactly when the API has it`);
   assert.match(create, new RegExp(`max_duration_minutes: z\\.number\\(\\)\\.int\\(\\)\\.min\\(1\\)\\.max\\(${MAX_DURATION_MAX}\\)`));
   assert.match(create, /on_expire: z\.enum\(\['pause', 'delete'\]\)/);
   assert.match(create, /cdp_access: z\.enum\(\['full', 'restricted'\]\)/);
+  assert.match(read('../../api/src/browsers/startUrl.ts'), new RegExp(`export const START_URL_MAX_LENGTH = ${START_URL_MAX};`));
   const meta = read('../../api/src/browsers/metadata.ts');
   assert.match(meta, /export const METADATA_MAX_KEYS = 50;/);
   assert.match(meta, /export const METADATA_KEY_MAX = 64;/);
@@ -241,6 +296,12 @@ test('the panel follows the API contract on main', () => {
   const fpBody = api.slice(api.indexOf('const FingerprintBody'), api.indexOf('}).strict()]);'));
   const fpKeys = [...fpBody.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
   assert.deepEqual(Object.keys(full(FULL).fingerprint as object).sort(), fpKeys);
+  // record is a boolean; the viewport is whole width and height, within fingerprint.ts VIEWPORT_LIMITS.
+  assert.match(create, /^\s{2}record: z\.boolean\(\)\.optional\(\),$/m);
+  assert.match(create, /^\s{2}viewport: z\.object\(\{ width: z\.number\(\)\.int\(\), height: z\.number\(\)\.int\(\) \}\)\.strict\(\)\.optional\(\),$/m);
+  assert.deepEqual(Object.keys(full(FULL_HEADLESS).viewport as object).sort(), ['height', 'width']);
+  const limits = /export const VIEWPORT_LIMITS = (\{[^}]*\}) as const;/.exec(fp)![1];
+  assert.deepEqual({ ...VIEWPORT_LIMITS }, JSON.parse(limits.replace(/(\w+):/g, '"$1":')));
 
   const proxy = read('../../api/src/browsers/proxy.ts');
   // A proxy country is checked against isoCountry.ts and nothing else, so the exit country list is that list.
@@ -253,7 +314,47 @@ test('the panel follows the API contract on main', () => {
     return [...proxy.slice(from, proxy.indexOf('}).strict();', from)).matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
   };
   assert.deepEqual(Object.keys(full(FULL).proxy as object).sort(), keysOf('Custom'));
-  assert.deepEqual(Object.keys(full({ network: 'managed', managedCountry: 'US' }).proxy as object).sort(), keysOf('Managed'));
+  // Every key of a managed proxy, targeting included, is settable from the panel.
+  const managedFull = { network: 'managed', managedCountry: 'US', managedState: 'US-CA', managedCity: 'Los Angeles', managedAsn: 'AS7922', managedNetwork: 'mobile', managedStrict: true } as const;
+  assert.deepEqual(Object.keys(body(managedFull).proxy as object).sort(), keysOf('Managed'));
+  // The states the panel offers are the API's full tables (residentialTargeting.ts US, CA, AU), in its order.
+  const targeting = read('../../api/src/residentialTargeting.ts');
+  for (const cc of ['US', 'CA', 'AU']) {
+    const from = targeting.indexOf(`const ${cc}: Record<string, [string, string]> = {`);
+    const table = targeting.slice(from, targeting.indexOf('};', from));
+    const api = [...table.matchAll(/(\w+): \['([^']+)', '[^']+'\]/g)].map((m) => [`${cc}-${m[1]}`, m[2]]);
+    assert.ok(api.length > 5, `the API's ${cc} table was read`);
+    assert.deepEqual(PROXY_STATES[cc]!.map(([c, n]) => [c, n]), api, `the panel's ${cc} states are the API's`);
+  }
+});
+
+test('a managed proxy\'s state, city, ASN and pool: sent as the API takes them, refused as it would refuse them', () => {
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'us', managedState: 'us-ca' }), { proxy: { type: 'managed', country: 'US', state: 'US-CA' } });
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'DE', managedCity: '  Frankfurt   am Main ' }), { proxy: { type: 'managed', country: 'DE', city: 'Frankfurt am Main' } });
+  assert.deepEqual(body({ network: 'managed', managedAsn: 'as7922' }), { proxy: { type: 'managed', asn: 7922 } });
+  assert.deepEqual(body({ network: 'managed', managedNetwork: 'mobile' }), { proxy: { type: 'managed', network: 'mobile' } });
+  // Left at their defaults, they add nothing: the body is what it was.
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'US', managedNetwork: 'residential' }), { proxy: { type: 'managed', country: 'US' } });
+  // Only for the managed proxy.
+  assert.deepEqual(body({ network: 'direct', managedState: 'US-CA', managedCity: 'Austin', managedAsn: '7922', managedNetwork: 'mobile' }), {});
+  refused({ network: 'managed', managedState: 'US-CA' }, 'managedState', /pick the exit country first/);
+  refused({ network: 'managed', managedCountry: 'DE', managedState: 'US-CA' }, 'managedState', /not a state of DE/);
+  refused({ network: 'managed', managedCity: 'Paris' }, 'managedCity', /pick the exit country first/);
+  refused({ network: 'managed', managedCountry: 'FR', managedCity: 'Paris; rm' }, 'managedCity', /letters, spaces/);
+  refused({ network: 'managed', managedAsn: 'AS0' }, 'managedAsn', /autonomous system number/);
+  refused({ network: 'managed', managedAsn: '4294967296' }, 'managedAsn', /autonomous system number/);
+  refused({ network: 'managed', managedNetwork: 'satellite' as any }, 'managedNetwork', /residential or mobile/);
+  // The panel's cURL code carries them as the panel sends them.
+  const code = snippet({ lang: 'curl', client: 'playwright', body: full({ network: 'managed', managedCountry: 'US', managedCity: 'Austin', managedNetwork: 'mobile' }), apiUrl: 'https://api.example.com' }).code.replace(/\s+/g, '');
+  assert.match(code, /"proxy":\{"type":"managed","country":"US","city":"Austin","network":"mobile"\}/);
+});
+
+test('the panel picks a state from the country\'s list, and another country clears it', () => {
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /const states = PROXY_STATES\[form\.managedCountry\];/);
+  assert.match(src, /states && field\('managedState', 'State', h\(NativeSelect, /);
+  assert.match(src, /'managedCountry' in patch && patch\.managedCountry !== f\.managedCountry \? \{ managedState: '' \} : \{\}/);
+  assert.match(src, /options: \[\{ value: 'residential', label: 'Residential' \}, \{ value: 'mobile', label: 'Mobile' \}\]/);
 });
 
 // The tab opens the panel, and the panel posts what browser-create.ts builds.
@@ -273,7 +374,7 @@ test('BrowsersTab opens NewBrowserPanel, and the panel launches what browser-cre
   assert.match(panel, /return h\(Drawer, \{ title: 'New browser', onClose, width: 'min\(1180px, 100vw\)', flush: true, footer \}/);
   // The form on screen, or the one the credits callout launches instead (the same form with no proxy).
   assert.match(panel, /const f = next && typeof next === 'object' && 'network' in next \? next : form;/);
-  assert.match(panel, /const out = buildCreateBody\(f\);/);
+  assert.match(panel, /const out = buildCreateBody\(f, \{ targeting \}\);/);
   assert.match(panel, /onClick: \(\) => launch\(\{ \.\.\.form, network: 'direct' \}\) \}, 'Launch with no proxy'\)/);
   assert.match(panel, /api\.post\('\/v1\/browsers', out\.body, \{ quiet: true \}\)/);
   // The button counts the start up live; it never promises a worst case ("up to 90 s").
@@ -416,7 +517,10 @@ test('the location warns when the exit has no fingerprint locale data, naming th
   assert.equal(noLocaleNote({ network: 'direct', managedCountry: exit }), '');
   // The API's own default and order (apps/api/src/browsers/fingerprint.ts and service.ts initialize).
   assert.match(read('../../api/src/browsers/fingerprint.ts'), new RegExp(`const DEFAULT_COUNTRY = '${FINGERPRINT_DEFAULT_COUNTRY}';`));
-  assert.match(read('../../api/src/browsers/service.ts'), /if \(proxyCountry && SUPPORTED_COUNTRIES\.includes\(proxyCountry\) && !fpIn\.country && /);
+  // The proxy's country goes into the fingerprint only when the caller named no place of its own.
+  const svc = read('../../api/src/browsers/service.ts');
+  assert.match(svc, /const placeNamed = !!\(fpIn\.country \|\| fpIn\.timezone \|\| fpIn\.locale\);/);
+  assert.match(svc, /if \(!placeNamed && input\.fingerprint !== false\) \{\s*if \(proxy\) \{\s*if \(proxyCountry && SUPPORTED_COUNTRIES\.includes\(proxyCountry\)\) fpIn\.country = proxyCountry;/);
   const src = read('../app/dashboard/NewBrowserPanel.tsx');
   assert.match(src, /const noTable = noLocaleNote\(form\);/);
   assert.doesNotMatch(src, /presents a US desktop/);
@@ -435,6 +539,52 @@ test('a start reads in tenths of a second', () => {
   assert.equal(startSeconds(0), '0.0 s');
   assert.equal(startSeconds(1260), '1.3 s');
   assert.equal(startSeconds(-5), '0.0 s');
+});
+
+test('re-review 3: targeting controls only for an org that may target, by the API\'s own /me rule', () => {
+  // The API's /me says so with the same predicate create enforces (residentialGrants.ts).
+  const auth = read('../../api/src/api/auth.ts');
+  assert.match(auth, /residentialTargetingEnabled: residentialProxyConfigured\(\) && cfgBool\(K\.RESIDENTIAL_PROXY\) && residentialTargetingEnabled\(auth\.orgId\),/);
+  const grants = read('../../api/src/residentialGrants.ts');
+  assert.match(grants, /export function residentialTargetingOff\(res: unknown, orgId: string \| null\)[^\n]*\n[^\n]*residentialTargetingEnabled\(orgId\)/);
+  // The panel reads the feature from /me, and every targeting control is behind it.
+  const tab = read('../app/dashboard/BrowsersTab.tsx');
+  assert.match(tab, /showNew && h\(NewBrowserPanel, \{ api, ui, me,/);
+  const panel = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(panel, /const targeting = !!me\?\.features\?\.residentialTargetingEnabled;/);
+  // The controls live in `target`, which shows only with targeting and the managed proxy.
+  assert.match(panel, /targeting && form\.network === 'managed' && target\)/);
+  const target = panel.slice(panel.indexOf('const target = h('), panel.indexOf('const location = h('));
+  for (const key of ['managedState', 'managedCity', 'managedAsn', 'managedNetwork', 'managedStrict']) {
+    assert.match(target, new RegExp(`fid\\('${key}'\\)|text\\('${key}'`), `the panel has a control for ${key}`);
+    const outside = panel.slice(0, panel.indexOf('const target = h(')) + panel.slice(panel.indexOf('const location = h('));
+    assert.doesNotMatch(outside, new RegExp(`fid\\('${key}'\\)|text\\('${key}'`), `${key} has no control outside the targeting block`);
+  }
+  assert.equal((panel.match(/buildCreateBody\((form|f), \{ targeting \}\)/g) ?? []).length, 2, 'the code and the launch build with the same rule');
+  // Off, nothing beyond the country is sent, whatever the form holds.
+  const typed = { network: 'managed', managedCountry: 'US', managedState: 'US-CA', managedCity: 'Austin', managedAsn: '7922', managedNetwork: 'mobile', managedStrict: true } as const;
+  assert.deepEqual(body(typed, false), { proxy: { type: 'managed', country: 'US' } });
+  const { max_duration_minutes: _m, ...off } = buildCreateBody(typed).body!;
+  assert.deepEqual(off, { proxy: { type: 'managed', country: 'US' } }, 'off unless the caller says the org may target');
+});
+
+test('re-review 2/8: strict_target is sent with a state or city only; a city of combining marks alone is refused', () => {
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'US', managedCity: 'Austin', managedStrict: true }),
+    { proxy: { type: 'managed', country: 'US', city: 'Austin', strict_target: true } });
+  refused({ network: 'managed', managedCountry: 'US', managedStrict: true }, 'managedStrict', /needs a state or a city/);
+  refused({ network: 'managed', managedCountry: 'FR', managedCity: '\u0301\u0301' }, 'managedCity', /letters, spaces/);
+});
+
+test('extensions: the panel sends the ids picked, each once, and refuses more than the API takes', () => {
+  assert.deepEqual(body({ extensions: ['bex_A', ' bex_B ', 'bex_A'] }), { extensions: ['bex_A', 'bex_B'] });
+  assert.deepEqual(body({ extensions: [] }), {});
+  refused({ extensions: ['a', 'b', 'c', 'd', 'e', 'f'] }, 'extensions', /at most 5/);
+  // The cap is the API's (apps/api/src/browsers/extensions.ts EXTENSIONS_PER_BROWSER).
+  const api = read('../../api/src/browsers/extensions.ts');
+  assert.match(api, new RegExp(`export const EXTENSIONS_PER_BROWSER = ${MAX_EXTENSIONS};`));
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /useGet\(api, '\/v1\/browsers\/extensions\?limit=200'/);
+  assert.match(src, /form\.extensions\.length >= MAX_EXTENSIONS/);
 });
 
 // Region works as a sandbox template's does (#3952): the organization's own regions, and a choice only

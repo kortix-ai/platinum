@@ -4,7 +4,7 @@
  "pr": 4126,
  "commit": "a2c574186a104d0956ed5dcb94c01bd3809c2006",
  "claim": "An org with durableSnapshots keeps user snapshots after their sandbox is deleted and can boot new sandboxes from them (POST /v1/sandboxes/from-snapshot).",
- "rollback": "Unset durableSnapshots for the organization (snapshots taken before stay durable until deleted). Reverting the code is safe: migration 0222 only adds two columns, and an older host agent ignores the payload field and deletes snapshots with their sandbox as before.",
+ "rollback": "Unset durableSnapshots for the organization (snapshots taken before stay durable until deleted). Reverting the code is safe: migration 0238 only adds two columns, and an older host agent ignores the payload field and deletes snapshots with their sandbox as before.",
  "metrics": [
   {
    "name": "sandboxes booted from a snapshot after its sandbox was deleted",

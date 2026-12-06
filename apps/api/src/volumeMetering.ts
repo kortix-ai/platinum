@@ -29,7 +29,7 @@ import { ledgerDedupReady } from './billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from './billingSettlementShip';
 import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
-type VolumeBillingKind = 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage';
+type VolumeBillingKind = 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage' | 'browser_recording';
 type Settings = Record<string, unknown>;
 type Epoch = { id: string; effective_at: Date | string; settings: Settings };
 type Interval = {
@@ -87,6 +87,16 @@ const RATE_KEY: Record<VolumeBillingKind, string> = {
   // object store bills Platinum for them like a volume's, so they bill at the
   // volume rate.
   worker_storage: 'billing.volume_gib_hour_micros',
+  // A browser recording's sealed bytes in the region's bucket (browser_recordings, migration
+  // 0229): object storage, billed like a Worker folder.
+  browser_recording: 'billing.volume_gib_hour_micros',
+};
+
+/** A new storage charge recorded in every epoch and charged only in one that turned its flag on
+ *  (shipped off): its hours settle at $0 until then and keep that price after. */
+const CHARGE_FLAG: Partial<Record<VolumeBillingKind, string>> = {
+  worker_storage: 'billing.worker_storage_charge_enabled',
+  browser_recording: 'billing.browser_recording_charge_enabled',
 };
 
 /** The rate an epoch that never recorded a kind's key settles at. The volume
@@ -118,9 +128,10 @@ export function planVolumeBillingSlices(interval: Interval, epochs: Epoch[], end
     const to = Math.min(endMs, epochs[i + 1] ? ms(epochs[i + 1]!.effective_at) : endMs);
     const bytes = interval.billable_bytes;
     if (BigInt(bytes) <= 0n) continue;
-    // Worker storage is recorded in every epoch and charged only in one that
-    // turned billing.worker_storage_charge_enabled on (a new charge, shipped off).
-    const rate = interval.resource_kind === 'worker_storage' && value(e.settings, 'billing.worker_storage_charge_enabled', false) !== true
+    // Worker storage and browser recordings are recorded in every epoch and charged only in one
+    // that turned their CHARGE_FLAG on (a new charge, shipped off).
+    const flag = CHARGE_FLAG[interval.resource_kind];
+    const rate = flag && value(e.settings, flag, false) !== true
       ? 0 : numeric(e.settings, RATE_KEY[interval.resource_kind], rateFallback(interval.resource_kind));
     if (!Number.isSafeInteger(rate)) throw new Error('Volume price must be integer microdollars');
     while (from < to) {
@@ -150,6 +161,8 @@ async function enrollExisting(limit: number): Promise<void> {
       ['sandbox_scratch_disks', "r.state = 'present'"],
       // A Worker folder bills while it holds anything (migration 0165).
       ['worker_storage_usage', 'r.gone_at IS NULL'],
+      // A browser recording bills while it is not deleted (migration 0229).
+      ['browser_recordings', 'r.deleted_at IS NULL'],
     ];
     for (const [source, filter] of sources) {
       const rows = await tx.execute(sql`
@@ -249,7 +262,8 @@ async function settleBatch(
            COALESCE((SELECT v.created_by FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id),
                     (SELECT d.created_by FROM sandbox_scratch_disks d WHERE i.source_kind = 'sandbox_scratch_disks' AND d.id = i.resource_id)) AS created_by,
            COALESCE((SELECT v.name FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id),
-                    (SELECT w.worker FROM worker_storage_usage w WHERE i.source_kind = 'worker_storage_usage' AND w.id = i.resource_id)) AS resource_name
+                    (SELECT w.worker FROM worker_storage_usage w WHERE i.source_kind = 'worker_storage_usage' AND w.id = i.resource_id),
+                    (SELECT r.browser_id FROM browser_recordings r WHERE i.source_kind = 'browser_recordings' AND r.id = i.resource_id)) AS resource_name
     FROM volume_billing_intervals i WHERE i.settled_through < ${new Date(end).toISOString()}::timestamptz
       AND NOT (i.id = ANY(${`{${pass.claimed.join(',')}}`}::bigint[]))
     ORDER BY i.last_attempt_at,i.settled_through,i.id LIMIT ${take} FOR UPDATE OF i SKIP LOCKED

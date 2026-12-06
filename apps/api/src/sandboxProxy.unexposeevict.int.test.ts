@@ -23,15 +23,25 @@ import { __setConfigLoadedForTest } from './config';
 
 process.env.PT_SBX_DOMAIN = 'sbx.test';
 // A host edge that accepts every upgrade and echoes: the open sockets below are
-// real ones, client → this file's control plane → here.
+// real ones, client → this file's control plane → here. `holdUpgrade` holds the
+// next upgrade until it is released (a guest slow to accept).
+let holdUpgrade: { seen: () => void; release: Promise<void> } | null = null;
 const edge = Bun.serve<{ echo: true }>({
   port: 0, hostname: '127.0.0.1',
-  fetch(req, srv) { return srv.upgrade(req, { data: { echo: true } }) ? undefined : new Response('no upgrade', { status: 500 }); },
+  async fetch(req, srv) {
+    const hold = holdUpgrade;
+    if (hold) { holdUpgrade = null; hold.seen(); await hold.release; }
+    return srv.upgrade(req, { data: { echo: true } }) ? undefined : new Response('no upgrade', { status: 500 });
+  },
   websocket: { message(ws, m) { ws.send(m); } },
 });
 process.env.PT_EDGE_PORT = String(edge.port);
 __setConfigLoadedForTest(true);   // the request meter admits nothing before config is read
 const { sandboxesRoute } = await import('./api/sandboxes');
+const { claimAndEnqueueSandboxStop } = await import('./sandboxStopAdmission');
+const { reapExpiredBrowsers } = await import('./browsers/expiry');
+const { STOP_CLOSE } = await import('./browsers/cdpClose');
+const { db } = await import('./db/client');
 const {
   resolveSandboxWebSocketUpgrade, ROUTE_CACHE_TTL_MS, prepareSandboxProxyUpstream, openSandboxProxyUpstream,
   forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy, trackedProxySocketCount,
@@ -45,6 +55,9 @@ const cp = Bun.serve<import('./sandboxProxy').SandboxProxyWSData>({
   async fetch(req, srv) {
     const u = new URL(req.url);
     const host = u.searchParams.get('h') ?? '';
+    // Only this file's sockets: a PTXP machine probes local ports on its own, and
+    // a probe that threw here failed whichever test was running.
+    if (!host) return new Response('not a test socket', { status: 400 });
     const t = u.searchParams.get('t');
     const headers = new Headers(req.headers);
     headers.set('host', host);
@@ -65,6 +78,7 @@ const cp = Bun.serve<import('./sandboxProxy').SandboxProxyWSData>({
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '';
 const SBXS: string[] = [];
+const BROWSERS: string[] = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -116,6 +130,7 @@ afterAll(async () => {
   edge.stop(true);
   if (!pg) return;
   try {
+    for (const id of BROWSERS) await pg`DELETE FROM browsers WHERE id = ${id}`.catch(() => {});
     for (const id of SBXS) {
       await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`.catch(() => {});
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`.catch(() => {});
@@ -265,4 +280,118 @@ dbTest('what does not take a grant away closes nothing: another port exposed or 
   expect((await within(pub.closed, 1000) as any).code).toBe(1008);
   expect(await priv.echo('still')).toBe('still');
   priv.ws.close();
+}, 60_000);
+
+// ── a browser that stops or is deleted ──────────────────────────────────────
+//
+// A stop freezes the guest, so a CDP client's socket on a paused browser stayed
+// open with every command timing out (65-120 s on Dev), and past a delete too,
+// until a later resume reset it (docs/browsers-manage.md promises a pause closes it).
+// The claiming process closes a stopping browser's CDP sockets, and its URLs
+// stay valid: connecting again wakes it. A delete re-judges the sockets against
+// the deleted route (browsers/cdpClose.ts).
+
+/** A sandbox the browsers service made: it carries the browser_id tag. */
+async function browserBox(): Promise<string> {
+  const id = await box();
+  await pg!`UPDATE sandboxes SET metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('browser_id', ${`brw_${ulid()}`}::text) WHERE id = ${id}`;
+  return id;
+}
+
+dbTest('a browser\'s stop closes its open CDP socket within a second; the same URL opens again; its other ports and a plain sandbox keep theirs', async () => {
+  const id = await browserBox();
+  const token = await expose(id, 3000, false);
+  const cdp = await openWs(id, 3000, token);
+  expect(await cdp.echo('Browser.getVersion')).toBe('Browser.getVersion');
+  // Another port of the same browser sandbox, and a plain sandbox's port 3000: not CDP, not closed.
+  const sideToken = await expose(id, 8080, false);
+  const side = await openWs(id, 8080, sideToken);
+  const plain = await box();
+  const plainToken = await expose(plain, 3000, false);
+  const other = await openWs(plain, 3000, plainToken);
+  const gen = await generationOf(id, 3000);
+
+  const t0 = Date.now();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: HOST })).toBeTruthy();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId: HOST })).toBeTruthy();
+  const c = await within(cdp.closed, 1000);
+  expect(c).not.toBe('still open');
+  expect(c).toMatchObject({ code: STOP_CLOSE.code, reason: STOP_CLOSE.reason });
+  console.log(`[metric] open CDP socket closed ${(c as any).at - t0} ms after the stop claim`);
+  expect(trackedProxySocketCount(id)).toBe(1);   // the other port's
+  // Nothing about the grant changed: the URL the client holds opens a new connection (on a
+  // paused browser, the edge wakes it).
+  expect(await generationOf(id, 3000)).toBe(gen);
+  expect(await verdictOf(id, 3000, token)).toBe('upgrade');
+  const again = await openWs(id, 3000, token);
+  expect(await again.echo('reconnected')).toBe('reconnected');
+  again.ws.close();
+  expect(await within(side.closed, 300)).toBe('still open');
+  expect(await side.echo('side')).toBe('side');
+  expect(await other.echo('still here')).toBe('still here');
+  side.ws.close();
+  other.ws.close();
+}, 60_000);
+
+dbTest('a CDP socket still in its handshake when the stop is claimed is closed as it opens; a client that connects after the stop is not', async () => {
+  const id = await browserBox();
+  const token = await expose(id, 3000, false);
+  // The route is read, then the edge holds the upgrade: the stop is claimed in between.
+  let seen!: () => void;
+  const arrived = new Promise<void>((r) => { seen = r; });
+  let release!: () => void;
+  holdUpgrade = { seen, release: new Promise<void>((r) => { release = r; }) };
+  const opening = openWs(id, 3000, token);
+  await arrived;
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: HOST })).toBeTruthy();
+  await Bun.sleep(100);   // the claim's close runs once the proxy module resolves
+  release();
+  const late = await opening;
+  const c = await within(late.closed, 1000);
+  expect(c).not.toBe('still open');
+  expect(c).toMatchObject({ code: STOP_CLOSE.code, reason: STOP_CLOSE.reason });
+  expect(trackedProxySocketCount(id)).toBe(0);
+  // A connect after the stop reads it and is let through: on a paused browser, the edge wakes it.
+  const after = await openWs(id, 3000, token);
+  expect(await after.echo('wake')).toBe('wake');
+  expect(await within(after.closed, 300)).toBe('still open');
+  after.ws.close();
+}, 60_000);
+
+dbTest('the max_duration expiry pause closes the browser\'s open CDP socket too, and its URL opens again', async () => {
+  const id = await box();
+  const browserId = `brw_${ulid()}`;
+  BROWSERS.push(browserId);
+  // Ready, capped at a minute, started five minutes ago: the sweep pauses it.
+  await pg!`UPDATE sandboxes SET metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('browser_id', ${browserId}::text, 'browser_lifetime',
+              jsonb_build_object('max_duration_minutes', 1, 'on_expire', 'pause', 'started_ms', ${Date.now() - 5 * 60_000}::bigint))
+            WHERE id = ${id}`;
+  await pg!`INSERT INTO browsers (id, org_id, sandbox_id, name, ready_at) VALUES (${browserId}, ${ORG}, ${id}, 'expiring', now())`;
+  const token = await expose(id, 3000, false);
+  const cdp = await openWs(id, 3000, token);
+  expect(await cdp.echo('x')).toBe('x');
+  const t0 = Date.now();
+  expect((await reapExpiredBrowsers()).paused).toContain(browserId);
+  const c = await within(cdp.closed, 1000);
+  expect(c).not.toBe('still open');
+  expect(c).toMatchObject({ code: STOP_CLOSE.code, reason: STOP_CLOSE.reason });
+  console.log(`[metric] open CDP socket closed ${(c as any).at - t0} ms after the expiry pass began`);
+  expect((await pg!`SELECT state FROM sandboxes WHERE id = ${id}`)[0].state).toBe('stopping');
+  expect(await verdictOf(id, 3000, token)).toBe('upgrade');
+}, 60_000);
+
+dbTest('a browser\'s sandbox deleted through the sandbox route closes its open CDP socket within a second', async () => {
+  const id = await browserBox();
+  const token = await expose(id, 3000, false);
+  const cdp = await openWs(id, 3000, token);
+  expect(await cdp.echo('x')).toBe('x');
+  const t0 = Date.now();
+  const r = await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
+  expect(r.status).toBe(200);
+  const c = await within(cdp.closed, 1000);
+  expect(c).not.toBe('still open');
+  expect((c as any).code).toBe(1008);
+  expect((c as any).reason).toBe('sandbox no longer routable');
+  console.log(`[metric] open CDP socket closed ${(c as any).at - t0} ms after the delete`);
+  expect(trackedProxySocketCount(id)).toBe(0);
 }, 60_000);

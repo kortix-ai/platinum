@@ -218,6 +218,22 @@ func ifSetMAC(name string, mac net.HardwareAddr) error {
 	return nil
 }
 
+// ipv6ConfDir holds the kernel's per-interface IPv6 settings; a test points it
+// at a fake root.
+var ipv6ConfDir = "/proc/sys/net/ipv6/conf"
+
+// dadOff turns IPv6 duplicate address detection off on iface before its link
+// is bounced for a new MAC. The bounce re-adds the link-local address, and
+// with DAD on it stays tentative for 1-2 s and then changes its flags while
+// the restored guest's workload already runs: Chromium read that as a network
+// change and failed navigations with net::ERR_NETWORK_CHANGED (the host
+// agent's setGuestMACScript, which does the same on images that ship `ip`,
+// says more). The MAC, and so the link-local address, is host-allocated and
+// unique. Best-effort: a kernel without IPv6 has no such file.
+func dadOff(iface string) {
+	_ = os.WriteFile(ipv6ConfDir+"/"+iface+"/accept_dad", []byte("0\n"), 0o644)
+}
+
 // netconfApply is the full native sequence: set the unique per-clone MAC (restore
 // clones share the snapshot's baked MAC otherwise — see ifSetMAC), flush old IPv4
 // addrs, add the new one, link up (lo too — harmless if already up), default
@@ -240,6 +256,7 @@ func netconfApply(iface, ipStr string, prefix int, gwStr, macStr string) error {
 		// reconfigure_net calls (verifyGuestOnIP re-issues every ~50ms) don't
 		// bounce the link each round.
 		if ifi.HardwareAddr.String() != mac.String() {
+			dadOff(iface)
 			if err := ifSetMAC(iface, mac); err != nil {
 				return fmt.Errorf("set mac: %w", err)
 			}
