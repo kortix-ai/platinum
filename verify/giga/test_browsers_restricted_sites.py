@@ -63,7 +63,9 @@ class FakeCtx:
     """The API and the guest as the checks see them; the guest's curl through the preview answers `edge`."""
 
     def __init__(self, port, edge="200", policy='{"blocked": true, "devtools_json": false}'):
+        from core import Target
         self.port, self.edge, self.policy = port, edge, policy
+        self.t = Target(name="dev", api="https://api.example.test", key="k")
         self.reqs, self.execs = [], []
         self.metric, self.time, self.adopt, self.reserve = Mock(), Mock(), Mock(), Mock()
 
@@ -145,7 +147,7 @@ class PublicSite(unittest.TestCase):
         self.assertNotIn("127.0.0.1", ctx.execs[0])
 
     def test_a_site_the_edge_does_not_reach_fails(self):
-        with self.assertRaises(Fail) as e:
+        with patch.object(cb, "_runner_gets_200", return_value=(False, "HTTP 502")), self.assertRaises(Fail) as e:
             cb._public_site(FakeCtx(18126, edge="502"), "sbx_x", 18126)
         self.assertIn("did not answer 200 through its public preview", str(e.exception))
 
@@ -174,7 +176,7 @@ class PublicSite(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 10)
         nobody = free_port()  # nothing listens there: the wait gives up after wait_s
         t0 = time.monotonic()
-        with self.assertRaises(Fail):
+        with patch.object(cb, "_runner_gets_200", return_value=(False, "URLError: refused")), self.assertRaises(Fail):
             cb._public_site(Ctx(nobody), "sbx_x", nobody, wait_s=2)
         self.assertLess(time.monotonic() - t0, 10)
 
@@ -261,32 +263,96 @@ class FullProfileDriver(unittest.TestCase):
         self.assertEqual(fp._drive(ctx, "sbx_x", "set"), "stored")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PublicSiteHairpin(unittest.TestCase):
-    """_public_site: a guest without a route to its own preview is the target's limit (Skip) when the
-    runner reaches the URL, and a Fail when nobody does."""
+    """_public_site where the guest's own GET of its public preview gets no 200: Skip only on a target that
+    declares no such route (core.Target.preview_route: lane and lane-ns by name, or meta.preview_route),
+    a Fail anywhere else; both say what the runner's own GET of the URL got."""
 
-    def _ctx(self):
+    def _ctx(self, name, meta=None, guest="000"):
+        from core import Target
+
         class Ctx:
+            t = Target(name=name, api="https://api.example.test", key="k", meta=meta or {})
+
             def exec(self, sid, cmd, timeout_ms=0, check_rc=True):
-                return ("000\n", "", 0)
+                return (f"{guest}\n", "", 0)
         return Ctx()
 
-    def test_skip_when_only_the_guest_cannot_reach(self):
+    def _run(self, ctx, runner=(False, "HTTP 502")):
         import checks_browsers as cb
-        from core import Skip
-        with patch.object(cb, "_expose", return_value={"url": "https://x.preview.test/"}), \
-             patch.object(cb, "_runner_gets_200", return_value=True):
-            with self.assertRaises(Skip):
-                cb._public_site(self._ctx(), "sbx_1", 18126, wait_s=1)
+        with patch.object(cb, "_expose", return_value={"url": "https://x.preview.test/?t=tok"}), \
+             patch.object(cb, "_runner_gets_200", return_value=runner) as probe:
+            try:
+                return cb._public_site(ctx, "sbx_1", 18126, wait_s=1), probe
+            except Exception as e:  # noqa: BLE001
+                return e, probe
 
-    def test_fail_when_nobody_reaches(self):
-        import checks_browsers as cb
+    def test_the_lanes_declare_no_route_and_skip_with_what_the_runner_saw(self):
+        from core import Skip
+        for name in ("lane", "lane-ns"):
+            got, probe = self._run(self._ctx(name))
+            self.assertIsInstance(got, Skip, name)
+            self.assertIn("declares no route from a guest to its own public preview", str(got))
+            self.assertIn("runner HTTP 502", str(got))
+            probe.assert_called_once_with("https://x.preview.test/")
+
+    def test_any_other_target_fails_with_the_runners_detail_even_when_the_runner_gets_200(self):
         from core import Fail
-        with patch.object(cb, "_expose", return_value={"url": "https://x.preview.test/"}), \
-             patch.object(cb, "_runner_gets_200", return_value=False):
-            with self.assertRaises(Fail):
-                cb._public_site(self._ctx(), "sbx_1", 18126, wait_s=1)
+        for name, runner in (("dev", (False, "URLError: [Errno 111] Connection refused")), ("prod", (True, "HTTP 200")), ("bench", (False, "HTTP 404"))):
+            got, _ = self._run(self._ctx(name), runner)
+            self.assertIsInstance(got, Fail, name)
+            self.assertIn("did not answer 200 through its public preview https://x.preview.test in 1 s: '000'", str(got))
+            self.assertIn(f"the runner's GET: {runner[1]}", str(got))
+
+    def test_meta_preview_route_overrides_the_name(self):
+        from core import Fail, Skip
+        self.assertIsInstance(self._run(self._ctx("lane", {"preview_route": True}))[0], Fail)
+        self.assertIsInstance(self._run(self._ctx("dev", {"preview_route": False}))[0], Skip)
+        # Only a boolean counts.
+        self.assertIsInstance(self._run(self._ctx("lane", {"preview_route": "yes"}))[0], Skip)
+
+    def test_a_guest_that_gets_200_returns_the_origin_on_every_target(self):
+        for name in ("lane", "dev"):
+            got, probe = self._run(self._ctx(name, guest="200"))
+            self.assertEqual(got, "https://x.preview.test")
+            probe.assert_not_called()
+
+
+class RunnerProbe(unittest.TestCase):
+    """_runner_gets_200: (ok, detail), the last try's status or error, tried again until wait_s."""
+
+    def _serve(self, status):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/"
+
+    def test_statuses_and_errors(self):
+        import checks_browsers as cb
+        self.assertEqual(cb._runner_gets_200(self._serve(200), wait_s=0), (True, "HTTP 200"))
+        self.assertEqual(cb._runner_gets_200(self._serve(502), wait_s=0), (False, "HTTP 502"))
+        ok, detail = cb._runner_gets_200(f"http://127.0.0.1:{free_port()}/", wait_s=0)
+        self.assertFalse(ok)
+        self.assertTrue(detail.startswith("URLError: "), detail)
+
+    def test_it_tries_again_until_the_preview_answers(self):
+        import checks_browsers as cb
+        port = free_port()
+        serve_later(self, port, Quiet, delay=1.5)
+        t0 = time.monotonic()
+        ok, detail = cb._runner_gets_200(f"http://127.0.0.1:{port}/", wait_s=10)
+        self.assertEqual((ok, detail), (True, "HTTP 200"))
+        self.assertLess(time.monotonic() - t0, 6)
+
+
+if __name__ == "__main__":
+    unittest.main()
