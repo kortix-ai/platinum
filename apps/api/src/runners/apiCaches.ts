@@ -252,7 +252,7 @@ export async function settleCaches(vols: StickyVolumes = stickyVolumes, at = Dat
         if (lease.volumeId && await vols.mounted(lease.orgId, lease.volumeId)) continue;
         let why = copyRefusal(lease);
         if (!why) why = await cleanStopRefusal(lease.orgId, lease, vols);
-        if (!why) why = await promote(lease.orgId, lease.id, lease.diskId!, lease.finishedAt);
+        if (!why) why = await promote(lease.orgId, lease.id, lease.diskId!, { finishedAt: lease.finishedAt, sha: null, runAt: null });
         if (why) await setLease(lease.id, lease.orgId, { state: 'discarding', reason: why }, ['leased']);
         else promoted++;
       } catch (e: any) {

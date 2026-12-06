@@ -18,6 +18,7 @@ import { afterAll, expect, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { claimPorts } from '../../test/ports';
 import { BROWSER_PORT, CHROMIUM_FLAGS, CLEAR_CERT_DECISIONS_JS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
 
 function findChrome(): string | null {
@@ -49,8 +50,6 @@ const FILTER_NO_NET = join(scratch(), 'filter-no-net.cjs');
 writeFileSync(FILTER_NO_NET, `const f = require(${JSON.stringify(FILTER)});
 module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: (port) => f.policyProven(port, { net: false }) }) };
 `);
-// Below the kernel's ephemeral range (32768 and up), where a client socket could already hold one.
-let nextPort = 21000 + Math.floor(Math.random() * 4000) * 2;
 /** The test site's name in Chromium (mapped to 127.0.0.1): a page on the web, as far as the filter can tell. */
 const SITE_HOST = 'pt-site.test';
 /** Each guest's profile and download directory, by its client URL. */
@@ -59,7 +58,9 @@ const guests = new Map<string, { profile: string; downloads: string; devtools: n
 /** One guest: Chromium with the guest's switches and the CDP proxy in front, with `env` added to
  *  the proxy's. Chromium starts on about:blank when the env names the mode, as the supervisor does. */
 async function guest(proxyEnv: Record<string, string>, startUrl = proxyEnv.PT_BROWSER_CDP_ACCESS ? 'about:blank' : '', beforeStart?: (devtools: number) => void) {
-  const port = (nextPort += 2);
+  // Claimed across the parallel test files (test/ports.ts): a port another file's proxy holds
+  // would leave this guest's client talking to that guest.
+  const port = await claimPorts(2);
   beforeStart?.(port + 1);
   const profile = scratch(), downloads = join(scratch(), 'downloads');
   const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
@@ -688,7 +689,7 @@ test.skipIf(!chrome)('the upgrade\'s clear: a host whose warning page someone pa
   /** Chromium alone on `profile` (no proxy): what the tab shows on the self-signed site; `pass`
    *  goes past its warning page first, as a client of an older filter and policy could. */
   const visit = async (profile: string, pass: boolean) => {
-    const port = (nextPort += 2);
+    const port = await claimPorts(2);
     const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
       : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
     // As the supervisor does before every start: a killed Chromium's locks go.
