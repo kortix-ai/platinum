@@ -1,0 +1,123 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-default-platform",
+  "pr": 4045,
+  "commit": "9ac004bc65f207343e48f1a9c2c2afd78706321d",
+  "claim": "A saved profile keeps the machine of the first browser saved into it: 0 of 5 Windows-saved profiles come back as another OS, down from 5 of 5; browsers.default_platform sets the rest.",
+  "metrics": [
+    {
+      "name": "profiles saved from a Windows browser whose next browser (create naming no platform) presents another OS",
+      "unit": "profiles",
+      "before": 5,
+      "after": 0,
+      "n": 5,
+      "where": "local",
+      "source": "apps/api: a one-off int test built from src/browsers/profilePin.int.test.ts's harness (fake sandbox layer, real Postgres 18 with migrations through 0228): 5 times, create with fingerprint.platform windows, save-profile into a fresh profile, create from it with no fingerprint, compare the drawn PT_BROWSER_FP. Before, with the runtime sources of gh/main 96821b5db: 'MEASURE n=5 other_os=5 other_machine=5'. After, at 9ac004bc65f2: 'MEASURE n=5 other_os=0 other_machine=0'."
+    },
+    {
+      "name": "giga browsers.platform_pin_contract passing against a local API",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=(a local targets.json) python3 -I giga.py run --target local --check browsers.platform_pin_contract against bun src/server.ts on a throwaway Postgres 18. Before: the API with the runtime sources of gh/main 96821b5db, run 20261204T131251-5d5f56 FAIL 'GET /v1/browsers/limits -> 200: default_platform None'. After: the API at 9ac004bc65f2, run 20261204T130924-a20ee5 PASS."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/profilePin.int.test.ts (4 tests: default_platform and GET /limits, the first save pins and later browsers present it, migration 0228 backfill keeps old profiles linux, what a save pins incl. sealed and upload)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(own Postgres 18 DB, both migration lanes) mise exec bun@1.4.2 -- bun test src/browsers/profilePin.int.test.ts: 4 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the runtime sources of gh/main 39d442c36: 0 pass, 4 fail (the browsers row records no machine: Expected {seed, platform}, Received null; not a config key). With only the pin write removed from profiles.ts store(): 2 pass, 2 fail."
+    },
+    {
+      "id": "apps/api/src/browsers/fingerprintMachine.test.ts (precedence, backfill equality, stored machine parsing, browsers.default_platform and its validator)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/fingerprintMachine.test.ts: 4 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's fingerprint.ts (96821b5db) the file does not load: Export named 'machineFor' not found. With the pin placed over an explicit platform in machineFor: 3 pass, 1 fail."
+    },
+    {
+      "id": "verify/giga/checks_browsers_platform.py::browsers.platform_pin_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local --check browsers.platform_pin_contract against bun src/server.ts at 9ac004bc65f2: PASS, run 20261204T130924-a20ee5",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same run against the API with the runtime sources of gh/main 96821b5db (run 20261204T131251-5d5f56): FAIL, GET /v1/browsers/limits -> 200 with default_platform None."
+    },
+    {
+      "id": "apps/api browser and config suites touched by the change",
+      "kind": "integration",
+      "command": "bun 1.4.2, one process per file: browsers.int 30, limits.int 13, browsers.tenancy.int 7, restrictedCdp.int 6, templates.int 16, orphans.int 4, browsers.regions.int 2, browserLive.int 7, browserSigningKeys.int 5, residentialProvider.int 7, residentialSession.profile.int 2, schema-columns-exist.int 1, config.rejectedValue.int 5, config.digitStrings.int 4: all pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api unit files touched by or importing the change",
+      "kind": "unit",
+      "command": "bun 1.4.2: fingerprint 10, limits 6, browsers.regions 7, browsers.regioncreate 4, 13 other src/browsers unit files 109, openapi generate 9 + requestBodies 4, config validate 32 + 5 other config files 32, db lint-migrations 17, assert-journal-applied 14, ownership 9: all pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "SDKs and generated clients",
+      "kind": "unit",
+      "command": "packages/sdk-ts: tsc clean, bun test test/unit.test.ts 108 pass; packages/sdk-py: pytest tests/test_unit.py 157 passed; emit-openapi --check up to date; verify/giga test_*.py 1083 tests, 0 failures",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "9ac004bc65f207343e48f1a9c2c2afd78706321d",
+      "result": "pass",
+      "detail": "browsers.platform_pin_contract PASS on a local API at this commit (run 20261204T130924-a20ee5): GET /v1/browsers/limits default_platform linux, a new and an uploaded profile read fingerprint null, the profile list carries the field.",
+      "source": "verify/giga/giga.py run --target local --check browsers.platform_pin_contract, API from bun src/server.ts (NODE_ENV=development) on a throwaway Postgres 18 with every migration applied"
+    },
+    {
+      "kind": "ci",
+      "commit": "0b0b2038062b55f839ba8648e407c9a3e301572a",
+      "result": "pass",
+      "detail": "After merging gh/main 39d442c36: tsc --noEmit clean in apps/api, emit-openapi --check up to date, and fingerprintMachine 4, profilePin.int 4, limits.int 13, browsers.int 30, config.validate 32, fingerprint 10 all pass; git diff --stat gh/main HEAD lists only this PR's 24 files.",
+      "source": "bunx tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; mise exec bun@1.4.2 -- bun test, one process per file, own Postgres 18 database"
+    },
+    {
+      "kind": "ci",
+      "commit": "151c2c6ac34158e8ddd11b71f656227fa798eb94",
+      "result": "pass",
+      "detail": "After merging gh/main 448caa576 (#3968): tsc --noEmit clean in apps/api and packages/sdk-ts, emit-openapi --check up to date, profilePin.int 4, fingerprintMachine 4, fingerprint 11, limits.int 13, browsers.int 30, tenancy.int 7, restrictedCdp.int 8 and 31 more files all pass; diff against gh/main is this PR's 25 files.",
+      "source": "bunx tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; mise exec bun@1.4.2 -- bun test, one process per file, own Postgres 18 database with both migration lanes"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga browsers.platform_pin (heavy) on the lane",
+      "why": "It starts four real browsers and reads navigator.userAgent over CDP, which needs a browser host and template; none runs locally. The bench lane runs it on this PR head."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR."
+    },
+    {
+      "what": "site-level effect of a Windows default (realty and yelp served counts)",
+      "why": "browsers.default_platform stays linux: on 2026-12-04 camouflage wave 2 found a Windows identity on the Linux guest flagged by fingerprint.com and iphey. Served counts per identity: reports/Browser network fingerprint 2026-12-04.md."
+    }
+  ],
+  "rollback": "browsers.default_platform stays linux, so creates draw what they drew before. To remove the code, revert this PR on main and promote the revert: migration 0228 is expand-only, its two columns are nullable and an older build never reads them.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4045",
+    "reports/Browser network fingerprint 2026-12-04.md",
+    "apps/api/src/browsers/fingerprint.ts",
+    "apps/api/src/browsers/profiles.ts",
+    "apps/api/drizzle/migrations/0228_browser_pinned_machine.sql",
+    "apps/api/src/browsers/profilePin.int.test.ts",
+    "verify/giga/checks_browsers_platform.py",
+    "docs/browsers-identity.md",
+    "docs/browsers-profiles.md"
+  ]
+}

@@ -19,6 +19,8 @@ import { prepareGuestWebSocket } from '../../../edge/src/guestWebSocket';
 import { _test, cdpMessage, retireLiveRelay, tagCdpSocket } from './liveRelay';
 
 const guestPort = Number(process.env.GUEST_PORT);
+// How long an agent's commands wait for this process's first read (a test shortens it).
+if (process.env.AGENT_WAIT_MS) _test.setAgentWaitMs(Number(process.env.AGENT_WAIT_MS));
 const out = (line: string) => process.stdout.write(`${line}\n`);
 // The poll's statements go to the database at once; their answers land `slow` ms late.
 let slow = 0;

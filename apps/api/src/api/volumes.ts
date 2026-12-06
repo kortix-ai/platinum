@@ -17,6 +17,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { audit } from '../audit';
+import { browserSandboxSealed, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled, oneSyncMode } from '../config';
@@ -1840,7 +1841,25 @@ async function runtimeVolumeGate(c: any, next: () => Promise<void>) {
   return next();
 }
 
+// A sealed browser's sandbox (browsers/sealedSandbox.ts) takes no volume: attach, detach, commit, pull
+// and the layout are refused for every key. Before the other gates, which may answer first otherwise.
+async function sealedVolumeGate(c: any, next: () => Promise<void>) {
+  const id = c.req.param('id');
+  const what = sealedRouteFor(c.req.method, c.req.path.slice(c.req.path.indexOf('/' + id)));
+  if (!what) return next();
+  const auth = c.get('auth') as AuthCtx;
+  const [sbx] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes)
+    .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next(); // the route's own answer
+  const refusal = sealedRefusal(what);
+  await audit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
+  return c.json(refusal.body, refusal.status);
+}
+
 export const sandboxVolumesRoute = new Hono<Env>()
+  .use('/:id/volumes', sealedVolumeGate)
+  .use('/:id/volumes/*', sealedVolumeGate)
+  .use('/:id/layout', sealedVolumeGate)
   .use('/:id/volumes', volumeGate)
   .use('/:id/volumes/*', volumeGate)
   .use('/:id/volumes', runtimeVolumeGate)

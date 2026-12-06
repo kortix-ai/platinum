@@ -1,0 +1,255 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-exit-race",
+  "pr": 4106,
+  "commit": "c50eebc811fac2e45150447035a55a7fa184e21a",
+  "claim": "With flags.browser_exit_race a managed-proxy create takes the first in-country exit within 4 s or fails at once; headful first-navigation p90 9085 to 2153 ms on Dev (emulated).",
+  "rollback": "Turn flags.browser_exit_race or limits.org_overrides[org].browserExitRace off: no race runs and grants read as before; a raced sandbox keeps its valid winner. Or revert this PR: the control plane then ignores residentialExitKey and grants the sandbox's own session.",
+  "metrics": [
+    {
+      "name": "headless managed-US browser: first navigation goto to commit, p50",
+      "unit": "ms",
+      "before": 1717,
+      "after": 1165,
+      "n_before": 9,
+      "n_after": 9,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/ab.mjs data/ab.jsonl 10 ctl,race,ctlhf,racehf 2 against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 11:10-11:35 UTC; race arm emulated with two browsers whose guests time CONNECT + TLS to ipinfo.io:443, the faster kept; python3 abstat.py data/ab.jsonl"
+    },
+    {
+      "name": "headful managed-US browser: first navigation goto to commit, p50",
+      "unit": "ms",
+      "before": 2107,
+      "after": 1152,
+      "n_before": 10,
+      "n_after": 9,
+      "where": "dev",
+      "source": "same run as above, arms ctlhf and racehf"
+    },
+    {
+      "name": "headful managed-US browser: first navigation goto to commit, p90",
+      "unit": "ms",
+      "before": 9085,
+      "after": 2153,
+      "n_before": 10,
+      "n_after": 9,
+      "where": "dev",
+      "source": "same run as above, arms ctlhf and racehf"
+    },
+    {
+      "name": "headless first navigation: CONNECT + TLS through the exit (Playwright request timing), p50",
+      "unit": "ms",
+      "before": 1149,
+      "after": 648,
+      "n_before": 9,
+      "n_after": 9,
+      "where": "dev",
+      "source": "same run as above, arms ctl and race, response.request().timing() connectStart to connectEnd"
+    },
+    {
+      "name": "headful heavy page (en.wikipedia.org/wiki/United_States) goto to load, p90",
+      "unit": "ms",
+      "before": 12284,
+      "after": 4554,
+      "n_before": 10,
+      "n_after": 9,
+      "where": "dev",
+      "source": "same run as above, arms ctlhf and racehf"
+    },
+    {
+      "name": "first connection of a fresh managed-US browser, CONNECT + TLS through its exit, p50 (range 356-15809 ms)",
+      "unit": "ms",
+      "before": 866,
+      "n": 39,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench.mjs data/base.jsonl 10 hl,hf,hlp,hfp against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 10:58-11:08 UTC; light_timing.tls"
+    },
+    {
+      "name": "Kortix account config (managed US + saved profile + restricted CDP + headful): create answered, p50",
+      "unit": "ms",
+      "before": 5971,
+      "n": 27,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl"
+    },
+    {
+      "name": "Kortix account config: create answered, p90 (max 66355 ms; tail = guest disk wait, see PR body)",
+      "unit": "ms",
+      "before": 28705,
+      "n": 27,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl"
+    },
+    {
+      "name": "headless managed-US browser: create request to first load event, p50 (p90 12475 ms)",
+      "unit": "ms",
+      "before": 5932,
+      "n": 28,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl"
+    },
+    {
+      "name": "headful managed-US browser: create request to first load event, p50 (p90 11856 ms)",
+      "unit": "ms",
+      "before": 6148,
+      "n": 25,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl"
+    },
+    {
+      "name": "Kortix account config: the create's exit check through the profile's exit, p90 (traced)",
+      "unit": "ms",
+      "before": 16453,
+      "n": 11,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl; python3 tsteps.py data/trace-1240.jsonl"
+    },
+    {
+      "name": "managed BA create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 7135,
+      "n": 26,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 2991, max 11644"
+    },
+    {
+      "name": "managed RS create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 5985,
+      "n": 31,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 3204, max 8987"
+    },
+    {
+      "name": "managed ME create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 3948,
+      "n": 30,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 3263, max 5329"
+    },
+    {
+      "name": "managed AL create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 3656,
+      "n": 31,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 3181, max 7132"
+    },
+    {
+      "name": "managed MK create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 3257,
+      "n": 31,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 2252, max 4934"
+    },
+    {
+      "name": "managed DE create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 2879,
+      "n": 26,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 2042, max 4550"
+    },
+    {
+      "name": "managed US create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 5419,
+      "n": 26,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 2744, max 18348"
+    },
+    {
+      "name": "no-proxy create p50 (zero overhead: flag off or no managed proxy runs no race)",
+      "unit": "ms",
+      "before": 1368,
+      "n": 26,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p90 1500, max 3122. After: not measurable on Dev before merge; startExitRace returns null before any work for a create without a managed proxy (tests: exitRace.test.ts)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/residentialExitRace.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/bbn4106_1796473503 mise exec bun@1.4.2 -- scripts/test-files.sh over 21 residential, browser and sandbox-create integration files, 1 at a time: 0 failed; residentialExitRace.int.test.ts 4 pass, residentialSession.profile.int.test.ts 2 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With residentialGrants.ts's grant key and race wait put back to main's: 2 of 4 fail; the grant carried session e0d47eba instead of the winner's ee62bec3, and answered after 6 ms instead of waiting for the race's deadline."
+    },
+    {
+      "id": "apps/api/src/residentialGrants.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialGrants.test.ts (15 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the same revert: a browser's grant carries the session its race won fails, the grant URL's session was 74cf0a8a instead of c9efe81d."
+    },
+    {
+      "id": "apps/api/src/browsers/exitRace.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitRace.test.ts (9 pass, 0 fail): real CONNECT + TLS through local stand-in proxies",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main df4edce6d there is no browsers/exitRace.ts: the file fails to load, so all 9 fail."
+    },
+    {
+      "id": "apps/api/src/browsers/exitRaceFlag.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitRaceFlag.test.ts (3 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_exit_race.py::browsers.exit_race_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.exit_race_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261205T122631-1c0592",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/config.ts put back to gh/main's, the same run: FAIL, PATCH org-overrides {set: {browserExitRace: true}} -> 400: field \"browserExitRace\" is not patchable (run 20261205T122643-20be18)."
+    },
+    {
+      "id": "verify/giga/test_browsers_exit_race.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_exit_race: 5 tests OK (passes on the contract, restores the org's value, fails where the field is not patchable or a non-boolean is stored)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "a3ab4ba9e131",
+      "result": "pass",
+      "detail": "Dev main baseline (40 creates: phase table) and the emulated race A/B (40 rounds) with the managed residential proxy US; every bench browser and profile was deleted after.",
+      "source": "~/.cache/browser-boot-next/bench.mjs, ab.mjs, analyze.py, abstat.py against https://api-dev.platinum.dev, 2026-12-05 10:55-11:40 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.exit_race (heavy: real browsers, a residential provider) on the load lane",
+      "why": "It needs browser hosts and a residential provider, which a local API has not, and Dev runs main. It runs on this PR's lane pass; until then only the light browsers.exit_race_switch has run."
+    },
+    {
+      "what": "the race on a deployed build through the org override",
+      "why": "Dev deploys main only, so the flag can be switched on there only after merge; the A/B emulated the race with two browsers per round instead."
+    },
+    {
+      "what": "create time with the race on",
+      "why": "Needs a deployed build. The race ends in about 0.6-0.8 s from the request (the winning probe's p50 to p90) and the guest's first outbound connection comes after Chromium spawns at about 0.93 s, so the first grant is expected not to wait; the worst case is 3 s after the request."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "The gate runs on the bench lane once this PR's turn comes; the flag is off there, so it measures the flag-off path."
+    },
+    {
+      "what": "the Kortix account config with the flag on",
+      "why": "A profile browser keeps its profile's exit and is never raced. Its 4-63 s tail is the guest waiting on its disk: create time follows guest io pressure (45 % at 9 s, 94 % at 55 s, 82-98 % in 5 creates that failed 502 on the profile load; bench5/snap.sh 13:07-13:20 UTC)."
+    },
+    {
+      "what": "The after side of the per-country create table (BA, RS, MK, ME, AL, DE, US): a bootstrap model of two independent exits (min of two draws from the measured creates), not a measurement",
+      "why": "Dev deploys main only, so the flag cannot run on Dev before merge; the lane's browsers.exit_race_switch and the first prod roll with the flag on are the real measurements. A saved profile's browser is not raced."
+    }
+  ]
+}

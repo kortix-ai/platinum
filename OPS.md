@@ -696,6 +696,64 @@ setting; hosts do not change.
 | `brightdata` | `BRIGHTDATA_CUSTOMER_ID` (after `brd-customer-`), `BRIGHTDATA_ZONE`, `BRIGHTDATA_ZONE_PASSWORD` | `brd.superproxy.io:44445` | `-session-glob_<key>`; a new peer after 5 idle minutes |
 | `massive` | `MASSIVE_PROXY_USERNAME`, `MASSIVE_API_KEY` | `network.joinmassive.com:65534` | `-session-<key>`, flex mode, 24 hours at most |
 
+**Targeting beyond the country** (`state`, `city`, `asn`, `network: mobile`;
+`apps/api/src/residentialTargeting.ts`). IPRoyal: US state (by name) or city,
+not both; no ASN; no mobile pool. Bright Data residential zone: state, city,
+ASN (ASN not with a state or city); no mobile pool. Massive: state
+(subdivision), city, ASN up to 65536, and the mobile pool (`-type-mobile`).
+A request no listed provider serves is refused with 400
+`residential_targeting_unsupported`; a grant only ever goes to a provider that
+serves its session's targeting, so removing Massive from the list refuses the
+grants of running mobile sessions (fail closed) rather than moving them.
+
+`residential.targeting_enabled` (off by default) gates NEW targeted requests.
+One org's `limits.org_overrides[org].residentialTargeting` (true or false)
+decides for that org alone: `PATCH /internal/admin/org-overrides/<org>`
+`{"set":{"residentialTargeting":true}}`, and `{"unset":["residentialTargeting"]}`
+to hand it back to the flag. Turn the flag on only after the deploy that ships
+targeting has reached every control-plane node (an older node builds a grant
+from the country alone, so a targeted sandbox it served would leave
+untargeted), AND after the giga check `browsers.proxy_targeting` has passed on
+that deployment: it turns targeting on for its own org through the override,
+never the flag, and asserts `exit_in_target` per provider for a city, a state
+and an ASN. Not before.
+
+Rolling back past that release: turn the flag off first (and unset any org's
+`residentialTargeting`), then keep every targeted sandbox off the older
+release, STOPPED ONES INCLUDED: a browser's sandbox has `auto_resume` on, so a
+stopped one resumes on the older release with an untargeted exit at its next
+request. Take `auto_resume` away from all of them, which lists them:
+
+    UPDATE sandboxes SET auto_resume = false
+     WHERE deleted_at IS NULL
+       AND metadata->'network'->'residential' ?| array['state','city','asn','network']
+    RETURNING id, org_id, state;
+
+then stop the ones it lists as running. A resume asked for by hand on the older
+release still leaves untargeted: where that is not acceptable, delete the listed
+sandboxes through the API instead (`DELETE /v1/sandboxes/<id>`; a browser's
+through `DELETE /v1/browsers/<id>`). `residentialTargeting.int.test.ts` runs
+this statement against Postgres with a stopped targeted sandbox.
+Sandboxes created while the flag was on keep their targeting on this release
+whatever the flag says.
+
+**Exit checks.** A managed browser looks its exit up in its guest; a sandbox's
+targeted `network.residential_proxy` is looked up by the control plane, through
+the sandbox's own session, before the create or `POST /network` applies it
+(`apps/api/src/residentialExit.ts`: one ~2 KB request to ipinfo.io through the
+platform's provider account, not metered to the org; up to 8 s on a targeted
+create). An exit in another AS than asked is refused with 502
+`proxy_exit_asn_mismatch`; with `strict_target`, one placed outside the state or
+city with 502 `proxy_exit_outside_target`; otherwise a city or state is
+reported (`exit_in_target`, `residential_exit`), not enforced.
+Unverified: IPRoyal's city names of more than one word. Its docs give
+single-word examples only (`_city-berlin`), and the panel and API send the
+name with spaces and punctuation removed (`_city-newyork`); the giga check's
+IPRoyal city case uses a one-word city. Until a multi-word city is seen to land
+there (`exit_in_target: true` for, say, New York through IPRoyal alone), treat
+IPRoyal multi-word cities as unverified; Bright Data and Massive document
+multi-word names.
+
 Bright Data residential is for KYC-verified companies only. Port 44445 goes
 with Bright Data's current certificate; 22225 and 33335 went with the
 certificates that expired on 2026-09-25. Sources and the username grammar of
@@ -832,6 +890,37 @@ Pages (`alertKey`), once per condition until it clears:
 curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" https://resi-api.iproyal.com/v1/me
 curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" "https://resi-api.iproyal.com/v1/residential-subusers?per_page=50"
 ```
+
+## 6d. Restricted CDP after a deploy
+
+A restricted browser's guest runs the CDP filter and managed policy its create wrote, and its CDP
+proxy keeps the filter it loaded for its life. When a deploy raises the filter generation
+(`apps/api/src/browsers/guest/cdp-filter.cjs` `GENERATION`), browsers created before it still run
+the older rules until each is brought up to date: the next CDP URL, live link or resume does that
+in place (`browsers/service.ts keepRestrictedCurrent`), and a stale browser is never woken by a
+connection (`browsers/restrictedGate.ts wakeRefused`). CDP URLs and live links minted before the
+deploy (up to 24 hours) would still reach the older guest. So, once such a deploy is done, in each
+region, run the sweep below.
+
+Only after `deploy-cp` is green on EVERY control-plane node of the region: a node still on the
+older code mints a CDP URL without the check and exposes the port again, undoing the sweep for that
+browser. Run it again if a node was rolled after it.
+
+```bash
+# Count first: restricted browsers not recorded at this generation, running and not.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$PT_API_URL/internal/admin/browsers/restricted-revoke-stale"
+# Then act: their CDP ports are unexposed (every earlier URL and live link stops working; nothing
+# is resumed or billed), and running ones restart their CDP proxy, so open WebSockets drop.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$PT_API_URL/internal/admin/browsers/restricted-revoke-stale?dry_run=false"
+```
+
+The answer counts `stale`, `running`, `not_running`, `revoked`, `proxies_restarted` and
+`proxies_upgrading` (an upgrade held that guest's lock, and restarts its proxy itself), and lists
+any that `failed`. Run it again until `failed` is empty. Owners get their browsers back with a new
+CDP URL or a resume, which upgrades them first. An upgrade that fails answers 503 (ask for the CDP
+URL again); three failures within an hour answer `409 browser_cdp_restrict_stale`, and the
+browser has to be recreated. An upgrade that waited too long for another one's lock, or whose exec
+never answered, is not counted.
 
 ---
 

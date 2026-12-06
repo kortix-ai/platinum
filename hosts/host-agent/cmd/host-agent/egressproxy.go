@@ -258,6 +258,10 @@ type proxyEntry struct {
 	// for the whole keepalive lifetime. Every re-apply closes these connections;
 	// the guest reconnects and is dispatched against the replacement entry.
 	active *liveSplices
+	// retired is set when the entry leaves the registry: proxyUnregister (before
+	// it finalizes the residential counter) or a proxyRegister that replaces it.
+	// A handler holding it may still be dialing; dialForEntry refuses it.
+	retired atomic.Bool
 	// live tracks the connections this sandbox currently holds OPAQUE, so a
 	// re-apply has something to tear down. Only spliced connections are in it —
 	// plus a :443 connection that upgraded to 101, which is a splice by another
@@ -402,6 +406,9 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 	ent.spliceGen.Store(live.gen0())
 	proxyReg.byIP[ip] = ent
 	proxyReg.byTap[tap] = ip
+	if prev != nil {
+		prev.retired.Store(true)
+	}
 	proxyReg.Unlock()
 	if closedSplices+closedParsed > 0 {
 		secretLog("closed %d spliced and %d parsed connection(s) for %s: egress policy generation changed",
@@ -473,6 +480,8 @@ func proxyUnregister(ip string) {
 		ent = e
 		delete(proxyReg.byTap, e.tap)
 		sandboxID = e.sandboxID
+		// Before finalizeResidential below: see residentialCounterFor.
+		e.retired.Store(true)
 	}
 	delete(proxyReg.byIP, ip)
 	proxyReg.Unlock()

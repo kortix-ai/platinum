@@ -59,6 +59,9 @@ import { volumeS3Front } from './api/volumeS3';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
+import { PROXY_HEADER } from './crossRegionProxy';
+import { RECORDING_FILE_PATH, readRecordingToken, recordingResponse } from './browsers/recordings';
+import { startRecordingKeeper } from './browsers/recordingCollect';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
@@ -86,22 +89,27 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
-import { cdpMessage, liveUpgrade, retireLiveRelay, tagCdpSocket } from './browsers/liveRelay';
+import { cdpMessage, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
+import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
+import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
-import { startBrowserOrphanReaper, startBrowserTemplateKeeper } from './browsers/service';
+import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
+import { startBrowserTemplateCopies } from './browsers/regionCopies';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
 import { daytonaConfig } from './compat/daytona/config';
+import { compatBrowserPrefixes, mountBrowserCompat } from './compat/browsers/mount';
 import { authenticateCompat } from './compat/core/auth';
 import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
 import { startBrowserExpirySweep } from './browsers/expiry';
+import { startCompatIdleSweep } from './compat/browsers/idleEnd';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startVolumeSourceRunLoop } from './vol/source/service';
@@ -112,7 +120,6 @@ import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { chunkReportsDrained } from './vol/chunks';
-import { startChunkCatalogCopy } from './vol/chunkCatalogCopy';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
@@ -139,7 +146,7 @@ import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
-import { isHomeRegion } from './cpRegion';
+import { isHomeRegion, PT_REGION } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
@@ -160,7 +167,7 @@ import { startResidentialRefill } from './residentialRefill';
 import { startResidentialHealthProbe } from './residentialHealth';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { orgRuntimes, workersGate } from './runtimeAccess';
-import { listRegions } from './regions';
+import { apiOriginForRegion, listRegions } from './regions';
 import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
@@ -1863,6 +1870,10 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // call a browser's in-guest signer makes with its own per-browser token, checked
 // in the handler (browsers/webBotAuth.ts).
 app.route('/', webBotAuthRoute);
+// CAPTCHA solving — the routes a browser's in-guest agent calls with its own per-browser token
+// (browsers/captcha.ts GUEST_PREFIX), checked by the route's own middleware: PUBLIC, before the
+// /v1/* authMiddleware, like the Web Bot Auth sign call.
+app.route('/', captchaGuestRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
@@ -1893,6 +1904,22 @@ app.post(`${PTXP_LINK_PATH}/check`, ptxpAgentLinkCheck);
 // credential minted by POST /v1/workers/:name/storage-credentials. See
 // src/workerStorage.ts.
 app.all(`${WORKER_STORAGE_PATH}/*`, (c: any) => handleWorkerStorage(c.req.raw));
+
+// Browser session recordings' MP4s — PUBLIC in the sense a live link is: the URL's token
+// (GET /v1/browsers/:id/recordings/:rid mints it, expiring) is the credential, so a <video>
+// element plays it without a header. A recording is read where it was recorded: a token naming
+// another region is answered by that region (browsers/recordings.ts).
+app.get(`${RECORDING_FILE_PATH}/:file`, async (c: any) => {
+  const m = /^(brec_[0-9A-Z]{26})\.mp4$/.exec(c.req.param('file'));
+  if (!m) return c.json({ error: 'no such recording', code: 'not_found' }, 404);
+  const token = c.req.query('t');
+  const claims = token ? readRecordingToken(token) : null;
+  if (claims?.g && claims.g !== PT_REGION && c.req.header(PROXY_HEADER) !== '1') {
+    const { forwardToRegion } = await import('./crossRegionProxy');
+    return forwardToRegion(c, apiOriginForRegion(claims.g));
+  }
+  return recordingResponse(m[1], token, c.req.header('range'), c.req.query('download') === '1');
+});
 
 app.use('/v1/*', authMiddleware);
 
@@ -2329,6 +2356,12 @@ app.use('/sandbox/*', compatTombstoneGate('daytona'));
 app.use('/toolbox/*', compatTombstoneGate('daytona'));
 app.route('/sandbox', daytonaCompatRoute);
 app.route('/toolbox', daytonaToolboxRoute);
+
+// Cloud-browser SDK compatibility (compat/browsers): the Browserbase and Steel APIs at
+// /compat/<vendor>/v1/ paths, each behind flags.compat_<vendor>_enabled. Every vendor call becomes
+// /v1/browsers requests sent through this app in-process (internalRequest.ts), so the /v1
+// middleware (scopes, suspension, soft-delete, spend gates, regions, audit) applies unchanged.
+mountBrowserCompat(app, (req) => app.fetch(req));
 
 // Identity probe — UI uses this to know what the current token is allowed
 // to do (admin vs org), pick which buttons to render, etc.
@@ -3156,6 +3189,8 @@ app.get('/metrics', async (c) => {
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
     ...volLines,
+    // The CAPTCHA solver's balance and refusals (browsers/captcha.ts).
+    ...captchaMetricsLines(),
     ...conflictCopyMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
@@ -3338,6 +3373,9 @@ const hiddenApiPrefixes = (): string[] => [
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
+  // Cloud-browser vendor surfaces (compat/browsers): each vendor's own API reference describes
+  // them, so they are never in Platinum's spec or SDKs.
+  ...compatBrowserPrefixes(),
 ];
 app.get('/openapi.json', async (c) => {
   if (bootOpenApiJSON !== null) {
@@ -3579,11 +3617,17 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
+startBrowserStaleStartSweep(() => regionLeader.isLeader());
+// Session recordings: the leader reads every running recorded browser's chunks out, settles open
+// recordings of browsers that stopped, and erases recordings past their retention (regional).
+startRecordingKeeper(() => regionLeader.isLeader());
 // Every browser kind's current template (browsers/service.ts): built at boot and checked every
 // 10 minutes while Browsers are on, so no create waits for a build. The home region's leader
 // only: the template catalogue is global, and a build stamps its host's region on the row,
 // which every create that names no region inherits.
 startBrowserTemplateKeeper(() => isHomeRegion() && regionLeader.isLeader());
+// Each region keeps its own copy of the current browser templates (browsers/regionCopies.ts).
+startBrowserTemplateCopies(() => regionLeader.isLeader());
 // Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.
@@ -3605,6 +3649,15 @@ startAdminRollups(() => regionLeader.isLeader());
 // Browsers past their max_duration_minutes are paused, or deleted when they asked
 // (browsers/expiry.ts). Region leader: browsers and sandboxes are regional.
 startBrowserExpirySweep(() => regionLeader.isLeader());
+// Kernel and Anchor sessions left idle past the timeout their create asked for END (released, then
+// deleted) instead of pausing, as those vendors end them (compat/browsers/idleEnd.ts). Region leader.
+startCompatIdleSweep(() => regionLeader.isLeader());
+// Every API process beats the compat held-socket registry from boot (compat/browsers/heldActivity.ts):
+// the idle sweep ends nothing while any live process's beat is stale.
+idleEndHold.start();
+// Sandboxes past their ttl_seconds are deleted (sandboxTtl.ts). Region leader:
+// sandboxes are regional.
+startSandboxExpirySweep(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the
@@ -3678,13 +3731,14 @@ startResidentialRefill(() => globalLeader.isLeader());
 // Every node: probes each residential provider once a minute while two or more
 // are configured, so this node's grants skip one that fails. See residentialHealth.ts.
 startResidentialHealthProbe();
+// Every node: settles the CAPTCHA solves nobody follows any more (billed once, or failed free),
+// and reads the solver's balance every 10 minutes (an alert below the threshold). See browsers/captcha.ts.
+startCaptchaLoops();
 // Promotion credit with a lifetime (billing_promotions.credit_ttl_seconds): take
 // back what is left unspent once it expires. Global tables, so the global leader.
 startPromotionExpiry(() => globalLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
-// The legacy chunk catalog's sample, copied into the refs table (vol/chunkCatalogCopy.ts).
-startChunkCatalogCopy(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.
@@ -3856,9 +3910,12 @@ const server = Bun.serve(scopeServe({
           // rebuilt Request returns false, passing req works). Header parsing
           // inside resolveSandboxWebSocketUpgrade uses mappedReq so it sees the
           // rewritten Host (and the stamped x-pt-peer-ip).
+          // A browser's display stream opens for a live link only, which this route never takes.
+          const screen = screenRefusal(mappedReq);
+          if (screen) return screen;
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
-          await tagCdpSocket(r.data);
+          const no = await tagCdpSocket(r.data); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -3894,12 +3951,13 @@ const server = Bun.serve(scopeServe({
           // returns false, passing req works). Same pattern as the terminal
           // upgrade below. Header parsing inside resolveSandboxWebSocketUpgrade
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
-          // A live link's token is checked first and swapped for one of ours (browsers/liveRelay.ts).
+          // A live link's token is checked first and swapped for one of ours (browsers/liveRelay.ts);
+          // a browser's display stream opens for a live link only.
           const live = await liveUpgrade(reqWithPeer);
           if (live instanceof Response) return live;
           const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer);
           if (r.kind === 'response') return r.response;
-          await tagCdpSocket(r.data, live?.link);
+          const no = await tagCdpSocket(r.data, live?.link, live ?? {}); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -4001,9 +4059,17 @@ const server = Bun.serve(scopeServe({
         const { eq } = await import('drizzle-orm');
         const [row] = await db.select({
           orgId: sandboxes.orgId, state: sandboxes.state, runtime: sandboxes.runtime, deletedAt: sandboxes.deletedAt,
+          metadata: sandboxes.metadata,
         }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
         const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
         if (refused) return refused;
+        // A sealed browser's sandbox gets no shell (browsers/sealedSandbox.ts); only browsers' sandboxes
+        // are asked, once ownership is proven above, and an unsealed one is recorded as touched.
+        const { browserSandboxSealed } = await import('./browsers/sealedSandbox');
+        if (await browserSandboxSealed(sandboxId, row!.metadata, { touch: true })) {
+          const sealedRefused = terminalPreflight(sandboxId, { ...row!, sealed: true }, auth, req.headers.get('upgrade'));
+          if (sealedRefused) return sealedRefused;
+        }
       }
       // The per-sandbox cap on long-held calls (sandboxHolds.ts). No Hono
       // limiter sees this branch, and each open costs two sandbox reads, a TLS
@@ -4450,6 +4516,13 @@ async function gracefulShutdown(signal: string) {
   } else {
     console.log(`[control-plane] drain complete`);
   }
+  // A browser create answered before its exit check (browsers.answer_at_restore) finishes the check
+  // after its response: wait for those too, within the same deadline, or the browser is left
+  // starting (reapStrandedStarts cleans it up later).
+  try {
+    const left = await drainBrowserFinishes(Math.max(0, deadline - Date.now()));
+    if (left) console.warn(`[control-plane] ${left} browser exit check(s) still running at exit`);
+  } catch {}
   // Bounded (it never throws, and gives up 1 s after it started): a dead
   // database leaves the row to go stale, as after a crash.
   await liveRetired;
@@ -4483,6 +4556,9 @@ async function gracefulShutdown(signal: string) {
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}
+  // This process's held-socket beat goes with it (compat/browsers/heldActivity.ts): left to age, it
+  // would hold every compat idle end in the region until it expired.
+  try { await idleEndHold.drop(); } catch {}
   // Close BOTH pools. sqlControl was missed, so every blue-green swap orphaned
   // up to PT_DB_POOL_CONTROL_MAX connections — measured on prod 2026-08-05: a
   // dead CP still held 10 idle server connections five minutes after exiting.

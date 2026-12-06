@@ -406,6 +406,9 @@ const HeartbeatBody = z.object({
   // failed-starts. Cheap (stat + readdir), sent every 30 s.
   snapshotTemplates: z.array(z.object({
     name: z.string(),
+    // Baked with the guest page cache kept (template.snapshot keepPageCache).
+    // seedBaker.ts pageCacheRebakeStep re-bakes a browser snapshot without it.
+    pageCacheKept: z.boolean().optional(),
   })).optional(),
   // Per-host storage breakdown for the dashboard's macOS-style storage
   // panel. Categories list is fixed by the host-agent (templates /
@@ -657,6 +660,10 @@ const HeartbeatBody = z.object({
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
   chPrefaultHoleAware: z.boolean().optional(),
+  // 1 once the host honours template.snapshot keepPageCache and reports which
+  // snapshots kept the cache (snapshotTemplates[].pageCacheKept). Sent with volV
+  // on every beat; a beat with volV and without it drops it (a rolled-back agent).
+  templatePageCacheV: z.number().int().min(0).max(1_000_000).optional(),
   // Whether this host forwards guest IPv6 (host-agent guestip6.go): on, the
   // uplink it leaves by, or why it is off. Observability only.
   guestIPv6: z.object({
@@ -2044,7 +2051,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2090,6 +2097,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.forkKeepMemoryV !== undefined) md.forkKeepMemoryV = body.forkKeepMemoryV;
       else if (body.volV !== undefined) delete md.forkKeepMemoryV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
+      // Heartbeat-owned and able to go down, like volPrewarmV: the seed baker
+      // re-bakes a browser snapshot lacking the page-cache mark only on a host
+      // that has it (seedBaker.ts pageCacheRebakeStep).
+      if (body.templatePageCacheV !== undefined) md.templatePageCacheV = body.templatePageCacheV;
+      else if (body.volV !== undefined) delete md.templatePageCacheV;
       if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
       // Absent (an older agent) leaves the last value alone; null clears it.
       if (body.guestInput !== undefined) {

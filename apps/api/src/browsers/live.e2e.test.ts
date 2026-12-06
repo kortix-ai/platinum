@@ -164,7 +164,14 @@ beforeAll(async () => {
     // The guest's managed policy for this Chromium's DevTools port, written before it starts, as
     // its supervisor writes it (image.ts restrictedPolicy). Every Chromium on the machine reads the
     // directory, so run only the restricted-guest tests this way (-t 'restricted browser').
-    guests.restricted.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: FILTER }, mapped, 'about:blank',
+    // The filter's real proof, all but its network step: this machine has none of the guest's
+    // network rules (restricted-net.e2e.test.ts runs them, with that step).
+    const noNet = join(mkdtempSync(join(tmpdir(), 'pt-live-e2e-f-')), 'filter-no-net.cjs');
+    dirs.push(dirname(noNet));
+    writeFileSync(noNet, `const f = require(${JSON.stringify(FILTER)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: (port) => f.policyProven(port, { net: false }) }) };
+`);
+    guests.restricted.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: noNet }, mapped, 'about:blank',
       (devtools) => writeFileSync(join(POLICY_DIR, 'pt-restricted-cdp.json'), JSON.stringify(restrictedPolicy(devtools))));
   } else {
     const only = join(mkdtempSync(join(tmpdir(), 'pt-live-e2e-f-')), 'filter-only.cjs');
@@ -321,7 +328,10 @@ test.skipIf(!chrome)('a handoff holds the agent: input refused while the person 
   // block "all": reads stop too, but a new target is still let go.
   _test.started({ ...handoff, id: 'hnd_E2E2', block: 'all' });
   _test.gates.set(SBX, { ...handoff, id: 'hnd_E2E2', block: 'all' });
-  expect((await agent.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a)).error?.message).toContain('handoff hnd_E2E2');
+  // The agent's script is refused as the script throwing the refusal (Playwright reads a CDP error there as a navigation).
+  const refusedScript = await agent.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a);
+  expect(refusedScript.error).toBeUndefined();
+  expect(refusedScript.result.exceptionDetails.text).toContain('handoff hnd_E2E2');
   expect((await agent.call('Runtime.runIfWaitingForDebugger', {}, a)).error).toBeUndefined();
   _test.ended({ ...handoff, id: 'hnd_E2E2', status: 'done' });
   const after = await agent.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }, a);
@@ -674,9 +684,11 @@ test.skipIf(!chrome)('block "all": an answer to a command sent before the handof
   const seen = JSON.stringify(agent.events.splice(0));
   _test.ended({ ...h, status: 'done' });
   person.close();
-  console.log(`[live e2e] block all: the agent's earlier evaluate answered ${answer.error ? `an error (${String(answer.error.message).slice(0, 40)}...)` : 'with ' + JSON.stringify(answer.result).slice(0, 60)}; code in its events: ${seen.includes('913577')}`);
+  const withheldText = answer.error?.message ?? answer.result?.exceptionDetails?.text;
+  console.log(`[live e2e] block all: the agent's earlier evaluate answered ${withheldText ? `an exception (${String(withheldText).slice(0, 40)}...)` : 'with ' + JSON.stringify(answer.result).slice(0, 60)}; code in its events: ${seen.includes('913577')}`);
   expect(JSON.stringify(answer)).not.toContain('913577');
-  expect(answer.error?.message).toContain('the answer is withheld');
+  // An evaluation's answer is withheld as its script throwing the refusal.
+  expect(answer.result?.exceptionDetails?.text).toContain('the answer is withheld');
   expect(seen).not.toContain('913577');
   // The page did move to ?code=: the agent saw the move, without the query.
   expect(seen).toContain('Page.navigatedWithinDocument');
@@ -709,10 +721,11 @@ test.skipIf(!chrome)('block "all": an id the agent reuses during the handoff doe
   _test.ended({ ...h, status: 'done' });
   person.close();
   const answers = agent.received.filter((m) => JSON.parse(m).id === 9001).map((m) => JSON.parse(m));
-  console.log(`[live e2e] block all, id 9001 reused: ${answers.length} answers (${answers.map((x) => x.error ? 'error' : 'result').join(', ')}); code in them: ${JSON.stringify(answers).includes('604412')}`);
+  const withheldOne = (x: Msg) => !!x.result?.exceptionDetails?.text?.includes('the answer is withheld');
+  console.log(`[live e2e] block all, id 9001 reused: ${answers.length} answers (${answers.map((x) => withheldOne(x) ? 'withheld' : x.error ? 'error' : 'result').join(', ')}); code in them: ${JSON.stringify(answers).includes('604412')}`);
   expect(JSON.stringify(answers)).not.toContain('604412');
-  expect(answers.some((x) => x.error?.message?.includes('the answer is withheld'))).toBe(true);
-  expect(answers.some((x) => x.result && !x.error)).toBe(true);
+  expect(answers.some(withheldOne)).toBe(true);
+  expect(answers.some((x) => x.result && !x.error && !withheldOne(x))).toBe(true);
   agent.close();
 }, 20_000);
 
@@ -1032,8 +1045,8 @@ test.skipIf(!chrome)('a drive link clicks and types into a page while a handoff 
         // Under block "input" the agent keeps its reads: it sees the value in the field.
         expect(await evalIn(agent, a, 'pw.value')).toBe(text);
       } else {
-        // Under block "all" it does not.
-        expect((await agent.call('Runtime.evaluate', { expression: 'pw.value', returnByValue: true }, a)).error?.message).toContain(`handoff ${h.id}`);
+        // Under block "all" it does not: the refusal comes back as the script throwing it (liveScope.ts thrownAnswer).
+        expect((await agent.call('Runtime.evaluate', { expression: 'pw.value', returnByValue: true }, a)).result?.exceptionDetails?.text).toContain(`handoff ${h.id}`);
         expect((await agent.call('Input.dispatchKeyEvent', key('x')[0]!, a)).error?.message).toContain(`handoff ${h.id}`);
       }
     } finally {
@@ -1048,4 +1061,105 @@ test.skipIf(!chrome)('a drive link clicks and types into a page while a handoff 
   }
   console.log(`[live e2e] a drive link during a handoff: ${report.join('; ')}`);
   drv.close(); agent.close();
+}, 20_000);
+
+// Last in the file: without the key filter, Ctrl+Shift+Q quits this Chromium.
+test.skipIf(!chrome)('a control link\'s keys edit the page and never reach Chromium\'s shortcuts: Ctrl+T, Ctrl+W, Ctrl+=, Ctrl+Shift+Q', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: 'data:text/html,<title>keys</title><input id=i>' });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(300);
+  const pages = async () => (await agent.call('Target.getTargets', {})).result.targetInfos.filter((t: any) => t.type === 'page').length;
+  const before = await pages();
+  const ctl = await cdp('control');
+  const s = await attach(ctl, targetId);
+  await ctl.call('Page.bringToFront', {}, s);
+  const key = async (k: string, code: string, vk: number, modifiers: number) => {
+    const out: Msg[] = [];
+    for (const type of ['rawKeyDown', 'keyUp']) out.push(await ctl.call('Input.dispatchKeyEvent', { type, key: k, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers }, s));
+    await Bun.sleep(150);
+    return out;
+  };
+  // Through the agent's full CDP URL Ctrl+T opens a tab (Chrome for Testing 159): the shortcut is real.
+  const full = await cdp('agent');
+  const f = await attach(full, targetId);
+  await full.call('Page.bringToFront', {}, f);
+  for (const type of ['rawKeyDown', 'keyUp']) await full.call('Input.dispatchKeyEvent', { type, key: 't', code: 'KeyT', windowsVirtualKeyCode: 84, nativeVirtualKeyCode: 84, modifiers: 2 }, f);
+  await Bun.sleep(800);
+  const opened = await pages();
+  for (const t of (await agent.call('Target.getTargets', {})).result.targetInfos) {
+    if (t.type === 'page' && t.targetId !== targetId && !t.url.startsWith(SITE())) await agent.call('Target.closeTarget', { targetId: t.targetId });
+  }
+  await Bun.sleep(300);
+  const base = await pages();
+  await ctl.call('Page.bringToFront', {}, s);
+  // Through a control link: each is refused, and nothing happens.
+  const refusedKeys = [] as string[];
+  for (const [k, code, vk, m] of [['t', 'KeyT', 84, 2], ['w', 'KeyW', 87, 2], ['=', 'Equal', 187, 2], ['Q', 'KeyQ', 81, 2 | 8]] as const) {
+    const [down, up] = await key(k, code, vk, m);
+    if (down!.error?.message?.includes('a control live link sends input and watches') && up!.error) refusedKeys.push(code);
+  }
+  await Bun.sleep(800);
+  const after = await pages();
+  const alive = !!(await agent.call('Browser.getVersion', {})).result?.product;
+  const dpr = (await agent.call('Runtime.evaluate', { expression: 'devicePixelRatio', returnByValue: true }, a)).result.result.value;
+  // A person still edits: type, select all, copy, paste.
+  await agent.call('Runtime.evaluate', { expression: 'i.focus()' }, a);
+  expect((await ctl.call('Input.insertText', { text: 'hello' }, s)).error).toBeUndefined();
+  for (const [k, code, vk, m] of [['a', 'KeyA', 65, 2], ['c', 'KeyC', 67, 2], ['End', 'End', 35, 0], ['v', 'KeyV', 86, 2]] as const) {
+    const [down] = await key(k, code, vk, m);
+    expect(down!.error).toBeUndefined();
+  }
+  const value = (await agent.call('Runtime.evaluate', { expression: 'i.value', returnByValue: true }, a)).result.result.value;
+  console.log(`[live e2e] Ctrl+T through the full CDP URL: ${before} -> ${opened} pages; through a control link refused ${refusedKeys.length}/4, `
+    + `pages ${base} -> ${after}, browser alive ${alive}, devicePixelRatio ${dpr}; editing keys gave ${JSON.stringify(value)}`);
+  expect(opened).toBe(before + 1);
+  expect([refusedKeys.length, after, alive, dpr, value]).toEqual([4, base, true, 1, 'hellohello']);
+  full.close(); ctl.close(); agent.close();
+}, 20_000);
+
+test.skipIf(!chrome)('a control link\'s keys without Ctrl: New (235), Close (236) and Shift+Escape are refused; typing and editing go on', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: 'data:text/html,<title>plain</title><input id=i>' });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(300);
+  const pages = async () => (await agent.call('Target.getTargets', {})).result.targetInfos.filter((t: any) => t.type === 'page').length;
+  const before = await pages();
+  const ctl = await cdp('control');
+  const s = await attach(ctl, targetId);
+  await ctl.call('Page.bringToFront', {}, s);
+  const press = async (p: object, text?: string) => {
+    const down = await ctl.call('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...p, ...(text ? { text } : {}) }, s);
+    const up = await ctl.call('Input.dispatchKeyEvent', { type: 'keyUp', ...p }, s);
+    await Bun.sleep(100);
+    return [down, up] as const;
+  };
+  const refusedKeys: string[] = [];
+  for (const [name, p] of [
+    ['New (235)', { windowsVirtualKeyCode: 235, nativeVirtualKeyCode: 235 }],
+    ['Close (236)', { windowsVirtualKeyCode: 236, nativeVirtualKeyCode: 236 }],
+    ['Shift+Escape', { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27, modifiers: 8 }],
+  ] as const) {
+    const [down] = await press(p);
+    if (down.error?.message?.includes('a control live link sends input and watches')) refusedKeys.push(name);
+  }
+  await Bun.sleep(600);
+  const after = await pages();
+  const alive = !!(await agent.call('Browser.getVersion', {})).result?.product;
+  // Typing and editing: a b @ space c, Backspace, two lefts, Delete.
+  await agent.call('Runtime.evaluate', { expression: 'i.focus()' }, a);
+  const k = (key: string, code: string, vk: number, modifiers = 0) => ({ key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+  const typed = [
+    await press(k('a', 'KeyA', 65), 'a'), await press(k('b', 'KeyB', 66), 'b'), await press(k('@', 'Digit2', 50, 8), '@'),
+    await press(k(' ', 'Space', 32), ' '), await press(k('c', 'KeyC', 67), 'c'), await press(k('Backspace', 'Backspace', 8)),
+    await press(k('ArrowLeft', 'ArrowLeft', 37)), await press(k('ArrowLeft', 'ArrowLeft', 37)), await press(k('Delete', 'Delete', 46)),
+    await press(k('Escape', 'Escape', 27)),
+  ];
+  const value = (await agent.call('Runtime.evaluate', { expression: 'i.value', returnByValue: true }, a)).result.result.value;
+  console.log(`[live e2e] keys without Ctrl through a control link: refused ${refusedKeys.join(', ')}; pages ${before} -> ${after}, `
+    + `browser alive ${alive}; typing and editing gave ${JSON.stringify(value)}`);
+  expect(refusedKeys).toEqual(['New (235)', 'Close (236)', 'Shift+Escape']);
+  expect(typed.flat().filter((r) => r.error)).toEqual([]);
+  expect([after, alive, value]).toEqual([before, true, 'ab ']);
+  ctl.close(); agent.close();
 }, 20_000);

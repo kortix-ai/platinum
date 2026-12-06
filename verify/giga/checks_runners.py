@@ -411,6 +411,52 @@ def runners_image_wiring(ctx):
     ctx.metric("runner_flavor", flavor)
 
 
+GIT_MIRROR_PROBE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runner_git_mirror_probe.sh")
+
+
+def _spec_file(path):
+    """A file of the runner image's bundle as this release's recipe builds it (runner_image_2404.json)."""
+    import base64, io, tarfile
+    with open(RUNNER_SPEC) as f:
+        spec = json.load(f)
+    for step in spec.get("steps", []):
+        if step.get("op") == "copy" and step.get("dst") == "/tmp/ci-image-files.tar.gz":
+            with tarfile.open(fileobj=io.BytesIO(base64.b64decode(step["content_b64"]))) as t:
+                return t.extractfile(path).read()
+    raise Fail(f"{RUNNER_SPEC} has no image bundle with {path}")
+
+
+@check("runners.git_mirror_checkout", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_git_mirror_checkout(ctx):
+    """The git warm cache in a runner VM (run-job.git.sh, CI_GIT_MIRROR=job, which organization
+    runners get): nothing is downloaded at boot, a fetch of another repository asks the runner
+    cache nothing, and the job's own checkout (git init with the runner's template, its token as
+    an extraheader, a depth-1 fetch) asks for its repository id's mirror with that token, borrows
+    it, and ends self-contained at the fetched commit. The runner cache is a stand-in on the VM's
+    loopback, so nothing reaches GitHub or the host. The image's run-job.git.sh is used when it
+    is this version (it names core.alternateRefsCommand), else the one this release's recipe
+    bundles (runner_image_2404.json)."""
+    import base64
+    name = _runner_template(ctx)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    _, rc, _ = ctx.exec(sid, "grep -q alternateRefsCommand /opt/ci/run-job.git.sh", check_rc=False)
+    script = "/opt/ci/run-job.git.sh"
+    if rc != 0:
+        body = base64.b64encode(_spec_file("opt/ci/run-job.git.sh")).decode()
+        ctx.exec(sid, "base64 -d > /tmp/run-job.git.sh <<'B64'\n" + body + "\nB64")
+        script = "/tmp/run-job.git.sh"
+        ctx.note(f"{name} carries an older run-job.git.sh: ran the release's own copy in it")
+    with open(GIT_MIRROR_PROBE, "rb") as f:
+        probe = base64.b64encode(f.read()).decode()
+    out, rc, _ = ctx.exec(sid, "base64 -d > /tmp/git-mirror-probe.sh <<'B64'\n" + probe + "\nB64\n"
+                               f"bash /tmp/git-mirror-probe.sh {script} 2>&1", timeout_ms=120000, check_rc=False)
+    if rc != 0 or not out.rstrip().endswith("ok"):
+        raise Fail(f"{name}: the git warm cache checkout exited {rc}: {out[-400:]!r}")
+    m = re.search(r"checkout_ms=(\d+)", out)
+    ctx.metric("git_mirror_checkout_ms", int(m.group(1)) if m else None)
+    ctx.metric("git_mirror_image_script", script == "/opt/ci/run-job.git.sh")
+
+
 # The image's baked action archives (recipe.ts ACTION_ARCHIVES, bake-actions.sh): how many, and the
 # ones that are not one gzip tar with one top-level directory (the runner refuses those).
 ARCHIVE_DIR = "/opt/ci/action-archives"
