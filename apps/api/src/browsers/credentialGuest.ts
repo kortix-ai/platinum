@@ -353,7 +353,15 @@ async function openTab(cdp, ctx, origins) {
       await done; state.loaded = null;
       await sleep(SETTLE_MS);
     },
-    async close() { await cdp.send('Target.closeTarget', { targetId }).catch(() => {}); },
+    // The page runs no more script before it is closed: what it would send as it goes (a timer's
+    // tick, a pagehide or unload handler's keepalive request) leaves once the tab's requests are no
+    // longer refused, and a request paused as the session ends goes on. A round trip after it answers
+    // whatever was paused before.
+    async close() {
+      await cdp.send('Emulation.setScriptExecutionDisabled', { value: true }, s).catch(() => {});
+      await cdp.send('Page.getFrameTree', {}, s).catch(() => {});
+      await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+    },
   };
 }
 
