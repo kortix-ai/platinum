@@ -263,3 +263,30 @@ class FullProfileDriver(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublicSiteHairpin(unittest.TestCase):
+    """_public_site: a guest without a route to its own preview is the target's limit (Skip) when the
+    runner reaches the URL, and a Fail when nobody does."""
+
+    def _ctx(self):
+        class Ctx:
+            def exec(self, sid, cmd, timeout_ms=0, check_rc=True):
+                return ("000\n", "", 0)
+        return Ctx()
+
+    def test_skip_when_only_the_guest_cannot_reach(self):
+        import checks_browsers as cb
+        from core import Skip
+        with patch.object(cb, "_expose", return_value={"url": "https://x.preview.test/"}), \
+             patch.object(cb, "_runner_gets_200", return_value=True):
+            with self.assertRaises(Skip):
+                cb._public_site(self._ctx(), "sbx_1", 18126, wait_s=1)
+
+    def test_fail_when_nobody_reaches(self):
+        import checks_browsers as cb
+        from core import Fail
+        with patch.object(cb, "_expose", return_value={"url": "https://x.preview.test/"}), \
+             patch.object(cb, "_runner_gets_200", return_value=False):
+            with self.assertRaises(Fail):
+                cb._public_site(self._ctx(), "sbx_1", 18126, wait_s=1)
