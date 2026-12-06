@@ -26,7 +26,7 @@
 
 import { createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
-import { and, count, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { db } from '../db/client';
 import { isUniqueViolation } from '../db/pgErrors';
@@ -358,7 +358,7 @@ async function browserRow(auth: AuthCtx, browserId: string) {
     // Whether the browser records its display (#4031's browsers.record). Read off the row as JSON,
     // so this holds before and after that column exists.
     record: sql<string | null>`to_jsonb(browsers.*) ->> 'record'`,
-  }).from(browsers).where(and(eq(browsers.id, browserId), eq(browsers.orgId, auth.orgId))).limit(1);
+  }).from(browsers).where(and(eq(browsers.id, browserId), eq(browsers.orgId, auth.orgId), isNull(browsers.poolKey))).limit(1);
   if (!b || b.deletedAt) throw new BrowserError(404, 'not_found', 'browser not found');
   return b;
 }

@@ -128,6 +128,12 @@ export const browsers = pgTable('browsers', {
   // earlier, or touched through a control plane without the gate during a deploy), so a sealed profile
   // never loads into it (browsers/profiles.ts markSealedForLoad).
   pristineAt: timestamp('pristine_at', { withTimezone: true }),
+  // Set while the browser is in its org's warm pool (browsers/warmPool.ts): the pool's key (kind,
+  // network and the org's create settings). A pooled browser is no caller's yet: reads, lists, counts
+  // and events leave it out, and its sandbox is platform inventory (metadata.pool). A create that
+  // claims it clears this, once; it never goes back. Index browsers_org_pool_idx (org_id, pool_key) over
+  // the pooled rows only: migrations/2026-12-05-browsers-warm-pool-index.sql (CONCURRENTLY, so not here).
+  poolKey: text('pool_key'),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)

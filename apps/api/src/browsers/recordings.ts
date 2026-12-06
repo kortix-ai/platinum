@@ -104,7 +104,8 @@ export type RecordingView = ReturnType<typeof recordingView>;
 async function browserOf(auth: AuthCtx, browserId: string): Promise<{ id: string; orgId: string; state: BrowserState }> {
   const [r] = await db.select({ id: browsers.id, orgId: browsers.orgId, deletedAt: browsers.deletedAt, state: sandboxes.state, sbxDeleted: sandboxes.deletedAt })
     .from(browsers).leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
-    .where(and(eq(browsers.id, browserId), orgScope(auth, browsers))).limit(1);
+    // A pooled browser (warmPool.ts) is no caller's until a create claims it.
+    .where(and(eq(browsers.id, browserId), orgScope(auth, browsers), isNull(browsers.poolKey))).limit(1);
   if (!r) throw new BrowserError(404, 'not_found', 'browser not found');
   return { id: r.id, orgId: r.orgId, state: { deleted: !!r.deletedAt || !!r.sbxDeleted || r.state === 'deleted', running: r.state === 'running' } };
 }

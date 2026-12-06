@@ -1,5 +1,5 @@
 {
-  "id": "5ee52f6b-494e-477d-8cbd-3075c3c25c41",
+  "id": "066a0087-e878-46ab-874d-80f5ff2aed22",
   "prevId": "7b09b575-fd6a-4a7d-a2e6-c65ddf9c9c5d",
   "version": "7",
   "dialect": "postgresql",
@@ -5803,43 +5803,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "profile_id": {
-          "name": "profile_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist": {
-          "name": "persist",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "last_persist_at": {
-          "name": "last_persist_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_persist_error": {
-          "name": "last_persist_error",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist_claim": {
-          "name": "persist_claim",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist_claim_at": {
-          "name": "persist_claim_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "captcha": {
           "name": "captcha",
           "type": "jsonb",
@@ -5945,9 +5908,52 @@
           "primaryKey": false,
           "notNull": false
         },
+        "profile_id": {
+          "name": "profile_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "persist": {
+          "name": "persist",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "last_persist_at": {
+          "name": "last_persist_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_persist_error": {
+          "name": "last_persist_error",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "persist_claim": {
+          "name": "persist_claim",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "persist_claim_at": {
+          "name": "persist_claim_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "pristine_at": {
           "name": "pristine_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pool_key": {
+          "name": "pool_key",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -19103,12 +19109,6 @@
         "finalized_at": {
           "name": "finalized_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held": {
-          "name": "held",
-          "type": "boolean",
           "primaryKey": false,
           "notNull": false
         },
