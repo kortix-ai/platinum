@@ -39,7 +39,7 @@
     {
       "id": "apps/api/src/api/browsers.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ir_instrel_744401_1796599360 mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (81 pass, 0 fail; 84 with the flag test after merging main): instant release answers deleting while the sandbox delete is held, reads deleting then deleted, browser.deleted once; an org without it waits; retryLostReleases retries a refused teardown past the grace, once",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ir_instrel_744401_1796599360 mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (81 pass, 0 fail; 84 with the flag test after merging main): deleting while the sandbox delete is held, then deleted, browser.deleted once; an org without it waits; a refused teardown retried past the grace, once",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With the route not asking for instant release (main's call), both new tests fail: 0 pass, 2 fail (the DELETE waits on the held sandbox delete until the test times out)."
