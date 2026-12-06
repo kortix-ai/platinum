@@ -49,7 +49,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
-func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clearSSHKeys bool) (any, error) {
+func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clearSSHKeys, durable bool) (any, error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -172,7 +172,11 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	go guestSyncClock(sandboxID)
 	// Restore needs cpu/ram for the cold boot (no config.json to read them
 	// from) — persist alongside.
-	snapMetaB, _ := json.Marshal(map[string]any{"diskOnly": true, "cpu": v.cpu, "ramMb": v.ramMb})
+	snapMeta := map[string]any{"diskOnly": true, "cpu": v.cpu, "ramMb": v.ramMb}
+	if durable {
+		snapMeta["durable"] = true // outlives the sandbox (snapshot_durable.go)
+	}
+	snapMetaB, _ := json.Marshal(snapMeta)
 	if err := os.WriteFile(filepath.Join(snapDir, "snap-meta.json"), snapMetaB, 0644); err != nil {
 		return nil, fmt.Errorf("write snap-meta: %w", err)
 	}
@@ -388,7 +392,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			releaseIP(ipOct)
 			return "", err
 		}
-		patched, err := patchSnapshotConfig(cfgBytes, oldMac, mac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"))
+		patched, err := patchSnapshotConfig(cfgBytes, oldMac, mac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), vmRateLimitsFor(sandboxID))
 		if err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
@@ -479,7 +483,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		if len(cfg.Disks) > 0 {
 			diskDst = cfg.Disks[0].Path
 		}
-		patched, err := patchSnapshotConfig(cfgBytes, mac, mac, tapName, diskDst, filepath.Join(jailDir, "vsock.sock"))
+		patched, err := patchSnapshotConfig(cfgBytes, mac, mac, tapName, diskDst, filepath.Join(jailDir, "vsock.sock"), vmRateLimitsFor(sandboxID))
 		if err != nil {
 			cleanupNet()
 			return "", fmt.Errorf("patch restore config: %w", err)
@@ -560,7 +564,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		"--seccomp", "true",
 	}
 	_ = vsockCid
-	cmd, err := startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
+	cmd, err := restoreVMLaunch.startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
 	if err != nil {
 		if tapName != "" {
 			teardownTAP(tapName)
@@ -580,12 +584,19 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	wakePeerReconcileIfMember(sandboxID)
 	go watchCHExit(sandboxID, cmd, epoch)
 
-	// Wait for apiSock so we can talk to CH.
-	for i := 0; i < 200; i++ {
-		if _, err := os.Stat(apiSock); err == nil {
-			break
-		}
-		time.Sleep(2 * time.Millisecond)
+	// Wait until CH's API ANSWERS, not until its socket file exists. The file
+	// appears before CH accepts on it, and CH answers nothing until --restore
+	// finishes, which under a burst of restores on one host runs past the 400 ms
+	// this loop used to allow. The resume below then failed ("Error opening HTTP
+	// socket: Connection refused"), was logged as a warning, and the guest stayed
+	// PAUSED: the wait for its agent ran the full 20 s and the control plane
+	// cold-booted the create instead (Dev h3 2026-12-04 22:27:48: a 20-create
+	// burst, one restore 31.6 s; the only resume warn and the only
+	// "guest unreachable post-restore" on the host in two hours).
+	// waitCHAPIReady is the wait loadAndResume already uses for the same reason.
+	if err := restoreVMLaunch.waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
+		restoreVMFailTeardown(sandboxID, clone)
+		return "", fmt.Errorf("restore: %w", err)
 	}
 
 	// ─── critical section for clones ───
@@ -600,11 +611,12 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		defer release() // unlock + reap the per-source map entry
 	}
 
-	// CH 51 restore comes up Paused. Resume explicitly.
-	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
-		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
-			log.Printf("[host-agent] restoreVM resume warn for %s: %s", sandboxID, out)
-		}
+	// CH 51 restore comes up Paused. Resume explicitly. A resume that fails
+	// leaves the guest paused, so fail now: waiting on its agent only delays
+	// the caller's fallback.
+	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil && !resumeAlreadyRunning(out) {
+		restoreVMFailTeardown(sandboxID, clone)
+		return "", fmt.Errorf("resume after restore: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 
@@ -642,6 +654,27 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	}
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
+}
+
+// restoreVMLaunch is how restoreVM starts the hypervisor and waits for its API:
+// a var so tests can drive its failure branches without a hypervisor.
+var restoreVMLaunch = struct {
+	startCH        func(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*exec.Cmd, error)
+	waitCHAPIReady func(sandboxID, apiSock, chLogPath string, chPid int) error
+}{startCH, waitCHAPIReady}
+
+// restoreVMFailTeardown stops a restore that failed with its hypervisor
+// launched. An in-place restore (sandbox.restore) runs in the jail of a STOPPED
+// sandbox: its rootfs and stop-snap are the user's, so the disk is kept, as
+// every other failure branch of that handler keeps it (main.go sandbox.restore:
+// stopVM there would turn a transient failure into data loss). A clone's jail
+// is the new sandbox's own and goes, as on the clone handler's other failures.
+func restoreVMFailTeardown(sandboxID string, clone bool) {
+	if clone {
+		stopVM(sandboxID)
+		return
+	}
+	stopVMKeepDisk(sandboxID)
 }
 
 // ─────────────── snapshot template + restore-clone ───────────────
@@ -713,14 +746,40 @@ type snapshotMeta struct {
 	RamMb    int    `json:"ramMb"`
 	Cpu      int    `json:"cpu"`
 	BuiltAt  string `json:"builtAt"`
+	// FsFrozen: the guest's root filesystem was frozen across the capture, so
+	// every clone restores frozen and restoreCloneFrom thaws it (thawFS).
+	FsFrozen bool `json:"fsFrozen,omitempty"`
+}
+
+// templateCaptureQuiesce freezes a template builder's root filesystem for its
+// capture and reports whether the capture is taken frozen (its clones then
+// thaw, restoreCloneOpts). A guest that refuses the freeze is captured
+// unfrozen, as every capture was before this freeze existed, rather than
+// failing the capture: a template that cannot be built is worse than one taken
+// the old way. The refused freeze is thawed best-effort first, so a freeze that
+// landed after its RPC gave up (or one another caller left behind) does not
+// ride into a capture whose meta says it is not frozen.
+func templateCaptureQuiesce(sandboxID, templateName string, freeze func() (stopQuiesce, error), thaw func() error) bool {
+	quiesce, qerr := freeze()
+	switch quiesce {
+	case stopQuiesceFrozen:
+		return true
+	case stopQuiesceRefused:
+		log.Printf("[host-agent] template capture %s (%s): guest fs would not freeze (%v); capturing unfrozen, as before the freeze existed", templateName, sandboxID, qerr)
+		if terr := thaw(); terr != nil {
+			log.Printf("[host-agent] template capture %s (%s): fs_thaw after the refused freeze failed (%v); the guest's own %dms watchdog thaws it", templateName, sandboxID, terr, stopFreezeHoldMs)
+		}
+	}
+	return false
 }
 
 // snapshotTemplate pauses a running pool VM, takes a CH snapshot under
 // /var/platinum/data/snapshot-templates/<name>/, and copies the live rootfs into
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
 // the source sandbox is deleted). Source VM is killed afterwards. keepPageCache
-// leaves the guest's page cache in the image (prepTemplateGuest).
-func snapshotTemplate(sandboxID, templateName string, keepPageCache bool) (_ any, err error) {
+// leaves the guest's page cache in the image (prepTemplateGuest); densify
+// densifies the capture's rootfs after the snapshot (densify.go).
+func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify bool) (_ any, err error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -781,6 +840,28 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache bool) (_ any
 	// caller keeps the page cache, drop_caches and a zero-touch of free RAM. Best-effort.
 	prepTemplateGuest(sandboxID, keepPageCache)
 
+	// Quiesce block I/O across pause+snapshot, as a stop does (stop_quiesce.go).
+	// CH v52 saves the virtio-blk queue as the guest sees it and drops a request
+	// the backend accepted but had not completed. A capture taken with one in
+	// flight restores EVERY clone with a dead disk: Dev h3 2026-12-04, a node:22
+	// capture taken right after boot, whose clones' first disk request carried an
+	// invalid guest address (CH: GetHostAddress(InvalidGuestAddress)) and every
+	// file read after it was EIO, while the sandboxes read running and node -v
+	// still answered from the captured page cache. The other host's capture of
+	// the same template, the same minute, restored fine.
+	//
+	// ROLLBACK: a capture taken frozen says so in its meta.json (fsFrozen) and
+	// only an agent that reads the field thaws its clones. An agent rolled back
+	// past it restores every clone of such a capture with its root filesystem
+	// frozen: the guest's own fs_freeze watchdog, held in the captured memory,
+	// thaws each clone up to stopFreezeHoldMs (60 s) after it resumes, and until
+	// then its writes block (the old agent's clone-hygiene identity step, a
+	// write, waits out its own ~25 s budget first). Recapture those templates,
+	// or roll forward, after such a rollback.
+	fsFrozen := templateCaptureQuiesce(sandboxID, templateName,
+		func() (stopQuiesce, error) { return freezeGuestForStopSnapshot(sandboxID) },
+		func() error { return thawGuestFS(sandboxID) })
+
 	start := time.Now()
 	if out, perr := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); perr != nil {
 		return nil, fmt.Errorf("pause: %w: %s", perr, out)
@@ -815,7 +896,8 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache bool) (_ any
 	meta := snapshotMeta{
 		Name: templateName, GuestIP: v.ip, GuestMac: v.mac,
 		RamMb: 0, Cpu: 0, // filled if caller passes them via cmd payload
-		BuiltAt: time.Now().UTC().Format(time.RFC3339),
+		BuiltAt:  time.Now().UTC().Format(time.RFC3339),
+		FsFrozen: fsFrozen,
 	}
 	mb, _ := json.Marshal(meta)
 	_ = os.WriteFile(filepath.Join(snapDir, "meta.json"), mb, 0644)
@@ -826,6 +908,17 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache bool) (_ any
 	// Pull the just-written memory image into page cache so the FIRST fork
 	// doesn't fault its working set from disk (see warmSnapshotPageCache).
 	go warmOneSnapshot(snapDir)
+	// One extent instead of the sparse image's thousand, so a burst of restores
+	// does not queue on the source inode inside XFS (densify.go).
+	if densify {
+		// Only when the control plane asks (the template's org has templateDensify).
+		// The marker lets the boot sweep finish a copy a restart cut short.
+		if err := markDensifyWanted(snapDir); err != nil {
+			log.Printf("[host-agent] densify %s: marker: %v (restores keep the sparse rootfs)", templateName, err)
+		} else {
+			densifyTemplateRootfsAsync(templateName, snapDir)
+		}
+	}
 
 	totalMs := time.Since(start).Milliseconds()
 	var size int64
@@ -1009,9 +1102,21 @@ type cloneImage struct {
 	// thawFS: the image was taken with the guest root filesystem frozen (a stop
 	// snapshot, stop_quiesce.go), so every write in the clone blocks until thawed.
 	thawFS bool
+	// fastNet: skip the shell MAC stamp (setGuestMAC) when the guest agent is
+	// native, because its reconfigure_net sets the MAC by netlink before the
+	// address (invm-agent netconfApply). Set from the restore_clone payload for
+	// an org with restoreFastNet; off by default, so every other restore runs
+	// the stamp exactly as before.
+	fastNet bool
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false)
+}
+
+// restoreCloneOpts is restoreClone with the per-call options the control plane
+// may send (fastNet: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1031,7 +1136,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 	return restoreCloneFrom(sandboxID, cloneImage{
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
-		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true,
+		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
+		thawFS: meta.FsFrozen,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1141,7 +1247,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
-	patched, err := patchSnapshotConfig(cfgBytes, img.bakedMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"))
+	patched, err := patchSnapshotConfig(cfgBytes, img.bakedMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), vmRateLimitsFor(sandboxID))
 	if err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
@@ -1245,12 +1351,19 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	go watchCHExit(sandboxID, cmd, epoch)
 	tCh := time.Now()
 
-	// Wait for api.sock to exist (CH writes it once it's ready).
-	for i := 0; i < 200; i++ {
-		if _, err := os.Stat(apiSock); err == nil {
-			break
-		}
-		time.Sleep(2 * time.Millisecond)
+	// Wait until CH's API ANSWERS, not until its socket file exists. The file
+	// appears before CH accepts on it, and CH answers nothing until --restore
+	// finishes, which under a burst of restores on one host runs past the 400 ms
+	// this loop used to allow. The resume below then failed ("Error opening HTTP
+	// socket: Connection refused"), was logged as a warning, and the guest stayed
+	// PAUSED: the wait for its agent ran the full 20 s and the control plane
+	// cold-booted the create instead (Dev h3 2026-12-04 22:27:48: a 20-create
+	// burst, one restore 31.6 s; the only resume warn and the only
+	// "guest unreachable post-restore" on the host in two hours).
+	// waitCHAPIReady is the wait loadAndResume already uses for the same reason.
+	if err := waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("restore: %w", err)
 	}
 
 	// ── NO LOCK NEEDED ──
@@ -1263,11 +1376,12 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// template spawned on one host under burst). All control below is over vsock,
 	// which is independent of the guest IP and of bridge membership.
 
-	// Resume: CH 51 restore comes up Paused (verified empirically).
-	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
-		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
-			log.Printf("[host-agent] resume warn: %s", out)
-		}
+	// Resume: CH 51 restore comes up Paused (verified empirically). A resume
+	// that fails leaves the guest paused, so fail now instead of after the 20 s
+	// agent wait below: the control plane's cold-boot fallback starts at once.
+	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil && !resumeAlreadyRunning(out) {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("resume after restore: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 	tResume := time.Now()
@@ -1313,7 +1427,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// (restoreColdFallback.ts), whose CRNG is its own.
 	// The new machine-id and host keys are made alongside the network steps
 	// below and waited for before the clone is reported running.
-	finishHygiene, err := startCloneHygiene(sandboxID, hygieneSharedImage)
+	finishHygiene, nativeAgent, err := startCloneHygiene(sandboxID, hygieneSharedImage)
 	if err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("clone hygiene: CRNG reseed refused, not serving a clone of a shared memory image: %w", err)
@@ -1333,7 +1447,15 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Stamp the unique per-clone MAC BEFORE reconfigure_net (so the IP lands on it).
 	// Stateful clones share the snapshot's baked MAC otherwise → bridge can only
 	// unicast to one of them and the rest stall on inbound. Synchronous + idempotent.
-	setGuestMAC(sandboxID, newMac)
+	//
+	// For an org with restoreFastNet (img.fastNet) and a native agent, the
+	// stamp is skipped: reconfigure_net below sets the MAC by netlink before the
+	// address (invm-agent netconfApply). The shell stamp forks sh, two cats and
+	// three ip in the guest: on Dev (2026-12-05) reconf= was 110-183 ms of a
+	// 241-315 ms restore.
+	if !(img.fastNet && nativeAgent) {
+		setGuestMAC(sandboxID, newMac)
+	}
 
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
@@ -1455,9 +1577,11 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 // Any virtio-fs device is dropped: no fs backend is ever running at restore
 // time, and CH aborts the whole restore on a device whose vhost-user socket
 // cannot be connected.
-// The NIC's and guest disks' rate limiters are set to this host's PT_VM_*
-// flags (applyVMRateLimitsToSnapConfig).
-func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string) ([]byte, error) {
+// The NIC's and guest disks' rate limiters are set to lim
+// (applyVMRateLimitsToSnapConfig): the caller passes vmRateLimitsFor(sandboxID),
+// this host's PT_VM_* flags with the sandbox's own disk numbers when its org
+// has them (vm_disklimits.go).
+func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string, lim vmRateLimits) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
 		return nil, fmt.Errorf("config json: %w", err)
@@ -1495,7 +1619,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	delete(c, "fs")
 	// This host's per-sandbox speed limits, not the ones the template or source
 	// was captured under (vm_ratelimit.go): a warm-pool create is this restore.
-	if lim := vmRateLimitsFromEnv(); applyVMRateLimitsToSnapConfig(c, lim) {
+	if applyVMRateLimitsToSnapConfig(c, lim) {
 		log.Printf("[host-agent] clone/restore config: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
 			lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
 	}
@@ -1603,6 +1727,9 @@ type templateSnapshotReq struct {
 	// The seed baker sets it for the browser templates. Absent (an older control
 	// plane, every other template) is false, the drop as before.
 	KeepPageCache bool `json:"keepPageCache"`
+	// Densify the capture's rootfs after the snapshot (densify.go). Set by the
+	// control plane for an org with templateDensify; absent = no.
+	Densify bool `json:"densify"`
 }
 
 // prepTemplateGuest readies a template builder's guest for its snapshot.
@@ -2334,4 +2461,10 @@ func warmSkipLabel(read int64, skipped string) string {
 		return "none"
 	}
 	return strings.ReplaceAll(skipped, " ", "_")
+}
+
+// resumeAlreadyRunning: ch-remote's answer when the VM it was asked to resume
+// is not paused, which is the state a resume wants.
+func resumeAlreadyRunning(out []byte) bool {
+	return strings.Contains(string(out), "VM is not Paused") || strings.Contains(string(out), "Running")
 }

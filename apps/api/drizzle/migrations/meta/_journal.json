@@ -1597,6 +1597,13 @@
       "when": 1796500054620,
       "tag": "0237_browser_auto_mode",
       "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1796522232644,
+      "tag": "0238_snapshot_durable",
+      "breakpoints": true
     }
   ]
 }

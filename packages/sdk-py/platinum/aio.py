@@ -33,7 +33,15 @@ from . import (
     ExecResult,
     NotFoundError,
     PlatinumConnectionError,
+    FILE_WRITE_PART_BYTES,
+    MAX_EXEC_TIMEOUT_MS,
     PlatinumError,
+    _FILE_WRITE_PARTS_IN_FLIGHT,
+    _file_parts,
+    _join_argv,
+    _join_failed,
+    _sized_file_body,
+    _write_limit_from,
     PlatinumTimeoutError,
     ProcessEvent,
     ProcessLogs,
@@ -156,6 +164,7 @@ class AsyncPlatinum:
         self.health = _AsyncHealth(self)
         self.webhooks = _AsyncWebhooks(self)
         self.browsers = _AsyncBrowsers(self)
+        self.snapshots = _AsyncSnapshots(self)
         self.secrets = _AsyncSecrets(self)
         self.volumes = _AsyncVolumes(self)
 
@@ -262,6 +271,26 @@ class AsyncPlatinum:
         """Identity + role of the current bearer token."""
         return cast("dict[str, Any]", await self.request("GET", "/v1/me"))
 
+
+class _AsyncSnapshots:
+    """Snapshots by their id alone. A durable snapshot (an organization
+    setting) outlives its sandbox; these find and delete it after the sandbox
+    is gone. Boot a new sandbox from one with ``await sandboxes.from_snapshot()``."""
+
+    def __init__(self, c: "AsyncPlatinum"):
+        self._c = c
+
+    async def get(self, snapshot_id: str) -> dict[str, Any]:
+        """GET /v1/sandboxes/snapshots/:id. ``sandbox_deleted`` says whether its sandbox is gone."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
+
+    async def delete(self, snapshot_id: str) -> dict[str, Any]:
+        """DELETE /v1/sandboxes/snapshots/:id: its row, its bill and its disk on the host."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
+
+
 class _AsyncSandboxes:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
@@ -359,6 +388,29 @@ class _AsyncSandboxes:
         s = await self.get(sandbox_id)
         return AsyncSandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                             host_id=s.get("hostId"))
+
+    async def from_snapshot(self, snapshot_id: str, *, wait_for_running: bool = False,
+                            wait_timeout_ms: Optional[int] = None) -> "AsyncSandbox":
+        """A new sandbox from one of your organization's snapshots (POST
+        /v1/sandboxes/from-snapshot), on the host that holds it. With durable
+        snapshots on for the organization, this also works after the
+        snapshot's sandbox was deleted. Waits like create(): with
+        ``wait_for_running=True`` (or ``wait_timeout_ms``) it returns only once
+        the sandbox is running, or raises."""
+        query = None
+        rpc_timeout = None
+        effective_wait = wait_timeout_ms if wait_timeout_ms is not None else 60_000
+        if wait_for_running or wait_timeout_ms is not None:
+            query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
+            rpc_timeout = effective_wait / 1000.0 + 30.0
+        started = time.time()
+        r = await self._c.request("POST", "/v1/sandboxes/from-snapshot", json={"snapshot_id": snapshot_id},
+                                  query=query, timeout=rpc_timeout)
+        sbx = AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"))
+        if query is not None and r.get("state") != "running":
+            await sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                  poll_past_deadline=False, last=r)
+        return sbx
 
     async def list(self, *, limit: int = 50, offset: int = 0,
                    state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,
@@ -1319,8 +1371,23 @@ class AsyncSandbox:
         if not isinstance(r, dict) or r.get("state") != "stopped":
             await self.wait_state("stopped", timeout=wait_timeout_ms / 1000.0)
 
-    async def resume(self) -> None:
-        await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
+    async def resume(self, wait_timeout_ms: int = 30_000) -> None:
+        """Resume a paused sandbox (alias of start(): memory and disk come back)
+        and return once it is running, as pause() returns once it is stopped. A
+        command sent right after resume() reaches a running sandbox instead of
+        a 409 sandbox_not_running. One budget covers the server's hold and the
+        polls after it, as in start(). Restoring an archived sandbox can take
+        longer than the 30 s default: pass a larger ``wait_timeout_ms``."""
+        started = time.time()
+        r = await self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={},
+            query={"wait_for_state": "running", "wait_timeout_ms": wait_timeout_ms},
+            timeout=wait_timeout_ms / 1000.0 + 30.0)
+        if isinstance(r, dict) and r.get("state") == "running":
+            return
+        await self._wait_until("running", started + wait_timeout_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                             poll_past_deadline=False, last=r)
+
     async def stop(self, wait_for_stopped: bool = False,
                    wait_timeout_ms: Optional[int] = None,
                    memory: Optional[str] = None) -> dict[str, Any]:
@@ -1509,6 +1576,7 @@ class _AsyncSandboxFiles:
     def __init__(self, sbx: "AsyncSandbox"):
         self._c = sbx._c
         self._id = sbx.id
+        self._sbx = sbx
 
     async def read(self, path: str, timeout: Optional[float] = None) -> bytes:
         return cast("bytes", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
@@ -1536,6 +1604,20 @@ class _AsyncSandboxFiles:
         becomes a regular file, hard links keep the old bytes, and the old
         file's ownership and mode are not inherited.
         """
+        body, size = _sized_file_body(body)
+        if size > FILE_WRITE_PART_BYTES:
+            return await self._write_in_parts(path, body, FILE_WRITE_PART_BYTES, timeout, atomic)
+        try:
+            await self._put_once(path, body, timeout, atomic)
+        except PlatinumError as e:
+            # A control plane whose per-write limit is below this body says so: send it in parts of that size.
+            limit = _write_limit_from(e)
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            if limit is None or limit >= len(data):
+                raise
+            await self._write_in_parts(path, data, limit, timeout, atomic)
+
+    async def _put_once(self, path: str, body: _Bytes, timeout: Optional[float], atomic: bool) -> None:
         route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
         if atomic:
             route += "/atomic"
@@ -1548,6 +1630,53 @@ class _AsyncSandboxFiles:
             if atomic and e.code != "sandbox_not_found":
                 raise _atomic_route_missing(route, e) from e
             raise
+
+    async def _write_in_parts(self, path: str, body: _Bytes, part_bytes: int, timeout: Optional[float],
+                              atomic: bool, retried: bool = False) -> None:
+        """Async twin of ``Sandbox.files._write_in_parts``: parts up to four at a
+        time, one exec joins them, the first failed part stops the rest, and the
+        parts are removed after any failure (cancellation included) once nothing
+        is still uploading."""
+        data = memoryview(body.encode("utf-8") if isinstance(body, str) else body)
+        parts, tmp = _file_parts(path, len(data), part_bytes)
+        state: Dict[str, Any] = {"next": 0, "stop": False, "error": None}
+
+        async def remove_parts() -> None:
+            try:
+                await self._sbx.exec(["rm", "-f", "--", *parts, tmp], timeout_ms=60_000)
+            except Exception:
+                pass
+
+        async def worker() -> None:
+            while not state["stop"] and state["next"] < len(parts):
+                i = state["next"]
+                state["next"] = i + 1
+                try:
+                    await self._put_once(parts[i], bytes(data[i * part_bytes:(i + 1) * part_bytes]), timeout, False)
+                except Exception as e:
+                    if not state["stop"]:
+                        state["stop"], state["error"] = True, e
+                    return
+
+        joined = False
+        try:
+            await asyncio.gather(*(worker() for _ in range(min(_FILE_WRITE_PARTS_IN_FLIGHT, len(parts)))))
+            if state["error"] is not None:
+                err = state["error"]
+                limit = _write_limit_from(err)
+                if limit is not None and limit < part_bytes and not retried:
+                    await remove_parts()
+                    joined = True  # cleaned up here; the retry owns its own parts
+                    return await self._write_in_parts(path, data.tobytes(), limit, timeout, atomic, retried=True)
+                raise err
+            r = await self._sbx.exec(_join_argv(path, parts, tmp, atomic), timeout_ms=MAX_EXEC_TIMEOUT_MS)
+            if r.exit_code != 0:
+                raise _join_failed(path, parts, r)
+            joined = True
+        finally:
+            if not joined:
+                await remove_parts()
+
     async def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         """``write(path, body, atomic=True)``, named for what it guarantees.
 

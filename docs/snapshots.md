@@ -154,6 +154,30 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/clone" \
 
 A clone has the size of its source, counts against your organization's total, and keeps the source's [cleanup timers](sandboxes-auto-stop.md).
 
+## Keep snapshots after the sandbox
+
+With durable snapshots on for your organization, a snapshot you take stays when you delete its sandbox. Boot new sandboxes from it later, as many as you like, and delete it by its id when you no longer need it. Ask support to turn it on; it applies to snapshots taken after that.
+
+```curl
+# a new sandbox from the snapshot, also after its sandbox was deleted
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/from-snapshot?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"snapshot_id":"snap_…"}'
+# {"id":"sbx_…","snapshot_id":"snap_…","snapshot_of":"sbx_…","state":"running"}
+
+# find it, or delete it, by its id alone
+curl -sS "$PT_API_URL/v1/sandboxes/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The new sandbox has the size of the snapshot's sandbox and boots on the host that holds the snapshot. A kept snapshot bills as snapshot storage and counts toward your organization's snapshot limit until you delete it. An API key scoped to one sandbox cannot use these routes.
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| `404` | `snapshot_not_found` | No snapshot with this id in your organization. |
+| `410` | `snapshot_gone` | The snapshot was removed with its sandbox (taken without durable snapshots), or the host that held it is gone. Delete it to stop its bill. |
+| `503` | `snapshot_host_unavailable` | The host that holds the snapshot is not available. Retry later. |
+
 ## Fork a sandbox
 
 In the dashboard, open the menu of a running sandbox and click **Fork**.
@@ -236,4 +260,4 @@ When a sandbox's host stops answering for 10 minutes, Platinum restores the sand
 
 ## Billing
 
-A snapshot you take bills the blocks it holds on disk until you delete it or its sandbox. A clone or a fork is a new sandbox and bills as one. See [Billing](billing.md#snapshots-and-volumes) for rates.
+A snapshot you take bills the blocks it holds on disk until you delete it or its sandbox; a [kept snapshot](#keep-snapshots-after-the-sandbox) until you delete it. A clone or a fork is a new sandbox and bills as one. See [Billing](billing.md#snapshots-and-volumes) for rates.
