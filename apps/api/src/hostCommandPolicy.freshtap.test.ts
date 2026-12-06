@@ -496,7 +496,7 @@ describe('clone and fork inherit the parent policy at row-insert time', () => {
     const shared = SBX.slice(SBX.indexOf('async function restoreSnapshotAsNewSandbox('), SBX.indexOf('\nasync function forkRootVolumeSandbox('));
     expect(/metadata:\s*\{\s*\.\.\.meta,\s*\.\.\.inheritedNetworkMetadata\(sbx\)/.test(shared),
       'the /clone insert must spread inheritedNetworkMetadata(sbx) into the child metadata').toBe(true);
-    expect(/restoreSnapshotAsNewSandbox\(c, auth, sbx, snapId, sbx\.hostId!, \{ clonedFrom: id, snapshotId: snapId \}\)/.test(SBX),
+    expect(/restoreSnapshotAsNewSandbox\(c, auth, sbx, snapId, sbx\.hostId!, \{ clonedFrom: id, snapshotId: snapId \}, \{ ahead \}\)/.test(SBX),
       'the /clone route must give the shared insert its clonedFrom metadata').toBe(true);
   });
 

@@ -1,0 +1,105 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-cache-probe-skip",
+  "pr": 4047,
+  "commit": "a136803cc6784efde3ab7bba83ad80aa8905dbda",
+  "claim": "A runner VM on a host whose guest input chain drops :7470 now skips the runner cache probe, cutting run-job.sh's probe from 6949 ms to 1 ms.",
+  "rollback": "Revert this PR: the controller stops sending CI_RUNNER_CACHE and run-job.sh probes on every start as before; nothing is stored.",
+  "metrics": [
+    {
+      "name": "run-job.sh runner cache probe (ci_runner_cache), behind a gateway that drops the SYN to :7470",
+      "unit": "ms",
+      "before": 6949,
+      "after": 1,
+      "n": 12,
+      "where": "local",
+      "source": "this PR's ci_runner_cache extracted from apps/api/src/runners/images/run-job.sh and run 12 times each with CI_RUNNER_CACHE unset (before) and CI_RUNNER_CACHE=0 (after), alternating, on a guest whose default gateway 10.42.0.1 drops :7470; date +%s%N around the call, p50 (unset min 6948 max 6950, 0 min 1 max 1)"
+    },
+    {
+      "name": "run-job.sh pre-runner segment (sysctl, BBR route, loopback rcvbuf, cache probe)",
+      "unit": "ms",
+      "before": 6960,
+      "after": 12,
+      "n": 12,
+      "where": "local",
+      "source": "same run as the probe metric, date +%s%N around the whole bash child, p50"
+    },
+    {
+      "name": "rig runner VM: [guest] runner cache probe segment, allen-metal, pool fast, before this change",
+      "unit": "ms",
+      "before": 6948,
+      "n": 23,
+      "where": "bench",
+      "source": "start-trace baseline (branch perf/runners-start-trace instrumentation), 23 warm simulated job starts on the rig, segments.json p50; webhook to runner exec p50 7695 ms in the same runs"
+    },
+    {
+      "name": "prod runner hosts that drop a guest SYN to the gateway's port 7470",
+      "unit": "count",
+      "before": 7,
+      "n": 8,
+      "where": "prod",
+      "source": "smoke-repository CI jobs, runs 47336078147, 47336367494, 47336884271: 5 connects per job with a 15 s timeout plus curl --max-time 2 healthz; 7 of 8 hosts timed out (curl 2.002 s), 1 answered RST"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/images/run-job.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.test.ts (21 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With run-job.sh from origin/main, CI_RUNNER_CACHE=0 on stdin is not read: the VM still found the cache and wrote CUSTOM_ACTIONS_RESULTS_URL, so 'Expected to not contain RESULTS_URL' failed."
+    },
+    {
+      "id": "apps/api/src/runners/caches.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/runners/caches.test.ts (3 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On origin/main caches.ts has no runnerCacheSwitch, so the import fails and every test fails."
+    },
+    {
+      "id": "apps/api/src/runners/caches.int.test.ts",
+      "kind": "integration",
+      "command": "CI api-int on this PR head (pass): cacheSwitches with a real host row sends CI_RUNNER_CACHE 0, 1, or nothing",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On origin/main cacheSwitches ignores sandboxId and never sets CI_RUNNER_CACHE, so the expected { CI_RUNNER_CACHE: '0' } is {}."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.cache_probe_skip",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check runners.cache_probe_skip on this PR head's bench lane (Benchmaxxer / dynamic)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against run-job.sh from origin/main the stdin grep exits 1 and no skip line prints, so the check fails; here the probe skips in 3 ms. It boots this tree's recipe image (runner_image_2404.json), never a newer older-recipe one: lane git:ebcf1c201fa8 booted ...-dbefee58 and failed."
+    },
+    {
+      "id": "verify/giga/test_runners_cache_probe_skip.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_runners_cache_probe_skip (2 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With checks_runners.py from 5f9c3a336 (_runner_template takes the newest ready runner template) both tests fail: the check boots the newer older-recipe image instead of runner_image_2404.json's name, and never builds the recipe's image."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "rig job starts with this branch's controller and host CI_RUNNER_CACHE=0 end to end",
+      "why": "The shared rig CP and allen-metal were held by another measurement; deploying a branch CP for this was out of scope. The in-guest probe is the whole saving: webhook to runner exec is projected from 7695 ms to about 750 ms on the rig."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the lane runs runners.cache_probe_skip on this head."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "a136803cc678",
+      "result": "pass",
+      "detail": "On a guest behind a dropping gateway, this commit's probe with CI_RUNNER_CACHE=0 returned in 1 ms with one log line, against 6949 ms unset, over 12 alternating runs each.",
+      "source": "the local probe metric's command"
+    }
+  ]
+}

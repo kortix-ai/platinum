@@ -48,6 +48,7 @@ import { rollupCoverage } from '../adminRollups';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
+import { forgetCreditGate } from '../creditGateCache';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { adminReadDb } from '../adminReadDb';
@@ -2186,6 +2187,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
     const row = (r as any[])[0];
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
+    // The credit gate's admit cache reads postpaid too (creditGateCache.ts).
+    forgetCreditGate(id);
     await auditRaw({
       orgId: id, apiKeyId: auth?.apiKeyId ?? null,
       action: 'org.postpaid_set', resourceType: 'org', resourceId: id,

@@ -150,6 +150,7 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
   'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
+  'sandboxes.ts:POST:/:id/exec': 'runExecUnderBudget → audit(sandbox.exec) on the direct and the queued path, as the handler did before; a streamed run writes its own row',
   'sandboxes.ts:POST:/:id/clone': 'restoreSnapshotAsNewSandbox → audit(sandbox.clone)',
   'sandboxes.ts:POST:/from-snapshot': 'restoreSnapshotAsNewSandbox → audit(sandbox.clone)',
   'sandboxes.ts:DELETE:/:id/snapshots/:snapId': 'deleteSnapshotRow → audit(snapshot.delete)',

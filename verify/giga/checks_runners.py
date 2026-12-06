@@ -413,6 +413,33 @@ def runners_image_wiring(ctx):
     ctx.metric("runner_flavor", flavor)
 
 
+# run-job.sh's runner cache probe, alone, as root in the VM: CI_RUNNER_CACHE from the environment.
+CACHE_PROBE = (
+    "f=\"$(sed -n '/^CI_CACHE_URL=$/,/^}$/p' /opt/ci/run-job.sh)\"; cd \"$(mktemp -d)\" && "
+    "t0=$(date +%s%N); CI_RUNNER_CACHE=0 bash -c \"$f\"'\nci_runner_cache' 2>&1; echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\""
+)
+
+
+@check("runners.cache_probe_skip", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_cache_probe_skip(ctx):
+    """A runner VM told CI_RUNNER_CACHE=0 (the controller sends it after the JIT config when the VM's
+    host drops guest connections to :7470, runners/caches.ts runnerCacheSwitch) skips run-job.sh's
+    runner cache probe: one log line and no wait, where a probe on such a host waits about 6.9 s.
+    run-job.sh must also take the key on stdin. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    _, rc, _ = ctx.exec(sid, "grep -q 'CI_RUNNER_CACHE=\\*|' /opt/ci/run-job.sh", check_rc=False)
+    if rc != 0:
+        raise Fail(f"{name}: run-job.sh does not take CI_RUNNER_CACHE on stdin")
+    out, _, _ = ctx.exec(sid, CACHE_PROBE, timeout_ms=30000)
+    m = re.search(r"ms=(\d+)", out)
+    if "CI_RUNNER_CACHE=0: no runner cache probe" not in out or not m:
+        raise Fail(f"{name}: CI_RUNNER_CACHE=0 did not skip the probe: {out[-300:]!r}")
+    if int(m.group(1)) > 1000:
+        raise Fail(f"{name}: the skipped probe still took {m.group(1)} ms")
+    ctx.metric("runner_cache_probe_skipped_ms", int(m.group(1)))
+
+
 # run-job.sticky.sh's ci_sticky_never_kept, alone, as root in the VM, on a job file per case as the
 # JOB_STARTED hook writes it: what it prints is why the job's disk copy is skipped (empty: committed).
 STICKY_NEVER_KEPT = r"""d="$(mktemp -d)"; mkdir -p "$d/var/lib/ci/sticky"

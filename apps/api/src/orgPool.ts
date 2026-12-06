@@ -104,13 +104,22 @@ export async function orgPoolViolation(
 
 /** What the org holds allocated here now: the sum orgPoolViolation checks, minus `excludeId`. */
 export async function orgPoolUsage(ex: Exec, orgId: string, excludeId?: string): Promise<{ cpu: number; ramMb: number; diskGb: number }> {
-  const rows = await ex.execute(sql`
+  return orgPoolUsageOf(await ex.execute(orgPoolUsageStatement(orgId, excludeId)));
+}
+
+/** orgPoolUsage's statement, for a caller that sends it in a pipelined batch. */
+export function orgPoolUsageStatement(orgId: string, excludeId?: string) {
+  return sql`
     SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::bigint AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
       FROM sandboxes
      WHERE org_id = ${orgId}
        AND deleted_at IS NULL
        AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-       AND id <> COALESCE(${excludeId ?? null}, '__none__')`) as any;
+       AND id <> COALESCE(${excludeId ?? null}, '__none__')`;
+}
+
+/** orgPoolUsage's answer from its statement's rows. */
+export function orgPoolUsageOf(rows: any): { cpu: number; ramMb: number; diskGb: number } {
   const u = (Array.isArray(rows) ? rows : rows?.rows ?? [])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
   return { cpu: Number(u.cpu), ramMb: Number(u.ram_mb), diskGb: Number(u.disk_gb) };
 }
