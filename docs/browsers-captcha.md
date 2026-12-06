@@ -43,12 +43,13 @@ The browser's own agent watches every page. For each CAPTCHA it finds, it climbs
 
 1. **The browser's identity alone.** Many widgets pass without being asked anything. The fingerprint is on by default, and a [managed proxy](browsers-identity.md) gives the browser a residential address.
 2. **A short wait for that pass.** Per type (Turnstile 6 s, Cloudflare's challenge page 10 s, reCAPTCHA v2 1.5 s, AWS WAF 3 s, GeeTest 1.5 s). Nothing is solved before it ends. A pass here costs nothing.
-3. **The solver.** The agent sends what it found to the control plane, which asks the solver, keeps the caps and bills. The solver's key never enters the browser. The token goes into the page's response field and the callback the site registered runs.
-4. **A new exit.** A site that keeps challenging the browser is rejecting its address, and more solves there only cost. After three hard challenges (ones the wait did not pass) on one site within 10 minutes, or one Cloudflare or AWS WAF clearance the site rejected, the browser reports `browser.captcha_failed` with `captcha_repeats`: start a new browser on another exit. A widget already on the page is still solved; a challenge page the site keeps rejecting is left alone for 10 minutes. The browser does not switch its own exit: automatic exit moves are off by default. Where Platinum turns them on for an organization, a managed browser may instead be moved to another residential exit in the same country and timezone offset, once per site (`browser.captcha_exit_moved` reports it); a browser created from a saved profile is never moved.
+3. **A click on a challenge page's checkbox.** Where Platinum turns it on for an organization, a browser that meets Cloudflare's challenge page ("Just a moment...") clicks the page's own checkbox once it shows it, as a person would: a headful browser with its display's pointer, a headless one with Chromium's input. A pass this way is free, as the wait is. At most 2 clicks a page, 10 an hour per browser and 5 per site, and none while a person has the browser.
+4. **The solver.** The agent sends what it found to the control plane, which asks the solver, keeps the caps and bills. The solver's key never enters the browser. The token goes into the page's response field and the callback the site registered runs.
+5. **A new exit.** A site that keeps challenging the browser is rejecting its address, and more solves there only cost. After three hard challenges (ones the wait did not pass) on one site within 10 minutes, or one Cloudflare or AWS WAF clearance the site rejected, the browser reports `browser.captcha_failed` with `captcha_repeats`: start a new browser on another exit. A widget already on the page is still solved; a challenge page the site keeps rejecting is left alone for 10 minutes. The browser does not switch its own exit: automatic exit moves are off by default. Where Platinum turns them on for an organization, a managed browser may instead be moved to another residential exit in the same country and timezone offset, once per site (`browser.captcha_exit_moved` reports it); a browser created from a saved profile is never moved.
 
 Your client sees none of it. A reCAPTCHA v3 score has no widget to find and needs the site's action name, so `auto` leaves it to `manual`. In our runs the browser's identity alone scored 0.9, so asking is rarely needed.
 
-The agent reads the page through the browser's DevTools port from a separate session and an isolated world. It never enables `Runtime` on a client's session, never clicks and never changes a page that has no CAPTCHA. A page without a CAPTCHA costs no network request: the agent calls the control plane only when it finds a widget.
+The agent reads the page through the browser's DevTools port from a separate session and an isolated world. It never enables `Runtime` on a client's session, clicks nothing but a challenge page's checkbox (where that click is on), and never changes a page that has no CAPTCHA. A page without a CAPTCHA costs no network request: the agent calls the control plane only when it finds a widget.
 
 ### What it measured
 
@@ -97,13 +98,13 @@ pt browser captcha show brw_…
 
 `POST /v1/browsers/{id}/captcha/solve` takes `type` (one kind only) and `action` (reCAPTCHA v3). A reCAPTCHA v3 pass returns the token, for the site's own call. MCP agents have `browser_captcha_solve_billed` in the opt-in `solve` group, and `captcha` on `browser_create`.
 
-The older `solve_captchas: true` option, which clicks Cloudflare Turnstile checkboxes with no solver and no charge, still works and is independent. Both can be on: the click can pass a Turnstile widget during the wait, and the solver is asked only if the CAPTCHA is still open after it.
+The older `solve_captchas: true` option, which clicks Cloudflare Turnstile checkboxes with no solver and no charge, still works and is independent. Both can be on: the click can pass a Turnstile widget during the wait, and the solver is asked only if the CAPTCHA is still open after it. With `solve_captchas` on, the agent's own click on a challenge page is off: that option's click does it.
 
 ## Addresses and tokens
 
 Most tokens (reCAPTCHA, Turnstile widgets, GeeTest) are not bound to an address, so they are solved without a proxy and the solver never sees your browser's address.
 
-Cloudflare's challenge page and AWS WAF issue a clearance cookie that holds only from the address and User-Agent it was earned with. With a [proxy of your own](browsers-identity.md) and `share_custom_proxy: true`, they are solved through that proxy, so the cookie works in the browser; the trade-off is that the solver receives that proxy's address and credentials, which is why it is off by default. A managed proxy's exit is never given to the solver. On a managed browser, AWS WAF is solved without a proxy (the cookie may not hold), and Cloudflare's challenge page is left to the browser's identity and the wait (`needs_own_exit` if a solve is asked; then start a new browser on another exit). Without any proxy, the same applies.
+Cloudflare's challenge page and AWS WAF issue a clearance cookie that holds only from the address and User-Agent it was earned with. With a [proxy of your own](browsers-identity.md) and `share_custom_proxy: true`, they are solved through that proxy, so the cookie works in the browser; the trade-off is that the solver receives that proxy's address and credentials, which is why it is off by default. A managed proxy's exit is never given to the solver. On a managed browser, AWS WAF is solved without a proxy (the cookie may not hold), and Cloudflare's challenge page is left to the browser's identity, the wait and, where it is on, the click (`needs_own_exit` if a solve is asked; then start a new browser on another exit). Without any proxy, the same applies.
 
 By default a browser never changes its own exit for a CAPTCHA, so a sign-in keeps the address it was made from. A browser from a [saved profile](browsers-profiles.md) keeps the profile's exit in every case, even where automatic exit moves are turned on.
 
@@ -114,7 +115,7 @@ Webhook events (subscribe like any other):
 | Event | When |
 | --- | --- |
 | `browser.captcha_detected` | A browser found a CAPTCHA. |
-| `browser.captcha_solved` | It passed. `method` is `waited` (free) or `solver` (billed). Carries `browser_id`, `type`, `host`, `price_usd`. |
+| `browser.captcha_solved` | It passed. `method` is `waited` (free: the wait, or a click on a challenge page's checkbox, and then `clicks` says how many) or `solver` (billed). Carries `browser_id`, `type`, `host`, `price_usd`. |
 | `browser.captcha_failed` | It did not pass. Carries `code`: `captcha_unsolvable`, `captcha_repeats`, `clearance_rejected` (the site did not take a solved clearance), `page_navigated` (the page moved on while it was solved: the token was not used, the solve is still billed), `solver_unavailable`, `solver_out_of_balance`, `needs_own_exit` (a challenge page bound to the browser's address, on a browser without a shared proxy of its own), `captcha_unsupported`. Free unless noted. |
 | `browser.captcha_limit_reached` | A cap refused a solve. Carries `scope` (`browser` or `org`) and `limit` (`solves`, `spend` or `attempts`). |
 

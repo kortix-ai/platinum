@@ -7,6 +7,7 @@
 //   GET  /runners/orgs.json?range=1d|7d|30d     usage per org
 //   POST /runners/vms/:key/stop      {reason}   stop one runner VM (the controller reaps it)
 //   POST /runners/jobs/:orgId/:jobId/resync     re-read one job from GitHub
+//   GET  /runners/jobs/:jobId/trace             one job's start trace, queued to first step (runners/trace.ts)
 //   GET  /runners/abuse.json                    abuse flags and fork refusals (runners/abuse.ts)
 //   POST /runners/abuse/:id/review {resolution} close one flag: confirmed | dismissed
 //   GET  /runners/ops.json                      readiness, component health and its measurements (runners/ops/status.ts)
@@ -35,6 +36,7 @@ import { allIncidents, getIncident, InvalidInput, openIncident, updateIncident }
 import { opsOverview } from '../runners/ops/status';
 import { isTask, LEADER_ONLY_TASKS, runOnce, TASKS } from '../runners/maintenance';
 import { BUILDABLE } from '../runners/labels';
+import { jobTrace } from '../runners/trace';
 // Loaded when an image route is called: the pipeline reaches the whole API.
 const pipeline = () => import('../runners/images/pipeline');
 const imageStore = () => import('../runners/images/store');
@@ -73,6 +75,15 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (notAdmin(c)) return denied(c);
     c.header('Cache-Control', 'no-store');
     return c.json(await adminRunnersLive());
+  })
+
+  .get('/runners/jobs/:jobId/trace', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const jobId = c.req.param('jobId');
+    if (!/^\d{1,20}$/.test(jobId)) return c.json({ error: 'jobId is a GitHub job id', code: 'bad_request' }, 400);
+    c.header('Cache-Control', 'no-store');
+    const t = await jobTrace(jobId);
+    return t ? c.json(t) : c.json({ error: 'no job or trace with this id', code: 'not_found' }, 404);
   })
 
   .get('/runners/orgs.json', async (c) => {

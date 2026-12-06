@@ -140,3 +140,13 @@ func (r *readResultVector) Slices() ([][]byte, Status) {
 func ReadResultVector(vecs [][]byte) ReadResult {
 	return &readResultVector{vecs}
 }
+
+// spliceable: the result's bytes come from a file descriptor, so a reply
+// can splice them (trySplice) instead of copying.
+func spliceable(r ReadResult) bool {
+	switch r.(type) {
+	case seekableResult, statefulResult:
+		return true
+	}
+	return false
+}

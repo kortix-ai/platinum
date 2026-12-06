@@ -15,7 +15,7 @@
 // (blue-green swaps, dropped clients, SIGTERM mid-wait).
 
 import { test, expect, describe, afterEach } from 'bun:test';
-import { wakeHost, waitForWork, waitingHostCount, resetWaiters, drainWaiters, waitsDisabled } from './commandWake';
+import { wakeHost, waitForWork, waitingHostCount, resetWaiters, drainWaiters, waitsDisabled, setCrossProcessWakeHook, setRemoteWakeHook } from './commandWake';
 
 // The module holds process-global state, so a leaked waiter would silently change the
 // next test's result. Reset between every case, and assert no leak as we go.
@@ -121,6 +121,32 @@ describe('failure modes — these are the ones that ship', () => {
   test('zero timeout resolves false without hanging', async () => {
     expect(await waitForWork('host_A', 0)).toBe(false);
     expect(waitingHostCount()).toBe(0);
+  });
+});
+
+describe('the cross-process hand-off (dbWake.ts)', () => {
+  afterEach(() => { setCrossProcessWakeHook(null); setRemoteWakeHook(null); resetWaiters(); });
+
+  test('an enqueue with no poll held here is handed to the other processes, after the cross-region hook', () => {
+    const order: string[] = [];
+    setRemoteWakeHook((h) => order.push(`region:${h}`));
+    setCrossProcessWakeHook((h) => order.push(`process:${h}`));
+    wakeHost('host_X');
+    expect(order).toEqual(['region:host_X', 'process:host_X']);
+  });
+
+  test('an enqueue whose poll is held here wakes it and hands nothing on', async () => {
+    const handed: string[] = [];
+    setCrossProcessWakeHook((h) => handed.push(h));
+    const w = waitForWork('host_Y', 10_000);
+    wakeHost('host_Y');
+    expect(await w).toBe(true);
+    expect(handed).toEqual([]);
+  });
+
+  test('a hook that throws never fails the enqueue', () => {
+    setCrossProcessWakeHook(() => { throw new Error('boom'); });
+    expect(() => wakeHost('host_Z')).not.toThrow();
   });
 });
 

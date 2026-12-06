@@ -413,9 +413,186 @@ def runners_image_wiring(ctx):
     ctx.metric("runner_flavor", flavor)
 
 
+# run-job.sh's vsock path to the runner cache, alone, in the VM: socat from the VM's own address on
+# the cache port to vsock 18060, which the host agent relays to the cache (internal/rcrelay).
+# RJ: the run-job.sh to read. The probe stops the socat it started by its pid ($! in the bash that
+# ran ci_cache_vsock), never with pkill -f: exec runs the probe as `sh -c <probe>`, so a pattern
+# from the probe's own text matched that shell too, and pkill killed it (exit -1) before it exited 0.
+CACHE_VSOCK_PROBE = (
+    "rj=\"${RJ:-/opt/ci/run-job.sh}\"; command -v socat >/dev/null || { echo 'no socat'; exit 0; }; "
+    "test -e /dev/vsock || { echo 'no /dev/vsock'; exit 0; }; "
+    "f=\"$(sed -n '/^ci_cache_healthy() {/,/^} # ci_cache_healthy$/p; /^ci_cache_vsock() {/,/^} # ci_cache_vsock$/p' \"$rj\")\"; "
+    "gw=\"$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == \"via\") { print $(i + 1); exit } }')\"; "
+    "cd \"$(mktemp -d)\" && t0=$(date +%s%N); "
+    "bash -c \"$f\"'\nci_cache_vsock \"$0\" 7470; echo \"rc=$?\"; kill $! 2>/dev/null' \"$gw\" 2>&1; "
+    "echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\"; true"
+)
+
+
+@check("runners.cache_vsock_path", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_cache_vsock_path(ctx):
+    """The recipe's runner image reaches the runner cache over vsock, past the VM's NIC cap: it
+    carries socat, the VM has a vsock device, and run-job.sh's ci_cache_vsock starts socat from the
+    VM's own address on :7470 to vsock 18060. Where the host relays it (the host's runner cache has
+    its relay socket and the host firewall admits the VM), the VM's own address answers /healthz as
+    the cache; elsewhere ci_cache_vsock says so and the job falls back to the bridge. A silent miss
+    (no socat, no vsock device, no source address) fails. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, CACHE_VSOCK_PROBE, timeout_ms=60000)
+    if "no socat" in out or "no /dev/vsock" in out:
+        raise Fail(f"{name}: {out.strip()[:80]}; the vsock path to the runner cache cannot start")
+    url = re.search(r"^http://(\d{1,3}(?:\.\d{1,3}){3}):7470/$", out, re.M)
+    if "rc=0" in out and url:
+        ctx.metric("runner_cache_over_vsock", True)
+    elif "rc=1" in out and "no runner cache over vsock; trying the bridge" in out:
+        ctx.note(f"{name}: socat started, no relay answered on this host: the job keeps the bridge")
+        ctx.metric("runner_cache_over_vsock", False)
+    else:
+        raise Fail(f"{name}: ci_cache_vsock neither reached the cache nor fell back with a reason: {out[-300:]!r}")
+    m = re.search(r"ms=(\d+)", out)
+    if m:
+        ctx.metric("runner_cache_vsock_probe_ms", int(m.group(1)))
+
+
+# run-job.sh's runner cache code, for a probe to run alone: from `CI_CACHE_URL=` up to (not including)
+# the line that calls ci_runner_cache, so its helpers come too, however many there are and however each
+# one closes. A range ending at the first `}` stopped after the first helper in an image whose run-job.sh
+# has them, and left ci_runner_cache undefined ("ci_runner_cache: command not found").
+# test_runner_cache_probe_extract.py holds every probe that uses this to the repo's run-job.sh and to that shape.
+RUN_JOB = "/opt/ci/run-job.sh"
+CACHE_CODE_SED = "/^CI_CACHE_URL=$/,/^ci_runner_cache ||/{/^ci_runner_cache ||/!p}"
+
+
+def cache_code(run_job=RUN_JOB):
+    """Shell that sets f to run-job.sh's runner cache code (CACHE_CODE_SED)."""
+    return f"f=\"$(sed -n '{CACHE_CODE_SED}' {run_job})\"; "
+
+# run-job.sh's ci_apt_proxy, alone, as root in the VM, against a stand-in proxy on loopback that
+# answers its health page with 200 (apt-cacher-ng's acng-report.html), then with it stopped.
+APT_PROXY_PORT = 18142
+APT_PROXY_PROBE = (
+    "set -u; f=\"$(sed -n '/^ci_apt_proxy() {$/,/^}$/p' /opt/ci/run-job.sh)\"; "
+    "[ -n \"$f\" ] || { echo absent; exit 0; }; "
+    "w=$(mktemp -d); echo ok > $w/acng-report.html; "
+    f"setsid python3 -m http.server {APT_PROXY_PORT} --bind 127.0.0.1 --directory $w >/dev/null 2>&1 & s=$!; "
+    f"for i in $(seq 50); do curl -sfm1 -o /dev/null http://127.0.0.1:{APT_PROXY_PORT}/acng-report.html && break; sleep 0.1; done; "
+    f"ROOT= CI_APT_PROXY=http://127.0.0.1:{APT_PROXY_PORT} bash -c \"$f\"'\nci_apt_proxy' 2>&1; "
+    "echo \"conf=$(tr '\\n' ' ' < /etc/apt/apt.conf.d/00platinum-apt-proxy)\"; "
+    "echo \"dump=$(apt-config dump | grep -cF 'Proxy-Auto-Detect \"/opt/ci/bin/apt-proxy-detect\"')\"; "
+    "echo \"up_archive=$(/opt/ci/bin/apt-proxy-detect http://archive.ubuntu.com/ubuntu/dists/noble/InRelease)\"; "
+    "echo \"up_security=$(/opt/ci/bin/apt-proxy-detect http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease)\"; "
+    "echo \"up_other=$(/opt/ci/bin/apt-proxy-detect http://apt.llvm.org/noble/dists/llvm-toolchain-noble/InRelease)\"; "
+    "kill $s; wait $s 2>/dev/null; "
+    "t0=$(date +%s%N); d=$(/opt/ci/bin/apt-proxy-detect http://archive.ubuntu.com/ubuntu/dists/noble/InRelease); "
+    "echo \"down_archive=$d ms=$(( ($(date +%s%N)-t0)/1000000 ))\"; "
+    "rm -f /etc/apt/apt.conf.d/00platinum-apt-proxy /opt/ci/bin/apt-proxy-detect; rm -rf $w"
+)
+
+
+@check("runners.apt_proxy_detect", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_apt_proxy_detect(ctx):
+    """A runner VM given CI_APT_PROXY (runners.caches.aptProxy, sent by the controller) points apt at
+    the host's apt proxy through Acquire::http::Proxy-Auto-Detect: the detect script names the proxy
+    for the stock Ubuntu archives only while it answers its health page with 200, sends every other
+    host DIRECT, and with the proxy gone answers DIRECT within about a second, so apt never fails on
+    it. A stand-in proxy on the VM's loopback plays the host's. Runs on the image this tree's recipe
+    builds (runner_image_2404.json's name), built here when the target lacks it: a newer-dated image
+    from an older recipe has no ci_apt_proxy, and checking that one would prove nothing. Never
+    registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, APT_PROXY_PROBE, timeout_ms=60000)
+    if out.strip() == "absent":
+        raise Fail(f"{name}: run-job.sh has no ci_apt_proxy, though it is the recipe's own image")
+    want = f"http://127.0.0.1:{APT_PROXY_PORT}/"
+    got = dict(re.findall(r"^(conf|dump|up_archive|up_security|up_other)=(.*)$", out, re.M))
+    if "Proxy-Auto-Detect \"/opt/ci/bin/apt-proxy-detect\"" not in got.get("conf", "") or got.get("dump") != "1":
+        raise Fail(f"{name}: apt is not pointed at the detect script: {out[-400:]!r}")
+    if got.get("up_archive") != want or got.get("up_security") != want:
+        raise Fail(f"{name}: with the proxy answering 200 the Ubuntu archives do not go through it: {out[-400:]!r}")
+    if got.get("up_other") != "DIRECT":
+        raise Fail(f"{name}: a host the proxy does not serve (apt.llvm.org) is sent through it: {out[-400:]!r}")
+    m = re.search(r"^down_archive=(\S+) ms=(\d+)$", out, re.M)
+    if not m or m.group(1) != "DIRECT":
+        raise Fail(f"{name}: with the proxy stopped the archive is not DIRECT: {out[-400:]!r}")
+    if int(m.group(2)) > 2500:
+        raise Fail(f"{name}: the detect script took {m.group(2)} ms with the proxy stopped, want about 1 s at most")
+    ctx.metric("apt_proxy_detect_down_ms", int(m.group(2)))
+
+
+@check("runners.apt_proxy_settings", "meta", kind="correctness", cost="light")
+def runners_apt_proxy_settings(ctx):
+    """runners.caches takes aptProxy ("" or http://host:port) and dockerMirrorAll (a boolean): with an
+    operator credential, a PUT of the current value plus an https:// proxy, a proxy with a shell
+    character in it, or a non-boolean dockerMirrorAll is a 400 that names the field, and nothing is
+    stored. Read-only in effect: only refused values are sent. Skip without an operator credential."""
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip("this target gives no operator credential (meta.admin_key_file)")
+    auth = {"Authorization": f"Bearer {key}"}
+
+    def current():
+        code, b, _ = ctx.req("GET", "/internal/admin/config.json", retry_503=False, headers=auth)
+        if code != 200 or not isinstance(b, dict):
+            raise Fail(f"GET /internal/admin/config.json -> {code}: {str(b)[:160]}")
+        row = next((r for r in b.get("config") or [] if isinstance(r, dict) and r.get("key") == "runners.caches"), None)
+        if row is None or not isinstance(row.get("value"), dict):
+            raise Fail(f"runners.caches is not an object config key here: {str(row)[:160]}")
+        return row["value"]
+
+    before = current()
+    for field, bad, want in (("aptProxy", "https://10.42.0.1:3142", "aptProxy must be"),
+                             ("aptProxy", "http://10.42.0.1:3142;id", "aptProxy must be"),
+                             ("dockerMirrorAll", "yes", "dockerMirrorAll must be a boolean")):
+        code, b, _ = ctx.req("PUT", "/internal/admin/config/runners.caches", {"value": {**before, field: bad}},
+                             retry_503=False, headers=auth)
+        msg = str((b or {}).get("error") if isinstance(b, dict) else b)
+        if code != 400 or want not in msg:
+            raise Fail(f"PUT runners.caches with {field}={bad!r} -> {code}: {msg[:200]!r}, want 400 naming {field}")
+    if current() != before:
+        raise Fail("a refused runners.caches value changed the stored one")
+    ctx.metric("runners_caches_apt_proxy_field", True)
+
+
+# The shell scripts the runner image ships (recipe.ts script()), under a root ($R: "" in the VM).
+SHIPPED_SCRIPTS = ("/opt/ci/run-job.sh", "/opt/ci/run-job.sticky.sh", "/opt/ci/run-job.archive.sh",
+                   "/opt/ci/run-job.git.sh", "/opt/ci/run-job.actions.sh", "/opt/ci/run-job.eslint.sh", "/opt/ci/bake-actions.sh",
+                   "/opt/ci/bin/wait-warm-images", "/opt/platinum/tests/upload.sh",
+                   "/opt/platinum/tests/job-completed.sh", "/home/runner/.docker/cli-plugins/docker-buildx")
+# Whole-line comments after line 1 left in all of them: here-document bodies only (20 at #4039; 564 before).
+SHIPPED_COMMENT_MAX = 60
+SCRIPTS_PROBE = (
+    "c=0; for f in " + " ".join(SHIPPED_SCRIPTS) + "; do bash -n \"$R$f\" || { echo \"parse: $f\"; exit 3; }; "
+    "n=$(tail -n +2 \"$R$f\" | grep -c '^[[:space:]]*#'); c=$((c+n)); done; "
+    "head -1 \"$R/opt/ci/run-job.sh\" | grep -q '^#!' || { echo 'no shebang'; exit 4; }; echo \"comments=$c\""
+)
+
+
+@check("runners.image_scripts_stripped", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_image_scripts_stripped(ctx):
+    """The runner image this commit's recipe builds (runner_image_2404.json, built here if missing) ships
+    its shell scripts without their comments (recipe.ts script(), bundle.ts stripShellComments), which
+    keeps the template spec under its 100 KiB budget: every shipped script still parses (bash -n),
+    run-job.sh keeps its shebang and still refuses to start without a JIT config, and at most
+    SHIPPED_COMMENT_MAX whole-line '#' lines are left, all here-document bodies. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, rc, _ = ctx.exec(sid, "R=; " + SCRIPTS_PROBE, check_rc=False, timeout_ms=60000)
+    m = re.search(r"comments=(\d+)", out)
+    if rc != 0 or not m:
+        raise Fail(f"{name}: a shipped script does not parse or lost its shebang (rc {rc}): {out[-300:]!r}")
+    if int(m.group(1)) > SHIPPED_COMMENT_MAX:
+        raise Fail(f"{name}: the shipped scripts still carry {m.group(1)} comment lines, want at most {SHIPPED_COMMENT_MAX}")
+    out, rc, _ = ctx.exec(sid, "/opt/ci/run-job.sh </dev/null 2>&1", check_rc=False)
+    if rc != 2 or "no JIT config" not in out:
+        raise Fail(f"stripped run-job.sh without a JIT config exited {rc}: {out[:200]!r}, want 2 and a refusal")
+    ctx.metric("runner_shipped_comment_lines", int(m.group(1)))
+
+
 # run-job.sh's runner cache probe, alone, as root in the VM: CI_RUNNER_CACHE from the environment.
 CACHE_PROBE = (
-    "f=\"$(sed -n '/^CI_CACHE_URL=$/,/^}$/p' /opt/ci/run-job.sh)\"; cd \"$(mktemp -d)\" && "
+    cache_code() + "cd \"$(mktemp -d)\" && "
     "t0=$(date +%s%N); CI_RUNNER_CACHE=0 bash -c \"$f\"'\nci_runner_cache' 2>&1; echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\""
 )
 
@@ -534,7 +711,7 @@ ARCHIVE_PROBE = (
 CHECKOUT_V4 = ARCHIVE_DIR + "/actions_checkout/11d5960a326750d5838078e36cf38b85af677262.tar.gz"
 # run-job.sh's runner cache probe, alone, as root, against a port nothing listens on (refused).
 REFUSED_PROBE = (
-    "f=\"$(sed -n '/^CI_CACHE_URL=$/,/^}$/p' /opt/ci/run-job.sh)\"; cd \"$(mktemp -d)\" && "
+    cache_code() + "cd \"$(mktemp -d)\" && "
     "t0=$(date +%s%N); CI_RUNNER_CACHE_URL=http://127.0.0.1:1/ bash -c \"$f\"'\nci_runner_cache' 2>&1; "
     "echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\""
 )
@@ -546,9 +723,11 @@ def runners_action_archives_baked(ctx):
     /opt/ci/action-archives and points the runner's ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE there, so "Set up
     job" copies them instead of downloading each from codeload. Every stored archive is one gzip tar with
     one top-level directory, and actions/checkout v4 at its pinned commit is among them. In the same image
-    run-job.sh's runner cache probe takes a refused port as an answer at once (no retries). An image built
-    before the bake says so and is not checked. Never registers with GitHub."""
-    name = _runner_template(ctx)
+    run-job.sh's runner cache probe takes a refused port as an answer at once (no retries). The image is
+    this release's own recipe (runner_image_2404.json), built if missing: the newest runner template on a
+    shared target can come from another branch's recipe, whose run-job.sh this tree's probes were not
+    written for. An image built before the bake says so and is not checked. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
     sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
     _, rc, _ = ctx.exec(sid, "test -x /opt/ci/bake-actions.sh", check_rc=False)
     if rc != 0:
@@ -807,6 +986,86 @@ def admin_runners_view(ctx):
         status, b, _ = _req(ctx, method, path, body, token=admin)
         if status != want:
             raise Fail(f"{method} {path} -> {status}, wanted {want}: {str(b)[:200]}")
+
+
+def _trace_aligned(jid, t):
+    """What is wrong with one job's start trace (GET /internal/admin/runners/jobs/:id/trace), or None:
+    every span on the control plane's clock with its offset from the origin, and each segment the
+    gap between two neighbouring spans."""
+    from datetime import datetime
+
+    def ms(s):
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000
+
+    if t.get("traceId") != f"job-{jid}" or str(t.get("jobId")) != str(jid):
+        return f"trace of job {jid} names {t.get('traceId')!r} / {t.get('jobId')!r}"
+    spans, segs = t.get("spans"), t.get("segments")
+    if not isinstance(spans, list) or not isinstance(segs, list) or not isinstance(t.get("clocks"), dict):
+        return f"no spans, segments or clocks: {sorted(t)}"
+    if t.get("job") is not None and not any(s.get("span") == "github.queued" for s in spans):
+        return "a job with a row has no github.queued span"
+    if spans and not t.get("origin"):
+        return "spans without an origin"
+    t_of = {}
+    for s in spans:
+        if not isinstance(s.get("t_ms"), int) or not s.get("aligned") or not s.get("source") or not s.get("clock"):
+            return f"a span without t_ms, aligned, source or clock: {s}"
+        if abs(ms(s["aligned"]) - ms(t["origin"]) - s["t_ms"]) > 1:
+            return f"{s['span']}: t_ms {s['t_ms']} is not aligned - origin"
+        t_of.setdefault(s["span"], s["t_ms"])
+    for g_ in segs:
+        a, b = t_of.get(g_.get("from")), t_of.get(g_.get("to"))
+        if a is None or b is None or abs((b - a) - g_.get("ms", 1e9)) > 1:
+            return f"segment {g_} is not the gap between its spans ({a}, {b})"
+    return None
+
+
+@check("runners.start_trace", "admin", kind="correctness", cost="light")
+def runners_start_trace(ctx):
+    """One trace per job's start (GET /internal/admin/runners/jobs/:id/trace): refused to an org key;
+    with an admin token a job id that is not a number is a 400, an unknown one a 404 not_found, and
+    the trace of every job the live view shows has its spans aligned on one clock and segments that
+    are the gaps between them. Read-only everywhere, prod included."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    status, _, _ = _req(ctx, "GET", "/internal/admin/runners/jobs/1/trace", token=ctx.t.key)
+    if status not in (401, 403):
+        raise Fail(f"an org key on GET /internal/admin/runners/jobs/1/trace -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusal ran")
+
+    status, b, _ = _req(ctx, "GET", "/internal/admin/runners/jobs/not-a-job/trace", token=admin)
+    if status != 400 or not isinstance(b, dict) or b.get("code") != "bad_request":
+        raise Fail(f"GET jobs/not-a-job/trace -> {status}, wanted 400 bad_request: {str(b)[:200]}")
+    status, b, _ = _req(ctx, "GET", "/internal/admin/runners/jobs/999999999999999/trace", token=admin)
+    if status != 404 or not isinstance(b, dict) or b.get("code") != "not_found":
+        raise Fail(f"GET the trace of an unknown job -> {status}, wanted 404 not_found: {str(b)[:200]}")
+
+    status, live, _ = _req(ctx, "GET", "/internal/admin/runners/live.json", token=admin)
+    if status != 200 or not isinstance(live, dict):
+        raise Fail(f"GET live.json -> {status}: {str(live)[:200]}")
+    ids = []
+    for x in list(live.get("queue") or []) + list((live.get("vms") or {}).get("live") or []):
+        jid = str(x.get("job_id") or "")
+        if jid.isdigit() and jid not in ids:
+            ids.append(jid)
+    traced = 0
+    for jid in ids[:5]:
+        status, t, ms = _req(ctx, "GET", f"/internal/admin/runners/jobs/{jid}/trace", token=admin)
+        if status != 200 or not isinstance(t, dict):
+            raise Fail(f"GET the trace of live job {jid} -> {status}: {str(t)[:200]}")
+        bad = _trace_aligned(jid, t)
+        if bad:
+            raise Fail(f"job {jid}: {bad}")
+        traced += 1
+        ctx.metric("runner_trace_ms", round(ms, 1))
+    ctx.metric("runner_traces_checked", traced)
+    if not traced:
+        ctx.note("no queued or live job on this target: the refusals ran, no trace to align")
 
 
 @check("runners.controller_refusals", "meta", kind="correctness", cost="light")

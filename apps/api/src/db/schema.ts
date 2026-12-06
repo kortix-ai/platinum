@@ -5167,7 +5167,7 @@ export { browsers, browserProfiles, browserSigningKeys, browserRecordings, brows
 export {
   runnerInstallations, runnerRepos, runnerRuns, runnerJobs, runnerVms,
   runnerWebhookDeliveries, runnerSpawnFailures, runnerAbuseFlags, runnerStickyDisks, runnerStickyLeases,
-  runnerMetricPoints, runnerImages, runnerImageRequests,
+  runnerMetricPoints, runnerImages, runnerImageRequests, runnerTraceSpans,
 } from '../runners/schema';
 export { runnerTestTokens, runnerTestUploads, runnerTestCases, runnerTestResults, runnerTestSettings } from '../runners/tests/schema';
 export { runnerIncidents, runnerIncidentUpdates } from '../runners/ops/schema';

@@ -210,7 +210,7 @@ func sharedfsEnsureCred(volumeID string) {
 		return
 	}
 	applied := filepath.Join(sharedfsSlotDir(volumeID, sharedfsCurrent(volumeID)), "cache", "cred.applied")
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if b, err := os.ReadFile(applied); err == nil && strings.TrimSpace(string(b)) == after.Nonce {
 			return
 		}

@@ -216,7 +216,7 @@ export type HandoffStatus = 'active' | 'done' | 'failed' | 'timeout';
 export type HandoffRecord = {
   id: string; browser_id: string; org_id: string; sandbox_id: string; status: HandoffStatus; block: HandoffBlock;
   instructions: string | null; link_id: string; started_at: string; expires_at: string; ended_at: string | null; note: string | null;
-  /** The browser has solve_captchas: its solver is held for the handoff (captchaHold). */
+  /** The browser has solve_captchas, or the CAPTCHA agent's click rung: its clicks are held for the handoff (captchaHold). */
   captcha_hold?: boolean;
   /** When control links take input at the latest: HANDOFF_SETTLE_MS after written_at. Until
    *  openHandoffInput sets it, the handoff's expiry: input waits. */
@@ -256,8 +256,9 @@ export function onHandoffChange(h: { started: typeof onStarted; ended: typeof on
 }
 
 /**
- * A solve_captchas browser's solver makes no try while a person has the browser: its guest gets the
- * handoff's end and id in image.ts CAPTCHA_HOLD_FILE at the start (`untilMs`), and loses the file at
+ * A solve_captchas browser's solver, and the CAPTCHA agent's click rung (captcha.click), make no try
+ * while a person has the browser: its guest gets the handoff's end and id in image.ts
+ * CAPTCHA_HOLD_FILE at the start (`untilMs`), and loses the file at
  * the end (`untilMs` null) if it still names that handoff, so a late clear of an earlier one leaves
  * a newer hold. Whether the guest did it: a start that cannot hold the solver fails (startHandoff).
  * Past the handoff's end the file holds nothing, so a timeout needs no write.
@@ -399,7 +400,8 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   await expireHandoff(sid);
   // A paused browser's guest cannot take the solver's hold, and the person's connection would wake it
   // with none: it is resumed first (waits until Chromium answers). Any other state is left as it is.
-  if (row.solveCaptchas) {
+  const holds = row.solveCaptchas || !!row.captcha?.click;
+  if (holds) {
     try { await resumeBrowser(auth, id); } catch (e) { if (!(e instanceof BrowserError && e.code === 'browser_not_paused')) throw e; }
   }
   const hid = `hnd_${ulid()}`;
@@ -413,7 +415,7 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     started_at: started.toISOString(), expires_at: new Date(expiresAt * 1000).toISOString(), ended_at: null, note: null,
     // Not yet: until the row says when (openHandoffInput), its control links' input waits for the whole handoff.
     input_at: new Date(expiresAt * 1000).toISOString(),
-    ...(row.solveCaptchas ? { captcha_hold: true } : {}),
+    ...(holds ? { captcha_hold: true } : {}),
   };
   if (!(await insertHandoff(rec))) {
     const cur = await readHandoff(sid, row.id);

@@ -16,7 +16,8 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('host-roll:{0}:
 #
 # What it does: build the linux/amd64 host binaries (stamped with the git sha so
 # hosts.agent_version stops reporting "dev"), then roll the selected hosts one at
-# a time, health-gated, abort-on-failure.
+# a time, health-gated, abort-on-failure. A dispatch can opt into roll_parallel=N
+# (2..8): the first host alone as a canary, then N at a time, batch by batch.
 #
 # Required repo config:
 #   secret CP_DEPLOY_SSH_KEY  — deploy key (same key authorized on CP + all hosts;
@@ -147,6 +148,11 @@ on:
         description: 'With ch=patched or ch=prev: replace only the Cloud Hypervisor binary. No source sync, no host-agent restart, no agent readback. Running VMs keep their binary; new launches and restores use the new one. For a CH fix that must not carry a host-agent change.'
         required: false
         default: 'false'
+      roll_parallel:
+        description: 'Hosts rolled at once, 1-8. 1 (default) = one at a time. N>1 = the first host rolls and soaks alone as a canary, then the rest N at a time; a batch must pass on every host before the next starts.'
+        required: false
+        type: string
+        default: '1'
 
 concurrency:
   group: deploy-hosts-${{ github.event_name == 'push' && 'Development' || inputs.environment }}
@@ -573,8 +579,16 @@ jobs:
           # A push roll never touches CH; only an explicit dispatch does.
           CH_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.ch || 'none' }}
           CH_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.ch_only || 'false' }}
+          # Hosts rolled at once (infra/scripts/roll-batches.sh). 1, the default
+          # and every push roll, is the one-host-at-a-time loop below. N>1 is an
+          # explicit dispatch's opt-in: canary first, then N at a time.
+          PT_ROLL_PARALLEL: ${{ github.event_name == 'workflow_dispatch' && inputs.roll_parallel || '1' }}
         run: |
           set -euo pipefail
+          case "${PT_ROLL_PARALLEL:-1}" in
+            1|2|3|4|5|6|7|8) ;;
+            *) echo "::error::roll_parallel must be a whole number from 1 to 8 (got '${PT_ROLL_PARALLEL}'); nothing was rolled"; exit 1 ;;
+          esac
           if [ "${CH_ONLY:-false}" = true ] && [ "${CH_MODE:-none}" = none ]; then
             echo "::error::ch_only=true needs ch=patched or ch=prev"
             exit 1
@@ -590,11 +604,14 @@ jobs:
               infra/scripts/verify-control-plane-manifest.sh "$candidate_cp" "$expected_agent"
             done
           }
-          verify_all_cp
-          for host in "${target_hosts[@]}"; do
+          # One host's whole roll. Called as a plain command only, so set -e
+          # stops it at the first failed step (roll-batches.sh refuses to run it
+          # anywhere errexit is off).
+          roll_one_host() {
+            local host=$1 owner cp_target expected_origin rollout_started_at
             # CP and host workflows have independent concurrency groups. Fence
             # every mutation on every listener so a later CP release cannot
-            # overtake this long serial roll and still let it report green.
+            # overtake this long roll and still let it report green.
             verify_all_cp
             owner=$(bash infra/scripts/resolve-host-cp.sh "$host")
             cp_target=$(printf '%s' "$owner" | jq -er '.target')
@@ -615,7 +632,7 @@ jobs:
               # refuses a binary missing any required marker).
               infra/deploy-ch.sh verify "$host"
               verify_all_cp
-              continue
+              return 0
             fi
             PT_EXPECT_CONTROL_PLANE_URL="$expected_origin" infra/deploy-hosts.sh "$host"
             [ "${CH_MODE:-none}" = none ] || infra/deploy-ch.sh verify "$host"
@@ -624,7 +641,19 @@ jobs:
               ROLLOUT_STARTED_AT="$rollout_started_at" \
               infra/scripts/verify-host-agent-readback.sh
             verify_all_cp
-          done
+          }
+          verify_all_cp
+          if [ "${PT_ROLL_PARALLEL:-1}" = 1 ]; then
+            for host in "${target_hosts[@]}"; do
+              roll_one_host "$host"
+            done
+          else
+            # The first host alone (roll, soak, readback), then the rest
+            # PT_ROLL_PARALLEL at a time, each line prefixed with its host; any
+            # failure exits 1 before the next batch, naming the host(s).
+            . infra/scripts/roll-batches.sh
+            roll_canary_then_batches "$PT_ROLL_PARALLEL" roll_one_host "${target_hosts[@]}"
+          fi
           verify_all_cp
 
       - name: Restart edge proxy only (health-gated)

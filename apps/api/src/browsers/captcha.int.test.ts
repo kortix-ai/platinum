@@ -246,6 +246,28 @@ describe('a solve that does not succeed is free', () => {
   });
 });
 
+describe('a pass by the browser\'s own click is free', () => {
+  dbTest('the click rung\'s pass: one passed row at $0, no billing event, no debit, the webhook says how many clicks', async () => {
+    const fx = await fixture();
+    const before = await balanceOf(fx.orgId);
+    const res = await api(fx)('POST', '/events', { event: 'captcha.solved', type: 'cloudflare_challenge', url: 'https://www.example.com/', method: 'waited', clicks: 1, ms: 14_200, rung: 'click', outcome: 'passed' });
+    expect(res.status).toBe(200);
+    expect(mock.creates).toBe(0);
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+    expect(await balanceOf(fx.orgId)).toBe(before);
+    const [row] = await rows(fx.browserId);
+    expect(row).toMatchObject({ type: 'cloudflare_challenge', status: 'passed', host: 'www.example.com' });
+    expect(Number(row.price_micros)).toBe(0);
+    expect(events.map((e) => [e.event, e.payload.method, e.payload.price_usd, e.payload.clicks])).toEqual([['browser.captcha_solved', 'waited', 0, 1]]);
+    const rep = await captchaReport({ id: fx.browserId, captcha: { solve: 'auto' } });
+    expect(rep.totals).toMatchObject({ passed: 1, solved: 0, spend_usd: 0 });
+    // A wait's pass says no clicks.
+    events.length = 0;
+    await api(fx)('POST', '/events', { event: 'captcha.solved', type: 'turnstile', url: 'https://www.example.com/', method: 'waited', ms: 900 });
+    expect(events[0].payload.clicks).toBeUndefined();
+  });
+});
+
 describe('who is debited', () => {
   dbTest('a Kortix-internal org: the event at list price, no debit', async () => {
     const fx = await fixture({ internal: true });

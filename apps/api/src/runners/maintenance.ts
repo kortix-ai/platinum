@@ -9,6 +9,7 @@
 //   reconcile         linked installations re-read from GitHub (service.ts)        every 15 min
 //   retention         old test results and expired upload tokens (runners/tests)   hourly
 //   mining pools      the blocklist's hosts re-resolved (blocklist.ts)             hourly
+//   trace retention   start trace spans past their keep (trace.ts)                 hourly
 //   cache upload lag  orgs whose shared-cache uploads to S3 are behind, logged     every minute
 //                     once per episode (sharedcache/policy.ts)
 //   images            runner image rebuilds asked for, built, boot-checked and     every minute
@@ -33,6 +34,7 @@ import { prune } from './tests/ingest';
 import { testsConfig } from './tests/settings';
 import { pruneTokens } from './tests/token';
 import { checkLag } from './sharedcache/policy';
+import { pruneSpans } from './trace';
 // The image pipeline reaches the whole API (it builds through the templates
 // route); its tasks load it when they run, so reading this table does not.
 import type { ImageBackend } from './images/pipeline';
@@ -53,6 +55,7 @@ export const TASKS = {
   'reconcile': { everyMs: 15 * 60_000, needsApp: true, run: () => reconcileInstallations() },
   'retention': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ ...(await prune(testsConfig().retentionDays)), tokens: await pruneTokens() }) },
   'mining-pools': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ addresses: await resolvePools() }) },
+  'trace-retention': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ spans: await pruneSpans() }) },
   'cache-upload-lag': { everyMs: 60_000, needsApp: false, run: async () => ({ behind: await checkLag() }) },
   'images': { everyMs: 60_000, needsApp: false, run: async (signal) => (await pipeline()).cycle(await imageBackend(), signal) },
   'warm-templates': { everyMs: 60_000, needsApp: true, run: async (signal) => { const w = await warm(); return { built: await w.warmCycle(await imageBackend(), w.githubSource(), signal) }; } },

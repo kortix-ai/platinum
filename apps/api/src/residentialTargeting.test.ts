@@ -124,6 +124,12 @@ describe('each provider\'s grammar', () => {
     expect(opts(url('iproyal', { country: 'us', state: 'US-DC' }))).toBe('pw_country-us_state-districtofcolumbia_session-01234567_lifetime-7d');
     expect(opts(url('iproyal', { country: 'de', city: 'Frankfurt am Main' }))).toBe('pw_country-de_city-frankfurtammain_session-01234567_lifetime-7d');
     expect(opts(url('iproyal', { country: 'br', city: 'São Paulo' }))).toBe('pw_country-br_city-saopaulo_session-01234567_lifetime-7d');
+    // Its own name for New York (Dev 2026-12-06: `_city-newyork` 503 on every session, `_city-newyorkcity` lands
+    // there); a multi-word name it knows as asked is slugged (`_city-losangeles` landed in Los Angeles).
+    expect(opts(url('iproyal', { country: 'us', city: 'New York' }))).toBe('pw_country-us_city-newyorkcity_session-01234567_lifetime-7d');
+    expect(opts(url('iproyal', { country: 'us', city: 'new  york' }))).toBe('pw_country-us_city-newyorkcity_session-01234567_lifetime-7d');
+    expect(opts(url('iproyal', { country: 'us', city: 'New York City' }))).toBe('pw_country-us_city-newyorkcity_session-01234567_lifetime-7d');
+    expect(opts(url('iproyal', { country: 'us', city: 'Los Angeles' }))).toBe('pw_country-us_city-losangeles_session-01234567_lifetime-7d');
     // The country alone: byte for byte what it was before targeting.
     expect(opts(url('iproyal', { country: 'us' }))).toBe('pw_country-us_session-01234567_lifetime-7d');
     expect(opts(residentialProviderUrl('iproyal', { key: SESS, country: 'us' }))).toBe('pw_country-us_session-01234567_lifetime-7d');

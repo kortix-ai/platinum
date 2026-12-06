@@ -114,7 +114,10 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
 }
 
 const ctl = await import('./controller');
-const { passNow, spawnsSettled, passesSettled, resetRunnerController, followerWakes, coolingDown } = ctl;
+const { passNow, spawnsSettled, passesSettled, resetRunnerController, followerWakes, coolingDown, heardWake, heardHandOff, pacedRetryPending, pacedRetryGap, waitRunning, PACED_RETRY_MS, PASS_MS, RUNNER_WAKE_CHANNEL } = ctl;
+const { notifySandbox } = await import('../sandboxEvents');
+const { resetDbWakeForTests, startDbWake } = await import('../dbWake');
+const { url: dbUrl } = await import('../db/client');
 const { safetyPoll } = await import('./poll');
 const { K, loadConfig, setConfig } = await import('../config');
 const { resetRunnerTokens, runnerGroupId, runnerScope } = await import('./github');
@@ -506,7 +509,105 @@ dbTest('a job another process recorded queued is woken for within a look, and on
   expect(await followerWakes()).toBe(0);
 });
 
+dbTest('a follower hands its wake to the leader, which spawns at once; the look then finds nothing new', async () => {
+  await pass();                                            // this process leads
+  calls.length = 0;
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, created_at, seen_at, seen_via)
+           VALUES (${org}, 78, 78, 'acme/api', 'test', ${LABEL}, 'queued', now(), now(), 'webhook')`;
+  await pg`INSERT INTO runner_webhook_deliveries (id, org_id, kind, job_id, action) VALUES (${`dlv-handoff-${org}`}, ${org}, 'workflow_job', 78, 'queued')`;
+  // What the follower's NOTIFY delivers here (dbWake.ts): no pass, no look, just the hand-off.
+  heardHandOff({ orgId: org, repo: 'acme/api', label: LABEL, jobId: 78, status: 'queued' });
+  await passesSettled();
+  await spawnsSettled();
+  const [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'idle', spawn_why: 'webhook' });
+  expect(await followerWakes()).toBe(0);
+  // The same hand-off again (a duplicate NOTIFY) starts nothing more.
+  heardHandOff({ orgId: org, repo: 'acme/api', label: LABEL, jobId: 78, status: 'queued' });
+  await passesSettled();
+  await spawnsSettled();
+  expect(await vms()).toHaveLength(1);
+  // Anything that is not a job's wake is dropped.
+  heardHandOff({ orgId: org, jobId: '78' });
+  heardHandOff(null);
+  await passesSettled();
+  expect(await vms()).toHaveLength(1);
+});
+
+dbTest('a follower that records a job hands the wake on and spawns nothing itself', async () => {
+  const sent: Array<{ channel: string; payload: any }> = [];
+  await resetDbWakeForTests(dbUrl, async (channel, text) => { sent.push({ channel, payload: JSON.parse(text).d }); });
+  try {
+    startDbWake();
+    await passNow(() => false);                             // this process follows
+    const w = { orgId: org, repo: 'acme/api', label: LABEL, jobId: 79, status: 'queued' };
+    heardWake(w);
+    expect(sent.filter((x) => x.channel === RUNNER_WAKE_CHANNEL)).toEqual([{ channel: RUNNER_WAKE_CHANNEL, payload: w }]);
+    await passesSettled();
+    expect(await vms()).toHaveLength(0);
+  } finally {
+    await resetDbWakeForTests(null);
+    await passNow(() => true);
+  }
+});
+
+dbTest('waitRunning wakes on the completion\'s sandbox event, and without one finds running at its backstop', async () => {
+  const sid = await makeSandbox(pg, { orgId: org, templateId }, { state: 'starting' });
+  // Woken: the row goes running and the completion handler's notify fires; the backstop is far off.
+  let t0 = Date.now();
+  const woken = waitRunning(sid, {}, 20_000);
+  await Bun.sleep(50);
+  await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${sid}`;
+  notifySandbox(sid, { state: 'running' });
+  await woken;
+  expect(Date.now() - t0).toBeLessThan(1_000);
+  // Lost: the row goes running with no notify (another process committed it); the backstop read finds it.
+  await pg`UPDATE sandboxes SET state = 'starting' WHERE id = ${sid}`;
+  t0 = Date.now();
+  const lost = waitRunning(sid, {}, 400);
+  await Bun.sleep(50);
+  await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${sid}`;
+  await lost;
+  const took = Date.now() - t0;
+  expect(took).toBeGreaterThanOrEqual(350);
+  expect(took).toBeLessThan(2_000);
+  // A stop asked for while parked ends the wait now, not at the backstop.
+  await pg`UPDATE sandboxes SET state = 'starting' WHERE id = ${sid}`;
+  const stop: { why?: string; wake?: () => void } = {};
+  t0 = Date.now();
+  const stopped = waitRunning(sid, stop, 20_000).then(() => 'ran', (e) => String(e?.message ?? e));
+  await Bun.sleep(50);
+  stop.why = 'the JIT config failed';
+  stop.wake?.();
+  expect(await stopped).toContain('stopped waiting for the sandbox: the JIT config failed');
+  expect(Date.now() - t0).toBeLessThan(1_000);
+  // Gone with no notify: found at the backstop too.
+  const gone = waitRunning(sid, {}, 300).then(() => 'ran', (e) => String(e?.message ?? e));
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${sid}`;
+  expect(await gone).toContain('deleted before it ran');
+});
+
 // ── no room ────────────────────────────────────────────────────────────────
+
+dbTest('a paced spawn is tried again PACED_RETRY_MS later by a pass of its own, not at the next full pass', async () => {
+  noRoom = 1;
+  await heldQueued(1, 1, 0);
+  await pass();
+  expect(await vms()).toHaveLength(0);
+  expect(pacedRetryPending(org)).toBe(true);
+  const t0 = Date.now();
+  // No pass is run here: the retry's own.
+  let n = 0;
+  while (Date.now() - t0 < PASS_MS && !(n = (await vms()).length)) await Bun.sleep(50);
+  await passesSettled();
+  await spawnsSettled();
+  expect(Date.now() - t0).toBeLessThan(PACED_RETRY_MS + 2_000);
+  expect((await vms()).map((v: any) => v.state)).toEqual(['idle']);
+  expect(pacedRetryPending(org)).toBe(false);
+  // Paced again and again: the gap doubles, to half a full pass at most.
+  expect([0, 1, 2, 3, 4, 30].map(pacedRetryGap)).toEqual([1_000, 2_000, 4_000, 5_000, 5_000, 5_000]);
+}, 20_000);
+
 
 dbTest('a create refused for want of room is paced, not failed: no failure, no cooldown, the next pass tries again', async () => {
   noRoom = 2;

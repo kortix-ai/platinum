@@ -420,3 +420,12 @@ describe('config', () => {
     expect(() => loadConfig({ RUNNERS_FAILOVER_CONFIG: `${import.meta.dir}/../../../../.github/runner-failover.json`, RUNNERS_FAILOVER_REPOS: 'bad repo;rm' })).toThrow();
   });
 });
+
+describe('skipReason', () => {
+  test('skips cleanly without a token while disabled, throws once enabled', async () => {
+    const { skipReason } = await import('./main.ts');
+    expect(skipReason({ GITHUB_REPOSITORY: 'acme/self', GH_TOKEN: '' })).toContain('RUNNERS_FAILOVER_TOKEN');
+    expect(skipReason({ GITHUB_REPOSITORY: 'acme/self', GH_TOKEN: 't' })).toBeNull();
+    expect(() => skipReason({ GITHUB_REPOSITORY: 'acme/self', RUNNERS_FAILOVER_ENABLED: 'true' })).toThrow();
+  });
+});

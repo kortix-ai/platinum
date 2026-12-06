@@ -28,6 +28,7 @@ import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredSco
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
+import { installHostDbWake, startDbWake, stopDbWake } from './dbWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
@@ -3710,6 +3711,10 @@ startMemoryWatch();
 // so every process must be able to nudge the region that owns the host. A no-op
 // when PT_REGION is unset.
 installPeerWake();
+// Cross-process wakes within the region (dbWake.ts): a host's held poll on the
+// other process, and a webhook a follower recorded. Every process, leader or
+// not; a no-op behind a transaction pooler with no PT_DB_LISTEN_URL.
+if (import.meta.main) { installHostDbWake(); startDbWake(); }
 // The vsock trust bundle must exist before the first host publishes its cert
 // (vsockCa.ts) — a fresh control plane without it left every host unschedulable.
 ensureVsockCaFile();
@@ -4503,6 +4508,7 @@ async function gracefulShutdown(signal: string) {
   // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
   // poll interval for the few seconds the drain takes.
   drainWaiters();
+  void stopDbWake();
   console.log(`[control-plane] ${signal} received — draining (inFlight=${inFlight}, liveWS=${liveWS.size}, deadline=${DRAIN_TIMEOUT_MS}ms)`);
   // The browser relay stops reading handoffs for good: from here it holds every
   // agent CDP connection it still has, and its ack row says idle (1 s at most,

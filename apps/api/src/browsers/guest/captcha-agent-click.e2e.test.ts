@@ -1,0 +1,233 @@
+// The CAPTCHA agent's click rung on Cloudflare's challenge page, end to end in a REAL local Chromium with
+// the guest's switches: a challenge page in Cloudflare's 2025 layout (no #challenge-form; its
+// window._cf_chl_opt and its platform script, answered 403), whose checkbox frame (another site, so an
+// out-of-process frame, inside a closed shadow root) shows "Verifying..." first and the checkbox later,
+// and takes the page away on a trusted click only. The client opens the page and only reads it: it never
+// clicks and never enables Runtime on the agent's session. The agent runs in this process (its Agent, as
+// main() builds it), with the frame's URL as its challenge frame (Cloudflare's own in the guest).
+//
+//   1. detection: the page is a cloudflare_challenge in any language (a title no regex knows), and a page
+//      with only Cloudflare's bot-management script is not;
+//   2. with the click on: the checkbox clicked once it shows, the page passes, a free pass with clicks,
+//      and the solver never asked; with it off: no click, the page stays, the solver is asked;
+//   3. a page that covers the checkbox gets no press; a handoff's hold holds the click until it ends;
+//   4. headful (Xvfb, xdotool): the click comes from the display's pointer, the press carries real screen
+//      coordinates (the window's place on the screen added), and the page passes.
+// Needs Chromium (PT_TEST_CHROME, or playwright's in its cache); (4) also Xvfb and xdotool. No network.
+
+import { afterAll, describe, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CHROMIUM_FLAGS } from '../image';
+
+const { Agent, DETECT, VERDICT } = require('./captcha-agent.cjs');
+
+function findChrome(): string | null {
+  if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
+  const cache = join(homedir(), '.cache/ms-playwright');
+  if (process.platform !== 'linux' || !existsSync(cache)) return null;
+  for (const d of readdirSync(cache).filter((x) => /^chromium-\d+$/.test(x)).sort().reverse()) {
+    const p = join(cache, d, 'chrome-linux64/chrome');
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+const chrome = findChrome();
+const x11 = !!chrome && Bun.spawnSync(['sh', '-c', 'command -v Xvfb && command -v xdotool']).exitCode === 0;
+const procs: { kill: (s?: number) => void }[] = [];
+const dirs: string[] = [];
+const agents: { stop: () => void }[] = [];
+afterAll(() => { for (const a of agents) a.stop(); for (const p of procs) p.kill(9); for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+
+// ── the site ──
+// The checkbox's frame: "Verifying..." for 1.5 s, then the checkbox; a trusted click on it records the press
+// and tells the page, which takes the clearance (a cookie) and loads again. A click the page makes up does nothing.
+const FRAME = `<body style="margin:0;font:14px sans-serif"><div id="v" style="padding:20px">Verifying...</div><script>
+  setTimeout(() => {
+    document.body.innerHTML = '<label style="display:flex;align-items:center;gap:8px;padding:16px"><input type="checkbox" id="cb" style="width:24px;height:24px;margin:0">Verify you are human</label>';
+    const cb = document.getElementById('cb');
+    cb.addEventListener('pointerdown', (e) => { parent.postMessage({ down: { trusted: e.isTrusted, x: e.screenX, y: e.screenY, cx: e.clientX, cy: e.clientY, p: e.pressure } }, '*'); });
+    cb.addEventListener('click', (e) => { if (e.isTrusted) parent.postMessage({ cleared: true }, '*'); });
+  }, 1500);
+</script></body>`;
+const challenge = (port: number, title: string, opts: { cover?: boolean } = {}) => `<!doctype html><html lang="en"><head><title>${title}</title>
+<style>body{margin:0;font:16px sans-serif}.main-wrapper{padding:120px 0 0 512px}</style></head><body>
+<div class="main-wrapper" role="main"><div class="main-content"><h1>www.example.test</h1><p>Performing security verification</p><div id="w" style="position:relative;width:300px;height:65px"></div>
+${opts.cover ? '<div style="position:absolute;left:500px;top:100px;width:400px;height:300px;background:rgba(255,255,255,0.01)"></div>' : ''}</div></div>
+<script>(function(){window._cf_chl_opt={cvId: '3',cZone: "www.example.test",cType: 'interactive',cRay: 'a65d0000000000aa'};
+var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1?ray=a65d0000000000aa';document.head.appendChild(a);}());</script>
+<script>const host = document.getElementById('w').attachShadow({ mode: 'closed' }); const f = document.createElement('iframe');
+f.src = 'http://localhost:${port}/frame'; f.style = 'width:300px;height:65px;border:0'; host.appendChild(f);
+window.__downs = []; addEventListener('message', (e) => { if (e.data.down) { window.__downs.push(e.data.down); sessionStorage.setItem('down', JSON.stringify(e.data.down)); } if (e.data.cleared) { document.cookie = 'clr=1; path=/'; location.reload(); } });</script></body></html>`;
+const site = Bun.serve({
+  port: 0, hostname: '127.0.0.1',
+  fetch: (req: Request): Response => {
+    const u = new URL(req.url);
+    const html = (b: string, status = 200) => new Response(b, { status, headers: { 'content-type': 'text/html' } });
+    if (u.pathname === '/frame') return html(FRAME);
+    if (u.pathname.startsWith('/cdn-cgi/challenge-platform/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
+    if (u.pathname === '/plain') {
+      // A normal page of a site behind Cloudflare: its bot-management script, no challenge.
+      return html('<!doctype html><title>Shop</title><body><h1>Shop</h1><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>');
+    }
+    if (/(^|;\s*)clr=1/.test(req.headers.get('cookie') ?? '')) return html('<!doctype html><title>welcome</title><body><h1>welcome behind the challenge</h1></body>');
+    const title = u.pathname === '/chl-ja' ? 'しばらくお待ちください…' : 'Just a moment...';
+    return html(challenge(site.port!, title, { cover: u.pathname === '/chl-covered' }), 403);
+  },
+});
+afterAll(() => site.stop(true));
+
+type Send = (method: string, params?: object, sessionId?: string) => Promise<any>;
+async function cdp(url: string): Promise<{ send: Send; close: () => void }> {
+  const w = new WebSocket(url);
+  await new Promise((r, j) => { w.onopen = r; w.onerror = j; });
+  let id = 0; const pend = new Map<number, (r: any) => void>();
+  w.onmessage = (m) => { const x = JSON.parse(String(m.data)); if (x.id) pend.get(x.id)?.(x); };
+  const send: Send = (method, params = {}, sessionId) => new Promise((r) => { const i = ++id; pend.set(i, (x) => r(x.result ?? x)); w.send(JSON.stringify({ id: i, method, params, sessionId })); });
+  return { send, close: () => w.close() };
+}
+
+/** Chromium with the guest's switches (headless), or headful on an X display; its browser WebSocket URL. */
+async function launch(display?: string): Promise<string> {
+  const port = 30200 + Math.floor(Math.random() * 1500);
+  const profile = mkdtempSync(join(tmpdir(), 'pt-click-test-')); dirs.push(profile);
+  const flags = display
+    ? ['--no-first-run', '--no-default-browser-check', '--no-sandbox', '--ozone-platform=x11', '--window-position=40,60', '--window-size=1280,860', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, 'about:blank']
+    : CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}` : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f);
+  procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags.map((f) => `'${f}'`).join(' ')}`], { env: { ...process.env, ...(display ? { DISPLAY: display } : {}) }, stdout: 'ignore', stderr: 'ignore' }));
+  for (let i = 0; i < 100; i++) {
+    try { return ((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
+  }
+  throw new Error('Chromium did not start');
+}
+
+/** The agent as main() builds it (auto, solving), with a solver that answers as for a managed exit. */
+async function agentOn(ws: string, o: { click: boolean; display?: string; holdFile?: string }) {
+  const seen = { solves: [] as any[], events: [] as any[], log: [] as string[] };
+  const a = new Agent({
+    url: ws, auto: true, wait: { cloudflare_challenge: 3000 },
+    solve: async (ch: any) => { seen.solves.push(ch); return { error: 'bound to the browser\'s IP', code: 'needs_own_exit' }; },
+    moveExit: async () => ({ moved: false, code: 'exit_move_off' }),
+    report: (e: any) => seen.events.push(e), log: (...m: unknown[]) => seen.log.push(m.join(' ')),
+    click: o.click, display: o.display ?? null, holdFile: o.holdFile ?? join(tmpdir(), `pt-no-hold-${process.pid}`),
+    challengeFrame: new RegExp(`^http://localhost:${site.port}/frame`),
+  });
+  await a.start();
+  agents.push(a);
+  return { a, seen };
+}
+
+/** The agent's pass event, once it has made sure the page is gone (two reads a second apart). */
+async function passEvent(seen: { events: any[] }, ms = 15_000) {
+  for (const t0 = Date.now(); Date.now() - t0 < ms; await Bun.sleep(100)) {
+    const e = seen.events.find((x) => x.event === 'captcha.solved');
+    if (e) return e;
+  }
+  return null;
+}
+
+/** The client: a new tab on `path`, then only reads; the title once it is `want`, or the last one after `ms`. */
+async function visit(c: { send: Send }, path: string, want: string, ms: number) {
+  const { targetId } = await c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}${path}` });
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+  const t0 = Date.now();
+  let title = '';
+  while (Date.now() - t0 < ms) {
+    title = (await c.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, sessionId))?.result?.value ?? '';
+    if (title === want) break;
+    await Bun.sleep(250);
+  }
+  return { title, ms: Date.now() - t0, sessionId };
+}
+
+const suite = chrome ? describe : describe.skip;
+suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with zero client clicks', () => {
+  test('detection: the 2025 layout in any language is a challenge page; Cloudflare\'s bot-management script alone is not', async () => {
+    const c = await cdp(await launch());
+    try {
+      const read = async (path: string) => {
+        const { targetId } = await c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}${path}` });
+        const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+        await Bun.sleep(800);
+        const ev = async (e: string) => (await c.send('Runtime.evaluate', { expression: e, returnByValue: true }, sessionId))?.result?.value;
+        return { found: (await ev(DETECT)).map((x: any) => x.type), challenge: (await ev(VERDICT)).challenge };
+      };
+      expect(await read('/chl')).toEqual({ found: ['cloudflare_challenge'], challenge: true });
+      expect(await read('/chl-ja')).toEqual({ found: ['cloudflare_challenge'], challenge: true });
+      expect(await read('/plain')).toEqual({ found: [], challenge: false });
+    } finally { c.close(); }
+  }, 30_000);
+
+  test('click on: the checkbox is clicked once it shows and the page passes, free; click off: nothing clicks and the solver is asked', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: true });
+      const v = await visit(c, '/chl-ja', 'welcome', 30_000);
+      expect(v.title).toBe('welcome');
+      expect(seen.solves).toEqual([]);
+      const ok = await passEvent(seen);
+      expect(ok).toMatchObject({ type: 'cloudflare_challenge', method: 'waited', outcome: 'passed', rung: 'click', clicks: 1 });
+      expect(seen.log.some((l) => /clicked \(chromium input\)/.test(l))).toBe(true);
+    } finally { c.close(); }
+
+    const ws2 = await launch();
+    const c2 = await cdp(ws2);
+    try {
+      const { seen } = await agentOn(ws2, { click: false });
+      const v = await visit(c2, '/chl', 'welcome', 9000);
+      expect(v.title).toBe('Just a moment...');
+      expect(seen.solves.map((s) => s.type)).toEqual(['cloudflare_challenge']);
+      expect(seen.events.some((e) => e.event === 'captcha.solved')).toBe(false);
+      expect(seen.log.some((l) => /captcha click/.test(l))).toBe(false);
+    } finally { c2.close(); }
+  }, 60_000);
+
+  test('a page that covers the checkbox gets no press; a handoff\'s hold holds the click until it ends', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: true });
+      const v = await visit(c, '/chl-covered', 'welcome', 9000);
+      expect(v.title).toBe('Just a moment...');
+      expect(await c.send('Runtime.evaluate', { expression: 'window.__downs.length', returnByValue: true }, v.sessionId).then((r) => r.result.value)).toBe(0);
+      expect(seen.log.some((l) => /none \(covered\)/.test(l))).toBe(true);
+    } finally { c.close(); }
+
+    const hold = join(mkdtempSync(join(tmpdir(), 'pt-hold-')), 'captcha-hold');
+    writeFileSync(hold, `${Date.now() + 8000} hnd_test\n`);
+    const ws2 = await launch();
+    const c2 = await cdp(ws2);
+    try {
+      const { seen } = await agentOn(ws2, { click: true, holdFile: hold });
+      const t0 = Date.now();
+      const v = await visit(c2, '/chl', 'welcome', 30_000);
+      expect(v.title).toBe('welcome');
+      // Not before the hold's end (8 s from its write), and then by a click.
+      expect(Date.now() - t0).toBeGreaterThan(7000);
+      expect(await passEvent(seen), JSON.stringify({ events: seen.events, log: seen.log })).toMatchObject({ rung: 'click', clicks: 1 });
+    } finally { c2.close(); }
+  }, 60_000);
+
+  test.skipIf(!x11)('headful: the display\'s own pointer clicks, the press carries real screen coordinates, the page passes', async () => {
+    const disp = `:${80 + Math.floor(Math.random() * 9)}`;
+    procs.push(Bun.spawn(['Xvfb', disp, '-screen', '0', '1600x1000x24', '-nolisten', 'tcp'], { stdout: 'ignore', stderr: 'ignore' }));
+    await Bun.sleep(800);
+    const ws = await launch(disp);
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: true, display: disp });
+      const v = await visit(c, '/chl', 'welcome', 30_000);
+      expect(v.title).toBe('welcome');
+      expect(seen.log.some((l) => /clicked \(display\)/.test(l))).toBe(true);
+      expect(seen.solves).toEqual([]);
+      // The press as the frame got it: trusted, a mouse button's pressure, and screen coordinates that add the
+      // frame's place in the page (512 px in), the window's on the screen (40, 60) and its toolbars.
+      const down = JSON.parse((await c.send('Runtime.evaluate', { expression: 'sessionStorage.getItem("down")', returnByValue: true }, v.sessionId)).result.value);
+      expect(down).toMatchObject({ trusted: true, p: 0.5 });
+      expect(down.x - down.cx).toBeGreaterThanOrEqual(40 + 512);
+      expect(down.y - down.cy).toBeGreaterThan(60 + 120);
+    } finally { c.close(); }
+  }, 60_000);
+});

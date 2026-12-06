@@ -534,10 +534,18 @@ export async function createVolume(orgId: string, opts: {
  */
 export async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number,
   forkedFrom?: { volumeId: string; stamp: string }): Promise<VolumeRecord> {
-  await assertCountQuota(db, orgId, { lock: false });
-  if (!temporary) await assertNameFree(orgId, name);
-  const id = newVolumeId();
   const sizeGiB = volLimits(orgId).volMaxGiB;
+  // Independent reads, in flight together (one round trip, not three); each
+  // is still decided in the order below. The quota's room reads the org's
+  // stored bytes, which the new, empty volume does not change.
+  const countP = assertCountQuota(db, orgId, { lock: false });
+  const nameP = temporary ? Promise.resolve() : assertNameFree(orgId, name);
+  const meterP = import('./sharedfsMeter');
+  const quotaP = meterP.then((m) => m.newSharedfsQuota(orgId, { maxBytes: sizeGiB * GIB, sizeGb: sizeGiB }));
+  countP.catch(() => {}); nameP.catch(() => {}); quotaP.catch(() => {});
+  await countP;
+  await nameP;
+  const id = newVolumeId();
   try {
     const row = await db.transaction(async (tx: Tx) => {
       await assertCountQuota(tx, orgId);
@@ -554,8 +562,8 @@ export async function createSharedfsVolume(orgId: string, name: string, temporar
     void publishVolume(row);
     // the org and the quota before the first mount, or its mounts write
     // unbounded until the next metering pass
-    await import('./sharedfsMeter')
-      .then(async (m) => m.registerSharedfsOrg(row.id, orgId, await m.newSharedfsQuota(orgId, { maxBytes: sizeGiB * GIB, sizeGb: sizeGiB })))
+    await meterP
+      .then(async (m) => m.registerSharedfsOrg(row.id, orgId, await quotaP))
       .catch((e: any) => console.warn(`[sharedfs] quota of ${row.id} not set at create: ${e?.message ?? e}`));
     return row;
   } catch (e) {

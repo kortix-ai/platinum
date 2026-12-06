@@ -17,7 +17,7 @@ import { _resetOrgSuspensionCache } from '../orgSuspension';
 import type { GhFn } from './github';
 import { egressHits, hostListed, parseBlocklist, poolDenyCidrs, resetBlocklist, resolvePools, setResolver } from './blocklist';
 import {
-  flagOnce, grantSpawns, notify, onEgressSample, respond, restrictedOrg, resetAbuseResponse, setAbuseGitHub, setNotifier, spawnRoom, stopRunnerJob,
+  flagOnce, grantSpawns, returnSpawn, notify, onEgressSample, respond, restrictedOrg, resetAbuseResponse, setAbuseGitHub, setNotifier, spawnRoom, stopRunnerJob,
   stopSuspendedOrgs, type Notice,
 } from './abuseResponse';
 
@@ -137,6 +137,11 @@ dbTest('spawn rate: a restricted org has its own budget per minute, a paying org
     expect(spawnRoom(paying, t)).toBe(3);                  // the region's 5, less free's 2
     grantSpawns(paying, 3, t);
     expect(spawnRoom(paying, t)).toBe(0);
+    // A grant whose create was paced (no VM) goes back to the org's and the region's budget.
+    returnSpawn(free, t);
+    expect(spawnRoom(free, t)).toBe(1);
+    expect(spawnRoom(paying, t)).toBe(1);
+    grantSpawns(free, 1, t);
     // A minute later both budgets are back.
     expect(spawnRoom(free, t + 61_000)).toBe(2);
     expect(spawnRoom(paying, t + 61_000)).toBe(5);

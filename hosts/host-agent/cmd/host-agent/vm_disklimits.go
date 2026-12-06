@@ -255,8 +255,8 @@ func forgetSandboxDiskLimits(id string) {
 }
 
 // vmRateLimitsFor is this host's limits for one sandbox: the host flags, with
-// the sandbox's own disk numbers in place of the disk fields it sets. The NIC
-// field is always the host's.
+// the sandbox's own disk numbers in place of the disk fields it sets, and the
+// host's PT_VM_DISK_BURST_S over those rates. The NIC field is always the host's.
 func vmRateLimitsFor(sandboxID string) vmRateLimits {
 	l := vmRateLimitsFromEnv()
 	if o, ok := sandboxDiskOverride(sandboxID); ok {
@@ -266,6 +266,9 @@ func vmRateLimitsFor(sandboxID string) vmRateLimits {
 		if o.IOPS > 0 {
 			l.DiskIOPS = o.IOPS
 		}
+		// The burst follows the disk rates in force: an org rate on a host
+		// with no disk rate of its own deepens its buckets too.
+		l.DiskBurstS = l.diskBurstFromEnv()
 	}
 	return l
 }

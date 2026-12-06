@@ -238,6 +238,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
 // captchaExitMove turns the CAPTCHA ladder's automatic exit move on or off for one org
 // (captchaExitMoveEnabled), over browsers.captcha_exit_move.
+// captchaClick turns the CAPTCHA ladder's click on a Cloudflare challenge page's checkbox on or off
+// for one org's new browsers (captchaClickEnabled), over browsers.captcha_click.
 // captchaSolving grants CAPTCHA solving to one org's browsers (captchaSolvingEnabled): off
 // for every org that has not been granted it.
 // browserAnswerAtRestore answers one org's restored managed-proxy browser creates
@@ -259,7 +261,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // durableSnapshots: one org's user snapshots outlive their sandbox (durableSnapshotsEnabled).
 // browserWarmPool gives one org's browsers a warm pool (browserWarmPoolEnabled, browsers/warmPool.ts):
 // off for every org that has not been granted it, and for every org while browsers.warm_pool_size is 0.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -350,6 +352,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'execLongStream',
   // One org's own guest disk limits in place of each host's: orgDiskLimits().
   'vmDiskMBps', 'vmDiskIOPS',
+  // One org's creates may place past a host's sellable RAM, up to this factor: orgRamOvercommit().
+  'ramOvercommit',
   // Browsers: the residential bytes saver for one org, browserProxySaver(), and its ad and
   // tracker sub-flag, browserProxySaverAds().
   'proxySaver',
@@ -358,6 +362,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'captchaSolving', 'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
   // Browsers: the CAPTCHA ladder's automatic exit move for one org (captchaExitMoveEnabled).
   'captchaExitMove',
+  // Browsers: the CAPTCHA ladder's click on a challenge page's checkbox for one org (captchaClickEnabled).
+  'captchaClick',
   // Browsers: mode "auto" for one org (browserAutoEnabled).
   'browserAuto',
   // Browsers: first-page block recovery for one org (blockRecoveryEnabled), and whether it may put a
@@ -527,6 +533,12 @@ export function validateOrgOverrides(v: unknown): string | null {
         }
         continue;
       }
+      if (field === 'ramOvercommit') {
+        // A number; one outside [1, ORG_RAM_OVERCOMMIT_MAX] is stored but read as 1
+        // (orgRamOvercommit). The admin PATCH refuses it outright.
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) return `${at}.ramOvercommit must be a number, got ${j(raw)}`;
+        continue;
+      }
       if (field === 'residentialProvider') {
         // A provider name (residentialProxy.ts PROVIDERS). Its shape only: a name
         // a newer control plane knows must not invalidate the whole map here.
@@ -583,6 +595,19 @@ export type RunnerCaches = {
   /** The Docker Hub mirror runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; empty: taken out. */
   dockerMirror: string;
   /**
+   * dockerMirror on every template, not only those built with one: a template without a
+   * daemon.json gets one written, and a plain http:// mirror is listed as insecure. Off: the
+   * mirror is only kept where the template already had a daemon.json.
+   */
+  dockerMirrorAll: boolean;
+  /**
+   * The host's apt proxy (infra/scripts/install-apt-proxy.sh, http://10.42.0.1:3142): the VM's
+   * apt fetches the stock Ubuntu and Debian http:// archives through it while it answers, and
+   * directly when it does not; every other source (https://, or another host) goes directly.
+   * Empty: off.
+   */
+  aptProxy: string;
+  /**
    * Warm templates (runners/images/warm.ts): per repository id, the image keys it gets a warm
    * template for (its pnpm store and listed Docker images baked in); `branches` builds a
    * repository from that branch instead of its default one; the store plus images may not
@@ -596,13 +621,15 @@ export const RUNNER_CACHES_DEFAULT: RunnerCaches = {
   releases: { on: false, redirect: false },
   eslint: { on: false, repos: {}, owners: {} },
   dockerMirror: '',
+  dockerMirrorAll: false,
+  aptProxy: '',
   warm: { on: false, repos: {}, branches: {}, maxGb: 8, minHours: 6 },
 };
 const RUNNER_CACHE_MODES = new Set(['safe', 'local', 'all']);
 const GH_ID = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 export function validateRunnerCaches(v: unknown): string | null {
   const obj = (x: unknown) => x !== null && typeof x === 'object' && !Array.isArray(x);
-  if (!obj(v)) return `must be an OBJECT {git, actions, releases, eslint, dockerMirror}, got ${j(v)}`;
+  if (!obj(v)) return `must be an OBJECT {git, actions, releases, eslint, dockerMirror, dockerMirrorAll, aptProxy}, got ${j(v)}`;
   const allowed: Record<string, string[]> = { git: ['on', 'repos', 'owners', 'autoMinJobs'], actions: ['on'], releases: ['on', 'redirect'], eslint: ['on', 'repos', 'owners'], warm: ['on', 'repos', 'branches', 'maxGb', 'minHours'] };
   for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
     if (k === 'dockerMirror') {
@@ -612,7 +639,18 @@ export function validateRunnerCaches(v: unknown): string | null {
       }
       continue;
     }
-    if (!allowed[k]) return `unknown key ${JSON.stringify(k)}: one of git, actions, releases, eslint, warm, dockerMirror`;
+    if (k === 'dockerMirrorAll') {
+      if (typeof val !== 'boolean') return `dockerMirrorAll must be a boolean, got ${j(val)}`;
+      continue;
+    }
+    if (k === 'aptProxy') {
+      // run-job.sh keeps an http://host:port value of at most 100 characters only (apt proxies are plain http).
+      if (typeof val !== 'string' || (val !== '' && !/^http:\/\/[A-Za-z0-9.-]{1,80}:\d{1,5}\/?$/.test(val))) {
+        return `aptProxy must be "" or http://<host>:<port>, got ${j(val)}`;
+      }
+      continue;
+    }
+    if (!allowed[k]) return `unknown key ${JSON.stringify(k)}: one of git, actions, releases, eslint, warm, dockerMirror, dockerMirrorAll, aptProxy`;
     if (!obj(val)) return `${k} must be an OBJECT, got ${j(val)}`;
     for (const [f, x] of Object.entries(val as Record<string, unknown>)) {
       const at = `${k}.${f}`;
@@ -1197,6 +1235,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
   'flags.spawn_fewer_round_trips': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create, clone or fork takes fewer sequential database round trips (prod: ~20 ms each). (1) The credit gate\'s ADMIT answer is reused per org (creditGateCache.ts), aged from when its query was SENT and never past 2 s of that, end to end (the create\'s p_credit re-check included; the same 2 s a create already reused its own answer for), refreshed in the background once it is 1 s old; a refusal or a failed lookup is never kept. An org that runs out, is suspended (postpaid orgs too) or is deleted is refused within 2 s on every control plane, and at once on the one that wrote the suspension, tombstone or postpaid change. (2) A create\'s template lookup is refreshed in the background once its 5 s cache entry is half way, so steady traffic stops paying the miss; no entry is ever served past 5 s, as before. (3) A create placed by an early reservation takes the host facts (region, snapshot presence, policy versions, pool) from the reservation statement\'s RETURNING instead of re-reading the host in its transaction, draws its vsock cid without a probe (the unique index and the retry arbitrate, as on the plain path) and leaves a name collision to the unique index (409 name_taken, as on the plain path). (4) The create response\'s region comes from the facts the create already holds instead of a read after COMMIT. (5) Clone and fork, once the source is loaded and authorised, send their pre-transaction reads together (each still judged at its place, in the same order; none for a memory fork), and their insert transaction in two flights: the spawn lock with the locked pool count, then the child row, its host command (built without re-reading the row it inserts) and its billing anchor with COMMIT; the first vsock cid without a probe, as in (3). OFF (default) = every one of these exactly as before. Per org: limits.org_overrides[org].spawnFewerRoundTrips (true/false) wins over this for that org.' },
   'flags.sched_burst_spread': { type: 'boolean', default: false, category: 'flags', description: 'A burst of creates spreads over the fleet (scheduler.ts reserveSpread): placement reads every candidate host with its ranking keys, then chooses in the control plane, counting in each host\'s in-flight depth the creates this process has placed there whose host commands are not committed yet, and reserves the chosen host with the same gates and atomic capacity re-check. Locality still ranks first and the RAM/CPU lottery still breaks ties. OFF = placement is the one-statement pick as before, which a burst that arrives within one spawn transaction places on the lottery alone (Dev: 19 of 20 creates on one host). Costs one extra read per create while on, and an org that has it skips the collapsed terminal create path. Per org: limits.org_overrides[org].schedBurstSpread (true/false) wins over this for that org\'s creates.' },
+  'flags.org_ram_overcommit': { type: 'boolean', default: true, category: 'flags', description: 'Kill switch for the per-org RAM overcommit (limits.org_overrides[org].ramOvercommit, a factor 1-2, unset for every org by default). While on, a create of an org with the factor may place on a host while ram_allocated_mb + its ram_mb <= ram_total_mb x the host\'s RAM ratio x the factor; every other org, and every other placement path, keeps factor 1. Only that room check changes: the sandbox is still booked and billed at its full ram_mb, and the measured memory gates (overcommit.host_ram_refuse_pct, overcommit.vm_slice_refuse_pct) still refuse a host for every create. OFF = every org is placed at factor 1, whatever its override says.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume blocks through the regional L2 (policy.l2). Rollout switch (on in production since 2026-11-06): flip the code default, then delete.', internal: true },
@@ -1230,6 +1269,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.captcha_org_max_spend_micros_per_day': { type: 'number', default: 20000000, min: 0, max: 1e12, category: 'limits', description: 'Browsers: the most µ$ of CAPTCHA solves one org may run up per UTC day (20000000 = $20). limits.org_overrides[org].captchaMaxSpendMicrosPerDay sets one org\'s.' },
   'browsers.captcha_wait_ms': { type: 'json', default: { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 1500, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 }, validate: validateCaptchaWaits, category: 'limits', description: 'Browsers: how long the guest\'s CAPTCHA agent waits, by type, for a widget to pass by itself before it asks for a (billed) solve: the ladder\'s wait rung (docs/browsers-captcha.md). Read at each create.' },
   'browsers.captcha_exit_move': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s automatic exit move (browsers/captcha.ts moveCaptchaExit): a managed browser that a site keeps challenging is moved to another residential exit in the same country and UTC offset. Off (the default): the ladder\'s last rung is advice only (browser.captcha_failed, captcha_repeats: start a new browser on another exit), nothing is pushed or switched. A browser created from a saved profile is never moved, on or off. Per-org: limits.org_overrides[orgId].captchaExitMove = true turns one org on while this is off, false turns one org off. Known gaps to close before turning it on anywhere: the move serves traffic through exits not yet checked for country (E1), does not change the exit of a browser with an exit-race key (E2), and a page can trigger it from iframes (E3).' },
+  'browsers.captcha_click': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s click rung (guest/captcha-agent.cjs): a browser with captcha solve "auto" that meets Cloudflare\'s challenge page ("Just a moment...", cf-mitigated: challenge) clicks the page\'s own checkbox once it shows it, before any (billed) solve. Headful: the display\'s own pointer (X11 XTest input, as a mouse gives); headless: Chromium input along a human path. A pass by the click is free (browser.captcha_solved, method waited, with clicks). At most 2 clicks per challenge page, 10 an hour per browser and 5 per site; never while a person has the browser (a handoff); never in a browser created with solve_captchas (its own solver clicks). Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaClick = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_max_attempts_per_browser': { type: 'number', default: 200, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves one browser may ASK for in its life, failed ones included (pending, solved and failed). Failed solves are free to the org, so without this a page that keeps showing CAPTCHAs the solver cannot solve could drive the solver without end. Over it: no solve, browser.captcha_limit_reached (limit attempts), the page left alone.' },
   'browsers.captcha_max_exit_moves_per_browser': { type: 'number', default: 3, min: 0, max: 100, category: 'limits', description: 'Browsers: how many times the CAPTCHA ladder may move one managed browser to another exit (browsers/captcha.ts moveCaptchaExit) when a site keeps challenging or rejecting it, a move tried counting whether or not an exit was kept. Each move keeps the country and the timezone\'s offset. Over it: browser.captcha_limit_reached (limit exit_moves) and the browser keeps its exit. 0 = never move.' },
   'browsers.captcha_low_balance_usd': { type: 'number', default: 10, min: 0, max: 1e6, category: 'limits', description: 'Browsers: below this solver balance (USD) the CAPTCHA balance check logs an alert and the metric platinum_captcha_solver_low_balance reads 1. Checked every 10 minutes while solving is configured.' },
@@ -1243,6 +1283,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.warm_pool_size': { type: 'number', default: 0, min: 0, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of browsers, got ${j(v)}`), category: 'limits', description: 'Browsers: ready browsers each granted org keeps in its warm pool (browsers/warmPool.ts), per bucket (browsers.warm_pool_buckets) and region. 0 (the default) turns the pool off everywhere, whatever the org grants say. A pooled browser is an ordinary browser of the org made ahead: restored, its exit acquired and checked, Chromium answering, its fingerprint drawn from its own seed. A POST /v1/browsers of a granted org (limits.org_overrides[orgId].browserWarmPool = true) that asks for nothing a pooled browser lacks takes one and answers at once; any other create, or one finding none ready, takes the regular path. Unclaimed, it is platform inventory (its sandbox carries metadata.pool): never billed to the org, hidden from its reads, lists, counts and events. Billing starts at the claim. Each one is a 2 vCPU / 2 GiB browser sandbox of the org, so it counts against the org\'s resource pool while it waits.' },
   'browsers.warm_pool_buckets': { type: 'string', default: 'headless,headless:US,headful,headful:US', validate: (v) => (typeof v === 'string' && v.length <= 400 && v.split(',').every((b) => /^(headless|headful)(:[A-Z]{2})?(:restricted)?$/.test(b.trim())) ? null : 'must be a comma list of headless or headful, each optionally :CC (a managed-proxy country, two capital letters), then optionally :restricted'), category: 'limits', description: 'Browsers: the buckets of the warm pool (browsers.warm_pool_size). headless or headful, with no proxy; with :CC, on the managed residential proxy in that country; with :restricted, cdp_access "restricted" (the CDP filter written and proven at the fill, as a cold create does). A create is served from a bucket only when it asks for exactly that kind, network and CDP access.' },
   'browsers.warm_pool_ttl_minutes': { type: 'number', default: 20, min: 2, max: 240, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of minutes, got ${j(v)}`), category: 'limits', description: 'Browsers: the longest a pooled browser waits for a create (browsers/warmPool.ts). Older, it is deleted and replaced, never reused: a managed exit can move while its browser waits, and the fingerprint follows the exit as the check found it at the fill.' },
+  'browsers.warm_pool_fills': { type: 'number', default: 2, min: 1, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of fills, got ${j(v)}`), category: 'limits', description: 'Browsers: warm-pool fills each granted org may have in flight at once (browsers/warmPool.ts keeper); the keeper never runs more than this or 6, whichever is larger, in all. A fill is a whole browser create (2-3 s), so this sets how fast a pool refills. At 2 (the default), a client that creates and deletes plain browsers back to back, about one every 0.5 s while the pool serves it, empties a bucket faster than it refills and meets a cold create every third time (Dev 2026-12-06, pool size 2: 67 of 100 creates served from the pool, total p50 0.45 s, p95 4.1 s). Each fill is a create under the org\'s own admission and capacity, so raise it with browsers.warm_pool_size for an org whose creates come in runs.' },
   'browsers.answer_at_restore': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: a POST /v1/browsers with a managed proxy whose browser was restored from the template image answers once its sandbox runs and its CDP proxy listens, as a create with no proxy already does, instead of after the exit check (browsers/service.ts; Dev 2026-12-04: the exit check is 1.2-1.5 s of the create). The CDP proxy holds every client connection until the check has passed (and Chromium answers), at most 30 s, so no client reaches a browser whose exit is unchecked. The answer then reads status "starting" and no exit_ip; GET shows running and the exit once the check is done. A dead or out-of-country exit is no longer the create\'s error: held connections are refused (the edge answers 502), the browser becomes failed with the reason in last_error, and its sandbox is deleted. Off by default. Per-org: limits.org_overrides[orgId].browserAnswerAtRestore = true turns one org on while this is off, false turns one org off.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   'flags.durable_snapshots': { type: 'boolean', default: false, category: 'flags', description: 'User snapshots outlive their sandbox: deleting a sandbox keeps its snapshots (still billed as snapshot storage) until each is deleted, and POST /v1/sandboxes/from-snapshot creates sandboxes from them. Off by default; an org\'s own durableSnapshots wins either way (durableSnapshotsEnabled).' },
@@ -1522,9 +1563,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.spawns_per_min_restricted': { type: 'number', default: 10, min: 0, max: 10000, category: 'runners', description: 'Runners: runner VMs a restricted org (free tier: never deposited) may start per minute (runners/abuse.ts spawnRoom, asked by the controller). 0 = none.' },
   'runners.spawns_per_min_global':  { type: 'number', default: 600, min: 0, max: 100000, category: 'runners', description: 'Runners: runner VMs this region may start per minute across every org (runners/abuse.ts spawnRoom).' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
-  'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache: a runner VM gets its job\'s repository\'s mirror (the default branch alone) during that job\'s checkout, once GitHub has said which job it took and that the checkout\'s token can read the repository, never at boot or job start; the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
+  'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache: a runner VM gets its job\'s repository\'s mirror (the default branch alone) during that job\'s checkout, once GitHub has said which job it took and that the checkout\'s token can read the repository, never at boot or job start; the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "dockerMirrorAll": true = dockerMirror on templates built without one too (daemon.json written, a plain http:// mirror listed as insecure); false (the default) = only where the template has a daemon.json. "aptProxy": the host\'s apt proxy, "http://10.42.0.1:3142" (infra/scripts/install-apt-proxy.sh): the stock Ubuntu and Debian http:// archives through it while it answers, directly otherwise; every other source directly; "" = off. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
   'runners.runner_group': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && v.length <= 200 ? null : 'must be a runner group name of at most 200 characters, or empty'), category: 'runners', description: 'The runner group an organization\'s runner VMs register in, by name (runners/github.ts runnerGroupId). Empty (the default): GitHub\'s Default group (id 1). The name is resolved to an id per installation through GitHub\'s runner-groups list and cached for 10 minutes; a name the organization has no group of falls back to Default, with one warning per installation. A personal account\'s repository runners take no group. Set it when an organization keeps Default closed to some repositories (public ones, say) and makes a group for these runners.' },
-  'runners.host_pool': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && (v === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(v)) ? null : 'must be empty or a pool name: 1-32 of [a-z0-9-], starting with a letter or digit'), category: 'runners', description: 'The dedicated host pool runner VMs ask for first (hostPools.ts), falling back to the general fleet when it has no room: the controller creates each runner sandbox with pool=<this>, pool_fallback=any. An org without a grant for the pool (limits.org_overrides[org].pools) gets the general fleet. Empty (the default) or "general": the general fleet only.' },
+  'runners.host_pool': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && (v === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(v)) ? null : 'must be empty or a pool name: 1-32 of [a-z0-9-], starting with a letter or digit'), category: 'runners', description: 'The dedicated host pool runner VMs ask for first (hostPools.ts), falling back to the general fleet when it has no room: the controller creates each runner sandbox with pool=<this> and pool_fallback from runners.host_pool_fallback. An org without a grant for the pool (limits.org_overrides[org].pools) gets the general fleet. Empty (the default) or "general": the general fleet only.' },
+  'runners.host_pool_fallback': { type: 'boolean', default: true, category: 'runners', description: 'Runners: whether a runner VM may spill onto the general fleet when runners.host_pool has no room (hostPools.ts pool_fallback). ON (the default) = pool_fallback any: the general fleet takes it. OFF = pool_fallback none: the create gets the no-capacity 503, which the runner controller paces (the job stays queued and the next pass tries again, no spawn failure recorded), so runner VMs never land on general hosts. Applies to the image pipeline\'s boot check VM too. No effect while runners.host_pool is empty or the org has no grant for it. Read at every create.' },
+  // Start traces (runners/trace.ts): the control plane's spans are buffered in
+  // memory and written in batches; the host's ride on the create's completion;
+  // the guest's are read with one exec when run-job.sh exits. Off: none of it.
+  'runners.start_trace': { type: 'boolean', default: true, category: 'runners', description: 'Record each runner job\'s start trace (runners/trace.ts): one span per step from the webhook to the first step, read at GET /internal/admin/runners/jobs/:id/trace, and one [runners] trace log line per job. The control plane buffers its spans and writes them in batches; the host\'s ride on the sandbox create\'s completion; the guest\'s are read with one exec when run-job.sh exits. Off: no spans are recorded and no exec is made.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
@@ -1760,6 +1806,8 @@ export const K = {
   RUNNERS_GITHUB_APP_WEBHOOK_SECRET: 'runners.github_app_webhook_secret',
   RUNNERS_MAX_JOB_MINUTES:           'runners.max_job_minutes',
   RUNNERS_HOST_POOL:                 'runners.host_pool',
+  RUNNERS_START_TRACE:               'runners.start_trace',
+  RUNNERS_HOST_POOL_FALLBACK:        'runners.host_pool_fallback',
   RUNNERS_RUNNER_GROUP:              'runners.runner_group',
   RUNNERS_TESTS_UPLOAD_URL:          'runners.tests_upload_url',
   RUNNERS_TESTS_RETENTION_DAYS:      'runners.tests_retention_days',
@@ -1789,6 +1837,7 @@ export const K = {
   CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER: 'browsers.captcha_max_exit_moves_per_browser',
   CAPTCHA_MAX_ATTEMPTS_PER_BROWSER: 'browsers.captcha_max_attempts_per_browser',
   CAPTCHA_EXIT_MOVE: 'browsers.captcha_exit_move',
+  CAPTCHA_CLICK: 'browsers.captcha_click',
   BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
   BROWSER_HUMAN_LIKE: 'flags.browser_human_like',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
@@ -1804,6 +1853,7 @@ export const K = {
   BROWSERS_WARM_POOL_SIZE: 'browsers.warm_pool_size',
   BROWSERS_WARM_POOL_BUCKETS: 'browsers.warm_pool_buckets',
   BROWSERS_WARM_POOL_TTL_MINUTES: 'browsers.warm_pool_ttl_minutes',
+  BROWSERS_WARM_POOL_FILLS: 'browsers.warm_pool_fills',
   BROWSERS_ANSWER_AT_RESTORE: 'browsers.answer_at_restore',
   BROWSERS_CAMO_WAVE3: 'browsers.camo_wave3',
   BROWSERS_CAMO_WAVE4: 'browsers.camo_wave4',
@@ -1832,6 +1882,7 @@ export const K = {
   TEMPLATE_DENSIFY: 'flags.template_densify',
   RESTORE_FAST_NET: 'flags.restore_fast_net',
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
+  ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
   SPAWN_FEWER_ROUND_TRIPS: 'flags.spawn_fewer_round_trips',
   SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
@@ -2709,6 +2760,20 @@ export function captchaExitMoveEnabled(orgId: string): boolean {
 }
 
 /**
+ * Browsers: the CAPTCHA ladder's click on a Cloudflare challenge page's checkbox, for one org's new
+ * browsers (browsers/captcha.ts installCaptchaAgent, guest/captcha-agent.cjs): the org's captchaClick
+ * override, else browsers.captcha_click (off).
+ */
+export function captchaClickEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { captchaClick?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.captchaClick; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.CAPTCHA_CLICK);
+}
+
+/**
  * Browsers: CAPTCHA solving for one org (browsers/captcha.ts). Off unless the org's override
  * says captchaSolving: true, and never while flags.captcha_solving_enabled is off. Admin
  * credentials are not an exception: solving spends money per page and is granted per org.
@@ -3128,10 +3193,10 @@ function volOrgFlag(orgId: string, field: string, flag: () => boolean): boolean 
 /**
  * ptxp-v2 P1, the index off the save path (vol/mounts.ts policy.asyncIndex):
  * volumes for the org AND (the org's volAsyncIndex override, else
- * flags.vol_async_index_enabled).
+ * flags.vol_async_index_enabled, else `fallback`).
  */
-export function volAsyncIndexEnabled(orgId: string): boolean {
-  return volOrgFlag(orgId, 'volAsyncIndex', () => retiredBool(K.VOL_ASYNC_INDEX, false));
+export function volAsyncIndexEnabled(orgId: string, fallback = false): boolean {
+  return volOrgFlag(orgId, 'volAsyncIndex', () => retiredBool(K.VOL_ASYNC_INDEX, fallback));
 }
 
 /**
@@ -3720,6 +3785,28 @@ export function anyOrgDiskLimits(): boolean {
   return any;
 }
 
+/** The largest per-org RAM overcommit factor (orgRamOvercommit). */
+export const ORG_RAM_OVERCOMMIT_MAX = 2;
+
+/**
+ * One org's RAM overcommit factor F for its creates (scheduler.ts
+ * ScheduleRequest.ramOvercommit): a host has room for its create while
+ * ram_allocated_mb + ram_mb <= ram_total_mb x the host's RAM ratio x F. Its own
+ * limits.org_overrides entry's ramOvercommit, never a tier's. 1 (no overcommit,
+ * placement exactly as before) when the org sets none, when the value is not a
+ * finite number in [1, ORG_RAM_OVERCOMMIT_MAX], and for every org while
+ * flags.org_ram_overcommit is off. Only the room check reads it: the sandbox is
+ * still booked at its full ram_mb. Never throws.
+ */
+export function orgRamOvercommit(orgId: string | null | undefined): number {
+  if (!orgId) return 1;
+  try {
+    if (!cfgBool(K.ORG_RAM_OVERCOMMIT)) return 1;
+    const v = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.ramOvercommit;
+    return typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= ORG_RAM_OVERCOMMIT_MAX ? v : 1;
+  } catch { return 1; }
+}
+
 export function orgMaxRunners(orgId: string, def: number): number {
   try {
     const o = resolveOrgEntry(orgId) as { tier?: string; maxRunners?: unknown } | undefined;
@@ -3985,6 +4072,14 @@ export async function patchOrgOverride(
     if (v === undefined) continue;
     if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || v > max) {
       throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
+    }
+  }
+  // orgRamOvercommit reads a value outside [1, max] as 1, so an operator would
+  // see a number stored and get no overcommit. Refused here; unset it for 1.
+  if (set.ramOvercommit !== undefined) {
+    const v = set.ramOvercommit;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 1 || v > ORG_RAM_OVERCOMMIT_MAX) {
+      throw new Error(`set.ramOvercommit must be a number from 1 to ${ORG_RAM_OVERCOMMIT_MAX} (unset it for 1, no overcommit), got ${JSON.stringify(v)}`);
     }
   }
 
