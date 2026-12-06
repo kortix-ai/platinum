@@ -52,12 +52,14 @@
 // covers the requests Chromium's request interception sees: not WebSocket handshakes, not a value
 // in another encoding (base64, or any a script picks), not DNS lookups. A page's own scripts,
 // third-party ones it loads included, can still send what is typed there anywhere, as when a
-// person types there. A window the login's page opens is closed before its first request, and a
-// shared worker it starts is closed before it runs: each is held from its start, and only this
-// script lets it go (the CDP proxy's own session, the filter for a client, and another login
-// running at the same time do not). Each value is typed at most once, in order (username,
-// password, then a code right after the password); a code field must say it is one (autocomplete
-// one-time-code or one-time-code wording; never a zip, postal, promo or coupon code). A form is
+// person types there. A window the login's page opens, or a shared worker it starts, is caught
+// and closed as soon as it appears, before anything is typed: each is held from its start, and
+// only this script lets it go (the CDP proxy's own session, the filter for a client, and another
+// login running at the same time do not). On a loaded machine Chromium does not always hold one
+// from its start, so its first requests can leave before it is caught, as a request of the page's
+// own can (credentials.e2e, the quarantined window tests). Each value is typed at most once, in order
+// (username, password, then a code right after the password); a code field must say it is one
+// (autocomplete one-time-code or one-time-code wording; never a zip, postal, promo or coupon code). A form is
 // typed into only when the submit Enter makes (the form's first submit button in tree order, shown
 // or not, inside it or tied to it by form=) and the button a click would press both send to this
 // origin, in this window.

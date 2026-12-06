@@ -17,6 +17,7 @@ import { prepareGuestWebSocket } from '../../../edge/src/guestWebSocket';
 import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
 import { CONTROL_METHODS, VIEW_METHODS, filter } from './liveScope';
 import type { HandoffRecord, LiveClaims } from './live';
+import { claimPorts } from '../test/ports';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -127,11 +128,10 @@ const cp = Bun.serve<any>({
   },
 });
 
-// Below the kernel's ephemeral range (32768 and up).
-let nextPort = 21000 + Math.floor(Math.random() * 1500) * 2;
 /** One guest: Chromium with the guest's switches and the CDP proxy in front of it. */
 async function startGuest(env: Record<string, string>, extraFlags: string[], startUrl: string, beforeStart?: (devtools: number) => void) {
-  const port = (nextPort += 2000);
+  // Claimed across the parallel test files (test/ports.ts), as Chromium and the proxy need fixed ports.
+  const port = await claimPorts(2);
   const profile = mkdtempSync(join(tmpdir(), 'pt-live-e2e-'));
   dirs.push(profile);
   beforeStart?.(port + 1);

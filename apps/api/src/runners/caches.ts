@@ -15,13 +15,19 @@
 // takes over a name gets none of them.
 //
 // The rules:
-//   git      only for a VM whose runner takes this repository's jobs alone
-//            (repository scope: a personal account's repository, or one with
-//            a sticky disk). An organization's runner takes any of the org's
-//            queued jobs, and would check that job out against another
-//            repository's mirror. Then: a listed repository or owner; with
-//            autoMinJobs, a busy one (that many runner VMs that took a job in
-//            24 h); with neither a list nor auto mode, every repository.
+//   git      a listed repository or owner; with autoMinJobs, a busy one (that
+//            many runner VMs that took a job in 24 h); with neither a list
+//            nor auto mode, every repository. A VM whose runner takes one
+//            repository's jobs alone (repository scope: a personal account's
+//            repository, or one with a sticky disk) gets CI_GIT_MIRROR=1, an
+//            organization's runner CI_GIT_MIRROR=job; the VM handles both the
+//            same way. Nothing reaches it at boot or job start: the mirror of
+//            the job's repository (its default branch alone) is asked for
+//            from inside the checkout's fetch, and the host's cache serves it
+//            only once GitHub's webhook has told the control plane this
+//            runner took a job of that repository (cacheBinding.ts) and
+//            GitHub says the checkout's token can read it (apps/runner-cache
+//            checkout.ts, server.ts).
 //   actions  every repository (the store holds public action tarballs only).
 //   releases every repository; `redirect` adds JavaScript actions' release
 //            downloads (release-redirect.cjs).
@@ -30,12 +36,16 @@
 //            (cacheBinding.ts), so a VM whose job turns out to be another
 //            repository's gets no lint results it is not opted in for.
 //   docker   the Docker Hub mirror the templates were built with, when set.
+//
+// And whether run-job.sh looks for the runner cache at all (CI_RUNNER_CACHE,
+// hostRunnerCache below): 0 when the VM's host certainly drops a guest's
+// connection to it, so the probe would only wait out its timeouts.
 
-import { and, eq, gt, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes } from '../db/schema';
+import { hosts, sandboxes } from '../db/schema';
 import { K, RUNNER_CACHES_DEFAULT, cfgJson, validateRunnerCaches, type RunnerCacheMode, type RunnerCaches } from '../config';
-import { runnerInstallations, runnerRepos, runnerVms } from './schema';
+import { runnerInstallations, runnerJobs, runnerRepos, runnerVms } from './schema';
 import { repoReadToken } from './github';
 
 /** runners.caches, with every field present (an invalid stored value never reaches here: config.ts falls back to the default). */
@@ -119,16 +129,46 @@ export function eslintCacheMode(r: { repoId: number | null; ownerId: number | nu
 // ── the switches ───────────────────────────────────────────────────────────
 
 /**
+ * Whether any repository of the org may have a mirror: an organization's
+ * runner does not know its job's repository until the job starts, so it asks
+ * then (and the cache's answer for that repository is gitMirrorSource's).
+ * A list counts only when it names one of this org's repositories or owners:
+ * the lists are region-wide, and every other org's runners would otherwise
+ * ask at every job start for a mirror that is never there.
+ */
+export async function orgMayMirror(orgId: string, c: RunnerCaches = runnerCaches()): Promise<boolean> {
+  if (!c.git.on) return false;
+  const listed = c.git.repos.length > 0 || c.git.owners.length > 0;
+  if (listed) {
+    const conds = [
+      ...(c.git.repos.length ? [inArray(runnerRepos.repoId, c.git.repos)] : []),
+      ...(c.git.owners.length ? [inArray(runnerRepos.ownerId, c.git.owners)] : []),
+    ];
+    const [hit] = await db.select({ one: sql<number>`1` }).from(runnerRepos)
+      .where(and(eq(runnerRepos.orgId, orgId), or(...conds))).limit(1);
+    if (hit) return true;
+  }
+  if (c.git.autoMinJobs > 0) return [...busy?.keys ?? []].some((k) => k.startsWith(`${orgId}/`));
+  return !listed;
+}
+
+/**
  * The CI_* lines run-job.sh reads after the JIT config, for one VM of
  * repository `r`. `repoOnly`: the VM's runner takes this repository's jobs
- * alone (its registration scope is the repository). Empty when every cache is off.
+ * alone (its registration scope is the repository). `sandboxId`: the VM, for
+ * CI_RUNNER_CACHE from its host (hostRunnerCache). Empty when every cache is
+ * off and the host is not known.
  */
-export async function cacheSwitches(r: RepoIds & { repoOnly: boolean }): Promise<Record<string, string>> {
+export async function cacheSwitches(r: RepoIds & { repoOnly: boolean; sandboxId?: string }): Promise<Record<string, string>> {
   const c = runnerCaches();
   const out: Record<string, string> = {};
-  if (c.git.on && r.repoOnly) {
+  if (r.sandboxId) {
+    const v = await hostRunnerCache(r.sandboxId);
+    if (v) out.CI_RUNNER_CACHE = v;
+  }
+  if (c.git.on) {
     if (c.git.autoMinJobs > 0) await refreshGitBusy();
-    if (gitMirrorMode(r, c)) out.CI_GIT_MIRROR = '1';
+    if (r.repoOnly ? gitMirrorMode(r, c) : await orgMayMirror(r.orgId, c)) out.CI_GIT_MIRROR = r.repoOnly ? '1' : 'job';
   }
   if (c.actions.on) out.CI_ACTION_CACHE = '1';
   if (c.releases.on) {
@@ -141,12 +181,57 @@ export async function cacheSwitches(r: RepoIds & { repoOnly: boolean }): Promise
   return out;
 }
 
+// ── the runner cache itself ────────────────────────────────────────────────
+
+/** The port run-job.sh probes on the VM's gateway (CI_RUNNER_CACHE_PORT, which the controller never sends). */
+export const RUNNER_CACHE_PORT = 7470;
+/** A guest input report older than this says nothing about the host now. */
+export const GUEST_INPUT_FRESH_MS = 10 * 60_000;
+
+/**
+ * CI_RUNNER_CACHE for a VM on a host whose heartbeat metadata is `md`
+ * (hosts.ts keeps the agent's guestInput there, host-agent guestinput.go):
+ * '1' when the host's guest input chain lets guests reach RUNNER_CACHE_PORT
+ * (PT_GUEST_HOST_TCP_PORTS, which install-runner-cache.sh sets), '0' when the
+ * chain is enforcing, healthy and does not (its last rule drops the SYN, so
+ * the probe could only time out), null when the report is missing, stale,
+ * in audit mode or failed: then nothing is sent and run-job.sh probes as before.
+ */
+export function runnerCacheSwitch(md: unknown, now = Date.now()): '0' | '1' | null {
+  const m = (md ?? {}) as { guestInput?: { mode?: unknown; extraTcp?: unknown; error?: unknown } | null; guestInputAt?: unknown };
+  const gi = m.guestInput;
+  const at = Date.parse(String(m.guestInputAt ?? ''));
+  if (!gi || typeof gi !== 'object' || !(now - at <= GUEST_INPUT_FRESH_MS)) return null;
+  const extra = gi.extraTcp ?? [];
+  if (!Array.isArray(extra)) return null;
+  const open = extra.some((p) => {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(String(p));
+    return !!m && Number(m[1]) <= RUNNER_CACHE_PORT && RUNNER_CACHE_PORT <= Number(m[2] ?? m[1]);
+  });
+  if (open) return '1';
+  return gi.mode === 'enforce' && !gi.error ? '0' : null;
+}
+
+/** runnerCacheSwitch for the host sandbox `sandboxId` runs on; null when that is not known. Never throws. */
+export async function hostRunnerCache(sandboxId: string, now = Date.now()): Promise<'0' | '1' | null> {
+  try {
+    // Only the guest input report, never the whole (large) metadata.
+    const [h] = await db.select({ guestInput: sql<unknown>`${hosts.metadata}->'guestInput'`, guestInputAt: sql<unknown>`${hosts.metadata}->>'guestInputAt'` })
+      .from(sandboxes).innerJoin(hosts, eq(hosts.id, sandboxes.hostId)).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return h ? runnerCacheSwitch(h, now) : null;
+  } catch (e) {
+    console.warn(`[runners] ${sandboxId}: its host's runner cache not looked up (${String((e as Error)?.message ?? e).slice(0, 200)}); the VM probes for it`);
+    return null;
+  }
+}
+
 // ── the host cache's git source ────────────────────────────────────────────
 
 /** A mirror is served to a host whose runner VMs ran the repository this recently. */
 const SOURCE_WINDOW_MS = 24 * 3600_000;
 
-export type GitMirrorSource = { fullName: string; token: string | null; mode: GitMirrorMode };
+/** `defaultBranch`: the one branch the host mirrors (null: unknown, and the host mirrors nothing). */
+export type GitMirrorSource = { fullName: string; token: string | null; mode: GitMirrorMode; defaultBranch: string | null };
 
 /**
  * The host runner cache's git-source question: the repository's name and a
@@ -163,23 +248,26 @@ export async function gitMirrorSource(hostId: string, orgId: string, repoId: num
   if (!c.git.on) return null;
   const [repo] = await db.select({
     fullName: runnerRepos.fullName, ownerId: runnerRepos.ownerId, installationId: runnerRepos.installationId,
-    enabled: runnerRepos.enabled, suspendedAt: runnerInstallations.suspendedAt,
+    enabled: runnerRepos.enabled, suspendedAt: runnerInstallations.suspendedAt, defaultBranch: runnerRepos.defaultBranch,
   }).from(runnerRepos).leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
     .where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.repoId, repoId))).limit(1);
   if (!repo || !repo.enabled || repo.installationId === null || repo.suspendedAt) return null;
   if (c.git.autoMinJobs > 0) await refreshGitBusy(now);
   const mode = gitMirrorMode({ orgId, repoId, ownerId: repo.ownerId }, c);
   if (!mode) return null;
+  // Started for the repository, or (an organization's runner) took a job of it.
   const [ran] = await db.select({ id: runnerVms.sandboxId }).from(runnerVms)
     .innerJoin(sandboxes, eq(sandboxes.id, runnerVms.sandboxId))
-    .where(and(eq(runnerVms.orgId, orgId), eq(runnerVms.repoId, repoId), eq(sandboxes.hostId, hostId),
-      eq(sandboxes.orgId, orgId), gt(runnerVms.createdAt, new Date(now - SOURCE_WINDOW_MS))))
+    .where(and(eq(runnerVms.orgId, orgId), eq(sandboxes.hostId, hostId),
+      eq(sandboxes.orgId, orgId), gt(runnerVms.createdAt, new Date(now - SOURCE_WINDOW_MS)),
+      or(eq(runnerVms.repoId, repoId), sql`EXISTS (SELECT 1 FROM ${runnerJobs} j WHERE j.org_id = ${runnerVms.orgId}
+        AND (j.id = ${runnerVms.jobId} OR j.runner_name = ${runnerVms.runnerName}) AND j.repo_id = ${repoId})`)))
     .limit(1);
   if (!ran) return null;
   try {
-    return { fullName: repo.fullName, token: await repoReadToken(repo.installationId, repoId), mode };
+    return { fullName: repo.fullName, token: await repoReadToken(repo.installationId, repoId), mode, defaultBranch: repo.defaultBranch ?? null };
   } catch (e) {
     console.warn(`[runners] git warm cache: no read token for ${repo.fullName}, mirroring anonymously: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
-    return { fullName: repo.fullName, token: null, mode };
+    return { fullName: repo.fullName, token: null, mode, defaultBranch: repo.defaultBranch ?? null };
   }
 }
