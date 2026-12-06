@@ -2,8 +2,9 @@
 // what the keeper retires and fills. The claim itself is warmPool.int.test.ts (a real Postgres).
 import { describe, expect, test } from 'bun:test';
 import {
-  bucketName, bucketOfKey, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
+  bucketName, bucketOfKey, fillLimits, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
 } from './warmPool';
+import { __setConfigValueForTest } from '../config';
 
 const ALL: PoolBucket[] = parseBuckets('headless,headless:US,headful,headful:US');
 
@@ -122,5 +123,18 @@ describe('the keeper', () => {
       { orgId: 'org_a', key: 'headless/aaaa', bucket: 'headless', n: 1 },
       { orgId: 'org_a', key: 'headless:US/dddd', bucket: 'headless:US', n: 2 },
     ]);
+  });
+  test('fills at once: 2 per org and 6 in all unless browsers.warm_pool_fills says more', () => {
+    __setConfigValueForTest('browsers.warm_pool_fills', undefined);
+    try {
+      expect(fillLimits()).toEqual({ perOrg: 2, all: 6 });
+      __setConfigValueForTest('browsers.warm_pool_fills', 4);
+      expect(fillLimits()).toEqual({ perOrg: 4, all: 6 });
+      // One org's fills never wait on the all-orgs cap below its own.
+      __setConfigValueForTest('browsers.warm_pool_fills', 8);
+      expect(fillLimits()).toEqual({ perOrg: 8, all: 8 });
+      // The registry refuses what the admin route refuses: 0, fractions, past 8.
+      for (const bad of [0, 2.5, 9]) expect(() => __setConfigValueForTest('browsers.warm_pool_fills', bad)).toThrow();
+    } finally { __setConfigValueForTest('browsers.warm_pool_fills', undefined); }
   });
 });

@@ -257,8 +257,13 @@ export function fillsNeeded(current: Map<string, Map<string, string | null>>, ro
 const TICK_MS = 3_000;
 /** With no org granted (or the size 0), only leftovers are retired: one indexed read a minute. */
 const OFF_TICK_MS = 60_000;
-/** Fills at once, per org and in all: a fill is a whole browser create. */
-const FILLS_PER_ORG = 2, FILLS_MAX = 6;
+/** Fills at once: per org (browsers.warm_pool_fills, 2 unless set) and in all (6, or one org's if
+ *  that is more). A fill is a whole browser create, so the per-org number is how fast a pool refills. */
+export function fillLimits(): { perOrg: number; all: number } {
+  let perOrg = 2;
+  try { perOrg = Math.max(1, Math.floor(cfgNumber(K.BROWSERS_WARM_POOL_FILLS))) || 2; } catch { /* the default */ }
+  return { perOrg, all: Math.max(6, perOrg) };
+}
 /** After a failed fill, the org's next waits this long, doubling to the max. */
 const BACKOFF_MS = 30_000, BACKOFF_MAX_MS = 10 * 60_000;
 
@@ -304,6 +309,7 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   }
   const kept = rows.filter((r) => !retired.includes(r.id));
   let started = 0;
+  const limits = fillLimits();
   let total = [...inflight.values()].reduce((a, b) => a + b, 0);
   for (const need of fillsNeeded(current, kept, size, inflight)) {
     const b = buckets.find((x) => bucketName(x) === need.bucket)!;
@@ -312,7 +318,7 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
     const bo = backoff.get(boKey);
     if (bo && bo.until > now) continue;
     const orgInflight = [...inflight.entries()].filter(([k]) => k.startsWith(`${need.orgId} `)).reduce((a, [, n]) => a + n, 0);
-    const n = Math.min(need.n, FILLS_PER_ORG - orgInflight, FILLS_MAX - total);
+    const n = Math.min(need.n, limits.perOrg - orgInflight, limits.all - total);
     for (let i = 0; i < n; i++) {
       const k = `${need.orgId} ${need.key}`;
       inflight.set(k, (inflight.get(k) ?? 0) + 1);
