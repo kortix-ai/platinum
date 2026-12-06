@@ -26,6 +26,11 @@
 # Logs: every line a host prints carries "[HOST] ", so concurrent hosts stay
 # attributable, and after each batch a verdict per host is printed in host order.
 #
+# Interrupts: an INT or TERM to the scheduler (Ctrl-C) starts no further batch
+# and exits 1, but the hosts already rolling finish their roll, gate and soak,
+# as the rule above wants. bash runs a script's background jobs with SIGINT
+# ignored, so a Ctrl-C reaches only the scheduler.
+#
 # CMD is an executable or a shell function. A function that relies on set -e
 # keeps it here only when this is called as a plain command: bash ignores
 # errexit under if/while/until, &&, || and !, and in every subshell started from
@@ -70,7 +75,7 @@ roll_require_errexit() {
 # status is not the verdict, because testing it (if/||) would switch errexit off
 # in the very subshells that roll the hosts.
 roll_batch() {
-  local label=$1 cmd=$2 h i rc t0 pids
+  local label=$1 cmd=$2 h i rc t0 pids signals
   shift 2
   ROLL_BATCH_FAILED=""
   roll_require_errexit
@@ -89,8 +94,14 @@ roll_batch() {
   # returns 0 whatever the hosts did.
   i=0
   for h in "$@"; do
-    rc=0
-    wait "${pids[$i]}" || rc=$?
+    # A trapped INT/TERM makes wait return early (>128) with the host still
+    # rolling: wait again. A status >128 with no signal meanwhile is the host's.
+    while :; do
+      signals=${ROLL_SIGNALS:-0}
+      rc=0
+      wait "${pids[$i]}" || rc=$?
+      if [ "$rc" -le 128 ] || [ "${ROLL_SIGNALS:-0}" = "$signals" ]; then break; fi
+    done
     if [ "$rc" -eq 0 ]; then
       printf '✓ %s: %s passed\n' "$label" "$h"
     else
@@ -118,7 +129,7 @@ roll_abort() {
 }
 
 roll_canary_then_batches() {
-  local n=${1:-} cmd=${2:-} canary k total j h batch
+  local n=${1:-} cmd=${2:-} canary k total j h batch seen
   if ! roll_parallel_valid "$n"; then
     echo "PT_ROLL_PARALLEL must be a whole number from 1 to 8 (got '$n'); nothing was rolled" >&2
     exit 2
@@ -133,6 +144,19 @@ roll_canary_then_batches() {
     exit 1
   fi
   roll_require_errexit
+  # One host listed twice would be two concurrent rolls of one machine (one
+  # staging dir, two agent restarts racing). The sequential loop rolled it
+  # twice in a row; here it is refused.
+  seen=" "
+  for h in "$@"; do
+    case "$seen" in
+      *" $h "*) echo "roll_canary_then_batches: $h is listed twice; nothing was rolled" >&2; exit 2 ;;
+    esac
+    seen="$seen$h "
+  done
+
+  ROLL_SIGNALS=0
+  trap 'ROLL_SIGNALS=$((ROLL_SIGNALS + 1))' INT TERM
 
   canary=$1
   shift
@@ -150,6 +174,9 @@ roll_canary_then_batches() {
   if [ -n "$ROLL_BATCH_FAILED" ]; then
     roll_abort "the canary$ROLL_BATCH_FAILED failed; no other host was touched" "$@"
   fi
+  if [ "$ROLL_SIGNALS" -gt 0 ]; then
+    roll_abort "interrupted: the canary finished; no other host was touched" "$@"
+  fi
   k=0
   while [ "$#" -gt 0 ]; do
     k=$((k + 1))
@@ -162,6 +189,13 @@ roll_canary_then_batches() {
     if [ -n "$ROLL_BATCH_FAILED" ]; then
       roll_abort "batch $k/$total failed on:$ROLL_BATCH_FAILED" "$@"
     fi
+    if [ "$ROLL_SIGNALS" -gt 0 ] && [ "$#" -gt 0 ]; then
+      roll_abort "interrupted: batch $k/$total finished; no further batch started" "$@"
+    fi
   done
+  trap - INT TERM
+  if [ "$ROLL_SIGNALS" -gt 0 ]; then
+    echo "▶▶ interrupted during the last batch: it finished and every host passed"
+  fi
   return 0
 }

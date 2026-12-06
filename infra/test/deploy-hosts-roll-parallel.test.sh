@@ -18,8 +18,10 @@
 #   c. a failed canary rolls no other host
 #   d. a failure in batch 2 starts no batch 3; its batch mates finish their
 #      soak; the exit is nonzero and names the host
-#   e. a value outside 1..8 is refused before any host is touched
-#   f. a per-host function keeps set -e inside its batch, a caller that
+#   e. a value outside 1..8, or a host listed twice, is refused before any
+#      host is touched
+#   f. Ctrl-C mid-batch: the hosts rolling finish, no further batch starts
+#   g. a per-host function keeps set -e inside its batch, a caller that
 #      switches errexit off (if/||) is refused before any host runs, and a
 #      host's roll runs with PT_ROLL_PARALLEL=1 (it can never schedule again)
 set -u
@@ -205,8 +207,37 @@ for v in 0 9 10 -1 abc 2.5 ' 4' '4 ' 08 '1;2'; do
     fail "PT_ROLL_PARALLEL='$v' not refused" "rc=$RC events=$(wc -l < "$F/out/bad.events" | tr -d ' ') $(tail -2 "$F/out/bad.out" | tr '\n' ' ')"
   fi
 done
+# A host listed twice would be rolled twice AT ONCE in one batch.
+run dup 3 h1 h2 h3 h2
+[ "$RC" = 2 ] && [ ! -s "$F/out/dup.events" ] && grep -qF 'h2 is listed twice; nothing was rolled' "$F/out/dup.out" \
+  && pass "a host listed twice is refused (exit 2), nothing touched" \
+  || fail "a duplicate host was not refused" "rc=$RC $(tr '\n' ' ' < "$F/out/dup.events" | cut -c1-120)"
 
-echo "── f. errexit inside a batch, and a caller that switches it off"
+echo "── f. Ctrl-C mid-batch: the batch in flight finishes, no further batch starts"
+# As a terminal does it: the roll in a process group of its own with SIGINT
+# live (set -m; a plain `&` would start it with SIGINT ignored), and the INT
+# sent to that whole group.
+mkdir -p "$F/out/int.dumps"; : > "$F/out/int.events"
+set -m
+ROLL_S=1 SOAK_S=0.5 env PT_ROLL_PARALLEL=3 EVENTS="$F/out/int.events" DUMPS="$F/out/int.dumps" PATH="$F/bin:$PATH" \
+  PT_ROLL_SOAK_S=1 "$F/repo/infra/deploy-hosts.sh" $EIGHT > "$F/out/int.out" 2>&1 </dev/null &
+pid=$!
+set +m
+for _ in $(seq 1 150); do grep -qx 'start h2 roll' "$F/out/int.events" && break; sleep 0.1; done
+kill -INT -- "-$pid"
+rc=0; wait "$pid" || rc=$?
+ev="$F/out/int.events"
+[ "$rc" = 1 ] && grep -q 'ABORTING roll — interrupted: batch 1/3 finished; no further batch started' "$F/out/int.out" \
+  && grep -q 'not rolled: h5 h6 h7 h8$' "$F/out/int.out" \
+  && pass "the roll stops (exit 1), saying it was interrupted and which hosts were not rolled" \
+  || fail "an interrupt did not stop the roll cleanly" "rc=$rc $(tail -5 "$F/out/int.out" | tr '\n' ' ')"
+grep -qx 'end h2 soak' "$ev" && grep -qx 'end h3 soak' "$ev" && grep -qx 'end h4 soak' "$ev" \
+  && grep -q '^✓ batch 1/3: h2 passed' "$F/out/int.out" && grep -q '^✓ batch 1/3: h4 passed' "$F/out/int.out" \
+  && pass "h2, h3 and h4, already rolling, finished their roll and soak and passed" \
+  || fail "the hosts in flight were cut short" "$(grep -E ' h[234] ' "$ev" | tr '\n' ' ')"
+grep -qE ' h[5-8] ' "$ev" && fail "a later batch started after the interrupt" || pass "no host of a later batch was touched"
+
+echo "── g. errexit inside a batch, and a caller that switches it off"
 LIB="$ROOT/infra/scripts/roll-batches.sh"
 if [ -f "$LIB" ]; then
   cat > "$F/hostfn.sh" <<'EOS'
