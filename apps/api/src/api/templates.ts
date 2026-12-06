@@ -633,7 +633,7 @@ export async function resolveImageSpecToTemplate(
     if (existing.state === 'building') {
       const ok = await waitForTemplateReady(existing.id, waitMs, auth);
       if (ok) return { templateId: existing.id, built: true, hash };
-      throw new Error(`Template ${existing.id} did not reach ready within ${waitMs}ms`);
+      throw new InlineBuildPendingError(existing.id, waitMs);
     }
     if (existing.state === 'failed') {
       // Transient build failures (mirror outage, podman flake) shouldn't trap
@@ -666,7 +666,7 @@ async function buildInlineTemplate(
     if (waitMs === 0) return { templateId: id, built: true, hash };
     const ok = await waitForTemplateReady(id, waitMs, auth);
     if (ok) return { templateId: id, built: true, hash };
-    throw new Error(`Template ${id} did not reach ready within ${waitMs}ms`);
+    throw new InlineBuildPendingError(id, waitMs);
   };
   const hostOrErr = await pickBuildHost(auth, {
     name, version: '1.0.0', image: spec.base_image,
@@ -787,6 +787,20 @@ export const INLINE_BUILD_LOG_TAIL_CHARS = 4000;
  * hostLost: the reconciler failed it because its build host or build command
  * was lost (RECONCILE_LOST_BUILD), so the image itself may be fine.
  */
+/**
+ * The build a create waited for had not finished when the wait ran out (or its
+ * row went away mid-wait). Nothing failed: a retry of the create resolves the
+ * same spec, joins the build if it is still running, or starts it again. The
+ * create answers this as a retryable 503 so the caller's SDK retries, instead of
+ * the 502 it used to be, whose body Cloudflare replaces with its own page.
+ */
+export class InlineBuildPendingError extends Error {
+  constructor(readonly templateId: string, readonly waitedMs: number) {
+    super(`Template ${templateId} did not reach ready within ${waitedMs}ms`);
+    this.name = 'InlineBuildPendingError';
+  }
+}
+
 export class InlineBuildFailedError extends Error {
   constructor(readonly templateId: string, readonly buildLogs: string | null, readonly hostLost = false) {
     super(`Template ${templateId} build failed`);

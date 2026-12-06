@@ -2137,7 +2137,7 @@ const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) a
  */
 export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withStartReplay = false, readOnly = false): Promise<{
   heldSnapshot?: string; rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
-  startReplay?: { metadata: unknown; secretPolicyV: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean };
+  startReplay?: { metadata: unknown; secretPolicyV: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean; orgId?: string | null };
 }> {
   // The boot lists mounts in a fixed order: by when they were made, then by
   // path. Mounts made in one create share created_at, and their ids are not
@@ -2165,7 +2165,8 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
         'metadata', s.metadata,
         'secretPolicyV', (SELECT h.secret_policy_v FROM ${hosts} h WHERE h.id = ${hostId}),
         'hasLiveSecrets', EXISTS (SELECT 1 FROM sandbox_secret_bindings b WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL),
-        'hasVolMounts', EXISTS (SELECT 1 FROM ${volumeMounts} m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL))
+        'hasVolMounts', EXISTS (SELECT 1 FROM ${volumeMounts} m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL),
+        'orgId', s.org_id)
         FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS start_replay` : sql``}
   `) as Array<Record<string, unknown>>;
   const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; fs_type?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);

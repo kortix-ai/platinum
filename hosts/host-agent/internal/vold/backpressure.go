@@ -446,7 +446,7 @@ func (m *Mount) rpoCheck(now time.Time) {
 	since := monoclock.Time(at)
 	age := m.judgedAge(now, since, at)
 	dirty := m.dirtyBytes()
-	usable := bpUsable(m.d.cfg.GuestDiskBps)
+	usable := bpUsable(m.d.cfg.guestDiskBps(m.SandboxID()))
 	// Why the writes are unsaved, read once for every alert of this check
 	// (and only when one is raised), so they all tell the same story.
 	var whyText string
@@ -812,4 +812,15 @@ func minSeq(seq int64, id int) int64 {
 		return int64(id)
 	}
 	return seq
+}
+
+// guestDiskBps is the rate of sandboxID's guest disk: its own when the
+// daemon knows one (GuestDiskBpsFor), else the host's GuestDiskBps.
+func (c Config) guestDiskBps(sandboxID string) int64 {
+	if c.GuestDiskBpsFor != nil && sandboxID != "" {
+		if v := c.GuestDiskBpsFor(sandboxID); v > 0 {
+			return v
+		}
+	}
+	return c.GuestDiskBps
 }
