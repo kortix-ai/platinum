@@ -302,11 +302,13 @@ def _templates(ctx, query=""):
     return [t for t in rows if isinstance(t, dict)]
 
 
-def _runner_template(ctx):
-    """The newest ready 24.04 runner template this target has, built here from the recipe if none."""
+def _runner_template(ctx, from_spec=False):
+    """The newest ready 24.04 runner template this target has, built here from the recipe if none.
+    from_spec: the template of this release's own recipe (runner_image_2404.json), built if missing,
+    for a check of what the recipe changed rather than of whatever image the target runs."""
     built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
                    key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
-    if built:
+    if built and not from_spec:
         return built[-1]["name"]
     with open(RUNNER_SPEC) as f:
         spec = json.load(f)
@@ -409,6 +411,42 @@ def runners_image_wiring(ctx):
         raise Fail(f"loopback-rcvbuf did not attach or check out: {out[-300:]!r}")
     ctx.metric("runner_image_wiring", True)
     ctx.metric("runner_flavor", flavor)
+
+
+# run-job.sticky.sh's ci_sticky_never_kept, alone, as root in the VM, on a job file per case as the
+# JOB_STARTED hook writes it: what it prints is why the job's disk copy is skipped (empty: committed).
+STICKY_NEVER_KEPT = r"""d="$(mktemp -d)"; mkdir -p "$d/var/lib/ci/sticky"
+c() { printf '%s\n' "$@" > "$d/var/lib/ci/sticky/job"; printf '%s=' "$1"; RUN_JOB_ROOT="$d" bash -c '. /opt/ci/run-job.sticky.sh; ci_sticky_never_kept'; echo; }
+c pr event=pull_request repo=o/r repo_id=1 head_repo=o/r head_repo_id=1 ref=refs/pull/7/merge default_branch=main
+c branch event=push repo=o/r repo_id=1 ref=refs/heads/feature default_branch=main
+c main event=push repo=o/r repo_id=1 ref=refs/heads/main default_branch=main
+c fork event=pull_request repo=o/r repo_id=1 head_repo=x/r head_repo_id=2 ref=refs/pull/7/merge default_branch=main
+rm -rf "$d"
+"""
+
+
+@check("runners.sticky_skip_unkept", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_sticky_skip_unkept(ctx):
+    """A runner VM on a sticky disk skips the BuildKit trim, the Docker stop and the disk commit for
+    a job whose copy the sweep never promotes (runners/sticky.ts refusal): a pull request of the
+    repository's own branches and a push to another branch, as well as a fork's pull request. A push
+    to the default branch is still committed. Runs run-job.sticky.sh's ci_sticky_never_kept from this
+    release's runner image on one job file per case. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, STICKY_NEVER_KEPT, timeout_ms=30000)
+    got = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    want = {
+        "pr": "a job of event pull_request, which never writes the disk",
+        "branch": "a job on feature, not the default branch main",
+        "main": "",
+        "fork": "a pull request from a fork (x/r)",
+    }
+    bad = {k: got.get(k) for k, v in want.items() if got.get(k, "?").strip() != v}
+    if bad:
+        expected = {k: want[k] for k in bad}
+        raise Fail(f"{name}: ci_sticky_never_kept answered {bad!r}, expected {expected!r}")
+    ctx.metric("sticky_skip_cases", len(want))
 
 
 GIT_MIRROR_PROBE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runner_git_mirror_probe.sh")
