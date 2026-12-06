@@ -49,14 +49,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// MaxWrite matches the host server's nodefs.MaxWrite. The server picks
-// max_write in INIT; mounting with max_read=MaxWrite bounds READ replies.
-const MaxWrite = 128 << 10
+// MaxWrite is the largest transfer the relay takes (nodefswire.BigIO; it
+// offers nodefswire.FeatureBigIO). The server picks max_write in INIT: BigIO,
+// or 128 KiB if it does not take the feature. Mounting with
+// max_read=MaxWrite bounds READ replies.
+const MaxWrite = nodefswire.BigIO
 
 // bufSize holds the largest request (a WRITE: 80 bytes of headers plus
 // MaxWrite) and the kernel's minimum read size for /dev/fuse, with room
 // to spare.
 const bufSize = MaxWrite + 64<<10
+
+// smallSize: a request read from the kernel that fits is copied out of its
+// bufSize buffer before it is kept for a resume, so the requests in flight
+// (most are a few hundred bytes) hold no MiB each.
+const smallSize = 4 << 10
 
 // Options say where and how to mount.
 type Options struct {
@@ -227,7 +234,7 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
 	hello := nodefswire.HelloMsg{Session: r.session, Token: r.token, Recv: r.recvSeq.Load(), Attachment: r.opts.Attachment,
-		Features: nodefswire.FeatureOrderedAttrInval}
+		Features: nodefswire.FeatureOrderedAttrInval | nodefswire.FeatureBigIO}
 	if _, err := conn.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, hello.Encode())); err != nil {
 		conn.Close()
 		return nil, nodefswire.WelcomeMsg{}, fmt.Errorf("nodefsrelay: hello: %w", err)
@@ -362,8 +369,9 @@ func (r *Relay) trim(ack uint64) {
 	r.rmu.Lock()
 	i := 0
 	for i < len(r.retained) && r.retained[i].seq <= ack {
-		b := r.retained[i].msg[:cap(r.retained[i].msg)]
-		bufPool.Put(&b)
+		if b := r.retained[i].msg[:cap(r.retained[i].msg)]; len(b) == bufSize {
+			bufPool.Put(&b)
+		}
 		r.retained[i] = retainedReq{}
 		i++
 	}
@@ -465,6 +473,10 @@ func (r *Relay) toServer() {
 		if r.answerLocally(msg) {
 			bufPool.Put(bp)
 			continue
+		}
+		if len(msg) <= smallSize {
+			msg = append(make([]byte, 0, len(msg)), msg...)
+			bufPool.Put(bp)
 		}
 		r.send(msg)
 	}

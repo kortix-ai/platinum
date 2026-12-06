@@ -554,3 +554,56 @@ def xattrs_listing_and_cross_host_rm(ctx):
         if _num(ctx, w, XGONE.format(m=MNT), timeout_ms=30000) < 0:
             raise Fail(f"the tree {hr} removed is still there on {hw} after 10 s")
     _run(ctx, body)
+
+
+DIRECT = """import mmap,os,random,threading,time,hashlib,json
+p='{m}/direct.bin'; size=8<<20
+src=bytes(random.getrandbits(8) for _ in range(4096))*(size//4096)
+src=bytearray(src)
+for i in range(0,size,4096): src[i:i+8]=i.to_bytes(8,'little')
+src=bytes(src)
+buf=mmap.mmap(-1,1<<20)
+fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_DIRECT,0o644)
+for off in range(0,size,1<<20):
+  buf.seek(0);buf.write(src[off:off+(1<<20)]);os.pwrite(fd,buf,off)
+os.fsync(fd);os.close(fd)
+fd=os.open(p,os.O_RDONLY|os.O_DIRECT)
+big=mmap.mmap(-1,size);n=os.preadv(fd,[big],0)
+whole=n==size and hashlib.sha256(big).digest()==hashlib.sha256(src).digest()
+bad=[];done=[0];lock=threading.Lock()
+def rd(k):
+  b=mmap.mmap(-1,4096);r=random.Random(k)
+  for _ in range(250):
+    off=r.randrange(size//4096)*4096
+    if os.preadv(fd,[b],off)!=4096 or b[:]!=src[off:off+4096]:
+      with lock: bad.append(off)
+    with lock: done[0]+=1
+t=time.time();ts=[threading.Thread(target=rd,args=(k,)) for k in range(16)]
+[x.start() for x in ts];[x.join() for x in ts]
+el=time.time()-t;os.close(fd)
+print(json.dumps({{'whole':whole,'bad':len(bad),'n':done[0],'iops':round(done[0]/el)}}))"""
+
+
+@check("volume.shared.direct_io_parallel_reads_back", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def direct_io_parallel_reads_back(ctx):
+    """Direct I/O on a shared volume in a sandbox: 8 MiB written with O_DIRECT in 1 MiB writes and
+    fsynced reads back whole with one 8 MiB O_DIRECT read, and 16 threads of 4 KiB O_DIRECT reads
+    at random offsets (4000 in all) each get the bytes written there. The guest mount negotiates
+    asynchronous direct I/O and, with a current relay, 1 MiB transfers (nodefs FeatureBigIO): this
+    is what a database or fio sees. Metric: shared_direct_4k_16t_iops."""
+    import json
+
+    def body(vols):
+        hosts = _need_hosts(ctx, 1)[:1]
+        v = _volume(ctx, vols, "dio")
+        sid = _place(ctx, hosts, 1, shape=(2, 2048, 10))[hosts[0]][0]
+        _attach(ctx, sid, v)
+        out, _, _ = ctx.exec(sid, _py(DIRECT.format(m=MNT)), timeout_ms=300000)
+        try:
+            r = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"{sid}: direct I/O script printed {out[-300:]!r}")
+        if not r.get("whole") or r.get("bad") or r.get("n") != 4000:
+            raise Fail(f"direct I/O on a shared volume read back wrong bytes: {r}")
+        ctx.metric("shared_direct_4k_16t_iops", float(r["iops"]))
+    _run(ctx, body)

@@ -35,8 +35,11 @@ const Version = 1
 const HeaderLen = 24
 
 // MaxPayload bounds a frame's payload. The largest FUSE message either way
-// is a WRITE request or a READ reply: a header plus max_write (128 KiB).
-const MaxPayload = 256 << 10
+// is a WRITE request or a READ reply: a header plus max_write (128 KiB, or
+// BigIO on a session whose relay offers FeatureBigIO). A peer from before
+// FeatureBigIO accepts 256 KiB; it is never sent more, since only a session
+// both ends opened with FeatureBigIO carries bigger messages.
+const MaxPayload = BigIO + 64<<10
 
 // Frame types.
 const (
@@ -183,6 +186,15 @@ type HelloMsg struct {
 // from its own goroutine. The server relies on it to let the guest cache file
 // attributes briefly: it invalidates them ahead of every OPEN reply.
 const FeatureOrderedAttrInval uint32 = 1
+
+// FeatureBigIO: the relay mounted with max_read=BigIO and reads the kernel
+// with buffers that hold a BigIO WRITE, so the server may answer INIT with
+// max_write=BigIO: one round trip per MiB of a sequential read or write
+// instead of eight. A server without big buffers keeps 128 KiB.
+const FeatureBigIO uint32 = 2
+
+// BigIO is the transfer size of a FeatureBigIO session.
+const BigIO = 1 << 20
 
 // MaxAttachment bounds an attachment id.
 const MaxAttachment = 1024

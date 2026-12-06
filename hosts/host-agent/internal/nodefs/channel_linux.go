@@ -99,11 +99,52 @@ type queuedReq struct {
 	msg    []byte // a bufPool buffer, sliced
 }
 
-var bufPool = sync.Pool{New: func() any { b := make([]byte, bufSize); return &b }}
+// Message buffers come in two sizes: bufSize, which holds any message of a
+// MaxWrite session and every small message of a big-I/O one, and
+// bigBufSize, for the WRITEs and READ replies of a big-I/O session. A small
+// message read into a big buffer is copied out (smallCopy), so the replies
+// and requests kept for a resume hold no more than they need.
+var (
+	bufPool    = sync.Pool{New: func() any { b := make([]byte, bufSize); return &b }}
+	bigBufPool = sync.Pool{New: func() any { b := make([]byte, bigBufSize); return &b }}
+)
+
+// getBuf returns a pooled buffer of at least n bytes (n <= bigBufSize).
+func getBuf(n int) []byte {
+	if n <= bufSize {
+		return *bufPool.Get().(*[]byte)
+	}
+	return *bigBufPool.Get().(*[]byte)
+}
+
+// maxMsg is the largest FUSE message of the session either way.
+func (c *channel) maxMsg() int {
+	if c.s.maxIO > MaxWrite {
+		return bigBufSize
+	}
+	return bufSize
+}
 
 func putBuf(b []byte) {
 	b = b[:cap(b)]
-	bufPool.Put(&b)
+	switch len(b) {
+	case bufSize:
+		bufPool.Put(&b)
+	case bigBufSize:
+		bigBufPool.Put(&b)
+	}
+}
+
+// smallCopy moves msg, read into a big buffer, into a small one when it
+// fits, returning the big buffer to its pool.
+func smallCopy(msg []byte) []byte {
+	if cap(msg) != bigBufSize || len(msg) > bufSize {
+		return msg
+	}
+	b := getBuf(len(msg))[:len(msg)]
+	copy(b, msg)
+	putBuf(msg)
+	return b
 }
 
 func (c *channel) init(s *Session, fuseFd, pumpFd int) {
@@ -376,13 +417,11 @@ func (c *channel) reader(conn net.Conn, gen uint64, done chan struct{}) {
 			return
 		}
 		// Read the payload straight into a pooled buffer the queue keeps.
-		bp := bufPool.Get().(*[]byte)
-		buf := *bp
-		if int(h.Len) > len(buf) {
-			putBuf(buf)
+		if int(h.Len) > c.maxMsg() {
 			c.s.end(nodefswire.RejectMalformed, "frame too large")
 			return
 		}
+		buf := getBuf(int(h.Len))
 		p := buf[:h.Len]
 		if _, err := io.ReadFull(br, p); err != nil {
 			putBuf(buf)
@@ -432,7 +471,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return false, "FUSE request without unique"
 	}
-	if bad := checkRequest(p); bad != "" {
+	if bad := checkRequest(p, c.s.maxIO); bad != "" {
 		putBuf(p)
 		return false, bad
 	}
@@ -530,7 +569,7 @@ func (c *channel) removeQueued(unique uint64) {
 }
 
 func errReply(unique uint64, errno syscall.Errno) []byte {
-	b := (*bufPool.Get().(*[]byte))[:nodefswire.FuseOutHeaderLen]
+	b := getBuf(nodefswire.FuseOutHeaderLen)[:nodefswire.FuseOutHeaderLen]
 	binary.LittleEndian.PutUint32(b[0:], nodefswire.FuseOutHeaderLen)
 	binary.LittleEndian.PutUint32(b[4:], uint32(-int32(errno)))
 	binary.LittleEndian.PutUint64(b[8:], unique)
@@ -637,15 +676,14 @@ func (c *channel) dispatcher() {
 func (c *channel) pump() {
 	defer c.wg.Done()
 	for {
-		bp := bufPool.Get().(*[]byte)
-		buf := *bp
+		buf := getBuf(c.maxMsg())
 		n, err := unix.Read(c.pumpFd, buf)
 		if err == unix.EINTR {
-			bufPool.Put(bp)
+			putBuf(buf)
 			continue
 		}
 		if err != nil || n == 0 {
-			bufPool.Put(bp)
+			putBuf(buf)
 			c.qmu.Lock()
 			c.qclosed = true // go-fuse is gone: nothing more to dispatch
 			c.qcond.Broadcast()
@@ -653,14 +691,14 @@ func (c *channel) pump() {
 			return
 		}
 		if n < nodefswire.FuseOutHeaderLen {
-			bufPool.Put(bp)
+			putBuf(buf)
 			continue
 		}
-		msg := buf[:n]
+		msg := smallCopy(buf[:n])
 		unique := binary.LittleEndian.Uint64(msg[8:])
 		if unique == 0 {
 			c.notification(msg)
-			bufPool.Put(bp)
+			putBuf(msg)
 			continue
 		}
 		if m := testMangleReply.Load(); m != nil {
@@ -668,7 +706,7 @@ func (c *channel) pump() {
 		}
 		if why := replyProblem(msg); why != "" {
 			c.s.opts.Logger.Printf("nodefs: session %x: reply to request %d the guest kernel would refuse (%s): answered EIO", c.s.id, unique, why)
-			bufPool.Put(bp)
+			putBuf(msg)
 			msg = errReply(unique, syscall.EIO)
 		}
 		c.qmu.Lock()

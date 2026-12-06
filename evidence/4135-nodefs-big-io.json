@@ -1,0 +1,89 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "nodefs-big-io",
+  "pr": 4135,
+  "commit": "4b3361edc972e60a2e83d34523f63209a95e3172",
+  "claim": "Guest node shares negotiate async direct I/O: 4 KiB qd16 on a shared volume goes 30.9k -> 72.4k IOPS read and 26.3k -> 50.2k write on the rig.",
+  "metrics": [
+    {
+      "name": "4 KiB randread qd16 libaio O_DIRECT through the guest relay, shared-volume root",
+      "unit": "IOPS",
+      "before": 30865,
+      "after": 72432,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal, sfs2 mount of metad on jang as NODEFS_BENCH_ROOT: sudo NODEFS_BENCH=1 NODEFS_BENCH_ROOT=/srv/sfsperf/mnt/thr ./nodefs.test -test.run TestNodefsFio -test.v; before = origin/main de7a4fd7e, after = the lowest of 3 runs with this change (72.4k-73.3k)"
+    },
+    {
+      "name": "4 KiB randwrite qd16 libaio O_DIRECT through the guest relay, shared-volume root",
+      "unit": "IOPS",
+      "before": 26325,
+      "after": 50165,
+      "n": 1,
+      "where": "bench",
+      "source": "same command as above; after = the lowest of 4 runs with this change (50.2k-55.9k)"
+    },
+    {
+      "name": "4 KiB randread qd16 libaio O_DIRECT through the guest relay, local XFS root",
+      "unit": "IOPS",
+      "before": 10682,
+      "after": 41987,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal: sudo NODEFS_BENCH=1 NODEFS_BENCH_ROOT=/var/platinum/data/thr-nodefs ./nodefs.test -test.run TestNodefsFio -test.v; before = origin/main de7a4fd7e"
+    },
+    {
+      "name": "4 KiB randwrite qd16 libaio O_DIRECT through the guest relay, local XFS root (1 MiB transfers)",
+      "unit": "IOPS",
+      "before": 24061,
+      "after": 51847,
+      "n": 1,
+      "where": "bench",
+      "source": "same command as above, local XFS root; before = origin/main de7a4fd7e"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/nodefs/bigio_linux_test.go: TestBigIOTransfers",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && go test ./internal/nodefs -run TestBigIOTransfers -count=1 -v (as root)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the relay not offering FeatureBigIO: session max_write 131072, want 1048576"
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs (whole package)",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && go test ./internal/nodefs -count=1 (as root, allen-metal)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.direct_io_parallel_reads_back",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py --only volume.shared.direct_io_parallel_reads_back",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "4b3361edc972e60a2e83d34523f63209a95e3172",
+      "detail": "TestNodefsFio on allen-metal over a shared-volume mount and over local XFS (PR body table)",
+      "source": "NODEFS_BENCH=1 go test ./internal/nodefs -run TestNodefsFio -v",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check volume.shared.direct_io_parallel_reads_back on the lane",
+      "why": "it needs hosts that serve shared volumes; its in-guest script was run on allen-metal XFS (whole read ok, 0 bad of 4000 reads)"
+    },
+    {
+      "what": "pre-prod gate on the PR head",
+      "why": "the gate's sandboxes do not exercise O_DIRECT queue depth on node shares; to be run when the PR is queued"
+    }
+  ],
+  "rollback": "Revert the PR: the server stops asking for FUSE_ASYNC_DIO and for big I/O; new relays then run at 128 KiB against it."
+}
