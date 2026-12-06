@@ -11,7 +11,8 @@ its managed exit checked, Chromium answering. A plain create of the org then cla
 - isolation: until the claim, the org's own sandbox list did not show that sandbox, though it ran;
 - never reused: two claims are two different sandboxes, and the first is gone once deleted;
 - restricted: a cdp_access "restricted" create is served from the restricted bucket, answers
-  cdp_access "restricted", and its CDP refuses the cookie jar (Storage.getCookies), as a cold one's;
+  cdp_access "restricted", its CDP refuses the cookie jar (Storage.getCookies, Network.getAllCookies)
+  as a cold one's, and a public page commits through it (warm_pool_claim_commit_restricted);
 - camouflage: the two claimed browsers carry different fingerprints (their guests' PT_BROWSER_ env
   differs), with the same fingerprint keys as a cold create's of the same kind; a claimed managed
   browser's page timezone is the one its exit check found (proxy.timezone).
@@ -220,11 +221,15 @@ def browsers_warm_pool(ctx):
                 raise Fail(f"a restricted claim answered cdp_access={r.get('cdp_access')!r}")
             cdp = _Cdp(r["cdp_url"])
             try:
-                ans = cdp.call("Storage.getCookies", error=True)
+                reads = {m: cdp.call(m, error=True) for m in ("Storage.getCookies", "Network.getAllCookies")}
             finally:
                 cdp.close()
-            if not (isinstance(ans, dict) and ans.get("error")):
-                raise Fail(f"a claimed restricted browser answered Storage.getCookies: {str(ans)[:160]}")
+            answered = [m for m, ans in reads.items() if not (isinstance(ans, dict) and ans.get("error"))]
+            if answered:
+                raise Fail(f"a claimed restricted browser answered {answered}: {str(reads)[:200]}")
+            # And it works as a browser: a page of the public web commits through its restricted URL.
+            _, rcommit = _first_commit(r["cdp_url"])
+            ctx.time("warm_pool_claim_commit_restricted", rms + rcommit)
 
             m, mms, _ = _claim(ctx, {"proxy": {"type": "managed", "country": "US"}}, "giga-warm-pool-us", made)
             if m is None:
