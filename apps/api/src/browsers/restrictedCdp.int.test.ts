@@ -553,7 +553,7 @@ dbTest('camouflage wave 4: an org grant puts PT_BROWSER_CAMO=4 in the create\'s 
 // is made here through the whole create path, as the keeper makes it.
 dbTest('a warm-pool fill finishes, a full one and a restricted one: pooled, ready, never exposed, no caller sees it', async () => {
   const { fillPoolBrowser } = await import('./service');
-  for (const bucket of [{ kind: 'headless' as const }, { kind: 'headless' as const, restricted: true }]) {
+  for (const bucket of [{ kind: 'headless' as const, country: null }, { kind: 'headless' as const, country: null, restricted: true }]) {
     reset();
     via = 'restore';
     const id = await fillPoolBrowser(org, bucket);
@@ -602,7 +602,7 @@ dbTest('a plain create claims the browser a real fill pooled', async () => {
     await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND pool_key IS NOT NULL`;
     reset();
     via = 'restore';
-    const id = await fillPoolBrowser(org, { kind: 'headless' });
+    const id = await fillPoolBrowser(org, { kind: 'headless', country: null });
     const [{ sandbox_id: pooledSbx }] = await pg`SELECT sandbox_id FROM browsers WHERE id = ${id}`;
     const r = await call('POST', '/v1/browsers', {});
     expect(r.status).toBe(201);
