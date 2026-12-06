@@ -468,6 +468,92 @@ def cache_code(run_job=RUN_JOB):
     """Shell that sets f to run-job.sh's runner cache code (CACHE_CODE_SED)."""
     return f"f=\"$(sed -n '{CACHE_CODE_SED}' {run_job})\"; "
 
+# run-job.sh's ci_apt_proxy, alone, as root in the VM, against a stand-in proxy on loopback that
+# answers its health page with 200 (apt-cacher-ng's acng-report.html), then with it stopped.
+APT_PROXY_PORT = 18142
+APT_PROXY_PROBE = (
+    "set -u; f=\"$(sed -n '/^ci_apt_proxy() {$/,/^}$/p' /opt/ci/run-job.sh)\"; "
+    "[ -n \"$f\" ] || { echo absent; exit 0; }; "
+    "w=$(mktemp -d); echo ok > $w/acng-report.html; "
+    f"setsid python3 -m http.server {APT_PROXY_PORT} --bind 127.0.0.1 --directory $w >/dev/null 2>&1 & s=$!; "
+    f"for i in $(seq 50); do curl -sfm1 -o /dev/null http://127.0.0.1:{APT_PROXY_PORT}/acng-report.html && break; sleep 0.1; done; "
+    f"ROOT= CI_APT_PROXY=http://127.0.0.1:{APT_PROXY_PORT} bash -c \"$f\"'\nci_apt_proxy' 2>&1; "
+    "echo \"conf=$(tr '\\n' ' ' < /etc/apt/apt.conf.d/00platinum-apt-proxy)\"; "
+    "echo \"dump=$(apt-config dump | grep -cF 'Proxy-Auto-Detect \"/opt/ci/bin/apt-proxy-detect\"')\"; "
+    "echo \"up_archive=$(/opt/ci/bin/apt-proxy-detect http://archive.ubuntu.com/ubuntu/dists/noble/InRelease)\"; "
+    "echo \"up_security=$(/opt/ci/bin/apt-proxy-detect http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease)\"; "
+    "echo \"up_other=$(/opt/ci/bin/apt-proxy-detect http://apt.llvm.org/noble/dists/llvm-toolchain-noble/InRelease)\"; "
+    "kill $s; wait $s 2>/dev/null; "
+    "t0=$(date +%s%N); d=$(/opt/ci/bin/apt-proxy-detect http://archive.ubuntu.com/ubuntu/dists/noble/InRelease); "
+    "echo \"down_archive=$d ms=$(( ($(date +%s%N)-t0)/1000000 ))\"; "
+    "rm -f /etc/apt/apt.conf.d/00platinum-apt-proxy /opt/ci/bin/apt-proxy-detect; rm -rf $w"
+)
+
+
+@check("runners.apt_proxy_detect", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_apt_proxy_detect(ctx):
+    """A runner VM given CI_APT_PROXY (runners.caches.aptProxy, sent by the controller) points apt at
+    the host's apt proxy through Acquire::http::Proxy-Auto-Detect: the detect script names the proxy
+    for the stock Ubuntu archives only while it answers its health page with 200, sends every other
+    host DIRECT, and with the proxy gone answers DIRECT within about a second, so apt never fails on
+    it. A stand-in proxy on the VM's loopback plays the host's. Runs on the image this tree's recipe
+    builds (runner_image_2404.json's name), built here when the target lacks it: a newer-dated image
+    from an older recipe has no ci_apt_proxy, and checking that one would prove nothing. Never
+    registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, APT_PROXY_PROBE, timeout_ms=60000)
+    if out.strip() == "absent":
+        raise Fail(f"{name}: run-job.sh has no ci_apt_proxy, though it is the recipe's own image")
+    want = f"http://127.0.0.1:{APT_PROXY_PORT}/"
+    got = dict(re.findall(r"^(conf|dump|up_archive|up_security|up_other)=(.*)$", out, re.M))
+    if "Proxy-Auto-Detect \"/opt/ci/bin/apt-proxy-detect\"" not in got.get("conf", "") or got.get("dump") != "1":
+        raise Fail(f"{name}: apt is not pointed at the detect script: {out[-400:]!r}")
+    if got.get("up_archive") != want or got.get("up_security") != want:
+        raise Fail(f"{name}: with the proxy answering 200 the Ubuntu archives do not go through it: {out[-400:]!r}")
+    if got.get("up_other") != "DIRECT":
+        raise Fail(f"{name}: a host the proxy does not serve (apt.llvm.org) is sent through it: {out[-400:]!r}")
+    m = re.search(r"^down_archive=(\S+) ms=(\d+)$", out, re.M)
+    if not m or m.group(1) != "DIRECT":
+        raise Fail(f"{name}: with the proxy stopped the archive is not DIRECT: {out[-400:]!r}")
+    if int(m.group(2)) > 2500:
+        raise Fail(f"{name}: the detect script took {m.group(2)} ms with the proxy stopped, want about 1 s at most")
+    ctx.metric("apt_proxy_detect_down_ms", int(m.group(2)))
+
+
+@check("runners.apt_proxy_settings", "meta", kind="correctness", cost="light")
+def runners_apt_proxy_settings(ctx):
+    """runners.caches takes aptProxy ("" or http://host:port) and dockerMirrorAll (a boolean): with an
+    operator credential, a PUT of the current value plus an https:// proxy, a proxy with a shell
+    character in it, or a non-boolean dockerMirrorAll is a 400 that names the field, and nothing is
+    stored. Read-only in effect: only refused values are sent. Skip without an operator credential."""
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip("this target gives no operator credential (meta.admin_key_file)")
+    auth = {"Authorization": f"Bearer {key}"}
+
+    def current():
+        code, b, _ = ctx.req("GET", "/internal/admin/config.json", retry_503=False, headers=auth)
+        if code != 200 or not isinstance(b, dict):
+            raise Fail(f"GET /internal/admin/config.json -> {code}: {str(b)[:160]}")
+        row = next((r for r in b.get("config") or [] if isinstance(r, dict) and r.get("key") == "runners.caches"), None)
+        if row is None or not isinstance(row.get("value"), dict):
+            raise Fail(f"runners.caches is not an object config key here: {str(row)[:160]}")
+        return row["value"]
+
+    before = current()
+    for field, bad, want in (("aptProxy", "https://10.42.0.1:3142", "aptProxy must be"),
+                             ("aptProxy", "http://10.42.0.1:3142;id", "aptProxy must be"),
+                             ("dockerMirrorAll", "yes", "dockerMirrorAll must be a boolean")):
+        code, b, _ = ctx.req("PUT", "/internal/admin/config/runners.caches", {"value": {**before, field: bad}},
+                             retry_503=False, headers=auth)
+        msg = str((b or {}).get("error") if isinstance(b, dict) else b)
+        if code != 400 or want not in msg:
+            raise Fail(f"PUT runners.caches with {field}={bad!r} -> {code}: {msg[:200]!r}, want 400 naming {field}")
+    if current() != before:
+        raise Fail("a refused runners.caches value changed the stored one")
+    ctx.metric("runners_caches_apt_proxy_field", True)
+
 
 # run-job.sh's runner cache probe, alone, as root in the VM: CI_RUNNER_CACHE from the environment.
 CACHE_PROBE = (

@@ -353,4 +353,98 @@ describe('run-job.sh: the caches beside actions/cache', () => {
     expect(JSON.parse(read(on.root, 'etc/docker/daemon.json'))['registry-mirrors']).toEqual(['https://other.example.com']);
     expect(read(on.root, 'home/runner/.docker/buildx/buildkitd.default.toml')).toBe(toml);
   });
+
+  test.skipIf(!Bun.which('jq'))('a template built without a mirror gets the controller\'s: daemon.json written, a plain http one listed as insecure', async () => {
+    const v = vm();
+    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000/\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
+    expect(JSON.parse(read(v.root, 'etc/docker/daemon.json'))).toEqual({ 'registry-mirrors': ['http://10.42.0.1:5000'], 'insecure-registries': ['10.42.0.1:5000'] });
+    // A second start changes nothing; an https mirror is never insecure.
+    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
+    expect(JSON.parse(read(v.root, 'etc/docker/daemon.json'))['insecure-registries']).toEqual(['10.42.0.1:5000']);
+    const s = vm();
+    expect((await runJob(s.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=https://mirror.example.com\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
+    expect(JSON.parse(read(s.root, 'etc/docker/daemon.json'))).toEqual({ 'registry-mirrors': ['https://mirror.example.com'] });
+    // Without the switch, nothing is written.
+    const off = vm();
+    expect((await runJob(off.root, '')).code).toBe(0);
+    expect(existsSync(join(off.root, 'etc/docker/daemon.json'))).toBe(false);
+    // A mirror alone, as before CI_DOCKER_MIRROR_ALL existed: a template without a daemon.json keeps none.
+    const old = vm();
+    expect((await runJob(old.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000' })).code).toBe(0);
+    expect(existsSync(join(old.root, 'etc/docker/daemon.json'))).toBe(false);
+  });
+
+  const APT_CONF = 'etc/apt/apt.conf.d/00platinum-apt-proxy';
+  const aptVm = () => { const v = vm(); mkdirSync(join(v.root, 'etc/apt/apt.conf.d'), { recursive: true }); return v; };
+
+  test('CI_APT_PROXY: apt asks the detect script for http:// archives; https:// sources stay direct; nothing reaches the runner', async () => {
+    const v = aptVm();
+    const r = await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_APT_PROXY=http://10.42.0.1:3142/' });
+    expect(r.code).toBe(0);
+    expect(read(v.root, APT_CONF)).toBe('Acquire::http::Proxy-Auto-Detect "/opt/ci/bin/apt-proxy-detect";\nAcquire::https::Proxy "DIRECT";\n');
+    expect(statSync(join(v.root, 'opt/ci/bin/apt-proxy-detect')).mode & 0o777).toBe(0o755);
+    expect(r.environ).not.toContain('CI_APT_PROXY');
+    expect(r.runnerEnv).not.toContain('3142');
+  });
+
+  test('the detect script names the proxy only while it answers its health page with HTTP 200', async () => {
+    const v = aptVm();
+    let status = 200;
+    const paths: string[] = [];
+    const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) { paths.push(new URL(req.url).pathname); return new Response('ok', { status }); } });
+    const port = s.port;
+    expect((await runJob(v.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${port}` })).code).toBe(0);
+    const detect = join(v.root, 'opt/ci/bin/apt-proxy-detect');
+    const ask = async () => {
+      const p = Bun.spawn(['bash', detect, 'http://archive.ubuntu.com/ubuntu'], { stdout: 'pipe' });
+      return new Response(p.stdout).text();
+    };
+    expect(await ask()).toBe(`http://127.0.0.1:${port}/\n`);
+    expect(paths).toEqual(['/acng-report.html']);
+    // Listening but failing (a full cache volume, a broken config): HTTP errors are not health.
+    for (const code of [503, 500, 403, 404]) {
+      status = code;
+      expect(await ask()).toBe('DIRECT\n');
+    }
+    s.stop(true);
+    // Accepts the connection but never answers: DIRECT within the 1 s budget.
+    const mute = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+    const m = aptVm();
+    expect((await runJob(m.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${mute.port}` })).code).toBe(0);
+    const t0 = Date.now();
+    const p = Bun.spawn(['bash', join(m.root, 'opt/ci/bin/apt-proxy-detect'), 'http://archive.ubuntu.com/ubuntu'], { stdout: 'pipe' });
+    expect(await new Response(p.stdout).text()).toBe('DIRECT\n');
+    expect(Date.now() - t0).toBeLessThan(2500);
+    mute.stop(true);
+  });
+
+  test('the detect script names the proxy only for the archives it maps, DIRECT once it is gone', async () => {
+    const v = aptVm();
+    const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() { return new Response('ok'); } });
+    const port = s.port;
+    expect((await runJob(v.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${port}` })).code).toBe(0);
+    const detect = join(v.root, 'opt/ci/bin/apt-proxy-detect');
+    // Asynchronously: the proxy answers from this process's event loop.
+    const ask = async (u = 'http://archive.ubuntu.com/ubuntu') => new Response(Bun.spawn(['bash', detect, u], { stdout: 'pipe' }).stdout).text();
+    expect(await ask()).toBe(`http://127.0.0.1:${port}/\n`);
+    // Only the archives the proxy maps: under ForceManaged it answers 403 for any other host.
+    for (const u of ['http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease', 'http://de.archive.ubuntu.com/ubuntu', 'http://deb.debian.org/debian-security']) {
+      expect(await ask(u)).toBe(`http://127.0.0.1:${port}/\n`);
+    }
+    for (const u of ['http://apt.llvm.org/noble/dists/x/InRelease', 'http://ports.ubuntu.com/ubuntu-ports', 'http://azure.archive.ubuntu.com/ubuntu', 'http://archive.ubuntu.com.evil.example/ubuntu', '']) {
+      expect(await ask(u)).toBe('DIRECT\n');
+    }
+    s.stop(true);
+    expect(await ask()).toBe('DIRECT\n');
+  });
+
+  test('CI_APT_PROXY that is not http://host:port, or none at all: no apt configuration (a stale one is removed)', async () => {
+    for (const jit of ['ENCODED-JIT\nCI_APT_PROXY=https://10.42.0.1:3142', 'ENCODED-JIT\nCI_APT_PROXY=http://10.42.0.1', 'ENCODED-JIT']) {
+      const v = aptVm();
+      writeFileSync(join(v.root, APT_CONF), 'stale\n');
+      expect((await runJob(v.root, '', { jit })).code).toBe(0);
+      expect(existsSync(join(v.root, APT_CONF))).toBe(false);
+      expect(existsSync(join(v.root, 'opt/ci/bin/apt-proxy-detect'))).toBe(false);
+    }
+  });
 });

@@ -35,7 +35,10 @@
 //            host's cache also reads the mode from the VM's binding
 //            (cacheBinding.ts), so a VM whose job turns out to be another
 //            repository's gets no lint results it is not opted in for.
-//   docker   the Docker Hub mirror the templates were built with, when set.
+//   docker   the Docker Hub mirror the templates were built with, when set;
+//            with dockerMirrorAll, on templates built without one too.
+//   apt      the host's apt proxy, when set: every repository (the proxy
+//            serves public Ubuntu and Debian archives only).
 //
 // And whether run-job.sh looks for the runner cache at all (CI_RUNNER_CACHE,
 // hostRunnerCache below): 0 when the VM's host certainly drops a guest's
@@ -57,6 +60,7 @@ export function runnerCaches(): RunnerCaches {
   return {
     git: { ...d.git, ...v.git }, actions: { ...d.actions, ...v.actions }, releases: { ...d.releases, ...v.releases },
     eslint: { ...d.eslint, ...v.eslint }, dockerMirror: v.dockerMirror ?? d.dockerMirror,
+    dockerMirrorAll: v.dockerMirrorAll ?? d.dockerMirrorAll, aptProxy: v.aptProxy ?? d.aptProxy,
     warm: { ...d.warm, ...v.warm },
   };
 }
@@ -178,6 +182,8 @@ export async function cacheSwitches(r: RepoIds & { repoOnly: boolean; sandboxId?
   const mode = eslintCacheMode(r, c);
   if (mode) out.CI_ESLINT_CACHE = mode;
   if (c.dockerMirror) out.CI_DOCKER_MIRROR = c.dockerMirror;
+  if (c.dockerMirror && c.dockerMirrorAll) out.CI_DOCKER_MIRROR_ALL = '1';
+  if (c.aptProxy) out.CI_APT_PROXY = c.aptProxy;
   return out;
 }
 

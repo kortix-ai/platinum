@@ -514,6 +514,19 @@ export type RunnerCaches = {
   /** The Docker Hub mirror runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; empty: taken out. */
   dockerMirror: string;
   /**
+   * dockerMirror on every template, not only those built with one: a template without a
+   * daemon.json gets one written, and a plain http:// mirror is listed as insecure. Off: the
+   * mirror is only kept where the template already had a daemon.json.
+   */
+  dockerMirrorAll: boolean;
+  /**
+   * The host's apt proxy (infra/scripts/install-apt-proxy.sh, http://10.42.0.1:3142): the VM's
+   * apt fetches the stock Ubuntu and Debian http:// archives through it while it answers, and
+   * directly when it does not; every other source (https://, or another host) goes directly.
+   * Empty: off.
+   */
+  aptProxy: string;
+  /**
    * Warm templates (runners/images/warm.ts): per repository id, the image keys it gets a warm
    * template for (its pnpm store and listed Docker images baked in); `branches` builds a
    * repository from that branch instead of its default one; the store plus images may not
@@ -527,13 +540,15 @@ export const RUNNER_CACHES_DEFAULT: RunnerCaches = {
   releases: { on: false, redirect: false },
   eslint: { on: false, repos: {}, owners: {} },
   dockerMirror: '',
+  dockerMirrorAll: false,
+  aptProxy: '',
   warm: { on: false, repos: {}, branches: {}, maxGb: 8, minHours: 6 },
 };
 const RUNNER_CACHE_MODES = new Set(['safe', 'local', 'all']);
 const GH_ID = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 export function validateRunnerCaches(v: unknown): string | null {
   const obj = (x: unknown) => x !== null && typeof x === 'object' && !Array.isArray(x);
-  if (!obj(v)) return `must be an OBJECT {git, actions, releases, eslint, dockerMirror}, got ${j(v)}`;
+  if (!obj(v)) return `must be an OBJECT {git, actions, releases, eslint, dockerMirror, dockerMirrorAll, aptProxy}, got ${j(v)}`;
   const allowed: Record<string, string[]> = { git: ['on', 'repos', 'owners', 'autoMinJobs'], actions: ['on'], releases: ['on', 'redirect'], eslint: ['on', 'repos', 'owners'], warm: ['on', 'repos', 'branches', 'maxGb', 'minHours'] };
   for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
     if (k === 'dockerMirror') {
@@ -543,7 +558,18 @@ export function validateRunnerCaches(v: unknown): string | null {
       }
       continue;
     }
-    if (!allowed[k]) return `unknown key ${JSON.stringify(k)}: one of git, actions, releases, eslint, warm, dockerMirror`;
+    if (k === 'dockerMirrorAll') {
+      if (typeof val !== 'boolean') return `dockerMirrorAll must be a boolean, got ${j(val)}`;
+      continue;
+    }
+    if (k === 'aptProxy') {
+      // run-job.sh keeps an http://host:port value of at most 100 characters only (apt proxies are plain http).
+      if (typeof val !== 'string' || (val !== '' && !/^http:\/\/[A-Za-z0-9.-]{1,80}:\d{1,5}\/?$/.test(val))) {
+        return `aptProxy must be "" or http://<host>:<port>, got ${j(val)}`;
+      }
+      continue;
+    }
+    if (!allowed[k]) return `unknown key ${JSON.stringify(k)}: one of git, actions, releases, eslint, warm, dockerMirror, dockerMirrorAll, aptProxy`;
     if (!obj(val)) return `${k} must be an OBJECT, got ${j(val)}`;
     for (const [f, x] of Object.entries(val as Record<string, unknown>)) {
       const at = `${k}.${f}`;
@@ -1441,7 +1467,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.spawns_per_min_restricted': { type: 'number', default: 10, min: 0, max: 10000, category: 'runners', description: 'Runners: runner VMs a restricted org (free tier: never deposited) may start per minute (runners/abuse.ts spawnRoom, asked by the controller). 0 = none.' },
   'runners.spawns_per_min_global':  { type: 'number', default: 600, min: 0, max: 100000, category: 'runners', description: 'Runners: runner VMs this region may start per minute across every org (runners/abuse.ts spawnRoom).' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
-  'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache: a runner VM gets its job\'s repository\'s mirror (the default branch alone) during that job\'s checkout, once GitHub has said which job it took and that the checkout\'s token can read the repository, never at boot or job start; the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
+  'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache: a runner VM gets its job\'s repository\'s mirror (the default branch alone) during that job\'s checkout, once GitHub has said which job it took and that the checkout\'s token can read the repository, never at boot or job start; the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "dockerMirrorAll": true = dockerMirror on templates built without one too (daemon.json written, a plain http:// mirror listed as insecure); false (the default) = only where the template has a daemon.json. "aptProxy": the host\'s apt proxy, "http://10.42.0.1:3142" (infra/scripts/install-apt-proxy.sh): the stock Ubuntu and Debian http:// archives through it while it answers, directly otherwise; every other source directly; "" = off. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
   'runners.runner_group': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && v.length <= 200 ? null : 'must be a runner group name of at most 200 characters, or empty'), category: 'runners', description: 'The runner group an organization\'s runner VMs register in, by name (runners/github.ts runnerGroupId). Empty (the default): GitHub\'s Default group (id 1). The name is resolved to an id per installation through GitHub\'s runner-groups list and cached for 10 minutes; a name the organization has no group of falls back to Default, with one warning per installation. A personal account\'s repository runners take no group. Set it when an organization keeps Default closed to some repositories (public ones, say) and makes a group for these runners.' },
   'runners.host_pool': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && (v === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(v)) ? null : 'must be empty or a pool name: 1-32 of [a-z0-9-], starting with a letter or digit'), category: 'runners', description: 'The dedicated host pool runner VMs ask for first (hostPools.ts), falling back to the general fleet when it has no room: the controller creates each runner sandbox with pool=<this>, pool_fallback=any. An org without a grant for the pool (limits.org_overrides[org].pools) gets the general fleet. Empty (the default) or "general": the general fleet only.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on

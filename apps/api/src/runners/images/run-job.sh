@@ -26,8 +26,9 @@
 #   CI_RELEASE_REDIRECT=1  and JavaScript actions' release downloads too
 #   CI_ESLINT_CACHE=mode   ESLint result cache, safe | local | all (run-job.eslint.sh)
 # And, without the runner cache:
-#   CI_DOCKER_MIRROR=url   the Docker Hub mirror a template was built with, kept
-#                          (without it the mirror comes out before dockerd starts)
+#   CI_DOCKER_MIRROR=url   the Docker Hub mirror to keep (none: taken out)
+#   CI_DOCKER_MIRROR_ALL=1 also where the template has none
+#   CI_APT_PROXY=url       the host's apt proxy
 # RUN_JOB_ROOT (empty in a VM) prefixes every absolute path, so the tests
 # (run-job.test.ts and its neighbours) run this under a temporary root with stubs.
 set -euo pipefail
@@ -49,7 +50,7 @@ agent_env=
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     PT_TESTS_URL=*|PT_TESTS_TOKEN=*) agent_env="$agent_env$line"$'\n' ;;
-    CI_RUNNER_CACHE=*|CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*)
+    CI_RUNNER_CACHE=*|CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*|CI_DOCKER_MIRROR_ALL=*|CI_APT_PROXY=*)
       if [[ "$line" =~ ^([A-Z_]+)=([A-Za-z0-9:/._-]{0,200})$ ]]; then export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"; fi ;;
   esac
 done
@@ -249,20 +250,23 @@ if [ -z "$ROOT" ]; then
   mount -o remount,barrier=0,commit=60 / 2>/dev/null || echo "run-job: warn: root disk remount failed" >&2
 fi
 
-# Docker Hub mirror. A template built with PT_DOCKER_MIRROR bakes it into
-# daemon.json and BuildKit's default config (recipe.ts), but it answers only
-# where it runs: anywhere else every pull first waits ~30 s on a connect to
-# nowhere. So without CI_DOCKER_MIRROR the mirror comes out of both files
-# before dockerd starts; with it, a template that has a daemon.json gets that
-# value as its mirror. Idempotent, never fatal.
+# The Docker Hub mirror (recipe.ts PT_DOCKER_MIRROR) answers only on its host
+# (elsewhere each pull first waits ~30 s): out of daemon.json and BuildKit's
+# config without CI_DOCKER_MIRROR, that value with it; CI_DOCKER_MIRROR_ALL=1
+# also writes a missing daemon.json (http:// as insecure). Never fatal.
 ci_docker_mirror() {
   local dj="$ROOT/etc/docker/daemon.json" bk="$ROOT/home/runner/.docker/buildx/buildkitd.default.toml"
-  local mirror="${CI_DOCKER_MIRROR:-}" changed=0 out
+  local mirror="${CI_DOCKER_MIRROR:-}" all="${CI_DOCKER_MIRROR_ALL:-}" changed=0 out insecure=""
   mirror="${mirror%/}"
+  if [ -n "$mirror" ] && [ "$all" = 1 ] && [ ! -s "$dj" ] && command -v jq >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$dj")" && printf '{}\n' > "$dj" || return 1
+  fi
   if [ -s "$dj" ]; then
     command -v jq >/dev/null 2>&1 || { echo "run-job: warn: no jq; daemon.json mirror left as built" >&2; return 0; }
     if [ -n "$mirror" ]; then
-      out="$(jq --arg m "$mirror" 'if ."registry-mirrors" == [$m] then empty else ."registry-mirrors" = [$m] end' "$dj")" || return 1
+      if [ "$all" = 1 ] && [[ "$mirror" =~ ^http://([^/]+)$ ]]; then insecure="${BASH_REMATCH[1]}"; fi
+      out="$(jq --arg m "$mirror" --arg h "$insecure" '. as $o | ."registry-mirrors"=[$m]
+        | if $h>"" then ."insecure-registries"=((."insecure-registries"//[])+[$h]|unique) else . end | if .==$o then empty else . end' "$dj")" || return 1
     else
       out="$(jq 'if has("registry-mirrors") then del(."registry-mirrors") else empty end' "$dj")" || return 1
     fi
@@ -282,7 +286,31 @@ ci_docker_mirror() {
   return 0
 }
 ci_docker_mirror || echo "run-job: warn: docker mirror setup failed; continuing" >&2
-unset CI_DOCKER_MIRROR
+unset CI_DOCKER_MIRROR CI_DOCKER_MIRROR_ALL
+
+# The VM apt's proxy on the host: see infra/scripts/install-apt-proxy.sh.
+ci_apt_proxy() {
+  local p="${CI_APT_PROXY:-}" conf="$ROOT/etc/apt/apt.conf.d/00platinum-apt-proxy" d="$ROOT/opt/ci/bin/apt-proxy-detect"
+  p="${p%/}"; rm -f "$conf"
+  [ -n "$p" ] || return 0
+  [[ "$p" =~ ^http://([A-Za-z0-9.-]{1,80}):([0-9]{1,5})$ ]] || { echo "run-job: bad CI_APT_PROXY ignored" >&2; return 0; }
+  [ -d "${conf%/*}" ] && mkdir -p "${d%/*}" || return 0
+  cat > "$d.new" <<DETECT || return 1
+#!/bin/bash
+# apt's Proxy-Auto-Detect (run-job.sh)
+h=\${1#http://}; h=\${h%%[/:]*}
+case \$h in
+  archive.ubuntu.com|[a-z][a-z].archive.ubuntu.com|security.ubuntu.com|deb.debian.org|security.debian.org)
+    [ "\$(curl -sm1 -o /dev/null -w '%{http_code}' $p/acng-report.html)" = 200 ] && echo $p/ && exit ;;
+esac
+echo DIRECT
+DETECT
+  chmod 0755 "$d.new" && mv -f "$d.new" "$d" || return 1
+  printf '%s\n' 'Acquire::http::Proxy-Auto-Detect "/opt/ci/bin/apt-proxy-detect";' 'Acquire::https::Proxy "DIRECT";' > "$conf" || return 1
+  echo "run-job: apt proxy $p" >&2
+}
+ci_apt_proxy || echo "run-job: warn: apt proxy setup failed; apt goes direct" >&2
+unset CI_APT_PROXY
 
 # Warm template images: OCI archives a warm template carries under
 # /opt/ci/warm/images (no Docker daemon runs in a template build). Each one

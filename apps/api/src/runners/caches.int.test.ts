@@ -129,10 +129,18 @@ describe('cacheSwitches: what run-job.sh is sent', () => {
   });
 
   dbTest('each cache by its own switch, and its kill switch takes it off again', async () => {
-    await caches({ actions: { on: true }, releases: { on: true, redirect: true }, dockerMirror: 'https://mirror.example:5000' });
+    await caches({ actions: { on: true }, releases: { on: true, redirect: true }, dockerMirror: 'https://mirror.example:5000', aptProxy: 'http://10.42.0.1:3142' });
     expect(await cacheSwitches(repoVm())).toEqual({
-      CI_ACTION_CACHE: '1', CI_RELEASE_CACHE: '1', CI_RELEASE_REDIRECT: '1', CI_DOCKER_MIRROR: 'https://mirror.example:5000',
+      CI_ACTION_CACHE: '1', CI_RELEASE_CACHE: '1', CI_RELEASE_REDIRECT: '1', CI_DOCKER_MIRROR: 'https://mirror.example:5000', CI_APT_PROXY: 'http://10.42.0.1:3142',
     });
+    // dockerMirrorAll adds its switch, and only beside a mirror.
+    await caches({ dockerMirror: 'https://mirror.example:5000', dockerMirrorAll: true });
+    expect((await cacheSwitches(repoVm())).CI_DOCKER_MIRROR_ALL).toBe('1');
+    await caches({ dockerMirror: '', dockerMirrorAll: true });
+    expect((await cacheSwitches(repoVm())).CI_DOCKER_MIRROR_ALL).toBeUndefined();
+    await caches({ actions: { on: true }, releases: { on: true, redirect: true }, dockerMirror: 'https://mirror.example:5000', aptProxy: 'http://10.42.0.1:3142' });
+    // The apt proxy for an organization's runner too: it serves public archives only.
+    expect((await cacheSwitches({ ...repoVm(), repoOnly: false })).CI_APT_PROXY).toBe('http://10.42.0.1:3142');
     // redirect needs the release cache itself.
     await caches({ actions: { on: false }, releases: { on: false, redirect: true } });
     expect(await cacheSwitches(repoVm())).toEqual({});
@@ -221,6 +229,10 @@ describe('cacheSwitches: what run-job.sh is sent', () => {
     await expect(setConfig(K.RUNNERS_CACHES, { eslint: { on: true, repos: { 'acme/api': 'safe' } } }, 'caches.int.test')).rejects.toThrow();
     await expect(setConfig(K.RUNNERS_CACHES, { dockerMirror: 'https://m.example/$(id)' }, 'caches.int.test')).rejects.toThrow();
     await expect(setConfig(K.RUNNERS_CACHES, { sticky: { on: true } }, 'caches.int.test')).rejects.toThrow();
+    await expect(setConfig(K.RUNNERS_CACHES, { dockerMirrorAll: 'yes' }, 'caches.int.test')).rejects.toThrow();
+    for (const aptProxy of ['https://10.42.0.1:3142', 'http://10.42.0.1', 'http://10.42.0.1:3142/x', 'http://h:1;id', true]) {
+      await expect(setConfig(K.RUNNERS_CACHES, { aptProxy }, 'caches.int.test')).rejects.toThrow();
+    }
     await loadConfig();
     expect(await cacheSwitches(repoVm())).toEqual({});
   });
