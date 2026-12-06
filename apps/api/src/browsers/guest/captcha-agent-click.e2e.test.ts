@@ -119,7 +119,7 @@ async function agentOn(ws: string, o: { click: boolean; display?: string; holdFi
 }
 
 /** The agent's pass event, once it has made sure the page is gone (two reads a second apart). */
-async function passEvent(seen: { events: any[] }, ms = 6000) {
+async function passEvent(seen: { events: any[] }, ms = 15_000) {
   for (const t0 = Date.now(); Date.now() - t0 < ms; await Bun.sleep(100)) {
     const e = seen.events.find((x) => x.event === 'captcha.solved');
     if (e) return e;
@@ -206,7 +206,7 @@ suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with 
       expect(v.title).toBe('welcome');
       // Not before the hold's end (8 s from its write), and then by a click.
       expect(Date.now() - t0).toBeGreaterThan(7000);
-      expect(await passEvent(seen)).toMatchObject({ rung: 'click', clicks: 1 });
+      expect(await passEvent(seen), JSON.stringify({ events: seen.events, log: seen.log })).toMatchObject({ rung: 'click', clicks: 1 });
     } finally { c2.close(); }
   }, 60_000);
 

@@ -895,13 +895,14 @@ class Agent {
     return !!info && this.challengeFrame.test((info.targetInfo && info.targetInfo.url) || '');
   }
 
-  /** A click's slot within the hour's budget (the browser's, the site's), taken now; false when there is none. */
+  /** A click's slot within the hour's budget (the browser's, the site's), taken now; null when there is none. */
   takeClick(site) {
     const now = Date.now();
     this.clicks = this.clicks.filter((c) => now - c.t < 3_600_000);
-    if (this.clicks.length >= CLICK_HOUR || this.clicks.filter((c) => c.site === site).length >= CLICK_SITE_HOUR) return false;
-    this.clicks.push({ t: now, site });
-    return true;
+    if (this.clicks.length >= CLICK_HOUR || this.clicks.filter((c) => c.site === site).length >= CLICK_SITE_HOUR) return null;
+    const slot = { t: now, site };
+    this.clicks.push(slot);
+    return slot;
   }
 
   /**
@@ -924,11 +925,13 @@ class Agent {
       }
       const box = now - t0 >= CLICK_AFTER_MS && !held(now, this.holdFile) ? await this.challengeBox(sessionId) : null;
       if (!box) { await sleep(1000); continue; }
-      if (!this.takeClick(site)) { this.log(`captcha click on ${hostOf(cap.url)}: the hour's clicks are used up`); return { passed: false, clicks }; }
-      const r = await this.press(sessionId, box).catch((e) => ({ ok: false, why: e.message }));
+      const slot = this.takeClick(site);
+      if (!slot) { this.log(`captcha click on ${hostOf(cap.url)}: the hour's clicks are used up`); return { passed: false, clicks }; }
+      // One press at a time in the whole browser: one pointer, whatever tabs and windows are challenged.
+      const r = await this.oneAtATime(() => this.press(sessionId, box).catch((e) => ({ ok: false, why: e.message })));
       this.log(`captcha click on ${hostOf(cap.url)}: ${r.ok ? `clicked (${r.via})` : `none (${r.why})`}`);
       if (!r.ok) {
-        this.clicks.pop();
+        this.clicks = this.clicks.filter((c) => c !== slot);
         if (r.stop) return { passed: false, clicks };
         await sleep(1000);
         continue;
@@ -936,6 +939,13 @@ class Agent {
       clicks++;
       last = Date.now();
     }
+  }
+
+  /** Runs fn once no other press of this browser is under way. */
+  oneAtATime(fn) {
+    const run = (this.pressing || Promise.resolve()).then(fn, fn);
+    this.pressing = run.then(() => {}, () => {});
+    return run;
   }
 
   /** One click on the checkbox: with the display's own pointer where there is one (headful), else with Chromium's

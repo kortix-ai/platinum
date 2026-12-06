@@ -91,11 +91,12 @@ describe('what holds the click', () => {
     const a = new Agent({ url: 'ws://unused', solve: async () => ({}) });
     let n = 0;
     while (a.takeClick('example.com')) n++;
+    expect(a.takeClick('example.com')).toBeNull();
     expect(n).toBe(CLICK_SITE_HOUR);
     for (let i = 0; n < CLICK_HOUR; i++) { if (a.takeClick(`site${i}.test`)) n++; }
-    expect(a.takeClick('other.test')).toBe(false);
+    expect(a.takeClick('other.test')).toBeNull();
     // An hour later the budget is back.
     a.clicks = a.clicks.map((c: any) => ({ ...c, t: c.t - 3_600_001 }));
-    expect(a.takeClick('example.com')).toBe(true);
+    expect(a.takeClick('example.com')).toMatchObject({ site: 'example.com' });
   });
 });
