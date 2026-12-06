@@ -134,6 +134,19 @@ export function rateRefund(key: string, burst: number): void {
 }
 
 /**
+ * The per-IP spawn bucket's key for one create. An org with its own per-IP limits has its own bucket
+ * (`<ip>@<org>`), as before. A create with no client address (clientIp's 'unknown': a create made
+ * in-process, the browsers service's, a compat layer's, a warm-pool fill, or a request that reached
+ * this process with no address headers) has nothing to key an IP on, so it keys on its org: before,
+ * every org's such creates shared one bucket, `spawn:unknown`, and one org's burst (a browser
+ * benchmark's 50 creates at once) refused every other org's browser creates until it refilled. The org
+ * axis (spawn-org:<org>) still bounds each org as it did.
+ */
+export function spawnIpKey(ip: string, orgId: string, ownBucket: boolean): string {
+  return ownBucket || ip === 'unknown' ? `${ip}@${orgId}` : ip;
+}
+
+/**
  * Spawn admission for endpoints that mint a brand-new billed VM.
  *
  * The ORG bucket is checked FIRST and deliberately so: rateCheck always allows
