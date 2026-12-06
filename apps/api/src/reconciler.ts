@@ -56,6 +56,7 @@ import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
 import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
@@ -3943,6 +3944,20 @@ export async function reapTombstonedOrgs(): Promise<void> {
 const sandboxRegionScope = () =>
   sql`(region IS NULL OR region = '' OR ${regionScope(sql`region`)})`;
 
+// The auto-stop predicate (see enforceIdleStop's comment for the two conditions), over an
+// unqualified sandboxes row. Exported for the persist browsers' idle stop (browsers/persist.ts),
+// which applies it to exactly the sandboxes this sweep leaves out, so an idle box is stopped by
+// one of the two and never by neither.
+export const idleStopEligibleSql = (): SQL => sql`
+       state = 'running'
+     AND deleted_at IS NULL
+     AND auto_stop_minutes > 0
+     AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+     AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+     AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+     AND ${sandboxRegionScope()}
+`;
+
 // Auto-stop. Extracted from cycle() so the exact idle-clock predicates are
 // directly fence-testable — this is where a subtle started_at /
 // last_activity_at interaction (see below) let idle boxes run for weeks.
@@ -3974,15 +3989,9 @@ export async function enforceIdleStop(): Promise<void> {
   //      repeatedly-resumed-but-idle box stops one window after its LAST resume
   //      instead of running forever. COALESCE(started_at, created_at) covers
   //      legacy rows that never recorded a started_at.
-  const stopEligible = sql`
-         state = 'running'
-       AND deleted_at IS NULL
-       AND auto_stop_minutes > 0
-       AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       AND ${sandboxRegionScope()}
-  `;
+  // A live persist browser's sandbox saves into its profile before it stops: browsers/persist.ts
+  // stops it, with this predicate, after the save. Everything else stops here.
+  const stopEligible = sql`${idleStopEligibleSql()} AND NOT ${persistBrowserSandboxSql(sql`${sandboxes}.id`)}`;
   const stopRows = await db.execute(sql`
     SELECT id, host_id FROM ${sandboxes} WHERE ${stopEligible}
   `);

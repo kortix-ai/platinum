@@ -1003,10 +1003,10 @@ export function trackedProxySocketCount(sbxId?: string): number {
   return n;
 }
 
-function closeForGrant(ws: ProxySocket, reason: string): void {
+function closeForGrant(ws: ProxySocket, reason: string, code = 1008): void {
   untrackProxySocket(ws);
-  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.previewPort}: closing an open preview socket 1008: ${reason}`);
-  try { ws.close(1008, reason); } catch {}
+  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.previewPort}: closing an open preview socket ${code}: ${reason}`);
+  try { ws.close(code, reason); } catch {}
 }
 
 function trackProxySocket(ws: ProxySocket): void {
@@ -1015,6 +1015,10 @@ function trackProxySocket(ws: ProxySocket): void {
   let set = liveProxySockets.get(d.sbxId);
   if (!set) liveProxySockets.set(d.sbxId, set = new Set());
   set.add(ws);
+  // Its route was read before a stop closed this port's sockets (closePreviewSockets):
+  // closed as those were, once this open has attached its edge leg.
+  const fence = stopFenceFor(d);
+  if (fence) { queueMicrotask(() => { if (liveProxySockets.get(d.sbxId)?.has(ws)) closeForGrant(ws, fence.reason, fence.code); }); return; }
   // Forgotten between this socket's route read and its open (the edge leg is
   // dialled in between): judge it now, or it would miss that write.
   if (d.judgedSeq !== undefined && forgottenSince(routeShortId(d.sbxId), d.judgedSeq)) rejudgeProxySockets(d.sbxId);
@@ -1068,6 +1072,53 @@ function rejudgeProxySockets(sbxId: string): void {
   }).catch((e: any) => console.warn(`[sbx-proxy-ws] ${sbxId}: re-judging open sockets failed: ${e?.message ?? e}`));
   rejudging.set(sbxId, run);
   void run.finally(() => { if (rejudging.get(sbxId) === run) rejudging.delete(sbxId); });
+}
+
+/**
+ * The stop fences closePreviewSockets left: a socket on `port` whose route was
+ * read before `seq` (routeReadSeq) is closed when it opens, as an open one was.
+ * A route read never takes longer than STOP_FENCE_MS, so an older fence fences
+ * nothing and is dropped.
+ */
+const stopFences = new Map<string, { port: number; seq: number; code: number; reason: string; at: number }>();
+const STOP_FENCE_MS = 60_000;
+
+function stopFenceFor(d: SandboxProxyWSData, now = Date.now()): { code: number; reason: string } | null {
+  const f = stopFences.get(d.sbxId);
+  if (!f) return null;
+  if (now - f.at > STOP_FENCE_MS) { stopFences.delete(d.sbxId); return null; }
+  return d.previewPort === f.port && d.judgedSeq !== undefined && d.judgedSeq < f.seq ? f : null;
+}
+
+/**
+ * Close this process's preview sockets on one port of a sandbox, whatever their
+ * grant: a stopping browser's CDP sockets (browsers/cdpClose.ts). Its guest
+ * freezes under the stop, and a socket into it only hangs. The grant is
+ * untouched, so the URL that opened one opens a new connection (and wakes the
+ * sandbox). How many were open.
+ *
+ * A socket still in its handshake is not open yet: its route was read before
+ * the stop, and it opens after this (the edge leg is dialled in between). So
+ * this also fences the port: such a socket is closed the same way when it opens
+ * (trackProxySocket). A route read already running answers its own waiters
+ * only, and the forget moves the sequence on, so an upgrade from here on reads
+ * the stop and is never fenced: it is a client connecting to the browser again.
+ */
+export function closePreviewSockets(sbxId: string, port: number, code: number, reason: string): number {
+  forgetPreviewRoute(sbxId);
+  routeQueries.delete(routeShortId(sbxId));
+  const now = Date.now();
+  if (stopFences.size >= ROUTE_CACHE_MAX_ENTRIES) {
+    for (const [id, f] of stopFences) if (now - f.at > STOP_FENCE_MS) stopFences.delete(id);
+  }
+  stopFences.set(sbxId, { port, seq: routeReadSeq(), code, reason, at: now });
+  const sockets = liveProxySockets.get(sbxId);
+  if (!sockets) return 0;
+  let n = 0;
+  for (const ws of [...sockets]) {
+    if (ws.data.previewPort === port) { closeForGrant(ws, reason, code); n++; }
+  }
+  return n;
 }
 
 /** A token was revoked (POST /:id/expose/revoke): close this process's open sockets that presented it. */

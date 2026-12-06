@@ -70,6 +70,7 @@ type Deleter = (auth: AuthCtx, sandboxId: string, observed: string) => Promise<{
 /** DELETE /v1/sandboxes/:id in-process (compat/core/dispatch.ts), admitted only while expires_at is still `observed`. Loaded lazily: the dispatcher mounts the whole sandbox route. */
 const routeDelete: Deleter = async (auth, id, observed) => {
   const { internalRequest } = await import('./compat/core/dispatch');
+  // DESTROY(sandbox-ttl-expiry): the lifetime its owner set at create (ttl_seconds), admitted only while expires_at is still `observed`.
   return internalRequest<any>(auth, 'DELETE', `/${id}`, undefined, undefined, undefined, { deleteIfExpiresAt: observed });
 };
 /** Test seam: the delete the sweep sends. */

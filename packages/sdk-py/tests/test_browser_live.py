@@ -50,3 +50,23 @@ def test_async_live_links_and_handoff():
             await dn.browsers.handoff.complete("brw_1", result="failed", note="no code")
     asyncio.run(go())
     assert seen == EXPECTED
+
+
+def test_live_link_limited_to_origins_sync_and_async():
+    seen = []
+    want = [
+        ("POST", "/v1/browsers/brw_1/live-url", {"mode": "drive", "allowed_origins": ["https://www.linkedin.com"], "allow_subdomains": True}),
+        ("POST", "/v1/browsers/brw_1/live-url", {"mode": "control", "allowed_origins": ["https://accounts.example.com"]}),
+    ]
+    dn = Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_handler(seen)))
+    dn.browsers.live_url("brw_1", mode="drive", allowed_origins=["https://www.linkedin.com"], allow_subdomains=True)
+    dn.browsers.live_url("brw_1", mode="control", allowed_origins=["https://accounts.example.com"])
+    assert seen == want
+    seen.clear()
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_handler(seen))) as adn:
+            await adn.browsers.live_url("brw_1", mode="drive", allowed_origins=["https://www.linkedin.com"], allow_subdomains=True)
+            await adn.browsers.live_url("brw_1", mode="control", allowed_origins=["https://accounts.example.com"])
+    asyncio.run(go())
+    assert seen == want

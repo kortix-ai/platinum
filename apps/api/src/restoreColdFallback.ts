@@ -34,10 +34,23 @@ export const RESTORE_FALLBACK_MARK = '[restore_clone → cold-boot fallback]';
 // was launched, each followed by stopVM — which kills CH and removes the jail,
 // so a cold create for the same id starts from nothing. All of them happen
 // before the sandbox is reported running: no user code has seen this guest.
-// Failures without that teardown (missing snapshot meta, clone, IP pool, policy
-// parse, CH failing to spawn) are left alone: they can leave a jail behind for
-// the cold create to trip over, and most are deterministic.
+// Failures without that teardown (clone, IP pool, policy parse, CH failing to
+// spawn) are left alone: they can leave a jail behind for the cold create to trip
+// over, and most are deterministic. The one exception is below.
 const FALLBACK_FAILURES = [
+  // The snapshot template is gone from the host under this restore: dropped for a
+  // re-bake (seedBaker.ts invalidateStatefulSnapshot, pageCacheRebakeStep) or
+  // replaced by one (snapshotTemplate empties the dir first). Not deterministic,
+  // and a cold boot does not need the snapshot. Each fails before restoreClone
+  // makes a jail, or removes the jail it made (the reflink), so the cold create
+  // starts from nothing. Only these exact messages, and only for a path under
+  // snapshot-templates/ (a stop snapshot's clone, memclone.go, is not covered).
+  //  - host-agent restoreClone: meta.json, then every file the restore opens, checked before the jail;
+  /^snapshot-template [\w.-]+ missing (?:meta|config\.json|state\.json|memory-ranges|rootfs-template\.ext4): (?:open|stat) \S*\/snapshot-templates\/[\w.-]+\/(?:meta\.json|config\.json|state\.json|memory-ranges|rootfs-template\.ext4): no such file or directory$/,
+  //  - restoreCloneFrom's config read, if the dir went between that check and it;
+  /^read snap config: open \S*\/snapshot-templates\/[\w.-]+\/config\.json: no such file or directory$/,
+  //  - cloneForkRootfs, if the rootfs went between the check and the reflink.
+  /^fork reflink rootfs: reflink unavailable for \S*\/snapshot-templates\/[\w.-]+\/rootfs-template\.ext4 \(exit status 1: cp: cannot stat ['‘]\S*\/snapshot-templates\/[\w.-]+\/rootfs-template\.ext4['’]: No such file or directory\)/,
   /guest unreachable post-restore/i,
   /reconfigure_net/i,
   /restoreClone IP verify/i,

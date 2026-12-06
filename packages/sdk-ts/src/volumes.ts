@@ -1587,16 +1587,32 @@ export class VolumeListing implements AsyncIterable<Volume>, PromiseLike<VolumeP
   }
 }
 
+/** The `type` and `sync_mode` of a create or open body, each only when given. */
+function typeBody(opts?: { type?: VolumeType; syncMode?: SyncMode }): Record<string, string> {
+  return { ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}) };
+}
+
 export class Volumes {
   constructor(private readonly client: Platinum) {}
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for your organization, `syncMode` is ignored: a new volume is `drive`, and an existing one opens in the mode it has. */
-  async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
+  /**
+   * The volume called `name`, created if it does not exist.
+   *
+   * A new volume is `sharedfs` unless `type` is `block` or `syncMode` is `git` (`drive` alone does not ask
+   * for block here); with no `type` and no host serving shared volumes it is `block`. `type: 'sharedfs'`
+   * where no host serves them is a 503 `sharedfs_unavailable`, and with `syncMode: 'git'` a 400.
+   *
+   * An existing volume opens as it is: `type` is ignored, so a volume of the other type comes back without
+   * an error (check `volume.type`). With `syncMode`, an existing volume in the other mode is a 409
+   * `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for
+   * your organization, `syncMode` is ignored.
+   */
+  async open(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
-    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, opts?.syncMode ? { sync_mode: opts.syncMode } : {}));
+    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, typeBody(opts)));
   }
 
   /**
@@ -1610,7 +1626,7 @@ export class Volumes {
   async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput }): Promise<Volume> {
     volumeSegment(name);
     return this.wrap(await this.client.request('POST', '/v1/volumes', {
-      name, ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
+      name, ...typeBody(opts), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
     }));
   }
 

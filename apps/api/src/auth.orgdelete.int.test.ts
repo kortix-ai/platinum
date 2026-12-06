@@ -122,6 +122,8 @@ afterAll(async () => {
   server?.stop(true);
   if (DB_READY) {
     await pg`DELETE FROM audit_events WHERE org_id IN (${orgWithBilling}, ${orgNoBilling}, ${orgForeign})`;
+    await pg`DELETE FROM browser_credentials WHERE org_id IN (${orgWithBilling}, ${orgNoBilling}, ${orgForeign})`;
+    await pg`DELETE FROM browsers WHERE org_id IN (${orgWithBilling}, ${orgNoBilling}, ${orgForeign})`;
     for (const org of [orgWithBilling, orgNoBilling, orgForeign]) {
       if (org) await cleanupOrg(pg, org);
     }
@@ -178,6 +180,13 @@ describe('POST /organization/delete soft-deletes instead of hard-deleting', () =
   });
 
   dbTest('deleting the org with NO billing rows behaves the same way — deterministic regardless of billing history', async () => {
+    // Its browser credentials (sealed logins to other sites) are erased with it and detached from
+    // its browsers; another org's are untouched.
+    const sealed = pg.json({ v: 2, n: 'bm9uY2U=', c: 'Y2lwaGVy' });
+    await pg`INSERT INTO browser_credentials (id, org_id, name, origins, secret_enc)
+             VALUES (${`bcr_del_${orgNoBilling}`.slice(0, 40)}, ${orgNoBilling}, 'shop', ${pg.json(['https://shop.example.com'])}, ${sealed}),
+                    (${`bcr_keep_${orgForeign}`.slice(0, 40)}, ${orgForeign}, 'shop', ${pg.json(['https://shop.example.com'])}, ${sealed})`;
+    await pg`INSERT INTO browsers (id, org_id, credential_ids) VALUES (${`brw_del_${orgNoBilling}`.slice(0, 40)}, ${orgNoBilling}, ${pg.json([`bcr_del_${orgNoBilling}`.slice(0, 40)])})`;
     const res = await request('/organization/delete', {
       method: 'POST',
       headers: { cookie },
@@ -193,6 +202,10 @@ describe('POST /organization/delete soft-deletes instead of hard-deleting', () =
     const [org] = await pg`SELECT id FROM bauth_organization WHERE id = ${orgNoBilling}`;
     expect(org).toBeTruthy();               // still not hard-deleted, even with zero financial rows
     expect(await isLive(orgNoBilling)).toBe(false);
+    const creds = await pg`SELECT org_id FROM browser_credentials WHERE org_id IN (${orgNoBilling}, ${orgForeign})` as any[];
+    expect(creds.map((r) => r.org_id)).toEqual([orgForeign]);
+    const [b] = await pg`SELECT credential_ids FROM browsers WHERE org_id = ${orgNoBilling}` as any[];
+    expect(b.credential_ids).toBeNull();
   });
 
   dbTest('calling delete again on an already-archived org is idempotent — one tombstone row, still a clean 200', async () => {

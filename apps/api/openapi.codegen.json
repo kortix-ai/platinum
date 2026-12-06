@@ -359,8 +359,33 @@
             "type": "string",
             "description": "wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error."
           },
+          "screen_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization."
+          },
           "expires_at": {
             "type": "string"
+          },
+          "allowed_origins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only on a link limited to origins: the origins as you named them, each written as its origin."
+          },
+          "allow_subdomains": {
+            "type": "boolean",
+            "description": "Only on a link limited to origins: whether each origin's site and its subdomains are allowed."
+          },
+          "origin_rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it)."
           }
         },
         "required": [
@@ -368,6 +393,7 @@
           "mode",
           "url",
           "cdp_url",
+          "screen_url",
           "expires_at"
         ]
       },
@@ -509,6 +535,102 @@
             "type": "boolean",
             "description": "Whether the browser signs its requests (Web Bot Auth)."
           },
+          "profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The saved profile the browser was created from; null without one. load-profile does not change it."
+          },
+          "persist": {
+            "type": "boolean",
+            "description": "Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted."
+          },
+          "last_persist_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the last save at a stop succeeded; null before the first."
+          },
+          "last_persist_error": {
+            "description": "Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "at": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message",
+                  "at"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "captcha": {
+            "$ref": "#/components/schemas/BrowserCaptcha"
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "\"auto\" for a browser created with mode auto (docs/browsers-auto.md), else null."
+          },
+          "auto": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "mode \"auto\" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made.",
+            "properties": {
+              "egress": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "residential",
+                  "fixed"
+                ]
+              },
+              "country": {
+                "type": "string"
+              },
+              "direct": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "changes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "solve_captchas": {
+            "type": "boolean",
+            "description": "Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes."
+          },
+          "credential_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value."
+          },
           "last_error": {
             "type": [
               "string",
@@ -549,6 +671,36 @@
             },
             "maxProperties": 50,
             "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none."
+          },
+          "record": {
+            "type": "boolean",
+            "description": "Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings."
+          },
+          "viewport": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.",
+            "properties": {
+              "width": {
+                "type": "integer"
+              },
+              "height": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "width",
+              "height"
+            ]
+          },
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserAttachedExtension"
+            },
+            "description": "The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none."
           }
         },
         "required": [
@@ -560,11 +712,341 @@
           "region",
           "idle_timeout_minutes",
           "web_bot_auth",
+          "solve_captchas",
           "last_error",
           "created_at",
           "updated_at",
           "started_in_ms",
-          "metadata"
+          "metadata",
+          "record",
+          "viewport"
+        ]
+      },
+      "BrowserRecording": {
+        "type": "object",
+        "description": "One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block \"all\" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "brec_<ulid>"
+          },
+          "browser_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "recording",
+              "ready"
+            ],
+            "description": "recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "When its first frame was taken."
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When its last frame was taken; null while recording."
+          },
+          "end_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "paused",
+              "deleted",
+              "handoff",
+              "limit",
+              "error",
+              null
+            ],
+            "description": "Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block \"all\" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The MP4's size."
+          },
+          "width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The video's width in pixels: the tab's, scaled down to fit 1280x800."
+          },
+          "height": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "video/mp4"
+            ]
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it is erased (its retention after it ended). null while recording."
+          }
+        },
+        "required": [
+          "id",
+          "browser_id",
+          "status",
+          "started_at",
+          "ended_at",
+          "end_reason",
+          "duration_ms",
+          "size_bytes",
+          "width",
+          "height",
+          "content_type",
+          "expires_at"
+        ]
+      },
+      "BrowserAttachedExtension": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bex_… in your extension store."
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "chrome_id": {
+            "type": "string",
+            "description": "The ID Chromium gives it: chrome-extension://<chrome_id>/."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "chrome_id"
+        ]
+      },
+      "BrowserExtension": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bex_<ulid>."
+          },
+          "name": {
+            "type": "string",
+            "description": "The upload's `name`, else the manifest's (localized from its default locale)."
+          },
+          "version": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chrome_id": {
+            "type": "string",
+            "description": "The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser."
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "API permissions it asks for, optional ones included."
+          },
+          "host_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns it asks for, optional ones and content script matches included."
+          },
+          "allowed_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The dangerous permissions the upload allowed by name (allow_permissions)."
+          },
+          "restricted_blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why a browser with cdp_access \"restricted\" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without \"world\": \"MAIN\"). Computed from today's rules on every read and create. Empty: any browser takes it."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "description": "The upload's size."
+          },
+          "unpacked_bytes": {
+            "type": "integer"
+          },
+          "files": {
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 of the upload, hex."
+          },
+          "created_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "description",
+          "chrome_id",
+          "permissions",
+          "host_permissions",
+          "allowed_permissions",
+          "restricted_blockers",
+          "size_bytes",
+          "unpacked_bytes",
+          "files",
+          "sha256",
+          "created_at"
+        ]
+      },
+      "BrowserCaptcha": {
+        "type": "object",
+        "description": "CAPTCHA solving (docs/browsers-captcha.md): \"off\", or the mode and the caps in force for this browser.",
+        "properties": {
+          "solve": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "manual",
+              "off"
+            ],
+            "description": "auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve."
+          },
+          "max_solves": {
+            "type": "integer",
+            "description": "The most solves this browser may ask for in its life (the create's, or the platform default when lower)."
+          },
+          "max_spend_usd": {
+            "type": "number",
+            "description": "The most this browser may spend on solves, USD."
+          },
+          "share_custom_proxy": {
+            "type": "boolean",
+            "description": "Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs."
+          }
+        },
+        "required": [
+          "solve"
+        ]
+      },
+      "BrowserCaptchaSolve": {
+        "type": "object",
+        "description": "One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "cap_<ulid>"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "recaptcha_v2",
+              "recaptcha_v3",
+              "turnstile",
+              "cloudflare_challenge",
+              "aws_waf",
+              "geetest"
+            ]
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page's host (never its path)."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "manual"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "passed",
+              "solved",
+              "failed"
+            ]
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "waited",
+              "solver"
+            ]
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ..."
+          },
+          "via_exit": {
+            "type": "boolean",
+            "description": "Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver)."
+          },
+          "price_usd": {
+            "type": "number",
+            "description": "What this solve cost; 0 unless solved."
+          },
+          "latency_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "settled_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "status",
+          "price_usd",
+          "created_at"
         ]
       },
       "BrowserProxyView": {
@@ -593,7 +1075,7 @@
               "string",
               "null"
             ],
-            "description": "The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer."
+            "description": "The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer."
           },
           "country": {
             "type": [
@@ -615,6 +1097,70 @@
               "null"
             ],
             "description": "BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language)."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA."
+          },
+          "city": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Managed proxy with targeting only: the city asked for."
+          },
+          "asn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Managed proxy with targeting only: the autonomous system number asked for."
+          },
+          "network": {
+            "type": "string",
+            "enum": [
+              "residential",
+              "mobile"
+            ],
+            "description": "Managed proxy with targeting only: the exit pool."
+          },
+          "exit_city": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say."
+          },
+          "strict_target": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create."
+          },
+          "exit_region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Managed proxy with targeting only: the region (state) the lookup placed the exit in."
+          },
+          "exit_asn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Managed proxy with targeting only: the autonomous system number of the exit's network, as the lookup named it; null when it did not say."
+          },
+          "exit_in_target": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target)."
           }
         },
         "required": [
@@ -679,7 +1225,43 @@
               "country": {
                 "type": "string",
                 "pattern": "^[A-Za-z]{2}$",
-                "description": "Exit country, e.g. US. Omitted: any."
+                "description": "Exit country, e.g. US. Omitted: any (or the state's country)."
+              },
+              "state": {
+                "type": "string",
+                "maxLength": 16,
+                "description": "ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU)."
+              },
+              "city": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "City name as commonly spelled in English, e.g. \"New York\". Needs a country or a state. The fingerprint follows the exit the lookup finds."
+              },
+              "asn": {
+                "oneOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4294967295
+                  },
+                  {
+                    "type": "string",
+                    "maxLength": 16
+                  }
+                ],
+                "description": "Autonomous system number of the exit's network, e.g. 7922 or \"AS7922\"."
+              },
+              "network": {
+                "type": "string",
+                "enum": [
+                  "residential",
+                  "mobile"
+                ],
+                "description": "Exit pool: residential (the default) or mobile (exits on mobile carriers)."
+              },
+              "strict_target": {
+                "type": "boolean",
+                "description": "true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city."
               }
             },
             "required": [
@@ -687,7 +1269,7 @@
             ]
           }
         ],
-        "description": "A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null."
+        "description": "A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network \"mobile\" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target."
       },
       "BrowserCdpUrl": {
         "type": "object",
@@ -741,7 +1323,7 @@
       },
       "BrowserProfile": {
         "type": "object",
-        "description": "A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.",
+        "description": "A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values.",
         "properties": {
           "id": {
             "type": "string",
@@ -749,6 +1331,29 @@
           },
           "name": {
             "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "state",
+              "full"
+            ],
+            "description": "state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it."
+          },
+          "archive": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserProfileArchive"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A full profile's current version; null for a state profile or before the first save."
+          },
+          "chromium_restarted": {
+            "type": "boolean",
+            "description": "Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped."
           },
           "cookie_count": {
             "type": "integer"
@@ -790,19 +1395,345 @@
             },
             "maxProperties": 50,
             "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given."
+          },
+          "external_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it."
+          },
+          "exclusive_browser_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back."
+          },
+          "created": {
+            "type": "boolean",
+            "description": "Only on a create that named an external_id: true when this create made the profile, false when it already existed."
+          },
+          "fingerprint": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BrowserProfileMachine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux."
           }
         },
         "required": [
           "id",
           "name",
+          "format",
           "cookie_count",
           "origins",
           "state_bytes",
+          "archive",
           "saved_at",
           "created_at",
           "updated_at",
           "exportable",
-          "metadata"
+          "metadata",
+          "fingerprint",
+          "external_id",
+          "exclusive_browser_id"
+        ]
+      },
+      "BrowserProfileCostBreakdown": {
+        "type": "object",
+        "description": "The network part of the estimate, in US dollars at the list per-GiB prices.",
+        "properties": {
+          "egress": {
+            "type": "number"
+          },
+          "residential": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "egress",
+          "residential"
+        ]
+      },
+      "BrowserProfileUsage": {
+        "type": "object",
+        "description": "What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it.",
+        "properties": {
+          "profile_id": {
+            "type": "string"
+          },
+          "estimate": {
+            "type": "boolean",
+            "description": "Always true: these numbers are an estimate, not the bill."
+          },
+          "browsers": {
+            "type": "integer",
+            "description": "This region's browsers started from the profile, deleted ones included."
+          },
+          "egress_bytes": {
+            "type": "integer",
+            "description": "Bytes those browsers sent out, the residential proxy's included."
+          },
+          "residential_bytes": {
+            "type": "integer",
+            "description": "Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress."
+          },
+          "estimated_cost_usd": {
+            "type": "number",
+            "description": "The sum of breakdown_usd."
+          },
+          "breakdown_usd": {
+            "$ref": "#/components/schemas/BrowserProfileCostBreakdown"
+          }
+        },
+        "required": [
+          "profile_id",
+          "estimate",
+          "browsers",
+          "egress_bytes",
+          "residential_bytes",
+          "estimated_cost_usd",
+          "breakdown_usd"
+        ]
+      },
+      "BrowserProfileArchive": {
+        "type": "object",
+        "description": "One kept version of a full profile.",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "bytes": {
+            "type": "integer",
+            "description": "The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it."
+          },
+          "unpacked_bytes": {
+            "type": "integer",
+            "description": "The tar stream it decompresses to."
+          },
+          "files": {
+            "type": "integer"
+          },
+          "chromium_version": {
+            "type": "string",
+            "description": "The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer)."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Of the tar.zst."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "capture",
+              "upload"
+            ]
+          },
+          "browser_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The browser a capture came from."
+          },
+          "saved_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "version",
+          "bytes",
+          "unpacked_bytes",
+          "files",
+          "chromium_version",
+          "sha256",
+          "source",
+          "browser_id",
+          "saved_at"
+        ]
+      },
+      "BrowserFile": {
+        "type": "object",
+        "description": "One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "size": {
+            "type": "integer",
+            "description": "Bytes."
+          },
+          "mime": {
+            "type": "string",
+            "description": "The type the name's extension says; application/octet-stream when none."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Of the bytes, hex."
+          }
+        },
+        "required": [
+          "name",
+          "size",
+          "mime",
+          "created_at",
+          "sha256"
+        ]
+      },
+      "BrowserUpload": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BrowserFile"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input."
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        ]
+      },
+      "BrowserDownloads": {
+        "type": "object",
+        "description": "What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.",
+        "properties": {
+          "downloads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserFile"
+            }
+          },
+          "running": {
+            "type": "array",
+            "description": "Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "received_bytes": {
+                  "type": "integer"
+                },
+                "total_bytes": {
+                  "type": "integer",
+                  "description": "0 when the site gave no length."
+                },
+                "started_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "name",
+                "received_bytes",
+                "total_bytes",
+                "started_at"
+              ]
+            }
+          },
+          "total_bytes": {
+            "type": "integer"
+          },
+          "max_file_bytes": {
+            "type": "integer",
+            "description": "A download over it is cancelled and not kept."
+          },
+          "max_total_bytes": {
+            "type": "integer",
+            "description": "A download that would take the total over it, running ones counted, is cancelled and not kept."
+          },
+          "max_files": {
+            "type": "integer",
+            "description": "Files kept in all; one more is cancelled and not kept."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "More than 1000 files: the newest 1000 are listed."
+          }
+        },
+        "required": [
+          "downloads",
+          "running",
+          "total_bytes",
+          "max_file_bytes",
+          "max_total_bytes",
+          "max_files",
+          "truncated"
+        ]
+      },
+      "BrowserUploads": {
+        "type": "object",
+        "description": "The files put into the browser for its pages to upload, newest first.",
+        "properties": {
+          "uploads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserUpload"
+            }
+          },
+          "total_bytes": {
+            "type": "integer"
+          },
+          "max_file_bytes": {
+            "type": "integer"
+          },
+          "max_total_bytes": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "uploads",
+          "total_bytes",
+          "max_file_bytes",
+          "max_total_bytes",
+          "truncated"
+        ]
+      },
+      "BrowserPlatform": {
+        "type": "string",
+        "enum": [
+          "linux",
+          "windows",
+          "mac"
+        ],
+        "description": "The operating system a browser's fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it."
+      },
+      "BrowserProfileMachine": {
+        "type": "object",
+        "description": "The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile.",
+        "properties": {
+          "platform": {
+            "$ref": "#/components/schemas/BrowserPlatform"
+          }
+        },
+        "required": [
+          "platform"
         ]
       },
       "BrowserStorageState": {
@@ -1005,6 +1936,187 @@
           "replaced_by",
           "retires_at",
           "created_at"
+        ]
+      },
+      "BrowserCredential": {
+        "type": "object",
+        "description": "A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser's own login step, in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. Enabled per organization: without the grant every route answers 404 credentials_not_enabled.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bcr_<ulid>"
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique in the organization; credentials are named by it or by id."
+          },
+          "origins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted."
+          },
+          "login_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where a login starts when the call names no url; on one of the origins."
+          },
+          "has_totp": {
+            "type": "boolean",
+            "description": "Whether it holds a TOTP secret, so a login answers a code step by itself."
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last login's status (BrowserLogin.status), or error:<code>."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "origins",
+          "login_url",
+          "has_totp",
+          "last_used_at",
+          "last_outcome",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      "BrowserCredentialTotp": {
+        "description": "A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login.",
+        "oneOf": [
+          {
+            "type": "string",
+            "maxLength": 2048
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "secret": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "digits": {
+                "type": "integer",
+                "default": 6
+              },
+              "period": {
+                "type": "integer",
+                "default": 30
+              },
+              "algorithm": {
+                "type": "string",
+                "enum": [
+                  "SHA1",
+                  "SHA256",
+                  "SHA512"
+                ],
+                "default": "SHA1"
+              }
+            },
+            "required": [
+              "secret"
+            ]
+          }
+        ]
+      },
+      "BrowserLoginStatus": {
+        "type": "string",
+        "enum": [
+          "logged_in",
+          "no_login_form",
+          "login_failed",
+          "needs_code",
+          "other_origin",
+          "insecure",
+          "unexpected_form",
+          "cross_origin_form"
+        ],
+        "description": "logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. cross_origin_form: the form would post to another origin or into another window; nothing was typed into it."
+      },
+      "BrowserLogin": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/BrowserLoginStatus"
+          },
+          "credential_id": {
+            "type": "string"
+          },
+          "credential": {
+            "type": "string",
+            "description": "The credential's name."
+          },
+          "origin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The origin the login tab ended on."
+          },
+          "typed": {
+            "type": "object",
+            "description": "What was typed (never the values).",
+            "properties": {
+              "username": {
+                "type": "boolean"
+              },
+              "password": {
+                "type": "boolean"
+              },
+              "totp": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "username",
+              "password",
+              "totp"
+            ]
+          },
+          "steps": {
+            "type": "integer",
+            "description": "Forms submitted (a username page, a password page and a code page are three)."
+          },
+          "cookies": {
+            "type": "integer",
+            "description": "Cookies copied into the browser's own context on logged_in."
+          },
+          "duration_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "credential_id",
+          "credential",
+          "origin",
+          "typed",
+          "steps",
+          "cookies",
+          "duration_ms"
         ]
       },
       "InferenceModel": {
@@ -1485,6 +2597,108 @@
           "error"
         ]
       },
+      "BrowserEventType": {
+        "type": "string",
+        "enum": [
+          "browser.created",
+          "browser.ready",
+          "browser.failed",
+          "browser.paused",
+          "browser.resumed",
+          "browser.deleted"
+        ],
+        "description": "Also the webhook event name (x-pt-event)."
+      },
+      "BrowserEvent": {
+        "type": "object",
+        "description": "One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bev_… The same id in the list and in the webhook delivery: dedupe on it."
+          },
+          "type": {
+            "$ref": "#/components/schemas/BrowserEventType"
+          },
+          "browser_id": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "description": "The browser status when the event was recorded (a Browser `status` value)."
+          },
+          "sandbox_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list."
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the browser failed. browser.failed only."
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "browser_id",
+          "org_id",
+          "status",
+          "sandbox_id",
+          "region",
+          "seq",
+          "occurred_at"
+        ]
+      },
+      "BrowserEventPage": {
+        "type": "object",
+        "description": "Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored.",
+        "properties": {
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserEvent"
+            }
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retention_days": {
+            "type": "integer",
+            "description": "Events older than this are not returned."
+          }
+        },
+        "required": [
+          "rows",
+          "has_more",
+          "next_cursor",
+          "retention_days"
+        ]
+      },
       "StoredResourceKind": {
         "type": "string",
         "enum": [
@@ -1640,6 +2854,40 @@
               }
             ],
             "description": "Set on `volume.storage` events; null on the others."
+          },
+          "browser": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "profile_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The saved profile (bpf_…) the browser started from; null when none."
+                  }
+                },
+                "required": [
+                  "id",
+                  "metadata",
+                  "profile_id"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox."
           }
         },
         "required": [
@@ -5097,6 +6345,10 @@
           },
           "breakdown_usd": {
             "$ref": "#/components/schemas/BrowserCostBreakdown"
+          },
+          "final": {
+            "type": "boolean",
+            "description": "Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true."
           }
         },
         "required": [
@@ -5141,7 +6393,7 @@
       },
       "BrowserLimits": {
         "type": "object",
-        "description": "GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.",
+        "description": "GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, and how many more a create would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.",
         "properties": {
           "running": {
             "type": "integer",
@@ -5149,11 +6401,11 @@
           },
           "max_running": {
             "type": "integer",
-            "description": "Browsers the pool fits with nothing else running."
+            "description": "Browsers the pool fits with nothing else running: the organization's ceiling, not a promise that the region has room for them."
           },
           "available": {
             "type": "integer",
-            "description": "Browsers that fit now, beside everything the organization runs (its sandboxes included)."
+            "description": "Browsers a create would place now: what the pool has room for beside everything the organization runs (its sandboxes included), and no more than the region's machines can take, each browser whole on one machine. 0 while no machine has room for one browser, however much room the pool or the region has in total."
           },
           "browser_size": {
             "$ref": "#/components/schemas/BrowserSize"
@@ -5164,6 +6416,14 @@
           "default_idle_timeout_minutes": {
             "type": "integer",
             "description": "The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never."
+          },
+          "default_platform": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BrowserPlatform"
+              }
+            ],
+            "description": "The platform a new browser's fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none."
           },
           "max_duration_minutes_max": {
             "type": "integer",
@@ -5180,6 +6440,7 @@
           "browser_size",
           "pool",
           "default_idle_timeout_minutes",
+          "default_platform",
           "max_duration_minutes_max",
           "prices"
         ]
@@ -5265,6 +6526,258 @@
     }
   },
   "paths": {
+    "/v1/browsers/credentials/{id}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersCredentialsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersCredentialsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserCredential"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1BrowsersCredentialsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Give at least one field. Resets the stop after refused logins.",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "origins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 10
+                  },
+                  "login_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "null removes it."
+                  },
+                  "username": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "totp_secret": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/BrowserCredentialTotp"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "null removes it."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserCredential"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/extensions/{id}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersExtensionsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersExtensionsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserExtension"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/profiles/{id}": {
       "delete": {
         "operationId": "deleteV1BrowsersProfilesId",
@@ -5379,12 +6892,57 @@
                     },
                     "maxProperties": 50,
                     "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Replaces the profile's metadata whole."
+                  },
+                  "external_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_.:@=+-]+$",
+                    "description": "Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile's `profile_id`. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
                   }
                 }
               }
             }
           }
         },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/profiles/{id}/lease": {
+      "delete": {
+        "operationId": "deleteV1BrowsersProfilesIdLease",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "security": [
           {
             "bearerAuth": []
@@ -5596,6 +7154,169 @@
         }
       }
     },
+    "/v1/browsers/{id}/credentials/{credential}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersIdCredentialsCredential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "credential",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "credential_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "credential_ids"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/downloads/{name}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersIdDownloadsName",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "deleted: the file is gone. cancelled: no file had that name, and this many running downloads of that name were cancelled.",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "cancelled": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersIdDownloadsName",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The file, whole, as an attachment (Content-Type from its name)."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/{id}/live-url/{link}": {
       "delete": {
         "operationId": "deleteV1BrowsersIdLiveurlLink",
@@ -5643,6 +7364,189 @@
                   "required": [
                     "id",
                     "revoked"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/recordings/{rid}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersIdRecordingsRid",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersIdRecordingsRid",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/BrowserRecording"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored."
+                        },
+                        "url_expires_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "url",
+                        "url_expires_at"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/uploads/{name}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersIdUploadsName",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "deleted"
                   ]
                 }
               }
@@ -7636,6 +9540,15 @@
             }
           },
           {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -7904,7 +9817,24 @@
                   },
                   "profile_id": {
                     "type": "string",
-                    "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned."
+                    "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (persist or exclusive) answers 409 profile_in_use with that browser's `browser_id`."
+                  },
+                  "persist": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile's format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. The browser holds the profile until it is deleted (the profile reads it as exclusive_browser_id): any other create from the profile, or another browser's save-profile into it, answers 409 profile_in_use with the holder's browser_id."
+                  },
+                  "extensions": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access \"restricted\" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world (\"world\": \"MAIN\"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one."
+                  },
+                  "exclusive": {
+                    "type": "boolean",
+                    "description": "true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. persist: true holds the profile the same way, without the grant."
                   },
                   "cdp_access": {
                     "type": "string",
@@ -7913,7 +9843,7 @@
                       "restricted"
                     ],
                     "default": "full",
-                    "description": "restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated."
+                    "description": "restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated."
                   },
                   "console_events": {
                     "type": "boolean",
@@ -7937,7 +9867,7 @@
                             "type": "string",
                             "minLength": 2,
                             "maxLength": 2,
-                            "description": "ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US."
+                            "description": "ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit's timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser's region reaches the internet from (us-east: America/New_York)."
                           },
                           "timezone": {
                             "type": "string",
@@ -7954,7 +9884,7 @@
                               "windows",
                               "mac"
                             ],
-                            "description": "Default linux: the browser's real OS, so its fonts and network stack agree with it."
+                            "description": "The operating system the browser presents. Default: the profile's pinned platform (BrowserProfile.fingerprint), else the installation's default (GET /v1/browsers/limits default_platform, linux). Given here, it wins for this browser and does not change the profile's pin. With windows or mac the fonts and text rendering stay Linux's, which fingerprint checkers that compare them with the OS flag."
                           }
                         }
                       }
@@ -7967,6 +9897,11 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display's) and proxy."
+                  },
+                  "start_url": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "description": "An http(s) URL the browser's start tab opens before the create answers, so the browser is handed out (a CDP URL, a live link) already on that page. The create answers once the navigation COMMITTED: the site's response headers arrived and the tab holds its document; the page may still be loading (DOMContentLoaded and load can come later). It opens last, after the proxy, the profile's cookies and the request signer are in, so its first request goes out as every later one does. An HTTP error page (404, 500) commits like any page. With cdp_access \"restricted\": the public web only (no loopback, private, link-local or local address, nor Chromium's DevTools port on any host), 400 otherwise. A navigation Chromium ends with an error (a name that does not resolve, a refused connection, a TLS error, a download, a 204) or that does not commit within 30 s fails the create with 422 start_url_failed and Chromium's reason (net::ERR_...), and the browser is cleaned up. Omitted: the browser starts on about:blank."
                   },
                   "web_bot_auth": {
                     "oneOf": [
@@ -7992,6 +9927,11 @@
                     "default": false,
                     "description": "Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. true signs under the platform's key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization's own keys. An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired."
                   },
+                  "solve_captchas": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create, and shown on every read. While a handoff is active the browser clicks nothing. An organization creates at most browsers.solve_captchas_per_hour of these in any hour in each region (20 unless the installation sets otherwise), deleted ones counted: 429 solve_captchas_rate_limited with Retry-After past it. 400 with web_bot_auth or fingerprint false. Sites' terms may forbid automated solving."
+                  },
                   "metadata": {
                     "type": "object",
                     "additionalProperties": {
@@ -8001,6 +9941,84 @@
                     },
                     "maxProperties": 50,
                     "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it."
+                  },
+                  "captcha": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "CAPTCHA solving (docs/browsers-captcha.md). \"auto\" (recommended): the browser waits for a widget to pass by itself, then solves it and puts the token in the page, so the client never sees a CAPTCHA. \"manual\": only when POST /v1/browsers/{id}/captcha/solve asks. Each successful solve is billed (billing event browser.captcha_solve); failures are free. 403 captcha_solving_not_enabled unless the organization has been granted it; 400 with web_bot_auth.",
+                    "properties": {
+                      "solve": {
+                        "type": "string",
+                        "enum": [
+                          "auto",
+                          "manual",
+                          "off"
+                        ]
+                      },
+                      "max_solves": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100000,
+                        "description": "At most this many solves in the browser's life (the platform default caps it too)."
+                      },
+                      "max_spend_usd": {
+                        "type": "number",
+                        "minimum": 0.001,
+                        "maximum": 10000,
+                        "description": "At most this much spent on solves in the browser's life."
+                      },
+                      "share_custom_proxy": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. Default false. A managed proxy's exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit)."
+                      }
+                    },
+                    "required": [
+                      "solve"
+                    ]
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "auto"
+                    ],
+                    "description": "auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it (a bot manager's block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. 403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life)."
+                  },
+                  "record": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access \"restricted\". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage."
+                  },
+                  "viewport": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing is emulated, so a page reads the same size from every API. Default: the fingerprint's drawn window. 400 for a headful browser, whose window fills its 1920x1080 display.",
+                    "properties": {
+                      "width": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 1920,
+                        "description": "CSS pixels. Headless Chromium draws no window narrower than 500."
+                      },
+                      "height": {
+                        "type": "integer",
+                        "minimum": 300,
+                        "maximum": 1080
+                      }
+                    },
+                    "required": [
+                      "width",
+                      "height"
+                    ]
+                  },
+                  "credentials": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). Needs restricted CDP: left out, cdp_access is \"restricted\"; with cdp_access \"full\", 400 credentials_need_restricted_cdp. Not with headful: true (400 credentials_not_on_headful) or a recording (400 credentials_not_with_recording): the display could show the username and the code. Not with a proxy of your own (400 credentials_need_managed_proxy): no proxy, or the managed one. An unknown one, 404 credential_not_found."
                   }
                 }
               }
@@ -8029,6 +10047,336 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserWithCdpUrl"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "422": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "start_url_failed: the start tab could not open start_url (Chromium's net::ERR_ reason, or no commit within 30 s); the browser was cleaned up."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/browsers/credentials": {
+      "get": {
+        "operationId": "getV1BrowsersCredentials",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserCredential"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total",
+                    "has_more"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1BrowsersCredentials",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Unique in the organization: 1-64 letters, digits, \"_\" and \"-\"."
+                  },
+                  "origins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "description": "Exact https origins the password may be typed on: https://host[:port], no path, no wildcard. https://example.com does not cover https://www.example.com."
+                  },
+                  "login_url": {
+                    "type": "string",
+                    "description": "Where a login starts by default: https, on one of the origins. Omitted: the first origin."
+                  },
+                  "username": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "Write-only."
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "Write-only."
+                  },
+                  "totp_secret": {
+                    "$ref": "#/components/schemas/BrowserCredentialTotp"
+                  }
+                },
+                "required": [
+                  "name",
+                  "origins",
+                  "username",
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserCredential"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/events": {
+      "get": {
+        "operationId": "getV1BrowsersEvents",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "next_cursor from the previous page."
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Only events at or after this time. Never older than 7 days. This list leaves out the last 5 seconds, so an event stored a moment after a later one still shows before it: read again for newer events."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserEventPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/extensions": {
+      "get": {
+        "operationId": "getV1BrowsersExtensions",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserExtension"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total",
+                    "has_more"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1BrowsersExtensions",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "A name of your own; default: the manifest's."
+            }
+          },
+          {
+            "name": "allow_permissions",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Comma-separated dangerous permissions you allow it: debugger, nativeMessaging, proxy, privacy."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "The extension: a CRX (version 2 or 3) or a zip of an unpacked extension, at most 10 MiB (40 MiB unpacked, 3000 files). Send it raw (application/zip, application/x-chrome-extension or application/octet-stream), or as multipart/form-data with a `file` part and `name` and `allow_permissions` fields. manifest_version 3 only. 400 extension_invalid names what is wrong; 413 payload_too_large past the size. debugger, nativeMessaging, proxy and privacy are refused (400 extension_permission_refused) unless named in allow_permissions. At most 50 per organization (409 extension_limit); one upload at a time per organization (429 extension_upload_busy, Retry-After)."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserExtension"
                 }
               }
             }
@@ -8077,6 +10425,16 @@
             "schema": {
               "type": "integer",
               "minimum": 0
+            }
+          },
+          {
+            "name": "external_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Only the profile with this external_id. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
             }
           }
         ],
@@ -8127,12 +10485,22 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Give a name, an external_id, or both.",
                 "properties": {
                   "name": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "description": "Unique in the org."
+                    "description": "Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder's `profile_id`). Left out with an external_id: the profile is named after it."
+                  },
+                  "format": {
+                    "type": "string",
+                    "enum": [
+                      "state",
+                      "full"
+                    ],
+                    "default": "state",
+                    "description": "full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload."
                   },
                   "exportable": {
                     "type": "boolean",
@@ -8148,11 +10516,15 @@
                     },
                     "maxProperties": 50,
                     "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it."
+                  },
+                  "external_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_.:@=+-]+$",
+                    "description": "Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
                   }
-                },
-                "required": [
-                  "name"
-                ]
+                }
               }
             }
           }
@@ -8163,7 +10535,99 @@
           }
         ],
         "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile",
+                  "description": "The external_id named a profile the organization already has: that profile, as it is, with `created: false`."
+                }
+              }
+            }
+          },
           "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/profiles/{id}/archive": {
+      "get": {
+        "operationId": "getV1BrowsersProfilesIdArchive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/zstd": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The current version's tar.zst. 403 profile_sealed for a sealed profile, whatever the key."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "put": {
+        "operationId": "putV1BrowsersProfilesIdArchive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/zstd": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "A tar.zst of a Chromium user-data-dir (tar -C <dir> -cf - . | zstd), at most 256 MiB by default and 100 MiB through api.platinum.dev. Regular files and directories only, relative paths, a Last Version file. Checked whole before it is kept."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
             "description": "OK",
             "content": {
               "application/json": {
@@ -8246,6 +10710,108 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/profiles/{id}/usage": {
+      "get": {
+        "operationId": "getV1BrowsersProfilesIdUsage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfileUsage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/profiles/{id}/versions": {
+      "get": {
+        "operationId": "getV1BrowsersProfilesIdVersions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "format": {
+                      "type": "string",
+                      "enum": [
+                        "state",
+                        "full"
+                      ]
+                    },
+                    "current": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The version a browser loads."
+                    },
+                    "versions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserProfileArchive"
+                      },
+                      "description": "Newest first: the last 3 saves by default, and the current one."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "format",
+                    "current",
+                    "versions"
+                  ]
                 }
               }
             }
@@ -8370,6 +10936,332 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserSigningKey"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/captcha": {
+      "get": {
+        "operationId": "getV1BrowsersIdCaptcha",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "settings": {
+                      "$ref": "#/components/schemas/BrowserCaptcha"
+                    },
+                    "totals": {
+                      "type": "object",
+                      "properties": {
+                        "solved": {
+                          "type": "integer"
+                        },
+                        "passed": {
+                          "type": "integer"
+                        },
+                        "failed": {
+                          "type": "integer"
+                        },
+                        "pending": {
+                          "type": "integer"
+                        },
+                        "spend_usd": {
+                          "type": "number",
+                          "description": "What the solved ones cost, USD."
+                        },
+                        "exit_moves": {
+                          "type": "integer",
+                          "description": "Times the ladder moved (or tried to move) this browser to another exit because a site kept rejecting it. Free."
+                        }
+                      },
+                      "required": [
+                        "solved",
+                        "passed",
+                        "failed",
+                        "pending",
+                        "spend_usd",
+                        "exit_moves"
+                      ]
+                    },
+                    "solves": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserCaptchaSolve"
+                      },
+                      "description": "Newest first (?limit=, at most 200)."
+                    }
+                  },
+                  "required": [
+                    "settings",
+                    "totals",
+                    "solves"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/downloads": {
+      "get": {
+        "operationId": "getV1BrowsersIdDownloads",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserDownloads"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/events": {
+      "get": {
+        "operationId": "getV1BrowsersIdEvents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "next_cursor from the previous page."
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Only events at or after this time. Never older than 7 days."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserEventPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/recordings": {
+      "get": {
+        "operationId": "getV1BrowsersIdRecordings",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserRecording"
+                      },
+                      "description": "Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50)."
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "has_more"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/uploads": {
+      "get": {
+        "operationId": "getV1BrowsersIdUploads",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserUploads"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1BrowsersIdUploads",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The file's name in the browser. Required for a raw body; for multipart, it replaces the part's filename."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "The file's bytes, with ?name=. Or multipart/form-data with exactly one file part (curl -F file=@invoice.pdf), named by its filename unless ?name= is given. At most 100 MiB (less where the host transport takes less in one write; 413 payload_too_large), and 1 GiB of uploads per browser (413 uploads_full). A file of the same name is replaced."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserUpload"
                 }
               }
             }
@@ -8731,7 +11623,7 @@
                         }
                       },
                       "residential_proxy": {
-                        "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit.",
+                        "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.",
                         "oneOf": [
                           {
                             "type": "boolean"
@@ -8743,6 +11635,42 @@
                               "country": {
                                 "type": "string",
                                 "maxLength": 8
+                              },
+                              "state": {
+                                "type": "string",
+                                "maxLength": 16,
+                                "description": "ISO 3166-2, e.g. US-CA."
+                              },
+                              "city": {
+                                "type": "string",
+                                "maxLength": 200,
+                                "description": "City name; needs a country or a state."
+                              },
+                              "asn": {
+                                "oneOf": [
+                                  {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 4294967295
+                                  },
+                                  {
+                                    "type": "string",
+                                    "maxLength": 16
+                                  }
+                                ],
+                                "description": "Autonomous system number, e.g. 7922 or \"AS7922\"."
+                              },
+                              "network": {
+                                "type": "string",
+                                "enum": [
+                                  "residential",
+                                  "mobile"
+                                ],
+                                "description": "Exit pool; residential is the default."
+                              },
+                              "strict_target": {
+                                "type": "boolean",
+                                "description": "true: refuse an exit the lookup places outside the state or city. Needs a state or a city."
                               },
                               "bypass": {
                                 "type": "array",
@@ -12096,6 +15024,60 @@
         }
       }
     },
+    "/v1/browsers/profiles/{id}/rollback": {
+      "post": {
+        "operationId": "postV1BrowsersProfilesIdRollback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "A kept version (GET /v1/browsers/profiles/{id}/versions)."
+                  }
+                },
+                "required": [
+                  "version"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/signing-keys/{id}/rotate": {
       "post": {
         "operationId": "postV1BrowsersSigningkeysIdRotate",
@@ -12163,6 +15145,111 @@
         }
       }
     },
+    "/v1/browsers/{id}/captcha/solve": {
+      "post": {
+        "operationId": "postV1BrowsersIdCaptchaSolve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "One pass over the browser's open pages now: each open CAPTCHA (of `type`, when given) is solved and its token put in the page. Needs a browser created with captcha \"manual\" or \"auto\".",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "recaptcha_v2",
+                      "recaptcha_v3",
+                      "turnstile",
+                      "cloudflare_challenge",
+                      "aws_waf",
+                      "geetest"
+                    ]
+                  },
+                  "action": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "reCAPTCHA v3: the action the site asks its token for. The token is returned, for the site's own call."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "captchas": {
+                      "type": "array",
+                      "description": "One entry per CAPTCHA the pass found open: outcome solved (billed) or failed (free, with its code).",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string"
+                          },
+                          "url": {
+                            "type": "string"
+                          },
+                          "outcome": {
+                            "type": "string",
+                            "enum": [
+                              "solved",
+                              "passed",
+                              "failed"
+                            ]
+                          },
+                          "code": {
+                            "type": "string"
+                          },
+                          "ms": {
+                            "type": "integer"
+                          },
+                          "solve_id": {
+                            "type": "string"
+                          },
+                          "token": {
+                            "type": "string",
+                            "description": "reCAPTCHA v3 only: the token, for the site's own call."
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "captchas"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/{id}/cdp-url": {
       "post": {
         "operationId": "postV1BrowsersIdCdpurl",
@@ -12210,6 +15297,80 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserCdpUrl"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/credentials": {
+      "post": {
+        "operationId": "postV1BrowsersIdCredentials",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "credentials": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "Names or bcr_ ids."
+                  }
+                },
+                "required": [
+                  "credentials"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "credential_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "credential_ids"
+                  ]
                 }
               }
             }
@@ -12411,6 +15572,21 @@
                     "maximum": 86400,
                     "default": 3600,
                     "description": "How long the link opens new connections. An open one stays until closed, revoked or rotated."
+                  },
+                  "allowed_origins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins (e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link's own address bar that would leave them is stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser's guest, not by the page. Frames inside an allowed page are not limited. The agent's own CDP connection is not limited. Omitted: no limit."
+                  },
+                  "allow_subdomains": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "With allowed_origins: allow each origin's site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site."
                   }
                 }
               }
@@ -12429,6 +15605,115 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserLiveUrl"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/load-profile": {
+      "post": {
+        "operationId": "postV1BrowsersIdLoadprofile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile's directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. 409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.",
+                "properties": {
+                  "profile_id": {
+                    "type": "string",
+                    "description": "The profile to load (bpf_…)."
+                  }
+                },
+                "required": [
+                  "profile_id"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/login": {
+      "post": {
+        "operationId": "postV1BrowsersIdLogin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "The login starts at the credential's login_url (else its first origin): the caller names no URL.",
+                "properties": {
+                  "credential": {
+                    "type": "string",
+                    "description": "An attached credential, by name or bcr_ id."
+                  }
+                },
+                "required": [
+                  "credential"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserLogin"
                 }
               }
             }
@@ -12530,7 +15815,36 @@
                 "properties": {
                   "profile_id": {
                     "type": "string",
-                    "description": "The profile to overwrite with this running browser's cookies and localStorage."
+                    "description": "The profile to save this running browser into: a new version of a full profile, or its storage state replaced."
+                  },
+                  "format": {
+                    "type": "string",
+                    "enum": [
+                      "state",
+                      "full"
+                    ],
+                    "description": "The profile's own format when left out. full closes and restarts the browser's Chromium to copy its profile directory consistently: open tabs close and CDP connections drop."
+                  },
+                  "service_worker_cache": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Full only: keep the Cache API storage of service workers, which is left out by default."
+                  },
+                  "require_origins": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 2048
+                    },
+                    "description": "A guarded save: http(s) origins (scheme, host and optional port, such as https://github.com) the browser's cookie jar must hold cookies for. A cookie counts for an origin when the browser would send it there: its domain is the origin's host (or a parent domain, for a domain cookie), it is not Secure on an http origin, and it has not expired. A jar short of any origin is refused with 409 profile_save_refused and the profile is left exactly as it was, so a browser that was signed out (or never signed in) cannot replace a good profile."
+                  },
+                  "min_cookies": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10000,
+                    "description": "With require_origins: the cookies each origin needs (default 1); a site that keeps a preference cookie after sign-out needs its signed-in count here. Alone: the cookies the whole jar needs. Short of it, 409 profile_save_refused and the profile is left as it was."
                   }
                 },
                 "required": [
@@ -12558,6 +15872,40 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error",
+                    "code"
+                  ],
+                  "description": "code browser_not_running: save from a running browser. code profile_save_refused: the cookie jar is short of require_origins or min_cookies; the profile was not written.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "missing_origins": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "profile_save_refused: the origins of require_origins the jar is short of; empty when min_cookies alone counted the whole jar. Never a cookie's name or value."
+                    },
+                    "cookie_count": {
+                      "type": "integer",
+                      "description": "profile_save_refused: the cookies the jar held."
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -13000,7 +16348,7 @@
                     }
                   },
                   "residential_proxy": {
-                    "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit.",
+                    "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.",
                     "oneOf": [
                       {
                         "type": "boolean"
@@ -13012,6 +16360,42 @@
                           "country": {
                             "type": "string",
                             "maxLength": 8
+                          },
+                          "state": {
+                            "type": "string",
+                            "maxLength": 16,
+                            "description": "ISO 3166-2, e.g. US-CA."
+                          },
+                          "city": {
+                            "type": "string",
+                            "maxLength": 200,
+                            "description": "City name; needs a country or a state."
+                          },
+                          "asn": {
+                            "oneOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 4294967295
+                              },
+                              {
+                                "type": "string",
+                                "maxLength": 16
+                              }
+                            ],
+                            "description": "Autonomous system number, e.g. 7922 or \"AS7922\"."
+                          },
+                          "network": {
+                            "type": "string",
+                            "enum": [
+                              "residential",
+                              "mobile"
+                            ],
+                            "description": "Exit pool; residential is the default."
+                          },
+                          "strict_target": {
+                            "type": "boolean",
+                            "description": "true: refuse an exit the lookup places outside the state or city. Needs a state or a city."
                           },
                           "bypass": {
                             "type": "array",

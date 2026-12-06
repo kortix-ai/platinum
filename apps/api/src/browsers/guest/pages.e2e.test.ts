@@ -114,21 +114,25 @@ function site(ms: number) {
   return `http://127.0.0.1:${srv.port}`;
 }
 
-test.skipIf(!chrome)('a tab still loading after its opener closed (URL \'\', no opener) is never closed, a client connecting or not', async () => {
+test.skipIf(!chrome)('a tab still loading after its opener closed (URL \'\' or about:blank, no opener) is never closed, a client connecting or not', async () => {
   const { client, connect } = await guest();
   const [first] = await waitFor(() => pages(client), (p) => p.length > 0, 5000);
   const origin = site(4000);
   const { targetId: opener } = await client.send('Target.createTarget', { url: `${origin}/` });
-  await waitFor(() => pages(client), (p) => p.some((t: any) => t.targetId === opener && t.url.startsWith(origin)), 5000);
+  // The opener's own document, committed: a target names its navigation's URL from the start, and a
+  // window.open from the empty document before it loses its tab's navigation once the opener commits.
+  await waitFor(() => frameUrl(client, opener), (u) => u.startsWith(origin), 5000);
   await client.send('Target.closeTarget', { targetId: first.targetId });
-  // A target=_blank click: the new tab's URL is '' until its page arrives; then its opener closes.
+  // A target=_blank click: the new tab is on its empty document until its page arrives; then its opener
+  // closes. Chromium names that tab '' or about:blank as timing goes (7 and 8 runs in 15 with no proxy).
   const { sessionId } = await client.send('Target.attachToTarget', { targetId: opener, flatten: true });
   await client.send('Runtime.evaluate', { expression: `window.open('/slow', '_blank'); 1`, userGesture: true }, sessionId);
   const loading = await waitFor(() => pages(client), (p) => p.some((t: any) => t.targetId !== opener), 3000);
   const tab = loading.find((t: any) => t.targetId !== opener)!;
   await client.send('Target.closeTarget', { targetId: opener });
   const alone = await waitFor(() => pages(client), (p) => p.length === 1, 2000);
-  expect(alone.map((t: any) => [t.targetId, t.url, t.openerId ?? null])).toEqual([[tab.targetId, '', null]]);
+  expect(alone.map((t: any) => [t.targetId, t.openerId ?? null])).toEqual([[tab.targetId, null]]);
+  expect(['', 'about:blank']).toContain(alone[0].url);
   client.close();
   // Past the old 1.5 s "stuck" mark, a client connects; the tab stays, and its page arrives.
   await Bun.sleep(1800);

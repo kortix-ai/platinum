@@ -52,6 +52,37 @@ For any other MCP client, run `pt mcp config` and paste the output into the clie
 
 A client that cannot read the credentials file needs `pt mcp config --with-token`. That puts your key in the config as plain text.
 
+### Connect over HTTP
+
+Connect a client that cannot start a local process to the hosted server at `https://api.platinum.dev/mcp`. Send an [API key](api-keys.md) in the `Authorization` header.
+
+```bash
+claude mcp add --transport http platinum https://api.platinum.dev/mcp --header "Authorization: Bearer $PT_TOKEN"
+```
+
+For another client, put the URL and the header in its config.
+
+```json
+{
+  "mcpServers": {
+    "platinum": {
+      "type": "http",
+      "url": "https://api.platinum.dev/mcp",
+      "headers": { "Authorization": "Bearer <your API key>" }
+    }
+  }
+}
+```
+
+| Behavior | Hosted server |
+| --- | --- |
+| Tools | The same tools as `pt mcp start` with the default `read,exec,write` grant |
+| Access | The key's scopes. A call outside them returns `403 insufficient_scope` as a tool error |
+| Default sandbox | `run_code` and `run_command` without a `sandbox_id` reuse or create a small [default sandbox](#use-the-default-sandbox) |
+| Transport | Streamable HTTP, one `POST` per message, no session kept between calls |
+
+The client's config holds the key, so mint one with only the scopes the agent needs.
+
 ## Choose the tools
 
 The server registers tools in four groups. A tool outside the granted groups is not registered, so the model never sees it. The default grant is `read,exec,write`, which gives 23 tools.

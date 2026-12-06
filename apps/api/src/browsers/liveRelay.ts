@@ -10,7 +10,9 @@
 //                   CDP port, an agent's.
 //   cdpMessage      each client message: a live link's goes through its scope's filter
 //                   (liveScope.ts POLICIES); an agent's through the handoff gate while one is
-//                   active on its browser. Everything else is untouched (returns false).
+//                   active on its browser (with the connection's GateState; a refused
+//                   Runtime.evaluate in a named context is followed by that context announced
+//                   again). Everything else is untouched (returns false).
 //                   A live link is never gated, whichever it is: the handoff's own, or any
 //                   other control link (the dashboard's viewer holds one). The gate holds the
 //                   connections that came in with a preview token for the CDP port: the agent's.
@@ -26,6 +28,15 @@
 // Chromium has answered, so every move of a tab (a page script, a history step, a typed URL on
 // the new tab page) is reported and re-judged whether or not the client asked for discovery. The
 // client sees discovery events only once it turns discovery on itself, as from Chromium.
+//
+// A headful browser's display stream (SCREEN_PATH, rfbScope.ts) comes in the same way, with the
+// same token and the same checks, and is relayed byte for byte through an RfbSession, both ways:
+// the link's mode decides what input goes on (a view or control link's stream is pixels only; a
+// control link's input goes over its CDP link). A text frame from the guest never reaches the
+// viewer (noVNC reads binary only). A preview token is refused on that
+// path (screenRefusal), so an agent holding the browser's CDP URL cannot drive the screen while a
+// person holds a handoff. The stream is a person's view: like a CDP live link it is never gated by
+// a handoff, and it closes on revoke, on its handoff's end, and through the same poll.
 //
 // Every decision on a message, either way, is made on the object JSON.parse reads from it
 // (liveScope.ts parseMessage), never on its text: a JSON escape (\u0073 for s, \u002e for a dot)
@@ -112,19 +123,28 @@ import * as dbClient from '../db/client';
 import { db } from '../db/client';
 import { LIVE_POLL_DB_MAX } from '../db/poolSize';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
+import { createWsBudget, rateLimitedBudgetLog } from '../../../edge/src/wsBudget';
 import { mintExposedPortUrl } from '../api/sandboxes';
+import { isCurrent, restrictedRecord } from './restrictedGate';
+import { browserDisplayStreamEnabled } from '../config';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
-import { BROWSER_PORT } from './image';
+import { dropHeldBeat, heldActivity, sandboxesEndingOnIdle, touchHeld, writeHeldBeat } from '../compat/browsers/heldActivity';
+import { captureMessage } from '../observability';
+import { BROWSER_PORT, SCREEN_PATH, kindOfTemplate } from './image';
 import { browsers } from './schema';
+import { sandboxes, templates } from '../db/schema';
+import { RfbSession, bytesOf, concatBytes } from './rfbScope';
 import {
   asRecord, DB_TIME, endHandoff, expireHandoffs, HANDOFF_CLOCK_MARGIN_MS, HANDOFF_FENCE_AFTER_MS, HANDOFF_POLL_MS, handoffInputAt, handoffKey,
-  isLiveToken, keysIn, onHandoffChange, pollHandoffs, readLiveToken, revocationKey, rowsOf,
+  isLiveToken, keysIn, onHandoffChange, pollHandoffs, readLiveToken, revocationKey, rowsOf, screenFor,
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
-  CONTROL_METHODS, filter, gateCommand, judgeEvent, parseMessage, POLICIES, screencastFrame, sessionShows, stripAnswer, VIEW_METHODS,
-  type FilterState, type Gate, type LiveMode,
+  CONTROL_METHODS, evaluationAnswer, filter, gateCommand, judgeEvent, namedContext, newGateState, parseMessage, policyFor, POLICIES, screencastFrame, sessionShows,
+  stripAnswer, thrownAnswer, VIEW_METHODS,
+  type FilterState, type Gate, type GateState, type HandoffBlock, type LiveMode, type Policy, type RefusedContext,
 } from './liveScope';
+import { originGuard } from './liveOrigins';
 
 const POLL_MS = HANDOFF_POLL_MS;
 /** After a tab was last seen on a page a link does not show, how long its frames and stills stay
@@ -142,6 +162,16 @@ let discoveryStartMs = 10_000;
 /** A read older than this is not trusted for a new connection: it reads again first. */
 const FRESH_MS = POLL_MS;
 const CONNECT_READ_TIMEOUT_MS = 2000;
+/** How long an agent's command waits for a read of the handoffs, when it meets this process fenced
+ *  with no handoff known (agentWaits), before it is refused as fenced. One poll is three statements;
+ *  a process's first one also opens its own database client, which can take longer than the connect's
+ *  own 2 s wait (ensureFresh). With that wait, under FENCE_AFTER_MS: past it, an outage. */
+const AGENT_WAIT_MS = 5000;
+let agentWaitMs = AGENT_WAIT_MS;
+/** Commands, or bytes of them, an agent may have waiting at once; past either, refused as fenced. */
+const AGENT_WAIT_MAX = 256, AGENT_WAIT_BYTES = 1 << 20;
+/** How long a display stream waits for the display's RFB greeting before it closes. */
+let screenGreetingMs = 10_000;
 /** From this long after the last landed read was sent, this process may be missing a handoff whose
  *  input is open: it holds every agent connection (fenced). */
 const FENCE_AFTER_MS = HANDOFF_FENCE_AFTER_MS;
@@ -174,6 +204,10 @@ type Ws = import('bun').ServerWebSocket<SandboxProxyWSData>;
 type TargetInfo = { targetId: string; type?: string; url?: string; [k: string]: unknown };
 type LiveState = {
   link: LiveClaims; sessions: Map<string, { targetId?: string; type?: string; url?: string }>; st: FilterState;
+  /** The link's scope: its mode's, or, limited to origins, that with its rules on top (liveScope.ts policyFor). */
+  policy?: Policy;
+  /** A link limited to origins: its rules as the guest must name them first (limitUpstream), and whether it has. */
+  guard?: { want: string; acked: boolean };
   /** Target discovery is on for this connection (the relay's own Target.setDiscoverTargets answered). */
   ready: boolean;
   /** Client messages that came before that answer, in order. */
@@ -185,6 +219,8 @@ type LiveState = {
   /** The id of the relay's own Target.setDiscoverTargets, and its deadline. */
   discoverId?: number;
   discoverTimer?: ReturnType<typeof setTimeout>;
+  /** The browser is headful: the same link opens its display stream (Platinum.getLiveInfo). */
+  screen: boolean;
   /** Image commands sent on (Page.captureScreenshot and the like): stillKey(session, id) -> CDP session. */
   stills: Map<string, string>;
   /** Targets last seen on a page this link does not show, and until when their pictures are held. */
@@ -201,12 +237,32 @@ type LiveState = {
   inputMoves: number;
   lastMove: boolean;
 };
+/** A display stream's connection: its link and the session that filters it (rfbScope.ts). */
+/** A display stream: its link, its RFB session, and the next turn of parsing the display's bytes, when
+ *  one call left some (RfbOut.more). */
+type ScreenState = { link: LiveClaims; rfb: RfbSession; greeted: boolean; timer?: ReturnType<typeof setTimeout>; later?: ReturnType<typeof setImmediate> };
 /** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
  *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
  *  the relay's own (negative, from the same counter) and mapped back to the agent's on answer. */
 type Own = { next: number; pending: Set<number>; remap: Map<number, unknown> };
-type CdpTag = { live?: LiveState; agent?: true; own: Own };
+/** An agent's connection: the gate's state for it (liveScope.ts GateState); its execution
+ *  contexts as Chromium announced them (trackContexts), by session ('' for the browser's own)
+ *  and id, each with the bytes it holds of the context budget; the bytes it holds in all, and
+ *  its sandbox, which they are charged to; its evaluations that named a context, by session and
+ *  command id (noteInflight); and the contexts announced again after a withheld answer during
+ *  the handoff `announcedIn`. */
+type AgentState = {
+  gate: GateState; sbx: string; org: string; heldBytes: number;
+  contexts: Map<string, { sessionId: string; context: Context; bytes: number }>;
+  inflight: Map<string, RefusedContext>;
+  announced: Set<string>; announcedIn?: string;
+  /** Its commands waiting for this process's next read of the handoffs (agentWaits), in order. */
+  waiting?: { msgs: string[]; bytes: number };
+};
+type CdpTag = { live?: LiveState; screen?: ScreenState; agent?: AgentState; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
+/** The live link a socket came in with: a CDP live link's, or a display stream's. */
+const linkOf = (ws: Ws): LiveClaims | undefined => { const t = tagOf(ws); return t?.live?.link ?? t?.screen?.link; };
 
 // ── what this process knows ─────────────────────────────────────────────────
 
@@ -294,6 +350,10 @@ function sideDb(): Exec {
 
 const send = (ws: Ws, m: object) => { try { ws.send(JSON.stringify(m)); } catch { /* closed */ } };
 const closeWs = (ws: Ws, code: number, reason: string) => { sockets.delete(ws); try { ws.close(code, reason); } catch { /* closed */ } };
+/** Handoff links whose own Platinum.completeHandoff is being answered. endHandoff tells this
+ *  process the handoff ended (ended()) before it resolves; closing the link there would send the
+ *  answer to a closed socket, so a viewer awaiting it would never get one. */
+const answering = new WeakSet<Ws>();
 const handoffInfo = (r: HandoffRecord | undefined) => r ? {
   id: r.id, block: r.block, instructions: r.instructions, started_at: r.started_at, expires_at: r.expires_at,
   input_at: new Date(handoffInputAt(r)).toISOString(),
@@ -329,19 +389,25 @@ function ended(r: HandoffRecord) {
   opened.delete(r.id);
   seenIn.delete(r.id);
   for (const ws of [...sockets]) {
+    const link = linkOf(ws);
+    if (ws.data.sbxId !== r.sandbox_id || !link) continue;
     const live = tagOf(ws)?.live;
-    if (ws.data.sbxId !== r.sandbox_id || !live) continue;
-    if (live.input.length && live.inputFor === r.id) refuseInput(ws, live, `the handoff it waited for (${r.id}) ended before it took control`);
-    send(ws, { method: 'Platinum.handoffEnded', params: { id: r.id, status: r.status, note: r.note } });
-    // The handoff's own link controlled the browser for the handoff only.
-    if (live.link.h === r.id) closeWs(ws, 1000, `handoff ${r.status}`);
+    if (live) {
+      if (live.input.length && live.inputFor === r.id) refuseInput(ws, live, `the handoff it waited for (${r.id}) ended before it took control`);
+      send(ws, { method: 'Platinum.handoffEnded', params: { id: r.id, status: r.status, note: r.note } });
+    }
+    // (A display stream carries RFB only: it hears of the end on its CDP link's page.)
+    // The handoff's own link controlled the browser for the handoff only. One answering its own
+    // Platinum.completeHandoff closes once that answer is sent (platinumMethod).
+    if (link.h === r.id && !answering.has(ws)) closeWs(ws, 1000, `handoff ${r.status}`);
   }
+  holds.delete(r.id);
 }
 
 function revoked(sandboxId: string, linkId: string) {
   for (const ws of [...sockets]) {
-    const live = tagOf(ws)?.live;
-    if (live && ws.data.sbxId === sandboxId && live.link.k === linkId) closeWs(ws, 1008, 'live link revoked');
+    const link = linkOf(ws);
+    if (link && ws.data.sbxId === sandboxId && link.k === linkId) closeWs(ws, 1008, 'live link revoked');
   }
 }
 onHandoffChange({ started, ended, revoked });
@@ -428,9 +494,10 @@ function tidy(seq: number, expired: string[], gone: [string, HandoffRecord][]) {
     // Revoked on another process.
     const keys = new Map<string, Ws[]>();
     for (const ws of sockets) {
-      const live = tagOf(ws)?.live;
-      if (!live) continue;
-      const k = revocationKey(live.link.b, live.link.k);
+      // A display stream's link too: it closes with its link (linkOf).
+      const link = linkOf(ws);
+      if (!link) continue;
+      const k = revocationKey(link.b, link.k);
       keys.set(k, [...(keys.get(k) ?? []), ws]);
     }
     if (keys.size) {
@@ -488,23 +555,56 @@ export function retireLiveRelay(ms = 1000): Promise<boolean> {
  * the other processes' acks (the invariant above): every one allows it, or the database's clock is
  * past input_at. The row's times come back too.
  */
-async function acksAllow(sbx: string, id: string): Promise<{ allow: boolean; gone?: true; writtenAt?: string; inputAt?: string }> {
+async function acksAllow(sbx: string, id: string): Promise<{ allow: boolean; gone?: true; writtenAt?: string; inputAt?: string; due?: boolean; waitingOn?: string[] }> {
+  // `waiting_on` names the rows `waiting` counts (the same predicate), for the hold's log line (noteHeld).
   const [r] = rowsOf(await sideDb().execute(sql`/* live.acks */
     SELECT pg_is_in_recovery() AS standby,
            COALESCE(h.value->>'id' = ${id} AND h.value->>'status' = 'active', false) AS mine,
            h.value->>'written_at' AS written_at, h.value->>'input_at' AS input_at,
            COALESCE(now() >= (h.value->>'input_at')::timestamptz, false) AS due,
-           (SELECT count(*) FROM region_state a
-             WHERE a.key LIKE ${`${ACK_PREFIX}%`} AND a.key <> ${ackKey}
-               AND NOT (COALESCE((a.value->>'read_at')::timestamptz >= (h.value->>'written_at')::timestamptz, false)
-                        OR a.value->>'idle' = 'true'
-                        OR a.updated_at <= now() - ${sql.raw(`interval '${STALE_ACK_MS} milliseconds'`)}))::int AS waiting
-      FROM (SELECT 1) AS one LEFT JOIN region_state h ON h.key = ${handoffKey(sbx)}`));
+           w.n AS waiting, w.keys AS waiting_on
+      FROM (SELECT 1) AS one LEFT JOIN region_state h ON h.key = ${handoffKey(sbx)},
+      LATERAL (SELECT count(*)::int AS n,
+                      COALESCE(array_agg(substr(a.key, ${ACK_PREFIX.length + 1}::int) || ' read ' || COALESCE(a.value->>'read_at', 'never')
+                                         || ', written ' || floor(extract(epoch FROM now() - a.updated_at) * 1000)::bigint::text || ' ms ago'
+                                         ORDER BY a.key), '{}') AS keys
+                 FROM region_state a
+                WHERE a.key LIKE ${`${ACK_PREFIX}%`} AND a.key <> ${ackKey}
+                  AND NOT (COALESCE((a.value->>'read_at')::timestamptz >= (h.value->>'written_at')::timestamptz, false)
+                           OR a.value->>'idle' = 'true'
+                           OR a.updated_at <= now() - ${sql.raw(`interval '${STALE_ACK_MS} milliseconds'`)})) AS w`));
   const allow = r?.standby === false && r.mine === true && (r.due === true || Number(r.waiting) === 0);
+  const waitingOn = Array.isArray(r?.waiting_on) ? r.waiting_on.map(String) : typeof r?.waiting_on === 'string' ? pgTextArray(r.waiting_on) : undefined;
   return {
     allow, ...(r?.standby === false && r.mine !== true ? { gone: true as const } : {}), ...(r?.mine === true && typeof r.written_at === 'string' ? { writtenAt: r.written_at } : {}),
     ...(r?.mine === true && typeof r.input_at === 'string' ? { inputAt: r.input_at } : {}),
+    ...(r?.mine === true ? { due: r.due === true, ...(waitingOn ? { waitingOn } : {}) } : {}),
   };
+}
+
+/** A Postgres text[] in its text form ({a,"b c"}), for a driver that hands arrays back as text. */
+function pgTextArray(t: string): string[] {
+  const out: string[] = [];
+  const re = /"((?:[^"\\]|\\.)*)"|([^,{}]+)/g;
+  for (let m; (m = re.exec(t));) out.push(m[1] !== undefined ? m[1].replace(/\\(.)/g, '$1') : m[2]!);
+  return out;
+}
+
+/**
+ * Why a handoff's input waited, for one log line once it goes on or is refused (noteHeld): since when
+ * this process held it, how its ack checks went (how many failed), and the other processes' rows the
+ * last check that waited on any named. A person's input waits about a second when every process acks; a longer wait names
+ * the process that held it.
+ */
+const holds = new Map<string, { since: number; checks: number; failed: number; due: boolean; waitingOn: string[] }>();
+function noteHeld(id: string, outcome: string) {
+  const h = holds.get(id);
+  if (!h) return;
+  holds.delete(id);
+  const how = outcome !== 'sent' ? outcome : !opened.has(id) ? 'opened on this process\'s clock (input_at + slack: no ack check answered)'
+    : h.due ? 'opened at input_at, on the database\'s clock' : 'opened on every other process\'s ack';
+  console.log(`[browsers] live: handoff ${id}: the person's input waited ${Date.now() - h.since} ms, ${how}; `
+    + `${h.checks} ack check(s), ${h.failed} failed; it waited on ${h.waitingOn.length ? h.waitingOn.join('; ') : 'no other process'}`);
 }
 
 let pollingOn = true;
@@ -520,21 +620,62 @@ function pollOnce(): Promise<void> {
   return polling;
 }
 
+/** A CDP or live-view socket held open keeps a browser that ends on idle (a compat Kernel or Anchor
+ *  session) in use, as those vendors count an open connection: this process's beat lists it, and the
+ *  idle sweep never ends a session a live process holds (compat/browsers/heldActivity.ts). server.ts
+ *  starts the beat at boot. */
+export const idleEndHold = heldActivity({
+  endsOnIdle: sandboxesEndingOnIdle, touch: touchHeld, heartbeat: writeHeldBeat, dropBeat: dropHeldBeat,
+  onFence: (closed, sinceMs) => {
+    console.warn(`[browsers] held-socket beat has not landed for ${Math.round(sinceMs / 1000)} s: closed ${closed} compat CDP/live socket(s) so their clients reconnect to a control plane that can register them`);
+    captureMessage('compat held-socket beat not landing: sockets fenced', 'warning', { alertKey: 'compat_held_fence', closed, since_s: Math.round(sinceMs / 1000) });
+  },
+});
+
+/** A process that cannot list a new connection in the held-socket registry (fenced: its beat has
+ *  not landed for HELD_FENCE_MS; or its first beat has not landed yet) refuses one to a browser
+ *  known to end on idle (a Kernel or Anchor session): 503, so the client's retry lands on a
+ *  process that can. Any other sandbox's socket (a plain sandbox's port 3000 too), one no lookup
+ *  answered for, and a plumbing socket, are never refused. */
+export async function fencedRefusal(data: SandboxProxyWSData, hold: Pick<typeof idleEndHold, 'refuses'> = idleEndHold): Promise<Response | null> {
+  if (data.plumbing || !(await hold.refuses(data.sbxId))) return null;
+  return new Response(JSON.stringify({
+    error: 'control_plane_fenced',
+    message: 'This control plane cannot register the connection right now. Retry: it lands on one that can.',
+  }), { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '1' } });
+}
+
+/** Closed connections leave: what an agent's held of the context budget goes back. */
+function sweep() {
+  for (const s of sockets) if (s.readyState >= 2) { releaseContexts(tagOf(s)?.agent); sockets.delete(s); }
+}
+
 function track(ws: Ws) {
+  void idleEndHold.hold(ws).catch(() => {});
   sockets.add(ws);
   if (timer || retired) return;
   // The next poll is POLL_MS away: one now, unless the last read is younger than a poll.
   if (Date.now() - lastReadAt >= POLL_MS) void pollOnce();
   timer = setInterval(() => {
-    for (const s of sockets) if (s.readyState >= 2) sockets.delete(s);
+    sweep();
     if (!sockets.size) {
       clearInterval(timer!); timer = null;
       void step(goIdle).catch((e) => { console.warn('[browsers] live: idle note failed:', (e as Error).message); });
       return;
     }
+    closeStreamsOff();
     void pollOnce();
   }, POLL_MS);
   timer.unref?.();
+}
+
+/** Every poll: a display stream of an org whose display streaming is off now (flags.browser_display_stream,
+ *  per org browserDisplayStream) closes, as a revoked link's does. Read from the config, no database. */
+function closeStreamsOff() {
+  for (const ws of [...sockets]) {
+    const screen = tagOf(ws)?.screen;
+    if (screen && ws.readyState < 2 && !browserDisplayStreamEnabled(screen.link.o)) closeWs(ws, 1008, 'display stream: display streaming is off');
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -576,23 +717,58 @@ const refused = (reason: string, status = 404) => new Response('Live link refuse
   status, headers: { 'x-pt-edge-verdict': `live-${reason}`, 'cache-control': 'no-store' },
 });
 
+/** A path the guest could take for its display stream. The guest takes SCREEN_PATH exactly as it
+ *  receives it (guest/screen.cjs); this judges loosely (any `.pt` segment, any case, decoded), so
+ *  no spelling an edge or a proxy might normalize on the way reaches the screen unchecked. */
+export function screenPathLike(pathname: string): boolean {
+  let p = pathname;
+  for (let i = 0; i < 3; i++) { try { const d = decodeURIComponent(p); if (d === p) break; p = d; } catch { break; } }
+  return /(^|[/\\])\.pt([/\\?#;]|$)/i.test(p);
+}
+
+/** An upgrade toward a browser's display stream that carries no live link (a preview token in the
+ *  query or a header): refused, before any edge leg. Null for anything else. */
+export function screenRefusal(req: Request): Response | null {
+  const host = parseSandboxHost(req.headers.get('host') ?? '');
+  if (!host || host.port !== BROWSER_PORT) return null;
+  const url = new URL(req.url);
+  if (!screenPathLike(url.pathname) || isLiveToken(url.searchParams.get('t'))) return null;
+  return refused('screen-needs-live-link');
+}
+
 /**
  * A preview upgrade carrying a live token: the request to send on instead (same host and path,
- * this process's preview token in `?t=`), with the link; or the refusal. Null for any other
- * request. Every refusal is a 404 that names its reason only in x-pt-edge-verdict.
+ * this process's preview token in `?t=`), with the link, and whether it is the display stream; or
+ * the refusal. Null for any other request, except one toward the display stream without a live
+ * link, which is refused (screenRefusal). Every refusal is a 404 that names its reason only in
+ * x-pt-edge-verdict.
  */
-export async function liveUpgrade(req: Request): Promise<{ req: Request; link: LiveClaims } | Response | null> {
+export async function liveUpgrade(req: Request): Promise<{ req: Request; link: LiveClaims; screen: boolean; display: boolean } | Response | null> {
   const url = new URL(req.url);
   const token = url.searchParams.get('t');
-  if (!isLiveToken(token)) return null;
+  if (!isLiveToken(token)) return screenRefusal(req);
   const host = parseSandboxHost(req.headers.get('host') ?? '');
   const link = readLiveToken(token);
   if (!link || !host) return refused('bad-token');
   if (host.port !== BROWSER_PORT || host.shortId !== link.s.replace(/^sbx_/, '').toLowerCase()) return refused('wrong-host');
+  // The display stream is SCREEN_PATH exactly, as the guest matches it; any other spelling of it
+  // would reach the guest as a CDP path, so it is refused rather than sent on.
+  const screen = url.pathname === SCREEN_PATH;
+  if (!screen && screenPathLike(url.pathname)) return refused('bad-screen-path');
   try {
-    const [row] = await db.select({ id: browsers.id }).from(browsers)
+    const [row] = await db.select({ id: browsers.id, template: templates.name }).from(browsers)
+      .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
       .where(and(eq(browsers.id, link.b), eq(browsers.orgId, link.o), eq(browsers.sandboxId, link.s), isNull(browsers.deletedAt))).limit(1);
     if (!row) return refused('no-browser');
+    // A headless browser has no display to stream: its view is the CDP screencast. A headful one
+    // streams it behind flags.browser_display_stream (per org: browserDisplayStream).
+    // A drive link or a link limited to origins has none either (live.ts screenFor).
+    const headful = kindOfTemplate(row.template) === 'headful';
+    const limited = !!link.a?.length;
+    const display = headful && browserDisplayStreamEnabled(link.o) && screenFor(link.m, limited);
+    if (screen && !display) {
+      return refused(!headful ? 'no-display' : link.m === 'drive' ? 'screen-drive' : limited ? 'screen-limited' : 'screen-off');
+    }
     const rev = await db.execute(sql`SELECT 1 FROM token_revocations WHERE token = ${revocationKey(link.b, link.k)} LIMIT 1`) as any[];
     if (rev.length) return refused('revoked');
     if (link.h) {
@@ -603,6 +779,10 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
         if (gates.get(link.s)?.id !== link.h) return refused('handoff-ended');
       }
     }
+    // A restricted browser not recorded current gets no live connection: its link predates an
+    // upgrade its guest still needs, which a CDP URL, a live link or a resume made now brings first.
+    const rec = await restrictedRecord(link.s);
+    if (rec.restricted && !isCurrent(rec.version)) return refused('restricted-stale');
     // Rotate moves the port's generation: every link minted before it is gone with it.
     const minted = await mintExposedPortUrl(link.s, BROWSER_PORT, 60);
     if (!minted) return refused('port-not-exposed');
@@ -610,9 +790,10 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     const g = JSON.parse(Buffer.from(inner.split('.')[0]!, 'base64url').toString('utf8')).g ?? 0;
     if (g !== link.g) return refused('rotated');
     url.searchParams.set('t', inner);
+    limitUpstream(url, link);
     const headers = new Headers(req.headers);
     for (const h of ['x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) headers.delete(h);
-    return { req: new Request(url.toString(), { method: req.method, headers }), link };
+    return { req: new Request(url.toString(), { method: req.method, headers }), link, screen, display };
   } catch (e) {
     console.warn('[browsers] live: link check failed:', (e as Error).message);
     return refused('unavailable', 503);
@@ -620,14 +801,37 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
 }
 
 /** Marks an upgraded socket's data before its edge leg is prepared. Async: an agent's waits for
- *  a fresh read of the handoffs (ensureFresh), and opens fenced if none lands. */
-export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims): Promise<void> {
+ *  a fresh read of the handoffs (ensureFresh), and opens fenced if none lands. A socket this process
+ *  cannot list in the held-socket registry is refused instead (fencedRefusal): the Response to answer.
+ *  `opts` is liveUpgrade's: whether the link opened the display stream, and whether the browser has one. */
+export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, opts: { screen?: boolean; display?: boolean } = {}): Promise<Response | undefined> {
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
+  if (link || data.previewPort === BROWSER_PORT) {
+    const refused = await fencedRefusal(data);
+    if (refused) return refused;
+  }
+  if (link && opts.screen) {
+    // Pixels only, whatever the link (rfbScope.ts): a drive link never gets here (liveUpgrade), and if one
+    // did, its stream would still send no key or pointer event.
+    const screen: ScreenState = { link, rfb: new RfbSession(link.m === 'view' ? 'view' : 'control'), greeted: false };
+    d.cdp = { screen, own: { next: -1, pending: new Set(), remap: new Map() } };
+    d.wrapClient = (ws) => {
+      track(ws);
+      screen.timer = setTimeout(() => {
+        if (!screen.greeted) closeWs(ws, 1011, 'display stream: the browser\'s display did not answer (a browser started before display streaming has none)');
+      }, screenGreetingMs);
+      screen.timer.unref?.();
+      return screenClient(ws, screen);
+    };
+    return;
+  }
   if (link) {
     const sessions = new Map();
     const live: LiveState = {
       link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false,
+      policy: policyFor(link.m, link.a), ...(link.a ? { guard: { want: link.a.join(','), acked: false } } : {}),
       stills: new Map(), heldUntil: new Map(), frameWait: new Map(), input: [], inputBytes: 0, inputMoves: 0, lastMove: false,
+      screen: !!opts.display,
     };
     const own: Own = { next: -1, pending: new Set(), remap: new Map() };
     d.cdp = { live, own };
@@ -640,8 +844,9 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   }
   if (data.previewPort !== BROWSER_PORT) return;
   const own: Own = { next: -1, pending: new Set(), remap: new Map() };
-  d.cdp = { agent: true, own };
-  d.wrapClient = (ws) => { track(ws); return agentClient(ws, own); };
+  const agent: AgentState = { gate: newGateState(), sbx: data.sbxId, org: data.orgId ?? '', heldBytes: 0, contexts: new Map(), inflight: new Map(), announced: new Set() };
+  d.cdp = { agent, own };
+  d.wrapClient = (ws) => { track(ws); return agentClient(ws, own, agent); };
   await ensureFresh();
 }
 
@@ -677,11 +882,183 @@ function remappedAnswer(own: Own, m: any): any {
 }
 /** block "all": an answer to a command the agent sent before the handoff (a Runtime.evaluate
  *  awaiting a promise, say) resolves with what the page holds now: it is withheld, with an error
- *  the agent's client can retry on, so nothing waits for it forever. */
-const withheld = (m: any, hold: Hold) => JSON.stringify({
-  id: m.id, error: { code: -32000, message: `the answer is withheld: ${hold.who}; send the command again ${hold.again}` },
-  ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
-});
+ *  the agent's client can retry on, so nothing waits for it forever. An evaluation's is withheld
+ *  as its script throwing that error (liveScope.ts thrownAnswer: Playwright would read a CDP error
+ *  there as a navigation). */
+const withheld = (m: any, hold: Hold) => {
+  const message = `the answer is withheld: ${hold.who}; retry ${hold.again}`;
+  return evaluationAnswer(m) ? thrownAnswer(m.id, m.sessionId, message) : JSON.stringify({
+    id: m.id, error: { code: -32000, message }, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
+  });
+};
+
+// ── an agent's execution contexts ───────────────────────────────────────────
+
+/** Chromium writes an event with its method first: the context events are read from text that
+ *  starts so, and no other message of the agent's is parsed for this. */
+const CONTEXT_EVENT = '{"method":"Runtime.executionContext';
+const DETACHED_EVENT = '{"method":"Target.detachedFromTarget"';
+/** What the relay keeps of an agent's contexts, whatever the page or the agent names them: an
+ *  event larger than CONTEXT_EVENT_MAX is not kept (Chromium's own are a few hundred bytes, and
+ *  the worlds Playwright and Puppeteer make have names under 64 characters; an isolated world's
+ *  name is the agent's to choose, up to the message cap); a connection keeps at most CONTEXTS_MAX,
+ *  the oldest going first; and every kept context is charged to its sandbox and to this process
+ *  (contextBudget) and to its org (orgContextBudget), so neither many sessions nor many
+ *  connections nor many sandboxes can grow it past CONTEXT_BYTES_PER_SANDBOX,
+ *  CONTEXT_BYTES_PER_ORG and CONTEXT_BYTES. A context the budget refuses is not kept (it is
+ *  not announced again: its client may keep a refused set-up until the page navigates). */
+export const CONTEXT_EVENT_MAX = 1024;
+export const CONTEXTS_MAX = 256;
+export const CONTEXT_BYTES_PER_SANDBOX = 1024 * 1024;
+export const CONTEXT_BYTES_PER_ORG = 8 * 1024 * 1024;
+export const CONTEXT_BYTES = 64 * 1024 * 1024;
+const contextBudget = createWsBudget({ maxBytes: CONTEXT_BYTES, maxPerSandboxBytes: CONTEXT_BYTES_PER_SANDBOX },
+  rateLimitedBudgetLog((line) => console.warn(line), 10_000, Date.now, '[browsers] live contexts, per sandbox:'));
+/** The same bytes by org: one org fills at most an eighth of the process's, so the others keep
+ *  theirs. Refusals are logged, at most one line in 10 s each. */
+const orgContextBudget = createWsBudget({ maxBytes: CONTEXT_BYTES, maxPerSandboxBytes: CONTEXT_BYTES_PER_ORG },
+  rateLimitedBudgetLog((line) => console.warn(line), 10_000, Date.now, '[browsers] live contexts, per org:'));
+/** A kept context's charge: the event's text, and the entry around it. */
+const CONTEXT_ENTRY_BYTES = 128;
+/** Evaluations naming a context kept per connection, the latest first to stay. */
+const INFLIGHT_MAX = 256;
+
+/** An execution context as an announcement needs it: Chromium's description, its fields only. */
+type Context = { id: number; origin?: string; name?: string; uniqueId?: string; auxData?: { frameId?: string; isDefault?: boolean; type?: string } };
+function slim(c: any): Context {
+  const a = c.auxData && typeof c.auxData === 'object' ? c.auxData : undefined;
+  const str = (k: string, o: any) => (typeof o[k] === 'string' ? { [k]: o[k] as string } : {});
+  return {
+    id: c.id, ...str('origin', c), ...str('name', c), ...str('uniqueId', c),
+    ...(a ? { auxData: { ...str('frameId', a), ...(typeof a.isDefault === 'boolean' ? { isDefault: a.isDefault } : {}), ...str('type', a) } } : {}),
+  };
+}
+const contextKey = (sessionId: string, id: number) => `${sessionId}\n${id}`;
+function forget(agent: AgentState, k: string) {
+  const v = agent.contexts.get(k);
+  if (!v) return;
+  agent.contexts.delete(k);
+  agent.heldBytes -= v.bytes;
+  contextBudget.give(agent.sbx, v.bytes);
+  orgContextBudget.give(agent.org, v.bytes);
+}
+function dropSession(agent: AgentState, sessionId: string) {
+  for (const [k, v] of agent.contexts) if (v.sessionId === sessionId) forget(agent, k);
+}
+/** A connection gone: what it held of the context budget goes back. */
+function releaseContexts(agent: AgentState | undefined) {
+  if (!agent) return;
+  for (const k of [...agent.contexts.keys()]) forget(agent, k);
+  agent.inflight.clear();
+}
+
+/** One Chromium message to an agent: its execution contexts as announced (created, destroyed,
+ *  cleared, and a session's when it detaches), with or without a handoff, so a context a handoff
+ *  refuses a Runtime.evaluate in, even one made before it, can be announced again. */
+function trackContexts(agent: AgentState, text: string) {
+  if (!text.startsWith(CONTEXT_EVENT) && !text.startsWith(DETACHED_EVENT)) return;
+  const created = text.startsWith('{"method":"Runtime.executionContextCreated"');
+  if (created && text.length > CONTEXT_EVENT_MAX) return;
+  const m = parseMessage(text);
+  if (!m) return;
+  const sid = typeof m.sessionId === 'string' ? m.sessionId : '';
+  if (m.method === 'Runtime.executionContextCreated') {
+    const c = m.params?.context;
+    if (!c || typeof c !== 'object' || !Number.isSafeInteger(c.id)) return;
+    const k = contextKey(sid, c.id);
+    forget(agent, k);
+    if (agent.contexts.size >= CONTEXTS_MAX) forget(agent, agent.contexts.keys().next().value!);
+    const bytes = text.length + CONTEXT_ENTRY_BYTES;
+    if (!orgContextBudget.take(agent.org, bytes)) return;
+    if (!contextBudget.take(agent.sbx, bytes)) { orgContextBudget.give(agent.org, bytes); return; }
+    agent.contexts.set(k, { sessionId: sid, context: slim(c), bytes });
+    agent.heldBytes += bytes;
+  } else if (m.method === 'Runtime.executionContextDestroyed') {
+    if (Number.isSafeInteger(m.params?.executionContextId)) forget(agent, contextKey(sid, m.params.executionContextId));
+  } else if (m.method === 'Runtime.executionContextsCleared') {
+    dropSession(agent, sid);
+  } else if (m.method === 'Target.detachedFromTarget' && typeof m.params?.sessionId === 'string') {
+    dropSession(agent, m.params.sessionId);
+  }
+}
+
+/** One of the agent's commands on its way to Chromium under its own id: an evaluation that names
+ *  an execution context (liveScope.ts namedContext: how Playwright and Puppeteer set a context
+ *  up) is noted by session and command id, so that if its answer is withheld (a handoff began
+ *  while it ran), the context it named, and only that one, is announced again. Parsed only when
+ *  its text names both an evaluation and a context; nothing longer than Chromium's own ids is
+ *  noted (namedContext); its answer settles it (settleInflight), a withheld one takes it, and at
+ *  most INFLIGHT_MAX are kept, the latest. A spelling the text test misses (a JSON escape) is not
+ *  noted, and its context is not announced again: nothing is decided on the text but whether to
+ *  parse. */
+function noteInflight(agent: AgentState, t: string) {
+  if (!(t.includes('"Runtime.evaluate"') || t.includes('"Runtime.callFunctionOn"'))) return;
+  if (!(t.includes('"contextId"') || t.includes('"uniqueContextId"') || t.includes('"executionContextId"'))) return;
+  const m = parseMessage(t);
+  const named = namedContext(m);
+  if (!named || !Number.isSafeInteger(m.id)) return;
+  const k = contextKey(named.sessionId ?? '', m.id);
+  agent.inflight.delete(k);
+  if (agent.inflight.size >= INFLIGHT_MAX) agent.inflight.delete(agent.inflight.keys().next().value!);
+  agent.inflight.set(k, named);
+}
+
+/** The execution context `which` names, announced again (Runtime.executionContextCreated as
+ *  Chromium announced it, judged as any event of the handoff), if it still exists: right after a
+ *  refused evaluation that named it, or after the withheld answer to one sent before the handoff
+ *  (noteInflight). Playwright keeps the outcome of the evaluate that sets a context up for the
+ *  context's life (liveScope.ts RefusedContext); the announcement replaces the context with a
+ *  fresh one, so the refusal is reported once and the next evaluate, during the handoff or after
+ *  it, sets the context up again, with no reconnect and no navigation. Playwright dispatches
+ *  each CDP message in a task of its own (setImmediate), so the refusal has settled before the
+ *  announcement is read. Only that context: a replaced context takes the handles Playwright
+ *  made in it (an ElementHandle the agent kept) with it. A worker's context Playwright reads once
+ *  (session.once), so a worker keeps a refused set-up until it restarts. */
+function announceAgain(ws: Ws, agent: AgentState, which: RefusedContext, block: HandoffBlock) {
+  const sid = which.sessionId ?? '';
+  const c = which.contextId !== undefined ? agent.contexts.get(contextKey(sid, which.contextId))?.context
+    : [...agent.contexts.values()].find((v) => v.sessionId === sid && v.context.uniqueId === which.uniqueContextId)?.context;
+  if (!c) return;
+  const event = { method: 'Runtime.executionContextCreated', params: { context: structuredClone(c) }, ...(sid ? { sessionId: sid } : {}) };
+  const out = judgeEvent(event, JSON.stringify(event), block);
+  if (out !== null) { try { ws.send(out); } catch { /* closed */ } }
+}
+
+/** A message either way with no hold on the agent's connection: the record of contexts announced
+ *  again during the last hold is done with, so a hold that comes back under the same id (as a
+ *  fence's does) announces again. */
+function unheld(agent: AgentState) {
+  if (agent.announcedIn === undefined) return;
+  agent.announced.clear();
+  agent.announcedIn = undefined;
+}
+
+/** A withheld answer (parsed): if it answers an evaluation that named a context (noteInflight),
+ *  that context announced again, at most once per context during the hold, however many answers
+ *  to it are withheld. */
+/** Chromium writes an answer as {"id":N,...} with ,"sessionId":"S"} last on a session's: read
+ *  from the text so a plain answer is not parsed for this. A miss leaves a note to be pushed out
+ *  by later ones. */
+const ANSWER_ID = /^\{"id":(\d{1,15}),/;
+const ANSWER_SESSION = /,"sessionId":"([^"\\]{1,64})"\}$/;
+function settleInflight(agent: AgentState, text: string) {
+  if (!agent.inflight.size) return;
+  const id = ANSWER_ID.exec(text);
+  if (!id) return;
+  agent.inflight.delete(contextKey(ANSWER_SESSION.exec(text.slice(-96))?.[1] ?? '', Number(id[1])));
+}
+
+function announceWithheld(ws: Ws, agent: AgentState, o: any, gateId: string) {
+  const k = contextKey(typeof o.sessionId === 'string' ? o.sessionId : '', o.id);
+  const named = Number.isSafeInteger(o.id) ? agent.inflight.get(k) : undefined;
+  if (!named) return;
+  agent.inflight.delete(k);
+  if (agent.announcedIn !== gateId) { agent.announced.clear(); agent.announcedIn = gateId; }
+  const once = JSON.stringify([named.sessionId ?? '', named.contextId, named.uniqueContextId]);
+  if (agent.announced.has(once) || agent.announced.size >= INFLIGHT_MAX) return;
+  agent.announced.add(once);
+  announceAgain(ws, agent, named, 'all');
+}
 
 /** A live link's own discovery session: Target.setDiscoverTargets on its guest connection, once
  *  the edge leg is attached (it is, by the time a microtask runs). The client's messages wait for
@@ -724,19 +1101,24 @@ function agentHold(sbxId: string): Hold | undefined {
 }
 
 /** An agent's client: Chromium's messages as they came, but while a handoff is active (or this
- *  process is fenced), through liveScope.ts gateEvent. A dropped message counts as delivered (1 byte), as on a live link.
+ *  process is fenced), through liveScope.ts gateEvent. Its execution contexts are tracked either
+ *  way (trackContexts). A dropped message counts as delivered (1 byte), as on a live link.
  *  Under block "all" a screencast frame (one the agent started before the handoff, or Playwright's
  *  video) is dropped and acked by the relay, so Chromium keeps its stream going for after. The
  *  answers to the relay's own acks never reach the agent, during the handoff or after it. */
-function agentClient(ws: Ws, own: Own) {
+function agentClient(ws: Ws, own: Own, agent: AgentState) {
   return {
     data: ws.data,
     send: (msg: string | Uint8Array) => {
       const gate = agentHold(ws.data.sbxId);
-      if (!gate && !own.pending.size && !own.remap.size) return ws.send(msg);
       // Chromium sends text. A binary message is judged as the text it carries, as a live link's
       // are (cdpMessage): passed on as it came, it would skip the gate.
       const m = typeof msg === 'string' ? msg : text(msg);
+      trackContexts(agent, m);
+      if (!gate) unheld(agent);
+      // An answer settles a noted evaluation; under block "all" it is withheld first (announceWithheld takes its note).
+      if (gate?.block !== 'all') settleInflight(agent, m);
+      if (!gate && !own.pending.size && !own.remap.size) return ws.send(msg);
       const o = parseMessage(m);
       if (ownAnswer(own, o) !== null) return 1;
       const back = remappedAnswer(own, o);
@@ -747,7 +1129,12 @@ function agentClient(ws: Ws, own: Own) {
         // Only an answer to a command sent on during the handoff (a relay id) passes; any other
         // answer is to one sent before it, whatever id it reuses.
         if (back) return ws.send(stripAnswer(back));
-        if (o !== undefined && o.method === undefined && o.id !== undefined) return ws.send(withheld(o, gate));
+        if (o !== undefined && o.method === undefined && o.id !== undefined) {
+          const sent = ws.send(withheld(o, gate));
+          // It may be the evaluate that set a context up (one in flight when the handoff began).
+          announceWithheld(ws, agent, o, gate.id);
+          return sent;
+        }
       } else if (back) return ws.send(JSON.stringify(back));
       const out = judgeEvent(o, m, gate.block);
       return out === null ? 1 : ws.send(out);
@@ -763,6 +1150,7 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
   return {
     data: ws.data,
     send: (m: string | Uint8Array) => {
+      if (live.guard && !live.guard.acked) return guardAck(ws, live, typeof m === 'string' ? parseMessage(m) : undefined);
       if (typeof m !== 'string') return ws.send(m);
       const o = parseMessage(m);
       const mine = ownAnswer(own, o);
@@ -812,6 +1200,74 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
   };
 }
 
+/** The guest's limit for a link limited to origins (guest/origin-guard.cjs), asked for in the
+ *  upstream request's query (the edge strips only the preview token): any the client put there is
+ *  dropped, and the link's own rules, from its signed token, go in their place. */
+export function limitUpstream(url: URL, link: LiveClaims): void {
+  for (const k of [...url.searchParams.keys()]) if (k.toLowerCase() === originGuard.PARAM) url.searchParams.delete(k);
+  if (link.a?.length) url.searchParams.set(originGuard.PARAM, link.a.join(','));
+}
+
+/** A limited link's first message from the guest must be its guard's `Platinum.originGuard`, naming
+ *  exactly the link's rules: until then none of the client's messages go on (they are held, as for
+ *  discovery). Anything else first is a guest whose proxy does not limit links (it predates them, or
+ *  ignored the query): the link closes, and never runs unlimited. Counts as delivered (1 byte). */
+function guardAck(ws: Ws, live: LiveState, m: any): number {
+  const got = m?.method === 'Platinum.originGuard' && Array.isArray(m.params?.origins) ? m.params.origins.join(',') : null;
+  if (got !== live.guard!.want) {
+    closeWs(ws, 1011, 'live link: this browser cannot limit a live link to origins (its CDP proxy predates allowed_origins); create a new browser');
+    return 1;
+  }
+  live.guard!.acked = true;
+  return 1;
+}
+
+/** What the edge leg delivers a display stream's guest messages to: RFB through the session (what
+ *  it lets through goes to the viewer, and client bytes it held for this step go to the guest). A
+ *  text frame is dropped. A message that sends nothing counts as delivered (1 byte), so the leg
+ *  does not take it for a dead client. */
+function screenClient(ws: Ws, screen: ScreenState) {
+  return {
+    data: ws.data,
+    send: (m: string | Uint8Array) => {
+      if (typeof m === 'string') return 1;
+      if (!screen.greeted) { screen.greeted = true; clearTimeout(screen.timer); }
+      return screenFromGuest(ws, screen, bytesOf(m));
+    },
+    close: (code?: number, reason?: string) => ws.close(code, reason),
+    getBufferedAmount: () => ws.getBufferedAmount(),
+  };
+}
+
+const NO_BYTES = new Uint8Array(0);
+
+/** The display's bytes through the session: what it lets through goes on, and what one call left
+ *  unparsed (RfbOut.more, RFB_SLICE_STEPS) is parsed at the next turn of the event loop, before
+ *  anything the display sends later, so a flood never holds the loop for long. */
+function screenFromGuest(ws: Ws, screen: ScreenState, bytes: Uint8Array): number {
+  const v = screen.rfb.fromServer(bytes);
+  if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));
+  const sent = v.toClient.length ? ws.send(concatBytes(v.toClient)) : 1;
+  if (v.close) closeWs(ws, v.close.code, v.close.reason);
+  else if (v.more && !screen.later) {
+    screen.later = setImmediate(() => { screen.later = undefined; if (ws.readyState === 1) screenFromGuest(ws, screen, NO_BYTES); });
+  }
+  return sent;
+}
+
+/** One WebSocket message from a viewer at most: RFB client messages are a few bytes. */
+export const SCREEN_MESSAGE_MAX = 64 << 10;
+
+/** A display stream's client message: through the session; what it lets through goes on. */
+function screenMessage(ws: Ws, screen: ScreenState, message: string | Buffer | ArrayBuffer | Uint8Array) {
+  if (typeof message === 'string') { closeWs(ws, 1003, 'display stream: RFB is binary'); return; }
+  const b = bytesOf(message);
+  if (b.length > SCREEN_MESSAGE_MAX) { closeWs(ws, 1009, `display stream: a message over ${SCREEN_MESSAGE_MAX} bytes`); return; }
+  const v = screen.rfb.fromClient(b);
+  if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));
+  if (v.close) closeWs(ws, v.close.code, v.close.reason);
+}
+
 /** The relay's own discovery is on (or failed, which closes the link): the held messages go. */
 function discoveryAnswered(ws: Ws, live: LiveState, m: any) {
   clearTimeout(live.discoverTimer);
@@ -829,7 +1285,7 @@ function discoveryEvent(live: LiveState, e: any): boolean | undefined {
     live.infos.set(t.targetId, t);
     live.st.targets.set(t.targetId, { type: t.type, url: t.url });
     // Seen on a page this link does not show: its pictures are held until holdMs after the last sighting.
-    const isWeb = POLICIES[live.link.m as LiveMode]?.webTarget ?? filter.webTarget;
+    const isWeb = live.policy?.webTarget ?? filter.webTarget;
     if (!isWeb({ type: t.type, url: t.url })) hide(live, t.targetId);
   } else if (e.method === 'Target.targetDestroyed' && typeof e.params?.targetId === 'string') {
     live.infos.delete(e.params.targetId);
@@ -851,7 +1307,7 @@ function hide(live: LiveState, targetId: string) {
  *  still, a shown frame has come since it was (or FRAME_WAIT_MS passed). Best effort: it knows where
  *  a tab is from what Chromium reports. */
 function liveShows(live: LiveState, sessionId: string, still = false): boolean {
-  const policy = POLICIES[live.link.m as LiveMode];
+  const policy = live.policy;
   const tid = live.sessions.get(sessionId)?.targetId;
   if (!policy || !sessionShows(policy, live.sessions, live.st, sessionId)) {
     if (tid !== undefined) hide(live, tid);
@@ -896,6 +1352,7 @@ const text = (m: string | Buffer | ArrayBuffer | Uint8Array) =>
 export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint8Array): boolean {
   const tag = (ws.data as { kind?: string }).kind === 'sandbox-proxy' ? tagOf(ws) : undefined;
   if (!tag) return false;
+  if (tag.screen) { screenMessage(ws, tag.screen, message); return true; }
   if (tag.live) {
     const t = text(message);
     // Decided on the parsed message, never on its text (parseMessage).
@@ -907,11 +1364,70 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
     liveCommand(ws, tag.live, t, m);
     return true;
   }
+  const t = text(message);
+  // Fenced with no handoff known (no read landed yet: a cold process, or one that went idle as the
+  // agent reconnected): its commands wait for the read this process is making, in order, rather than
+  // be refused for a moment's ignorance (Prod 2026-12-05: 2 of 12 reconnects within a second of a
+  // close refused Browser.setDownloadBehavior, which agent-browser and Playwright send on connect).
+  if (tag.agent && (tag.agent.waiting || agentWaits(ws.data.sbxId))) return waitForRead(ws, tag, t);
+  return agentCommand(ws, tag, t);
+}
+
+/** An agent's command judged by what holds its browser now: false when nothing does (the gateway
+ *  forwards it as it came), true when handled here (forwarded as the hold lets, or answered). */
+function agentCommand(ws: Ws, tag: CdpTag, t: string): boolean {
   const gate = agentHold(ws.data.sbxId);
-  if (!gate) return false;
-  const v = gateCommand(text(message), gate);
-  if ('reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
-  else forwardSandboxProxyMessage(ws, gate.block === 'all' ? remapped(tag.own, v.forward) : v.forward);
+  // What goes on to Chromium under the agent's own id is noted (noteInflight): all of it with no
+  // hold (the gateway forwards it), and what block "input" lets through. Under block "all"
+  // evaluations are refused, and what goes on does under ids of the relay's.
+  if (!gate) { if (tag.agent) { unheld(tag.agent); noteInflight(tag.agent, t); } return false; }
+  const v = gateCommand(t, gate, tag.agent?.gate);
+  if ('reply' in v) {
+    try { ws.send(v.reply); } catch { /* closed */ }
+    if (v.context && tag.agent) announceAgain(ws, tag.agent, v.context, gate.block);
+    return true;
+  }
+  if (gate.block === 'all') { forwardSandboxProxyMessage(ws, remapped(tag.own, v.forward)); return true; }
+  if (tag.agent) noteInflight(tag.agent, v.forward);
+  forwardSandboxProxyMessage(ws, v.forward);
+  return true;
+}
+
+/** This process is fenced only for want of a read it is able to make: reading (not retired, the poll
+ *  on) and no handoff known for this browser (a known one holds the agent as it always did). */
+const agentWaits = (sbxId: string) => pollingOn && !retired && fenced() && !activeGate(sbxId);
+
+/**
+ * An agent's command that meets agentWaits waits, with every command after it, for a read of the
+ * handoffs to land, at most agentWaitMs, then all are judged in order as they would have been (a read
+ * that shows a handoff holds them under it; none landing refuses them as fenced, as before). Past
+ * AGENT_WAIT_MAX commands or AGENT_WAIT_BYTES waiting, one is refused as fenced at once.
+ */
+function waitForRead(ws: Ws, tag: CdpTag, t: string): true {
+  const agent = tag.agent!;
+  if (agent.waiting && (agent.waiting.msgs.length >= AGENT_WAIT_MAX || agent.waiting.bytes + t.length > AGENT_WAIT_BYTES)) {
+    const gate = agentHold(ws.data.sbxId);
+    const v = gate && gateCommand(t, gate, agent.gate);
+    if (v && 'reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
+    return true;
+  }
+  if (agent.waiting) { agent.waiting.msgs.push(t); agent.waiting.bytes += t.length; return true; }
+  const waiting = agent.waiting = { msgs: [t], bytes: t.length };
+  const until = Date.now() + agentWaitMs;
+  void (async () => {
+    while (agentWaits(ws.data.sbxId) && Date.now() < until && ws.readyState === 1) {
+      const before = lastReadAt;
+      await Promise.race([pollOnce(), sleep(Math.max(0, until - Date.now()))]);
+      if (lastReadAt === before) await sleep(Math.min(100, Math.max(0, until - Date.now())));
+    }
+    // Judged in order; a command that comes meanwhile queues behind them until the last is judged.
+    while (waiting.msgs.length) {
+      const m = waiting.msgs.shift()!;
+      if (ws.readyState !== 1) break;
+      if (!agentCommand(ws, tag, m)) forwardSandboxProxyMessage(ws, m);
+    }
+    agent.waiting = undefined;
+  })().catch((e) => { agent.waiting = undefined; console.warn('[browsers] live: an agent\'s wait for a read failed:', (e as Error).message); });
   return true;
 }
 
@@ -919,7 +1435,7 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
 function liveCommand(ws: Ws, live: LiveState, t: string, m: any) {
   if (clientDiscovery(ws, live, m)) return;
   // A mode this process has no policy for takes nothing (never the restricted filter's own default).
-  const policy = POLICIES[live.link.m as LiveMode];
+  const policy = live.policy;
   if (!policy) {
     send(ws, { id: Number.isSafeInteger(m?.id) ? m.id : 0, error: { code: -32601, message: `this live link's mode (${String(live.link.m)}) takes no command here` } });
     return;
@@ -979,6 +1495,7 @@ function holdInput(ws: Ws, live: LiveState, t: string, m: any): boolean {
     const gate = activeGate(live.link.s);
     if (!gate || inputOpen(gate)) return false;
     live.inputFor = gate.id;
+    if (!holds.has(gate.id)) holds.set(gate.id, { since: Date.now(), checks: 0, failed: 0, due: false, waitingOn: [] });
   } else if (m?.method === 'Page.screencastFrameAck') return false;
   const bytes = Buffer.byteLength(t);
   const move = isMove(m);
@@ -1053,9 +1570,13 @@ function watchAcks(sbx: string, id: string) {
         const gate = activeGate(sbx);
         if (!gate || gate.id !== id || inputOpen(gate) || !waitsFor(id)) return;
         let v: Awaited<ReturnType<typeof acksAllow>> | null = null;
+        const h = holds.get(id);
         try { v = await acksAllow(sbx, id); } catch (e) {
+          if (h) h.failed++;
           if (Date.now() - ackCheckWarnedAt > 10_000) { ackCheckWarnedAt = Date.now(); console.warn('[browsers] live: ack check failed:', (e as Error).message); }
         }
+        // The rows a check waited on, the last time any did: the process that held the input.
+        if (h) { h.checks++; if (v) { h.due = v.due === true; if (v.waitingOn?.length) h.waitingOn = v.waitingOn; } }
         const cur = activeGate(sbx);
         if (v?.gone && cur?.id === id) {
           // The row is another handoff's now, or this one ended: what waited for it never goes.
@@ -1091,6 +1612,7 @@ function watchAcks(sbx: string, id: string) {
 function refuseInput(ws: Ws, live: LiveState, why: string) {
   clearTimeout(live.inputTimer);
   live.inputTimer = undefined;
+  if (live.inputFor) noteHeld(live.inputFor, `refused (${why})`);
   const held = live.input.splice(0);
   clearHeld(live);
   for (const t of held) refuse(ws, parseMessage(t), `${why}; it was not sent`);
@@ -1106,12 +1628,14 @@ function releaseInput(ws: Ws, live: LiveState) {
   if (!inputOpen(gate)) { armInput(ws, live); return; }
   const held = live.input.splice(0);
   clearHeld(live);
+  noteHeld(gate.id, 'sent');
   for (const t of held) liveCommand(ws, live, t, parseMessage(t));
 }
 
 /**
  * The live page's own calls, answered here and never sent to Chromium:
- *   Platinum.getLiveInfo      the link's mode and expiry, and the handoff, if any
+ *   Platinum.getLiveInfo      the link's mode and expiry, the handoff, if any, and whether the
+ *                             browser streams its display (`screen`: the same token on SCREEN_PATH)
  *   Platinum.completeHandoff  {result: "done"|"failed", note?}, on a handoff's link only
  */
 function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
@@ -1123,8 +1647,8 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
     const gate = gates.get(link.s);
     reply({
       result: {
-        mode: link.m, link_id: link.k, browser_id: link.b, expires_at: new Date(link.x * 1000).toISOString(),
-        handoff: handoffInfo(gate), own_handoff: !!link.h && gate?.id === link.h,
+        mode: link.m, link_id: link.k, browser_id: link.b, expires_at: new Date(link.x * 1000).toISOString(), origin_rules: link.a ?? null,
+        handoff: handoffInfo(gate), own_handoff: !!link.h && gate?.id === link.h, screen: live.screen,
       },
     });
     return true;
@@ -1133,10 +1657,17 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
     const result: HandoffResult = m.params?.result === 'failed' ? 'failed' : 'done';
     const note = typeof m.params?.note === 'string' ? m.params.note : undefined;
     if (!link.h) { reply({ error: { code: -32601, message: 'Platinum.completeHandoff needs a handoff\'s live link' } }); return true; }
-    void endHandoff(link.s, link.h, result, note, { via: 'live_link' }).then(
-      (r) => reply(r ? { result: { id: r.id, status: r.status } } : { error: { code: -32000, message: 'this handoff has already ended' } }),
+    const own = link.h;
+    let status = 'ended';
+    answering.add(ws);
+    void endHandoff(link.s, own, result, note, { via: 'live_link' }).then(
+      (r) => { if (r) status = r.status; reply(r ? { result: { id: r.id, status: r.status } } : { error: { code: -32000, message: 'this handoff has already ended' } }); },
       (e) => reply({ error: { code: -32000, message: `the handoff could not be completed: ${(e as Error).message}` } }),
-    );
+    ).finally(() => {
+      answering.delete(ws);
+      // The answer is out: a link whose handoff is over closes now (ended() left it open for this).
+      if (gates.get(link.s)?.id !== own) closeWs(ws, 1000, `handoff ${status}`);
+    });
     return true;
   }
   reply({ error: { code: -32601, message: `${m.method} is not a Platinum method` } });
@@ -1145,7 +1676,9 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
 
 /** Tests: what this process knows, and a way to start clean. */
 export const _test = {
-  gates, sockets, pollOnce, started, ended, revoked, opened, ackKey, acksAllow,
+  gates, sockets, pollOnce, started, ended, revoked, sweep, opened, ackKey, acksAllow, closeStreamsOff,
+  contextBudget: () => contextBudget.diagnostics(),
+  orgContextBudget: () => orgContextBudget.diagnostics(),
   FENCE_AFTER_MS, ACK_GAP_MS, STALE_ACK_MS,
   /** This process has just read the handoffs. */
   markFresh() { lastReadAt = Date.now(); },
@@ -1170,15 +1703,18 @@ export const _test = {
   /** A client made as the relay's own are (without the watchdog), for a test's wrapper around it. */
   makePollDb: () => makeRaw('test').db,
   setDiscoveryStartMs(ms: number) { discoveryStartMs = ms; },
+  setAgentWaitMs(ms: number) { agentWaitMs = ms; },
   setHoldMs(ms: number) { holdMs = ms; },
+  setScreenGreetingMs(ms: number) { screenGreetingMs = ms; },
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */
   setPolling(on: boolean) { pollingOn = on; },
   reset() {
-    gates.clear(); sockets.clear(); opened.clear(); watching.clear();
+    for (const s of sockets) releaseContexts(tagOf(s)?.agent);
+    gates.clear(); sockets.clear(); opened.clear(); watching.clear(); holds.clear();
     lastReadAt = 0; ackedAt = null; ackSentAt = -Infinity; wroteRow = false; gcAt = 0; steps = Promise.resolve(); retired = false;
     pollSeq = 0; seenIn.clear(); redo = false;
-    pollingOn = true; discoveryStartMs = 10_000; holdMs = 300; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;
-    watchdogMs = POLL_DEADLINE_MS + 1000; localSlackMs = 5000;
+    pollingOn = true; discoveryStartMs = 10_000; screenGreetingMs = 10_000; holdMs = 300; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;
+    watchdogMs = POLL_DEADLINE_MS + 1000; localSlackMs = 5000; agentWaitMs = AGENT_WAIT_MS;
     if (timer) { clearInterval(timer); timer = null; }
   },
 };
