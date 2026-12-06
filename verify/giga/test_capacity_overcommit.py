@@ -99,7 +99,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return 200, {"ok": True, "org_id": "org_giga", "old": old, "entry": dict(cp.entry)}
         if path == "/v1/sandboxes" and self.command == "POST":
             ram = body["ram_mb"]
-            if ram > cp.entry.get("maxRamMb", 32768) or ram > 65536:
+            if ram > 32768:   # api/sandboxes.ts overRamSchemaMax: a plain create (no root_volume) stops at 32 GiB
+                return 400, {"error": f"ram_mb={ram} is past the largest memory this sandbox can have (32768 MB)",
+                             "code": "spec_over_tier_cap", "field": "ram_mb", "requested": ram, "cap": 32768}
+            if ram > cp.entry.get("maxRamMb", 32768):
                 return 400, {"error": "ram_mb over the plan limit", "code": "bad_request"}
             held = sum(b["ram_mb"] for b in cp.boxes.values())
             if held + ram > cp.org_cap():
@@ -192,7 +195,8 @@ class OrgRamOvercommitCheck(unittest.TestCase):
         self.assertLess(cp.org_cap(), 2 * 386_048 * RATIO - 2 * 65_536)
 
     def test_small_hosts_need_no_ballast(self):
-        cp = _CP([32_768])
+        # Sellable room (total x RATIO) a step under the 32 GiB plain-create cap: nothing to bring down.
+        cp = _CP([int((32_768 - 2 * 1024) / RATIO)])
         r = self.run_on(cp)
         self.assertEqual(r["status"], "pass", r["detail"])
         self.assertEqual(r["metrics"]["ballast_sandboxes"], 0)
