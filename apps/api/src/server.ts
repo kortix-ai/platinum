@@ -98,6 +98,7 @@ import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
+import { startBrowserWarmPool } from './browsers/warmPool';
 import { startBrowserTemplateCopies } from './browsers/regionCopies';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
@@ -494,6 +495,8 @@ const SOURCE_VERSION = (() => {
   return 'boot:' + new Date().toISOString().replace(/[:.]/g, '').slice(0, 15);
 })();
 console.log(`[control-plane] source-version = ${SOURCE_VERSION}`);
+// The browser warm pool keys its pooled browsers on the release (browsers/warmPool.ts poolClass).
+process.env.PT_SOURCE_VERSION ??= SOURCE_VERSION;
 
 // Error tracking. Uses SOURCE_VERSION as the release so an error spike ties
 // back to the deploy that caused it. No-op until PT_SENTRY_DSN is set.
@@ -3619,6 +3622,8 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
 startBrowserStaleStartSweep(() => regionLeader.isLeader());
+// Each granted org's browser warm pool, in this region (browsers/warmPool.ts; browsers.warm_pool_size 0 = off).
+startBrowserWarmPool(() => regionLeader.isLeader());
 // Session recordings: the leader reads every running recorded browser's chunks out, settles open
 // recordings of browsers that stopped, and erases recordings past their retention (regional).
 startRecordingKeeper(() => regionLeader.isLeader());
@@ -4066,7 +4071,9 @@ const server = Bun.serve(scopeServe({
         if (refused) return refused;
         // A sealed browser's sandbox gets no shell (browsers/sealedSandbox.ts); only browsers' sandboxes
         // are asked, once ownership is proven above, and an unsealed one is recorded as touched.
-        const { browserSandboxSealed } = await import('./browsers/sealedSandbox');
+        const { browserSandboxSealed, pooledBrowserSandbox } = await import('./browsers/sealedSandbox');
+        // A warm-pool browser's sandbox (browsers/warmPool.ts) is no caller's until claimed: not found.
+        if (pooledBrowserSandbox(row?.metadata)) return new Response('sandbox not found', { status: 404 });
         if (await browserSandboxSealed(sandboxId, row!.metadata, { touch: true })) {
           const sealedRefused = terminalPreflight(sandboxId, { ...row!, sealed: true }, auth, req.headers.get('upgrade'));
           if (sealedRefused) return sealedRefused;

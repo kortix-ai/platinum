@@ -1637,7 +1637,7 @@ export const volumes = pgTable('volumes', {
   // The volume's own history retention (vol/retention.ts parseRetention), set
   // at create or by PATCH: {"mode":"never_expire"[,"max_stored_bytes":N]} or
   // {"mode":"window","days":D,"keep_last":K}. NULL: the default policy
-  // (vol/policy.ts historyPolicy), every volume before 0240.
+  // (vol/policy.ts historyPolicy), every volume before 0241.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
@@ -1721,7 +1721,7 @@ export const volumeDirectory = pgTable('volume_directory', {
 // nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
 // and org-usage triggers, and this row is written on every read. retention:
 // the setting (volumes.retention) the visit that wrote the row applied; NULL
-// also for a row written before 0240. A never_expire value means none of the
+// also for a row written before 0241. A never_expire value means none of the
 // volume's commits is expired: a visit then reads no commit (retainVolume).
 export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   volumeId: text('volume_id').primaryKey(),
@@ -2260,7 +2260,7 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // plan named base_id and its commit lands only on that commit, on the head;
   // 'head_moved', it was released because the head was not its base, and
   // every later commit call answers 409 head_moved. NULL: no base_id, and
-  // every intent before 0239.
+  // every intent before 0240.
   baseCheck: text('base_check').$type<'bound' | 'head_moved'>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),

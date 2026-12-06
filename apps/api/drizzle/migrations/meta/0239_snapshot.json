@@ -1,5 +1,5 @@
 {
-  "id": "e47198f5-0bc7-4234-ad1e-098b5e6faeee",
+  "id": "6449b200-7bfc-4707-8610-6644001cfca9",
   "prevId": "6786fa78-78ae-435c-8adc-7e3eae74ac59",
   "version": "7",
   "dialect": "postgresql",
@@ -5948,6 +5948,12 @@
         "pristine_at": {
           "name": "pristine_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pool_key": {
+          "name": "pool_key",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -25505,12 +25511,6 @@
         },
         "message": {
           "name": "message",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "base_check": {
-          "name": "base_check",
           "type": "text",
           "primaryKey": false,
           "notNull": false
