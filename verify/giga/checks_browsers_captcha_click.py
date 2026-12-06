@@ -14,6 +14,7 @@ The widget loads from challenges.cloudflare.com, so the browser needs the intern
 import base64
 import contextlib
 import os
+import re
 import time
 
 from checks_browsers import _Cdp, _operator_key, browsers_on, failure_metric
@@ -30,7 +31,11 @@ const chl = '<!doctype html><html><head><title>Just a moment...</title></head><b
   + '<script>window.ptGo = function () { turnstile.render(document.getElementById("w"), { sitekey: "3x00000000000000000000FF",'
   + ' callback: function () { document.cookie = "giga_clr=1; path=/"; location.reload(); } }); };</script>'
   + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=ptGo&render=explicit" async defer></script></body></html>';
+const widget = '<!doctype html><html><head><title>Sign in</title>'
+  + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>'
+  + '<body><form><input name="user"><div class="cf-turnstile" data-sitekey="3x00000000000000000000FF"></div></form></body></html>';
 http.createServer((req, res) => {
+  if (req.url.startsWith('/widget')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(widget); }
   if (req.url.startsWith('/cdn-cgi/challenge-platform/')) { res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(''); }
   if (/(^|;\s*)giga_clr=1/.test(req.headers.cookie || '')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<!doctype html><title>welcome</title><h1>welcome</h1>'); }
   res.writeHead(403, { 'content-type': 'text/html' }); res.end(chl);
@@ -107,13 +112,13 @@ def _granted(ctx, grants):
             patch({"unset": gone})
 
 
-def _create_with_click(ctx, want):
+def _create_with_click(ctx, want, captcha=None):
     """A running browser with captcha "auto" whose agent's config has the click as `want`: the grant reaches every
     control-plane node within a config refresh, so a create before it is deleted and made again. (id, sandbox, cdp url)."""
     end = clock() + SETTLE_S
     while True:
         ctx.reserve()
-        code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-cfclick-{os.urandom(4).hex()}", "captcha": {"solve": "auto", "max_solves": 2}},
+        code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-cfclick-{os.urandom(4).hex()}", "captcha": captcha or {"solve": "auto", "max_solves": 2}},
                                 timeout=240, retry_503=False)
         if code == 503 and isinstance(made, dict) and made.get("code") in ("captcha_solving_unavailable", "browser_template_unavailable"):
             raise Skip(f"this target cannot make the browser: {made.get('code')}")
@@ -136,13 +141,53 @@ def _create_with_click(ctx, want):
         time.sleep(3)
 
 
-def _welcome_ms(ctx, sid, cdp, within_s):
-    """The challenge-shaped page served in the guest, opened by a client that never clicks: ms until it is "welcome", or None."""
+def _serve(ctx, sid):
+    """The check's pages, served in the guest on localhost:PORT."""
     script = base64.b64encode(_PAGE_SERVER.encode()).decode()
     ctx.exec(sid, f"echo {script} | base64 -d > /tmp/giga-cfchl.js && rm -f /tmp/giga-cfchl.ready && "
                   "(setsid node /tmp/giga-cfchl.js </dev/null >/tmp/giga-cfchl.log 2>&1 &) && "
                   "i=0; until [ -f /tmp/giga-cfchl.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done; "
                   "[ -f /tmp/giga-cfchl.ready ] || { tail -c 300 /tmp/giga-cfchl.log; exit 1; }", timeout_ms=30000)
+
+
+@check("browsers.captcha_wait_ends_on_checkbox", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_captcha_wait_ends_on_checkbox(ctx):
+    """A Turnstile widget that shows its checkbox ends the agent's wait at once: the solver is asked within 4.5 s of the detection, not after the 6 s wait; free here (a spend cap below one solve refuses it)."""
+    with browsers_on(ctx), failure_metric(ctx):
+        with _granted(ctx, {"captchaSolving": True, "captchaClick": False}):
+            bid, sid, cdp = _create_with_click(ctx, False, {"solve": "auto", "max_spend_usd": 0.001})
+            try:
+                _serve(ctx, sid)
+                c = _Cdp(cdp)
+                try:
+                    t = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+                    a = c.call("Target.attachToTarget", {"targetId": t.get("targetId"), "flatten": True}) or {}
+                    if not a.get("sessionId"):
+                        raise Fail(f"no session on a new tab: {t} {a}")
+                    c.call("Page.navigate", {"url": f"http://localhost:{PORT}/widget"}, session=a["sessionId"], timeout=30)
+                    asked, end = None, clock() + 25
+                    while asked is None and clock() < end:
+                        time.sleep(1)
+                        out = ctx.exec(sid, "grep -a 'captcha turnstile on localhost: asking the solver' /var/log/pt-app.log | tail -1")[0]
+                        m = re.search(r"asking the solver (\d+) ms after its detection", out)
+                        asked = int(m.group(1)) if m else None
+                finally:
+                    c.close()
+                if asked is None:
+                    raise Fail("the agent never asked the solver about the interactive Turnstile widget within 25 s")
+                ctx.time("browsers_captcha_turnstile_wait", asked)
+                if asked >= 4500:
+                    raise Fail(f"the solver was asked {asked} ms after the detection: the wait did not end when the checkbox showed")
+                rep = _report(ctx, bid)
+                if rep.get("totals", {}).get("spend_usd") != 0:
+                    raise Fail(f"a solve was billed past a spend cap below one solve: {str(rep)[:300]}")
+            finally:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+
+
+def _welcome_ms(ctx, sid, cdp, within_s):
+    """The challenge-shaped page served in the guest, opened by a client that never clicks: ms until it is "welcome", or None."""
+    _serve(ctx, sid)
     c = _Cdp(cdp)
     try:
         t = c.call("Target.createTarget", {"url": "about:blank"}) or {}

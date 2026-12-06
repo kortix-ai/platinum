@@ -1136,7 +1136,11 @@ class Agent {
     // (c) the solver.
     const { frameId, loaderId, solved, visible, callback, ...challenge } = cap;
     if (opts.action && cap.type === 'recaptcha_v3') challenge.action = opts.action;
+    // When, from the detection, the solver is asked (and how long it took): the ladder's timing in the guest's log.
+    const t1 = Date.now();
+    this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: asking the solver ${t1 - t0} ms after its detection`);
     const ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
+    this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: the solver answered in ${Date.now() - t1} ms (${ans && ans.solution ? 'solved' : (ans && ans.code) || 'no answer'})`);
     if (!ans || !ans.solution) {
       this.markDone(sessionId, key, nav);
       const r = { ...view, outcome: 'failed', code: (ans && ans.code) || 'solver_failed', error: ans && ans.error, ms: Date.now() - t0 };
