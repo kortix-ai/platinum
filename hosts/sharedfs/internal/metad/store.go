@@ -560,6 +560,11 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 // putLocalD: deferUp leaves a chunk stored new here for the peer to upload
 // (pair.go): it is neither kept fresh nor queued, unless too many wait.
 func (s *ChunkStore) putLocalD(sha string, data []byte, confirmed, inReserve bool, fc *freshChunk, deferUp bool) error {
+	return s.putLocalP(sha, data, confirmed, inReserve, fc, deferUp, pairFirstCheck)
+}
+
+// putLocalP: putLocalD whose deferred chunk is first asked about after ask.
+func (s *ChunkStore) putLocalP(sha string, data []byte, confirmed, inReserve bool, fc *freshChunk, deferUp bool, ask time.Duration) error {
 	if !validSha(sha) {
 		return fmt.Errorf("bad sha %q", sha)
 	}
@@ -631,7 +636,7 @@ func (s *ChunkStore) putLocalD(sha string, data []byte, confirmed, inReserve boo
 	}
 	s.mu.Unlock()
 	s.puts.Add(1)
-	if confirmed || s.s3 == nil || deferUp && s.deferUpload(sha) {
+	if confirmed || s.s3 == nil || deferUp && s.deferUpload(sha, ask) {
 		return nil
 	}
 	if fc != nil {
@@ -736,8 +741,14 @@ func (s *ChunkStore) putReplicatedS(sha string, data []byte, inReserve bool, fc 
 	if s.overlapsUpload(sha, inReserve, fc) {
 		return s.putOverlapped(sha, data, inReserve, arrived)
 	}
-	if err := s.putLocalD(sha, data, false, inReserve, fc, s.pairDefers(true)); err != nil {
+	// a deferred copy is asked about once this PUT is answered: the
+	// peer's copy may still be arriving there until then
+	deferUp := s.pairDefers(true)
+	if err := s.putLocalP(sha, data, false, inReserve, fc, deferUp, pairHold); err != nil {
 		return err
+	}
+	if deferUp {
+		defer s.armPairWait(sha)
 	}
 	if s.peer != "" {
 		if err := s.peerCopy(sha, data, ps); err != nil {

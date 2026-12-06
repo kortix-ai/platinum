@@ -247,6 +247,10 @@ var (
 	// pairErrGrace: how long the uploader may be unreachable (a restart)
 	// before the node uploads its deferred chunks itself
 	pairErrGrace = 30 * time.Second
+	// pairHold: how long a primary's deferred chunk waits unasked while its
+	// PUT still runs (the peer's copy may still be on its way); the PUT's
+	// end asks sooner (armPairWait). Past both of its 30 s peer attempts.
+	pairHold = 2 * time.Minute
 )
 
 const (
@@ -275,7 +279,7 @@ func (s *ChunkStore) pairDefers(primary bool) bool {
 // deferUpload: sha (stored here, unconfirmed) waits for the peer's upload;
 // false when it is queued here already or too many wait (it is uploaded
 // here).
-func (s *ChunkStore) deferUpload(sha string) bool {
+func (s *ChunkStore) deferUpload(sha string, ask time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pairWaits[sha] != nil {
@@ -288,12 +292,24 @@ func (s *ChunkStore) deferUpload(sha string) bool {
 		s.pairWaits = map[string]*pairWait{}
 	}
 	now := time.Now()
-	w := &pairWait{next: now.Add(pairFirstCheck)}
+	w := &pairWait{next: now.Add(ask)}
 	s.pairWaits[sha] = w
 	if s.pairDue.IsZero() || w.next.Before(s.pairDue) {
 		s.pairDue = w.next
 	}
 	return true
+}
+
+// armPairWait: the PUT that deferred sha is answered (the peer holds it,
+// or does not and never will from this PUT): ask the peer after
+// pairFirstCheck, not pairHold.
+func (s *ChunkStore) armPairWait(sha string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w := s.pairWaits[sha]; w != nil && w.tries == 0 {
+		w.next = time.Now().Add(pairFirstCheck)
+		s.notePairDueLocked(w.next)
+	}
 }
 
 // claimFirstOf claims, several at once, the chunks of an upload batch

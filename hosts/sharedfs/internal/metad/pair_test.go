@@ -32,6 +32,7 @@ type pairOpts struct {
 	s3         [2]string
 	prefix     [2]string
 	slowDir    time.Duration
+	slowDir1   time.Duration // node 1 only
 	proxy0     func(next string) string // node 0's peer URL, given node 1's
 }
 
@@ -46,7 +47,7 @@ func newPair(t *testing.T, o pairOpts) *pairEnv {
 	e := &pairEnv{}
 	for i := range 2 {
 		cfg := DefaultConfig()
-		cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), o.slowDir > 0
+		cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), o.slowDir > 0 || o.slowDir1 > 0
 		peer := "http://" + hls[1-i].Addr().String()
 		if i == 0 && o.proxy0 != nil {
 			peer = o.proxy0(peer)
@@ -64,6 +65,9 @@ func newPair(t *testing.T, o pairOpts) *pairEnv {
 		s, err := New(cfg, kv)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if d := o.slowDir1; i == 1 && d > 0 {
+			s.chunks.syncDir = func(*os.File) error { time.Sleep(d); return nil }
 		}
 		if o.slowDir > 0 {
 			d := o.slowDir
@@ -506,4 +510,22 @@ func TestPairPeerRestartWaitedOut(t *testing.T) {
 		t.Fatalf("took over %d chunks during a %v outage of a peer still uploading them", got, 500*time.Millisecond)
 	}
 	waitFor(t, "take over once the peer stays unreachable", func() bool { return cs0.pairTaken.Load() == n })
+}
+
+// The replica stores slowly (a busy disk) while the primary's copy is long
+// stored: the primary does not ask about the chunk before its PUT is
+// answered, so it never finds the replica without it and uploads nothing.
+func TestPairSlowReplicaNotTakenOver(t *testing.T) {
+	shortPair(t)
+	f, u := newFakeS3(t)
+	e := newPair(t, pairOpts{durability: "peer", s3: [2]string{u, u}, slowDir1: 600 * time.Millisecond})
+	raw := randChunk(64 << 10)
+	if st, msg := pairPut(t, e.http[0], shaHex(raw), dedupe.Encode(raw), codec); st != 200 {
+		t.Fatalf("%d %s", st, msg)
+	}
+	waitFor(t, "both settle", func() bool { return settled(e) })
+	cs0 := e.s[0].chunks
+	if cs0.pairTaken.Load() != 0 || cs0.s3PutBytes.Load() != 0 || f.countKind("recipes") != 1 {
+		t.Fatalf("primary took over %d, uploaded %d bytes", cs0.pairTaken.Load(), cs0.s3PutBytes.Load())
+	}
 }
