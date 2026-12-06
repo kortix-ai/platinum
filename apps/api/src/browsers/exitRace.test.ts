@@ -13,8 +13,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  EXIT_RACE_BUDGET_MS, EXIT_RACE_CANDIDATES, EXIT_RACE_HOLD_MS, parseTrace, probeExit, raceExits, startExitRace,
-  type ExitRaceOutcome, type ExitTarget,
+  EXIT_RACE_BUDGET_MS, EXIT_RACE_CANDIDATES, EXIT_RACE_HOLD_MS, EXIT_RACE_LOOKUP_TARGET, EXIT_RACE_TARGET, parseTrace, probeExit, raceExits, startExitRace,
+  type ExitAnswer, type ExitRaceOutcome, type ExitTarget,
 } from './exitRace';
 import { exitRaceSessionKey } from '../residentialProxy';
 
@@ -22,7 +22,8 @@ let dir = '', ca = '', key: Buffer;
 const servers = new Map<string, { srv: tls.Server; port: number }>();
 const target: ExitTarget = { host: 'localhost', port: 443, path: '/cdn-cgi/trace' };
 
-/** A TLS server that answers every GET with a trace from `country` ('' = no ip line, 'http500' = a 500). */
+/** A TLS server that answers every GET with a trace from `country` ('' = no ip line, 'http500' = a 500),
+ *  or, for a `country` that is a JSON object, with that object as a lookup's JSON (ipinfo.io's /json). */
 async function exitSite(country: string): Promise<number> {
   const had = servers.get(country);
   if (had) return had.port;
@@ -30,6 +31,7 @@ async function exitSite(country: string): Promise<number> {
     s.on('error', () => {});
     s.once('data', () => {
       if (country === 'http500') return void s.end('HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n');
+      if (country.startsWith('{')) return void s.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${country.length}\r\n\r\n${country}`);
       const body = country ? `fl=1\nh=www.cloudflare.com\nip=203.0.113.${country.charCodeAt(0)}\nts=1\nloc=${country}\ntls=TLSv1.3\n` : 'fl=1\nloc=US\n';
       s.end(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
     });
@@ -215,7 +217,7 @@ describe('raceExits', () => {
     expect(o.win).toBeNull();
     expect(o.tried).toBe(1);
     expect(Date.now() - t0).toBeLessThan(1000);
-    expect(await raceExits([], { target, probe })).toEqual({ win: null, tried: 0, seen: [], ms: 0 });
+    expect(await raceExits([], { target, probe })).toEqual({ win: null, tried: 0, seen: [], ms: 0, missed: [] });
     for (const p of [bad, good]) p.close();
   });
 });
@@ -224,7 +226,7 @@ describe('startExitRace', () => {
   const BRW = 'brw_01KZ00000000000000000000AA';
   const on = () => true;
   const yes = async () => true;
-  const plan = (_org: string, _country: string | null, keys: string[]) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) });
+  const plan = (_org: string, _country: unknown, keys: string[]) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) });
   const won = (c: Array<{ key: string }>, i: number): ExitRaceOutcome => ({
     win: { key: c[i]!.key, index: i, ms: 321, ip: '198.51.100.9', country: 'US', wrongCountry: false }, tried: 2, seen: ['x', 'y'], ms: 321,
   });
@@ -237,7 +239,7 @@ describe('startExitRace', () => {
   });
 
   test('races the browser\'s own candidate sessions in the proxy\'s country, records the winner with its provider, and answers it', async () => {
-    let asked: { country: string | null; keys: string[] } | null = null;
+    let asked: { country: unknown; keys: string[] } | null = null;
     let raceCountry: string | null | undefined;
     const recorded: unknown[] = [];
     const race = startExitRace('org_a', BRW, { country: 'US' }, null, {
@@ -289,5 +291,81 @@ describe('startExitRace', () => {
     expect(recorded).toEqual([['sbx_a', null], ['sbx_b', null]]);
     expect(none).toMatchObject({ win: null, tried: 4, country: 'BA' });
     expect(threw).toMatchObject({ win: null, tried: 0 });
+  });
+});
+
+// Targeting (#4052) on the race: a targeted proxy (a state, city, ASN or the mobile pool) races the
+// targeted session, looks each exit up in full with the same one GET, and passes over an exit outside
+// the target inside the same budget, as one from another country. Nothing is added to an untargeted race.
+describe('a targeted race', () => {
+  const lookup = (o: Record<string, unknown>) => JSON.stringify({ ip: '198.51.100.7', city: 'Los Angeles', region: 'California', country: 'US', timezone: 'America/Los_Angeles', ...o });
+  const jsonTarget: ExitTarget = { host: 'localhost', port: 443, path: '/json', format: 'json' };
+
+  test('the lookup the guest\'s check makes, through the exit: its IP, country, zone, city, region and AS number', async () => {
+    expect(EXIT_RACE_LOOKUP_TARGET).toMatchObject({ host: 'ipinfo.io', port: 443, path: '/json', format: 'json' });
+    const p = await proxy(10, 200, 'u:p', lookup({ org: 'AS7922 Comcast Cable Communications, LLC' }));
+    const a = await probeExit(p.url, jsonTarget, 5000, undefined, trust());
+    expect(a).toMatchObject({ ip: '198.51.100.7', country: 'US', timezone: 'America/Los_Angeles', city: 'Los Angeles', region: 'California', asn: 7922 });
+    // A lookup that names no IP is no answer.
+    const none = await proxy(10, 200, 'u:p', JSON.stringify({ country: 'US' }));
+    await expect(probeExit(none.url, jsonTarget, 5000, undefined, trust())).rejects.toThrow(/no exit IP/);
+    p.close(); none.close();
+  });
+
+  test('an exit in the country but outside the target is passed over for one inside it; with none inside, no winner and why', async () => {
+    const outside = await proxy(10, 200, 'u:p', lookup({ ip: '198.51.100.1', org: 'AS701 Verizon' }));
+    const inside = await proxy(250, 200, 'u:p', lookup({ ip: '198.51.100.2', org: 'AS7922 Comcast' }));
+    const accept = (a: ExitAnswer) => (a.asn === 7922 ? null : { code: 'proxy_exit_asn_mismatch' as const, message: `AS${a.asn}` });
+    const o = await raceExits([cand(0, outside), cand(1, inside)], { target: jsonTarget, country: 'us', budgetMs: 3000, probe, accept });
+    expect(o.win).toMatchObject({ index: 1, ip: '198.51.100.2', asn: 7922, wrongCountry: false });
+    expect(o.missed).toEqual([{ code: 'proxy_exit_asn_mismatch', message: 'AS701' }]);
+    expect(o.seen[0]).toContain('AS701 (proxy_exit_asn_mismatch)');
+    // Every exit outside: the race ends as soon as every try answered, not at the budget, and keeps none.
+    const t0 = Date.now();
+    const all = await raceExits([cand(0, outside)], { target: jsonTarget, country: 'us', budgetMs: 3000, probe, accept });
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect([all.win, all.missed?.length]).toEqual([null, 1]);
+    outside.close(); inside.close();
+  });
+
+  const BRW = 'brw_01KZ00000000000000000000AB';
+  const won = (c: Array<{ key: string }>): ExitRaceOutcome => ({
+    win: { key: c[0]!.key, index: 0, ms: 300, ip: '198.51.100.2', country: 'US', timezone: 'America/Los_Angeles', city: 'Los Angeles', region: 'California', asn: 7922, wrongCountry: false },
+    tried: 2, seen: ['198.51.100.1 US AS701 (proxy_exit_asn_mismatch) in 120 ms', '198.51.100.2 US AS7922 in 300 ms'], ms: 300,
+    missed: [{ code: 'proxy_exit_asn_mismatch', message: 'AS701' }],
+  });
+
+  test('startExitRace hands the candidates the whole target, races the lookup with the target\'s own check, and answers the exit in full', async () => {
+    let asked: unknown;
+    let raceOpts: Parameters<typeof raceExits>[1];
+    const race = startExitRace('org_a', BRW, { country: 'US', target: { state: 'US-CA', asn: 7922, strict_target: true } }, null, {
+      enabled: () => true, allowed: async () => true,
+      candidates: (_o, t, keys) => { asked = t; return { provider: 'brightdata', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) }; },
+      race: async (c, o) => { raceOpts = o; return won(c); },
+      record: async () => true,
+    })!;
+    const s = await race.settle('sbx_t');
+    expect(asked).toEqual({ country: 'us', state: 'US-CA', asn: 7922, strict_target: true });
+    expect(raceOpts!.target).toBe(EXIT_RACE_LOOKUP_TARGET);
+    // The check is the exit check's own (exitTargetRefusal): AS701 is refused, AS7922 in Los Angeles passes,
+    // and with strict_target an exit placed in another state is refused.
+    const a = (o: Partial<ExitAnswer>): ExitAnswer => ({ ms: 1, ip: '198.51.100.9', country: 'US', ...o });
+    expect(raceOpts!.accept!(a({ asn: 701, region: 'California' }))?.code).toBe('proxy_exit_asn_mismatch');
+    expect(raceOpts!.accept!(a({ asn: 7922, region: 'California', city: 'Los Angeles' }))).toBeNull();
+    expect(raceOpts!.accept!(a({ asn: 7922, region: 'Texas', city: 'Austin' }))?.code).toBe('proxy_exit_outside_target');
+    expect(s).toMatchObject({ kept: true, missed: [{ code: 'proxy_exit_asn_mismatch' }], win: { ip: '198.51.100.2', asn: 7922, city: 'Los Angeles', region: 'California', timezone: 'America/Los_Angeles' } });
+  });
+
+  test('an untargeted race is #4106\'s: the country alone to the candidates, Cloudflare\'s trace, no target check', async () => {
+    let asked: unknown;
+    let raceOpts: Parameters<typeof raceExits>[1];
+    await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: () => true, allowed: async () => true,
+      candidates: (_o, t, keys) => { asked = t; return { provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) }; },
+      race: async (c, o) => { raceOpts = o; return won(c); }, record: async () => true,
+    })!.settle('sbx_u');
+    expect(asked).toBe('us');
+    expect(raceOpts).toEqual({ country: 'us' });
+    expect(EXIT_RACE_TARGET.path).toBe('/cdn-cgi/trace');
   });
 });

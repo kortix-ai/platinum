@@ -50,6 +50,7 @@ import {
   type CaptchaType, type Challenge, type Solution, type SolverCode,
 } from './captchaSolver';
 import type { ProxyView, Upstream } from './proxy';
+import type { AutoState } from './auto';
 import { CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_JS, CAPTCHA_CONFIG, captchaAgentInstallCmd, captchaOnceCmd } from './image';
 
 // ── settings ────────────────────────────────────────────────────────────────
@@ -93,23 +94,27 @@ export function mintCaptchaToken(browserId: string): { token: string; hash: stri
 }
 const TOKEN = /^ptc_(brw_[0-9A-HJKMNP-TV-Z]{26})_[A-Za-z0-9_-]{43}$/;
 
-type TokenBrowser = {
-  id: string; orgId: string; sandboxId: string | null; captcha: CaptchaSettings; proxy: ProxyView | null;
+/** The browser a guest token names: CAPTCHA solving (captcha null = off) and/or mode "auto". */
+type GuestBrowser = {
+  id: string; orgId: string; sandboxId: string | null; captcha: CaptchaSettings | null; auto: AutoState | null; proxy: ProxyView | null;
   proxyEnc: { v: 2; n: string; c: string } | null;
 };
+/** The browser of the CAPTCHA routes: one created with captcha. */
+type TokenBrowser = GuestBrowser & { captcha: CaptchaSettings };
+const withCaptcha = (b: GuestBrowser): TokenBrowser | null => (b.captcha ? b as TokenBrowser : null);
 
-async function browserForToken(token: string): Promise<TokenBrowser | null> {
+async function browserForToken(token: string): Promise<GuestBrowser | null> {
   const m = TOKEN.exec(token);
   if (!m) return null;
   const [row] = await db.select({
     orgId: browsers.orgId, sandboxId: browsers.sandboxId, hash: browsers.captchaTokenHash, captcha: browsers.captcha,
-    proxy: browsers.proxy, proxyEnc: browsers.proxyEnc,
+    auto: browsers.auto, proxy: browsers.proxy, proxyEnc: browsers.proxyEnc,
   }).from(browsers).where(and(eq(browsers.id, m[1]), isNull(browsers.deletedAt))).limit(1);
-  if (!row?.hash || !row.captcha) return null;
+  if (!row?.hash || (!row.captcha && !row.auto)) return null;
   const a = Buffer.from(row.hash, 'hex'), b = Buffer.from(hashToken(token), 'hex');
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
   if (!browsersEnabled(row.orgId, false)) return null;
-  return { id: m[1], orgId: row.orgId, sandboxId: row.sandboxId, captcha: row.captcha, proxy: row.proxy ?? null, proxyEnc: row.proxyEnc ?? null };
+  return { id: m[1], orgId: row.orgId, sandboxId: row.sandboxId, captcha: row.captcha ?? null, auto: row.auto ?? null, proxy: row.proxy ?? null, proxyEnc: row.proxyEnc ?? null };
 }
 
 // ── what the agent sends ────────────────────────────────────────────────────
@@ -678,7 +683,8 @@ export const captchaGuestRoute = new Hono()
     await next();
   })
   .post(`${GUEST_PREFIX}/solves`, async (c) => {
-    const b = c.get('captchaBrowser' as never) as TokenBrowser;
+    const b = withCaptcha(c.get('captchaBrowser' as never) as GuestBrowser);
+    if (!b) return c.json({ error: 'this browser was created without captcha', code: 'captcha_off' }, 409);
     const body = await c.req.json().catch(() => null) as { challenge?: unknown; manual?: unknown } | null;
     const p = ChallengeBody.safeParse(body?.challenge);
     if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad challenge', code: 'bad_request' }, 400);
@@ -690,12 +696,14 @@ export const captchaGuestRoute = new Hono()
     return c.json(solveOut(await askSolve(b, p.data as Challenge, manual ? 'manual' : 'auto')));
   })
   .get(`${GUEST_PREFIX}/solves/:id`, async (c) => {
-    const b = c.get('captchaBrowser' as never) as TokenBrowser;
+    const b = withCaptcha(c.get('captchaBrowser' as never) as GuestBrowser);
+    if (!b) return c.json({ error: 'this browser was created without captcha', code: 'captcha_off' }, 409);
     const o = await pollSolve(b, c.req.param('id'));
     return o ? c.json(solveOut(o)) : c.json({ error: 'no such solve', code: 'not_found' }, 404);
   })
   .post(`${GUEST_PREFIX}/exit`, async (c) => {
-    const b = c.get('captchaBrowser' as never) as TokenBrowser;
+    const b = withCaptcha(c.get('captchaBrowser' as never) as GuestBrowser);
+    if (!b) return c.json({ error: 'this browser was created without captcha', code: 'captcha_off' }, 409);
     const p = z.object({ type: z.enum(CAPTCHA_TYPES), url: S(4096) }).safeParse(await c.req.json().catch(() => null));
     if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
     // Only the auto ladder moves an exit: a manual browser's client decides for itself.
@@ -705,12 +713,55 @@ export const captchaGuestRoute = new Hono()
     return c.json(await moveCaptchaExit(b, p.data));
   })
   .post(`${GUEST_PREFIX}/events`, async (c) => {
-    const b = c.get('captchaBrowser' as never) as TokenBrowser;
+    const g = c.get('captchaBrowser' as never) as GuestBrowser;
     const p = AgentEventBody.safeParse(await c.req.json().catch(() => null));
     if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad event', code: 'bad_request' }, 400);
-    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many events for this browser', code: 'rate_limited' }, 429); }
-    await agentReport(b, p.data);
+    if (!allowReport(g.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many events for this browser', code: 'rate_limited' }, 429); }
+    const b = withCaptcha(g);
+    if (b) await agentReport(b, p.data);
     return c.json({ ok: true });
+  })
+  // mode "auto" (auto.ts): the agent's verdict blocked a page; the answer is the browser's next
+  // egress, applied before it answers ("reload"), or why there is none.
+  .post(`${GUEST_PREFIX}/egress`, async (c) => {
+    const b = c.get('captchaBrowser' as never) as GuestBrowser;
+    if (!b.auto) return c.json({ error: 'this browser is not in mode "auto"', code: 'auto_off' }, 409);
+    const { EgressBody, egressForBlock } = await import('./auto');
+    const p = EgressBody.safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
+    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many reports for this browser', code: 'rate_limited' }, 429); }
+    return c.json(await egressForBlock({ id: b.id, orgId: b.orgId, sandboxId: b.sandboxId, auto: b.auto }, p.data.url, p.data.signal, p.data.direct_ok ?? [], p.data.egress));
+  })
+  // The page after a move passed the verdict: the host is remembered for the org, only for a host
+  // this browser was moved for and while the org has auto (auto.ts rememberRoute).
+  .post(`${GUEST_PREFIX}/egress/worked`, async (c) => {
+    const b = c.get('captchaBrowser' as never) as GuestBrowser;
+    if (!b.auto) return c.json({ error: 'this browser is not in mode "auto"', code: 'auto_off' }, 409);
+    const { WorkedBody, rememberRoute } = await import('./auto');
+    const p = WorkedBody.safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
+    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many reports for this browser', code: 'rate_limited' }, 429); }
+    const kept = await rememberRoute({ id: b.id, orgId: b.orgId, sandboxId: b.sandboxId, auto: b.auto }, p.data.url, p.data.signal ?? null);
+    return kept ? c.json({ ok: true }) : c.json({ error: 'no move of this browser was made for that host', code: 'no_change' }, 409);
+  })
+  // Clean loads on the exit: enough of them take the browser back to the datacenter address (auto.ts egressForClean).
+  .post(`${GUEST_PREFIX}/egress/clean`, async (c) => {
+    const b = c.get('captchaBrowser' as never) as GuestBrowser;
+    if (!b.auto) return c.json({ error: 'this browser is not in mode "auto"', code: 'auto_off' }, 409);
+    const { CleanBody, egressForClean } = await import('./auto');
+    const p = CleanBody.safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
+    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many reports for this browser', code: 'rate_limited' }, 429); }
+    return c.json(await egressForClean({ id: b.id, orgId: b.orgId, sandboxId: b.sandboxId, auto: b.auto }, p.data.hosts));
+  })
+  // The browser's egress as it is now: what an agent (re)started in the guest works from, never the
+  // egress its config was written with at create, and what it asks on the exit to learn of a return
+  // past the residential budget (auto.ts egressNow).
+  .get(`${GUEST_PREFIX}/egress`, async (c) => {
+    const b = c.get('captchaBrowser' as never) as GuestBrowser;
+    if (!b.auto) return c.json({ error: 'this browser is not in mode "auto"', code: 'auto_off' }, 409);
+    const { egressNow } = await import('./auto');
+    return c.json(await egressNow({ id: b.id, orgId: b.orgId, sandboxId: b.sandboxId, auto: b.auto }));
   });
 
 // ── the guest side of a create, and a manual pass ───────────────────────────
@@ -723,10 +774,13 @@ const AGENT_READY_WAIT_S = 20;
  * the browser user's reach), and proves the supervisor runs it (image.ts captchaAgentInstallCmd).
  * The agent goes first, so the supervisor's loop never starts the config without it.
  */
-export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings): Promise<void> {
+export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null): Promise<void> {
   let wait: Record<string, unknown> = {};
   try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
-  const config = JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s.solve, wait });
+  // `egress`: an auto browser's egress at start; the agent then watches every page for blocks
+  // (auto.ts) and resets Chromium's connections after a change. Absent for a fixed egress.
+  const egress = auto && auto.egress !== 'fixed' ? auto.egress : undefined;
+  const config = JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait, ...(egress ? { egress, reset_sockets: true } : {}) });
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);

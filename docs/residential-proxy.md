@@ -52,6 +52,52 @@ Every web request from the sandbox now leaves from a residential address in the 
 
 `country` is a two-letter ISO 3166-1 code in lower case, such as `us` or `de`.
 
+## Target a state, city or network
+
+Narrow the exit beyond its country with `state`, `city`, `asn` or `network`.
+
+```ts
+const sbx = await client.sandboxes.create(
+  { cpu: 1, network: { residentialProxy: { country: "us", city: "Austin", strict_target: true } } },
+  { waitForRunning: true },
+);
+```
+```python
+sbx = client.sandboxes.create(
+    cpu=1,
+    network={"residential_proxy": {"country": "us", "asn": 7922}},
+    wait_for_running=True,
+)
+```
+```bash
+pt api POST /v1/sandboxes/$ID/network -d '{"residential_proxy": {"country": "us", "state": "US-TX"}}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"residential_proxy": {"country": "us", "state": "US-TX"}}'
+```
+
+| Field | Meaning |
+| --- | --- |
+| `state` | ISO 3166-2 state or region, such as `US-CA`, or `CA` with `country: "us"`. Without `country`, the state gives it. |
+| `city` | The city as commonly spelled in English, such as `New York`. Needs `country` or `state`. |
+| `asn` | Autonomous system number of the exit's network, such as `7922` or `"AS7922"`. |
+| `network` | `residential` (the default) or `mobile`, for exits on mobile carriers. |
+| `strict_target` | `true` refuses an exit that lands outside the `state` or `city`. Needs a `state` or a `city`. |
+
+- Targeting is off until the deployment turns it on, for everyone or for your organization. Until then, a `state`, `city`, `asn` or `network: "mobile"` gets `400 residential_targeting_unsupported`. `network: "residential"` always works.
+- A combination none of the deployment's providers serves gets `400 residential_targeting_unsupported`, and the message says what each provider lacks. A filter you asked for is never dropped on the way to a provider.
+- Each combination is its own session, so its own exit address.
+
+**Check where the exit landed.** Before the create or the policy change applies, Platinum looks the sandbox's exit up through its own session. This adds a few seconds. An exit in another network than the `asn` is refused with `502 proxy_exit_asn_mismatch`, and nothing is created or changed. A `state` or `city` miss is reported, and refused with `502 proxy_exit_outside_target` only with `strict_target`. The answer carries what the lookup saw:
+
+```json
+"residential_exit": { "ip": "73.12.1.9", "country": "US", "city": "Austin", "region": "Texas", "asn": 7922, "in_target": true }
+```
+
+`in_target` is `false` when the exit is outside the `state`, `city` or `asn` you asked for, and `null` when the lookup did not say. [Browsers](browsers-identity.md#target-a-state-city-or-network) report their exits the same way.
+
 ## Turn it on for a running sandbox
 
 Turn it on by passing `residentialProxy` in the policy.
@@ -136,7 +182,10 @@ If the organization runs out of credits or has its purchases refunded, new web c
 | --- | --- |
 | `402 residential_proxy_requires_payment` | The organization has not bought credits. Trial and promotional credit do not count |
 | `400 residential_proxy_unavailable` | The proxy is not available on this deployment |
-| `400 network_policy_invalid` | A bad `country`, or too many `bypass` hosts |
+| `400 network_policy_invalid` | A bad `country`, `state`, `city` or `asn`, or too many `bypass` hosts |
+| `400 residential_targeting_unsupported` | Targeting is off for your organization, or no provider of the deployment serves the combination |
+| `502 proxy_exit_asn_mismatch` | The exit is in another network than the `asn`. Nothing was created or changed; try again for another exit |
+| `502 proxy_exit_outside_target` | With `strict_target`, the exit landed outside the `state` or `city`. Try again, or leave `strict_target` off |
 
 ## Billing
 

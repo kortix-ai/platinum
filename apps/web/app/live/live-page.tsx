@@ -3,6 +3,9 @@
 // tab strip, follow-agent, and, on a control link, the person's mouse and keyboard. A view link
 // shows "View only" and sends no input; the control plane refuses input on it anyway, so the
 // page is never the boundary. On a handoff's own link, the instructions and the Done button.
+// A drive link also gets an address bar. A link limited to origins (allowed_origins) names them,
+// and a navigation the browser refused (the guest's Platinum.navigationBlocked, or the link's own
+// refusal of an address) is said in words; the refusal itself is the guest's and the relay's.
 //
 // A headful browser (Platinum.getLiveInfo's `screen`) is drawn from its display stream instead
 // (app/dashboard/screen-view.tsx), the same link on SCREEN_PATH, once that connects; the CDP socket
@@ -23,9 +26,17 @@ import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
 const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',').map((s) => s.trim()).filter(Boolean);
 
 type Info = {
-  mode: 'view' | 'control'; expires_at: string; own_handoff: boolean; screen?: boolean;
+  mode: 'view' | 'control' | 'drive'; expires_at: string; own_handoff: boolean; screen?: boolean;
   handoff: { id: string; instructions: string | null; expires_at: string } | null;
+  /** The link's allowed origins as enforced (https://*.example.com: the site and its subdomains), or null. */
+  origin_rules?: string[] | null;
 };
+
+/** How long a refused navigation's message stays up. */
+const BLOCKED_MS = 8000;
+/** A refused navigation, for the person: where it was going and why it stayed. */
+const blockedText = (url: string, rules: readonly string[] | null | undefined) =>
+  `${url || 'That page'} was blocked: this link opens only ${rules?.length ? rules.join(', ') : 'its allowed sites'}.`;
 
 const tell = (event: string, extra: object = {}) => {
   if (typeof window === 'undefined' || window.parent === window) return;
@@ -61,6 +72,9 @@ function Viewer({ url }: { url: string }) {
   const [ended, setEnded] = useState<string | null>(null);   // the handoff's end, as the page saw it
   const [interact, setInteract] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [blocked, setBlocked] = useState<string | null>(null);
+  const [address, setAddress] = useState('');
+  const rulesRef = useRef<string[] | null>(null);
   const interactRef = useRef(false);
   interactRef.current = interact;
   const cvRef = useRef<HTMLCanvasElement | null>(null);
@@ -79,9 +93,20 @@ function Viewer({ url }: { url: string }) {
         setInfo((i) => (i ? { ...i, handoff: null } : i));
       }
       if (method === 'Platinum.handoffStarted') setInfo((i) => (i ? { ...i, handoff: p } : i));
+      if (method === 'Platinum.navigationBlocked') setBlocked(blockedText(String(p?.url ?? ''), rulesRef.current));
     },
   });
-  const control = info?.mode === 'control';
+  rulesRef.current = info?.origin_rules ?? null;
+  const drive = info?.mode === 'drive';
+  const control = info?.mode === 'control' || drive;
+
+  // An address the link refused (live-session.ts says why), as the same message.
+  useEffect(() => { if (live.navError) setBlocked(live.navError); }, [live.navError]);
+  useEffect(() => {
+    if (!blocked) return;
+    const t = setTimeout(() => setBlocked(null), BLOCKED_MS);
+    return () => clearTimeout(t);
+  }, [blocked]);
   const isLive = live.state === 'live';
   // The display stream, for a headful browser: shown once live; the screencast until then, and for good once it fails.
   const screenUrl = info?.screen ? screenUrlFrom(url) : null;
@@ -168,6 +193,7 @@ function Viewer({ url }: { url: string }) {
         <section className="lv-handoff lv-handoff-quiet" aria-live="polite">A person has control of this browser right now.</section>
       )}
       {ended && <section className="lv-handoff lv-handoff-quiet" aria-live="polite">Handoff {ended}. Control went back to the agent.</section>}
+      {blocked && <section className="lv-handoff lv-blocked" role="status">{blocked}</section>}
 
       <nav className="lv-tabs" aria-label="Tabs">
         {live.tabs.map((t) => (
@@ -180,7 +206,12 @@ function Viewer({ url }: { url: string }) {
       </nav>
       <div className="lv-bar">
         <span className={'lv-dot ' + (isLive ? 'on' : live.state === 'closed' ? 'off' : 'wait')} aria-hidden />
-        <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>
+        {drive ? (
+          <form className="lv-go" onSubmit={(e) => { e.preventDefault(); if (address.trim()) void live.navigate(address).then((ok) => { if (ok) setAddress(''); }); }}>
+            <input className="lv-address" value={address} onChange={(e) => setAddress(e.target.value)} disabled={!isLive}
+              placeholder={cur ? (urlLabel(cur.url) || tabName(cur)) : 'Type an address'} aria-label="Address" spellCheck={false} autoComplete="off" />
+          </form>
+        ) : <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>}
         <button className={'lv-btn lv-seg' + (live.follow ? ' on' : '')} aria-pressed={live.follow} title="Show whichever tab the agent is using"
           onClick={() => live.setFollow(!live.follow)}>Follow agent</button>
         {info && !control && <span className="lv-badge" title="This link can watch but not act">View only</span>}
@@ -207,7 +238,10 @@ function Viewer({ url }: { url: string }) {
           </div>
         )}
       </div>
-      <footer className="lv-foot">{interact ? 'You are driving. Press Esc to stop.' : control ? 'Press Take control to use your mouse and keyboard.' : ''}</footer>
+      <footer className="lv-foot">
+        {interact ? 'You are driving. Press Esc to stop.' : control ? 'Press Take control to use your mouse and keyboard.' : ''}
+        {info?.origin_rules?.length ? <span className="lv-sites"> This link opens only {info.origin_rules.join(', ')}.</span> : null}
+      </footer>
     </main>
   );
 }

@@ -540,9 +540,11 @@ test.skipIf(!run)('a process that starts cold during a stall opens the agent hel
     const person = await cdp(`ws://127.0.0.1:${cp.port}/?sbx=${sbx}&h=${hid}`);
     const s = (await person.call('Target.attachToTarget', { targetId, flatten: true })).result.sessionId as string;
     expect((await person.call('Input.insertText', { text: secret }, s)).error).toBeUndefined();
-    // The stall, and a process that has never read starting in it.
+    // The stall, and a process that has never read starting in it. Its agent's commands wait 300 ms
+    // each for a first read (liveRelay AGENT_WAIT_MS is 5 s), so all of them meet the stall itself
+    // and are refused as fenced, not held by a read that landed after it.
     const lock = await lockRegionState(6000);
-    const b = await otherProcess();
+    const b = await otherProcess({ AGENT_WAIT_MS: '300' });
     const t0 = Date.now();
     const agent = await cdp(`ws://127.0.0.1:${b.port}/?sbx=${sbx}`);
     const openedMs = Date.now() - t0;

@@ -17,6 +17,7 @@ import { prepareGuestWebSocket } from '../../../edge/src/guestWebSocket';
 import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
 import { CONTROL_METHODS, VIEW_METHODS, filter } from './liveScope';
 import type { HandoffRecord, LiveClaims } from './live';
+import { claimPorts } from '../test/ports';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -127,11 +128,10 @@ const cp = Bun.serve<any>({
   },
 });
 
-// Below the kernel's ephemeral range (32768 and up).
-let nextPort = 21000 + Math.floor(Math.random() * 1500) * 2;
 /** One guest: Chromium with the guest's switches and the CDP proxy in front of it. */
 async function startGuest(env: Record<string, string>, extraFlags: string[], startUrl: string, beforeStart?: (devtools: number) => void) {
-  const port = (nextPort += 2000);
+  // Claimed across the parallel test files (test/ports.ts), as Chromium and the proxy need fixed ports.
+  const port = await claimPorts(2);
   const profile = mkdtempSync(join(tmpdir(), 'pt-live-e2e-'));
   dirs.push(profile);
   beforeStart?.(port + 1);
@@ -164,7 +164,14 @@ beforeAll(async () => {
     // The guest's managed policy for this Chromium's DevTools port, written before it starts, as
     // its supervisor writes it (image.ts restrictedPolicy). Every Chromium on the machine reads the
     // directory, so run only the restricted-guest tests this way (-t 'restricted browser').
-    guests.restricted.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: FILTER }, mapped, 'about:blank',
+    // The filter's real proof, all but its network step: this machine has none of the guest's
+    // network rules (restricted-net.e2e.test.ts runs them, with that step).
+    const noNet = join(mkdtempSync(join(tmpdir(), 'pt-live-e2e-f-')), 'filter-no-net.cjs');
+    dirs.push(dirname(noNet));
+    writeFileSync(noNet, `const f = require(${JSON.stringify(FILTER)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: (port) => f.policyProven(port, { net: false }) }) };
+`);
+    guests.restricted.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: noNet }, mapped, 'about:blank',
       (devtools) => writeFileSync(join(POLICY_DIR, 'pt-restricted-cdp.json'), JSON.stringify(restrictedPolicy(devtools))));
   } else {
     const only = join(mkdtempSync(join(tmpdir(), 'pt-live-e2e-f-')), 'filter-only.cjs');

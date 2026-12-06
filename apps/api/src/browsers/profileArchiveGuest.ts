@@ -14,6 +14,9 @@
 //                           its lock files removed, and Chromium let start again on the loaded
 //                           profile. Refused (code profile_chromium_newer) when the running Chromium
 //                           is older than `version`, the one that wrote the profile.
+//   archive-wipe <json>     The same swap with an empty directory: Chromium starts again on a fresh
+//                           profile, with every tab, cookie, store, cache and worker of the old one
+//                           gone. A storage-state load-profile then loads into it (profiles.ts).
 //
 // Either prints {"ok":false,"error":"...","code"?} and exits 1 on failure. Nothing here prints a
 // file's content.
@@ -263,9 +266,23 @@ async function load() {
     fail('this profile was written by Chromium ' + a.version + ', newer than this browser\'s Chromium ' + have
       + '; a profile never loads into an older Chromium, whose storage formats may not read it', 'profile_chromium_newer');
   }
-  const parent = path.dirname(a.dir), base = path.basename(a.dir);
+  const fresh = freshDir();
+  try {
+    await untarInto(fresh);
+    verifyTree(fresh);
+  } catch (e) {
+    spawn('rm', ['-rf', fresh], { detached: true, stdio: 'ignore' }).unref();
+    fail('the profile could not be unpacked: ' + String(e && e.message || e));
+  }
+  await swapIn(b, fresh, path.join(path.dirname(a.stage), 'hold'));
+  try { fs.rmSync(a.stage, { recursive: true, force: true }); } catch {}
+  answer({ ok: true, chromium_version: have });
+}
+
+// A new, empty directory beside the profile, owned by the browser user.
+function freshDir() {
   const tag = Date.now().toString(36) + '-' + process.pid;
-  const fresh = path.join(parent, '.' + base + '.new-' + tag), old = path.join(parent, '.' + base + '.old-' + tag);
+  const fresh = path.join(path.dirname(a.dir), '.' + path.basename(a.dir) + '.new-' + tag);
   try {
     // mkdir never follows a link at its last component, and fails on anything already there.
     fs.mkdirSync(fresh, { mode: 0o700 });
@@ -273,13 +290,15 @@ async function load() {
       const id = spawnSync('id', ['-u', a.user], { encoding: 'utf8' }), gid = spawnSync('id', ['-g', a.user], { encoding: 'utf8' });
       fs.lchownSync(fresh, +id.stdout.trim(), +gid.stdout.trim());
     }
-    await untarInto(fresh);
-    verifyTree(fresh);
-  } catch (e) {
-    spawn('rm', ['-rf', fresh], { detached: true, stdio: 'ignore' }).unref();
-    fail('the profile could not be unpacked: ' + String(e && e.message || e));
-  }
-  const release = hold(b, path.join(path.dirname(a.stage), 'hold'));
+  } catch (e) { fail('a new profile directory could not be made: ' + String(e && e.message || e)); }
+  return fresh;
+}
+
+// Chromium stopped with the supervisor held, the fresh directory swapped in for the profile directory by rename,
+// Chromium let start again on it; what was there before goes once Chromium is on its way back.
+async function swapIn(b, fresh, holdFile) {
+  const old = path.join(path.dirname(a.dir), '.' + path.basename(a.dir) + '.old-' + Date.now().toString(36) + '-' + process.pid);
+  const release = hold(b, holdFile);
   try {
     if (!(await stop(b, false))) throw new Error('Chromium did not stop');
     fs.renameSync(a.dir, old);
@@ -291,13 +310,18 @@ async function load() {
     fail('the profile could not be swapped in: ' + String(e && e.message || e));
   }
   release();
-  // What was there before, and the archive, go once Chromium is on its way back.
   run(asUser(['rm', '-rf', old]), { detached: true, stdio: 'ignore' }).unref();
-  try { fs.rmSync(a.stage, { recursive: true, force: true }); } catch {}
-  answer({ ok: true, chromium_version: have });
 }
 
-(mode === 'archive-capture' ? capture() : mode === 'archive-load' ? load() : Promise.resolve(fail('unknown mode')))
+async function wipe() {
+  const b = browserOf();
+  if (b.error) fail(b.error);
+  stageDir(a.stage);
+  await swapIn(b, freshDir(), path.join(a.stage, 'hold'));
+  answer({ ok: true });
+}
+
+(mode === 'archive-capture' ? capture() : mode === 'archive-load' ? load() : mode === 'archive-wipe' ? wipe() : Promise.resolve(fail('unknown mode')))
   .catch((e) => fail(String(e && e.message || e)));
 `;
 
@@ -312,6 +336,12 @@ export type ArchiveLoadArgs = { dir: string; stage: string; parts: number; user?
 export const archiveCaptureCmd = (a: ArchiveCaptureArgs): string[] => ['node', '-e', ARCHIVE_GUEST_SCRIPT, 'archive-capture', JSON.stringify(a)];
 /** argv for execInvm: load the staged archive into the running browser's profile directory. */
 export const archiveLoadCmd = (a: ArchiveLoadArgs): string[] => ['node', '-e', ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify(a)];
+
+/** What archive-wipe is told: the profile directory, the user it belongs to, and the root-only staging
+ *  directory its hold file goes in. */
+export type ArchiveWipeArgs = { dir: string; user?: string; stage: string };
+/** argv for execInvm: start the running browser's Chromium again on an empty profile directory. */
+export const archiveWipeCmd = (a: ArchiveWipeArgs): string[] => ['node', '-e', ARCHIVE_GUEST_SCRIPT, 'archive-wipe', JSON.stringify(a)];
 
 /** argv for execInvm after a capture whose exec failed (a timeout, a lost guest connection): ends
  *  that capture if it still runs and its watchdog (whole process group, so it can never fire into

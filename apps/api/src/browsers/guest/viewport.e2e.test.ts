@@ -5,9 +5,9 @@
 // Nothing is emulated: the window is sized, so no CDP override is left for a page to find.
 //
 // The window is the viewport plus what the build draws around the page (HEADLESS_FRAME_HEIGHT, the
-// pinned build's: 143, the same in the first tab, a new tab and a new context, measured on Dev). A
+// pinned build's: 87, the same in the first tab, a new tab and a new context, measured on Dev). A
 // local Chromium of another build may draw another frame, so the test measures it first and passes
-// it in (Chromium 159 draws 143 around new tabs and contexts but 200 around its first window: there
+// it in (another build may draw its first window taller than its new tabs and contexts: there
 // the first tab is checked against its own frame); giga browsers.recording_viewport checks the
 // pinned value on a guest.
 // Skipped where no Chromium is found: set PT_TEST_CHROME, or have playwright's in its cache.

@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -24,6 +24,8 @@ let templateId = '';
 // back, 4 Chromium does not enforce the policy.
 let proofExits: number[] = [0];
 let writeFails = false;
+// The create's install of the guest's network rules (image.ts restrictedNetCmd) fails.
+let netFails = false;
 let markFails = false;
 // What the guest's state check answers (image.ts RESTRICTED_STATE) and the generation it prints,
 // and what the upgrade under the guest lock answers (image.ts restrictedUpgradeCmd).
@@ -82,6 +84,7 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'node' && cmd[3] === 'load') { steps.push({ op: 'profile-load' }); return { ok: true, exit_code: 0, stdout: '{"ok":true,"cookies":1,"origins":0}\n' }; }
     if (cmd[3] === 'restricted-cdp-probe') { steps.push({ op: 'proof' }); return { ok: true, exit_code: proofExits.length > 1 ? proofExits.shift()! : proofExits[0], stdout: '' }; }
     if (cmd[3] === 'restricted-policy') { steps.push({ op: 'policy', path: cmd[6], body: cmd[5] }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[3] === 'restricted-net') { steps.push({ op: 'net', body: cmd[2] }); return { ok: true, exit_code: netFails ? 1 : 0, stdout: '' }; }
     if (cmd[3] === 'restricted-state') { steps.push({ op: 'state' }); return { ok: true, exit_code: stateExit, stdout: `${stateGen}\n` }; }
     if (cmd[3] === 'restricted-mark') { steps.push({ op: 'mark', body: cmd[5] }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[3] === 'restricted-sweep-restart') { steps.push({ op: 'kill-proxy' }); return { ok: true, exit_code: sweepExit, stdout: '' }; }
@@ -152,7 +155,7 @@ afterAll(async () => {
 });
 
 const reset = () => {
-  creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; markFails = false; via = 'cold-boot';
+  creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; netFails = false; markFails = false; via = 'cold-boot';
   stateExit = 0; stateGen = String(RESTRICTED_GENERATION); upgradeExit = 0; upgradeSays = `upgraded ${RESTRICTED_GENERATION}`;
   upgradeThrows = false; sweepExit = 0;
 };
@@ -173,7 +176,9 @@ dbTest('restricted: the filter goes in before Chromium is first asked, and is pr
   expect(creates[0].envVars[CDP_ACCESS_ENV]).toBe('restricted');
   // The CDP port is not exposed by the sandbox create; only once the filter is in and proven.
   expect(creates[0].expose).toBeUndefined();
-  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'mark', 'state-write', 'profile-load', 'expose']);
+  // The policy, then the guest's network rules (image.ts restrictedNetScript), before Chromium is first asked.
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'net', 'cdp-probe', 'proof', 'mark', 'state-write', 'profile-load', 'expose']);
+  expect(steps.find((s) => s.op === 'net')!.body).toBe(restrictedNetScript());
   // Recorded as this control plane's generation once proven, in the guest and on the browser.
   expect(steps.find((s) => s.op === 'mark')!.body).toBe(String(RESTRICTED_GENERATION));
   const [rec] = await pg`SELECT restricted_cdp_version, restricted_upgrade_failures FROM browsers WHERE id = ${r.body.id}`;
@@ -241,10 +246,10 @@ dbTest('console_events: a marker that cannot be written fails the create and del
   expect(sbx.state).toBe('deleted');
 });
 
-dbTest('restricted: a proof that gets the cookies, or a write that fails, fails the create and deletes its sandbox', async () => {
-  for (const fail of ['proof', 'write'] as const) {
+dbTest('restricted: a proof that gets the cookies, a write that fails, or network rules that do not go in, fail the create and delete its sandbox', async () => {
+  for (const fail of ['proof', 'write', 'net'] as const) {
     reset();
-    if (fail === 'proof') proofExits = [3]; else writeFails = true;
+    if (fail === 'proof') proofExits = [3]; else if (fail === 'write') writeFails = true; else netFails = true;
     const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
     expect(r.status).toBe(500);
     expect(r.body.code).toBe('browser_cdp_restrict_failed');
@@ -255,6 +260,8 @@ dbTest('restricted: a proof that gets the cookies, or a write that fails, fails 
     expect(steps.some((s) => s.op === 'profile-load')).toBe(false);
     // Never exposed: no URL could ever reach it.
     expect(steps.some((s) => s.op === 'expose')).toBe(false);
+    // Rules that did not go in: Chromium is never asked, nor proven.
+    if (fail === 'net') expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'net']);
   }
 });
 
@@ -266,7 +273,7 @@ dbTest('restricted: a guest restored without the create\'s env ends with the pol
   proofExits = [4, 0];
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
   expect(r.status).toBe(201);
-  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'restart', 'proof', 'mark', 'expose']);
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'net', 'cdp-probe', 'proof', 'restart', 'proof', 'mark', 'expose']);
 });
 
 dbTest('restricted: a policy still not in force after the restart fails the create, never hands it out filter-only', async () => {

@@ -152,6 +152,9 @@ class BrowserLiveUrl(BaseModel):
     cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
     screen_url: str | None = Field(..., description="wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.")
     expires_at: str
+    allowed_origins: list[str] | None = Field(None, description='Only on a link limited to origins: the origins as you named them, each written as its origin.')
+    allow_subdomains: bool | None = Field(None, description="Only on a link limited to origins: whether each origin's site and its subdomains are allowed.")
+    origin_rules: list[str] | None = Field(None, description='Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).')
 
 
 class BrowserHandoff(BaseModel):
@@ -180,6 +183,31 @@ class Status(Enum):
     resuming = 'resuming'
     failed = 'failed'
     deleted = 'deleted'
+
+
+class LastPersistError(BaseModel):
+    """
+    Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.
+    """
+    code: str
+    message: str
+    at: str
+
+
+class Egress(Enum):
+    direct = 'direct'
+    residential = 'residential'
+    fixed = 'fixed'
+
+
+class Auto(BaseModel):
+    """
+    mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made.
+    """
+    egress: Egress | None = None
+    country: str | None = None
+    direct: list[str] | None = None
+    changes: conint(ge=0) | None = None
 
 
 class Viewport(BaseModel):
@@ -324,6 +352,21 @@ class Type1(Enum):
     managed = 'managed'
 
 
+class Network(Enum):
+    """
+    Managed proxy with targeting only: the exit pool.
+    """
+    residential = 'residential'
+    mobile = 'mobile'
+
+
+class StrictTarget(Enum):
+    """
+    Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.
+    """
+    boolean_True = True
+
+
 class BrowserProxyView(BaseModel):
     type: Type1
     server: str | None = Field(..., description='scheme://host:port of a custom proxy, never with credentials; null for a managed one.')
@@ -332,6 +375,15 @@ class BrowserProxyView(BaseModel):
     country: str | None = Field(..., description='ISO 3166-1 alpha-2 the browser presents as.')
     timezone: str | None = Field(..., description='IANA zone the browser runs in.')
     locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
+    state: str | None = Field(None, description='Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA.')
+    city: str | None = Field(None, description='Managed proxy with targeting only: the city asked for.')
+    asn: int | None = Field(None, description='Managed proxy with targeting only: the autonomous system number asked for.')
+    network: Network | None = Field(None, description='Managed proxy with targeting only: the exit pool.')
+    exit_city: str | None = Field(None, description='Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say.')
+    strict_target: StrictTarget | None = Field(None, description='Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.')
+    exit_region: str | None = Field(None, description='Managed proxy with targeting only: the region (state) the lookup placed the exit in.')
+    exit_asn: int | None = Field(None, description="Managed proxy with targeting only: the autonomous system number of the exit's network, as the lookup named it; null when it did not say.")
+    exit_in_target: bool | None = Field(None, description='Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target).')
 
 
 class Type2(Enum):
@@ -343,7 +395,7 @@ class Type2(Enum):
 
 class BrowserProxy1(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -359,19 +411,32 @@ class Type3(Enum):
     managed = 'managed'
 
 
+class Network1(Enum):
+    """
+    Exit pool: residential (the default) or mobile (exits on mobile carriers).
+    """
+    residential = 'residential'
+    mobile = 'mobile'
+
+
 class BrowserProxy2(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.
     """
     model_config = ConfigDict(
         extra='forbid',
     )
     type: Type3
-    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country, e.g. US. Omitted: any.')
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description="Exit country, e.g. US. Omitted: any (or the state's country).")
+    state: constr(max_length=16) | None = Field(None, description="ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU).")
+    city: constr(max_length=200) | None = Field(None, description='City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.')
+    asn: conint(ge=1, le=4294967295) | constr(max_length=16) | None = Field(None, description='Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".')
+    network: Network1 | None = Field(None, description='Exit pool: residential (the default) or mobile (exits on mobile carriers).')
+    strict_target: bool | None = Field(None, description='true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.')
 
 
 class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
-    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.')
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.')
 
 
 class BrowserCdpUrl(BaseModel):
@@ -1992,7 +2057,13 @@ class Browser(BaseModel):
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
     web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
+    profile_id: str | None = Field(None, description='The saved profile the browser was created from; null without one. load-profile does not change it.')
+    persist: bool | None = Field(None, description='Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted.')
+    last_persist_at: str | None = Field(None, description='When the last save at a stop succeeded; null before the first.')
+    last_persist_error: LastPersistError | None = Field(None, description='Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.')
     captcha: BrowserCaptcha | None = None
+    mode: str | None = Field(None, description='"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.')
+    auto: Auto | None = Field(None, description='mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.')
     solve_captchas: bool = Field(..., description='Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.')
     credential_ids: list[str] | None = Field(None, description="The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.")
     last_error: str | None
@@ -2021,7 +2092,7 @@ class BrowserProfile(BaseModel):
     name: str
     format: Format = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
     archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
-    chromium_restarted: bool | None = Field(None, description='Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.')
+    chromium_restarted: bool | None = Field(None, description='Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.')
     cookie_count: int
     origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
     state_bytes: int = Field(..., description='Size of the stored state JSON.')
@@ -2031,7 +2102,7 @@ class BrowserProfile(BaseModel):
     exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
     external_id: str | None = Field(..., description="Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it.")
-    exclusive_browser_id: str | None = Field(..., description='The browser that holds this profile (created with exclusive: true) until it is deleted; null when none.')
+    exclusive_browser_id: str | None = Field(..., description='The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back.')
     created: bool | None = Field(None, description='Only on a create that named an external_id: true when this create made the profile, false when it already existed.')
     fingerprint: BrowserProfileMachine | None = Field(..., description='The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux.')
 

@@ -3,20 +3,25 @@
 // the guest (image.ts CDP_FILTER_FILE), root's, and the proxy loads it from there. A client can
 // drive every page; it cannot read the browser's cookie jar or the guest's files through CDP.
 //
-// Two layers, and which one enforces what:
+// Three layers, and which one enforces what:
 //   - Chromium's managed policy (image.ts restrictedPolicy) is the enforcing layer for where a
 //     page can be: no file://, none of Chromium's own pages, nothing on its DevTools port on any
 //     host, whoever sends the page there (a client, the page's own script, a redirect, a history
 //     step). This filter does not answer a client until it has proven that policy in force on the
 //     Chromium it fronts (policyProven: a hidden tab of its own sent to the DevTools port and to
 //     file:// must come back blocked); unproven, every client gets a 503.
+//   - The guest's network rules (image.ts restrictedNetScript) are the enforcing layer for what
+//     Chromium can connect to on the guest itself: its loopback and its own address, whatever
+//     name, redirect or script takes a page there, but for three loopback ports. The same proof
+//     needs them in force too (a loopback server of its own, which the hidden tab must not reach),
+//     so a guest that lost them (a cold boot from an older template) serves no client.
 //   - This filter is the enforcing layer for which methods a client may call and what Chromium's
 //     events carry (the allowlist, the parameter checks, the event scrubbing below). For where a
 //     page is, it is defence in depth with known gaps: it learns of a page's own navigation, a
 //     redirect or a script's history.back() only after the fact (from the client's session events
 //     or from its discovery session), so a command can land on the new page before it hears; and
 //     it checks destinations by name and address, so a public name that resolves to the guest's
-//     loopback passes it (as page script can reach the guest's local ports anyway).
+//     loopback passes it (the network rules refuse that connection).
 //
 // Commands (client to Chromium) go through an allowlist of exact method names. Anything else is
 // answered by the proxy with a CDP error and never reaches Chromium, so a method Chromium adds
@@ -129,7 +134,8 @@
 // credentialGuest.ts) types a stored password in a tab of a browser context of its own, made on
 // Chromium's own DevTools port, and names that context in PRIVATE_DIR (a file per context id, only
 // root writes there) before it opens the tab. For a client, such a context and everything in it
-// does not exist: no Target event about one of its targets reaches it, an attach Chromium makes
+// does not exist: no event naming one of its targets or the context reaches it (a Target event, an
+// origin guard's Platinum.navigationBlocked, any other: privateMessage), an attach Chromium makes
 // for it (a browser-wide setAutoAttach) is released and detached on its behalf before it hears
 // (a window the login's page opens, a page with an opener, is only detached: Chromium runs such a
 // window on the first release of any session holding it, and only the login component may let it
@@ -156,7 +162,11 @@
  *  guest at a higher one (a newer control plane's, during a rolling deploy) is left as it is.
  *  A restricted client may ask for it (Platinum.restrictedGeneration, answered here), which is how
  *  a proof knows the filter it reached is this one. restrictedCdp.test.ts pins what it stands for. */
-const GENERATION = 3;
+const GENERATION = 4;
+/** The loopback port of the policy proof's TLS server (untrustedSite): Chromium connects to it from
+ *  the browser user's network rules, which let this port and two others through. PT_PROOF_PORT=0 in
+ *  a test that runs several guests in one namespace. */
+const PROOF_PORT = process.env.PT_PROOF_PORT === undefined ? 18121 : Number(process.env.PT_PROOF_PORT);
 const GENERATION_METHOD = 'Platinum.restrictedGeneration';
 
 /** Exact methods a client may send, by domain. */
@@ -250,6 +260,9 @@ function privateContext(id) {
   if (named) { if (privateSeen.size >= 4096) privateSeen.clear(); privateSeen.add(id); }
   return named;
 }
+/** A private context's target, by its id: one this connection learned is (st.hidden), or one its
+ *  discovery session (watchTargets) saw in a private context, though the client never heard of it. */
+const privateTarget = (st, id) => typeof id === 'string' && (st.hidden.has(id) || !!(st.targets.get(id) || {}).private);
 
 const v4 = (h) => { const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h); return m ? m.slice(1).map(Number) : null; };
 /** An IPv6 literal as 8 numbers ("[::1]" or a bare "::1"), or null. */
@@ -569,7 +582,8 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   if (!policy.methods.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${policy.refused}`) };
   if (m.sessionId !== undefined) {
     const t = typeof m.sessionId === 'string' ? sessions.get(m.sessionId) : undefined;
-    if (!t) return { reply: answer(id, m.sessionId, -32001, `No session ${JSON.stringify(m.sessionId)} on this connection`) };
+    // An object is not stringified: a deeply nested one would throw before the nesting guard below (#4115).
+    if (!t) return { reply: answer(id, m.sessionId, -32001, `No session ${m.sessionId !== null && typeof m.sessionId === 'object' ? 'object' : JSON.stringify(m.sessionId)} on this connection`) };
     // As this connection last heard (attach, its own navigation events), where its main frame is
     // going, and the target as the discovery session sees it now: any one of them closes it.
     const now = t.targetId !== undefined ? st.targets.get(t.targetId) : undefined;
@@ -585,14 +599,21 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   const p = m.params === undefined ? {} : m.params;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { reply: answer(id, m.sessionId, -32602, "'params' must be an object") };
   // A private context's targets and the context itself do not exist for a client (header).
-  if (typeof p.targetId === 'string' && st.hidden.has(p.targetId)) return { reply: answer(id, m.sessionId, -32602, 'No target with given id found') };
+  if (privateTarget(st, p.targetId)) return { reply: answer(id, m.sessionId, -32602, 'No target with given id found') };
   if (privateContext(p.browserContextId)) return { reply: answer(id, m.sessionId, -32602, 'Failed to find browser context for id ' + p.browserContextId) };
   const check = policy.checks.get(m.method);
-  if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
-  if (CONTEXT_PARAMS.has(m.method) && !contextsOk(m.method, p, m, st, sessions)) {
+  // A message nested deeper than the stack goes no further: the parameter walks below recurse (#4115).
+  let ok = true, contextsFine = true, objectsFine = true;
+  try {
+    ok = !check || check(p, m, st);
+    contextsFine = !CONTEXT_PARAMS.has(m.method) || contextsOk(m.method, p, m, st, sessions);
+    objectsFine = objectsOk(p, m, st);
+  } catch (e) { if (e instanceof RangeError) return { reply: answer(id, m.sessionId, -32600, 'the message is nested too deeply') }; throw e; }
+  if (!ok) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
+  if (!contextsFine) {
     return { reply: answer(id, m.sessionId, -32602, `${m.method} names an execution context this connection was not told of: ${policy.refused}`) };
   }
-  if (!objectsOk(p, m, st)) {
+  if (!objectsFine) {
     return { reply: answer(id, m.sessionId, -32602, `${m.method} names a remote object of an execution context this connection was not handed one of: ${policy.refused}`) };
   }
   if (m.method === 'Page.createIsolatedWorld') remember(st.isolatedAsks, key(m.sessionId, id), true);
@@ -613,7 +634,10 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), HISTORY);
   else if (m.method === 'Target.createBrowserContext') remember(st.asked, key(m.sessionId, id), CONTEXT);
   else if (SETTLES.has(m.method)) st.paused.delete(key(m.sessionId, p.requestId));
-  return { forward: JSON.stringify(m) };
+  // Deeply nested params make JSON.stringify throw a RangeError (stack depth): refused, never thrown.
+  let out;
+  try { out = JSON.stringify(m); } catch { return { reply: answer(id, m.sessionId, -32600, 'the message is nested too deeply') }; }
+  return { forward: out };
 }
 
 /** One Chromium answer to a command whose answer this connection waits to read (st.asked): a
@@ -680,6 +704,45 @@ function scrub(v) {
   }
 }
 
+/** Action speed (flags.browser_action_speed, PT_BROWSER_ACTION_SPEED): whether a Chromium message
+ *  is a data-only answer, `{"id":<n>,"result":{"data":"<base64>"}[,"sessionId":"<id>"]}`: what a
+ *  screenshot, a PDF page or a screencast still comes back as, megabytes of base64 that event()
+ *  would parse and write out again unchanged. Nothing in such an answer is a target, a context or a
+ *  remote object (the things event() cuts or tracks): its only value is one base64 string, which
+ *  has no quote in it, and nothing follows it but the session id. Any other message (an event, an
+ *  answer with another key, anything off by one byte) is read as before, and so is an answer this
+ *  filter waits for (historyAnswer: the relay checks that first), and an answer on a session in
+ *  `hidden` (a private target's, which privateMessage drops whatever it holds). */
+function answerPassesAsIs(payload, hidden) {
+  const head = '{"id":';
+  if (payload.length < 32) return false;
+  for (let k = 0; k < head.length; k++) if (payload[k] !== head.charCodeAt(k)) return false;
+  let i = head.length;
+  while (i < payload.length && i < 24 && payload[i] >= 0x30 && payload[i] <= 0x39) i++;
+  if (i === head.length) return false;
+  const mid = ',"result":{"data":"';
+  for (let k = 0; k < mid.length; k++) if (payload[i + k] !== mid.charCodeAt(k)) return false;
+  const from = i + mid.length;
+  const q = payload.indexOf(0x22, from);
+  if (q < 0) return false;
+  // One plain string up to that quote: no escape in it (a backslash could hide the quote's end).
+  const bs = payload.indexOf(0x5c, from);
+  if (bs >= 0 && bs < q) return false;
+  // What may follow the string: '}}', or '},"sessionId":"<1-64>"}' (81 bytes at most).
+  if (payload.length - q > 82) return false;
+  const t = /^\}\}$|^\},"sessionId":"([A-Za-z0-9]{1,64})"\}$/.exec(payload.subarray(q + 1).toString('latin1'));
+  return !!t && !(t[1] !== undefined && hidden && hidden.has(t[1]));
+}
+
+/** The relay's fast path (fastAnswers): a Chromium message goes to the client unread only while this
+ *  connection waits to read no answer (a history step's, its own commands', an isolated world's, a
+ *  remote object's) and the message is a data-only answer on no hidden session (answerPassesAsIs).
+ *  Every message it passes is one event() hands back unchanged with the same state
+ *  (cdp-filter-action-speed.test.ts holds it to that with the state filled in). */
+function passesUnread(payload, st) {
+  return !st.asked.size && !st.own.size && !st.objectAsks.size && !st.isolatedAsks.size && answerPassesAsIs(payload, st.hiddenSessions);
+}
+
 /** A Chromium message about a private context (header): null to drop it, a cut answer's text,
  *  or undefined for a message this has nothing to do with. An attach Chromium made for this
  *  connection to a private target is released and detached through st.outbox. */
@@ -703,6 +766,9 @@ function privateMessage(m, st) {
     if (m.method === 'Target.detachedFromTarget' && st.hiddenSessions.delete(p.sessionId)) return null;
     return undefined;
   }
+  // Any other event that names a private target (by its id, or its main frame's, which is the same)
+  // or a private context goes no further: an origin guard's, a download's, whatever its domain.
+  if (typeof m.method === 'string' && p && (privateContext(p.browserContextId) || privateTarget(st, p.targetId) || privateTarget(st, p.frameId))) return null;
   // Answers are cut by their shape, never by which command this connection says it sent: a
   // client that reuses one id for two commands cannot get an uncut list past it.
   if (m.id === undefined || !m.result || typeof m.result !== 'object') return undefined;
@@ -843,7 +909,11 @@ function watchTargets(port, onReady, onLost) {
       try { m = JSON.parse(String(e.data)); } catch { return; }
       if (m.id === 1) return m.error ? lost('Chromium refused target discovery') : onReady();
       const t = m.params && m.params.targetInfo;
-      if ((m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') && t) targets.set(t.targetId, { type: t.type, url: t.url });
+      // Whether it is a private context's, read once: a context is named before anything is made in it.
+      if ((m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') && t) {
+        const was = targets.get(t.targetId);
+        targets.set(t.targetId, { type: t.type, url: t.url, private: was ? was.private : privateContext(t.browserContextId) });
+      }
       else if (m.method === 'Target.targetDestroyed' && m.params) targets.delete(m.params.targetId);
     };
     ws.onerror = () => {};
@@ -900,13 +970,26 @@ function selfSignedCert() {
   const pem = `-----BEGIN CERTIFICATE-----\n${cert.toString('base64').replace(/.{64}/g, '$&\n')}\n-----END CERTIFICATE-----\n`;
   return { cert: pem, key: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
 }
+/** A plain TCP server on 127.0.0.1, on a port the kernel picks (never one of the three the guest's
+ *  network rules let Chromium reach): its URL, how many connections reached it, and close. */
+function loopbackListener() {
+  return new Promise((resolve, reject) => {
+    let hits = 0;
+    const s = require('net').createServer((c) => { hits++; c.destroy(); });
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${s.address().port}/`, hits: () => hits, close: () => s.close() }));
+  });
+}
 /** A TLS server on 127.0.0.1 with a certificate no one signed (selfSignedCert): its URL, and close. */
 function untrustedSite() {
   return new Promise((resolve, reject) => {
     const s = require('https').createServer(selfSignedCert(), (q, r) => r.end('untrusted'));
     s.on('tlsClientError', () => {});
-    s.on('error', reject);
-    s.listen(0, '127.0.0.1', () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() }));
+    // A port of its own that the guest's network rules let Chromium reach (image.ts restrictedNetScript);
+    // another is taken only when it is in use, as a test that runs several guests in one namespace does.
+    const up = () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() });
+    s.once('error', (e) => { if (e && e.code === 'EADDRINUSE' && PROOF_PORT) { s.removeAllListeners('error'); s.on('error', reject); s.listen(0, '127.0.0.1', up); } else reject(e); });
+    s.listen(PROOF_PORT, '127.0.0.1', up);
   });
 }
 /** On a certificate warning page: whether it offers a way past it ("true"/"false"), as its own
@@ -918,19 +1001,24 @@ const OVERRIDABLE = "typeof loadTimeData === 'object' && loadTimeData.valueExist
  * Chromium's own pages and its DevTools port, and every certificate warning page closed; this
  * filter is defence in depth beside it. So no client gets through until this Chromium is seen to
  * enforce it: over a connection of the proxy's own, a hidden tab is sent to the DevTools port and
- * to file://, and both must come back blocked by policy; then to a TLS server of the proof's own
+ * to file://, and both must come back blocked by policy; then to a loopback server of the proof's
+ * own on a port the guest's network rules do not let through (image.ts restrictedNetScript), which
+ * no connection may reach and whose navigation must fail; then to a TLS server of the proof's own
  * with a self-signed certificate, whose warning page must offer no way past it
- * (SSLErrorOverrideAllowed). The tab is closed after. True when proven.
+ * (SSLErrorOverrideAllowed). The tab is closed after. True when proven. `opts.net` false leaves out
+ * the network step, for a test guest that has no rules (a test's own wrapper of this file passes it;
+ * the proxy never does).
  */
-function provePolicy(port, path) {
+function provePolicy(port, path, opts = {}) {
   return new Promise((resolve) => {
-    let ws = null, done = false, id = 0, targetId = null, site = null;
+    let ws = null, done = false, id = 0, targetId = null, site = null, local = null;
     const pend = new Map();
     const finish = (ok) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       if (site) site.close();
+      if (local) local.close();
       try { if (targetId && ws.readyState === 1) ws.send(JSON.stringify({ id: ++id, method: 'Target.closeTarget', params: { targetId } })); } catch { /* closing */ }
       setTimeout(() => { try { ws.close(); } catch { /* closing */ } }, 100);
       resolve(ok);
@@ -963,6 +1051,12 @@ function provePolicy(port, path) {
           const r = await call('Page.navigate', { url }, s);
           if (!r.result || r.result.errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') return finish(false);
         }
+        if (opts.net !== false) {
+          // The network rules: refused, the connection never reaches the server (net::ERR_CONNECTION_REFUSED).
+          local = await loopbackListener();
+          const r = await call('Page.navigate', { url: local.url }, s);
+          if (local.hits() || !r.result || !r.result.errorText) return finish(false);
+        }
         site = await untrustedSite();
         const r = await call('Page.navigate', { url: site.url }, s);
         if (!r.result || r.result.errorText !== 'net::ERR_CERT_AUTHORITY_INVALID') return finish(false);
@@ -982,12 +1076,12 @@ function provePolicy(port, path) {
 /** Proofs by Chromium instance (its browser target path). A failed one is forgotten, so the next
  *  client asks again; a restarted Chromium has a new path and is proven afresh. */
 const proofs = new Map();
-function policyProven(port) {
+function policyProven(port, opts = {}) {
   return browserPathOf(port).then((path) => {
     if (!path) return false;
     let p = proofs.get(path);
     if (!p) {
-      p = provePolicy(port, path);
+      p = provePolicy(port, path, opts);
       proofs.set(path, p);
       p.then((ok) => { if (!ok) proofs.delete(path); });
     }
@@ -1155,7 +1249,10 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
   // Every Chromium message is read as JSON and judged on the parsed object (event, historyAnswer),
   // text or binary frame alike: no decision rests on a search of the frame's bytes, so no JSON
   // escape changes one. A message that comes back as it went on goes as Chromium framed it.
+  // With action speed (answerPassesAsIs), an answer this connection does not wait to read goes on
+  // unread: event() hands every answer back as it came, so reading it only cost the time.
   const fromServer = reader(false, (kind, payload, single) => {
+    if (opts.fastAnswers && passesUnread(payload, st)) return toClient(single ? [single] : frame(kind, payload, false));
     const text = payload.toString('utf8');
     if (st.asked.size) historyAnswer(text, st);
     const out = event(text, st.sessions, st);
@@ -1208,8 +1305,9 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 }
 
 module.exports = {
-  relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
+  relay, command, event, answerPassesAsIs, passesUnread, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
   privateContext, METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT, PRIVATE_DIR,
   selfSignedCert, GENERATION, GENERATION_METHOD,
   CONTEXT_PARAMS, CONTEXT_EVENTS, OBJECT_EVENTS, OBJECT_ANSWERS, objectIdsOf,
+  PROOF_PORT,
 };

@@ -299,13 +299,19 @@ func TestWriteJSONToAGuestThatStoppedReadingIsBounded(t *testing.T) {
 	if err := writeJSON(gc, guestReq{Op: "ping"}); err == nil {
 		t.Fatal("a write nobody reads must fail at its deadline")
 	}
-	if took := time.Since(t0); took > 2*time.Second {
+	if took := time.Since(t0); took > 5*time.Second {
 		t.Fatalf("write took %s", took)
 	}
+	// The caller's 50 ms deadline against a 30 s frame deadline: a write back
+	// within seconds can only have ended at the caller's. The margin is wide on
+	// purpose: on a CI runner busy with another package's tests (vold's
+	// TestFastAckFormat1AgainstARefusingL2RunsAtS3Speed), a 50 ms deadline fired
+	// 305 ms and 705 ms late against a 150 ms bound.
+	guestFrameWriteBase = 30 * time.Second
 	_ = gc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 	t0 = time.Now()
 	_ = writeJSON(gc, guestReq{Op: "ping"})
-	if took := time.Since(t0); took > 150*time.Millisecond {
-		t.Fatalf("the caller's 50 ms write deadline must win, took %s", took)
+	if took := time.Since(t0); took > 5*time.Second {
+		t.Fatalf("the caller's 50 ms write deadline must win over the frame's 30 s, took %s", took)
 	}
 }

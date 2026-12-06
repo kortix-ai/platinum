@@ -15,15 +15,23 @@
 //     "sealed profile" to the API) still loads, saves and uploads, but its
 //     state never leaves through a download, whoever asks. The mark is one way.
 //     A browser that holds a sealed profile's state is marked too (browsers.sealed_at,
-//     never cleared): one created from it, one whose profile is sealed later, and
-//     one saved into a sealed profile. It saves only into sealed profiles, and its
-//     sandbox refuses every route that reads its disk (sealedSandbox.ts), so that
-//     state is never copied out and downloaded from somewhere else;
+//     never cleared): one created from it, given it by load-profile, saved into
+//     a sealed profile, or whose profile is sealed later. It saves only into
+//     sealed profiles, and its sandbox refuses every route that reads its disk
+//     (sealedSandbox.ts), so that state is never copied out and downloaded;
 //   - full profiles (`format: "full"`): the whole Chromium user-data-dir instead
 //     of a storageState, kept as sealed tar.zst versions in object storage
 //     (profileArchive.ts, profileArchiveStore.ts), captured and loaded by
 //     stopping Chromium in the guest (profileArchiveGuest.ts). A sealed full
 //     profile is never downloaded either;
+//   - the holder (`exclusive_browser_id`, profileLease.ts): a browser created
+//     with `persist: true` (or `exclusive: true`) holds its profile until it is
+//     deleted; a persist one saves into it at every stop (persist.ts runs that
+//     save through persistSave here). Another browser's save into a held
+//     profile is refused; uploads and rollbacks stay the owner's to make;
+//   - load into a running browser (load-profile): its Chromium starts again on
+//     the profile's directory (a full profile) or on an empty one the state is
+//     then loaded into, so nothing of what it held before is left.
 //   - the pinned machine (fingerprint.ts Machine): the first save from a
 //     browser records the machine that browser presents (seed and platform), and
 //     every browser started from the profile presents it, so a site sees the
@@ -38,7 +46,7 @@
 
 import { ulid } from 'ulid';
 import { z } from 'zod';
-import { and, count, desc, eq, isNull, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
@@ -55,19 +63,21 @@ import {
   newDataKey, openDataKey, prunePatterns, refuseDowngrade, sealDataKey, type ArchiveFacts, type ArchiveVersion,
 } from './profileArchive';
 import { archiveObjectKey, profileArchiveStore, type ProfileArchiveStore } from './profileArchiveStore';
-import { archiveCaptureCmd, archiveLoadCmd, releaseHoldCmd } from './profileArchiveGuest';
+import { archiveCaptureCmd, archiveLoadCmd, archiveWipeCmd, releaseHoldCmd } from './profileArchiveGuest';
 import { CDP_PROBE_EXEC_SLACK_MS, cdpProbeCmd, cdpProbeOk } from './image';
 import { BrowserError, browserMachine, getBrowser } from './service';
 import { CDP_READY_TIMEOUT_MS, PROFILE_DIR } from './image';
 import { browserSandboxSealed, noteSealedSandbox } from './sealedSandbox';
 import { captureCmd, loadCmd } from './profileGuest';
+import { sealedExtensionRefusal } from './extensions';
 import { type ProfileUsage, profileUsage } from './usage';
+import { PROFILE_IN_USE, checkNotHeld, mayWrite, profileInUse, releaseByOwner } from './profileLease';
 import { MAX_PROFILE_ORIGINS } from './profileGuest';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
 export const MAX_PROFILE_STATE_BYTES = 4 * 1024 * 1024;
 /** Capture or load of a few hundred origins, one empty page each. */
-const GUEST_STEP_TIMEOUT_MS = 60_000;
+export const GUEST_STEP_TIMEOUT_MS = 60_000;
 
 type Row = typeof browserProfiles.$inferSelect;
 
@@ -174,7 +184,7 @@ function view(r: Row) {
     exportable: r.exportable, metadata: metadataView(r.metadata), fingerprint: machineView(r),
     // The caller's own id for the profile (createProfile); null when none was given.
     external_id: r.externalId ?? null,
-    // The browser holding the profile (a create with exclusive: true, profileLease.ts); null when none.
+    // The browser holding the profile (a create with persist: true or exclusive: true, profileLease.ts); null when none.
     exclusive_browser_id: r.exclusiveBrowserId ?? null,
     saved_at: r.savedAt?.toISOString() ?? null,
     created_at: r.createdAt.toISOString(), updated_at: r.updatedAt.toISOString(),
@@ -189,10 +199,12 @@ async function load(auth: AuthCtx, id: string): Promise<Row> {
   return r;
 }
 
-/** `machine`: the saving browser's (a save; none for an upload). It pins the profile only when
+/** `writer`: the browser saving (null for an upload). A browser's save goes in only while no other
+ *  browser holds the profile (profileLease.ts), checked in the same statement that writes.
+ *  `machine`: the saving browser's (a save; none for an upload). It pins the profile only when
  *  nothing pinned it yet, in the same write as the state, so a profile never holds a login
  *  without the machine it came from once a browser has saved into it. */
-async function store(row: Row, state: StorageState, json: string, machine: Machine | null = null): Promise<ProfileView> {
+async function store(row: Row, state: StorageState, json: string, writer: string | null = null, machine: Machine | null = null): Promise<ProfileView> {
   const now = new Date();
   // A storage state goes into a state profile, or a full one that holds nothing yet (it becomes a state profile).
   const [r] = await dbGlobal.update(browserProfiles).set({
@@ -200,13 +212,96 @@ async function store(row: Row, state: StorageState, json: string, machine: Machi
     stateBytes: Buffer.byteLength(json), cookieCount: state.cookies.length,
     origins: state.origins.map((o) => o.origin), savedAt: now, updatedAt: now,
     ...(machine ? { fingerprint: sql`coalesce(${browserProfiles.fingerprint}, ${JSON.stringify(machine)}::jsonb)` } : {}),
-  }).where(and(eq(browserProfiles.id, row.id), or(eq(browserProfiles.format, 'state'), isNull(browserProfiles.archiveVersion)))).returning();
-  if (!r) throw (await exists(row.id)) ? formatMismatch('full') : notFound();
-  return view(r);
+  }).where(and(eq(browserProfiles.id, row.id), or(eq(browserProfiles.format, 'state'), isNull(browserProfiles.archiveVersion)),
+    writer ? mayWrite(writer) : undefined)).returning();
+  if (r) return view(r);
+  const [cur] = await dbGlobal.select().from(browserProfiles).where(eq(browserProfiles.id, row.id)).limit(1);
+  if (!cur) throw notFound();
+  if (writer && cur.exclusiveBrowserId && cur.exclusiveBrowserId !== writer) throw profileInUse(cur.exclusiveBrowserId);
+  throw formatMismatch('full');
 }
 
 const exists = async (id: string) =>
   (await dbGlobal.select({ id: browserProfiles.id }).from(browserProfiles).where(eq(browserProfiles.id, id)).limit(1)).length > 0;
+
+// ── the lease (profileLease.ts) ─────────────────────────────────────────────
+
+/** The owner takes the profile back (DELETE /v1/browsers/profiles/:id/lease), whoever holds it. */
+export async function releaseProfileLease(auth: AuthCtx, id: string): Promise<ProfileView> {
+  const row = await load(auth, id);
+  const r = await releaseByOwner(row.id);
+  if (!r) throw notFound();
+  return view(r);
+}
+
+// ── the seal, carried by a browser ──────────────────────────────────────────
+
+const sealedBrowser = () => new BrowserError(409, PROFILE_SEALED,
+  'this browser holds a sealed profile\'s state (exportable: false): it saves only into sealed profiles, so that state is never downloaded');
+
+/** Whether a browser holds a sealed profile's state: marked, or started from a profile sealed since
+ *  (marked then). By id alone (ids are unique): an admin key reaches every org's browsers. */
+async function browserSealed(browserId: string): Promise<boolean> {
+  const [b] = await db.select({ sealedAt: browsers.sealedAt, sandboxId: browsers.sandboxId }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
+  if (!b) return false;
+  return !!b.sealedAt || (!!b.sandboxId && await browserSandboxSealed(b.sandboxId));
+}
+
+/** A browser that holds a sealed profile's state saves only into a sealed profile. */
+async function refuseSealedInto(row: Row, browserId: string): Promise<void> {
+  if (row.exportable && await browserSealed(browserId)) throw sealedBrowser();
+}
+
+/** The extension rule of a sealed profile, for the ways a browser comes to hold its state after its
+ *  create: a browser that carries an extension a sealed profile's create would refuse (extensions.ts
+ *  sealedExtensionRefusal) neither loads it, nor saves into it, nor persists into it. One read, and
+ *  only for a sealed profile. */
+export async function refuseUnsafeExtensions(row: Row, browserId: string): Promise<void> {
+  if (row.exportable) return;
+  const [b] = await db.select({ extensions: browsers.extensions }).from(browsers)
+    .where(and(eq(browsers.id, browserId), eq(browsers.orgId, row.orgId))).limit(1);
+  const why = await sealedExtensionRefusal(row.orgId, b?.extensions);
+  if (why) throw new BrowserError(409, 'extension_not_allowed', why);
+}
+
+/** Mark a browser as holding a sealed profile's state, for good. Only for a browser known to be the
+ *  caller's (or the service's own). */
+async function markSealed(browserId: string): Promise<void> {
+  const rows = await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` })
+    .where(eq(browsers.id, browserId)).returning({ sandboxId: browsers.sandboxId });
+  for (const r of rows) noteSealedSandbox(r.sandboxId);
+}
+
+/**
+ * Mark a browser that a sealed profile is about to load into, only if the sandbox API never reached its
+ * guest (sandbox_touched_at, sealedSandbox.ts): a process or an exposure made before the mark would
+ * outlive it and read the profile through Chromium. Only a browser created since touches are recorded
+ * (pristine_at) can be vouched for. One statement, against the gate's own (which touches only an
+ * unsealed browser), so a touch and this mark never both win.
+ */
+async function markSealedForLoad(browserId: string): Promise<void> {
+  const rows = await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` })
+    .where(and(eq(browsers.id, browserId), isNotNull(browsers.pristineAt), isNull(browsers.sandboxTouchedAt)))
+    .returning({ sandboxId: browsers.sandboxId });
+  if (!rows.length) {
+    const [b] = await db.select({ pristineAt: browsers.pristineAt }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
+    throw new BrowserError(409, PROFILE_SEALED, b && !b.pristineAt
+      ? 'this browser predates the check that a sealed profile loads only into a browser the sandbox API never reached, so it cannot be vouched for: create a new browser for sealed profiles'
+      : 'this browser\'s sandbox was used through the sandbox API (exec, files, a terminal, an exposure), and what that left could read the profile: '
+        + 'a sealed profile loads only into a browser the sandbox API never reached. Create a browser from it instead');
+  }
+  for (const r of rows) noteSealedSandbox(r.sandboxId);
+}
+
+/** Mark this region's live browsers started from a profile that was just sealed. */
+async function markBrowsersOf(row: Row): Promise<void> {
+  const rows = await db.execute(sql`
+    UPDATE browsers b SET sealed_at = now() FROM sandboxes s
+     WHERE s.id = b.sandbox_id AND b.org_id = ${row.orgId} AND b.sealed_at IS NULL AND b.deleted_at IS NULL
+       AND (b.profile_id = ${row.id} OR s.metadata ->> 'browser_profile_id' = ${row.id})
+    RETURNING b.sandbox_id`) as unknown as { sandbox_id: string | null }[];
+  for (const r of rows) noteSealedSandbox(r.sandbox_id);
+}
 
 /** The code a call answers that needs the other kind of profile (format state or full). */
 export const PROFILE_FORMAT_MISMATCH = 'profile_format_mismatch';
@@ -413,37 +508,6 @@ function refuseSave(state: StorageState, guard: SaveGuard, missing: string[]): P
     + 'Sign in again in this browser, then save.', missing, state.cookies.length);
 }
 
-// ── the seal, carried by a browser ──────────────────────────────────────────
-
-/** The code save-profile answers when a browser that holds a sealed profile's state saves into an exportable one. */
-const sealedBrowser = () => new BrowserError(409, PROFILE_SEALED,
-  'this browser holds a sealed profile\'s state (exportable: false): it saves only into sealed profiles, so that state is never downloaded');
-
-/** Whether a browser holds a sealed profile's state: marked, or started from a profile sealed since
- *  (marked then). By id alone (ids are unique): an admin key reaches every org's browsers. */
-async function browserSealed(browserId: string): Promise<boolean> {
-  const [b] = await db.select({ sealedAt: browsers.sealedAt, sandboxId: browsers.sandboxId }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
-  if (!b) return false;
-  return !!b.sealedAt || (!!b.sandboxId && await browserSandboxSealed(b.sandboxId));
-}
-
-/** Mark a browser as holding a sealed profile's state, for good. */
-async function markSealed(browserId: string): Promise<void> {
-  const rows = await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` })
-    .where(eq(browsers.id, browserId)).returning({ sandboxId: browsers.sandboxId });
-  for (const r of rows) noteSealedSandbox(r.sandboxId);
-}
-
-/** Mark this region's live browsers started from a profile that was just sealed. */
-async function markBrowsersOf(row: Row): Promise<void> {
-  const rows = await db.execute(sql`
-    UPDATE browsers b SET sealed_at = now() FROM sandboxes s
-     WHERE s.id = b.sandbox_id AND b.org_id = ${row.orgId} AND b.sealed_at IS NULL AND b.deleted_at IS NULL
-       AND s.metadata ->> 'browser_profile_id' = ${row.id}
-    RETURNING b.sandbox_id`) as unknown as { sandbox_id: string | null }[];
-  for (const r of rows) noteSealedSandbox(r.sandbox_id);
-}
-
 export type SaveOptions = SaveGuard & {
   /** 'state' (cookies and localStorage) or 'full' (the whole profile directory); the profile's own when left out. */
   format?: 'state' | 'full';
@@ -453,12 +517,13 @@ export type SaveOptions = SaveGuard & {
 
 /** Capture the running browser into the profile: its cookies and localStorage, or (format full)
  *  its whole profile directory, which restarts its Chromium. Either way the profile is pinned to
- *  the browser's machine if nothing pinned it yet (store, ingest). */
+ *  the browser's machine if nothing pinned it yet (store, ingest). A profile another browser holds the
+ *  holds (profileLease.ts) is refused before the browser is touched. */
 export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string, opts: SaveOptions = {}): Promise<ProfileView & { chromium_restarted?: boolean }> {
   const row = await load(auth, profileId);
-  // A browser that holds a sealed profile's state saves only into a sealed one: refused before the
-  // browser is touched. A save into a sealed profile marks the browser.
-  if (row.exportable && await browserSealed(browserId)) throw sealedBrowser();
+  await refuseSealedInto(row, browserId);
+  await refuseUnsafeExtensions(row, browserId);
+  if (row.exclusiveBrowserId && row.exclusiveBrowserId !== browserId) throw profileInUse(row.exclusiveBrowserId);
   if ((opts.format ?? row.format) === 'full') {
     if (opts.require_origins || opts.min_cookies !== undefined) {
       throw new BrowserError(400, 'bad_request', 'require_origins and min_cookies guard a state save: a full profile is the whole directory, not a cookie jar');
@@ -470,21 +535,54 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   if (b.status !== 'running' || !b.sandbox_id) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);
   }
-  // Marked once the browser is known to be the caller's, before anything is read from it.
-  if (!row.exportable) await markSealed(b.id);
+  const guard: SaveGuard = { ...(opts.require_origins ? { require_origins: opts.require_origins } : {}), ...(opts.min_cookies !== undefined ? { min_cookies: opts.min_cookies } : {}) };
+  return captureState(row, b.id, b.sandbox_id, machine, guard);
+}
+
+/** The running browser's cookies and localStorage into a state profile (or an empty full one),
+ *  only if they meet `guard` (a guarded save-profile; a persist save has none). */
+async function captureState(row: Row, browserId: string, sid: string, machine: Machine | null, guard: SaveGuard = {}): Promise<ProfileView> {
+  // Into a sealed profile: the browser holds that profile's state from now on.
+  if (!row.exportable) await markSealed(browserId);
   let answer: ReturnType<typeof guestAnswer>;
   try {
-    answer = guestAnswer(await execInvm(b.sandbox_id, captureCmd(PROFILE_DIR), GUEST_STEP_TIMEOUT_MS));
+    answer = guestAnswer(await execInvm(sid, captureCmd(PROFILE_DIR), GUEST_STEP_TIMEOUT_MS));
   } catch (e) {
     // An unreachable guest or a reply over the RPC frame cap: the profile is left as it was.
     answer = { ok: false, error: (e as Error).message };
   }
   if (!answer.ok) throw new BrowserError(500, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
-  const guard: SaveGuard = { ...(opts.require_origins ? { require_origins: opts.require_origins } : {}), ...(opts.min_cookies !== undefined ? { min_cookies: opts.min_cookies } : {}) };
   const verdict = checkSaveGuard(state, guard);
   if (!verdict.ok) throw refuseSave(state, guard, verdict.missing);
-  return store(row, state, json, machine);
+  // Asked again: a sealed profile may have reached the browser while it was being read.
+  await refuseSealedInto(row, browserId);
+  return store(row, state, json, browserId, machine);
+}
+
+/**
+ * The save a persist browser makes before it stops (persist.ts): into its own profile, in the
+ * profile's format, only while it holds the profile (profileLease.ts). A full save copies the
+ * directory and does not wait for Chromium to come back (the browser is stopping); it waits for an
+ * archive slot until `deadline` instead of being refused. Throws the BrowserError save-profile would.
+ */
+export async function persistSave(orgId: string, profileId: string, browserId: string, sid: string, deadline: number): Promise<ProfileView> {
+  const [row] = await dbGlobal.select().from(browserProfiles)
+    .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, orgId))).limit(1);
+  if (!row) throw notFound();
+  if (row.exclusiveBrowserId !== browserId) {
+    throw row.exclusiveBrowserId ? profileInUse(row.exclusiveBrowserId)
+      : new BrowserError(409, PROFILE_IN_USE, 'this browser no longer holds the profile');
+  }
+  await refuseSealedInto(row, browserId);
+  await refuseUnsafeExtensions(row, browserId);
+  // The machine the browser presents, for the profile to pin if nothing pinned it yet.
+  const [bm] = await db.select({ fingerprint: browsers.fingerprint }).from(browsers)
+    .where(and(eq(browsers.id, browserId), eq(browsers.orgId, orgId))).limit(1);
+  const machine = parseMachine(bm?.fingerprint);
+  if (row.format !== 'full') return captureState(row, browserId, sid, machine);
+  storeFor();
+  return withArchiveSlot(orgId, () => captureInto(row, browserId, sid, { savedBy: null, stopping: true }, machine), deadline);
 }
 
 /**
@@ -496,38 +594,95 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
  * so it may start before Chromium answers. A profile with nothing saved yet has
  * no step.
  */
-export async function profileLoader(auth: AuthCtx, profileId: string): Promise<{ pin: Machine | null; sealed: boolean; prepare?: ProfileStep }> {
+export async function profileLoader(auth: AuthCtx, profileId: string): Promise<{ pin: Machine | null; sealed: boolean; holder: string | null; prepare?: ProfileStep }> {
   const row = await load(auth, profileId);
+  // A sealed profile's browser is marked (service.ts createBrowser): it saves only into sealed profiles.
   const pin = parseMachine(row.fingerprint);
   const sealed = !row.exportable;
-  if (row.format === 'full') return { pin, sealed, prepare: fullLoader(row) };
-  if (!row.stateEnc) return { pin, sealed };
+  // The browser holding the profile (profileLease.ts), from this same read: a create that does not
+  // take it checks it without another statement.
+  const holder = row.exclusiveBrowserId ?? null;
+  if (row.format === 'full') return { pin, sealed, holder, prepare: fullLoader(row) };
+  if (!row.stateEnc) return { pin, sealed, holder };
   const json = openState(row);
-  const step = async (sandboxId: string, opts: { chromiumUp?: boolean } = {}) => {
-    // The guest exec takes argv only, so the state goes in as a file the
-    // script reads and deletes first; deleted here too if the script never ran.
-    const path = `/tmp/pt-profile-${ulid()}.json`;
-    let answer: ReturnType<typeof guestAnswer>;
-    let exitCode: number | undefined;
-    try {
-      await writeFile(sandboxId, path, Buffer.from(json), 0o600, 30_000);
-      // Started early, the script waits for Chromium itself, as long as a create waits for it, then
-      // loads; started once Chromium answered, it waits for nothing and gets the load's own time.
-      const waitMs = opts.chromiumUp ? 0 : CDP_READY_TIMEOUT_MS;
-      const r = await execInvm(sandboxId, loadCmd(path, waitMs), waitMs + GUEST_STEP_TIMEOUT_MS);
-      exitCode = r?.exit_code;
-      answer = guestAnswer(r);
-    } catch (e) {
-      answer = { ok: false, error: (e as Error).message };
-    }
-    if (!answer.ok) {
-      await deletePath(sandboxId, path).catch(() => {});
-      // Chromium never answered: the browser failed to start, not the profile to load.
-      if (exitCode === 3) throw new BrowserError(500, 'browser_init_failed', `browser failed to start: ${answer.error}`);
-      throw new BrowserError(500, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
-    }
-  };
-  return { pin, sealed, prepare: Object.assign(step, { early: true as const }) };
+  const step = (sandboxId: string, opts: { chromiumUp?: boolean } = {}) => loadState(sandboxId, json, opts);
+  return { pin, sealed, holder, prepare: Object.assign(step, { early: true as const }) };
+}
+
+/** A storage state into the browser's Chromium, as a create loads it (into a fresh profile).
+ *  `chromiumUp`: Chromium already answers, so the script waits for nothing; otherwise (a create's
+ *  early step) it waits for Chromium itself, as long as a create waits for it, then loads. */
+async function loadState(sandboxId: string, json: string, opts: { chromiumUp?: boolean } = {}): Promise<void> {
+  // The guest exec takes argv only, so the state goes in as a file the
+  // script reads and deletes first; deleted here too if the script never ran.
+  const path = `/tmp/pt-profile-${ulid()}.json`;
+  let answer: ReturnType<typeof guestAnswer>;
+  let exitCode: number | undefined;
+  try {
+    await writeFile(sandboxId, path, Buffer.from(json), 0o600, 30_000);
+    const waitMs = opts.chromiumUp ? 0 : CDP_READY_TIMEOUT_MS;
+    const r = await execInvm(sandboxId, loadCmd(path, waitMs), waitMs + GUEST_STEP_TIMEOUT_MS);
+    exitCode = r?.exit_code;
+    answer = guestAnswer(r);
+  } catch (e) {
+    answer = { ok: false, error: (e as Error).message };
+  }
+  if (!answer.ok) {
+    await deletePath(sandboxId, path).catch(() => {});
+    // Chromium never answered: the browser failed to start, not the profile to load.
+    if (exitCode === 3) throw new BrowserError(500, 'browser_init_failed', `browser failed to start: ${answer.error}`);
+    throw new BrowserError(500, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
+  }
+}
+
+/** The code load-profile answers when a persist browser is asked to load a profile other than its own. */
+export const PERSIST_PROFILE_MISMATCH = 'persist_profile_mismatch';
+
+/**
+ * Load a profile into a running browser, the mirror of saveProfile, as a replace: Chromium starts
+ * again on the profile's own directory (a full profile, through the create's load) or on an empty
+ * one that the state is then loaded into, as a create loads it (a state, or nothing saved). Every
+ * tab, cookie, store, cache and service worker it held before is gone, and CDP connections drop
+ * (`chromium_restarted: true`). Clearing a running Chromium in place is not a replace: an open tab
+ * writes its cookies and storage straight back, and stores a capture never finds (IndexedDB, Cache
+ * Storage) stay. The browser keeps its fingerprint and exit. A sealed profile marks the browser
+ * (it saves only into sealed profiles from then on). A persist browser loads only its own profile,
+ * and keeps writing to it; a profile another live browser holds is refused (409 profile_in_use).
+ */
+export async function loadProfile(auth: AuthCtx, browserId: string, profileId: string): Promise<ProfileView & { chromium_restarted: boolean }> {
+  const row = await load(auth, profileId);
+  const b = await getBrowser(auth, browserId);
+  if (b.persist && b.profile_id !== row.id) {
+    throw new BrowserError(409, PERSIST_PROFILE_MISMATCH, `this browser persists into profile ${b.profile_id} (persist: true); it loads only that profile`);
+  }
+  if (b.status !== 'running' || !b.sandbox_id) {
+    throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is loaded into a running browser`);
+  }
+  // A profile another live browser holds runs in that browser only (profileLease.ts).
+  if (row.exclusiveBrowserId !== b.id) await checkNotHeld(row.id, row.exclusiveBrowserId);
+  // Checked (a newer Chromium, no storage) before the browser is marked or touched.
+  const full = row.format === 'full' ? fullLoader(row) : undefined;
+  await refuseUnsafeExtensions(row, b.id);
+  // Marked before anything of the profile reaches the browser, and kept if the load then fails.
+  if (!row.exportable) await markSealedForLoad(b.id);
+  if (full) await full(b.sandbox_id);
+  else {
+    await wipe(b.sandbox_id);
+    if (row.stateEnc) await loadState(b.sandbox_id, openState(row), { chromiumUp: true });
+  }
+  return { ...view(row), chromium_restarted: true };
+}
+
+/** Chromium started again on an empty profile directory, and answering (profileArchiveGuest.ts archive-wipe). */
+async function wipe(sandboxId: string): Promise<void> {
+  let answer: ReturnType<typeof guestAnswer>;
+  try {
+    answer = guestAnswer(await execInvm(sandboxId, archiveWipeCmd({ dir: PROFILE_DIR, user: BROWSER_USER, stage: STAGE_DIR }), GUEST_STEP_TIMEOUT_MS));
+  } catch (e) {
+    answer = { ok: false, error: (e as Error).message };
+  }
+  if (!answer.ok) throw new BrowserError(500, 'browser_profile_load_failed', `the browser's profile could not be emptied: ${answer.error}`);
+  if (!(await chromiumBack(sandboxId))) throw new BrowserError(500, 'browser_profile_load_failed', 'Chromium did not answer again on its empty profile');
 }
 
 // ── full profiles: the whole profile directory ──────────────────────────────
@@ -538,7 +693,7 @@ const CHROMIUM_DEVTOOLS_PORT = 9222;
 /** Root's, on the root disk: where an archive waits between the guest and the control plane. */
 const STAGE_DIR = '/var/lib/pt-profile-stage';
 /** Close, tar and compress a profile of up to the size limit; and unpack one. */
-const CAPTURE_TIMEOUT_MS = 120_000;
+export const CAPTURE_TIMEOUT_MS = 120_000;
 const LOAD_TIMEOUT_MS = 120_000;
 /** How long Chromium has to answer again after a capture or a load restarted it. */
 const CHROMIUM_BACK_MS = 60_000;
@@ -609,9 +764,11 @@ const archiveConcurrency = () => {
 };
 const archiveSlots = new Map<string, number>();
 export const PROFILE_ARCHIVE_BUSY = 'profile_archive_busy';
-async function withArchiveSlot<T>(orgId: string, fn: () => Promise<T>): Promise<T> {
-  const held = archiveSlots.get(orgId) ?? 0;
+/** `waitUntil`: wait for a slot until then (a save on a browser's stop path) instead of refusing at once. */
+async function withArchiveSlot<T>(orgId: string, fn: () => Promise<T>, waitUntil = 0): Promise<T> {
   const max = archiveConcurrency();
+  while ((archiveSlots.get(orgId) ?? 0) >= max && Date.now() < waitUntil) await Bun.sleep(250);
+  const held = archiveSlots.get(orgId) ?? 0;
   if (held >= max) {
     throw new BrowserError(429, PROFILE_ARCHIVE_BUSY,
       `this organization already has ${held} full-profile archive transfers running (at most ${max} at once); retry when one ends`, 5);
@@ -680,6 +837,8 @@ async function ingest(row: Row, source: ReadableStream<Uint8Array>, how: { sourc
     if (!cur) return null;
     // A storage state went in while this archive streamed: the profile is a state profile now.
     if (cur.format !== 'full' && !isEmpty(cur)) return 'mismatch' as const;
+    // A browser's capture goes in only while no other browser holds the profile.
+    if (how.browserId && cur.exclusiveBrowserId && cur.exclusiveBrowserId !== how.browserId) return { inUse: cur.exclusiveBrowserId as string };
     const all = [...cur.archives.filter((a) => a.version !== version), entry].sort((a, b) => a.version - b.version);
     const keep = new Set([...all.slice(-limits.versionsKept).map((a) => a.version), version]);
     const now = new Date();
@@ -689,8 +848,11 @@ async function ingest(row: Row, source: ReadableStream<Uint8Array>, how: { sourc
     }).where(eq(browserProfiles.id, row.id)).returning();
     return { row: r, dropped: all.filter((a) => !keep.has(a.version)) };
   });
-  // Deleted, or given a storage state, while it was being saved: nothing names the new object.
-  if (!committed || committed === 'mismatch') { await store.delete(key).catch(() => {}); throw committed ? formatMismatch('state') : notFound(); }
+  // Deleted, given a storage state, or taken by another browser while it was being saved: nothing names the new object.
+  if (!committed || committed === 'mismatch' || 'inUse' in committed) {
+    await store.delete(key).catch(() => {});
+    throw !committed ? notFound() : committed === 'mismatch' ? formatMismatch('state') : profileInUse((committed as { inUse: string }).inUse);
+  }
   for (const a of committed.dropped) await eraseObject(a);
   return committed.row;
 }
@@ -743,13 +905,14 @@ async function saveFullProfile(auth: AuthCtx, row: Row, browserId: string, opts:
   if (b.status !== 'running' || !b.sandbox_id) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);
   }
-  // Marked once the browser is known to be the caller's, before anything is read from it.
-  if (!row.exportable) await markSealed(b.id);
   // The slot is taken before Chromium is stopped: a refused save never restarts it.
-  return withArchiveSlot(row.orgId, () => captureInto(auth, row, b.id, b.sandbox_id!, opts, machine));
+  return withArchiveSlot(row.orgId, () => captureInto(row, b.id, b.sandbox_id!, { ...opts, savedBy: auth.userId ?? null }, machine));
 }
 
-async function captureInto(auth: AuthCtx, row: Row, browserId: string, sid: string, opts: SaveOptions, machine: Machine | null): Promise<ProfileView & { chromium_restarted: boolean }> {
+/** `stopping`: the browser stops right after (persist.ts), so Chromium is let go but not waited for. */
+async function captureInto(row: Row, browserId: string, sid: string, opts: SaveOptions & { savedBy: string | null; stopping?: boolean }, machine: Machine | null): Promise<ProfileView & { chromium_restarted: boolean }> {
+  // Into a sealed profile: the browser holds that profile's state from now on.
+  if (!row.exportable) await markSealed(browserId);
   const limits = archiveLimits();
   const out = `${STAGE_DIR}/save-${ulid()}.tar.zst`;
   let answer: ReturnType<typeof guestAnswer>;
@@ -777,8 +940,10 @@ async function captureInto(auth: AuthCtx, row: Row, browserId: string, sid: stri
     }
     const size = Number(answer.bytes);
     if (!Number.isSafeInteger(size) || size <= 0) throw new BrowserError(500, 'browser_profile_save_failed', 'the browser did not say how large its profile archive is');
+    // Asked again: a sealed profile may have reached the browser while it was being copied.
+    await refuseSealedInto(row, browserId);
     let saved: Row;
-    try { saved = await ingest(row, guestFile(sid, out, size), { source: 'capture', browserId, savedBy: auth.userId ?? null, machine }); }
+    try { saved = await ingest(row, guestFile(sid, out, size), { source: 'capture', browserId, savedBy: opts.savedBy, machine }); }
     catch (e) {
       if (e instanceof BrowserError) throw e;
       throw new BrowserError(500, 'browser_profile_save_failed', `the browser's profile could not be stored: ${(e as Error).message}`);
@@ -787,7 +952,7 @@ async function captureInto(auth: AuthCtx, row: Row, browserId: string, sid: stri
   } finally {
     await deletePath(sid, out).catch(() => {});
     // The copy restarted Chromium: hand the browser back answering, as a create does.
-    if (reached) await chromiumBack(sid);
+    if (reached && !opts.stopping) await chromiumBack(sid);
   }
 }
 

@@ -704,22 +704,33 @@ class _AsyncBrowsers:
                console_events: Optional[bool] = None,
                solve_captchas: Optional[bool] = None,
                captcha: Optional[Dict[str, Any]] = None,
+               mode: Optional[str] = None,
                extensions: Optional[List[str]] = None,
                credentials: Optional[List[str]] = None,
                exclusive: Optional[bool] = None,
-               start_url: Optional[str] = None) -> dict[str, Any]:
+               start_url: Optional[str] = None,
+               persist: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``exclusive=True`` (with ``profile_id``): this browser holds the profile until it is deleted,
         and every other create from it answers 409 ``profile_in_use`` with the holder's
         ``browser_id``. Needs the organization's browserAccounts grant.
+        ``persist=True`` (needs ``profile_id``): every stop (pause, delete, the idle timeout,
+        ``max_duration_minutes``) saves the browser into the profile first, and it holds the
+        profile as ``exclusive=True`` does, without the grant.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
         browser presents, drawn from the profile (else the browser); ``False``: Chromium as it is.
 
         ``proxy`` routes the browser through a proxy: bring your own with
         ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
         (http, https or socks5; credentials may instead ride in the URL), or Platinum's
-        residential proxy with ``{"type": "managed", "country": "US"}``. The timezone and
+        residential proxy with ``{"type": "managed", "country": "US"}``, targeted further with
+        ``"state": "US-CA"`` (ISO 3166-2), ``"city": "Los Angeles"``, ``"asn": 7922`` or
+        ``"network": "mobile"`` (a combination no provider of the deployment serves is refused
+        with 400 ``residential_targeting_unsupported``; reads report ``exit_city``,
+        ``exit_region``, ``exit_asn`` and ``exit_in_target``; an exit in another network
+        than ``asn`` fails with 502 ``proxy_exit_asn_mismatch``, and ``"strict_target": True``
+        fails one outside the state or city with 502 ``proxy_exit_outside_target``). The timezone and
         languages follow the proxy's ``country``, else the exit country (with a fingerprint on,
         its ``country`` defaults to the proxy's) and WebRTC never sends UDP around the proxy.
         For your own proxy, ``country`` routes nothing: your proxy picks the exit.
@@ -782,9 +793,9 @@ class _AsyncBrowsers:
                            "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record,
                            "viewport": viewport,
                            "console_events": console_events,
-                           "solve_captchas": solve_captchas, "captcha": captcha,
+                           "solve_captchas": solve_captchas, "captcha": captcha, "mode": mode,
                            "extensions": extensions, "credentials": credentials, "exclusive": exclusive,
-                           "start_url": start_url}),
+                           "start_url": start_url, "persist": persist}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -817,8 +828,9 @@ class _AsyncBrowsers:
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
 
     async def delete(self, browser_id: str) -> dict[str, Any]:
-        """Deletes the profile permanently."""
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+        """Deletes the profile permanently. A ``persist`` browser saves into its profile first."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}", timeout=_browser_wait(self._c)))
 
     async def events(self, browser_id: str, limit: Optional[int] = None, cursor: Optional[str] = None,
                      since: Any = None) -> dict[str, Any]:
@@ -897,18 +909,36 @@ class _AsyncBrowsers:
                            "require_origins": require_origins, "min_cookies": min_cookies}),
             timeout=_browser_wait(self._c)))
 
+    async def load_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
+        """Load a profile into this running browser, replacing what it stores: a state replaces its
+        cookies and localStorage; a full profile its whole profile directory, which restarts its
+        Chromium (``chromium_restarted``: open tabs close, CDP connections drop). A ``persist``
+        browser loads only its own profile. Answers with the profile's counts, not values."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/load-profile",
+            json={"profile_id": profile_id}, timeout=_browser_wait(self._c)))
+
     async def live_url(self, browser_id: str, mode: Optional[str] = None,
-                 ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+                 ttl_seconds: Optional[int] = None,
+                 allowed_origins: Optional[List[str]] = None,
+                 allow_subdomains: Optional[bool] = None) -> dict[str, Any]:
         """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
         for a viewer of your own, and for a headful browser ``screen_url``, its whole screen as
         RFB (VNC) in a WebSocket for noVNC or any RFB 3.8 client (``None`` when headless).
         ``mode="view"`` (default) watches; ``"control"`` also sends mouse, keys and text;
         ``"drive"`` also opens, closes and moves tabs on the public web. None can run script in
         the browser's existing pages or read cookies: the control plane enforces it.
+        ``allowed_origins`` (``"control"`` or ``"drive"`` only): while the link is connected,
+        every top-level page in the browser stays on these http(s) origins, e.g.
+        ``["https://www.linkedin.com"]``; clicks, redirects, form posts, scripts, new tabs and
+        the link's own address bar that would leave them are stopped in the browser. The
+        agent's CDP connection is not limited. ``allow_subdomains=True`` allows each origin's
+        site and every host under it.
         ``cdp_url(rotate=True)`` revokes every link."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
-            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds})))
+            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds,
+                           "allowed_origins": allowed_origins, "allow_subdomains": allow_subdomains})))
 
     async def revoke_live_url(self, browser_id: str, link_id: str) -> dict[str, Any]:
         """New connections on the link are refused, and open ones close."""
@@ -998,6 +1028,12 @@ class _AsyncBrowserProfiles:
         """Make a kept version the one browsers load."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/rollback", json={"version": version}))
+
+    async def release_lease(self, profile_id: str) -> dict[str, Any]:
+        """Take the profile back from the browser that holds it
+        (``exclusive_browser_id``); that browser saves nothing more into it."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/lease"))
 
     async def usage(self, profile_id: str) -> dict[str, Any]:
         """What the browsers started from the profile sent, through the residential proxy too:

@@ -204,6 +204,7 @@ pt vol log data                              # history, newest first
 | Command | What it does |
 | --- | --- |
 | `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--browser-profile bpf_…] [--metadata key=value]` | Creates a browser and prints its CDP URL. `--idle-timeout 0` never pauses it. `--browser-profile` starts it from a saved profile. Repeat `--metadata` for more tags |
+| `pt browser create --browser-profile bpf_… --persist` | Creates a browser that saves itself into the profile at every pause, delete, idle timeout and max-duration stop. See [Keep a profile up to date](browsers-profiles.md#keep-a-profile-up-to-date) |
 | `pt browser create [--headful] [--cdp-access restricted] [--max-duration minutes] [--on-expire pause\|delete]` | `--headful` runs a real Chromium window. `--cdp-access restricted` keeps cookies out of reach of CDP clients ([Restricted CDP](browsers.md#restricted-cdp)). `--max-duration` caps the run time, then pauses or deletes |
 | `pt browser create --start-url <url>` | Opens an http(s) URL in the browser's start tab before it prints the CDP URL. See [Open a page at create](browsers.md#open-a-page-at-create) |
 | `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Signs every request under the platform's key / one of your signing keys. See [Web Bot Auth](browsers-identity.md#sign-requests-with-web-bot-auth) |
@@ -217,6 +218,8 @@ pt vol log data                              # history, newest first
 | `pt browser rm <id>` | Deletes the browser and its profile |
 | `pt browser recording list <id>` / `get <id> <recording-id>` / `download <id> <recording-id> [--out file]` / `rm <id> <recording-id>` | Lists a browser's [recordings](browsers-recordings.md) / prints one's MP4 URL / writes its MP4 to a file (mode 0600; `-` for stdout) / deletes it |
 | `pt browser save-profile <id> <profile-id> [--require-origins o1,o2] [--min-cookies n]` | Saves the browser's cookies and localStorage into a [saved profile](browsers-profiles.md). Prints the cookie count and origins, never values. `--require-origins` makes it a [guarded save](browsers-profiles.md#guard-a-save): refused, and the profile kept, when the browser holds no cookie for an origin (fewer than `--min-cookies`) |
+| `pt browser load-profile <id> <profile-id>` | Loads a profile into a running browser, replacing everything it stores; Chromium restarts. See [Load a profile into a running browser](browsers-profiles.md#load-a-profile-into-a-running-browser) |
+| `pt browser profile release <id>` | Takes a profile back from the browser that holds it (`persist` or `exclusive`) |
 | `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manages saved profiles. `--sealed` makes a profile no key can download |
 | `pt browser profile seal <id>` | [Seals](browsers-profiles.md#seal-a-profile) a profile. Permanent |
 | `pt browser profile upload <id> <file.json>` / `download <id> [file]` | Replaces a profile with a Playwright `storageState` file / writes its state to a file (mode 0600) or stdout. The state holds live session cookies |
