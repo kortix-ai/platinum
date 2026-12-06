@@ -406,7 +406,7 @@ func TestPtGuardInstall(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
-	for name, src := range map[string]string{"guard": ptGuardScript, "install": guestBaselineScript()} {
+	for name, src := range map[string]string{"guard": ptGuardScript, "install": guestBaselineScript("")} {
 		if out, err := exec.Command("sh", "-n", "-c", src).CombinedOutput(); err != nil {
 			t.Errorf("%s: sh -n: %v %s", name, err, out)
 		}
@@ -1683,5 +1683,39 @@ printf '214\n260\n700\n701\n702\n703\n704\n705\n706\n' > $R/sys/fs/cgroup/pt-wor
 		if !strings.Contains(ev, want) {
 			t.Errorf("events lack %q:\n%s", want, ev)
 		}
+	}
+}
+
+// The zram size is computed in the guest's /bin/sh, which is dash on Debian and
+// Ubuntu images, with no awk: an older mawk printed MemTotal*1024 of an 8 GiB
+// guest as 8.32865e+09 and dash refused it, so the baseline exited 2 and those
+// guests got no swap and no pt-guard.
+func TestGuestZramSizesInTheShellNotAwk(t *testing.T) {
+	if strings.Contains(guestZram, "awk") {
+		t.Fatal("guestZram must not compute MemTotal in awk (mawk prints large products in e-notation)")
+	}
+	var line string
+	for _, l := range strings.Split(guestZram, "\n") {
+		if strings.Contains(l, "mt=") && strings.Contains(l, "/proc/meminfo") {
+			line = strings.TrimSpace(l)
+		}
+	}
+	if line == "" {
+		t.Fatal("guestZram no longer reads MemTotal from /proc/meminfo")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	mi := filepath.Join(t.TempDir(), "meminfo")
+	if err := os.WriteFile(mi, []byte("MemTotal:        8133444 kB\nMemFree:         7942000 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(sh, "-c", strings.ReplaceAll(line, "/proc/meminfo", mi)+"\necho $((mt / 4))").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if got, want := strings.TrimSpace(string(out)), "2082161664"; got != want {
+		t.Fatalf("zram disksize for an 8 GiB guest = %q, want %s", got, want)
 	}
 }
