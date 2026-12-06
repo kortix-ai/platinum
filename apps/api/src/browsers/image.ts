@@ -336,6 +336,49 @@ i=0; until grep -aqE '${AGENT_READY_ERE}' ${APP_LOG}; do
   i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
 done`];
 }
+/** A warm-pool claim's viewport: the nonce the claim writes for the CDP proxy (guest/cdp-proxy.cjs REFIT_FILE). */
+export const REFIT_FILE = `${LAUNCH_DIR}/refit`;
+/** Rewrites the browser's fingerprint with the window `w`x`h` (the launch file, or the create's env when
+ *  none was written), after checking its own screen holds that window in its work area. */
+const NODE_REFIT = [
+  'const fs=require("fs"),[f,env,w,h]=process.argv.slice(1);',
+  'let b="";try{b=fs.readFileSync(f,"utf8").trim()}catch{}',
+  'if(!b){const l=fs.readFileSync(env,"utf8").split("\\n").filter((x)=>x.startsWith("PT_BROWSER_FP=")).pop();b=l?l.slice(14):""}',
+  'if(!b)process.exit(5);',
+  'const fp=JSON.parse(Buffer.from(b,"base64").toString("utf8")),W=+w,H=+h;',
+  'if(!fp.screen||!fp.workArea||fp.screen.width<W||fp.screen.height-fp.workArea.top-fp.workArea.bottom<H)process.exit(6);',
+  'fp.window={width:W,height:H};',
+  'fs.writeFileSync(f+".new",Buffer.from(JSON.stringify(fp)).toString("base64")+"\\n",{mode:0o644});fs.renameSync(f+".new",f)',
+].join('');
+/**
+ * A warm-pool claim's viewport on the running browser (browsers/service.ts claimFromPool), as root:
+ * 1. the fingerprint in the launch file with the window the viewport needs (exit 5: no fingerprint;
+ *    6: its screen does not hold that window), which the CDP proxy reads from now on;
+ * 2. that window as Chromium's own --window-size in the launch flags, so a Chromium started again
+ *    opens it (the flags file replaces the create's PT_BROWSER_LAUNCH_FLAGS: it carries them on);
+ * 3. the nonce, then SIGUSR2 to the CDP proxy, which sizes the open windows and logs the nonce. Exit 0
+ *    once it has; 7 when it could not; 8 when it said nothing in `waitMs`; 4 with no proxy; 3 when a
+ *    file could not be written.
+ */
+export function claimViewportCmd(win: { width: number; height: number }, nonce: string, waitMs: number): string[] {
+  if (!Number.isInteger(win.width) || !Number.isInteger(win.height) || !/^[\w-]{1,64}$/.test(nonce)) throw new Error('claimViewportCmd: bad window or nonce');
+  const w = win.width, h = win.height;
+  return ['sh', '-c', `set -f
+L=${LAUNCH_DIR}
+p=$(pgrep -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js' | head -n 1); [ -n "$p" ] || exit 4
+node -e '${NODE_REFIT}' $L/fp ${PT_ENV_FILE} ${w} ${h} || exit $?
+if [ -f $L/flags ]; then o=$(cat $L/flags); else o=$(sed -n 's/^${LAUNCH_FLAGS_ENV}=//p' ${PT_ENV_FILE} | tail -n 1); fi
+o=$(printf '%s\\n' $o | grep -v -e '^--window-size=' -e '^$' | tr '\\n' ' ')
+printf '%s--window-size=${w},${h}\\n' "$o" >$L/flags.new && chmod 644 $L/flags.new && mv -f $L/flags.new $L/flags || exit 3
+printf '%s\\n' ${nonce} >${REFIT_FILE}.new && chmod 644 ${REFIT_FILE}.new && mv -f ${REFIT_FILE}.new ${REFIT_FILE} || exit 3
+kill -USR2 $p || exit 4
+i=0; while :; do
+  t=$(tail -c 65536 ${APP_LOG})
+  case $t in *"refit ${nonce}: window"*) exit 0;; *"refit ${nonce} failed"*) exit 7;; esac
+  i=$((i + 1)); [ $i -gt ${Math.ceil(waitMs / 10)} ] && exit 8; sleep 0.01
+done`];
+}
+
 /** One manual pass of the agent (POST /v1/browsers/:id/captcha/solve): its JSON line on stdout. */
 export const captchaOnceCmd = (opts: string): string[] => ['node', CAPTCHA_AGENT_FILE, CAPTCHA_CONFIG, '--once', opts];
 /** Not in the template either: the create of a browser with solve_captchas writes it here, root's,
