@@ -347,6 +347,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'execLongStream',
   // One org's own guest disk limits in place of each host's: orgDiskLimits().
   'vmDiskMBps', 'vmDiskIOPS',
+  // One org's creates may place past a host's sellable RAM, up to this factor: orgRamOvercommit().
+  'ramOvercommit',
   // Browsers: the residential bytes saver for one org, browserProxySaver(), and its ad and
   // tracker sub-flag, browserProxySaverAds().
   'proxySaver',
@@ -519,6 +521,12 @@ export function validateOrgOverrides(v: unknown): string | null {
         if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
           return `${at}.${field} must be a non-negative whole number, got ${j(raw)}`;
         }
+        continue;
+      }
+      if (field === 'ramOvercommit') {
+        // A number; one outside [1, ORG_RAM_OVERCOMMIT_MAX] is stored but read as 1
+        // (orgRamOvercommit). The admin PATCH refuses it outright.
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) return `${at}.ramOvercommit must be a number, got ${j(raw)}`;
         continue;
       }
       if (field === 'residentialProvider') {
@@ -1191,6 +1199,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
   'flags.spawn_fewer_round_trips': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create, clone or fork takes fewer sequential database round trips (prod: ~20 ms each). (1) The credit gate\'s ADMIT answer is reused per org (creditGateCache.ts), aged from when its query was SENT and never past 2 s of that, end to end (the create\'s p_credit re-check included; the same 2 s a create already reused its own answer for), refreshed in the background once it is 1 s old; a refusal or a failed lookup is never kept. An org that runs out, is suspended (postpaid orgs too) or is deleted is refused within 2 s on every control plane, and at once on the one that wrote the suspension, tombstone or postpaid change. (2) A create\'s template lookup is refreshed in the background once its 5 s cache entry is half way, so steady traffic stops paying the miss; no entry is ever served past 5 s, as before. (3) A create placed by an early reservation takes the host facts (region, snapshot presence, policy versions, pool) from the reservation statement\'s RETURNING instead of re-reading the host in its transaction, draws its vsock cid without a probe (the unique index and the retry arbitrate, as on the plain path) and leaves a name collision to the unique index (409 name_taken, as on the plain path). (4) The create response\'s region comes from the facts the create already holds instead of a read after COMMIT. (5) Clone and fork, once the source is loaded and authorised, send their pre-transaction reads together (each still judged at its place, in the same order; none for a memory fork), and their insert transaction in two flights: the spawn lock with the locked pool count, then the child row, its host command (built without re-reading the row it inserts) and its billing anchor with COMMIT; the first vsock cid without a probe, as in (3). OFF (default) = every one of these exactly as before. Per org: limits.org_overrides[org].spawnFewerRoundTrips (true/false) wins over this for that org.' },
   'flags.sched_burst_spread': { type: 'boolean', default: false, category: 'flags', description: 'A burst of creates spreads over the fleet (scheduler.ts reserveSpread): placement reads every candidate host with its ranking keys, then chooses in the control plane, counting in each host\'s in-flight depth the creates this process has placed there whose host commands are not committed yet, and reserves the chosen host with the same gates and atomic capacity re-check. Locality still ranks first and the RAM/CPU lottery still breaks ties. OFF = placement is the one-statement pick as before, which a burst that arrives within one spawn transaction places on the lottery alone (Dev: 19 of 20 creates on one host). Costs one extra read per create while on, and an org that has it skips the collapsed terminal create path. Per org: limits.org_overrides[org].schedBurstSpread (true/false) wins over this for that org\'s creates.' },
+  'flags.org_ram_overcommit': { type: 'boolean', default: true, category: 'flags', description: 'Kill switch for the per-org RAM overcommit (limits.org_overrides[org].ramOvercommit, a factor 1-2, unset for every org by default). While on, a create of an org with the factor may place on a host while ram_allocated_mb + its ram_mb <= ram_total_mb x the host\'s RAM ratio x the factor; every other org, and every other placement path, keeps factor 1. Only that room check changes: the sandbox is still booked and billed at its full ram_mb, and the measured memory gates (overcommit.host_ram_refuse_pct, overcommit.vm_slice_refuse_pct) still refuse a host for every create. OFF = every org is placed at factor 1, whatever its override says.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume blocks through the regional L2 (policy.l2). Rollout switch (on in production since 2026-11-06): flip the code default, then delete.', internal: true },
@@ -1826,6 +1835,7 @@ export const K = {
   TEMPLATE_DENSIFY: 'flags.template_densify',
   RESTORE_FAST_NET: 'flags.restore_fast_net',
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
+  ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
   SPAWN_FEWER_ROUND_TRIPS: 'flags.spawn_fewer_round_trips',
   SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
@@ -3689,6 +3699,28 @@ export function anyOrgDiskLimits(): boolean {
   return any;
 }
 
+/** The largest per-org RAM overcommit factor (orgRamOvercommit). */
+export const ORG_RAM_OVERCOMMIT_MAX = 2;
+
+/**
+ * One org's RAM overcommit factor F for its creates (scheduler.ts
+ * ScheduleRequest.ramOvercommit): a host has room for its create while
+ * ram_allocated_mb + ram_mb <= ram_total_mb x the host's RAM ratio x F. Its own
+ * limits.org_overrides entry's ramOvercommit, never a tier's. 1 (no overcommit,
+ * placement exactly as before) when the org sets none, when the value is not a
+ * finite number in [1, ORG_RAM_OVERCOMMIT_MAX], and for every org while
+ * flags.org_ram_overcommit is off. Only the room check reads it: the sandbox is
+ * still booked at its full ram_mb. Never throws.
+ */
+export function orgRamOvercommit(orgId: string | null | undefined): number {
+  if (!orgId) return 1;
+  try {
+    if (!cfgBool(K.ORG_RAM_OVERCOMMIT)) return 1;
+    const v = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.ramOvercommit;
+    return typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= ORG_RAM_OVERCOMMIT_MAX ? v : 1;
+  } catch { return 1; }
+}
+
 export function orgMaxRunners(orgId: string, def: number): number {
   try {
     const o = resolveOrgEntry(orgId) as { tier?: string; maxRunners?: unknown } | undefined;
@@ -3954,6 +3986,14 @@ export async function patchOrgOverride(
     if (v === undefined) continue;
     if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || v > max) {
       throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
+    }
+  }
+  // orgRamOvercommit reads a value outside [1, max] as 1, so an operator would
+  // see a number stored and get no overcommit. Refused here; unset it for 1.
+  if (set.ramOvercommit !== undefined) {
+    const v = set.ramOvercommit;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 1 || v > ORG_RAM_OVERCOMMIT_MAX) {
+      throw new Error(`set.ramOvercommit must be a number from 1 to ${ORG_RAM_OVERCOMMIT_MAX} (unset it for 1, no overcommit), got ${JSON.stringify(v)}`);
     }
   }
 
