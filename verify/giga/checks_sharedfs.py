@@ -554,3 +554,72 @@ def xattrs_listing_and_cross_host_rm(ctx):
         if _num(ctx, w, XGONE.format(m=MNT), timeout_ms=30000) < 0:
             raise Fail(f"the tree {hr} removed is still there on {hw} after 10 s")
     _run(ctx, body)
+
+
+CRREAD = """import os,time
+d = '{m}/cr'
+os.makedirs(d, exist_ok=True)
+for i in range(300):
+    with open(f'{{d}}/f{{i}}', 'wb') as f: f.write(bytes([97 + i % 26]) * (100 + i))
+time.sleep(0.05)
+bad, t = 0, time.time()
+for i in range(300):
+    fd = os.open(f'{{d}}/f{{i}}', os.O_RDONLY)
+    sz = os.fstat(fd).st_size
+    b = os.read(fd, 1 << 16)
+    os.close(fd)
+    bad += sz != 100 + i or b != bytes([97 + i % 26]) * (100 + i)
+print(bad, round((time.time() - t) * 1000, 1))"""
+
+OWREAD = """import os,sys,time
+p, want, t = '{m}/ow.txt', sys.argv[1], time.time()
+while True:
+    fd = os.open(p, os.O_RDONLY)
+    sz = os.fstat(fd).st_size
+    b = os.read(fd, 1 << 16).decode()
+    os.close(fd)
+    if sz != len(b) or not b.startswith('round-') or len(b) != int(b.split('-')[1].split(':')[0]):
+        print('torn', sz, len(b), b[:40]); sys.exit(0)
+    if b == want or time.time() - t > 10:
+        print('ok' if b == want else 'stale', round((time.time() - t) * 1000, 1)); sys.exit(0)
+    time.sleep(0.01)"""
+
+
+@check("volume.shared.open_sees_current_attrs", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def open_sees_current_attrs(ctx):
+    """A sandbox's open of a shared-volume file gets the file's current size and bytes. 300 small
+    files written then each opened, fstat'ed and read: every size and byte is the file's (an open
+    may keep the attributes its lookup brought, hosts/host-agent/internal/nodefs/attr_linux.go).
+    Then a file rewritten 12 times through the files API, with a different length each time, from
+    outside the sandbox (no notification reaches its guest): each open's fstat size equals the
+    bytes read, never torn, and the new version shows within 10 s. Metric:
+    shared_small_open_read_300_ms."""
+    from checks_deep_volumes import put
+
+    def body(vols):
+        _need_hosts(ctx, 1)
+        v = _volume(ctx, vols, "attrs")
+        sid, _ = ctx.create()
+        try:
+            _attach(ctx, sid, v)
+            out, _, _ = ctx.exec(sid, _py(CRREAD.format(m=MNT)), timeout_ms=300000)
+            try:
+                bad, ms = out.strip().split()[:2]
+            except ValueError:
+                raise Fail(f"cold read: {out[:160]!r}")
+            if int(bad) != 0:
+                raise Fail(f"{bad} of 300 opens saw a size or bytes that are not the file's")
+            ctx.metric("shared_small_open_read_300_ms", float(ms))
+            ctx.exec(sid, f"cat > /tmp/owread.py <<'PYEOF'\n{OWREAD.format(m=MNT)}\nPYEOF")
+            for i in range(12):
+                n = 20 + 7 * i
+                data = f"round-{n}:".ljust(n, "x")
+                code, b, _ = put(ctx, v, "/ow.txt", data.encode())
+                if code not in (200, 201):
+                    raise Fail(f"PUT /ow.txt round {i} -> {code}: {str(b)[:160]}")
+                out, _, _ = ctx.exec(sid, f"python3 /tmp/owread.py '{data}'", timeout_ms=30000)
+                if not out.startswith("ok"):
+                    raise Fail(f"round {i}: the sandbox's open of a file rewritten outside it saw {out.strip()[:160]!r}")
+        finally:
+            ctx.delete(sid)
+    _run(ctx, body)
