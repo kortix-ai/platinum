@@ -56,7 +56,7 @@ import {
 import { EXIT_RACE_BUDGET_MS, refusedOutright, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
-import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
+import { freshResidentialExit, profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
@@ -1053,6 +1053,9 @@ type ExitOptions = {
   readonly rotate?: (sandboxId: string) => Promise<void>;
   /** The exit is a saved profile's sticky session (exitSession.ts): kept unless it is elsewhere. */
   readonly sticky?: boolean;
+  /** A managed proxy without a profile: gives the sandbox's exit up for a fresh one (exitSession.ts
+   *  freshResidentialExit), for exitStep's second exit. */
+  readonly fresh?: (sandboxId: string) => Promise<void>;
   /** The exit race of this create (exitRace.ts), set once the sandbox exists; null without one. */
   readonly race?: { settled: Promise<ExitRaceSettled> | null };
   /** The residential bytes saver (proxy.ts SAVER_SWITCHES) and its ad and tracker sub-flag (adHosts.ts),
@@ -1070,50 +1073,86 @@ type ExitOptions = {
  */
 async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, launch: boolean): Promise<void> {
   const rotate = opts.rotate;
-  // With the exit race on (exitRace.ts), its answer is the exit lookup: the winner's IP and country,
-  // through the session the sandbox now uses. No exit in the asked country within its budget fails
-  // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
-  // its own session first) leaves the lookup to the guest, as with the race off.
-  // A targeted race passed over exits in the country but outside the rest of the target (its ASN, or
-  // with strict_target its state or city): with none left, the create fails with that target's code,
-  // as the guest's check would after the same tries.
-  const r = opts.race?.settled ? await opts.race.settled : null;
-  if (r && !r.win && r.tried > 0) {
-    const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
-    const miss = r.missed[0];
-    if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
-    // A target the provider refused on every session at once is not an exit that was slow: say so,
-    // and what to ask instead.
-    const target: ResidentialTarget | null = proxy.type === 'managed' ? { country: proxy.country ? proxy.country.toLowerCase() : null, ...proxy.target } : null;
-    const refused = target && hasTargeting(target) ? refusedOutright(r.seen) : null;
-    if (refused !== null) {
-      throw new BrowserError(500, 'proxy_exit_unreachable',
-        `proxy: the residential provider refused every session for ${describeTarget(target!)} at once (it answered ${refused} to `
-        + `${r.tried} of ${r.tried}): it has no exit for that target by this name. Ask for another spelling of the city, a nearby city, `
-        + `the state or the country (${r.seen.filter(Boolean).join('; ').slice(0, 300)})`);
+  // One slow or dead exit never loses a managed create on its own: an exit check that ends in
+  // proxy_exit_unreachable (the race found no exit, or the exit it kept carried nothing or reached
+  // neither DNS-over-HTTPS resolver) gives that exit up for a fresh session of the sandbox's own
+  // (exitSession.ts freshResidentialExit: the race's key dropped, the session number moved on, pushed)
+  // and checks it once more the way a create without the race does, in the guest, within the same
+  // cap (proxy.ts EXIT_ACQUIRE). Once: a second failure fails the create, naming both. Never for a
+  // saved profile's exit (its own rules, exitSession.ts), and never for a target the provider refused
+  // on every session at once: that is a name it does not know, and a fresh session gets the same answer.
+  // Measured on Dev 2026-12-06 (managed US, 50 creates, 5 at a time): 1 of 50 failed, its raced
+  // exit reaching neither resolver, after 14.3 s.
+  let race = opts.race;
+  try {
+    await once();
+  } catch (e) {
+    if (!(e instanceof BrowserError) || e.code !== 'proxy_exit_unreachable' || proxy.type !== 'managed' || opts.sticky || !opts.fresh) throw e;
+    const r0 = race?.settled ? await race.settled : null;
+    const target: ResidentialTarget = { country: proxy.country ? proxy.country.toLowerCase() : null, ...proxy.target };
+    if (r0 && !r0.win && hasTargeting(target) && refusedOutright(r0.seen) !== null) throw e;
+    const t0 = Date.now();
+    try { await opts.fresh(sandboxId); } catch (m) {
+      console.warn(`[browsers] ${id} ${sandboxId}: no second exit (the move failed: ${(m as Error).message}); the first: ${e.message.slice(0, 200)}`);
+      throw e;
     }
-    // 500, as every other proxy_exit_unreachable: the edge swaps a 502's body for its own page.
-    throw new BrowserError(500, 'proxy_exit_unreachable',
-      `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
-      + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
+    console.log(`[browsers] ${id} ${sandboxId}: a second exit after the first gave nothing: ${e.message.slice(0, 200)}`);
+    race = undefined;
+    try {
+      await once();
+    } catch (e2) {
+      if (!(e2 instanceof BrowserError)) throw e2;
+      throw new BrowserError(e2.status, e2.code, `${e2.message.replace(/\.?$/, '')}. A second exit was tried too; the first: ${e.message.replace(/^proxy: /, '').slice(0, 300)}`);
+    }
+    console.log(`[browsers] ${id} ${sandboxId}: the second exit passed in ${Date.now() - t0} ms`);
   }
-  // The exit the race kept is the one used: its IP and country, and for a targeted race its city,
-  // region, AS number and zone too, are what the browser's read records (proxyView: exit_ip, and
-  // exit_city, exit_region, exit_asn, exit_in_target).
-  const exit = r?.win && r.kept
-    ? { ip: r.win.ip, country: r.win.country, timezone: r.win.timezone ?? null,
-      ...(r.win.city ? { city: r.win.city } : {}), ...(r.win.region ? { region: r.win.region } : {}), ...(r.win.asn != null ? { asn: r.win.asn } : {}) }
-    : undefined;
-  const applied = await applyProxy(sandboxId, proxy, {
-    geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
-    saver: opts.saver ?? false, ads: opts.ads ?? false,
-  });
-  // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
-  // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
-  // zone the lookup did not name.
-  const pageZone = opts.fp && !opts.ownPlace ? (applied.fingerprint ?? opts.fp).timezone : null;
-  const shown = pageZone ? { ...applied, geo: { ...applied.geo, timezone: pageZone } } : applied;
-  await db.update(browsers).set({ proxy: proxyView(proxy, shown), updatedAt: new Date() }).where(eq(browsers.id, id));
+
+  async function once(): Promise<void> {
+    // With the exit race on (exitRace.ts), its answer is the exit lookup: the winner's IP and country,
+    // through the session the sandbox now uses. No exit in the asked country within its budget fails
+    // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
+    // its own session first) leaves the lookup to the guest, as with the race off.
+    // A targeted race passed over exits in the country but outside the rest of the target (its ASN, or
+    // with strict_target its state or city): with none left, the create fails with that target's code,
+    // as the guest's check would after the same tries.
+    const r = race?.settled ? await race.settled : null;
+    if (r && !r.win && r.tried > 0) {
+      const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
+      const miss = r.missed[0];
+      if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
+      // A target the provider refused on every session at once is not an exit that was slow: say so,
+      // and what to ask instead.
+      const target: ResidentialTarget | null = proxy.type === 'managed' ? { country: proxy.country ? proxy.country.toLowerCase() : null, ...proxy.target } : null;
+      const refused = target && hasTargeting(target) ? refusedOutright(r.seen) : null;
+      if (refused !== null) {
+        throw new BrowserError(500, 'proxy_exit_unreachable',
+          `proxy: the residential provider refused every session for ${describeTarget(target!)} at once (it answered ${refused} to `
+          + `${r.tried} of ${r.tried}): it has no exit for that target by this name. Ask for another spelling of the city, a nearby city, `
+          + `the state or the country (${r.seen.filter(Boolean).join('; ').slice(0, 300)})`);
+      }
+      // 500, as every other proxy_exit_unreachable: the edge swaps a 502's body for its own page.
+      throw new BrowserError(500, 'proxy_exit_unreachable',
+        `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
+        + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
+    }
+    // The exit the race kept is the one used: its IP and country, and for a targeted race its city,
+    // region, AS number and zone too, are what the browser's read records (proxyView: exit_ip, and
+    // exit_city, exit_region, exit_asn, exit_in_target).
+    const exit = r?.win && r.kept
+      ? { ip: r.win.ip, country: r.win.country, timezone: r.win.timezone ?? null,
+        ...(r.win.city ? { city: r.win.city } : {}), ...(r.win.region ? { region: r.win.region } : {}), ...(r.win.asn != null ? { asn: r.win.asn } : {}) }
+      : undefined;
+    const applied = await applyProxy(sandboxId, proxy, {
+      geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
+      saver: opts.saver ?? false, ads: opts.ads ?? false,
+    });
+    // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
+    // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
+    // zone the lookup did not name.
+    const pageZone = opts.fp && !opts.ownPlace ? (applied.fingerprint ?? opts.fp).timezone : null;
+    const shown = pageZone ? { ...applied, geo: { ...applied.geo, timezone: pageZone } } : applied;
+    await db.update(browsers).set({ proxy: proxyView(proxy, shown), updatedAt: new Date() }).where(eq(browsers.id, id));
+  }
 }
 
 /** One proxy session's remembered exit: its IP, its zone, and when it was last written (epoch seconds). */
@@ -1393,6 +1432,8 @@ async function initializeSteps(
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
       rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky, saver, ads,
+      // A second exit for a create whose first gave nothing (exitStep): never a profile's, which keeps its own.
+      ...(proxy?.type === 'managed' && !sticky ? { fresh: async (sid: string) => { session = await freshResidentialExit(sid); } } : {}),
       race: { settled: null },
     };
     // The exit race (exitRace.ts): beside the sandbox create, so the create waits for none of it.

@@ -41,7 +41,7 @@ import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pushEffectivePolicy } from '../api/secrets';
 import { withExitMoveSlot } from '../policyApplyGate';
-import { EXIT_SESSION_STATE_PREFIX, MAX_RESIDENTIAL_SESSION, RESIDENTIAL_SESSION_KEY, profileSessionKeyFor } from '../residentialGrants';
+import { EXIT_SESSION_STATE_PREFIX, MAX_RESIDENTIAL_SESSION, RESIDENTIAL_EXIT_KEY, RESIDENTIAL_SESSION_KEY, profileSessionKeyFor } from '../residentialGrants';
 import type { ResidentialTarget } from '../residentialTargeting';
 
 /** How long a move waits for the host to take the policy again (an nftables apply is sub-100 ms;
@@ -156,6 +156,29 @@ export async function rotateResidentialSession(
   const rows = await db.execute(sql`
     UPDATE sandboxes
        SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(${RESIDENTIAL_SESSION_KEY}::text, LEAST(${MAX_RESIDENTIAL_SESSION}::bigint,
+             CASE WHEN jsonb_typeof(metadata -> ${RESIDENTIAL_SESSION_KEY}::text) = 'number'
+                  THEN floor((metadata ->> ${RESIDENTIAL_SESSION_KEY}::text)::numeric)::bigint ELSE 0 END + 1))
+     WHERE id = ${sandboxId} AND deleted_at IS NULL
+    RETURNING (metadata ->> ${RESIDENTIAL_SESSION_KEY}::text)::bigint AS n`) as unknown as Array<{ n: string | number }>;
+  if (!rows.length) throw new Error('the sandbox is gone');
+  await pushMove(sandboxId, push, sleep);
+  return Number(rows[0]!.n);
+}
+
+/**
+ * A create's exit given up for a fresh one (service.ts exitStep: the race found none, or the exit it
+ * had carried nothing or reached no DNS-over-HTTPS resolver). The exit race's key goes (every grant of
+ * the sandbox then uses its own session: residentialGrants.ts residentialGrantKey), the session number
+ * moves on past every number the sandbox had, and the policy is pushed as a rotation is. Returns the
+ * new number. Throws as rotateResidentialSession does.
+ */
+export async function freshResidentialExit(
+  sandboxId: string, push: typeof movePush = movePush, sleep: (ms: number) => Promise<void> = sleepMs,
+): Promise<number> {
+  const rows = await db.execute(sql`
+    UPDATE sandboxes
+       SET metadata = (COALESCE(metadata, '{}'::jsonb) - ${RESIDENTIAL_EXIT_KEY}::text)
+             || jsonb_build_object(${RESIDENTIAL_SESSION_KEY}::text, LEAST(${MAX_RESIDENTIAL_SESSION}::bigint,
              CASE WHEN jsonb_typeof(metadata -> ${RESIDENTIAL_SESSION_KEY}::text) = 'number'
                   THEN floor((metadata ->> ${RESIDENTIAL_SESSION_KEY}::text)::numeric)::bigint ELSE 0 END + 1))
      WHERE id = ${sandboxId} AND deleted_at IS NULL
