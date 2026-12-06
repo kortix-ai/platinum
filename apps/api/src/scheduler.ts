@@ -742,7 +742,7 @@ function volGate(v: VolRequirement) {
 }
 
 function allocationStatement(
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -997,9 +997,27 @@ function allocationStatement(
        -- An operator moving the host between pools mid-placement loses the race
        -- here rather than landing an unpooled box on a just-dedicated host.
        AND ${hosts.pool} = ${pool}
-     RETURNING id${rememberHost ? sql`, set_config('pt.spawn_host', id, true)` : sql``}
+     RETURNING id${rememberHost ? sql`, set_config('pt.spawn_host', id, true)` : sql``}${req.returnHostFacts ? HOST_FACTS_RETURNING : sql``}
   `;
 }
+
+/**
+ * The placed host's facts a create reads in its spawn transaction (api/sandboxes.ts
+ * placedReads), returned by the reservation itself when a create asks for them
+ * (ScheduleRequest.returnHostFacts): the same columns and the same metadata subset,
+ * from the row the reservation just locked and updated. RETURNING sees the row as
+ * the UPDATE left it, and the UPDATE changes only the *_allocated counters.
+ */
+const HOST_FACTS_RETURNING = sql`, region AS facts_region,
+       jsonb_build_object('netPolicyV', metadata->'netPolicyV', 'snapshotTemplates', metadata->'snapshotTemplates') AS facts_metadata,
+       secret_policy_v AS facts_secret_policy_v, pool AS facts_pool`;
+
+/** A placed host's facts, in placedReads' shape (api/sandboxes.ts). */
+export type ReservedHostFacts = { region: string | null; metadata: any; secretPolicyV: number | null; pool: string | null };
+const reservedFacts = (r: any): ReservedHostFacts => ({
+  region: r.facts_region ?? null, metadata: r.facts_metadata ?? null,
+  secretPolicyV: r.facts_secret_policy_v == null ? null : Number(r.facts_secret_policy_v), pool: r.facts_pool ?? null,
+});
 
 /**
  * allocationStatement's candidate WHERE: every host that may take this placement.
@@ -1184,6 +1202,10 @@ type ScheduleRequest = {
     // two-phase pick that counts this process's uncommitted placements in each
     // host's depth. Absent or null = allocationStatement's pick, unchanged.
     burstSpread?: BurstSpread | null;
+    // reserveHost also returns the reserved host's facts (ReservedHostFacts), so a
+    // create need not read the row again in its transaction. Only reserveHost's
+    // answer changes; which host is picked and what is reserved do not.
+    returnHostFacts?: boolean;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
     // When set, scheduler prefers hosts that already have this rootfs
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
@@ -1474,7 +1496,7 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
  * allocationStatement's path does: Postgres keeps the row lock of a host whose
  * re-check failed, so walking on would hold two hosts' locks to COMMIT.
  */
-async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: DBOrTx, inTx: boolean): Promise<{ id: string; pool: string } | undefined> {
+async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: DBOrTx, inTx: boolean): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> {
   const a = placementArgs(req);
   for (const pool of poolTiers(req)) {
     const sentAt = performance.now();
@@ -1486,7 +1508,7 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
       let r: any;
       try { [r] = await dbOrTx.execute(allocationFor(req, a, pool, undefined, false, pick.id)) as any[]; }
       catch (e) { forgetSpawn(spread, note); throw e; }
-      if (r) return { id: r.id, pool };
+      if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
       // It filled up, or stopped being a candidate, since the read: nothing was placed there.
       forgetSpawn(spread, note);
       if (inTx) break;
@@ -1496,13 +1518,13 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
   return undefined;
 }
 
-export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string } | null> {
+export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | null> {
   const dbOrTx = tx ?? db;
-  const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
+  const tryTiers = async (): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> => {
     if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);
     for (const { pool, statement } of reserveHostStatements(req)) {
       const [r] = await dbOrTx.execute(statement) as any[];
-      if (r) return { id: r.id, pool };
+      if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
     }
     return undefined;
   };
@@ -1889,10 +1911,14 @@ export function isVsockCidCollision(e: any): boolean {
 export async function writeWithVsockCid(
   hostId: string,
   write: (cid: number) => Promise<unknown>,
+  // The first attempt draws its cid without the probe's round trip (org setting
+  // spawnFewerRoundTrips): sandboxes_host_vsock_cid_uniq arbitrates, as it does
+  // for the race the probe cannot close, and a collision re-rolls with the probe.
+  opts: { firstUnprobed?: boolean } = {},
 ): Promise<number> {
   let lastErr: any;
   for (let i = 0; i < 5; i++) {
-    const cid = await allocVsockCid(hostId);
+    const cid = i === 0 && opts.firstUnprobed ? 100 + Math.floor(Math.random() * 1000000) : await allocVsockCid(hostId);
     try {
       await write(cid);
       return cid;

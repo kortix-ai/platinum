@@ -1277,6 +1277,26 @@ export async function enqueueSpawnAndCommit(
 }
 
 /**
+ * The sandbox.clone command's INSERT for a clone or fork whose insert transaction
+ * sends its writes and COMMIT as one batch (api/sandboxes.ts copyInsertPipelined,
+ * org setting spawnFewerRoundTrips). The same row enqueueHostCommand would insert
+ * in that transaction, built without its egress-replay read: the caller states
+ * the answers (replayKnown) for the row it inserts in the same batch, a new
+ * sandbox that cannot have secret bindings or volume mounts yet, and the read
+ * would only have returned that row. The caller sends the statement, and wakes
+ * the host after COMMIT as every transactional enqueue does.
+ */
+export async function cloneCommandInsert(argsIn: EnqueueIn<'sandbox.clone'>, tx: any) {
+  const args = argsIn as EnqueueArgs;
+  if (args.op !== 'sandbox.clone' || !args.replayKnown || args.replayKnown.hasLiveSecrets || args.replayKnown.hasVolMounts
+    || !tx) throw new Error('invalid pipelined clone command');
+  const command = await commandRow(args, tx);
+  // Wrapped: a builder is a thenable, and an async function returning one would
+  // run it here instead of handing it to the caller's batch.
+  return { insert: tx.insert(hostCommands).values(command) };
+}
+
+/**
  * enqueueHostCommand in two halves, for a caller with a write of its own to make
  * first: the reads that build the row (the egress replay, the size read, the
  * mounts) go out NOW, beside that write, and the INSERT waits for insert().
