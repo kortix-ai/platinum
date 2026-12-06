@@ -4527,6 +4527,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // A policy stored while the box was stopped (POST /:id/network,
             // applied_at: null) is settled once it is running: below, after COMMIT.
             pendingPolicy: sql<boolean>`coalesce(jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null', false)`,
+            // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's yet:
+            // its org hears nothing of it until a create claims it.
+            pooled: sql<boolean>`coalesce(${sandboxes.metadata}->>'pool' = 'true', false)`,
             // Carried host mount reports were applied before this transaction.
             // Reuse its snapshot and flight, never the preboot command payload.
             ...(origCmd?.op === 'sandbox.create' && Array.isArray((origCmd.payload as any)?.volMounts)
@@ -4545,7 +4548,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // needs only its org. One round trip less between "host says running"
         // and "state = running" — at 14 ms to Frankfurt that is the whole
         // budget of a warm exec, and the same row was just locked and written.
-        webhookSbxRow = { orgId: appliedState[0].orgId };
+        webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });

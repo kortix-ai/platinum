@@ -2251,7 +2251,7 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // plan named base_id and its commit lands only on that commit, on the head;
   // 'head_moved', it was released because the head was not its base, and
   // every later commit call answers 409 head_moved. NULL: no base_id, and
-  // every intent before 0239.
+  // every intent before 0240.
   baseCheck: text('base_check').$type<'bound' | 'head_moved'>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),

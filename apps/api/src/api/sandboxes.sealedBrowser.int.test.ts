@@ -252,3 +252,24 @@ dbTest('what the browsers service sends, and the reads, still pass on a sealed b
   const del = await internalRequest<any>(authOf('full'), 'DELETE', `/${SEALED}`);
   expect(del.status).toBeLessThan(400);
 }, 120_000);
+
+dbTest('a warm-pool browser\'s sandbox (metadata.pool): every route that reaches its guest, and an expose, answer 404 until a create claims it', async () => {
+  const made = await internalRequest<any>(authOf('full'), 'POST', '/', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }, undefined,
+    { browser_id: BRW(9), pool: true });
+  expect(made.status).toBe(201);
+  const id = made.body.id as string;
+  await pg!`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, pool_key) VALUES (${BRW(9)}, ${ORG}, ${id}, now(), 'headless/test')`;
+  const [m] = await pg!`SELECT metadata->>'pool' AS pool FROM sandboxes WHERE id = ${id}`;
+  expect(m.pool).toBe('true');
+  for (const [method, path, body] of [['POST', '/exec', { cmd: ['true'] }], ['GET', `/files?path=${encodeURIComponent(COOKIES)}`], ['POST', '/expose', { port: 3000, public: false }], ['POST', '/fork', {}],
+    ['POST', '/volumes/data', { volume: 'vol_x' }], ['POST', '/layout', { work: { size_gb: 10 } }]] as const) {
+    const r = await req('full', method, `/v1/sandboxes/${id}${path}`, body);
+    expect([method, path, r.status, r.body?.code]).toEqual([method, path, 404, 'not_found']);
+  }
+  // Claimed (the mark gone, as claimPooled leaves it): the expose goes on.
+  await pg!`UPDATE sandboxes SET metadata = metadata - 'pool' WHERE id = ${id}`;
+  const { invalidateSbx } = await import('./sandboxes');
+  invalidateSbx(id);
+  const r = await req('full', 'POST', `/v1/sandboxes/${id}/expose`, { port: 3000, public: false });
+  expect(r.status).not.toBe(404);
+});
