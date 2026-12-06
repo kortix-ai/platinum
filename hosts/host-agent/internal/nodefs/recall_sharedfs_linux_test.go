@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -115,12 +116,11 @@ func TestNoGrantOnAHostLeaseBeingRecalled(t *testing.T) {
 	}
 	tab := g.sess.leaseTab()
 	bDone := make(chan error, 1)
-	fired := false
+	var fired atomic.Bool
 	hook := func(p, key string) {
-		if filepath.Base(p) != "child" || fired {
+		if filepath.Base(p) != "child" || !fired.CompareAndSwap(false, true) {
 			return
 		}
-		fired = true
 		// Host b's create recalls host a's lease; wait until the hub has
 		// taken the key off (it is recalling the leases it saw).
 		go func() { bDone <- os.WriteFile(filepath.Join(other, "x"), []byte("b"), 0o644) }()
@@ -140,7 +140,7 @@ func TestNoGrantOnAHostLeaseBeingRecalled(t *testing.T) {
 		t.Fatal(err)
 	}
 	testGrantKeyHook.Store(nil)
-	if !fired {
+	if !fired.Load() {
 		t.Fatal("the MKDIR was not granted on the parent's host lease")
 	}
 	if err := <-bDone; err != nil {

@@ -1055,7 +1055,9 @@ func (s *Session) subWait(seen uint64) (uint64, syscall.Errno) {
 		return 0, syscall.ENOENT
 	}
 	// Not holding the root: a Reroot waits for the ops on the old one.
-	fd, err := unix.Dup(r.fd)
+	// Close-on-exec: a process started meanwhile (a new client) must not
+	// inherit it and keep the old mount busy for its whole life.
+	fd, err := unix.FcntlInt(uintptr(r.fd), unix.F_DUPFD_CLOEXEC, 0)
 	r.put()
 	if err != nil {
 		return 0, fs.ToErrno(err)
