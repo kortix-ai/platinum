@@ -667,7 +667,8 @@ class ReleaseGateTests(unittest.TestCase):
         lane_ok = {"sha": PR["head"]["sha"], "checks": {"web.cm_qr_link": {"status": "pass", "metrics": {"cm_page_ms": 63.1}}}}
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[g],
                               pr_dyn=lane_ok, pr_dyn_status=("success", "✅ cm_qr_link PASS (cm_page_ms 63.1) · light 167/167 · lane 639b78845"))
-        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI, evidence, lane, dynamic test and release gate passed")
+        # The PR's lane run is information since #4170 (not in the passed list); its check result still feeds the row.
+        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI, evidence, dynamic test and release gate passed")
         self.assertIn("| Dynamic test | ✅ PASS `web.cm_qr_link` · cm_page_ms 63.1 · " + pr_report.LANE_ONLY_NOTE + " |", md)
         # a lane run that failed the check still blocks, and says where the result came from
         lane_bad = {"sha": PR["head"]["sha"], "checks": {"web.cm_qr_link": {"status": "fail"}}}
