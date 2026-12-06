@@ -141,6 +141,7 @@ type lease struct {
 	loaded      map[uint64]bool     // dirs authoritative in the local cache
 	negs        map[negKey]struct{} // negative entries given to the kernel with a lease-long TTL (fastpaths.go)
 	subUntil    time.Time           // a guest relies on the lease until then (sublease.go)
+	subSeq      uint64              // terms given (sublease.go)
 	// tree delete (rmtree.go): dir ino → absolute queue positions of queued
 	// ops naming it as a parent; queued ops that are removals; the trash dir
 	byParent   map[uint64][]int

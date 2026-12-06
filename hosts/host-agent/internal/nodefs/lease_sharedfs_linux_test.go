@@ -347,3 +347,40 @@ func TestLeasedDirCutOffHolder(t *testing.T) {
 		t.Fatal("the holder's lookup never returned")
 	}
 }
+
+// Removing a tree of leased directories recalls each lease from its own
+// relay, which answers at once, and lets the host client go once the last
+// one ended: no removal waits for a lease or a sublease to run out.
+func TestRemovingLeasedTreeWaitsForNoTerm(t *testing.T) {
+	start := sharedfsRig(t)
+	a := start("a")
+	g := mountGuest(t, newTestHub(), Options{Root: a.mnt})
+	d := leasedDir(t, g, "p")
+	for i := 0; i < 30; i++ {
+		sub := filepath.Join(d, fmt.Sprintf("s%02d", i))
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for j := 0; j < 5; j++ {
+			if err := writeFile(filepath.Join(sub, fmt.Sprintf("f%d", j)), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := g.sess.Leases()
+	t0 := time.Now()
+	// The whole of p: the host client's own lease root goes too, and its
+	// release waits for whatever guest still relies on it.
+	if err := os.RemoveAll(filepath.Dir(d)); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(t0)
+	after := g.sess.Leases()
+	t.Logf("rm -rf of 30 leased dirs with 150 files: %v; session before %+v after %+v; relay %+v", took.Round(time.Millisecond), before, after, g.relay.Leases())
+	if after.Timeouts > before.Timeouts {
+		t.Errorf("%d recalls waited for the term instead of the relay's answer", after.Timeouts-before.Timeouts)
+	}
+	if took > time.Second {
+		t.Errorf("rm -rf took %v", took)
+	}
+}

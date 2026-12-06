@@ -1,6 +1,7 @@
 package client2
 
 import (
+	"fmt"
 	"strings"
 	"syscall"
 	"testing"
@@ -22,7 +23,6 @@ func TestSubleaseHoldsARecall(t *testing.T) {
 	if errno != 0 || !strings.HasPrefix(string(v), "ok ") {
 		t.Fatalf("sublease: %q %v", v, errno)
 	}
-	key := strings.TrimPrefix(string(v), "ok ")
 
 	// Not let go: b's create waits for the term.
 	t0 := time.Now()
@@ -45,7 +45,9 @@ func TestSubleaseHoldsARecall(t *testing.T) {
 	if errno != 0 || !strings.HasPrefix(string(v), "ok ") {
 		t.Fatalf("sublease d2: %q %v", v, errno)
 	}
-	key = strings.TrimPrefix(string(v), "ok ")
+	var key string
+	var seq uint64
+	fmt.Sscanf(string(v), "ok %s %d", &key, &seq)
 	done := make(chan time.Duration, 1)
 	go func() {
 		t0 := time.Now()
@@ -55,9 +57,14 @@ func TestSubleaseHoldsARecall(t *testing.T) {
 	}()
 	waitFor(t, func() bool {
 		v, _ := a.sublease(d2)
+		fmt.Sscanf(string(v), "ok %s %d", &key, &seq) // the latest term
 		return string(v) == "recall "+key
 	})
-	if errno := a.subleaseRelease(d2, []byte("release "+key)); errno != 0 {
+	// A release decided before a later term leaves that term standing.
+	if v, _ := a.sublease(d2); string(v) != "recall "+key {
+		t.Fatalf("sublease while recalled: %q", v)
+	}
+	if errno := a.subleaseRelease(1, []byte(fmt.Sprintf("release %s %d", key, seq))); errno != 0 {
 		t.Fatal(errno)
 	}
 	select {

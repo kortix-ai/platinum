@@ -150,8 +150,8 @@ func (r *Relay) leaseAnswer(msg []byte) bool {
 	switch op {
 	case opLookup:
 		name, _, ok := cstr(msg[nodefswire.FuseInHeaderLen:])
-		if !ok {
-			break
+		if !ok || name == "" || len(name) > 255 {
+			break // the server's answer (EINVAL), not ours
 		}
 		if _, has := l.names[name]; has || l.busy[name] > 0 {
 			break

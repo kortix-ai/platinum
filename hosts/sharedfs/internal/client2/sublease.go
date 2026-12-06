@@ -11,10 +11,13 @@ package client2
 // The server asks, as root, with getxattr(dir, SubleaseXattr) on a dir in
 // the subtree:
 //
-//   - "ok <key>": the lease covering dir is held and in use. This mount
-//     will not release it at metad before subleaseTerm from now, unless
-//     the server lets go first (setxattr(dir, SubleaseXattr, "release
-//     <key>")). key names the lease (dir and generation).
+//   - "ok <key> <n>": the lease covering dir is held and in use. This
+//     mount will not release it at metad before subleaseTerm from now,
+//     unless the server lets go first (setxattr(any dir, SubleaseXattr,
+//     "release <key> <n>")). key names the lease (dir and generation); n
+//     numbers the terms given on it, and a release covers the terms up to
+//     its n only, so one the server decided on before a later term was
+//     given leaves that term standing.
 //   - "recall <key>": the lease is being released (a recall, or this mount
 //     is done with it). Nothing is extended; the release waits for the
 //     server's "release" or for the term given last to run out.
@@ -31,7 +34,6 @@ package client2
 
 import (
 	"fmt"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -66,28 +68,30 @@ func (c *Client) sublease(ino uint64) ([]byte, syscall.Errno) {
 			l.subUntil = u
 		}
 		c.stats.subleases.Add(1)
-		return []byte("ok " + l.subKey()), 0
+		l.subSeq++
+		return []byte(fmt.Sprintf("ok %s %d", l.subKey(), l.subSeq)), 0
 	}
 	return nil, syscall.ENODATA
 }
 
 // subleaseRelease answers setxattr(ino, SubleaseXattr, "release <key>"):
-// the server no longer relies on the lease.
+// the server no longer relies on the lease key names. ino may be any
+// directory of the mount: the one the server asked about may be gone (a
+// tree removal is often what recalled the lease).
 func (c *Client) subleaseRelease(ino uint64, v []byte) syscall.Errno {
-	key, ok := strings.CutPrefix(string(v), "release ")
-	if !ok {
+	var key string
+	var seq uint64
+	if n, err := fmt.Sscanf(string(v), "release %s %d", &key, &seq); n != 2 || err != nil {
 		return syscall.EINVAL
 	}
-	l := c.leaseFor(ino)
-	if l == nil {
-		return 0
+	for _, l := range c.allLeases() {
+		l.mu.Lock()
+		if l.subKey() == key && seq >= l.subSeq {
+			l.subUntil = time.Time{}
+			l.cond.Broadcast()
+		}
+		l.mu.Unlock()
 	}
-	l.mu.Lock()
-	if l.subKey() == key {
-		l.subUntil = time.Time{}
-		l.cond.Broadcast()
-	}
-	l.mu.Unlock()
 	return 0
 }
 

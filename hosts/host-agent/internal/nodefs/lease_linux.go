@@ -43,7 +43,9 @@ package nodefs
 
 import (
 	"context"
+	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,6 +124,8 @@ type leaseTable struct {
 	trees  map[string]int // directories a request is moving or removing (touchTree)
 	n      atomic.Int64   // len(byPath)
 	frozen atomic.Int32   // a Reroot is moving the root: no grants
+	seqs   map[string]uint64 // the latest term the host client gave, by lease
+	gone   map[string]uint64 // the terms let go of, by lease (a grant asked before is void)
 	revoke atomic.Uint64  // NoteRevoke refs
 }
 
@@ -134,7 +138,7 @@ func (h *Hub) leasesOf(key string) *leaseTable {
 	t := h.leaseTabs[key]
 	if t == nil {
 		t = &leaseTable{byPath: map[string]*dirLease{}, keys: map[string]*subKey{},
-			busy: map[string]int{}, trees: map[string]int{}}
+			busy: map[string]int{}, trees: map[string]int{}, seqs: map[string]uint64{}, gone: map[string]uint64{}}
 		h.leaseTabs[key] = t
 	}
 	return t
@@ -282,8 +286,12 @@ func (t *leaseTable) recall(l *dirLease) {
 	t.forget(l)
 }
 
-// forget removes l from the table.
+// forget removes l (ended) from the table. If it was the last guest lease
+// resting on its host client lease, the client is let go at once: the
+// request that recalled l may be about to wait for it (a removal of the
+// client's lease root releases that lease).
 func (t *leaseTable) forget(l *dirLease) {
+	var last *subKey
 	t.mu.Lock()
 	if t.byPath[l.path] == l {
 		delete(t.byPath, l.path)
@@ -298,8 +306,15 @@ func (t *leaseTable) forget(l *dirLease) {
 				break
 			}
 		}
+		if len(k.leases) == 0 && t.keys[k.name] == k {
+			delete(t.keys, k.name)
+			last = k
+		}
 	}
 	t.mu.Unlock()
+	if last != nil {
+		t.letGo(l.s, last.name)
+	}
 	s := l.s
 	s.leaseMu.Lock()
 	delete(s.leases, l.id)
@@ -410,19 +425,24 @@ func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
 	t.mu.Unlock()
 	var name string
 	var asked time.Time
+	var seq uint64
 	if key == nil {
 		asked = time.Now()
-		v, ok := g.n.askSublease()
-		if !ok || !strings.HasPrefix(v, "ok ") {
+		r, ok := t.ask(g.n)
+		if !ok || r.state != "ok" {
 			return
 		}
-		name = strings.TrimPrefix(v, "ok ")
+		name, seq = r.key, r.seq
 	}
 
 	l := &dirLease{id: s.hub.leaseIDs.Add(1), s: s, path: g.path, n: g.n, node: nodeID, acked: make(chan struct{})}
 	t.mu.Lock()
-	if t.byPath[g.path] != nil || t.busy[g.path] > 0 || t.treeBusy(g.path) || t.frozen.Load() > 0 {
+	if t.byPath[g.path] != nil || t.busy[g.path] > 0 || t.treeBusy(g.path) || t.frozen.Load() > 0 ||
+		(name != "" && t.gone[name] >= seq) {
 		t.mu.Unlock()
+		if name != "" {
+			t.settle(s, name) // asked for nothing
+		}
 		return
 	}
 	if key == nil {
@@ -467,6 +487,20 @@ func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
 	l.mu.Unlock()
 }
 
+// settle lets the host client go on key name if no guest lease rests on
+// it (any more): a term was asked for and nothing came of it. A term left
+// standing would hold the client's next release of that lease for up to
+// subleaseTerm.
+func (t *leaseTable) settle(s *Session, name string) {
+	t.mu.Lock()
+	k := t.keys[name]
+	idle := k == nil || len(k.leases) == 0
+	t.mu.Unlock()
+	if idle {
+		t.letGo(s, name)
+	}
+}
+
 // treeBusy: a rename or removal of p or an ancestor is in progress. t.mu held.
 func (t *leaseTable) treeBusy(p string) bool {
 	for q := range t.trees {
@@ -475,6 +509,59 @@ func (t *leaseTable) treeBusy(p string) bool {
 		}
 	}
 	return false
+}
+
+// sub is a host client's answer: "ok" or "recall", the lease it names, and
+// the term's number.
+type sub struct {
+	state, key string
+	seq        uint64
+}
+
+// ask asks the host client for a term on the lease covering n and records
+// the term's number.
+func (t *leaseTable) ask(n *node) (sub, bool) {
+	v, ok := n.askSublease()
+	if !ok {
+		return sub{}, false
+	}
+	var r sub
+	f := strings.Fields(v)
+	if len(f) < 2 {
+		return sub{}, false
+	}
+	r.state, r.key = f[0], f[1]
+	if r.state == "ok" {
+		if len(f) != 3 {
+			return sub{}, false
+		}
+		var err error
+		if r.seq, err = strconv.ParseUint(f[2], 10, 64); err != nil {
+			return sub{}, false
+		}
+		t.mu.Lock()
+		if r.seq > t.seqs[r.key] {
+			t.seqs[r.key] = r.seq
+		}
+		t.mu.Unlock()
+	}
+	return r, true
+}
+
+// letGo tells the host client, through s's root, that no guest relies on
+// key any more, for every term given on it so far.
+func (t *leaseTable) letGo(s *Session, key string) {
+	t.mu.Lock()
+	seq := t.seqs[key]
+	delete(t.seqs, key)
+	if len(t.gone) >= 1<<14 {
+		t.gone = map[string]uint64{} // old leases' entries; a grant asks again within microseconds
+	}
+	if seq > t.gone[key] {
+		t.gone[key] = seq
+	}
+	t.mu.Unlock()
+	s.root.letGo(key, seq)
 }
 
 // askSublease asks the host client for a term on the lease covering the
@@ -496,10 +583,10 @@ func (n *node) askSublease() (string, bool) {
 	return v, errno == 0
 }
 
-// letGo tells the host client this hub no longer relies on key.
-func (n *node) letGo(key string) {
+// letGo tells the host client the terms on key up to seq are not relied on.
+func (n *node) letGo(key string, seq uint64) {
 	n.withFdNote(false, func(fd int, st *syscall.Stat_t) syscall.Errno {
-		return fs.ToErrno(unix.Setxattr(procFd(fd), subleaseXattr, []byte("release "+key), 0))
+		return fs.ToErrno(unix.Setxattr(procFd(fd), subleaseXattr, []byte(fmt.Sprintf("release %s %d", key, seq)), 0))
 	})
 }
 
@@ -664,13 +751,30 @@ func (t *leaseTable) keep(k *subKey) {
 		return
 	}
 	asked := time.Now()
-	v, ok := probe.n.askSublease()
-	if ok && v == "ok "+k.name {
+	r, ok := t.ask(probe.n)
+	if !ok {
+		// The directory asked through may be gone (removed or moved, its
+		// lease is being recalled): ask through another of the key's.
+		t.mu.Lock()
+		for l := range k.leases {
+			if l != probe {
+				k.probe = l
+				break
+			}
+		}
+		again := k.probe != probe
+		t.mu.Unlock()
+		if again {
+			return // next round
+		}
+	}
+	if ok && r.state == "ok" && r.key == k.name {
 		t.mu.Lock()
 		if u := asked.Add(subleaseTerm); u.After(k.until) {
 			k.until = u
 		}
 		t.mu.Unlock()
+		t.settle(probe.s, k.name) // the last lease may have ended meanwhile
 		return
 	}
 	// Recalled (or gone): end every guest lease resting on it, then let the
@@ -685,9 +789,9 @@ func (t *leaseTable) keep(k *subKey) {
 	}
 	t.mu.Unlock()
 	t.recallAll(ls)
-	if ok && v == "recall "+k.name {
-		probe.n.letGo(k.name)
-	}
+	// Through the session's root: the client finds the lease by key, and
+	// the directory asked through may be gone.
+	t.letGo(probe.s, k.name)
 }
 
 // endLeases recalls every lease of the root key (a Reroot, Hub.Changed of
