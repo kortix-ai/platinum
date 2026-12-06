@@ -474,8 +474,11 @@ func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
 	// started before is either still counted busy (refused above) or made:
 	// the directory must still be empty.
 	a, ok := g.n.emptyDirAttr()
+	t.mu.Lock()
+	keyUntil := key.until
+	t.mu.Unlock()
 	l.mu.Lock()
-	if !ok || l.state != leasePending || time.Until(key.until) < nodefswire.LeaseTerm+2*leaseMargin {
+	if !ok || l.state != leasePending || time.Until(keyUntil) < nodefswire.LeaseTerm+2*leaseMargin {
 		l.mu.Unlock()
 		t.recall(l)
 		return
