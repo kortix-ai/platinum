@@ -80,10 +80,10 @@ type channel struct {
 	qclosed     bool // the session ended: nothing more is queued or dispatched
 
 	// FLUSHes the relay answered itself (nodefswire.FeatureFlushBehind)
-	// that go-fuse has not answered yet: unique -> Seq. A later request
-	// that may change anything waits in the queue until none before it
-	// is left (behindFence), and a recall waits for them (waitBehind).
-	behind    map[uint64]uint64
+	// that go-fuse has not answered yet, by unique. A later request that
+	// must come after them waits in the queue (behindFence), and a recall
+	// waits for them (waitBehind).
+	behind    map[uint64]behindReq
 	behindN   atomic.Uint64 // taken
 	behindErr atomic.Uint64 // answered with an error the guest never saw
 
@@ -108,6 +108,10 @@ type queuedReq struct {
 	msg    []byte // a bufPool buffer, sliced
 }
 
+// behindReq is a FLUSH the relay answered itself: its Seq and its file's
+// node id.
+type behindReq struct{ seq, node uint64 }
+
 var bufPool = sync.Pool{New: func() any { b := make([]byte, bufSize); return &b }}
 
 func putBuf(b []byte) {
@@ -121,7 +125,7 @@ func (c *channel) init(s *Session, fuseFd, pumpFd int) {
 	c.qcond = sync.NewCond(&c.qmu)
 	c.queued = make(map[uint64]bool)
 	c.inflight = make(map[uint64]bool)
-	c.behind = make(map[uint64]uint64)
+	c.behind = make(map[uint64]behindReq)
 	c.ackKick = make(chan struct{}, 1)
 	c.wg.Add(2)
 	go c.pump()
@@ -506,7 +510,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 			putBuf(p)
 			return false, ""
 		}
-		c.behind[unique] = seq
+		c.behind[unique] = behindReq{seq: seq, node: binary.LittleEndian.Uint64(p[16:])}
 		c.behindN.Add(1)
 		c.inflight[unique] = true
 		c.received(seq)
@@ -523,7 +527,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return false, ""
 	}
-	if len(c.queue) == 0 && len(c.inflight) < c.s.hub.cfg.MaxInFlight && !c.behindFence(seq) {
+	if len(c.inflight) < c.s.hub.cfg.MaxInFlight && !c.behindFence(p, seq) && !c.ready() {
 		// Fast path: a free slot and nobody waiting, so straight to go-fuse
 		// from here, without a hand-off to the dispatcher.
 		c.inflight[unique] = true
@@ -642,8 +646,13 @@ func (c *channel) dispatcher() {
 	max := c.s.hub.cfg.MaxInFlight
 	for {
 		c.qmu.Lock()
-		for !c.qclosed && (len(c.queue) == 0 || len(c.inflight) >= max ||
-			c.behindFence(c.queue[0].seq)) {
+		i := -1
+		for !c.qclosed {
+			if len(c.inflight) < max {
+				if i = c.next(); i >= 0 {
+					break
+				}
+			}
 			c.qcond.Wait()
 		}
 		if c.qclosed {
@@ -654,9 +663,8 @@ func (c *channel) dispatcher() {
 			c.qmu.Unlock()
 			return
 		}
-		q := c.queue[0]
-		c.queue[0] = queuedReq{}
-		c.queue = c.queue[1:]
+		q := c.queue[i]
+		c.queue = append(c.queue[:i], c.queue[i+1:]...)
 		delete(c.queued, q.unique)
 		c.queuedBytes -= len(q.msg)
 		c.inflight[q.unique] = true
@@ -825,22 +833,60 @@ func flushBehind(p []byte) bool {
 		binary.LittleEndian.Uint32(p[nodefswire.FuseInHeaderLen+8:]) == nodefswire.FlushBehindMark
 }
 
-// behindFence: the request with Seq seq must wait, because a FLUSH the relay
-// answered itself before it is still with go-fuse. The publish that FLUSH
-// makes comes first, as it would have had the guest waited for it: a
-// later rename, fsync or change of another file is applied after it, in
-// the host client's batches too, and a later stat sees the attributes
-// the publish left (it stamps the file's ctime). qmu held.
-func (c *channel) behindFence(seq uint64) bool {
+// behindFence: request p (Seq seq) must wait, because a FLUSH the relay
+// answered itself before it is still with go-fuse.
+//
+//   - an fsync of anything waits for every such FLUSH: the host client
+//     commits in order, so it covers their publishes, as it did when the
+//     guest waited for each close;
+//   - so does a change of names or attributes (rename, link, unlink,
+//     setattr, xattrs): no state the host client commits shows it
+//     without the publishes before it (a file renamed into place with
+//     its old bytes);
+//   - a RELEASE or another FLUSH of the same file waits for that file's
+//     FLUSH (the handle must outlive it);
+//   - the rest (lookups, stats, opens, creates, writes, reads, locks) go
+//     on while the publish is made: a burst of creates is not held up.
+//
+// qmu held.
+func (c *channel) behindFence(p []byte, seq uint64) bool {
 	if len(c.behind) == 0 {
 		return false
 	}
-	for _, q := range c.behind {
-		if q < seq {
+	var node uint64
+	switch binary.LittleEndian.Uint32(p[4:]) {
+	case 20, 30, 50, // FSYNC FSYNCDIR SYNCFS
+		4, 10, 11, 12, 13, 21, 24, 43, 45, 47: // SETATTR UNLINK RMDIR RENAME LINK SETXATTR REMOVEXATTR FALLOCATE RENAME2 COPY_FILE_RANGE
+	case 18, 25: // RELEASE FLUSH
+		node = binary.LittleEndian.Uint64(p[16:])
+	default:
+		return false
+	}
+	for _, b := range c.behind {
+		if b.seq < seq && (node == 0 || b.node == node) {
 			return true
 		}
 	}
 	return false
+}
+
+// next is the index of the first queued request that may go to go-fuse
+// now, or -1. qmu held.
+func (c *channel) next() int {
+	for i, q := range c.queue {
+		if !c.behindFence(q.msg, q.seq) {
+			return i
+		}
+	}
+	return -1
+}
+
+// ready: a queued request may go to go-fuse now (it goes first). qmu held.
+func (c *channel) ready() bool {
+	if len(c.behind) == 0 {
+		return len(c.queue) > 0
+	}
+	return c.next() >= 0
 }
 
 // waitBehind waits until the session holds every request up to Seq upTo
@@ -857,8 +903,8 @@ func (c *channel) waitBehind(upTo uint64, deadline time.Time) bool {
 	defer c.qmu.Unlock()
 	for {
 		left := c.recvSeq < upTo
-		for _, q := range c.behind {
-			if q <= upTo {
+		for _, b := range c.behind {
+			if b.seq <= upTo {
 				left = true
 				break
 			}

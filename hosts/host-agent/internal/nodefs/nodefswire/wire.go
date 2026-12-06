@@ -224,9 +224,12 @@ const FeatureLeaseNames uint32 = 8
 // FeatureFlushBehind: while the relay holds the lease on a file's
 // directory, it may answer the file's FLUSH itself and send the FLUSH on
 // marked (FlushBehindMark in fuse_flush_in.unused). The server then holds
-// every later request of the session that may change anything until that
-// FLUSH is done, and a recall of the lease waits for it too, so the close
-// is in order with what the guest does next and with every other client.
+// every later fsync, change of names or attributes, and RELEASE of that
+// file, of the session until that FLUSH is done, and a recall of the
+// lease waits for it too, so the close is in order with what the guest
+// does next and with every other client. The relay answers a NoteRevoke,
+// or gives up a lease in a NoteRenew, only once every FLUSH it answered
+// from that lease is sent, and puts its last request Seq in Node.
 const FeatureFlushBehind uint32 = 16
 
 // FlushBehindMark is fuse_flush_in.unused of a FLUSH the relay answered

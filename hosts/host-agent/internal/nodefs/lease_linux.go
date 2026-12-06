@@ -17,9 +17,9 @@ package nodefs
 // nothing here. The close must still look, to everyone, as if it had
 // waited for the publish the FLUSH makes:
 //
-//   - the guest itself: every later request of its session waits in the
-//     queue until the FLUSH is done (channel behindFence), so a later
-//     rename, fsync or stat comes after the publish, as before;
+//   - the guest itself: a later fsync, or change of names or attributes,
+//     of its session waits in the queue until the FLUSH is done (channel
+//     behindFence), so it comes after the publish, as before;
 //   - other guests of this host read through the same host client, which
 //     has every byte written before the close (WRITEs were answered);
 //   - another host sees the file only through metad, after this host's

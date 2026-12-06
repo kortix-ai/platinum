@@ -116,6 +116,10 @@ func TestFlushBehindRecallWaitsForTheFlush(t *testing.T) {
 	if err != nil || string(got) != "new data" {
 		t.Errorf("host b read %q (%v) right after the close", got, err)
 	}
+	// The guest's RELEASE waited for the FLUSH: it ran on a live handle.
+	if n := g.sess.Leases().BehindErrs; n != 0 {
+		t.Errorf("%d FLUSHes the relay answered failed here", n)
+	}
 }
 
 // A request of the guest after the close waits at the host for the
@@ -272,4 +276,26 @@ func TestFlushBehindRevokeWaitsForTheFlushToGoOut(t *testing.T) {
 	if err != nil || string(got) != "new data" {
 		t.Errorf("host b read %q (%v) after the guest's close returned", got, err)
 	}
+}
+
+// A rename after the close waits at the host for the held-back FLUSH, so
+// no state host a's client commits has the file under its new name with
+// its old bytes: here host a's client dies while the FLUSH is held, and
+// host b finds the file either not renamed or renamed with the new bytes.
+func TestFlushBehindRenameAfterCloseKeepsOrder(t *testing.T) {
+	g, _, d, rel, a, bmnt := flushBehindRigA(t)
+	testBehindDelay.Store(int64(300 * time.Millisecond))
+	behind := g.relay.Leases().FlushBehinds
+	rewrite(t, filepath.Join(d, "f"), []byte("new data"))
+	behindOnce(t, g, behind)
+	renamed := make(chan error, 1)
+	go func() { renamed <- unix.Rename(filepath.Join(d, "f"), filepath.Join(d, "f2")) }()
+	time.Sleep(100 * time.Millisecond) // a few of host a's batches commit meanwhile
+	a.cmd.Process.Kill()
+	got, err := readFile(filepath.Join(bmnt, rel, "f2"))
+	t.Logf("host b: f2 %q (%v)", got, err)
+	if err == nil && string(got) != "new data" {
+		t.Errorf("host b finds f2 with %q: the rename committed before the publish", got)
+	}
+	<-renamed
 }
