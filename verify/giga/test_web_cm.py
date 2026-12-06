@@ -407,3 +407,55 @@ class WebChecksNeverCountAsAScan(unittest.TestCase):
             c._get("https://platinum.dev/cm/gs9yr6")
         self.assertEqual(seen, [c.UA])
 
+
+
+class LocalOriginStart(unittest.TestCase):
+    """2026-12-06 (gate on d41fa8081): two of 14 web checks' next start lost the port picked by bind(0) to another
+    process's outgoing connection, exited "Is port in use?" into /dev/null, and the check probed a dead port 60 s."""
+
+    def _servers(self, exits):
+        """Fake Popen: the i-th server exits at once with exits[i] (printing why) or, for None, stays up."""
+        import io
+        made = []
+        def popen(cmd, cwd=None, env=None, stdout=None, stderr=None, start_new_session=None):
+            rc = exits[len(made)]
+            if rc is not None and stdout is not None and hasattr(stdout, "write"):
+                stdout.write(b"Error: Failed to start server. Is port in use?\n"); stdout.flush()
+            p = Mock(pid=4242 + len(made))
+            p.poll = Mock(return_value=rc)
+            p.returncode = rc
+            p.wait = Mock(return_value=rc)
+            made.append((int(cmd[cmd.index("-p") + 1]), p))
+            return p
+        return popen, made
+
+    def run_origin(self, exits):
+        popen, made = self._servers(exits)
+        notes = []
+        with patch.object(c, "_built", return_value=pathlib.Path("/x/apps/web")), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c, "_node_env", return_value={}), \
+                patch.object(c.subprocess, "Popen", side_effect=popen), \
+                patch.object(c, "_get", side_effect=lambda url, timeout=5: (404, {}, "")), \
+                patch.object(c.os, "killpg"), patch.object(c.time, "sleep"):
+            try:
+                with c._local_origin(notes.append) as origin:
+                    return origin, made, notes, None
+            except Fail as e:
+                return None, made, notes, e
+
+    def test_a_server_that_cannot_listen_is_started_again_on_another_low_port(self):
+        origin, made, notes, err = self.run_origin([1, None])
+        self.assertIsNone(err)
+        self.assertEqual(len(made), 2)
+        self.assertEqual(origin, f"http://127.0.0.1:{made[1][0]}")
+        self.assertTrue(all(c.LOW_PORTS[0] <= port <= c.LOW_PORTS[1] < 32768 for port, _ in made))
+        self.assertEqual(len(notes), 1)
+        self.assertIn("exited 1", notes[0]); self.assertIn("Is port in use?", notes[0])
+
+    def test_every_try_failing_says_why_at_once(self):
+        origin, made, notes, err = self.run_origin([1, 1, 1])
+        self.assertIsNotNone(err)
+        self.assertEqual(len(made), c.START_TRIES)
+        self.assertIn("Is port in use?", str(err))
+        self.assertIn("exited 1", str(err))
