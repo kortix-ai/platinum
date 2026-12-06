@@ -332,21 +332,7 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			if r.LockDeleg {
 				return v.delegCheck(tc, r)
 			}
-			// a lease holder may serve the locks of the files under its
-			// lease itself (client2 dlocks.go): another client's lock or
-			// lock test there recalls the lease first, so the holder's
-			// locks are in this row before this request reads it. An
-			// expired lease of another client on the way is broken (a
-			// lock here is a change of its subtree: its holder must not
-			// reclaim it and go on serving locks this one now conflicts
-			// with)
-			if err := tc.fenceIno(r.Ino); err != nil {
-				if errors.As(err, &le) {
-					return nil, nil // recalled below, then tried again
-				}
-				return nil, err
-			}
-			rowF := tx.Get(v.k.lk(r.Ino))
+			rowF, dlF := tx.Get(v.k.lk(r.Ino)), tx.Get(v.k.lkd(r.Ino))
 			var byF, leaseF Future
 			var heldF RangeFuture
 			var cntF func() lockCount
@@ -356,6 +342,17 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 				leaseF = tx.SnapGet(v.k.lkl(cid, ep))
 				cntF = readCount(tx, v.k, cid, ep)
 				heldF = tx.SnapGetRange(byB, byE, 2) // other files held: only a new generation needs it
+			}
+			// a lease holder may serve the locks of a file under its lease
+			// itself (client2 dlocks.go) once delegCheck marked the file:
+			// another client's lock or lock test then recalls that lease
+			// first, so the holder's locks are in the row before this
+			// request reads it
+			if err := tc.delegFence(r.Ino, decDeleg(must(dlF))); err != nil {
+				if errors.As(err, &le) {
+					return nil, nil // recalled below, then tried again
+				}
+				return nil, err
 			}
 			raw := must(rowF)
 			var lease lockLease
@@ -472,10 +469,13 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 }
 
 // delegCheck answers a LockDeleg request (wire2): the sender's lease
-// r.Lease (gen r.Gen) is live and covers the file, and no lock entry is
-// live on it. Read-only: a lock of another client that commits after this
-// read either read the lease row before the grant wrote it (its commit
-// conflicts and it runs again) or after it (fenced: it recalls the lease).
+// r.Lease (gen r.Gen) is live and covers the file, no lock entry is live on
+// it and no other live lease serves its locks. Then it marks the file
+// ("lkd", ino): every other lock or lock test reads that mark with the lock
+// row (delegFence), so one that commits after this either read the file
+// before the mark (its commit conflicts and it runs again) or after it (it
+// recalls the lease). The mark outlives the lease harmlessly: a mark whose
+// lease row is gone or re-granted is stale and dropped by whoever reads it.
 func (v *Volume) delegCheck(tc *txc, r *wire2.ReqL) (any, error) {
 	busy := func(f string, a ...any) (any, error) {
 		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EBUSY, Detail: fmt.Sprintf(f, a...)}}, nil
@@ -483,6 +483,7 @@ func (v *Volume) delegCheck(tc *txc, r *wire2.ReqL) (any, error) {
 	if r.Lease == 0 {
 		return busy("no lease named")
 	}
+	rowF, dlF := tc.tx.Get(v.k.lk(r.Ino)), tc.tx.Get(v.k.lkd(r.Ino))
 	tc.batchLease, tc.mut = r.Lease, false
 	if err := tc.fenceIno(r.Ino); err != nil {
 		return busy("not under lease %d: %v", r.Lease, err)
@@ -491,10 +492,72 @@ func (v *Volume) delegCheck(tc *txc, r *wire2.ReqL) (any, error) {
 	if l == nil || !tc.mine(l) || l.Gen != r.Gen || !tc.live(l) {
 		return busy("lease %d gen %d not held", r.Lease, r.Gen)
 	}
-	if ls := v.liveLocks(tc.tx, must(tc.tx.Get(v.k.lk(r.Ino))), tc.now, nil); len(ls) > 0 {
+	if ls := v.liveLocks(tc.tx, must(rowF), tc.now, nil); len(ls) > 0 {
 		return busy("ino %d has %d live lock entries", r.Ino, len(ls))
 	}
+	if dl := decDeleg(must(dlF)); dl != nil && (dl.Dir != r.Lease || dl.Gen != r.Gen || dl.Cid != tc.cid || dl.Ep != tc.ep) {
+		if o, _ := leaseGet(tc.tx, v.k, dl.Dir, false).get(); dl.servedBy(o) && !tc.mine(o) {
+			return busy("ino %d is served under lease %d of %s", r.Ino, dl.Dir, dl.Cid)
+		}
+	}
+	tc.tx.Set(v.k.lkd(r.Ino), (&delegRec{Cid: tc.cid, Ep: tc.ep, Dir: r.Lease, Gen: r.Gen}).enc())
 	return &wire2.RespL{}, nil
+}
+
+// delegRec marks a file whose locks a lease holder serves ("lkd", ino):
+// the holder and its lease (dir, gen). Written by delegCheck.
+type delegRec struct {
+	Cid string `json:"c"`
+	Ep  string `json:"ep"`
+	Dir uint64 `json:"d"`
+	Gen uint64 `json:"g"`
+}
+
+func (k *keys) lkd(ino uint64) []byte { return cat(k.p, pack("lkd", ino)) }
+
+func decDeleg(v []byte) *delegRec {
+	if v == nil {
+		return nil
+	}
+	var d delegRec
+	if json.Unmarshal(v, &d) != nil {
+		return nil
+	}
+	return &d
+}
+
+func (d *delegRec) enc() []byte { b, _ := json.Marshal(d); return b }
+
+// servedBy: l (the lease row of d.Dir) is the lease the mark names, so its
+// holder may still serve the file's locks (live, or expired but not yet
+// broken: it may come back and go on).
+func (d *delegRec) servedBy(l *leaseRec) bool {
+	return l != nil && l.Gen == d.Gen && l.Cid == d.Cid && l.Ep == d.Ep
+}
+
+// delegFence: a lock op on ino by this client, whose mark (if any) is dl.
+// The holder's own ops pass; another client's live lease is recalled
+// (leasedErr); an expired one is broken (the lock is a change of its
+// subtree: its holder must not reclaim it and go on serving locks this op
+// now conflicts with); a stale mark is dropped.
+func (c *txc) delegFence(ino uint64, dl *delegRec) error {
+	if dl == nil {
+		return nil
+	}
+	l, raw := leaseGet(c.tx, c.k, dl.Dir, false).get()
+	if !dl.servedBy(l) {
+		c.tx.Clear(c.k.lkd(ino))
+		return nil
+	}
+	if c.mine(l) {
+		return nil
+	}
+	if c.live(l) {
+		return &leasedErr{dir: dl.Dir, l: *l, raw: raw}
+	}
+	c.breakStale(dl.Dir, l)
+	c.tx.Clear(c.k.lkd(ino))
+	return nil
 }
 
 func (v *Volume) unlock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
@@ -726,7 +789,10 @@ func TrimLocks(kv KV, prefix, vol string, now int64) (int64, error) {
 			_, lo = prefixRange(cat(k.p, pack(tag, h[0], h[1])))
 		}
 	}
-	var n int64
+	n, err := trimDelegs(kv, k)
+	if err != nil {
+		return n, err
+	}
 	for _, h := range order {
 		d, err := trimHolder(kv, k, h[0], h[1], now)
 		n += d
@@ -735,6 +801,59 @@ func TrimLocks(kv KV, prefix, vol string, now int64) (int64, error) {
 		}
 	}
 	return n, nil
+}
+
+// trimDelegs drops the marks of files whose locks were served under a
+// lease that is gone (delegRec): a mark is dropped by the next lock op on
+// its file, and here for a file nobody locks again.
+func trimDelegs(kv KV, k *keys) (int64, error) {
+	pre := cat(k.p, pack("lkd"))
+	lo, hi := prefixRange(pre)
+	var n int64
+	for {
+		type page struct {
+			n    int64
+			next []byte
+		}
+		r, _, _, err := kv.Update(func(tx Tx) (any, error) {
+			var p page
+			kvs := mustRange(tx.GetRange(lo, hi, trimLocksPage))
+			type mark struct {
+				key []byte
+				dl  *delegRec
+				l   leaseFut
+			}
+			var ms []mark
+			for _, x := range kvs {
+				dl := decDeleg(x.Value)
+				if dl == nil {
+					tx.Clear(x.Key)
+					p.n++
+					continue
+				}
+				ms = append(ms, mark{x.Key, dl, leaseGet(tx, k, dl.Dir, false)})
+			}
+			for _, m := range ms {
+				if l, _ := m.l.get(); !m.dl.servedBy(l) {
+					tx.Clear(m.key)
+					p.n++
+				}
+			}
+			if len(kvs) == trimLocksPage {
+				p.next = cat(kvs[len(kvs)-1].Key, []byte{0x00})
+			}
+			return p, nil
+		})
+		if err != nil {
+			return n, err
+		}
+		p := r.(page)
+		n += p.n
+		if p.next == nil {
+			return n, nil
+		}
+		lo = p.next
+	}
 }
 
 func trimHolder(kv KV, k *keys, cid, ep string, now int64) (int64, error) {

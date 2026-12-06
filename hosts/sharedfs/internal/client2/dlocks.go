@@ -7,22 +7,25 @@ package client2
 // an unlock makes and the revalidation a grant makes: an SQLite commit
 // takes and drops five to seven locks, each a round trip or more.
 //
-// A metad that says LockDeleg (HelloOK) recalls a client's lease before
-// any other client's lock or lock test on a file under it (metad locks.go;
-// an open by another client recalls it too, ctoread). So while this mount
-// holds the lease of a file's directory, and no lock entry of anyone was
-// live on the file when it started serving them, no other mount can hold,
-// take or see a lock on the file: this mount serves them itself, between
-// its own owners, with the semantics metad has (POSIX/OFD ranges and flock
-// in their two spaces, owners never conflicting with themselves).
+// A metad that says LockDeleg (HelloOK) marks a file whose locks a lease
+// holder starts serving, and recalls that lease before any other client's
+// lock or lock test on the file (metad locks.go delegFence; an open by
+// another client recalls it too, ctoread). So while this mount holds the
+// lease of a file's directory, and no lock entry of anyone was live on the
+// file when it started serving them, no other mount can hold, take or see
+// a lock on the file: this mount serves them itself, between its own
+// owners, with the semantics metad has (POSIX/OFD ranges and flock in
+// their two spaces, owners never conflicting with themselves). Locks on
+// files it does not serve cost metad nothing extra (no lease lookup).
 //
 //   - Start (first lock on the file under the lease): metad confirms the
 //     lease is this mount's, live, and covers the file, and that no lock
-//     entry is live on it (ReqL.LockDeleg), with the inode's lease ops
-//     committed first (flushFor) and the files of the lock's scope
-//     revalidated (lockBarrier), as a metad grant would. A file with
-//     locks this mount holds at metad, or a metad lock op of its own in
-//     flight, is not delegated (one place holds a file's locks).
+//     entry is live on it (ReqL.LockDeleg, which marks the file), with
+//     the inode's lease ops committed first (flushFor) and the files of
+//     the lock's scope revalidated (lockBarrier), as a metad grant would.
+//     A file with locks this mount holds at metad, or a metad lock op of
+//     its own in flight, is not delegated (one place holds a file's
+//     locks).
 //   - Served: a grant revalidates nothing and an unlock publishes nothing:
 //     under the lease nobody else changes the directory, and the next
 //     holder on another mount must recall the lease first.
