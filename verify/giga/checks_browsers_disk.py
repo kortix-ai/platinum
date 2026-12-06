@@ -1,8 +1,8 @@
 """A browser's root disk has no journal barriers, so a fresh browser's first page does not wait on fsyncs.
 
 Chromium fsyncs its profile files as a fresh browser starts and as its first page loads, and in a
-restored guest each flush waited behind the disk's reads: a first page's request left 0.7 s (median)
-and up to 8 s after the navigation began, its threads in D on jbd2_log_wait_commit (Dev, 2026-12-06,
+restored guest each flush waited behind the disk's reads: a first page's request left 0.6 s (median)
+and up to 8.2 s after the navigation began, its threads in D on jbd2_log_wait_commit (Dev, 2026-12-06,
 direct browsers, 12 sites). The browser supervisor remounts / with barrier=0 before the template's
 capture (apps/api/src/browsers/image.ts ROOT_NO_BARRIER), so every restore keeps it. The check creates
 a browser and reads, in the guest, the root mount's options, whether its supervisor carries the

@@ -1104,8 +1104,8 @@ export const NO_DAD = 'for f in /proc/sys/net/ipv6/conf/*/accept_dad; do echo 0 
  * written, not for the disk to flush it. Chromium fsyncs its profile files (preferences, cookies,
  * network state) as a fresh browser starts and as its first page loads, and in a restored guest a
  * flush waits behind the disk's reads, so a first page's request sat behind those fsyncs: with its
- * threads in D on jbd2_log_wait_commit, a fresh browser sent its first page's request 0.7 s (median)
- * and up to 8 s after the navigation began, against 0.1 s and at most 0.7 s with this mount (Dev,
+ * threads in D on jbd2_log_wait_commit, a fresh browser sent its first page's request 0.6 s (median)
+ * and up to 8.2 s after the navigation began, against 0.09 s and at most 0.8 s with this mount (Dev,
  * 2026-12-06, direct browsers, 12 sites; a later navigation in the same browser: 6 ms). The disk
  * goes with the browser: a pause keeps the guest's memory with it, a saved profile is an archive
  * (profileArchive.ts), and nothing reads the disk after a host crash. The runners' VMs mount theirs
