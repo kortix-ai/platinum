@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { createOpenAPI } from 'fumadocs-openapi/server';
 import { fetchJsonWithRetry } from '@/lib/spec-fetch';
+import { normalizeMediaTypes } from '@/lib/openapi-media';
 
 const API = process.env.NEXT_PUBLIC_API_ORIGIN ?? 'https://api.platinum.dev';
 
@@ -41,6 +42,7 @@ async function fetchSpec() {
 
 async function loadSpec() {
   const spec = await fetchSpec();
+  normalizeMediaTypes(spec);
 
   // The live spec's info.title/description carry positioning + implementation
   // detail we don't surface in the public reference (substrate branding,

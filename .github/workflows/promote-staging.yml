@@ -30,6 +30,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          # Blobless: every commit and tree (the ancestry checks and the fast-forward need history), file
+          # contents fetched only for the checked-out tree. The full clone took 3.3 of this job's 9.8 min
+          # (promote-prod 47513417188, 2026-12-05).
+          filter: blob:none
           ref: staging
       - name: Fast-forward staging → main
         env:

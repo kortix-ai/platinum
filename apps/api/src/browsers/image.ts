@@ -1086,8 +1086,21 @@ export const LIVE_CLOCK = `clock= i=0
  *  missing); a name that is not a zone file is UTC, as Chromium takes an unknown TZ. */
 export const LIVE_ZONE = `z=$PT_BROWSER_TZ; case $z in ''|/*|*..*) z=UTC;; esac; [ -f /usr/share/zoneinfo/$z ] || z=UTC
   ln -sfn /usr/share/zoneinfo/$z /etc/localtime.pt && mv -f /etc/localtime.pt /etc/localtime`;
+/**
+ * No IPv6 duplicate address detection in the guest, on every interface (`all` and `default` too).
+ * A restore bounces eth0 to stamp the clone's MAC (host-agent setGuestMAC), and the kernel re-adds
+ * the link-local address tentative; DAD then clears the flag 1-2 s later, while Chromium already
+ * runs, and Chromium's address tracker reads that as a network change: a first navigation still
+ * loading fails with net::ERR_NETWORK_CHANGED (its document answered, its load event never comes).
+ * The MAC, and so the address, is host-allocated and unique per clone, so there is nothing to
+ * detect. The host agent and the guest agent write eth0's value before the bounce on hosts that run
+ * them from the 2026-12-05 fix on; the supervisor writes it too, before the capture hold, so the
+ * template's memory image already has it and a restore skips DAD whatever its host runs (measured
+ * on hosts without that fix: 3 of 12 fresh browsers failed their first page load this way).
+ */
+export const NO_DAD = 'for f in /proc/sys/net/ipv6/conf/*/accept_dad; do echo 0 >$f; done 2>/dev/null';
 const LIVE_SH = `${KILL_CHROMIUM_FN}
-for f in /proc/sys/net/ipv6/conf/*/accept_dad; do echo 0 >$f; done 2>/dev/null
+${NO_DAD}
 mkdir -p ${LIVE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(LIVE_POLICY)}' >${LIVE_POLICY_FILE} || exit 1
 sed 's/--metrics-recording-only//' $R/chromium.flags >$R/live.flags || exit 1
 mkdir -m 700 $R/live && chown kernel:kernel $R/live || exit 1
@@ -1241,6 +1254,7 @@ done) &
 function supervisor(flags: readonly string[], camoFlags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
   return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR} L=${LAUNCH_DIR}
+${NO_DAD}
 ${KC}(){ ${KILL_CHROMIUM}; }
 ${DROP_IMAGE_CA}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
