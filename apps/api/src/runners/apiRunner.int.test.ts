@@ -4,7 +4,7 @@
 // grant, the live-runner cap, and finish (caches kept or discarded, the VM
 // deleted). Cache copies use a fake copy maker (volumes need object storage).
 
-import { afterAll, beforeAll, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -22,6 +22,7 @@ import type { PeerCounts } from './runnerPeers';
 import { parseBlocklist, resetBlocklist, resolvePools, setResolver } from './blocklist';
 import { runnerLiveRoute } from '../api/runnerCaches';
 import { requiredScope } from '../scopes';
+import { __resetBucketsForTest } from '../rateLimit';
 
 let pg: ReturnType<typeof postgres>;
 let org = '', host = '', tpl2404 = '', userTpl = '';
@@ -54,6 +55,9 @@ const fakeLease: PlanDeps['lease'] = async (orgId, reqs, group) => {
   }
   return out;
 };
+
+// Every create here comes from one IP: start each test with empty spawn buckets.
+beforeEach(() => __resetBucketsForTest());
 
 beforeAll(async () => {
   if (!DB_READY) return;

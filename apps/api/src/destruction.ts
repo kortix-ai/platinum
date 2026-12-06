@@ -216,6 +216,13 @@ export const DESTROY_SITES = {
        + 'the org over a runner cap on the recheck, so it is deleted through DELETE /v1/sandboxes/:id as the same caller before '
        + 'the create answers with the refusal (and deleted: true); its id is never handed out as a created runner.',
   },
+  'api-runner-stop': {
+    file: 'runners/apiRunners.ts', sites: 1, safety: 'single-use',
+    why: 'deleteApiRunner: an API runner VM (metadata runner=api) stopped by the platform, for abuse, its job time limit (abuseResponse.ts, '
+       + 'apiAbuse.ts) or org suspension, through DELETE /v1/sandboxes/:id in-process as the org. The create forces '
+       + 'backup_interval_min 0 (runners/apiRunner.ts planRunner), so the VM never holds a backup a restore could use; '
+       + 'it also has a hard ttl_seconds lifetime. What its job produced leaves through the job, not the box.',
+  },
   'sandbox-ttl-expiry': {
     file: 'sandboxTtl.ts', sites: 1, safety: 'user-requested',
     why: 'the expiry sweep: DELETE /v1/sandboxes/:id in-process for a sandbox whose owner gave it a hard lifetime at create '

@@ -291,7 +291,7 @@ export async function planRunner(
     cpu: size.vcpu, ram_mb: size.ramMb, disk_gb: size.diskGb,
     ...(pool ? { pool, pool_fallback: 'any' } : {}),
     auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0,
-    backup_interval_min: json.backup_interval_min ?? 0,
+    backup_interval_min: 0, // single-use: never a backup, so deleteApiRunner destroys nothing restorable
     auto_resume: json.auto_resume ?? false,
     ttl_seconds: ttlSeconds,
     metadata: { ...userMeta, [RUNNER_META_KEY]: RUNNER_META_API, runner_size: r.size, runner_image: r.image },

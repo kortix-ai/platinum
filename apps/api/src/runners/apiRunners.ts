@@ -123,6 +123,7 @@ export type ApiRunnerDeleter = (orgId: string, sandboxId: string, why: string) =
 const routeDeleter: ApiRunnerDeleter = async (orgId, sandboxId, why) => {
   const { internalRequest } = await import('../compat/core/dispatch');
   try {
+    // DESTROY(api-runner-stop): an API runner VM (backups forced off), stopped for abuse, suspension or its job limit.
     const r = await internalRequest<any>(orgAuth(orgId), 'DELETE', `/${sandboxId}`);
     if (r.status >= 400 && r.status !== 404) {
       console.warn(`[runners] api runner ${sandboxId} (${orgId}) delete refused (${why}): ${r.status} ${r.body?.code ?? ''}`);
