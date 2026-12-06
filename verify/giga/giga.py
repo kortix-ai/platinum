@@ -218,6 +218,13 @@ def cmd_run(a):
             r["label"] = label
             results.append(r)
             _emit(r, out)
+    pooled = [c for c in serial if c.id in SERIAL_POOL_SAFE] if (getattr(a, "serial_pool", 1) or 1) > 1 else []
+    if pooled:
+        serial = [c for c in serial if c not in pooled]
+        for r in serial_pool(pooled, target, run_id, a.serial_pool, getattr(a, "longest_first", None)):
+            r["label"] = label
+            results.append(r)
+            _emit(r, out)
     for c in serial + perf:
         r = core.run_check(c, target, run_id)
         r["label"] = label
@@ -237,11 +244,89 @@ def cmd_run(a):
     return 0
 
 
+# Serial checks that may share a pool with each other (--serial-pool N), 2026-12-06. A browser check is serial
+# because browsers_on() turns the global flags.browsers_enabled on and back off around it, and one check turning it
+# off under another broke both. serial_pool() holds the flag on for the whole pool, so each check's browsers_on()
+# finds it on and changes nothing. A check is listed only when, read line by line, it also: turns no other global
+# flag (display stream, residential targeting, fork_stop_keeps_memory: they change every browser), counts nothing
+# org-wide (browsers.cost_* reads the org's running and total browsers), and loads the host on purpose for nothing
+# it times (browsers.memory_pressure stays serial). Its lists and totals are scoped to its own run tag, browser or
+# external_id. A check not listed here runs alone, as before; a new serial check is not pooled until it is listed.
+# Gate 2026-12-06 02:32 (b1cc11a2c): these were 14.3 of the 19.0 serial minutes.
+SERIAL_POOL_SAFE = frozenset({
+    "browsers.recovers_when_stuck", "browsers.profile_exclusive", "browsers.profile_external_id",
+    "browsers.live_image_randomness", "browsers.live_image", "browsers.restricted_cdp", "browsers.restricted_cdp_contract",
+    "browsers.files", "browsers.files_contract", "browsers.large_screenshot", "browsers.solve_captchas", "browsers.fence",
+    "browsers.browser_use_adapter", "browsers.recording_viewport", "browsers.recording_contract", "browsers.profile_persist",
+    "browsers.profile_persist_contract", "browsers.live_links", "browsers.live_links_contract", "browsers.platform_pin",
+    "browsers.platform_pin_contract", "browsers.proxy", "browsers.events", "browsers.full_profile",
+    "browsers.full_profile_archive", "browsers.lifecycle", "browsers.live_allowed_origins", "browsers.live_origins_contract",
+    "browsers.live_view_signals", "browsers.start_page_focus_and_mouse", "browsers.start_url_guarded_save",
+    "browsers.start_url_contract", "browsers.restore_wake_list", "browsers.console_events", "browsers.extensions",
+    "browsers.survive", "browsers.profiles", "browsers.tenancy", "browsers.profile_tenancy", "browsers.web_bot_auth",
+    "browsers.web_bot_auth_own_key", "browsers.signing_keys", "browsers.camouflage_wave4", "browsers.camouflage_page",
+    "browsers.restored_start",
+})
+
+
+class _PoolCtx:
+    """What checks_browsers.browsers_on() reads of a check context, for the pool's own hold on the flag."""
+
+    def __init__(self, target):
+        self.t = target
+        self.req = target.req
+
+    def note(self, msg):
+        print(f"[serial-pool] {msg}", flush=True)
+
+
+def serial_pool(checks, target, run_id, width, walls_path=None):
+    """The pooled serial checks, `width` at a time, with browsers switched on once for all of them.
+
+    Checks of one module run one after another in a chain (they may share module state); chains start longest
+    first by walls_path (a past run's output), else in registry order. Yields each result as it finishes."""
+    cb = importlib.import_module("checks_browsers")
+    chains = {}
+    for c in checks:
+        chains.setdefault(getattr(c.fn, "__module__", c.id), []).append(c)
+    order = list(chains.values())
+    walls = past_walls(walls_path) if walls_path else None
+    if walls is not None:
+        # A chain the file does not know goes first, as in longest_first.
+        order.sort(key=lambda ch: -sum(walls.get(c.id, float("inf")) for c in ch))
+    hold = cb.browsers_on(_PoolCtx(target))
+    try:
+        hold.__enter__()
+    except (core.Skip, core.Fail) as e:
+        # No hold (no operator credential, or the namespace never opened): every check runs alone, as before,
+        # and reports for itself.
+        print(f"[serial-pool] browsers not held ({e}): the {len(checks)} checks run one at a time", flush=True)
+        for c in checks:
+            yield core.run_check(c, target, run_id)
+        return
+    print(f"[serial-pool] {len(checks)} checks in {len(order)} chains, {width} at a time, browsers held on", flush=True)
+    try:
+        with cf.ThreadPoolExecutor(max(1, width)) as ex:
+            futs = [ex.submit(lambda ch=ch: [core.run_check(c, target, run_id) for c in ch]) for ch in order]
+            for f in cf.as_completed(futs):
+                yield from f.result()
+    finally:
+        hold.__exit__(None, None, None)
+
+
 def longest_first(checks, path):
     """The parallel checks ordered by a past run's wall time, longest first, so the pool never starts its longest
     check last. A check the file does not name goes first (a new check may be long); an unreadable file keeps the
     order. 2026-11-13, six lane full runs: 98 heavy checks, about 40 min of work, finished 4-wide in 11.6-11.9 min in
     registry order and would in 9.9-10.1 min longest-first, the floor (billing.usage_tracks_a_run alone is 281 s)."""
+    walls = past_walls(path)
+    if walls is None:
+        return checks
+    return sorted(checks, key=lambda c: -walls.get(c.id, float("inf")))
+
+
+def past_walls(path):
+    """{check id: its longest wall_ms} in a past run's output; None when the file cannot be read."""
     walls = {}
     try:
         with open(path) as fh:
@@ -253,8 +338,8 @@ def longest_first(checks, path):
                 if isinstance(r, dict) and isinstance(r.get("check"), str) and isinstance(r.get("wall_ms"), (int, float)):
                     walls[r["check"]] = max(walls.get(r["check"], 0), r["wall_ms"])
     except OSError:
-        return checks
-    return sorted(checks, key=lambda c: -walls.get(c.id, float("inf")))
+        return None
+    return walls
 
 
 def _series(results, path):
@@ -728,6 +813,8 @@ def main():
     r.add_argument("--feature", action="append", help="baseline plus feature IDs; repeatable or comma-separated; conflicts with --check")
     r.add_argument("--cost", help="comma list; default = what the target allows")
     r.add_argument("--parallel", type=int, default=4)
+    r.add_argument("--serial-pool", type=int, default=1, metavar="N",
+                   help="run the serial checks in SERIAL_POOL_SAFE N at a time, browsers held on, after the parallel pass")
     r.add_argument("--longest-first", metavar="JSONL",
                    help="start the parallel checks longest first, by their wall_ms in this past run's output")
     r.add_argument("--out")
