@@ -1,7 +1,9 @@
 """capacity.org_ram_overcommit against a loopback control plane that places like the scheduler: a host has room
-while ram_allocated_mb + ram_mb <= ram_total_mb x 1.3 x F, F the org's ramOvercommit (1 when unset). Proves the
-check's flow (ballast, the refusal while unset, the placement with the setting) and that it deletes every
-sandbox and puts the org's fields back, pass or fail. Real loopback HTTP, no network, no sleeping."""
+while ram_allocated_mb + ram_mb <= ram_total_mb x 1.3 x F, F the org's ramOvercommit (1 when unset), and one
+org may hold at most its pool, capped by limits.org_max_fleet_share_pct of the region (never under one host),
+as orgPool.ts does. Proves the check's flow (ballast, the refusal while unset, the placement with the
+setting) and that it deletes every sandbox and puts the org's fields and the share key back, pass or fail.
+Real loopback HTTP, no network, no sleeping."""
 import http.server
 import json
 import math
@@ -20,10 +22,12 @@ RATIO = 1.3
 class _CP:
     """The fake control plane's state."""
 
-    def __init__(self, hosts_mb, honours_factor=True, old_entry=None):
+    def __init__(self, hosts_mb, honours_factor=True, old_entry=None, share=None, share_writable=True):
         self.hosts = [{"id": f"h{i}", "total": t, "alloc": 0} for i, t in enumerate(hosts_mb)]
         self.entry = dict(old_entry or {"tier": "enterprise"})
         self.honours_factor = honours_factor
+        self.share = share              # limits.org_max_fleet_share_pct stored in the DB; None = the default 40
+        self.share_writable = share_writable
         self.boxes = {}
         self.seq = 0
         self.lock = threading.Lock()
@@ -35,6 +39,15 @@ class _CP:
 
     def room(self, h, f=1):
         return h["total"] * RATIO * f - h["alloc"]
+
+    def org_cap(self):
+        """orgPool.ts effectiveOrgPool for RAM: min(configured, share ceiling), the ceiling never under one host."""
+        supply = sum(h["total"] * RATIO for h in self.hosts)
+        biggest = max(h["total"] * RATIO for h in self.hosts)
+        pct = self.share if self.share is not None else 40
+        ceiling = max(supply * pct / 100, biggest)
+        configured = self.entry.get("maxTotalRamMb", 1_048_576)
+        return configured if ceiling >= supply else min(configured, ceiling)
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -58,6 +71,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _route(self, cp, path, body):
         if path == "/v1/me":
             return 200, {"orgId": "org_giga", "userId": "u_giga"}
+        if path == "/internal/admin/config.json":
+            return 200, {"config": [
+                {"key": "limits.org_overrides", "value": {"org_other": {"tier": "t1"}, "org_giga": dict(cp.entry)}, "source": "db"},
+                {"key": "limits.org_max_fleet_share_pct", "value": cp.share if cp.share is not None else 40,
+                 "source": "db" if cp.share is not None else "default"}]}
+        if path == "/internal/admin/config/limits.org_max_fleet_share_pct":
+            if not cp.share_writable:
+                return 400, {"error": "not an operator key"}
+            if self.command == "PUT":
+                cp.share = body["value"]
+            elif self.command == "DELETE":
+                cp.share = None
+            return 200, {"ok": True}
         if path == "/v1/capacity":
             return 200, {"ramMb": {"maxOneHost": math.floor(max(cp.room(h) for h in cp.hosts)), "total": 0, "free": 0}}
         if path == "/internal/admin/org-overrides/org_giga" and self.command == "PATCH":
@@ -75,6 +101,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             ram = body["ram_mb"]
             if ram > cp.entry.get("maxRamMb", 32768) or ram > 65536:
                 return 400, {"error": "ram_mb over the plan limit", "code": "bad_request"}
+            held = sum(b["ram_mb"] for b in cp.boxes.values())
+            if held + ram > cp.org_cap():
+                return 429, {"error": "organization pool exceeded", "code": "pool_exceeded", "resource": "ram_mb"}
             fits = [h for h in cp.hosts if cp.room(h, cp.factor()) >= ram]
             if not fits:
                 return 503, {"error": "no capacity: no host has enough free memory (RAM) for this sandbox",
@@ -97,7 +126,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return 200, {k: box[k] for k in ("id", "state", "ram_mb")}
         return 404, {"error": "no such route"}
 
-    do_GET = do_POST = do_PATCH = do_DELETE = _answer
+    do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _answer
 
     def log_message(self, *a):
         pass
@@ -143,6 +172,24 @@ class OrgRamOvercommitCheck(unittest.TestCase):
         self.assertEqual(cp.boxes, {})
         self.assertEqual([h["alloc"] for h in cp.hosts], [0, 0])
         self.assertEqual(cp.entry, {"tier": "enterprise", "maxRamMb": 32768})
+        self.assertIsNone(cp.share)   # the share key back at its default (reset, not written)
+
+    def test_a_stored_share_is_put_back_as_it_was(self):
+        cp = _CP([386_048, 386_048], share=55)
+        r = self.run_on(cp)
+        self.assertEqual(r["status"], "pass", r["detail"])
+        self.assertEqual(cp.share, 55)
+
+    def test_without_lifting_the_share_one_org_cannot_hold_the_ballast(self):
+        # The fake's own ceiling: at 40 % (or 55 %) of two 490 GiB hosts one org holds one host, under the
+        # ~850 GiB of ballast. A control plane refusing the share write leaves the check failing, cleaned up.
+        cp = _CP([386_048, 386_048], share_writable=False)
+        r = self.run_on(cp)
+        self.assertEqual(r["status"], "fail")
+        self.assertIn("org_max_fleet_share_pct", r["detail"])
+        self.assertEqual(cp.boxes, {})
+        self.assertEqual(cp.entry, {"tier": "enterprise"})
+        self.assertLess(cp.org_cap(), 2 * 386_048 * RATIO - 2 * 65_536)
 
     def test_small_hosts_need_no_ballast(self):
         cp = _CP([32_768])
@@ -155,7 +202,8 @@ class OrgRamOvercommitCheck(unittest.TestCase):
         cp = _CP([386_048, 386_048], honours_factor=False, old_entry={"tier": "enterprise", "ramOvercommit": 1.5})
         r = self.run_on(cp)
         self.assertEqual(r["status"], "fail")
-        self.assertIn("ramOvercommit 2: the", r["detail"])
+        self.assertIn("ramOvercommit 2: a ", r["detail"])
+        self.assertIn("-> 503", r["detail"])
         self.assertEqual(cp.boxes, {})
         self.assertEqual(cp.entry, {"tier": "enterprise", "ramOvercommit": 1.5})
 

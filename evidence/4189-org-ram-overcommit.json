@@ -76,7 +76,7 @@
   {
    "id": "verify/giga/checks_capacity_overcommit.py::capacity.org_ram_overcommit",
    "kind": "giga",
-   "command": "Run by the pre-prod gate on the load lane (serial, heavy, operator key): ballast under the roomiest host's room, a create one step past it refused while unset, placed and running with ramOvercommit 2. Not run when this file was committed; python3 -m unittest verify/giga/test_capacity_overcommit.py: 6 pass against a loopback control plane",
+   "command": "Run by the pre-prod gate on the load lane (serial, heavy, operator key): fleet share lifted for the run, ballast under the roomiest host's room, a create one step past it refused while unset, placed and running with ramOvercommit 2, all put back. Not run when committed; verify/giga/test_capacity_overcommit.py: 8 pass on a loopback control plane",
    "result": "pass",
    "fails_without_change": false
   },
