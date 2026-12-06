@@ -4,6 +4,7 @@ process.env.PT_SBX_DOMAIN = 'sbx.test';
 const id = 'sbx_01TESTTESTTESTTESTTESTTEST';
 const host = `8080-${id.slice(4).toLowerCase()}.sbx.test`;
 let revoked = false, unavailable = false, stalled = false, cancelled = false;
+let held: { release: () => void } | null = null;
 let seen: unknown[][] = [];
 const row = { sbx_id: id, public_ip: '127.0.0.1', internal_ip: '10.42.1.16', org_id: 'org_test',
   state: 'running', exposed_ports: [8080], metadata: { exposures: { '8080': { public: false, has_token: true } } }, deleted_at: null };
@@ -13,13 +14,15 @@ mock.module('./db/client', () => ({
     if (!parts.join('').includes('token_revocations')) return Promise.resolve([row]);
     seen.push(values);
     if (stalled) return Object.assign(new Promise(() => {}), { cancel: () => { cancelled = true; } });
-    return unavailable ? Promise.reject(new Error('catalogue unavailable')) : Promise.resolve(revoked ? [{ revoked: true }] : []);
+    const answer = () => unavailable ? Promise.reject(new Error('catalogue unavailable')) : Promise.resolve(revoked ? [{ revoked: true }] : []);
+    if (held) { const gate = held; return new Promise((resolve) => { gate.release = () => resolve(null); }).then(answer); }
+    return answer();
   },
 }));
 const { proxySandboxRequest, resolveSandboxWebSocketUpgrade } = await import('./sandboxProxy');
 const { mintHmacToken } = await import('./hmac');
 const { previewRevocationDenial } = await import('./previewRevocation');
-beforeEach(() => { revoked = unavailable = stalled = cancelled = false; seen = []; });
+beforeEach(() => { revoked = unavailable = stalled = cancelled = false; held = null; seen = []; });
 const request = (query = '', headers: Record<string, string> = {}) => new Request(`http://${host}/${query}`, { headers: { host, ...headers } });
 
 for (const carrier of ['query', 'x-pt-token', 'x-pt-preview-token']) {
@@ -66,6 +69,29 @@ test('a previously allowed token is refused after revocation, without stale allo
   expect((await resolveSandboxWebSocketUpgrade(req)).kind).toBe('upgrade');
   revoked = true;
   expect((await resolveSandboxWebSocketUpgrade(req)).kind).toBe('response');
+});
+// A Kortix App page sends ~200 requests at once with one token; each used to run
+// its own SELECT, and prod answered 503 revocation-unavailable to up to half.
+test('concurrent requests with one token share one lookup; the next request after it looks up again', async () => {
+  const t = await mintHmacToken(id, 8080, 600);
+  for (const outcome of ['allowed', 'revoked', 'unavailable'] as const) {
+    seen = []; revoked = outcome === 'revoked'; unavailable = outcome === 'unavailable';
+    held = { release: () => {} };
+    const burst = Array.from({ length: 200 }, () => previewRevocationDenial(request('?t=' + t), false, id));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(seen).toEqual([[t]]);
+    held.release(); held = null;
+    const answers = await Promise.all(burst);
+    const expected = outcome === 'allowed' ? null : outcome === 'revoked' ? 404 : 503;
+    expect(new Set(answers.map((a) => a?.status ?? null))).toEqual(new Set([expected]));
+    await previewRevocationDenial(request('?t=' + t), false, id);
+    expect(seen).toEqual([[t], [t]]);
+  }
+  // Two tokens never share a lookup.
+  seen = []; revoked = unavailable = false;
+  const other = await mintHmacToken(id, 8080, 601);
+  await Promise.all([previewRevocationDenial(request('?t=' + t), false, id), previewRevocationDenial(request('?t=' + other), false, id)]);
+  expect(seen.map(([token]) => token).sort()).toEqual([t, other].sort());
 });
 test('query carrier takes precedence and public/missing-token checks leave HMAC to edge', async () => {
   const q = await mintHmacToken(id, 8080, 600), h = await mintHmacToken(id, 8080, 601);

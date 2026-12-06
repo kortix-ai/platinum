@@ -242,7 +242,7 @@ func TestOrphanSweepDefersAMidPrefaultKillForOneBudget(t *testing.T) {
 func TestGuestCmdlineDisablesKVMAsyncPF(t *testing.T) {
 	t.Setenv("PT_GUEST_KVMAPF", "")
 	t.Setenv("PT_GUEST_CMDLINE_EXTRA", "")
-	line := guestKernelCmdline("pt_ip=10.42.0.9 pt_gw=10.42.0.1 pt_mask=16")
+	line := guestKernelCmdline("pt_ip=10.42.0.9 pt_gw=10.42.0.1 pt_mask=16", vmRateLimitsFromEnv())
 	if !strings.Contains(" "+line+" ", " no-kvmapf ") {
 		t.Fatalf("cmdline lacks no-kvmapf: %q", line)
 	}
@@ -260,7 +260,7 @@ func TestGuestCmdlineDisablesKVMAsyncPF(t *testing.T) {
 		t.Fatalf("cmdline must skip jent_mod_init and hid_bpf_init once, before init=: %q", line)
 	}
 	t.Setenv("PT_GUEST_KVMAPF", "1")
-	if line := guestKernelCmdline("pt_ip=10.42.0.9"); strings.Contains(line, "no-kvmapf") {
+	if line := guestKernelCmdline("pt_ip=10.42.0.9", vmRateLimitsFromEnv()); strings.Contains(line, "no-kvmapf") {
 		t.Fatalf("PT_GUEST_KVMAPF=1 must keep async PF on: %q", line)
 	}
 }
