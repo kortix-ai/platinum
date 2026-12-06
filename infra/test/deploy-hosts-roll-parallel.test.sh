@@ -20,7 +20,8 @@
 #      soak; the exit is nonzero and names the host
 #   e. a value outside 1..8, or a host listed twice, is refused before any
 #      host is touched
-#   f. Ctrl-C mid-batch: the hosts rolling finish, no further batch starts
+#   f. Ctrl-C mid-batch: the hosts rolling finish, no further batch starts;
+#      a host the interrupt does cut is named
 #   g. a per-host function keeps set -e inside its batch, a caller that
 #      switches errexit off (if/||) is refused before any host runs, and a
 #      host's roll runs with PT_ROLL_PARALLEL=1 (it can never schedule again)
@@ -61,7 +62,17 @@ case "$prog" in
 esac
 echo "start $dest $step" >> "$EVENTS"
 case "$step" in
-  roll) printf '%s' "$prog" > "$DUMPS/$dest.roll"; sleep "${ROLL_S:-0}" ;;
+  roll) printf '%s' "$prog" > "$DUMPS/$dest.roll"
+    # CUT_HOST: a tool that takes SIGINT back whatever it inherited (rsync
+    # installs its own handler) is cut by a Ctrl-C.
+    if [ "$dest" = "${CUT_HOST:-}" ]; then
+      python3 -c 'import signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+open(sys.argv[1], "a").write("ready " + sys.argv[2] + " roll\n")
+time.sleep(8)' "$EVENTS" "$dest" \
+        || { echo "    cut by the interrupt"; echo "end $dest $step cut" >> "$EVENTS"; exit 130; }
+    fi
+    sleep "${ROLL_S:-0}" ;;
   soak) printf '%s' "$prog" > "$DUMPS/$dest.soak"; sleep "${SOAK_S:-0}" ;;
 esac
 if [ "$dest" = "${FAIL_HOST:-}" ] && [ "$step" = "${FAIL_STEP:-}" ]; then
@@ -216,26 +227,43 @@ run dup 3 h1 h2 h3 h2
 echo "── f. Ctrl-C mid-batch: the batch in flight finishes, no further batch starts"
 # As a terminal does it: the roll in a process group of its own with SIGINT
 # live (set -m; a plain `&` would start it with SIGINT ignored), and the INT
-# sent to that whole group.
-mkdir -p "$F/out/int.dumps"; : > "$F/out/int.events"
-set -m
-ROLL_S=1 SOAK_S=0.5 env PT_ROLL_PARALLEL=3 EVENTS="$F/out/int.events" DUMPS="$F/out/int.dumps" PATH="$F/bin:$PATH" \
-  PT_ROLL_SOAK_S=1 "$F/repo/infra/deploy-hosts.sh" $EIGHT > "$F/out/int.out" 2>&1 </dev/null &
-pid=$!
-set +m
-for _ in $(seq 1 150); do grep -qx 'start h2 roll' "$F/out/int.events" && break; sleep 0.1; done
-kill -INT -- "-$pid"
-rc=0; wait "$pid" || rc=$?
+# sent to that whole group. interrupt NAME WAIT_FOR → $RC, NAME.out/.events
+interrupt() {
+  local name=$1 at=$2 pid _
+  mkdir -p "$F/out/$name.dumps"; : > "$F/out/$name.events"
+  set -m
+  env PT_ROLL_PARALLEL=3 EVENTS="$F/out/$name.events" DUMPS="$F/out/$name.dumps" PATH="$F/bin:$PATH" \
+    PT_ROLL_SOAK_S=1 "$F/repo/infra/deploy-hosts.sh" $EIGHT > "$F/out/$name.out" 2>&1 </dev/null &
+  pid=$!
+  set +m
+  for _ in $(seq 1 150); do grep -qx "$at" "$F/out/$name.events" && break; sleep 0.1; done
+  kill -INT -- "-$pid"
+  RC=0; wait "$pid" || RC=$?
+}
+ROLL_S=1 SOAK_S=0.5 interrupt int 'start h2 roll'
 ev="$F/out/int.events"
-[ "$rc" = 1 ] && grep -q 'ABORTING roll — interrupted: batch 1/3 finished; no further batch started' "$F/out/int.out" \
+[ "$RC" = 1 ] && grep -q 'ABORTING roll — interrupted: batch 1/3 finished; no further batch started' "$F/out/int.out" \
   && grep -q 'not rolled: h5 h6 h7 h8$' "$F/out/int.out" \
   && pass "the roll stops (exit 1), saying it was interrupted and which hosts were not rolled" \
-  || fail "an interrupt did not stop the roll cleanly" "rc=$rc $(tail -5 "$F/out/int.out" | tr '\n' ' ')"
+  || fail "an interrupt did not stop the roll cleanly" "rc=$RC $(tail -5 "$F/out/int.out" | tr '\n' ' ')"
 grep -qx 'end h2 soak' "$ev" && grep -qx 'end h3 soak' "$ev" && grep -qx 'end h4 soak' "$ev" \
   && grep -q '^✓ batch 1/3: h2 passed' "$F/out/int.out" && grep -q '^✓ batch 1/3: h4 passed' "$F/out/int.out" \
   && pass "h2, h3 and h4, already rolling, finished their roll and soak and passed" \
   || fail "the hosts in flight were cut short" "$(grep -E ' h[234] ' "$ev" | tr '\n' ' ')"
 grep -qE ' h[5-8] ' "$ev" && fail "a later batch started after the interrupt" || pass "no host of a later batch was touched"
+# A host that a Ctrl-C does cut is named, as cut by the interrupt; its batch
+# mates still finish.
+ROLL_S=1 SOAK_S=0.5 CUT_HOST=h3 interrupt cut 'ready h3 roll'
+ev="$F/out/cut.events"
+[ "$RC" = 1 ] && grep -qx 'end h3 roll cut' "$ev" \
+  && grep -q '^✗ batch 1/3: h3 FAILED' "$F/out/cut.out" \
+  && grep -q 'ABORTING roll — interrupted; batch 1/3 failed on: h3$' "$F/out/cut.out" \
+  && grep -q 'not rolled: h5 h6 h7 h8$' "$F/out/cut.out" \
+  && pass "a host the interrupt cut is named (interrupted; batch 1/3 failed on: h3)" \
+  || fail "a cut host is not recorded" "rc=$RC $(grep -E ' h3 ' "$ev" | tr '\n' ' ') $(tail -5 "$F/out/cut.out" | tr '\n' ' ')"
+grep -qx 'end h2 soak' "$ev" && grep -qx 'end h4 soak' "$ev" && ! grep -qE ' h[5-8] ' "$ev" \
+  && pass "its batch mates h2 and h4 finished; no later batch started" \
+  || fail "batch mates of a cut host" "$(grep -E ' h[245678] ' "$ev" | tr '\n' ' ')"
 
 echo "── g. errexit inside a batch, and a caller that switches it off"
 LIB="$ROOT/infra/scripts/roll-batches.sh"

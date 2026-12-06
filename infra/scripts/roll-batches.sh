@@ -28,8 +28,13 @@
 #
 # Interrupts: an INT or TERM to the scheduler (Ctrl-C) starts no further batch
 # and exits 1, but the hosts already rolling finish their roll, gate and soak,
-# as the rule above wants. bash runs a script's background jobs with SIGINT
-# ignored, so a Ctrl-C reaches only the scheduler.
+# as the rule above wants; a host that did not finish cleanly is named. Each
+# host's subshell ignores SIGINT itself (trap '' INT), and what it runs inherits
+# that: bash 5.3.9 hands a forked subshell SIGINT ignored, but bash 5.2.21
+# hands it the DEFAULT once the parent traps INT, and a Ctrl-C then killed
+# every host mid-roll (CI's infra-sh did exactly that; reproduced with 5.2.21).
+# TERM stays default, so a runner cancel still ends the hosts as it does a
+# sequential roll.
 #
 # CMD is an executable or a shell function. A function that relies on set -e
 # keeps it here only when this is called as a plain command: bash ignores
@@ -87,7 +92,8 @@ roll_batch() {
     # PT_ROLL_PARALLEL=1 inside it: a host's own roll is one host, one at a
     # time, and can never start a scheduler of its own (deploy-hosts.sh runs
     # itself per host here; a child that re-entered would fork without end).
-    ( export PT_ROLL_PARALLEL=1; set -o pipefail; "$cmd" "$h" 2>&1 | roll_prefix "$h" ) &
+    # trap '' INT: see Interrupts in the header.
+    ( trap '' INT; export PT_ROLL_PARALLEL=1; set -o pipefail; "$cmd" "$h" 2>&1 | roll_prefix "$h" ) &
     pids+=("$!")
   done
   # Every pid is waited for, and each status read on its own: a bare `wait`
@@ -112,6 +118,11 @@ roll_batch() {
   done
   printf '▶▶ %s: finished in %ss\n' "$label" "$((SECONDS - t0))"
   return 0
+}
+
+# roll_interrupted: "interrupted; " once an INT/TERM reached the scheduler.
+roll_interrupted() {
+  if [ "${ROLL_SIGNALS:-0}" -gt 0 ]; then printf 'interrupted; '; fi
 }
 
 # roll_abort WHY NOT_ROLLED...: name what failed and what was left, then exit 1.
@@ -172,7 +183,7 @@ roll_canary_then_batches() {
 
   roll_batch "canary" "$cmd" "$canary"
   if [ -n "$ROLL_BATCH_FAILED" ]; then
-    roll_abort "the canary$ROLL_BATCH_FAILED failed; no other host was touched" "$@"
+    roll_abort "$(roll_interrupted)the canary$ROLL_BATCH_FAILED failed; no other host was touched" "$@"
   fi
   if [ "$ROLL_SIGNALS" -gt 0 ]; then
     roll_abort "interrupted: the canary finished; no other host was touched" "$@"
@@ -187,7 +198,7 @@ roll_canary_then_batches() {
     done
     roll_batch "batch $k/$total" "$cmd" "${batch[@]}"
     if [ -n "$ROLL_BATCH_FAILED" ]; then
-      roll_abort "batch $k/$total failed on:$ROLL_BATCH_FAILED" "$@"
+      roll_abort "$(roll_interrupted)batch $k/$total failed on:$ROLL_BATCH_FAILED" "$@"
     fi
     if [ "$ROLL_SIGNALS" -gt 0 ] && [ "$#" -gt 0 ]; then
       roll_abort "interrupted: batch $k/$total finished; no further batch started" "$@"
