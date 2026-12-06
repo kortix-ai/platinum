@@ -1547,6 +1547,7 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
   --cr-sep: #a8abb0; --cr-tab-hover: #ebedf0; --cr-omni: #f1f3f4; --cr-omni-hover: #e8eaed; --cr-omni-focus: #ffffff;
   --cr-hover: rgba(60, 64, 67, .08); --cr-press: rgba(60, 64, 67, .16); --cr-line: #dadce0; --cr-menu: #ffffff;
   --cr-blue: #1a73e8; --cr-blue-text: #1967d2; --cr-blue-soft: #e8f0fe; --cr-on-blue: #ffffff; --cr-amber: #b06000; --cr-red: #d93025;
+  --cr-green: #137333; --cr-green-soft: #e6f4ea;
   --cr-shadow: 0 4px 12px rgba(60, 64, 67, .18), 0 1px 3px rgba(60, 64, 67, .3);
   flex-shrink: 0; background: var(--cr-frame); color: var(--cr-text); color-scheme: light;
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, Cantarell, 'Noto Sans', 'Helvetica Neue', Arial, sans-serif;
@@ -1557,6 +1558,7 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
     --cr-sep: #5f6368; --cr-tab-hover: #2b2c2f; --cr-omni: #202124; --cr-omni-hover: #292a2d; --cr-omni-focus: #202124;
     --cr-hover: rgba(232, 234, 237, .1); --cr-press: rgba(232, 234, 237, .16); --cr-line: #1b1c1e; --cr-menu: #2d2e31;
     --cr-blue: #8ab4f8; --cr-blue-text: #8ab4f8; --cr-blue-soft: #394457; --cr-on-blue: #202124; --cr-amber: #fdd663; --cr-red: #f28b82;
+    --cr-green: #81c995; --cr-green-soft: #2a3d30;
     --cr-shadow: 0 4px 12px rgba(0, 0, 0, .4), 0 1px 3px rgba(0, 0, 0, .5);
     color-scheme: dark;
   }
@@ -1625,6 +1627,21 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
 .bv-omni-err { position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 3; display: flex; align-items: flex-start; gap: 8px;
   padding: 10px 14px; font-size: 13px; line-height: 1.45; color: var(--cr-text); background: var(--cr-menu); border-radius: 8px; box-shadow: var(--cr-shadow); }
 .bv-omni-err svg { color: var(--cr-red); flex-shrink: 0; margin-top: 2px; }
+/* the CAPTCHA chip at the bar's right end (BrowserView.tsx CaptchaChip), as Chrome's page chips: a small pill,
+ * grey with a spinner while solving, green once solved, blue (a button that takes control) when it needs you */
+/* a real box (display: contents can take a live region out of the accessibility tree); empty, it gives back the gap */
+.bv-chips { flex-shrink: 0; display: inline-flex; align-items: center; margin-right: -8px; }
+.bv-chips:empty { margin-left: -10px; margin-right: 0; }
+.bv-chip { flex-shrink: 0; height: 24px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 0; border-radius: 12px;
+  font: inherit; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; background: var(--cr-hover); color: var(--cr-text-2);
+  animation: bv-chip-in .18s ease-out; }
+.bv-chip.solved { color: var(--cr-green); background: var(--cr-green-soft); }
+.bv-chip.needs { color: var(--cr-blue-text); background: var(--cr-blue-soft); cursor: default; }
+.bv-chip.needs:hover:not(:disabled) { background: color-mix(in srgb, var(--cr-blue-soft) 86%, var(--cr-blue)); }
+.bv-chip.needs:disabled { opacity: .6; }
+.bv-chip.needs:focus-visible { outline: 2px solid var(--cr-blue); outline-offset: 1px; }
+.bv-chip-spin { width: 12px; height: 12px; flex-shrink: 0; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: bv-spin .8s linear infinite; }
+@keyframes bv-chip-in { from { opacity: 0; transform: scale(.92); } }
 .bv-follow { height: 32px; flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; font: inherit; font-size: 13px;
   color: var(--cr-icon); background: none; border: 0; border-radius: 16px; cursor: default; white-space: nowrap; }
 .bv-follow:hover:not(:disabled) { color: var(--cr-text); background: var(--cr-hover); }
@@ -1741,7 +1758,13 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
   .bv-nav[aria-label='Forward'], .bv-follow, .bv-control-who, .bv-control .ui-btn svg { display: none; }
   .bv-control { padding-left: 0; margin-left: 0; }
   .bv-control .ui-btn { padding: 0 12px; }
+  /* a phone: the CAPTCHA chip is its icon (the button keeps its name) */
+  .bv-chip-t { display: none; }
+  .bv-chip { padding: 0 6px; }
+  .bv-chips { margin-right: -6px; }
+  .bv-chips:empty { margin-left: -8px; margin-right: 0; }
   .bv-toolbar { padding: 0 6px 0 4px; gap: 0; }
 }
 @media (prefers-reduced-motion: reduce) { .bv, .bv-progress::after, .bv-dot.wait, .bv-chrome .bv-tab.loading .brw-fav { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .bv-chip, .bv-chip-spin { animation: none; } }
 
