@@ -23,6 +23,8 @@ import { parseBlocklist, resetBlocklist, resolvePools, setResolver } from './blo
 import { runnerLiveRoute } from '../api/runnerCaches';
 import { requiredScope } from '../scopes';
 import { __resetBucketsForTest } from '../rateLimit';
+import { __setConfigValueForTest } from '../config';
+import { resetSpawnRate, spawnRoom } from './abuseResponse';
 
 let pg: ReturnType<typeof postgres>;
 let org = '', host = '', tpl2404 = '', userTpl = '';
@@ -56,8 +58,9 @@ const fakeLease: PlanDeps['lease'] = async (orgId, reqs, group) => {
   return out;
 };
 
-// Every create here comes from one IP: start each test with empty spawn buckets.
-beforeEach(() => __resetBucketsForTest());
+// Every create here comes from one IP: start each test with empty spawn buckets,
+// and with the runner fleet's per-minute spawn window empty.
+beforeEach(() => { __resetBucketsForTest(); resetSpawnRate(); });
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -544,4 +547,36 @@ dbTest('a GitHub runner VM create carries ttl_seconds = MAX_VM_MS', async () => 
   const r = await call('POST', '', spec);
   expect(r.status, await r.clone().text()).toBe(201);
   expect(near((await r.json() as any).expires_at, MAX_VM_MS)).toBe(true);
+});
+
+dbTest('runners.spawns_per_min_global spent: a runner create is refused 429 with retry_after and starts nothing', async () => {
+  const before = (await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id=${org}`)[0]!.n;
+  __setConfigValueForTest(K.RUNNERS_SPAWNS_PER_MIN_GLOBAL, 1);
+  try {
+    const ok = await call('POST', '', { runner: { size: '2vcpu' }, name: `rn-spawn-${Date.now()}` });
+    expect(ok.status, await ok.clone().text()).toBe(201);
+    const r = await call('POST', '', { runner: { size: '2vcpu' }, name: `rn-spawn2-${Date.now()}` });
+    expect(r.status).toBe(429);
+    const b = await r.json() as any;
+    expect(b.code).toBe('runner_spawn_rate');
+    expect(b.retry_after).toBeGreaterThanOrEqual(1);
+    expect(b.retry_after).toBeLessThanOrEqual(60);
+    expect((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id=${org}`)[0]!.n).toBe(before + 1);
+  } finally {
+    __setConfigValueForTest(K.RUNNERS_SPAWNS_PER_MIN_GLOBAL, undefined);
+  }
+});
+
+dbTest('runners.host_pool_fallback off: a runner create asks for its pool with no fallback, and a refused create gives its spawn back', async () => {
+  __setConfigValueForTest(K.RUNNERS_HOST_POOL_FALLBACK, false);
+  try {
+    const room = spawnRoom(org);
+    // rpool has no host: with no fallback the create cannot place, so the sandbox layer refuses it.
+    const r = await call('POST', '', { runner: { size: '2vcpu' }, name: `rn-nofb-${Date.now()}` });
+    expect(r.status, await r.clone().text()).toBe(503);
+    expect(await r.json()).toMatchObject({ code: 'capacity', pool: 'rpool', pool_fallback: 'none' });
+    expect(spawnRoom(org)).toBe(room);
+  } finally {
+    __setConfigValueForTest(K.RUNNERS_HOST_POOL_FALLBACK, undefined);
+  }
 });

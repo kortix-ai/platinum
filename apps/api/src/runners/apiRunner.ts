@@ -49,6 +49,7 @@ import { DENY_OUT_MAX, readyRunnerTemplates, runnerNetwork } from './image';
 import { cidrCoversIpv4 } from './cidr';
 import { sizeFor, type Vcpu } from './labels';
 import { ORG_MAX_RUNNERS } from './vm';
+import { returnSpawn, takeSpawn } from './abuseResponse';
 import {
   CACHE_TAG_RE, CacheError, MAX_CACHES_PER_RUNNER, bindCaches, cacheJson, cachesOf, cleanStopScript, copyGroupName, dropCaches, leaseCaches,
   markFinished, openCopiesOf, type CacheCopy,
@@ -272,24 +273,36 @@ export async function planRunner(
   if (capped) return refuse(capped.status, capped.code, capped.error, { cap: capped.cap });
   const size = sizeFor(vcpu);
   // runners.host_pool for a paying org, the general fleet for a restricted one (apiRunners.ts apiRunnerPool).
-  const pool = apiRunnerPool(auth.orgId)?.pool ?? null;
+  const placed = apiRunnerPool(auth.orgId);
+  const pool = placed?.pool ?? null;
+  // The region's runner VM starts per minute (runners.spawns_per_min_global, and
+  // runners.spawns_per_min_restricted for a restricted org): the budget the
+  // controller's GitHub runner VMs take (abuseResponse.ts spawnRoom). Taken
+  // last, before anything is made; withRunnerCreate gives it back when no VM
+  // starts.
+  const spawn = takeSpawn(auth.orgId);
+  if (!spawn.ok) {
+    return refuse(429, 'runner_spawn_rate', `too many runner VMs started in the last minute; retry in ${spawn.retryAfterS}s`,
+      { retry_after: spawn.retryAfterS });
+  }
   let copies: CacheCopy[] = [];
   try {
     copies = await deps.lease(auth.orgId, r.caches.map((c) => ({ tag: c.tag, path: c.path, size_gb: c.size_gb })), copyGroupName());
   } catch (e) {
+    returnSpawn(auth.orgId);
     if (e instanceof CacheError) return refuse(e.status, e.code, e.message);
     throw e;
   }
   const { runner: _r, ttl_seconds: _t, ...rest } = json;
   const userMeta = json.metadata && typeof json.metadata === 'object' && !Array.isArray(json.metadata) ? json.metadata as Record<string, unknown> : {};
   const net = withRunnerDeny(json.network);
-  if ('status' in net) return net;
+  if ('status' in net) { returnSpawn(auth.orgId); return net; }
   const network = net.network;
   const body: Record<string, unknown> = {
     ...rest,
     template: templateId,
     cpu: size.vcpu, ram_mb: size.ramMb, disk_gb: size.diskGb,
-    ...(pool ? { pool, pool_fallback: 'any' } : {}),
+    ...(placed ?? {}),
     auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0,
     backup_interval_min: 0, // single-use: never a backup, so deleteApiRunner destroys nothing restorable
     auto_resume: json.auto_resume ?? false,
@@ -433,12 +446,15 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   let res: Response;
   try { res = await inner(); }
   catch (e) {
+    if (plan) returnSpawn(auth.orgId);
     await dropCaches(auth.orgId, leaseIds, 'the create failed').catch(() => {});
     throw e;
   }
   let out: any = null;
   if (res.status < 300) { try { out = await res.clone().json(); } catch { out = null; } }
   const id = typeof out?.id === 'string' ? out.id as string : null;
+  // No VM started (refused, or an idempotent replay of one already counted): its spawn goes back.
+  if (plan && (!id || out.replayed)) returnSpawn(auth.orgId);
   if (!id) {
     await dropCaches(auth.orgId, leaseIds, `the create answered ${res.status}`).catch(() => {});
     return res;

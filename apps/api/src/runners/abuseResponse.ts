@@ -87,6 +87,27 @@ export function returnSpawn(orgId: string, now = Date.now()): void {
   }
 }
 
+/**
+ * Take one VM start from this org's spawn budget now (an API runner create),
+ * or say how long until the minute's window has room: the oldest grant in
+ * each full window leaving it. Synchronous, so two creates cannot both take
+ * the last one.
+ */
+export function takeSpawn(orgId: string, now = Date.now()): { ok: true } | { ok: false; retryAfterS: number } {
+  if (spawnRoom(orgId, now) >= 1) { grantSpawns(orgId, 1, now); return { ok: true }; }
+  const full: Array<[string, number]> = [['global', cfgNumber(K.RUNNERS_SPAWNS_PER_MIN_GLOBAL)]];
+  if (restrictedOrg(orgId)) full.push([`org:${orgId}`, cfgNumber(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED)]);
+  let waitMs = 0;
+  for (const [key, limit] of full) {
+    const xs = recent(key, now);
+    if (xs.length < limit) continue;
+    // A limit of 0 never opens: a full minute is the honest wait.
+    const oldest = limit > 0 ? xs[xs.length - limit]! : now;
+    waitMs = Math.max(waitMs, oldest + RATE_WINDOW_MS - now);
+  }
+  return { ok: false, retryAfterS: Math.max(1, Math.ceil(waitMs / 1000)) };
+}
+
 /** Count `n` VMs the controller started for this org. */
 export function grantSpawns(orgId: string, n: number, now = Date.now()): void {
   for (const key of [`org:${orgId}`, 'global']) {

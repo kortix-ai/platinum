@@ -24,6 +24,7 @@ import { apiRunnerCaps, cfgString, K, orgMayUsePool, orgTierName } from '../conf
 import { normalizePool } from '../hostPools';
 import type { AuthCtx } from '../auth';
 import { LIVE_STATES } from './vm';
+import { runnerPoolFallback } from './image';
 import type { RunnerCounts } from './runnerPeers';
 
 export const API_RUNNER_KEY = 'runner';
@@ -88,14 +89,16 @@ export async function apiRunnerAdmission(orgId: string, vcpu: number, isAdmin = 
 // ── pool ───────────────────────────────────────────────────────────────────
 
 /**
- * The pool an API runner create asks for: runners.host_pool, falling back to
- * the general fleet, for every paying org (no per-org grant); null (the
- * general fleet) for a restricted org or when no runner pool is set.
+ * The pool an API runner create asks for: runners.host_pool for every paying
+ * org (no per-org grant), spilling onto the general fleet only while
+ * runners.host_pool_fallback is on, as a GitHub runner VM's create does
+ * (image.ts runnerPoolFallback); null (the general fleet) for a restricted
+ * org or when no runner pool is set.
  */
-export function apiRunnerPool(orgId: string): { pool: string; pool_fallback: 'any' } | null {
+export function apiRunnerPool(orgId: string): { pool: string; pool_fallback: 'any' | 'none' } | null {
   const pool = normalizePool(cfgString(K.RUNNERS_HOST_POOL));
   if (!pool || restricted(orgId)) return null;
-  return { pool, pool_fallback: 'any' };
+  return { pool, pool_fallback: runnerPoolFallback() };
 }
 
 /**
