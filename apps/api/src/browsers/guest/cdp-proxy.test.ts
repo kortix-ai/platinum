@@ -151,13 +151,13 @@ const fileProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
 // And one of a browser created with camouflage wave 4 (PT_BROWSER_CAMO=4, browsers.camo_wave4).
 const CAMO4_PORT = PORT + 4;
 const camo4Proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(CAMO4_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CAMO: '4' },
+  env: { ...process.env, PT_PROXY_PORT: String(CAMO4_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CAMO: '4', PT_CDP_DOWNLOAD_DIR: '' },
   stdout: 'ignore', stderr: 'inherit',
 });
 // And one of a browser created with PT_BROWSER_HUMAN (browsers that read like a person's, part 6).
 const HUMAN_PORT = PORT + 3;
 const humanProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(HUMAN_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_HUMAN: '1' },
+  env: { ...process.env, PT_PROXY_PORT: String(HUMAN_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_HUMAN: '1', PT_CDP_DOWNLOAD_DIR: '' },
   stdout: 'ignore', stderr: 'inherit',
 });
 afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); humanProxy.kill(9); camo4Proxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
