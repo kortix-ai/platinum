@@ -14,6 +14,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { createServer } from 'node:net';
 import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { claimPorts } from '../../test/ports';
 import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
 
 function findChrome(): string | null {
@@ -50,7 +51,8 @@ module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...
   return w;
 };
 const FILTER_NO_NET = withoutNetRules(FILTER);
-const proxyPort = 21000 + Math.floor(Math.random() * 4000) * 2, devtools = proxyPort + 1;
+// Three guests' proxy and DevTools ports, claimed across the parallel test files (test/ports.ts).
+const proxyPort = await claimPorts(6), devtools = proxyPort + 1;
 const fileDir = scratch();
 writeFileSync(join(fileDir, 'Cookies'), FILE_SECRET);
 const site = Bun.serve({
