@@ -1,0 +1,96 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-wait-cut",
+ "pr": 4212,
+ "commit": "3db027d39264cf8c3ec884cc6bd63c8ded7feeab",
+ "claim": "The CAPTCHA agent asks the solver sooner: reCAPTCHA v2's wait 1498 to 94 ms median, a Turnstile widget showing its checkbox 6.0 to 0.53 s, on Dev.",
+ "metrics": [
+  {
+   "name": "reCAPTCHA v2 (Google demo): wait from detection to the solve request, median",
+   "unit": "ms",
+   "before": 1498.0,
+   "after": 94.0,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "dev",
+   "source": "scratch speed.ts on Dev: headless, managed US exit, captcha auto, Playwright client; the agent file written into each guest; an in-guest pass-through stamps the agent's control-plane calls on the guest clock. Before: gh/main's agent (baseline.jsonl). After: this branch's agent with its new wait default in the guest config (afterA2.jsonl). split.wait = POST /solves start - captcha.detected event"
+  },
+  {
+   "name": "Turnstile widget showing its checkbox (always-interactive test key): solve asked after detection",
+   "unit": "ms",
+   "before": 6013.0,
+   "after": 537.0,
+   "n_before": 5,
+   "n_after": 2,
+   "where": "dev",
+   "source": "before: main's agent on peet's managed widget (baseline.jsonl, median split.wait; its wait always ran the full 6 s); after: giga-flow-A.py (browsers.captcha_wait_ends_on_checkbox's steps through giga's Ctx on Dev): the agent log's 'asking the solver N ms after its detection', 541 and 533"
+  },
+  {
+   "name": "reCAPTCHA v2 (Google demo): CAPTCHA appearing to the token in the page, p50",
+   "unit": "ms",
+   "before": 18294.0,
+   "after": 9882.0,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "dev",
+   "source": "scratch speed.ts on Dev: headless, managed US exit, captcha auto, Playwright client; the agent file written into each guest; an in-guest pass-through stamps the agent's control-plane calls on the guest clock. baseline.jsonl and afterA2.jsonl, split.total; the solver's own latency (1.3 to 36 s per solve) dominates both"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-speed.test.ts (frame-commit signal, reCAPTCHA v2 no wait, poll schedule)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-speed.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs: the frame-signal cases, the provider-origin case and the no-wait case fail (4 of the 5 agent cases; 'other frames are no signal' holds either way)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-click.e2e.test.ts (a Turnstile widget showing its checkbox ends the wait)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-click.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs: the solver was asked only after the 6 s wait, the case failed"
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_click.py::browsers.captcha_wait_ends_on_checkbox",
+   "kind": "giga",
+   "command": "python3 -I giga-flow-A.py agent-prA3.cjs 2: the check's create, page and log read through giga's Ctx against Dev with this branch's agent written into the guest (the grant step needs an operator credential)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's agent the check fails: no 'asking the solver' line (main does not log it; its traced wait was 6.0 s)"
+  },
+  {
+   "id": "apps/api/src/browsers/captcha.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/captcha.int.test.ts (a database migrated as tests.yml api-int does)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "3db027d39264cf8c3ec884cc6bd63c8ded7feeab",
+   "detail": "This branch's agent in Dev guests (managed US exit): reCAPTCHA v2 solved 5 of 5 with a 94 ms median wait; Turnstile 5 of 5; the giga check's flow 2 of 2 under 4.5 s at $0",
+   "source": "speed.ts (afterA2.jsonl) and giga-flow-A.py on Dev",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the control plane's 1 s solver polling on Dev",
+   "why": "Dev runs main's control plane; only the agent was put into Dev guests. Its effect is at most about 1 s per solve, measured after deploy"
+  },
+  {
+   "what": "dynamic test grant step end to end",
+   "why": "browsers.captcha_wait_ends_on_checkbox grants captchaSolving with the target's operator credential, which the author does not hold; it runs on the lane from this PR's giga"
+  }
+ ],
+ "rollback": "browsers.captcha_wait_ms back to any per-type wait (e.g. recaptcha_v2 1500), or revert the PR. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4212",
+  "docs/browsers-captcha.md"
+ ]
+}
