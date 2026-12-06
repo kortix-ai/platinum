@@ -179,16 +179,16 @@ func TestPairStreamedCopy(t *testing.T) {
 }
 
 // The two copies are stored at the same time: with each node's store
-// taking 400 ms (a slow dir fsync) a PUT takes ~400 ms, where storing the
-// peer copy after the local one took 800.
+// taking 1 s (a slow dir fsync) a PUT takes ~1 s, where storing the peer
+// copy after the local one took 2.
 func TestPairStreamInParallel(t *testing.T) {
-	e := newPair(t, pairOpts{durability: "peer", slowDir: 400 * time.Millisecond})
+	e := newPair(t, pairOpts{durability: "peer", slowDir: time.Second})
 	raw := randChunk(64 << 10)
 	t0 := time.Now()
 	if st, msg := pairPut(t, e.http[0], shaHex(raw), dedupe.Encode(raw), codec); st != 200 {
 		t.Fatalf("%d %s", st, msg)
 	}
-	if d := time.Since(t0); d >= 700*time.Millisecond {
+	if d := time.Since(t0); d >= 1700*time.Millisecond {
 		t.Fatalf("PUT took %v: the peer copy waited for the local one", d)
 	}
 }
@@ -323,9 +323,11 @@ func TestPairPeerRequestsCarryOrg(t *testing.T) {
 }
 
 func shortPair(t *testing.T) {
-	f, e := pairFirstCheck, pairErrGrace
-	pairFirstCheck, pairErrGrace = 100*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { pairFirstCheck, pairErrGrace = f, e })
+	f, e, h := pairFirstCheck.get(), pairErrGrace.get(), pairHold.get()
+	pairFirstCheck.set(100 * time.Millisecond)
+	pairErrGrace.set(300 * time.Millisecond)
+	pairHold.set(time.Second)
+	t.Cleanup(func() { pairFirstCheck.set(f); pairErrGrace.set(e); pairHold.set(h) })
 }
 
 func settled(e *pairEnv) bool {
@@ -427,7 +429,7 @@ func TestPairUploaderDies(t *testing.T) {
 // upload): the other node takes over by claiming that copy, uploading nothing.
 func TestPairTakeOverClaimsPeerCopy(t *testing.T) {
 	shortPair(t)
-	pairErrGrace = 3 * time.Second // past the uploader's write-behind batch
+	pairErrGrace.set(3 * time.Second) // past the uploader's write-behind batch
 	f, u := newFakeS3(t)
 	var prox *httptest.Server
 	e := newPair(t, pairOpts{durability: "peer", s3: [2]string{u, u}, proxy0: func(next string) string {
@@ -477,7 +479,7 @@ func TestPairOtherStoreUploadsOwn(t *testing.T) {
 // Once it stays unreachable past the grace, everything is.
 func TestPairPeerRestartWaitedOut(t *testing.T) {
 	shortPair(t)
-	pairErrGrace = time.Second
+	pairErrGrace.set(time.Second)
 	f, u := newFakeS3(t)
 	f.down.Store(true) // the uploader's uploads never finish: it answers "pending"
 	var fail atomic.Bool

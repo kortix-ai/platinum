@@ -560,7 +560,7 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 // putLocalD: deferUp leaves a chunk stored new here for the peer to upload
 // (pair.go): it is neither kept fresh nor queued, unless too many wait.
 func (s *ChunkStore) putLocalD(sha string, data []byte, confirmed, inReserve bool, fc *freshChunk, deferUp bool) error {
-	return s.putLocalP(sha, data, confirmed, inReserve, fc, deferUp, pairFirstCheck)
+	return s.putLocalP(sha, data, confirmed, inReserve, fc, deferUp, pairFirstCheck.get())
 }
 
 // putLocalP: putLocalD whose deferred chunk is first asked about after ask.
@@ -744,7 +744,7 @@ func (s *ChunkStore) putReplicatedS(sha string, data []byte, inReserve bool, fc 
 	// a deferred copy is asked about once this PUT is answered: the
 	// peer's copy may still be arriving there until then
 	deferUp := s.pairDefers(true)
-	if err := s.putLocalP(sha, data, false, inReserve, fc, deferUp, pairHold); err != nil {
+	if err := s.putLocalP(sha, data, false, inReserve, fc, deferUp, pairHold.get()); err != nil {
 		return err
 	}
 	if deferUp {

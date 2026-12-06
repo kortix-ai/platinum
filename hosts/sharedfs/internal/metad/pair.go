@@ -41,8 +41,9 @@ import (
 // asks the uploader (POST /chunks/uploaded) until the uploader has it in
 // S3, then marks its own copy confirmed with the uploader's time. Whenever
 // that cannot be settled (the uploader does not hold the chunk, is
-// deferring it too, has it stuck, cannot be reached for pairErrGrace, or
-// is a build without the endpoint) the node uploads the chunk itself,
+// deferring it too or has it stuck, pairHold.get() after it was deferred; it
+// cannot be reached for pairErrGrace.get(); it is a build without the endpoint)
+// the node uploads the chunk itself,
 // claiming an existing copy first (claimChunk: the recipe and every pack
 // it names, as any dedupe hit), so S3 gets it either way and a copy the
 // other already stored is not stored twice. Recipes and packs are written
@@ -240,18 +241,28 @@ func (s *ChunkStore) peerCopy(sha string, data []byte, ps *peerStream) error {
 
 // ---- one S3 upload per pair ----
 
+// Timings of the deferred uploads; tests shorten them (atomic: a store's
+// checker reads them while a test restores them).
 var (
-	// pairFirstCheck: how long after storing a deferred chunk the node
+	// pairFirstCheck.get(): how long after storing a deferred chunk the node
 	// first asks the uploader (its write-behind batches within a second)
-	pairFirstCheck = 2 * time.Second
-	// pairErrGrace: how long the uploader may be unreachable (a restart)
+	pairFirstCheck = newDur(2 * time.Second)
+	// pairErrGrace.get(): how long the uploader may be unreachable (a restart)
 	// before the node uploads its deferred chunks itself
-	pairErrGrace = 30 * time.Second
-	// pairHold: how long a primary's deferred chunk waits unasked while its
-	// PUT still runs (the peer's copy may still be on its way); the PUT's
-	// end asks sooner (armPairWait). Past both of its 30 s peer attempts.
-	pairHold = 2 * time.Minute
+	pairErrGrace = newDur(30 * time.Second)
+	// pairHold.get(): how long a deferred chunk the peer does not hold waits for
+	// it to (the peer's copy of the PUT may still be on its way: past both
+	// of a PUT's 30 s peer attempts), and how long a primary's deferred
+	// chunk waits unasked while its PUT still runs (its end asks sooner,
+	// armPairWait)
+	pairHold = newDur(2 * time.Minute)
 )
+
+type dur struct{ v atomic.Int64 }
+
+func newDur(d time.Duration) *dur  { x := &dur{}; x.v.Store(int64(d)); return x }
+func (d *dur) get() time.Duration  { return time.Duration(d.v.Load()) }
+func (d *dur) set(v time.Duration) { d.v.Store(int64(v)) }
 
 const (
 	pairMaxBackoff = 30 * time.Second
@@ -263,8 +274,8 @@ const (
 var noPairDefer atomic.Bool
 
 type pairWait struct {
-	next  time.Time
-	tries int
+	since, next time.Time // deferred at; asked about next at
+	tries       int
 }
 
 // pairDefers: this node leaves the upload of a chunk it stores as primary
@@ -292,7 +303,7 @@ func (s *ChunkStore) deferUpload(sha string, ask time.Duration) bool {
 		s.pairWaits = map[string]*pairWait{}
 	}
 	now := time.Now()
-	w := &pairWait{next: now.Add(ask)}
+	w := &pairWait{since: now, next: now.Add(ask)}
 	s.pairWaits[sha] = w
 	if s.pairDue.IsZero() || w.next.Before(s.pairDue) {
 		s.pairDue = w.next
@@ -302,12 +313,12 @@ func (s *ChunkStore) deferUpload(sha string, ask time.Duration) bool {
 
 // armPairWait: the PUT that deferred sha is answered (the peer holds it,
 // or does not and never will from this PUT): ask the peer after
-// pairFirstCheck, not pairHold.
+// pairFirstCheck.get(), not pairHold.get().
 func (s *ChunkStore) armPairWait(sha string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if w := s.pairWaits[sha]; w != nil && w.tries == 0 {
-		w.next = time.Now().Add(pairFirstCheck)
+		w.next = time.Now().Add(pairFirstCheck.get())
 		s.notePairDueLocked(w.next)
 	}
 }
@@ -443,7 +454,7 @@ func (s *ChunkStore) peerUploaded(shas []string) (*pairState, error) {
 
 // pairChecker settles deferred chunks with the peer.
 func (s *ChunkStore) pairChecker(quit <-chan struct{}) {
-	t := time.NewTicker(pairFirstCheck / 4)
+	t := time.NewTicker(pairFirstCheck.get() / 4)
 	defer t.Stop()
 	for {
 		select {
@@ -495,7 +506,7 @@ func (s *ChunkStore) checkPair() bool {
 		if s.pairDown.IsZero() {
 			s.pairDown = now
 		}
-		down = now.Sub(s.pairDown) >= pairErrGrace
+		down = now.Sub(s.pairDown) >= pairErrGrace.get()
 	} else {
 		s.pairDown = time.Time{}
 	}
@@ -519,7 +530,7 @@ func (s *ChunkStore) checkPair() bool {
 		}
 		if err != nil {
 			if !down {
-				w.next = now.Add(pairFirstCheck)
+				w.next = now.Add(pairFirstCheck.get())
 				s.notePairDueLocked(w.next)
 				continue
 			}
@@ -529,9 +540,12 @@ func (s *ChunkStore) checkPair() bool {
 			// not trusted longer than the uploader trusts it
 			confirm = append(confirm, conf{sha, minTime(time.Unix(0, at), now)})
 			continue
-		} else if pending[sha] {
+		} else if pending[sha] || now.Sub(w.since) < pairHold.get() {
+			// still uploading there, or not there yet: the other copy of
+			// a PUT may still be on its way (the replica's while the
+			// primary's PUT runs, the primary's own local store)
 			w.tries++
-			w.next = now.Add(min(pairFirstCheck<<min(w.tries, 4), pairMaxBackoff))
+			w.next = now.Add(min(pairFirstCheck.get()<<min(w.tries, 4), pairMaxBackoff))
 			s.notePairDueLocked(w.next)
 			continue
 		}
