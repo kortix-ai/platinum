@@ -9,6 +9,7 @@ import base64
 import inspect
 import json
 import os
+import re
 import time
 
 import httpx
@@ -3027,6 +3028,158 @@ def test_snapshots_by_id_refuse_a_path_in_the_id():
     with pytest.raises(ValidationError):
         dn.snapshots.get("a/b")
     assert seen == []
+
+
+def _resume_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "sbx_1", "state": "starting"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_1", "state": "starting" if gets < 2 else "running"})
+    return handler
+
+
+def test_resume_waits_for_running_like_pause_waits_for_stopped():
+    # resume() used to return on the POST's `starting`, so a command sent right
+    # after it got 409 sandbox_not_running.
+    seen = []
+    dn = make_client(_resume_handler(seen))
+    platinum.Sandbox(dn, "sbx_1").resume()
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/sbx_1/resume"
+    assert post.url.params["wait_for_state"] == "running"
+    assert post.url.params["wait_timeout_ms"] == "30000"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_resume_waits_for_running():
+    seen = []
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_resume_handler(seen))) as adn:
+            await AsyncSandbox(adn, "sbx_1").resume()
+    run(go())
+    assert seen[0].url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2
+
+# files.write of any size: the edge refuses a request body over 100 MB before it
+# reaches the API, and a control plane may state a lower per-write limit.
+def _parts_fake(put=None, exit_code=0):
+    seen = []
+
+    def handler(req):
+        body = req.read()
+        seen.append((req.method, req.url.params.get("path"), body))
+        if req.method == "PUT":
+            r = put(req) if put else None
+            return r or httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"result": {"stdout": "", "stderr": "cat: write error" if exit_code else "",
+                                                   "exit_code": exit_code}})
+    return seen, handler
+
+
+def _part_puts(seen):
+    return sorted((p, b) for m, p, b in seen if m == "PUT" and ".pt-part-" in p)
+
+
+def _execs(seen):
+    return [json.loads(b)["cmd"] for m, _, b in seen if m == "POST"]
+
+
+def test_files_write_413_with_max_bytes_resends_in_parts_joined_in_place():
+    def put(req):
+        if req.url.params.get("path") == "/w/out.txt":
+            return httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+        return None
+    seen, handler = _parts_fake(put)
+    Sandbox(make_client(handler), "sbx_1").files.write("/w/out.txt", "abcdefghij")
+    parts = _part_puts(seen)
+    assert [b for _, b in parts] == [b"abcd", b"efgh", b"ij"]
+    for i, (p, _) in enumerate(parts):
+        assert re.fullmatch(rf"/w/\.pt-part-[0-9a-f]{{12}}-{i}", p)
+    [join] = _execs(seen)
+    assert join[:2] == ["sh", "-c"] and 'cat -- "$@" > "$d"' in join[2]
+    assert join[3:] == ["sh", "/w/out.txt", *[p for p, _ in parts]]
+
+
+def test_files_write_over_one_part_skips_the_single_request_and_atomic_renames():
+    seen, handler = _parts_fake()
+    Sandbox(make_client(handler), "sbx_1").files.write("/big.bin", bytes(platinum.FILE_WRITE_PART_BYTES + 5), atomic=True)
+    assert not any(p == "/big.bin" for m, p, _ in seen if m == "PUT")
+    assert sorted(len(b) for _, b in _part_puts(seen)) == [5, platinum.FILE_WRITE_PART_BYTES]
+    [join] = _execs(seen)
+    assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/big.bin"
+    assert re.fullmatch(r"/\.pt-part-[0-9a-f]{12}-all", join[5])
+    assert join[6:] == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_failed_part_removes_the_parts_and_raises():
+    seen, handler = _parts_fake(lambda req: httpx.Response(500, json={"error": "boom"})
+                                if req.url.params.get("path", "").endswith("-1") else None)
+    with pytest.raises(PlatinumError):
+        Sandbox(make_client(handler), "sbx_1").files.write("rel.bin", bytes(platinum.FILE_WRITE_PART_BYTES * 2 + 1))
+    [rm] = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    # Every part is removed, whether or not its upload started (the first failure stops the rest).
+    assert sorted(int(p.rsplit("-", 1)[1]) for p in rm[3:] if not p.endswith("-all")) == [0, 1, 2]
+    assert {p for m, p, _ in seen if m == "PUT"} <= set(rm[3:])
+    assert all(re.fullmatch(r"\.pt-part-[0-9a-f]{12}-([0-2]|all)", p) for p in rm[3:])
+
+
+def test_files_write_join_failure_raises_file_write_join_failed():
+    seen, handler = _parts_fake(exit_code=1)
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(platinum.FILE_WRITE_PART_BYTES + 1))
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert join[0] == "sh" and rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_over_the_part_cap_is_refused_before_more_requests():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 1024}))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(1024 * 257))
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_join_failure_removes_the_parts():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+                                if req.url.params.get("path") == "/x" else None, exit_code=1)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/x", b"abcdefghij")
+    with pytest.raises(PlatinumError) as e:
+        run(go())
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_edge_html_413_is_raised_as_before():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, text="<html>413 Payload Too Large</html>"))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", b"hi")
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_resends_in_parts_after_a_413_with_max_bytes():
+    def put(req):
+        if req.url.params.get("path") == "/w/out.txt":
+            return httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+        return None
+    seen, handler = _parts_fake(put)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/w/out.txt", b"abcdefghij", atomic=True)
+    run(go())
+    assert [b for _, b in _part_puts(seen)] == [b"abcd", b"efgh", b"ij"]
+    [join] = _execs(seen)
+    assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/w/out.txt"
 
 
 # ── exec_reply_cut: the command ran, so it is never sent again ─────────────
