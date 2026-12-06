@@ -17,7 +17,13 @@ its managed exit checked, Chromium answering. A plain create of the org then cla
   differs), with the same fingerprint keys as a cold create's of the same kind; a claimed managed
   browser's page timezone is the one its exit check found (proxy.timezone).
 
-A create that asks for anything a pooled browser lacks (here `fingerprint: {}`) takes the regular
+- settings a claim serves: a create whose fingerprint names only the pool's platform
+  (browsers.default_platform) is claimed (warm_pool_claim_create_fingerprint); one with the built-in
+  CAPTCHA solving (`captcha`) is claimed too, its row answering the solving it asked for, the agent
+  installed at the claim (warm_pool_claim_create_captcha). No solver on this API: that half is skipped
+  and said so.
+
+A create that asks for anything a pooled browser lacks (here a fingerprint `timezone`) takes the regular
 path: its sandbox is made after its create began. No operator credential: Skip. No managed proxy for
 the org here: the managed half is skipped and said so.
 """
@@ -28,6 +34,7 @@ from core import Fail, Skip, check
 from checks_browsers import _Cdp, _operator_key, _resolves, browsers_on, failure_metric
 
 SIZE_KEY, BUCKETS_KEY = "browsers.warm_pool_size", "browsers.warm_pool_buckets"
+PLATFORM_KEY = "browsers.default_platform"
 BUCKETS = "headless,headless:US,headless:restricted"
 WAIT_S = 240
 _ENV = "grep -E '^PT_BROWSER_' /etc/pt-env | LC_ALL=C sort"
@@ -133,6 +140,31 @@ def _claim(ctx, body, name, made):
         time.sleep(5)
 
 
+def _claim_captcha(ctx, made):
+    """A create with the built-in CAPTCHA solving served from the pool, and its create's ms; (None, 0)
+    when this API cannot solve (no solver set up, or the global switch off): said so, not failed."""
+    end = time.monotonic() + WAIT_S
+    while True:
+        t = time.monotonic()
+        code, b, _ = ctx.req("POST", "/v1/browsers", {"name": "giga-warm-pool-captcha", "idle_timeout_minutes": 5,
+                                                      "captcha": {"solve": "auto"}}, timeout=240, retry_503=False)
+        ms = int((time.monotonic() - t) * 1000)
+        why = (b or {}).get("code") if isinstance(b, dict) else None
+        if (code, why) in ((503, "captcha_solving_unavailable"), (403, "captcha_solving_not_enabled")):
+            ctx.note(f"no CAPTCHA solving on this API ({why}): the captcha claim is not checked")
+            return None, 0
+        if code != 201 or not isinstance(b, dict) or b.get("status") != "running":
+            raise Fail(f"create with captcha -> {code}: {str(b)[:200]}")
+        made.append(b["id"])
+        s = _sandbox(ctx, b["sandbox_id"])
+        if claimed_from_pool(b["created_at"], s.get("createdAt") or s.get("created_at")):
+            return b, ms
+        ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
+        if time.monotonic() > end:
+            raise Fail(f"no create with captcha settings was served from the warm pool within {WAIT_S} s")
+        time.sleep(5)
+
+
 def _first_commit(url):
     """ms to CDP answering, then to a first navigation committed, on a new tab."""
     t = time.monotonic()
@@ -175,8 +207,9 @@ def browsers_warm_pool(ctx):
             raise Fail("GET /v1/me named no orgId")
         old = _config(ctx, admin)
         made = []
-        r = _override(ctx, admin, org, {"set": {"browserWarmPool": True}})
+        r = _override(ctx, admin, org, {"set": {"browserWarmPool": True, "captchaSolving": True}})
         old_grant = (r.get("old") or {}).get("browserWarmPool")
+        old_captcha = (r.get("old") or {}).get("captchaSolving")
         try:
             _put(ctx, admin, BUCKETS_KEY, BUCKETS)
             _put(ctx, admin, SIZE_KEY, 1)
@@ -197,11 +230,12 @@ def browsers_warm_pool(ctx):
                 raise Fail(f"two claims got the same browser: {a['id']} {a['sandbox_id']}")
             env_b = env_lines(ctx.exec(b["sandbox_id"], _ENV, timeout_ms=20000)[0])
 
-            cold, _ = _create(ctx, {"fingerprint": {}}, "giga-warm-pool-cold")
+            # A timezone of the caller's is another browser than any pooled one: the regular path.
+            cold, _ = _create(ctx, {"fingerprint": {"timezone": "America/New_York"}}, "giga-warm-pool-cold")
             made.append(cold["id"])
             cs = _sandbox(ctx, cold["sandbox_id"])
             if claimed_from_pool(cold["created_at"], cs.get("createdAt") or cs.get("created_at")):
-                raise Fail("a create with a fingerprint input was served from the pool")
+                raise Fail("a create with a fingerprint timezone was served from the pool")
             env_cold = env_lines(ctx.exec(cold["sandbox_id"], _ENV, timeout_ms=20000)[0])
             problems = camo_problems(env_a, env_b, env_cold)
             if problems:
@@ -231,6 +265,18 @@ def browsers_warm_pool(ctx):
             _, rcommit = _first_commit(r["cdp_url"])
             ctx.time("warm_pool_claim_commit_restricted", rms + rcommit)
 
+            # What a pooled browser already is: a fingerprint naming only the pool's platform is a claim.
+            plat = old.get(PLATFORM_KEY) or "linux"
+            plat = "mac" if plat == "macos" else plat
+            f, fms, _ = _claim(ctx, {"fingerprint": {"platform": plat}}, "giga-warm-pool-fp", made)
+            ctx.time("warm_pool_claim_create_fingerprint", fms)
+            # The built-in CAPTCHA solving: installed at the claim, before the browser is handed out.
+            c, cms = _claim_captcha(ctx, made)
+            if c is not None:
+                ctx.time("warm_pool_claim_create_captcha", cms)
+                if (c.get("captcha") or {}).get("solve") != "auto":
+                    raise Fail(f"a claimed browser with captcha settings reads captcha={c.get('captcha')!r}")
+
             m, mms, _ = _claim(ctx, {"proxy": {"type": "managed", "country": "US"}}, "giga-warm-pool-us", made)
             if m is None:
                 ctx.note("no managed proxy for this org here: the managed bucket is not checked")
@@ -251,11 +297,12 @@ def browsers_warm_pool(ctx):
                         _put(ctx, admin, key, value)
                     except Fail as e:
                         ctx.note(f"{key} was not restored: {e}")
-            patch = {"set": {"browserWarmPool": old_grant}} if isinstance(old_grant, bool) else {"unset": ["browserWarmPool"]}
-            try:
-                _override(ctx, admin, org, patch)
-            except Fail as e:
-                ctx.note(f"the org override browserWarmPool was not restored: {e}")
+            for field, was in (("browserWarmPool", old_grant), ("captchaSolving", old_captcha)):
+                patch = {"set": {field: was}} if isinstance(was, bool) else {"unset": [field]}
+                try:
+                    _override(ctx, admin, org, patch)
+                except Fail as e:
+                    ctx.note(f"the org override {field} was not restored: {e}")
 
 
 @check("browsers.warm_pool_switch", "browsers", kind="correctness", cost="light", serial=True)
