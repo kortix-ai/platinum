@@ -35,10 +35,11 @@ type Vars = { auth: AuthCtx };
  * these back (serviceMetadataOf). Only this dispatcher can put them in a
  * request's env: an HTTP request's env is the Bun server.
  */
-/** `pool`: a browser made ahead for its org's warm pool (browsers/warmPool.ts). Its sandbox carries
+/** `browserBillingHeld`: a starting browser's sandbox, not billed until its browser is handed out
+ *  (billingHold.ts). `pool`: a browser made ahead for its org's warm pool (browsers/warmPool.ts). Its sandbox carries
  *  metadata.pool = true, the mark billing and the reconciler already read as platform inventory, until
  *  the create that claims it takes the mark off. */
-export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; residentialSession?: number; residentialExitRaceUntil?: number; pool?: true };
+export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; residentialSession?: number; residentialExitRaceUntil?: number; pool?: true; browserBillingHeld?: true };
 /**
  * A delete the expiry sweep sends (sandboxTtl.ts): admitted only while the
  * sandbox's expires_at is still this value (ISO text, full precision) and past.

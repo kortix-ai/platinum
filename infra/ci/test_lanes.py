@@ -67,7 +67,7 @@ SUITES = {
             # Go tests read their own modules, invm-agent from host-agent (and back),
             # infra/scripts/host-install.sh, infra/celld/ and apps/api/src/orgSecrets/lease.ts.
             # All of infra/ but its test suites, to be safe: infra changes are rare.
-            "go": {"jobs": ["go", "go-host-agent", "go-volimg", "go-volfs-trixie"],
+            "go": {"jobs": ["go", "go-host-agent", "go-volimg", "go-sharedfs", "go-volfs-trixie"],
                    "include": ["hosts/", "clients/", "infra/", "apps/api/src/orgSecrets/"],
                    "exclude": ["infra/test/", "infra/ci/", "infra/compute-market/"]},
         },

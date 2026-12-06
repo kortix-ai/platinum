@@ -423,4 +423,4 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 
 ## Billing
 
-A browser is billed as a sandbox of its size. Compute and memory are billed while it runs. Its disk is billed until you delete it, so a paused browser bills only its disk. The managed residential proxy is billed per GiB on top. Stored [recordings](browsers-recordings.md#billing) are metered as storage, at $0 for now. See [Billing](billing.md) for rates.
+A browser is billed as a sandbox of its size, from the moment its create hands it out. A create that fails costs nothing. Compute and memory are billed while it runs. Its disk is billed until you delete it, so a paused browser bills only its disk. The managed residential proxy is billed per GiB on top. Stored [recordings](browsers-recordings.md#billing) are metered as storage, at $0 for now. See [Billing](billing.md) for rates.

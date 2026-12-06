@@ -768,8 +768,10 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // (residentialGrants.ts residentialSessionOf), moved on by a managed browser whose exit was
 // outside its country; residentialExitKey is the session an exit race gave it (and
 // residentialExitRaceUntil makes its grants wait for that race): a caller's would pick the exit.
+// browserBillingHeld keeps a starting browser's sandbox out of the usage sampler until the browser
+// is handed out (billingHold.ts): a caller's would buy unbilled compute.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, ...rest } = m;
   return rest;
 }
 
@@ -788,9 +790,9 @@ const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
  * browser without one.
  */
 export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): ServiceMetadata | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown } } | undefined)?.__serviceMetadata;
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool } = s;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
   const hasProfile = typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile);
   const race = !hasProfile && typeof until === 'number' && Number.isSafeInteger(until) && until > now && until <= now + EXIT_RACE_UNTIL_MAX_AHEAD_MS;
@@ -802,6 +804,8 @@ export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): Servi
     // A warm-pool browser (browsers/warmPool.ts) has no profile: its sandbox is platform inventory
     // (metadata.pool) until a create claims it.
     ...(pool === true && !hasProfile ? { pool: true as const } : {}),
+    // A starting browser's sandbox, not billed until the browser is handed out (billingHold.ts).
+    ...(held === true ? { browserBillingHeld: true as const } : {}),
   };
 }
 
@@ -2586,7 +2590,7 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * which the reconciler deletes once its builder stops beating.
  */
 const UNCARRIED_METADATA = new Set([
-  'pool', 'maintenance', 'vmDisk', 'diskGrow', 'liveResize', 'liveResizeRange', 'res',
+  'pool', 'maintenance', 'vmDisk', 'diskGrow', 'liveResize', 'liveResizeRange', 'res', 'browserBillingHeld',
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
@@ -4973,6 +4977,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
     // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
     const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
+    // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
+    const billingHeld = serviceMeta?.browserBillingHeld === true;
+    if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
@@ -6897,8 +6904,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const orderedSecretWrites = !!earlyLockedSecrets;
       const mountedSandboxWrite = orderedMountedWrites || orderedSecretWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
       const watermarkWrite = orderedMountedWrites || orderedSecretWrites
-        ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
-        : ensureWatermark(sbxId, new Date(), tx);
+        ? inOrder(tx, [ensureWatermarkStatement(sbxId, new Date(), { held: billingHeld })])[0]!
+        : ensureWatermark(sbxId, new Date(), tx, { held: billingHeld });
       mountedSandboxWrite?.catch(() => {});
       watermarkWrite.catch(() => {});
       // The in-flight admission ends in the SAME commit that makes this row
