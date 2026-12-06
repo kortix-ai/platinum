@@ -70,6 +70,25 @@ export function tableRows() {
   }).filter(Boolean);
 }
 
+/**
+ * CreepJS's lie count and the extension it names (window.Fingerprint, which the page sets once it is
+ * done). The page no longer prints its lies, so they are read off that global; an isolated world (the
+ * raw client) cannot see a page's global, so a script of the page's own world copies the two into an
+ * attribute, which is read and removed. null until the page has set it.
+ */
+export function creepjsFingerprint() {
+  const root = document.documentElement;
+  const s = document.createElement('script');
+  s.textContent = 'document.documentElement.setAttribute("data-pt-creep", JSON.stringify(window.Fingerprint ? '
+    + '{ lies: window.Fingerprint.lies ? window.Fingerprint.lies.totalLies : null, '
+    + 'extension: window.Fingerprint.resistance ? window.Fingerprint.resistance.extension || null : null } : null))';
+  root.appendChild(s);
+  s.remove();
+  const v = root.getAttribute('data-pt-creep');
+  root.removeAttribute('data-pt-creep');
+  return v ? JSON.parse(v) : null;
+}
+
 /** The length of every Turnstile response field on the page: a token is a non-empty value. */
 export function turnstileTokenLens() {
   return [...document.querySelectorAll('[name="cf-turnstile-response"]')].map((i) => ((i as HTMLInputElement).value || '').length);
@@ -102,25 +121,36 @@ export function parseSannysoft(c: Capture): Parsed {
 }
 
 /**
- * CreepJS. PASS: `0% headless` AND `0% stealth`. `like headless` is reported (metric and signal)
- * but does not gate: a real headful Chrome on a fresh Linux box reads 30-50% there too.
- * Signals: any non-zero percentage and the lie count.
+ * CreepJS. PASS: `0% headless` AND `0% stealth` AND no lies AND no extension named (its Resistance
+ * section names one, such as "puppeteer-extra", from the pattern of APIs that lie). The lies are
+ * window.Fingerprint's count (creepjsFingerprint): the page stopped printing `lies (N)`, which is
+ * how 204 lies once read as a pass. `like headless` is reported (metric and signal) but does not
+ * gate: a real headful Chrome on a fresh Linux box reads 30-50% there too.
+ * Signals: any non-zero percentage, the lie count and the extension.
  */
 export function parseCreepjs(c: Capture): Parsed {
   const t = c.text ?? '';
   const likeHeadless = num(/(\d+)% like headless:/, t);
   const headless = num(/(?<!like )\b(\d+)% headless:/, t);
   const stealth = num(/(\d+)% stealth:/, t);
+  const fp = (c.extra && typeof c.extra === 'object' ? c.extra : null) as { lies?: unknown; extension?: unknown } | null;
+  // The count from the page's global, else from text that still prints it; neither yet: no verdict.
+  const lies = typeof fp?.lies === 'number' ? fp.lies : num(/lies \((\d+)\)/i, t);
   if (headless === undefined || stealth === undefined) return { verdict: null, signals: [] };
-  const lies = num(/lies \((\d+)\)/i, t) ?? 0;
+  // Both percentages at 0: a pass needs the lie count, which the page sets last.
+  if (lies === undefined && headless === 0 && stealth === 0) return { verdict: null, signals: [] };
+  const extension = typeof fp?.extension === 'string' && fp.extension ? fp.extension : /\bextension: ([^\n]+)/.exec(t)?.[1]?.trim();
+  const named = extension && !/^(unknown|blocked|none)$/i.test(extension) ? extension : undefined;
   const signals: string[] = [];
   if (headless) signals.push(`headless ${headless}%`);
   if (stealth) signals.push(`stealth ${stealth}%`);
   if (likeHeadless) signals.push(`like-headless ${likeHeadless}%`);
   if (lies) signals.push(`lies ${lies}`);
-  const metrics: Record<string, number> = { headless, stealth, lies };
+  if (named) signals.push(`extension ${named}`);
+  const metrics: Record<string, number> = { headless, stealth };
+  if (lies !== undefined) metrics.lies = lies;
   if (likeHeadless !== undefined) metrics.like_headless = likeHeadless;
-  return { verdict: headless === 0 && stealth === 0 ? 'PASS' : 'FAIL', signals, metrics };
+  return { verdict: headless === 0 && stealth === 0 && lies === 0 && !named ? 'PASS' : 'FAIL', signals, metrics };
 }
 
 /**
@@ -268,7 +298,7 @@ export function parseCfChallenge(c: Capture): Parsed {
 /** The v1 list, in run order. Order and ids are part of the score's meaning: change them with a note in README. */
 export const CHECKS: Check[] = [
   { id: 'sannysoft', label: 'sannysoft', url: 'https://bot.sannysoft.com/', minMs: 8_000, maxMs: 20_000, failIsFinal: true, extract: tableRows, parse: parseSannysoft },
-  { id: 'creepjs', label: 'creepjs', url: 'https://abrahamjuliot.github.io/creepjs/', minMs: 25_000, maxMs: 75_000, failIsFinal: true, parse: parseCreepjs },
+  { id: 'creepjs', label: 'creepjs', url: 'https://abrahamjuliot.github.io/creepjs/', minMs: 25_000, maxMs: 75_000, failIsFinal: true, extract: creepjsFingerprint, parse: parseCreepjs },
   { id: 'browserscan', label: 'browserscan', url: 'https://www.browserscan.net/bot-detection', minMs: 15_000, maxMs: 35_000, failIsFinal: true, parse: parseBrowserscan },
   { id: 'botd', label: 'botd', url: 'https://fingerprintjs.github.io/BotD/main/', minMs: 8_000, maxMs: 25_000, failIsFinal: true, parse: parseBotd },
   { id: 'pixelscan', label: 'pixelscan', url: 'https://pixelscan.net/fingerprint-check', minMs: 25_000, maxMs: 45_000, failIsFinal: true, parse: parsePixelscan },

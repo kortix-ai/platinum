@@ -21,6 +21,7 @@ import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
+import { SUPPORTED_COUNTRIES } from './browsers/fingerprint';
 import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
@@ -162,6 +163,13 @@ export function validateTierMode(v: unknown): string | null {
   return null;
 }
 
+/** browsers.default_platform: fingerprint.ts's platforms, and "macos" for mac. */
+const BROWSER_PLATFORM_VALUES = ['linux', 'windows', 'mac', 'macos'];
+function validateBrowserPlatform(v: unknown): string | null {
+  if (typeof v !== 'string' || !BROWSER_PLATFORM_VALUES.includes(v)) return `must be one of linux, windows, mac (or macos), got ${j(v)}`;
+  return null;
+}
+
 /** storage.*_reap — the mode of one storage-leak reaper (storageLeakReap.ts). */
 function validateReapMode(v: unknown): string | null {
   if (v !== 'off' && v !== 'dry_run' && v !== 'apply') return `must be exactly "off", "dry_run" or "apply", got ${j(v)}`;
@@ -197,6 +205,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: the idle timeout a create gets when it names none (browserIdleTimeoutDefault).
   'browserIdleTimeoutMinutes',
+  // Browsers: one org's CAPTCHA solves and their spend per UTC day (browsers/captcha.ts orgCaptchaCaps).
+  'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -212,9 +222,24 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // see the org still refused with no feedback.
 // cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
+// browserLiveImage turns live browser images on or off for one org (browserLiveImageOn).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+// captchaExitMove turns the CAPTCHA ladder's automatic exit move on or off for one org
+// (captchaExitMoveEnabled), over browsers.captcha_exit_move.
+// captchaSolving grants CAPTCHA solving to one org's browsers (captchaSolvingEnabled): off
+// for every org that has not been granted it.
+// browserAnswerAtRestore answers one org's restored managed-proxy browser creates
+// before their exit check, or never does (browserAnswerAtRestoreOn).
+// camoWave3 turns camouflage wave 3 on or off for one org's new browsers (browserCamoWave3), and
+// camoWave4 wave 4, which includes wave 3 (browserCamoWave).
+// browserExitRace turns the exit race of a managed-proxy browser's create on or off for one org (browserExitRaceEnabled, flags.browser_exit_race).
+// browserHumanLike turns browsers that read like a person's on or off for one org (browserHumanLikeEnabled).
+// residentialTargeting turns residential targeting (a state, city, ASN or the mobile pool) on
+// or off for one org, whatever residential.targeting_enabled says (residentialTargetingEnabled).
+// browserAuto grants mode "auto" to one org's browsers (browserAutoEnabled): off for every org
+// that has not been granted it.
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'residentialTargeting', 'browserActionSpeed', 'browserAuto']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -234,6 +259,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inference',
   // The private inference models one org may list and call (orgMayUseInferenceModel).
   'inferenceModels',
+  // Browser saved logins, off unless granted (credentialsEnabled).
+  'credentials',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
@@ -254,14 +281,45 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialProxy',
   // The residential provider one org's new sessions start on while it is healthy: residentialGrantFor().
   'residentialProvider',
+  // Residential targeting for one org: residential.targeting_enabled, residentialTargetingEnabled().
+  'residentialTargeting',
+  // Browser action speed for one org's new browsers: flags.browser_action_speed, browserActionSpeedEnabled().
+  'browserActionSpeed',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
+  // The exit race of a managed-proxy browser for one org: flags.browser_exit_race, browserExitRaceEnabled().
+  'browserExitRace',
+  // A headful browser's display stream for one org: flags.browser_display_stream, browserDisplayStreamEnabled().
+  'browserDisplayStream',
+  // Camouflage wave 3 for one org's new browsers: browsers.camo_wave3, browserCamoWave3().
+  'camoWave3',
+  // Browser profile accounts for one org (browsers/profiles.ts external_id): browserAccountsEnabled().
+  'browserAccounts',
+  // Camouflage wave 4 (and so wave 3) for one org's new browsers: browsers.camo_wave4, browserCamoWave().
+  'camoWave4',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Browsers: the residential bytes saver for one org, browserProxySaver(), and its ad and
+  // tracker sub-flag, browserProxySaverAds().
+  'proxySaver',
+  'proxySaverAds',
+  // Browsers: CAPTCHA solving for one org (captchaSolvingEnabled) and its daily caps (orgCaptchaCaps).
+  'captchaSolving', 'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
+  // Browsers: the CAPTCHA ladder's automatic exit move for one org (captchaExitMoveEnabled).
+  'captchaExitMove',
+  // Browsers: mode "auto" for one org (browserAutoEnabled).
+  'browserAuto',
+  // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
+  'browserLiveImage',
+  // Browsers: one org's restored managed-proxy creates answered before the exit check, browserAnswerAtRestoreOn().
+  'browserAnswerAtRestore',
+  // Browsers that read like a person's for one org (start-tab focus, mouse pressure, headful boot):
+  // browserHumanLikeEnabled().
+  'browserHumanLike',
 ]);
 
 /**
@@ -333,6 +391,28 @@ function validateVolFileOrgRate(v: unknown): string | null {
     if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 10_000) {
       return `vol_file_org_rate[${JSON.stringify(orgId)}] must be a number of requests per second in [0, 10000], got ${j(rate)}`;
     }
+  }
+  return null;
+}
+
+/** pricing.captcha_solve_micros: {"<type>": whole µ$ per solve, 0..1e9}. */
+function validateCaptchaPrices(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT of type → µ$ per solve, got ${j(v)}`;
+  for (const [k, price] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^[a-z0-9_]{1,40}$/.test(k)) return `captcha_solve_micros: ${JSON.stringify(k)} is not a CAPTCHA type`;
+    if (typeof price !== 'number' || !Number.isSafeInteger(price) || price < 0 || price > 1e9) {
+      return `captcha_solve_micros[${JSON.stringify(k)}] must be a whole number of µ$ in [0, 1e9], got ${j(price)}`;
+    }
+  }
+  return null;
+}
+
+/** browsers.captcha_wait_ms: {"<type>": ms in [0, 60000]}, the ladder's wait before a solve. */
+function validateCaptchaWaits(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT of type → ms, got ${j(v)}`;
+  for (const [k, ms] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^[a-z0-9_]{1,40}$/.test(k)) return `captcha_wait_ms: ${JSON.stringify(k)} is not a CAPTCHA type`;
+    if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0 || ms > 60_000) return `captcha_wait_ms[${JSON.stringify(k)}] must be whole ms in [0, 60000], got ${j(ms)}`;
   }
   return null;
 }
@@ -819,6 +899,10 @@ function positiveIntEnv(name: string, d: number): number {
   return Number.isSafeInteger(n) && n > 0 ? n : d;
 }
 
+/** The cloud-browser compat flags' default: on for the Dev lane (PT_SENTRY_ENV, which env.sh pins
+ *  per profile to dev|staging|production), off for every other lane and for a local run. */
+const COMPAT_BROWSERS_DEFAULT = (process.env.PT_SENTRY_ENV ?? '').trim().toLowerCase() === 'dev';
+
 export const REGISTRY: Record<string, CfgDef> = {
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
@@ -1050,9 +1134,39 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A browser (its sandbox is a warm fork, restored from the browser template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only, so its resume restores memory (Chromium and its open tabs alive) rather than cold-booting. Browsers only: other warm forks (Kortix pool forks of up to 8 GiB) keep disk-only stops. The host still falls back to disk-only when it cannot confirm the restore finished loading memory, or the fork carries no restore marker. A stop that asks memory "discard" never keeps it. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it.' },
+  'flags.browser_agent_compat': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: compatibility with agent CDP clients such as agent-browser, for every new browser (browsers/image.ts AGENT_COMPAT_ENV, guest/cdp-proxy.cjs AGENT_COMPAT, browsers/service.ts). Three changes, all measured on Dev 2026-12-05 with agent-browser 0.45.0. (1) Input focus: the guest\'s CDP proxy sends Emulation.setFocusEmulationEnabled on a page\'s session just before the first input, screenshot or screencast a client sends there, so a tab that is not in front draws and takes the click at once (off: 5073 ms per click and 3664 ms per screenshot on a tab behind another, Chromium\'s 5 s fallback). The page reads visible and focused while that client is attached, as a tab a person switched to does. (2) Upload paths: DOM.setFileInputFiles naming a path that is not a readable file on the browser\'s machine is answered with an error that says to write the file there first (off: Chromium sets a 0-byte file under that name and answers success). (3) A browser restored from the template\'s image answers its create once Chromium answers a client\'s upgrade (off: the create answers first and the first upgrade waits 1.6-6.5 s for Chromium, past agent-browser\'s 5 s connect deadline). (1) and (2) are not in browsers created with console_events (their relay is byte for byte); restricted browsers refuse uploads by path anyway. Read at each create; a browser keeps what it got. Per-org: limits.org_overrides[orgId].browserAgentCompat = true enables one org while this is off, false disables one org while it is on.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
+  'flags.browser_exit_race': { type: 'boolean', default: false, category: 'flags', description: 'Exit race for managed-proxy browsers (browsers/exitRace.ts), and a bounded exit check. On: a POST /v1/browsers with proxy {type: "managed"} and no profile_id asks the residential provider for fresh sessions from the control plane at the start of the create: two at once, two more after 1.5 s if neither answered. Through each it opens CONNECT + TLS to www.cloudflare.com:443 and GETs /cdn-cgi/trace (the exit\'s IP and country). The first answer from the asked country is the browser\'s exit (one from another country only when none from it answered); the others are closed and never used. Its answer is the exit check: exit_ip is always recorded and no lookup runs in the guest. No exit within 4 s fails the create with 502 proxy_exit_unreachable naming the country and what each try saw. It runs beside the restore; the host\'s first grant waits for the winner at most 4.5 s from the create\'s start. A browser from a saved profile keeps the profile\'s exit: its guest runs the lookup and the check side by side, each within 6 s, instead of one after the other with 15 s each. Measured on Dev 2026-12-05 (managed US, emulated with two browsers per race): keeping the faster of two exits cut the first navigation\'s commit p50 1717 -> 1165 ms headless, p90 9085 -> 2153 ms headful. Off (the default): every create keeps its own session and today\'s check. Per-org: limits.org_overrides[orgId].browserExitRace = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.browser_proxy_saver': { type: 'boolean', default: false, category: 'flags', description: 'Residential bytes saver for browsers on a managed proxy (browsers/proxy.ts SAVER_SWITCHES): Chromium starts with its own background fetches (the component updater and GCM, its push channel) pointed at a closed port in the guest, so they never cross the residential exit. Pages see the same browser: no Blink setting and no --disable-features (the template\'s own list stays the one Chromium keeps). Read at each create (the switches ride on the create\'s env), so it applies to browsers created after a change. OFF = every org, unless limits.org_overrides[orgId].proxySaver = true; ON = every org, unless that override is false.' },
+  'flags.browser_proxy_saver_ads': { type: 'boolean', default: false, category: 'flags', description: 'Sub-flag of the residential bytes saver (flags.browser_proxy_saver): a browser that has the saver also never sends requests to a built-in list of ad, ad-measurement and analytics-beacon hostnames (browsers/adHosts.ts). They resolve to an address inside the guest (its /etc/hosts), so the request fails at once and nothing crosses the residential exit. A page can tell those requests failed, as for any person\'s ad blocker, which is why it is a flag of its own. No effect without the saver. Read at each create. OFF = every org, unless limits.org_overrides[orgId].proxySaverAds = true; ON = every org, unless that override is false.' },
+  'browsers.solve_captchas_per_hour': { type: 'number', default: 20, min: 0, max: 10000, category: 'limits', description: 'Browsers: how many browsers with solve_captchas one organization may create in any hour in a region (browsers/service.ts), deleted ones included; browsers live in their region\'s database, so each region counts its own. Past it a create answers 429 solve_captchas_rate_limited with Retry-After. Each such browser clicks at most 10 CAPTCHA checkboxes an hour (guest/captcha-solver.cjs), so this bounds an organization\'s clicks as well. 0 = no solve_captchas creates.' },
+  'flags.browser_display_stream': { type: 'boolean', default: false, category: 'flags', description: 'A headful browser\'s display stream (browsers/rfbScope.ts, docs/internal/browser-live-view-display.md): a live link\'s screen_url, the whole window as RFB in a WebSocket for noVNC, which the dashboard and the live page show instead of CDP screencast frames (a key took 31 ms to reach the screen against 110 ms, about 32 frames a second against 13, on Dev). Off: POST /v1/browsers/:id/live-url answers screen_url null, the stream\'s path refuses every live link (verdict live-screen-off), and every view keeps the screencast. Headful browsers draw on the same display either way (Xvnc on a Unix socket in the guest). Per-org: limits.org_overrides[orgId].browserDisplayStream = true enables one org while this is off, false disables one org while it is on.' },
+  'browsers.default_platform': { type: 'string', default: 'linux', validate: validateBrowserPlatform, category: 'limits', description: 'Browsers: the operating system a new browser\'s fingerprint presents (browsers/fingerprint.ts) when its create names no fingerprint.platform and its profile is pinned to none: linux (the default), windows or mac ("macos" is read as mac). Read at each create, and shown by GET /v1/browsers/limits as default_platform. A saved profile keeps the platform of the first browser saved into it (browser_profiles.fingerprint), so changing this never moves a saved login to another machine; profiles saved before the pin existed are pinned to linux (migration 0228). An explicit fingerprint.platform on a create always wins.' },
+  'browsers.camo_wave3': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: camouflage wave 3 for every new browser (browsers/image.ts CAMO_ENV, guest/stealth.cjs ptStealth3). On: Chromium starts without --disable-popup-blocking, --disable-ipc-flooding-protection, --autoplay-policy=no-user-gesture-required, --hide-scrollbars, ThirdPartyStoragePartitioning in --disable-features and WebMCPTesting, so popups and unmuted media need a gesture as in Chrome (Playwright and Puppeteer evaluate with one); the init script keeps native error frames (CreepJS: 204 lies to 0 on Dev), answers the drawn GPU\'s WebGL limits and the drawn machine\'s heap limit, and the fingerprint draws 4 cores (8 on macOS) and GPUs that ship with such a CPU. Off (the default): every browser as before, its switches and init script byte for byte. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].camoWave3 = true turns one org on while this is off, false turns one org off.' },
+  'browsers.camo_wave4': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: camouflage wave 4 for every new browser, on top of wave 3 (a browser with it gets everything browsers.camo_wave3 gives, whatever that flag says). On: the CDP proxy takes a client library\'s own names out of what a page can read in a stack (Playwright\'s UtilityScript class, Puppeteer\'s pptr: script URLs: rebrowser\'s sourceUrlLeak and native-tampering checks name the library from them), and a Windows or macOS fingerprint\'s CompressionStream gzip header names that OS (zlib\'s OS byte 10 or 19, not the guest\'s Unix 3: fingerprint-scan.com reads it). Off (the default): every browser as wave 3 or main make it, byte for byte. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].camoWave4 = true turns one org on while this is off, false turns one org off (it then gets wave 3 only if browsers.camo_wave3 or its camoWave3 grant says so).' },
+  'flags.browser_human_like': { type: 'boolean', default: false, category: 'flags', description: 'Browsers that read like a person\'s (#4094): a create passes PT_BROWSER_HUMAN=1 and the guest\'s CDP proxy gives the page Chromium starts with the keyboard focus (Page.bringToFront once per Chromium; a page loaded in the start tab read document.hasFocus() false), gives a client\'s Input.dispatchMouseEvent with no force a mouse\'s 0.5 (pointerdown read pressure 0), and a headful Chromium starts with no fork on its display wait. Off: the guest runs as before. Per-org: limits.org_overrides[orgId].browserHumanLike = true enables one org while this is off, false disables one org while it is on. Read at create.' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
+  'flags.browser_action_speed': { type: 'boolean', default: false, category: 'flags', description: 'Browser action speed for new browsers (browsers/guest/cdp-proxy.cjs part 9, cdp-filter.cjs answerPassesAsIs; the create puts PT_BROWSER_ACTION_SPEED in the guest env). On: a client\'s Page.captureScreenshot that asks for PNG (or names no format) and names no optimizeForSpeed gets optimizeForSpeed, so Chromium encodes it with its fast zlib setting: the same pixels in a larger file, captured in about 40% less time (Dev 2026-12-05, Chromium alone in the guest: a Wikipedia viewport 251 -> 150 ms, a full page 1380 -> 857 ms). A restricted browser\'s filter passes a data-only answer (a screenshot\'s base64) on without parsing it; every other message is read as before. Nothing a page can see changes. Off (the default): every browser as before. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].browserActionSpeed = true turns one org on while this is off, false turns one org off while it is on.' },
+  'flags.captcha_solving_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Browsers: CAPTCHA solving (browsers/captcha.ts) for the orgs granted it with limits.org_overrides[org].captchaSolving = true; no org has it otherwise. Off: a create that asks for captcha answers 403 captcha_solving_not_enabled, POST /v1/browsers/:id/captcha/solve answers the same, and every agent already running is refused its solves (captcha.failed, solver_unavailable), leaving its pages alone. Needs PT_CAPTCHA_SOLVER_KEY and PT_CAPTCHA_SOLVER_URL.' },
+  'flags.browser_auto_mode_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Browsers: mode "auto" (browsers/auto.ts) for the orgs granted it with limits.org_overrides[org].browserAuto = true; no org has it otherwise, and never a browser from a saved profile (400 auto_mode_profile: a profile keeps its egress for life). An auto browser starts on its datacenter address; when a site blocks it (the guest agent\'s verdict from the page\'s status and its bot manager\'s markers) it moves to a residential exit checked from the control plane to answer from its country (the exit race; none: it stays direct), keeps hosts that load directly off the exit, puts a host blocked twice on the exit back direct (capped), goes back direct after clean loads of sites that never needed the exit, solves CAPTCHAs when the org also has captchaSolving, and remembers per host what a move cured (browser_site_routes). At most 6 changes per browser, failed ones included. Off: a create with mode "auto" answers 403 auto_mode_not_enabled, running auto browsers keep the egress they have (their agents are refused further changes), and nothing more is remembered.' },
+  'browsers.captcha_max_solves_per_browser': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves (pending and solved) one browser may ask for in its life, unless its create sets a lower captcha.max_solves. Over it: no solve, captcha.limit_reached (scope browser), the page left alone.' },
+  'browsers.captcha_max_spend_micros_per_browser': { type: 'number', default: 500000, min: 0, max: 1e10, category: 'limits', description: 'Browsers: the most µ$ of CAPTCHA solves (pending and solved, at the price asked) one browser may run up, unless its create sets a lower captcha.max_spend_usd. 500000 = $0.50.' },
+  'browsers.captcha_org_max_solves_per_day': { type: 'number', default: 10000, min: 0, max: 1e7, category: 'limits', description: 'Browsers: the most CAPTCHA solves (pending and solved) one org may ask for per UTC day, across its browsers. limits.org_overrides[org].captchaMaxSolvesPerDay sets one org\'s.' },
+  'browsers.captcha_org_max_spend_micros_per_day': { type: 'number', default: 20000000, min: 0, max: 1e12, category: 'limits', description: 'Browsers: the most µ$ of CAPTCHA solves one org may run up per UTC day (20000000 = $20). limits.org_overrides[org].captchaMaxSpendMicrosPerDay sets one org\'s.' },
+  'browsers.captcha_wait_ms': { type: 'json', default: { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 1500, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 }, validate: validateCaptchaWaits, category: 'limits', description: 'Browsers: how long the guest\'s CAPTCHA agent waits, by type, for a widget to pass by itself before it asks for a (billed) solve: the ladder\'s wait rung (docs/browsers-captcha.md). Read at each create.' },
+  'browsers.captcha_exit_move': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s automatic exit move (browsers/captcha.ts moveCaptchaExit): a managed browser that a site keeps challenging is moved to another residential exit in the same country and UTC offset. Off (the default): the ladder\'s last rung is advice only (browser.captcha_failed, captcha_repeats: start a new browser on another exit), nothing is pushed or switched. A browser created from a saved profile is never moved, on or off. Per-org: limits.org_overrides[orgId].captchaExitMove = true turns one org on while this is off, false turns one org off. Known gaps to close before turning it on anywhere: the move serves traffic through exits not yet checked for country (E1), does not change the exit of a browser with an exit-race key (E2), and a page can trigger it from iframes (E3).' },
+  'browsers.captcha_max_attempts_per_browser': { type: 'number', default: 200, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves one browser may ASK for in its life, failed ones included (pending, solved and failed). Failed solves are free to the org, so without this a page that keeps showing CAPTCHAs the solver cannot solve could drive the solver without end. Over it: no solve, browser.captcha_limit_reached (limit attempts), the page left alone.' },
+  'browsers.captcha_max_exit_moves_per_browser': { type: 'number', default: 3, min: 0, max: 100, category: 'limits', description: 'Browsers: how many times the CAPTCHA ladder may move one managed browser to another exit (browsers/captcha.ts moveCaptchaExit) when a site keeps challenging or rejecting it, a move tried counting whether or not an exit was kept. Each move keeps the country and the timezone\'s offset. Over it: browser.captcha_limit_reached (limit exit_moves) and the browser keeps its exit. 0 = never move.' },
+  'browsers.captcha_low_balance_usd': { type: 'number', default: 10, min: 0, max: 1e6, category: 'limits', description: 'Browsers: below this solver balance (USD) the CAPTCHA balance check logs an alert and the metric platinum_captcha_solver_low_balance reads 1. Checked every 10 minutes while solving is configured.' },
+  'browsers.recording_retention_days': { type: 'number', default: 7, min: 1, max: 90, category: 'limits', description: 'Browsers: how long a session recording (POST /v1/browsers {record: true}, browsers/recordings.ts) is kept after it ends, in days. The retention sweep then erases its key and deletes its chunks; DELETE /v1/browsers/:id/recordings/:rid does it earlier. A change applies to recordings that end after it.' },
+  'browsers.recording_max_fps': { type: 'number', default: 5, min: 1, max: 15, category: 'limits', description: 'Browsers: the most frames per second a session recording takes while its tab changes (guest/recorder.cjs screenshots the tab; a still one is looked at every 2 s and stored once). While the guest\'s CPU is contended it takes one a second. A tab that changes without pause for 3 s is taken at 2 a second. Measured on a 2-vCPU guest at 5: a page animating without pause cost 0.17-0.26 core more, a still page full of text 0.12-0.13; a page animating while recorded drew 54-60 frames a second against 58-60 without. Lower it to trade frames for both. Applies to browsers created after the change.' },
+  'browsers.recording_max_minutes': { type: 'number', default: 240, min: 5, max: 1440, category: 'limits', description: 'Browsers: the longest one session recording runs. At it the recording ends (end_reason "limit") and the next one starts at once. Applies to browsers created after the change.' },
+  'browsers.recording_max_org_gb': { type: 'number', default: 100, min: 1, max: 100000, category: 'limits', description: 'Browsers: the most session recordings (browsers/recordings.ts) one organization keeps stored, in GiB of sealed bytes. Past it the control plane stops reading recordings out of that org\'s browsers (they wait in the guest, which stops recording once 512 MiB wait) until recordings are deleted or expire.' },
+  'browsers.recording_max_mb': { type: 'number', default: 1024, min: 16, max: 8192, category: 'limits', description: 'Browsers: the largest one session recording grows, in MiB. At it the recording ends (end_reason "limit") and the next one starts at once. Applies to browsers created after the change.' },
+  'browsers.live_image': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: live images (browsers/liveImage.ts). On: a headless create whose launch identity is a live class\'s (the default fingerprint\'s Linux UA, en-US and en-US,en, the managed proxy\'s two switches or none; no saved profile, restricted CDP, request signing, console events, extensions or custom proxy) starts from a template whose memory image holds a running Chromium and CDP proxy, so the create resumes them instead of starting them (Dev prototype 2026-12-04, managed US, renderers and network service killed at the restore as here: first CDP 2.99 s to 1.51 s, DOMContentLoaded 4.82 s to 3.03 s). Every other create, and every create while it is off, takes the regular template as before. It takes effect only where every ready host is Intel with RDRAND (any other CPU is refused outright: BoringSSL mixes no fresh input into the browser process\'s random state there, which a live image hands every clone alike), and only from a live template no older than browsers.live_image_max_age_hours that a ready host has captured. Only the browsers service may create from a live template. Off by default everywhere. Per-org: limits.org_overrides[orgId].browserLiveImage = true turns one org on while this is off, false turns one org off. While on for any org the home region keeps one live template per class (derived from the current headless template, re-baked before it ages out) and retires the old ones.' },
+  'browsers.live_image_max_age_hours': { type: 'number', default: 24, min: 1, max: 168, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of hours, got ${j(v)}`), category: 'limits', description: 'Browsers: the oldest a live template may be and still serve creates (browsers.live_image), from its bake: a running Chromium resumed from it sees a wall clock that jumped by this much at most, and the identifiers its profile made at the bake (browsers/liveImage.ts) are shared by its clones for at most this long. The home region bakes the next one an hour before the current one reaches it. A create finding none younger takes the regular template.' },
+  'browsers.answer_at_restore': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: a POST /v1/browsers with a managed proxy whose browser was restored from the template image answers once its sandbox runs and its CDP proxy listens, as a create with no proxy already does, instead of after the exit check (browsers/service.ts; Dev 2026-12-04: the exit check is 1.2-1.5 s of the create). The CDP proxy holds every client connection until the check has passed (and Chromium answers), at most 30 s, so no client reaches a browser whose exit is unchecked. The answer then reads status "starting" and no exit_ip; GET shows running and the exit once the check is done. A dead or out-of-country exit is no longer the create\'s error: held connections are refused (the edge answers 502), the browser becomes failed with the reason in last_error, and its sandbox is deleted. Off by default. Per-org: limits.org_overrides[orgId].browserAnswerAtRestore = true turns one org on while this is off, false turns one org off.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1148,6 +1262,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // apps/api/src/compat/*. Requires the per-vendor domain env (e.g. PT_E2B_DOMAIN).
   'flags.compat_e2b_enabled':     { type: 'boolean', default: false, category: 'flags', description: 'SDK compatibility control plane. OFF = /api/e2b plus configured API/envd hosts return 404.' },
   'flags.compat_daytona_enabled': { type: 'boolean', default: false, category: 'flags', description: 'SDK compatibility control plane. OFF = /api/daytona plus root sandbox/toolbox aliases return 404.' },
+  // Cloud-browser vendors (compat/browsers): ON by default on the Dev lane only (PT_SENTRY_ENV=dev,
+  // pinned per profile by env.sh), OFF elsewhere until switched on. Each also needs Platinum
+  // Browsers on for the caller (flags.browsers_enabled), as every native call does.
+  'flags.compat_browserbase_enabled': { type: 'boolean', default: COMPAT_BROWSERS_DEFAULT, category: 'flags', description: 'Browserbase SDK compatibility: the Browserbase sessions and contexts API under /compat/browserbase/v1/ on Platinum browsers and profiles (an unmodified @browserbasehq/sdk with baseURL https://<api>/compat/browserbase). OFF = /compat/browserbase returns 404. Default: on for the Dev lane (PT_SENTRY_ENV=dev), off elsewhere.' },
+  'flags.compat_steel_enabled':       { type: 'boolean', default: COMPAT_BROWSERS_DEFAULT, category: 'flags', description: 'Steel SDK compatibility: the Steel sessions API under /compat/steel/v1/ on Platinum browsers (an unmodified steel-sdk with baseURL https://<api>/compat/steel). OFF = /compat/steel returns 404. Default: on for the Dev lane (PT_SENTRY_ENV=dev), off elsewhere.' },
+  'flags.compat_kernel_enabled':      { type: 'boolean', default: COMPAT_BROWSERS_DEFAULT, category: 'flags', description: 'Kernel SDK compatibility: the Kernel browsers and profiles API under /compat/kernel on Platinum browsers and profiles (an unmodified @onkernel/sdk with baseURL https://<api>/compat/kernel). OFF = /compat/kernel returns 404. Default: on for the Dev lane (PT_SENTRY_ENV=dev), off elsewhere.' },
+  'flags.compat_browser_use_enabled': { type: 'boolean', default: COMPAT_BROWSERS_DEFAULT, category: 'flags', description: 'Browser Use SDK compatibility: the Browser Use browsers and profiles API (v2, v3, v4) under /compat/browser-use/api on Platinum browsers and profiles (an unmodified browser-use-sdk with baseUrl https://<api>/compat/browser-use/api/v4). OFF = /compat/browser-use returns 404. Default: on for the Dev lane (PT_SENTRY_ENV=dev), off elsewhere.' },
+  'flags.compat_hyperbrowser_enabled': { type: 'boolean', default: COMPAT_BROWSERS_DEFAULT, category: 'flags', description: 'Hyperbrowser SDK compatibility: the Hyperbrowser sessions and profiles API under /compat/hyperbrowser/api on Platinum browsers and profiles (an unmodified @hyperbrowser/sdk with baseUrl https://<api>/compat/hyperbrowser). OFF = /compat/hyperbrowser returns 404. Default: on for the Dev lane (PT_SENTRY_ENV=dev), off elsewhere.' },
+  'flags.compat_anchor_enabled':      { type: 'boolean', default: COMPAT_BROWSERS_DEFAULT, category: 'flags', description: 'Anchor Browser SDK compatibility: the Anchor sessions and profiles API under /compat/anchor/v1 on Platinum browsers and profiles (an unmodified anchorbrowser SDK with base URL https://<api>/compat/anchor). OFF = /compat/anchor returns 404. Default: on for the Dev lane (PT_SENTRY_ENV=dev), off elsewhere.' },
   // Storage metering. OFF by default: turning it on starts billing every
   // sandbox's disk (disk_gb) per GiB-hour at pricing.storage_gb_hour_micros —
   // for RUNNING sandboxes (on top of cpu+ram) AND STOPPED ones (disk-only, no
@@ -1318,7 +1441,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.spawns_per_min_restricted': { type: 'number', default: 10, min: 0, max: 10000, category: 'runners', description: 'Runners: runner VMs a restricted org (free tier: never deposited) may start per minute (runners/abuse.ts spawnRoom, asked by the controller). 0 = none.' },
   'runners.spawns_per_min_global':  { type: 'number', default: 600, min: 0, max: 100000, category: 'runners', description: 'Runners: runner VMs this region may start per minute across every org (runners/abuse.ts spawnRoom).' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
-  'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache, only for runners that take one repository\'s jobs (a personal account\'s, or a repository with a sticky disk); the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
+  'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache: a runner VM gets its job\'s repository\'s mirror (the default branch alone) during that job\'s checkout, once GitHub has said which job it took and that the checkout\'s token can read the repository, never at boot or job start; the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
   'runners.runner_group': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && v.length <= 200 ? null : 'must be a runner group name of at most 200 characters, or empty'), category: 'runners', description: 'The runner group an organization\'s runner VMs register in, by name (runners/github.ts runnerGroupId). Empty (the default): GitHub\'s Default group (id 1). The name is resolved to an id per installation through GitHub\'s runner-groups list and cached for 10 minutes; a name the organization has no group of falls back to Default, with one warning per installation. A personal account\'s repository runners take no group. Set it when an organization keeps Default closed to some repositories (public ones, say) and makes a group for these runners.' },
   'runners.host_pool': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && (v === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(v)) ? null : 'must be empty or a pool name: 1-32 of [a-z0-9-], starting with a letter or digit'), category: 'runners', description: 'The dedicated host pool runner VMs ask for first (hostPools.ts), falling back to the general fleet when it has no room: the controller creates each runner sandbox with pool=<this>, pool_fallback=any. An org without a grant for the pool (limits.org_overrides[org].pools) gets the general fleet. Empty (the default) or "general": the general fleet only.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
@@ -1393,8 +1516,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // from the next settlement and never reprices what was already settled.
   'pricing.egress_gib_micros': { type: 'number', default: 40000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a sandbox sends to the internet (40000 = $0.04/GiB). Counted on the host: guest traffic to public addresses plus the egress proxy for domain-policy sandboxes. Not counted: preview/edge traffic, sandbox-to-sandbox, volumes and object storage, downloads. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'pricing.residential_proxy_gib_micros': { type: 'number', default: 8000000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB moved through the residential proxy (8000000 = $8/GiB), both directions, counted on the host at the provider socket (TLS and CONNECT overhead included, the unit the provider bills). Charged on top of pricing.egress_gib_micros. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
+  'pricing.captcha_solve_micros': { type: 'json', default: { recaptcha_v2: 800, recaptcha_v2_enterprise: 1000, recaptcha_v3: 1000, recaptcha_v3_enterprise: 3000, turnstile: 1200, cloudflare_challenge: 1200, aws_waf: 2000, geetest: 1200 }, validate: validateCaptchaPrices, category: 'billing', description: 'Browsers: µ$ per SUCCESSFUL CAPTCHA solve, by type (browsers/captcha.ts; the default is the solver\'s own list price, 1:1). A failed or timed-out solve is free. A type missing here is not solved (captcha_unsupported). The org is charged price x (1 + pricing.captcha_markup_pct / 100), stamped on the billing event (browser.captcha_solve, size_class = the type) when the solve settles.' },
+  'pricing.captcha_markup_pct': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'Browsers: the markup on pricing.captcha_solve_micros, in percent (0 = the solver\'s price passed through 1:1). Applies to solves asked from then on.' },
   'residential.keep_gb': { type: 'number', default: 2, min: 0, max: 1000, category: 'limits', description: 'GB of residential proxy traffic the provider sub-user of this deployment (IPROYAL_PROXY_USERNAME) keeps: every 5 minutes the leader moves the shortfall from the provider account pool, which the provider\'s own auto top-up refills (residentialRefill.ts). An empty sub-user fails every residential connection closed. 0 = never move traffic.' },
   'residential.monthly_cap_gb': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'The residential spend ceiling, every provider together: GB (10^9 bytes) of residential proxy traffic this deployment may move in the current UTC month, as the hosts metered it at the provider socket (residentialBudget.ts; each control-plane database counts its own sandboxes). At the cap every residential grant is refused (residential_proxy_budget_exhausted): hosts fail each residential sandbox\'s web connections closed within 5 minutes, never through the datacenter address, a new residential request answers 503, and it pages. It also stops the IPRoyal refill once the IPRoyal account has bought this many GB this month (its orders, every environment together), so that sub-user drains; an empty sub-user refuses its sessions rather than failing them over (residential.failover_past_cap). Raising it lifts the refusal within a minute. 0 = no cap.' },
+  'residential.targeting_enabled': { type: 'boolean', default: false, category: 'limits', description: 'Residential exit targeting beyond the country (state, city, asn, network "mobile" on network.residential_proxy and a managed browser proxy; residentialTargeting.ts). Off (the default): a request that asks for any of them answers 400 residential_targeting_unsupported; a country alone is unaffected. Turn it on only after every control-plane node runs a release that has it: an older node builds a grant from the country alone, so a targeted sandbox it served would leave untargeted. Before rolling back past that release, turn it off and stop the targeted sandboxes (OPS.md 6c). Sandboxes created while it was on keep their targeting when it is turned off.' },
   'residential.failover_past_cap': { type: 'boolean', default: false, category: 'limits', description: 'Off (the default): a residential provider that is out of traffic (the IPRoyal sub-user empty because its refill reached residential.monthly_cap_gb or its pool is empty) refuses its sessions (residential_provider_exhausted), and none moves to another provider, which could be pay as you go with no cap. On: such a provider is skipped like a down one and its sessions move to the next provider, each with a new exit IP. residential.monthly_cap_gb still applies to all providers together.' },
   'pricing.template_build_minute_micros': { type: 'number', default: 1800, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per build-minute'), description: 'µ$ per wall-clock minute of a template build (1800 = $0.108/hour). Billed for the final attempt when the build is ready, fails on the tenant\'s own step, or is cancelled mid-build; a build reaped past its visibility timeout bills only when its streamed log shows the tenant\'s own step failed (the host never reported, which is otherwise a platform fault). Platform faults, retried attempts, builds whose command was never claimed, and global templates are free. Applies to builds completing after the change.' },
   // PROPOSED — pending founder sign-off (docs/internal/ptxp-v2.md, open
@@ -1411,6 +1537,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // and turns this on. Snapshotted into the volume billing epochs (migration
   // 0165), so turning it on never reprices hours already settled.
   'billing.worker_storage_charge_enabled': { type: 'boolean', default: false, category: 'billing', description: 'Charge Worker storage (the bytes in each Worker folder, measured every 6 h) at billing.volume_gib_hour_micros. Off (the shipped default): measured and recorded in receipts and GET /v1/billing/events at $0, debited $0. On: charged from the moment it is set; hours already settled keep their $0 price. Turn on only after customers have been told.' },
+  'billing.browser_recording_charge_enabled': { type: 'boolean', default: false, category: 'billing', description: 'Charge browser session recordings (the sealed bytes of each recording in the region\'s bucket, browsers/recordings.ts) at billing.volume_gib_hour_micros, from the moment a chunk is stored until the recording is deleted (DELETE, or browsers.recording_retention_days). Off (the shipped default): recorded in receipts and GET /v1/billing/events at $0, debited $0. On: charged from the moment it is set; hours already settled keep their $0 price. Turn on only after customers have been told.' },
   // When each recently deleted Worker was deleted (recordWorkerDeletion). A
   // Worker storage credential is stateless (workerStorage.ts) and lives up to
   // CREDENTIAL_TTL_MAX_S, so one minted before DELETE /v1/workers/:name kept
@@ -1470,7 +1597,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else config.ts STORED_BYTES_FACTOR (4).', internal: true },
   'flags.vol_fork_grow':      { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. A fork is made at the org\'s current volMaxGiB (vol/grow.ts).', internal: true },
   'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/service.ts MAX_TAGS (100).', internal: true },
-  'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
+  'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region. Optional egress_country (ISO 3166-1 alpha-2, a country the browser fingerprint supports; any other is refused) overrides the country whose timezone a browser with no proxy takes in the region; leave it unset and it comes from the zones of the region\'s ready hosts, else their datacenter tags (fr-par FR, nl-ams NL, pl-waw PL, us-east US; regionsDefault.ts DATACENTER_COUNTRIES).' },
   'placement.warm_spare_hosts': { type: 'number', default: 0, min: 0, max: 1000, category: 'placement', description: 'Warm spares (P4, docs/internal/volume-node-share-plan.md): how many healthy hosts with nothing allocated the fleet should keep, because a new bare-metal node takes 3-45 min to join. Below it the admin capacity recommendation says consider. Advisory only: nothing is bought or provisioned. 0 = off.' },
   'placement.resume_flap_host_cap': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'A stopped box whose resume keeps being REFUSED for a guest-IP conflict is re-placed onto another host each retry. When the conflict is a stale/leaked host-agent reservation (no live neighbour actually holds the IP) relocating does not help: the reservation follows the box, and each hop tears down its process and leaks the reservation onto one more host (prod 2026-10-13: ~1,003 boxes walking all 5 hosts, 30+ hops). Once a box has (re)started across this many DISTINCT hosts in the last 10 minutes, a further relocate for a stale-IP conflict is suppressed and it is held on its source to settle. A live IP neighbour or a dead/unreachable source still relocates. Read per-call; set very high to disable the guard.' },
   'placement.unarchive_home_spill_max': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'Max in-flight (pending + in_progress) sandbox.unarchive commands a /start restore lets pile on the archived box ORIGINAL host before spilling to the scheduler, which spreads the overflow across same-CPU-family hosts that can fetch from S3. /start re-homes an archived box to its prior host for CPUID and local-snap reasons, but a burst serializes behind that host 2-wide heavyOpsGate (prod 2026-10-13: 18 unarchives piled on one host, ~9-min tail while peers were idle). Spilling trades a one-time S3 refetch on another host for parallelism. Set very high to disable (pure affinity). Only applies when the archive has an S3 key and a target host can fetch it; read per-call so it retunes live like ram_alloc_ratio.' },
@@ -1509,6 +1636,7 @@ export const K = {
   SNAPSHOT_PRICE:     'pricing.snapshot_gib_hour_micros',
   WORKER_STORAGE_PRICE: 'pricing.worker_storage_gib_micros',
   WORKER_STORAGE_CHARGE: 'billing.worker_storage_charge_enabled',
+  BROWSER_RECORDING_CHARGE: 'billing.browser_recording_charge_enabled',
   WORKER_DELETIONS: 'workers.deleted_at',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
@@ -1560,10 +1688,41 @@ export const K = {
   RUNNERS_SPAWNS_PER_MIN_RESTRICTED: 'runners.spawns_per_min_restricted',
   RUNNERS_SPAWNS_PER_MIN_GLOBAL:     'runners.spawns_per_min_global',
   RUNNERS_CACHES:                    'runners.caches',
+  BROWSER_ACTION_SPEED: 'flags.browser_action_speed',
   APPS_ENABLED:     'flags.apps_enabled',
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
+  BROWSER_EXIT_RACE: 'flags.browser_exit_race',
+  BROWSER_PROXY_SAVER: 'flags.browser_proxy_saver',
+  BROWSER_PROXY_SAVER_ADS: 'flags.browser_proxy_saver_ads',
+  CAPTCHA_SOLVING_ENABLED: 'flags.captcha_solving_enabled',
+  BROWSER_AUTO_MODE_ENABLED: 'flags.browser_auto_mode_enabled',
+  CAPTCHA_PRICES: 'pricing.captcha_solve_micros',
+  CAPTCHA_MARKUP_PCT: 'pricing.captcha_markup_pct',
+  CAPTCHA_MAX_SOLVES_PER_BROWSER: 'browsers.captcha_max_solves_per_browser',
+  CAPTCHA_MAX_SPEND_PER_BROWSER: 'browsers.captcha_max_spend_micros_per_browser',
+  CAPTCHA_ORG_MAX_SOLVES_PER_DAY: 'browsers.captcha_org_max_solves_per_day',
+  CAPTCHA_ORG_MAX_SPEND_PER_DAY: 'browsers.captcha_org_max_spend_micros_per_day',
+  CAPTCHA_WAIT_MS: 'browsers.captcha_wait_ms',
+  CAPTCHA_LOW_BALANCE_USD: 'browsers.captcha_low_balance_usd',
+  CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER: 'browsers.captcha_max_exit_moves_per_browser',
+  CAPTCHA_MAX_ATTEMPTS_PER_BROWSER: 'browsers.captcha_max_attempts_per_browser',
+  CAPTCHA_EXIT_MOVE: 'browsers.captcha_exit_move',
+  BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
+  BROWSER_HUMAN_LIKE: 'flags.browser_human_like',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
+  BROWSERS_SOLVE_CAPTCHAS_PER_HOUR: 'browsers.solve_captchas_per_hour',
+  BROWSERS_RECORDING_RETENTION_DAYS: 'browsers.recording_retention_days',
+  BROWSERS_RECORDING_MAX_FPS: 'browsers.recording_max_fps',
+  BROWSERS_RECORDING_MAX_MINUTES: 'browsers.recording_max_minutes',
+  BROWSERS_RECORDING_MAX_MB: 'browsers.recording_max_mb',
+  BROWSERS_RECORDING_MAX_ORG_GB: 'browsers.recording_max_org_gb',
+  BROWSERS_DEFAULT_PLATFORM: 'browsers.default_platform',
+  BROWSERS_LIVE_IMAGE: 'browsers.live_image',
+  BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS: 'browsers.live_image_max_age_hours',
+  BROWSERS_ANSWER_AT_RESTORE: 'browsers.answer_at_restore',
+  BROWSERS_CAMO_WAVE3: 'browsers.camo_wave3',
+  BROWSERS_CAMO_WAVE4: 'browsers.camo_wave4',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -1582,6 +1741,7 @@ export const K = {
   RESIDENTIAL_KEEP_GB: 'residential.keep_gb',
   RESIDENTIAL_MONTHLY_CAP_GB: 'residential.monthly_cap_gb',
   RESIDENTIAL_FAILOVER_PAST_CAP: 'residential.failover_past_cap',
+  RESIDENTIAL_TARGETING_ENABLED: 'residential.targeting_enabled',
   PTXP:             'flags.ptxp_enabled',
   SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
@@ -1656,6 +1816,12 @@ export const K = {
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
+  COMPAT_BROWSERBASE_ENABLED: 'flags.compat_browserbase_enabled',
+  COMPAT_STEEL_ENABLED: 'flags.compat_steel_enabled',
+  COMPAT_KERNEL_ENABLED: 'flags.compat_kernel_enabled',
+  COMPAT_BROWSER_USE_ENABLED: 'flags.compat_browser_use_enabled',
+  COMPAT_HYPERBROWSER_ENABLED: 'flags.compat_hyperbrowser_enabled',
+  COMPAT_ANCHOR_ENABLED: 'flags.compat_anchor_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   BILLING_WRITE_MODE: 'billing.write_mode',
   BILLING_RESUME_AT: 'billing.resume_at',
@@ -2395,6 +2561,36 @@ export function runnerForkPrsAllowed(orgId: string): boolean {
   } catch { return false; }
 }
 
+/**
+ * Camouflage wave 3 (browsers.camo_wave3) for one org's new browsers: its explicit camoWave3
+ * override, else the flag (default off). Read at each create; a browser keeps what it got.
+ */
+export function browserCamoWave3(orgId: string | null | undefined): boolean {
+  if (orgId) {
+    let override: unknown;
+    try { override = (cfgJson<Record<string, { camoWave3?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.camoWave3; }
+    catch { override = undefined; }
+    if (override === true) return true;
+    if (override === false) return false;
+  }
+  return cfgBool(K.BROWSERS_CAMO_WAVE3);
+}
+
+/**
+ * The camouflage wave one org's new browsers get: 4 (browsers.camo_wave4, or the org's camoWave4
+ * grant: wave 4 builds on wave 3), else 3 (browserCamoWave3), else 0 (main's). An explicit
+ * camoWave4 false only takes wave 4 away. Read at each create; a browser keeps what it got.
+ */
+export function browserCamoWave(orgId: string | null | undefined): 0 | 3 | 4 {
+  let override: unknown;
+  if (orgId) {
+    try { override = (cfgJson<Record<string, { camoWave4?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.camoWave4; }
+    catch { override = undefined; }
+  }
+  if (override === true || (override !== false && cfgBool(K.BROWSERS_CAMO_WAVE4))) return 4;
+  return browserCamoWave3(orgId) ? 3 : 0;
+}
+
 // /v1/browsers gate, the same shape as appsEnabled: the global flag first, then
 // admins always, then every org that is not switched off by its override.
 export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
@@ -2404,6 +2600,183 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * Browsers: the CAPTCHA ladder's automatic exit move for one org (browsers/captcha.ts
+ * moveCaptchaExit): the org's captchaExitMove override, else browsers.captcha_exit_move (off).
+ */
+export function captchaExitMoveEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { captchaExitMove?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.captchaExitMove; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.CAPTCHA_EXIT_MOVE);
+}
+
+/**
+ * Browsers: CAPTCHA solving for one org (browsers/captcha.ts). Off unless the org's override
+ * says captchaSolving: true, and never while flags.captcha_solving_enabled is off. Admin
+ * credentials are not an exception: solving spends money per page and is granted per org.
+ */
+export function captchaSolvingEnabled(orgId: string): boolean {
+  if (!cfgBool(K.CAPTCHA_SOLVING_ENABLED)) return false;
+  try {
+    const map = cfgJson<Record<string, { captchaSolving?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.captchaSolving === true;
+  } catch { return false; }
+}
+
+/**
+ * Browsers: mode "auto" for one org (browsers/auto.ts). Off unless the org's override says
+ * browserAuto: true, and never while flags.browser_auto_mode_enabled is off. Admin credentials are
+ * not an exception: an auto browser may move to the residential exit, which is billed per byte.
+ */
+export function browserAutoEnabled(orgId: string): boolean {
+  if (!cfgBool(K.BROWSER_AUTO_MODE_ENABLED)) return false;
+  try {
+    const map = cfgJson<Record<string, { browserAuto?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserAuto === true;
+  } catch { return false; }
+}
+
+/** One org's own daily CAPTCHA caps (limits.org_overrides[org].captchaMaxSolvesPerDay, …), else the defaults. */
+export function orgCaptchaCaps(orgId: string): { solvesPerDay: number; spendMicrosPerDay: number } {
+  let o: Record<string, unknown> | undefined;
+  try { o = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]; } catch { o = undefined; }
+  const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
+  return {
+    solvesPerDay: num(o?.captchaMaxSolvesPerDay, cfgNumber(K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY)),
+    spendMicrosPerDay: num(o?.captchaMaxSpendMicrosPerDay, cfgNumber(K.CAPTCHA_ORG_MAX_SPEND_PER_DAY)),
+  };
+}
+
+/**
+ * A headful browser's display stream (screen_url) for an org: its explicit
+ * `browserDisplayStream` override, else flags.browser_display_stream (default off).
+ */
+export function browserDisplayStreamEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserDisplayStream?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserDisplayStream; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_DISPLAY_STREAM);
+}
+
+/**
+ * Live browser images (browsers.live_image) for one org: its browserLiveImage override, else the
+ * flag. Off by default everywhere. Whether a create then uses one is browsers/liveImage.ts's
+ * (its class, its template's age, the hosts' CPU vendors). Never throws.
+ */
+export function browserLiveImageOn(orgId: string): boolean {
+  try {
+    const o = (cfgJson<Record<string, { browserLiveImage?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserLiveImage;
+    if (o === true || o === false) return o;
+  } catch { /* the flag */ }
+  return cfgBool(K.BROWSERS_LIVE_IMAGE);
+}
+
+/** Whether any org may use a live browser image: the flag, or one org's browserLiveImage = true.
+ *  The home region keeps live templates only while this holds (browsers/liveImage.ts). */
+export function browserLiveImageAnywhere(): boolean {
+  if (cfgBool(K.BROWSERS_LIVE_IMAGE)) return true;
+  try {
+    const map = cfgJson<Record<string, { browserLiveImage?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return Object.values(map).some((e) => e?.browserLiveImage === true);
+  } catch { return false; }
+}
+
+/**
+ * Browser saved logins (browsers/credentials.ts: /v1/browsers/credentials, credentials on a create,
+ * attach, detach, POST /v1/browsers/:id/login). Off unless the org is granted
+ * limits.org_overrides[orgId].credentials = true (PATCH /internal/admin/org-overrides/:orgId
+ * {"set":{"credentials":true}}); admins always. Off on any read error.
+ */
+export function credentialsEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { credentials?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.credentials === true;
+  } catch { return false; }
+}
+
+/**
+ * Browsers that read like a person's (#4094) for an org: its explicit browserHumanLike override, else
+ * flags.browser_human_like (default off). On, a create passes HUMAN_ENV (browsers/image.ts) and the
+ * guest gives the start tab's page the keyboard focus, gives a client's CDP mouse press a mouse's
+ * pressure, and starts a headful Chromium with no fork on its display wait. Off, nothing of it runs.
+ */
+export function browserHumanLikeEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserHumanLike?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserHumanLike; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_HUMAN_LIKE);
+}
+
+/**
+ * Browser profile accounts (browsers/profiles.ts): a profile carries the caller's own id for it
+ * (external_id), a create naming one the org has answers that profile, and the list finds it.
+ * Off unless limits.org_overrides[orgId].browserAccounts is true; operator (admin) keys always.
+ * Browsers themselves (browsersEnabled) are checked first by the route's gate.
+ */
+export function browserAccountsEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { browserAccounts?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserAccounts === true;
+  } catch { return false; }
+}
+
+/**
+ * The exit race of a managed-proxy browser's create (browsers/exitRace.ts): the org's explicit
+ * browserExitRace override, else flags.browser_exit_race (default off). `true` enables one org while
+ * the flag is off; `false` disables one org while it is on. Never throws: a broken map reads as the flag.
+ */
+export function browserExitRaceEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserExitRace?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserExitRace; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.BROWSER_EXIT_RACE); } catch { return false; }
+}
+
+/**
+ * The residential bytes saver for an org's browsers on a managed proxy (browsers/proxy.ts
+ * SAVER_SWITCHES): its explicit `proxySaver` override, else flags.browser_proxy_saver (default
+ * off). `true` turns it on for one org while the flag is off; `false` keeps one org off while it
+ * is on. Read at each create only: the switches ride on the create's env, so a browser keeps what
+ * it was created with across pauses and resumes.
+ */
+export function browserProxySaver(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { proxySaver?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.proxySaver; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_PROXY_SAVER);
+}
+
+/**
+ * The saver's ad and tracker sub-flag (browsers/adHosts.ts): only for an org that has the saver
+ * (browserProxySaver), then its explicit `proxySaverAds` override, else
+ * flags.browser_proxy_saver_ads (default off). Read at each create.
+ */
+export function browserProxySaverAds(orgId: string | null | undefined): boolean {
+  if (!orgId || !browserProxySaver(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { proxySaverAds?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.proxySaverAds; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_PROXY_SAVER_ADS);
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */
@@ -2426,6 +2799,45 @@ export function browserIdleTimeoutDefault(orgId: string): number {
     else if (ok(fromTier)) minutes = fromTier;
   } catch { /* the global default */ }
   return Math.min(minutes, BROWSER_IDLE_TIMEOUT_MAX);
+}
+
+/**
+ * Browser action speed (flags.browser_action_speed, default off) for one org's new browsers: the
+ * org's explicit browserActionSpeed override, else the flag. `true` turns one org on while the flag
+ * is off; `false` turns one org off while it is on. Read at each create; a browser keeps what it got.
+ * Never throws: a broken map reads as the flag, a broken flag as off.
+ */
+export function browserActionSpeedEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserActionSpeed?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserActionSpeed; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.BROWSER_ACTION_SPEED); } catch { return false; }
+}
+
+/**
+ * Browsers: the platform a new browser's fingerprint presents when neither its create nor its
+ * profile names one (browsers.default_platform): 'linux', 'windows' or 'mac' ("macos" reads as
+ * mac). Anything else (a row written around the validator) is linux, the guest's own OS. Never throws.
+ */
+export function browserDefaultPlatform(): 'linux' | 'windows' | 'mac' {
+  let v: string;
+  try { v = cfgString(K.BROWSERS_DEFAULT_PLATFORM); } catch { return 'linux'; }
+  if (v === 'macos') return 'mac';
+  return v === 'windows' || v === 'mac' ? v : 'linux';
+}
+
+/**
+ * Restored managed-proxy creates answered before their exit check (browsers.answer_at_restore)
+ * for one org: its browserAnswerAtRestore override, else the flag. Off by default. Never throws.
+ */
+export function browserAnswerAtRestoreOn(orgId: string): boolean {
+  try {
+    const o = (cfgJson<Record<string, { browserAnswerAtRestore?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserAnswerAtRestore;
+    if (typeof o === 'boolean') return o;
+  } catch { /* the flag */ }
+  try { return cfgBool(K.BROWSERS_ANSWER_AT_RESTORE); } catch { return false; }
 }
 
 /** Platinum Runners is switched on for this deployment (runners.enabled). Off: /v1/runners 404s and nothing new runs. */
@@ -2457,6 +2869,29 @@ export function inferenceEnabled(orgId: string): boolean {
 export function namedInferenceAllowed(orgId: string): boolean {
   try { return (cfgJson<Record<string, { inference?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inference !== false; }
   catch { return true; }
+}
+
+/** The flag browserAgentCompatEnabled reads (REGISTRY 'flags.browser_agent_compat'). */
+const BROWSER_AGENT_COMPAT = 'flags.browser_agent_compat';
+// browserAgentCompat turns agent-client compatibility on or off for one org's new browsers: a boolean and nothing
+// else, and patchable from the Admin UI (the org-overrides PATCH).
+ORG_BOOL_FIELDS.add('browserAgentCompat');
+ORG_OVERRIDE_PATCH_FIELDS.add('browserAgentCompat');
+
+/**
+ * Agent-client compatibility (input focus, upload paths, a restored create's wait for Chromium) for one
+ * org's new browsers (browsers/image.ts AGENT_COMPAT_ENV, guest/cdp-proxy.cjs
+ * AGENT_COMPAT, browsers/service.ts): its explicit browserAgentCompat override, else flags.browser_agent_compat (default
+ * off). `true` enables one org while the flag is off; `false` disables one org while it is on.
+ * Read at each create; a browser keeps what it got. Never throws: a broken map reads as the flag.
+ */
+export function browserAgentCompatEnabled(orgId: string | null | undefined): boolean {
+  let override: unknown;
+  try { override = orgId ? (cfgJson<Record<string, { browserAgentCompat?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserAgentCompat : undefined; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(BROWSER_AGENT_COMPAT); } catch { return false; }
 }
 
 /**
@@ -3534,6 +3969,26 @@ function refuseFreeformCutover(key: string, updatedBy: string): void {
 /** Only a caller that identifies itself this way may move the boundary. */
 export const CUTOVER_ACTOR_PREFIX = 'cutover:';
 
+/** placement.regions: a region's egress_country, when it names one, must be a country the browser
+ *  fingerprint knows (browsers/fingerprint.ts SUPPORTED_COUNTRIES). Anything else would quietly
+ *  give its browsers the US default, so the write is refused instead. The rest of the map is not
+ *  judged here. Checked on WRITE only (setConfig), never at load: a stored value that later stops
+ *  being supported must not throw the whole region map back to its default for every placement,
+ *  and the read side (regions.ts egressCountryForRegion) already ignores a value it cannot use. */
+export function validatePlacementRegions(v: unknown): string | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  for (const [region, def] of Object.entries(v as Record<string, unknown>)) {
+    if (!def || typeof def !== 'object') continue;
+    const cc = (def as Record<string, unknown>).egress_country;
+    if (cc === undefined || cc === null) continue;
+    if (typeof cc !== 'string' || !SUPPORTED_COUNTRIES.includes(cc.trim().toUpperCase())) {
+      return `${region}.egress_country: ${JSON.stringify(cc)} is not a country the browser fingerprint supports `
+        + '(ISO 3166-1 alpha-2, such as NL; the United Kingdom is GB)';
+    }
+  }
+  return null;
+}
+
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
@@ -3544,6 +3999,10 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
       const unlimited = unlimitedPoolWriteError(`tiers[${JSON.stringify(name)}]`, bundle);
       if (unlimited) throw new Error(`invalid value for ${key}: ${unlimited}`);
     }
+  }
+  if (key === K.REGIONS) {
+    const egress = validatePlacementRegions(value);
+    if (egress) throw new Error(`invalid value for ${key}: ${egress}`);
   }
   if (key === K.BILLING_MODE) {
     const r = await setBillingMode(value as BillingMode, updatedBy);

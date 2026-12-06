@@ -33,7 +33,13 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
     const p = pending.replace(/…$/, '');
     if (p === 'pausing' || p === 'resuming' || p === 'deleting') return p;
   }
-  if (!b || !b.status) return 'loading';
+  // Not read yet: the view connects while the browser is read (BrowserView.tsx), and a live link that
+  // shows a page is a running browser's.
+  if (!b || !b.status) return live.state === 'live' ? 'live' : live.state === 'empty' ? 'empty' : 'loading';
+  // A socket that shows the page outranks a read that says the browser is not up yet or did not answer
+  // (liveWanted): one slow probe of Chromium in the guest reads `unresponsive` (Dev, 12-05).
+  // A status this view does not know is never shown as live.
+  if ((b.status === 'unresponsive' || b.status === 'starting' || b.status === 'resuming') && (live.state === 'live' || live.state === 'empty')) return live.state;
   switch (b.status) {
     case 'starting': case 'resuming': case 'pausing': case 'unresponsive': case 'paused': case 'failed':
       return b.status;
@@ -47,6 +53,28 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
       return 'starting';
   }
 }
+
+/**
+ * What the live view does with its socket for a browser read with this status (use-live.ts `active`):
+ *   true    connect: running
+ *   false   close it: Chromium is gone (paused, deleted, failed, stopped) or going (pausing)
+ *   'keep'  neither: not read yet, or any other read (unresponsive, starting, resuming, one this view does not know) opens no
+ *           socket and closes none. A read is one look: a single slow probe of Chromium inside the guest reads
+ *           `unresponsive`, and that closed a working socket (Dev, 12-05: closed 26.9 s, open again 29.2 s, "+"
+ *           disabled between). A socket that does not work closes by itself, and the view reconnects.
+ */
+export function liveWanted(status: string | null | undefined): boolean | 'keep' {
+  // Not read yet: nothing opens. A live link's socket resumes a paused browser (and bills it): the socket
+  // waits for a read that says running, while the link itself is minted beside that read (live-prime.ts).
+  if (status === 'running') return true;
+  if (!status) return 'keep';
+  return ['paused', 'pausing', 'deleted', 'failed', 'stopped'].includes(status) ? false : 'keep';
+}
+
+/** A read said Chromium did not answer, while the live socket still shows the page: a hint, not a stop. */
+export const slowHint = (status: string | null | undefined, liveState: string): string =>
+  status === 'unresponsive' && (liveState === 'live' || liveState === 'empty')
+    ? 'Chromium was slow to answer a status check; the live view is still connected.' : '';
 
 /** The phases in which the page is on screen and can take a person's input. */
 export const isInteractive = (p: Phase) => p === 'live';
@@ -261,12 +289,75 @@ export function hiddenText(h: NonNullable<Hidden>): { title: string; body: strin
 
 // ── connection ─────────────────────────────────────────────────────────────
 
-/** How long to wait before reconnect attempt `n` (0-based): 1 s, 2 s, 4 s, 8 s, then every 10 s. */
+/** How long to wait before reconnect attempt `n` (0-based): at once (a drop is most often one socket, a
+ *  control plane's deploy say), then 1 s, 2 s, 4 s, 8 s, then every 10 s. */
 export function reconnectDelay(n: number): number {
-  return Math.min(10_000, 1000 * 2 ** Math.max(0, Math.min(n, 4)));
+  if (n <= 0) return 0;
+  return Math.min(10_000, 1000 * 2 ** Math.min(n - 1, 4));
 }
 
+// ── what is wrong with the picture ─────────────────────────────────────────
+
+export type ScreenNote = { kind: 'crashed' | 'taking' | 'stalled' | 'background'; title: string; sub: string; status: string } | null;
+
+/** How long after a person takes control their waiting input reads as the handoff opening it, not as a page that
+ *  does not respond: the handoff holds it until every control plane holds the agent (apps/api live.ts
+ *  HANDOFF_SETTLE_MS, 8.5 s at most from the write, plus a process's own 5 s of slack). Dev, 12-05: 5.0 s. */
+export const TAKING_MS = 15_000;
+
+/**
+ * What the live page's picture needs said, or null when it is simply the page (live-session.ts Screen and
+ * InputState). Only while live: every other phase has its own card.
+ *   crashed     the tab's page crashed (or draws nothing): reload it
+ *   taking      the person's input waits for their handoff to open it: until `settlingUntil` (this page's clock,
+ *               TAKING_MS from taking control), the agent's connections are held first, on every control plane.
+ *               `inputAt` (the handoff's input_at, the API's clock) gives the time left when it is ahead
+ *   stalled     the page has not taken input for live-session.ts STALL_MS: a script that does not end
+ *   background  the tab is behind another in Chromium's window, which draws only its front tab: the
+ *               picture is a still from `stillAt`, taken again when the tab moves
+ */
+export function screenNote(o: { phase: Phase; screen: string; input: string; settlingUntil: number | null; inputAt?: number | null; stillAt: number | null; now: number }): ScreenNote {
+  if (o.phase !== 'live') return null;
+  if (o.screen === 'crashed') return { kind: 'crashed', title: 'This tab crashed', sub: 'Its page stopped and draws nothing. Reload it to start it again.', status: 'Crashed' };
+  if (o.input !== 'ok' && o.settlingUntil !== null && o.now < o.settlingUntil) {
+    const left = o.inputAt ? Math.ceil((o.inputAt - o.now) / 1000) : 0;
+    const when = left > 0 ? `within ${left} s` : 'in a moment';
+    return { kind: 'taking', title: 'Taking control…', sub: `The agent's input is held first, so you never act at once. Yours goes through ${when}.`, status: 'Taking control' };
+  }
+  if (o.input === 'stalled') return { kind: 'stalled', title: 'The page is not responding', sub: 'It has not taken your input for a few seconds: a script on it may be busy.', status: 'Not responding' };
+  if (o.screen === 'background') {
+    const age = o.stillAt === null ? '' : o.now - o.stillAt < 5000 ? ' taken just now' : ` taken ${uptime(o.stillAt, o.now)} ago`;
+    return { kind: 'background', title: 'Background tab', sub: `Chromium draws only the front tab of its window: this picture is a still${age}, and a new one is taken when the tab moves.`, status: 'Live · background tab' };
+  }
+  return null;
+}
+
+/** Whether "+" and the address bar take a press: while the page is up, and while the view (re)connects to a
+ *  running browser (the action waits for the session: use-live.ts, live-session.ts actionQueue). */
+export const canQueue = (p: Phase) => p === 'live' || p === 'empty' || p === 'connecting' || p === 'lost';
+
 // ── facts ──────────────────────────────────────────────────────────────────
+
+/**
+ * The run limit's row (max_duration_minutes): `expires_at` is when a running browser is paused (or deleted, with
+ * on_expire "delete"), whatever it is doing; a paused browser has none (docs/browsers-manage.md). Ahead, it is
+ * said as what comes: "Pauses at 01:07" / "Deletes at 01:07", never "Paused at" (12-05: a running browser read
+ * "Paused at 01:07 AM"). Past it and still running, the pause is under way (it comes within a minute); the past
+ * tense only once it happened (the read says paused or deleted). The day is named when it is not today.
+ */
+export function expiryFact(b: { expires_at?: string | null; on_expire?: string | null; status?: string | null }, now = Date.now(),
+  time: (d: Date) => string = (d) => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  day: (d: Date) => string = (d) => d.toLocaleDateString([], { month: 'short', day: 'numeric' })): { label: string; value: string; title: string } | null {
+  if (!b.expires_at) return null;
+  const at = new Date(b.expires_at);
+  if (!Number.isFinite(at.getTime())) return null;
+  const del = b.on_expire === 'delete';
+  const when = (at.toDateString() === new Date(now).toDateString() ? '' : day(at) + ', ') + time(at);
+  const title = `Its run limit (max_duration_minutes): it is ${del ? 'deleted' : 'paused'} at ${when}, whatever it is doing. Resuming starts the clock again.`;
+  if (at.getTime() > now) return { label: del ? 'Deletes at' : 'Pauses at', value: when, title };
+  if (b.status === (del ? 'deleted' : 'paused')) return { label: del ? 'Deleted at' : 'Paused at', value: when, title };
+  return { label: del ? 'Deleting' : 'Pausing', value: `now (its limit was ${when})`, title };
+}
 
 /** "45 s", "12 m", "3 h 5 m", "2 d 4 h" since `from`. */
 export function uptime(from: string | number | null | undefined, now = Date.now()): string {
@@ -314,7 +405,7 @@ export function timeLeft(until: string | null | undefined, now = Date.now()): st
 // ── the view's address in the dashboard ────────────────────────────────────
 
 const VIEW_PARAM = 'browser';
-const BROWSER_ID = /^brw_[0-9A-Za-z]{10,40}$/;
+export const BROWSER_ID = /^brw_[0-9A-Za-z]{10,40}$/;
 
 /** `/dashboard?browser=<id>#browsers` opens the full-size view of that browser: a link to it can be
  *  bookmarked or shared within the org, and Back closes it. Anything that is not a browser id is no view. */

@@ -47,6 +47,10 @@ set -euo pipefail
 # guest runs; 0009 is the incremental-snapshot draft #2206, not on main):
 # 0001-0008 + 0010 build sha256
 # d50411522d116731b6d7d0a707868d2f2a38a84db6f3532298de6dc2b2824db7.
+# patches/0012 (2026-12-03, write a restore's wake-up pages to a file the host
+# asks for, so a template restore can record its list; 0011 is the demand-fault
+# block-read draft #2407, not on main): 0001-0008 + 0010 + 0012 build sha256
+# 2df2a7370e33b1d4f29d8a0b3c1af2896885a3ebaf027aa32092ac5a81272248.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"

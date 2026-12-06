@@ -2,9 +2,10 @@
 // commands a view and a control link may send, what an agent loses while a person has control,
 // and that a token's scope cannot be changed by whoever holds it.
 
-import { expect, test } from 'bun:test';
+import { expect, setSystemTime, test } from 'bun:test';
 import {
-  driveTarget, filter, gateCommand, gateEvent, handoffRefuses, parseMessage, screencastFrame, sessionShows, POLICIES, CONTROL_METHODS, DRIVE_METHODS, RELAY_ANSWERS, VIEW_METHODS,
+  CARRY_MS, METHOD_MAX, SESSION_ID_MAX, UNIQUE_CONTEXT_ID_MAX, driveTarget, filter, gateCommand, gateEvent, handoffRefuses, newGateState, parseMessage, screencastFrame, sessionShows, thrownAnswer,
+  POLICIES, CONTROL_METHODS, DRIVE_METHODS, RELAY_ANSWERS, VIEW_METHODS,
   type FilterState,
 } from './liveScope';
 import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './live';
@@ -170,7 +171,7 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   const { readFileSync } = require('node:fs') as typeof import('node:fs');
   const { join } = require('node:path') as typeof import('node:path');
   const web = join(import.meta.dir, '../../../web/app');
-  const src = ['dashboard/live-session.ts', 'dashboard/BrowsersTab.tsx', 'dashboard/BrowserView.tsx', 'dashboard/browser-parts.tsx', 'live/live-page.tsx']
+  const src = ['dashboard/live-session.ts', 'dashboard/BrowsersTab.tsx', 'dashboard/BrowserView.tsx', 'dashboard/browser-parts.tsx', 'dashboard/live-prime.ts', 'live/live-page.tsx']
     .map((f) => readFileSync(join(web, f), 'utf8')).join('\n');
   // Commands only: what goes through send(), cmd() or call(), not the events the viewer reads.
   const sent = new Set([...src.matchAll(/\b(?:send|cmd)\(\s*'([A-Z][A-Za-z]+\.[A-Za-z]+)'/g)].map((m) => m[1]!));
@@ -181,14 +182,21 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   // viewer holds a drive link (browser-parts.tsx), whose scope takes every one of them, so they work
   // while its person holds a handoff. A view or control link refuses opening, closing or moving a page,
   // so a holder of a shared link cannot navigate. Nothing stands in for the drive link (#4016: Prod's
-  // dashboard on a control link could not open a tab or go to an address). The live page calls none.
+  // dashboard on a control link could not open a tab or go to an address). The live page calls none
+  // but navigate, from its address bar, shown on a drive link only (a link limited to origins is
+  // refused anything else there, by the relay and the guest: liveOrigins.test.ts).
   const owner = [...(src.match(/export const OWNER_METHODS = \[([^\]]+)\]/)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1]!);
   expect(owner).toEqual(['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload', 'Target.closeTarget', 'Page.stopLoading']);
   for (const m of owner) expect(DRIVE_METHODS).toContain(m);
-  expect(src).toContain("/live-url`, { mode: 'drive', ttl_seconds: 900 }");
+  // One drive link body (live-prime.ts DRIVE_LINK), for the mint and for the reads the page starts as it loads.
+  expect(src).toContain("export const DRIVE_LINK = { mode: 'drive', ttl_seconds: 900 } as const;");
+  expect(src).toContain("/live-url`, DRIVE_LINK, { quiet: true }");
+  expect(src).toContain("/live-url`, { method: 'POST', body: DRIVE_LINK }");
   expect(src).not.toContain("mode: 'control'");
   const livePage = readFileSync(join(web, 'live/live-page.tsx'), 'utf8');
-  for (const call of ['.openTab(', '.navigate(', '.history(', '.reload(', '.closeTab(', '.stop(']) expect(livePage).not.toContain(call);
+  for (const call of ['.openTab(', '.history(', '.reload(', '.closeTab(', '.stop(']) expect(livePage).not.toContain(call);
+  expect(livePage.match(/\.navigate\(/g)).toHaveLength(1);
+  expect(livePage).toMatch(/\{drive \? \(\s*<form className="lv-go"[^]*?live\.navigate\(address\)/);
   for (const m of ['Target.createTarget', 'Page.navigate', 'Page.navigateToHistoryEntry', 'Target.closeTarget', 'Page.stopLoading']) {
     expect(CONTROL_METHODS).not.toContain(m);
     expect(VIEW_METHODS).not.toContain(m);
@@ -242,6 +250,100 @@ test('handoff: a message JSON.parse cannot read is refused, never forwarded; wha
   // forwarded as JSON.stringify of what was judged, one key each.
   const v = gateCommand('{ "id" : 1, "method" : "Runtime.evaluate", "params" : { "expression" : "\\u0031", "expression": "2" } }', { id: 'h', block: 'input' });
   expect(v).toEqual({ forward: '{"id":1,"method":"Runtime.evaluate","params":{"expression":"2"}}' });
+});
+
+/** What the agent reads from a gated message: the CDP error, the exception its script threw, or null when forwarded. */
+const told = (v: { forward: string } | { reply: string }) => {
+  if ('forward' in v) return null;
+  const r = JSON.parse(v.reply);
+  return r.error ? { error: r.error.message } : { thrown: r.result.exceptionDetails.text, description: r.result.exceptionDetails.exception.description };
+};
+
+test('handoff: the agent\'s refused script is answered as the script throwing the refusal, so Playwright reports it as it is', () => {
+  const gate = { id: 'hnd_X', block: 'all' as const };
+  const why = (method: string) => `${method} is refused: a person has control of this browser (handoff hnd_X); retry once it ends`;
+  for (const method of ['Runtime.evaluate', 'Runtime.callFunctionOn']) {
+    const v = gateCommand(JSON.stringify({ id: 7, method, params: { expression: 'document.title', functionDeclaration: '() => 1' }, sessionId: 'S' }), gate);
+    // Chromium's shape for a script that threw: the error as the result and in exceptionDetails, no object id.
+    const exception = { type: 'object', subtype: 'error', className: 'Error', description: `Error: ${why(method)}` };
+    expect(JSON.parse((v as { reply: string }).reply)).toEqual({
+      id: 7, sessionId: 'S', result: { result: exception, exceptionDetails: { exceptionId: 1, text: why(method), lineNumber: 0, columnNumber: 0, exception } },
+    });
+  }
+  // Every other refusal stays a CDP error.
+  for (const method of ['Page.navigate', 'DOM.getDocument', 'Input.insertText', 'Runtime.getProperties']) {
+    expect(told(gateCommand(JSON.stringify({ id: 1, method, params: {} }), gate))).toEqual({ error: why(method) });
+  }
+  // Under block "input" the agent's script runs: it is forwarded.
+  expect(told(gateCommand(JSON.stringify({ id: 1, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' } }), { id: 'hnd_X', block: 'input' }))).toBe(null);
+  expect(thrownAnswer(3, undefined, 'm')).not.toContain('sessionId');
+});
+
+test('handoff block "input": a refused action carries to its session\'s next handle lookup (Runtime.callFunctionOn), once, soon, in the same handoff', () => {
+  const gate = { id: 'hnd_I', block: 'input' as const };
+  const st = newGateState();
+  const send = (m: object, g = gate) => told(gateCommand(JSON.stringify(m), g, st));
+  const click = 'Input.dispatchMouseEvent is refused: a person has control of this browser (handoff hnd_I); retry once it ends';
+  const lookup = (id: number, sessionId?: string) => ({ id, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' }, ...(sessionId ? { sessionId } : {}) });
+  try {
+    expect(send({ id: 1, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 1, y: 1 }, sessionId: 'S' })).toEqual({ error: click });
+    // Reads go on, and the refusal waits: a Runtime.evaluate, and a call that returns a value (as
+    // Playwright's cleanup of the attempt, the stop of its hit-target interceptor, does).
+    expect(send({ id: 2, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' })).toBe(null);
+    expect(send({ id: 3, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '(h) => h.stop()', objectId: 'o', returnByValue: true }, sessionId: 'S' })).toBe(null);
+    // A lookup on another session (another tab) is that tab's own: it goes on, and the refusal waits.
+    expect(send(lookup(4, 'T'))).toBe(null);
+    // The lookup a locator action's next attempt starts with, on the refused action's session, ends it; once.
+    expect(send(lookup(5, 'S'))).toEqual({ thrown: click, description: `Error: ${click}` });
+    expect(send(lookup(6, 'S'))).toBe(null);
+    // A file input carries too (no session: the browser's own); a refused navigation (Playwright does not retry page.goto) does not.
+    expect(send({ id: 7, method: 'DOM.setFileInputFiles', params: { files: [], nodeId: 1 } })).toHaveProperty('error');
+    expect(send({ id: 8, method: 'Runtime.callFunctionOn', params: { returnByValue: false } })).toHaveProperty('thrown');
+    expect(send({ id: 9, method: 'Page.navigate', params: { url: 'https://a.example/' }, sessionId: 'S' })).toHaveProperty('error');
+    expect(send(lookup(10, 'S'))).toBe(null);
+    // Not later than CARRY_MS: a lookup after that is not the action's retry.
+    send({ id: 11, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S' });
+    setSystemTime(new Date(Date.now() + CARRY_MS + 100));
+    expect(send(lookup(12, 'S'))).toBe(null);
+    setSystemTime();
+    // A later handoff does not inherit an earlier one's refusal.
+    send({ id: 13, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S' });
+    expect(send(lookup(14, 'S'), { id: 'hnd_J', block: 'input' })).toBe(null);
+    expect(st.refusedAction.size).toBe(0);
+    // Bounded: one entry per session, at most 64 sessions; none for a method or session id longer than Chromium's.
+    for (let i = 0; i < 100; i++) send({ id: 100 + i, method: 'Input.insertText', params: { text: 'x' }, sessionId: `S${i}` });
+    expect(st.refusedAction.size).toBe(64);
+    st.refusedAction.clear();
+    expect(send({ id: 200, method: `Input.${'x'.repeat(METHOD_MAX)}`, params: {}, sessionId: 'S' })).toHaveProperty('error');
+    expect(send({ id: 201, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S'.repeat(SESSION_ID_MAX + 1) })).toHaveProperty('error');
+    expect(st.refusedAction.size).toBe(0);
+    // Judged alone (no connection state), a read is a read.
+    gateCommand(JSON.stringify({ id: 15, method: 'Input.insertText', params: { text: 'x' } }), gate);
+    expect(told(gateCommand(JSON.stringify(lookup(16)), gate))).toBe(null);
+  } finally {
+    setSystemTime();
+  }
+});
+
+test('handoff block "all": a refused Runtime.evaluate names the execution context it named, for the relay to announce again', () => {
+  const gate = { id: 'hnd_C', block: 'all' as const };
+  const context = (m: object) => {
+    const v = gateCommand(JSON.stringify(m), gate);
+    expect(JSON.parse((v as { reply: string }).reply).result.exceptionDetails.text).toContain('is refused: a person has control of this browser (handoff hnd_C)');
+    return (v as { context?: object }).context;
+  };
+  expect(context({ id: 1, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 5 }, sessionId: 'S' })).toEqual({ sessionId: 'S', contextId: 5 });
+  expect(context({ id: 2, method: 'Runtime.evaluate', params: { expression: 'setUp()', uniqueContextId: '-77.12' } })).toEqual({ uniqueContextId: '-77.12' });
+  // None: no context named (the session's default), a callFunctionOn on an object, or no number.
+  expect(context({ id: 3, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' })).toBeUndefined();
+  expect(context({ id: 4, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o', executionContextId: 9 }, sessionId: 'S' })).toBeUndefined();
+  // A callFunctionOn with no object names its context (Puppeteer sets one up so).
+  expect(context({ id: 6, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', executionContextId: 9 }, sessionId: 'S' })).toEqual({ sessionId: 'S', contextId: 9 });
+  // Nothing longer than Chromium's own ids: a session id over SESSION_ID_MAX, a unique context id over UNIQUE_CONTEXT_ID_MAX.
+  expect(context({ id: 7, method: 'Runtime.evaluate', params: { expression: '1', contextId: 5 }, sessionId: 'S'.repeat(SESSION_ID_MAX + 1) })).toBeUndefined();
+  expect(context({ id: 8, method: 'Runtime.evaluate', params: { expression: '1', uniqueContextId: 'u'.repeat(UNIQUE_CONTEXT_ID_MAX + 1) } })).toBeUndefined();
+  expect(context({ id: 9, method: 'Runtime.evaluate', params: { expression: '1', uniqueContextId: 'u'.repeat(UNIQUE_CONTEXT_ID_MAX) }, sessionId: 'S'.repeat(SESSION_ID_MAX) })).toEqual({ sessionId: 'S'.repeat(SESSION_ID_MAX), uniqueContextId: 'u'.repeat(UNIQUE_CONTEXT_ID_MAX) });
+  expect(context({ id: 5, method: 'Runtime.evaluate', params: { expression: '1', contextId: '5' }, sessionId: 'S' })).toBeUndefined();
 });
 
 test('handoff block "all": the releases it keeps carry no overrides', () => {
@@ -546,4 +648,71 @@ test('drive: a new tab takes only url, newWindow and background', () => {
   const no = (params: object) => expect(refused(send('drive', { id: 1, method: 'Target.createTarget', params }))).toBe(true);
   ok({ url: 'https://a.example/' }); ok({ url: 'about:blank', newWindow: true }); ok({ url: 'about:blank', background: true });
   for (const extra of [{ hidden: true }, { forTab: true }, { enableBeginFrameControl: true }, { browserContextId: 'C' }, { width: 1, height: 1 }]) no({ url: 'about:blank', ...extra });
+});
+
+// ── a control link's keys reach the page, never the browser's shortcuts ─────
+
+const keyEv = (key: string, code: string, vk: number, modifiers = 0, type = 'rawKeyDown') =>
+  ({ method: 'Input.dispatchKeyEvent', params: { type, key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers }, sessionId: 'S' });
+const CTRL = 2, ALT = 1, META = 4, SHIFT = 8;
+
+test('control keys: Ctrl+T, Ctrl+W, Ctrl+N, Ctrl+L, Ctrl+=, Ctrl+Shift+Q, F-keys, Alt and Meta are refused', () => {
+  const shortcuts = [
+    keyEv('t', 'KeyT', 84, CTRL), keyEv('w', 'KeyW', 87, CTRL), keyEv('n', 'KeyN', 78, CTRL), keyEv('l', 'KeyL', 76, CTRL),
+    keyEv('=', 'Equal', 187, CTRL), keyEv('-', 'Minus', 189, CTRL), keyEv('0', 'Digit0', 48, CTRL), keyEv('Q', 'KeyQ', 81, CTRL | SHIFT),
+    keyEv('Tab', 'Tab', 9, CTRL), keyEv('PageDown', 'PageDown', 34, CTRL), keyEv('Delete', 'Delete', 46, CTRL | SHIFT),
+    keyEv('C', 'KeyC', 67, CTRL | SHIFT), keyEv('I', 'KeyI', 73, CTRL | SHIFT),
+    keyEv('F5', 'F5', 116), keyEv('F6', 'F6', 117), keyEv('F11', 'F11', 122), keyEv('F12', 'F12', 123),
+    keyEv('d', 'KeyD', 68, ALT), keyEv('ArrowLeft', 'ArrowLeft', 37, ALT), keyEv('F4', 'F4', 115, ALT), keyEv('t', 'KeyT', 84, META),
+    keyEv('BrowserBack', 'BrowserBack', 166), keyEv('BrowserRefresh', 'BrowserRefresh', 168), keyEv('ContextMenu', 'ContextMenu', 93),
+    keyEv('Alt', 'AltLeft', 18), keyEv('Meta', 'MetaLeft', 91),
+    // Every name is judged: a T by its code or key under an allowed virtual key code is still a T.
+    keyEv('t', 'KeyA', 65, CTRL), keyEv('a', 'KeyT', 65, CTRL), keyEv('a', 'KeyA', 84, CTRL),
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', key: 't', modifiers: CTRL }, sessionId: 'S' },
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', code: 'KeyT', modifiers: CTRL }, sessionId: 'S' },
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', windowsVirtualKeyCode: 84, modifiers: CTRL }, sessionId: 'S' },
+    // No name at all with Ctrl held, or a name this does not know: refused, not guessed.
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', modifiers: CTRL }, sessionId: 'S' },
+    keyEv('Unidentified', 'IntlBackslash', 226, CTRL), keyEv('t', 'KeyT', 84, -1), keyEv('t', 'KeyT', 84, 2.5),
+  ];
+  for (const m of shortcuts) expect([m.params, refused(send('control', { id: 1, ...m }))]).toEqual([m.params, true]);
+  // The wheel with Ctrl held zooms: refused; without it, it scrolls.
+  expect(refused(send('control', { id: 2, method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 5, y: 5, deltaX: 0, deltaY: -100, modifiers: CTRL }, sessionId: 'S' }))).toBe(true);
+  expect(send('control', { id: 3, method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 5, y: 5, deltaX: 0, deltaY: 100 }, sessionId: 'S' }).forward).toBeDefined();
+});
+
+test('control keys: typing, Enter, Tab, Escape, the arrows, and Ctrl with A C V X Y Z F and the editing keys go on', () => {
+  const editing = [
+    keyEv('a', 'KeyA', 65), { ...keyEv('a', 'KeyA', 65, 0, 'keyDown'), params: { ...keyEv('a', 'KeyA', 65).params, type: 'keyDown', text: 'a' } },
+    keyEv('A', 'KeyA', 65, SHIFT), keyEv('Enter', 'Enter', 13), keyEv('Tab', 'Tab', 9), keyEv('Tab', 'Tab', 9, SHIFT), keyEv('Escape', 'Escape', 27),
+    keyEv('ArrowLeft', 'ArrowLeft', 37), keyEv('PageDown', 'PageDown', 34), keyEv('Backspace', 'Backspace', 8), keyEv('@', 'Digit2', 50, SHIFT),
+    ...['a', 'c', 'v', 'x', 'y', 'z', 'f'].map((c) => keyEv(c, `Key${c.toUpperCase()}`, c.toUpperCase().charCodeAt(0), CTRL)),
+    keyEv('Control', 'ControlLeft', 17, CTRL), keyEv('Shift', 'ShiftLeft', 16, CTRL | SHIFT),
+    keyEv('Backspace', 'Backspace', 8, CTRL), keyEv('Delete', 'Delete', 46, CTRL), keyEv('ArrowRight', 'ArrowRight', 39, CTRL | SHIFT),
+    keyEv('Home', 'Home', 36, CTRL), keyEv('End', 'End', 35, CTRL | SHIFT),
+    keyEv('Z', 'KeyZ', 90, CTRL | SHIFT), keyEv('V', 'KeyV', 86, CTRL | SHIFT),
+    { ...keyEv('a', 'KeyA', 65, CTRL), params: { ...keyEv('a', 'KeyA', 65, CTRL).params, commands: ['selectAll'] } },
+    { ...keyEv('a', 'KeyA', 65, CTRL, 'keyUp') },
+  ];
+  for (const m of editing) expect([m.params, send('control', { id: 1, ...m }).forward !== undefined]).toEqual([m.params, true]);
+});
+
+test('control keys without Ctrl: only keys a person types with; New (235), Close (236), Shift+Escape and the rest are refused', () => {
+  const raw = (vk: number, modifiers = 0) => ({ method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', windowsVirtualKeyCode: vk, modifiers }, sessionId: 'S' });
+  // The review's scan on Chromium 131: 235 opened a tab, 236 closed one (the last: Chromium quit),
+  // Shift+Escape opened the Task Manager. Any key off the list is refused, so the next one too.
+  const refusedKeys = [raw(235), raw(236), raw(235, SHIFT), raw(236, SHIFT), keyEv('Escape', 'Escape', 27, SHIFT), raw(27, SHIFT),
+    raw(1), raw(3), raw(19), raw(41), raw(42), raw(43), raw(44), raw(47), raw(91), raw(93), raw(95), raw(116), raw(145), raw(166),
+    raw(173), raw(179), raw(183), raw(224), raw(225), raw(227), raw(230), raw(246), raw(250), raw(254), raw(255),
+    keyEv('New', 'Unidentified', 235), keyEv('Unidentified', '', 0), keyEv('F5', 'F5', 0), keyEv('x', 'Lang1', 0)];
+  for (const m of refusedKeys) expect([m.params, refused(send('control', { id: 1, ...m }))]).toEqual([m.params, true]);
+  // What a person types: letters, digits, punctuation, Space, Enter, Tab, Escape, editing, the numpad, locks, an accent, an IME.
+  const typing = [keyEv('a', 'KeyA', 65), keyEv('Z', 'KeyZ', 90, SHIFT), keyEv('7', 'Digit7', 55), keyEv('@', 'Digit2', 50, SHIFT),
+    keyEv(';', 'Semicolon', 186), keyEv('/', 'Slash', 191), keyEv('[', 'BracketLeft', 219), keyEv('\'', 'Quote', 222),
+    keyEv('<', 'IntlBackslash', 226, SHIFT), keyEv(' ', 'Space', 32), keyEv('Enter', 'NumpadEnter', 13), keyEv('Escape', 'Escape', 27),
+    keyEv('Insert', 'Insert', 45, SHIFT), keyEv('Delete', 'Delete', 46, SHIFT), keyEv('PageUp', 'PageUp', 33), keyEv('5', 'Numpad5', 101),
+    keyEv('+', 'NumpadAdd', 107), keyEv('Clear', 'Numpad5', 12), keyEv('CapsLock', 'CapsLock', 20), keyEv('NumLock', 'NumLock', 144),
+    keyEv('Dead', 'Quote', 222), keyEv('Process', 'KeyA', 229), keyEv('é', 'KeyE', 69), keyEv('ü', 'BracketLeft', 186),
+    { method: 'Input.dispatchKeyEvent', params: { type: 'char', text: 'ß' }, sessionId: 'S' }];
+  for (const m of typing) expect([m.params, send('control', { id: 2, ...m }).forward !== undefined]).toEqual([m.params, true]);
 });

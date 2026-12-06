@@ -6,6 +6,7 @@ import { chmodSync, readFileSync, rmSync } from 'node:fs';
 import { ControlPlaneBindings, StaticBindings, hs256Verifier, jwksVerifier, type BindingResolver, type TokenVerifier, type VmBinding } from './auth.ts';
 import { createRunnerCache } from './server.ts';
 import { ControlPlaneGitCredentials, GitMirrors } from './gitmirror.ts';
+import { GitHubCheckoutVerifier } from './checkout.ts';
 import { ActionArchives, DEFAULT_SEEDS } from './actions.ts';
 import { DEFAULT_RELEASE_REPOS, ReleaseAssets } from './releases.ts';
 import { LintCache } from './eslint.ts';
@@ -141,6 +142,8 @@ const rc = createRunnerCache({
   } : undefined,
   git, actions, releases, eslint,
   gitMaxWaitMs: num('PT_RUNNER_CACHE_GIT_MAX_WAIT_S', 10) * 1000,
+  // A mirror only for a checkout whose token GitHub says can read the repository.
+  gitCheckout: new GitHubCheckoutVerifier({ upstream: opt('PT_RUNNER_CACHE_GIT_UPSTREAM') }),
   urlKey: env('PT_RUNNER_CACHE_URL_KEY'),
   verifier,
   bindings,

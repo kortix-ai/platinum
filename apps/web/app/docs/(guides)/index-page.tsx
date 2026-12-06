@@ -35,6 +35,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
       { href: '/docs/sandboxes', title: 'Create & manage', desc: 'Create, stop, resume, resize, archive, and delete.' },
       { href: '/docs/snapshots', title: 'Snapshots & forks', desc: 'Snapshot, restore, clone, fork, and back up a sandbox.' },
       { href: '/docs/networking', title: 'Ports & preview URLs', desc: 'Expose ports with signed preview URLs; control egress.' },
+      { href: '/docs/secrets', title: 'Secrets', desc: 'Credentials a sandbox can spend but never holds.' },
       { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
     ],
   },
@@ -66,7 +67,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
   {
     label: 'Account',
     items: [
-      { href: '/docs/secrets', title: 'Secrets', desc: 'Credentials a sandbox can spend but never holds.' },
       { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
       { href: '/docs/audit', title: 'Audit log', desc: 'Who did what in your organization, and when.' },
       { href: '/docs/billing', title: 'Billing', desc: 'Credits, metering, and spend limits.' },
@@ -76,6 +76,8 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
   {
     label: 'Migrate',
     items: [
+      { href: '/docs/sdk/browserbase-steel', title: 'From Browserbase / Steel', desc: 'Run their browser SDKs on Platinum browsers: change the base URL.' },
+      { href: '/docs/sdk/browser-vendors', title: 'From other browser SDKs', desc: 'Run the Kernel, Browser Use, Hyperbrowser or Anchor SDK on Platinum browsers: change the base URL.' },
       { href: '/docs/sdk/daytona', title: 'From Daytona', desc: 'Run the Daytona SDK against Platinum, unchanged.' },
       { href: '/docs/migrate-from-e2b', title: 'From E2B', desc: 'Map E2B calls and templates to Platinum.' },
       { href: '/docs/migrate-from-modal', title: 'From Modal', desc: 'Map Modal sandbox calls and images to Platinum.' },

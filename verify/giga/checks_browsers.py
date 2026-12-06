@@ -2,7 +2,8 @@
 
 One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
 URL, be refused without the token, time a heavy page's load and a screenshot from inside the
-guest, pause, fail to wake it without the token, resume, rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
+guest, pause (closing a CDP connection held open), fail to wake it without the token, resume (the
+URL from before the pause works again), rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
 asserts the off contract instead: the routes answer 404 exactly like a route that does not exist.
 
 A second creates a browser, kills its Chromium inside it and waits for it to come back
@@ -13,6 +14,7 @@ credential, browsers_on() switches them on for these checks.
 """
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -25,6 +27,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
+from checks_deep_network import _expose
 from core import Fail, Skip, check, clock
 
 
@@ -246,8 +249,21 @@ def _lifecycle(ctx):
         ctx.metric("cdp_checked", edge)
         _page_speed(ctx, sid)
 
-        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
-        _want(code, b, "paused", "pause")
+        # A pause closes every open CDP connection at once (docs/browsers-manage.md, Pause and resume a browser). It
+        # used to leave the socket open, every command timing out, for 65-120 s. The URL stays valid.
+        held = _Cdp(url) if edge else None
+        try:
+            if held and held.call("Browser.getVersion") is None:
+                raise Fail("a CDP connection opened for the pause did not answer before it")
+            code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+            _want(code, b, "paused", "pause")
+            if held:
+                held.call("Browser.getVersion", timeout=10)
+                if not held.closed:
+                    raise Fail("a CDP connection open before the pause is still open after it")
+        finally:
+            if held:
+                held.close()
         if edge:
             with contextlib.suppress(Fail):
                 _refused(_without_token(url))
@@ -258,9 +274,12 @@ def _lifecycle(ctx):
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=240)
         _want(code, b, "running", "resume")
         ctx.time("browser_resume", (clock() - t0) * 1000)
-        url = b.get("cdp_url") or ""
+        before_pause, url = url, b.get("cdp_url") or ""
         if not url:
             raise Fail("resume returned no cdp_url")
+        # The pause took nothing from the URL a client already held: it reaches the browser again.
+        if edge and "Chrome" not in _cdp_version(before_pause):
+            raise Fail("the CDP URL from before the pause does not reach the resumed browser")
 
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"rotate": True, "ttl_seconds": 300})
         fresh = isinstance(b, dict) and b.get("cdp_url") or ""
@@ -574,6 +593,63 @@ def _survive(ctx):
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+@check("browsers.resume_twice", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_resume_twice(ctx):
+    """A browser comes back from every pause, not only the first, with what it wrote kept.
+
+    A restored browser's pause keeps only its disk (the guest is torn down with / mounted), so each
+    resume is a cold boot of it. On Dev 2026-12-03 every one died on its SECOND resume, 15 of 15
+    (failed-start, "guest not ready post-resume (disk-only boot)"): the host wrote the boot env into
+    a disk whose journal still had to be replayed, and the kernel's replay at mount undid it. The
+    first cold boot's session writes nothing after boot, as an agent that only reads a page does: the
+    boot's own transaction is then still the journal's to replay, and any later write moves the
+    journal's start past it and hides the bug (the same sequence with one `echo > file` passed, 2 of 2).
+    So the disk write that proves a pause keeps data comes in the second session.
+
+    Only a disk-only pause leads to that cold boot. With flags.fork_stop_keeps_memory on (default
+    off), a browser's pause keeps its memory and the resume restores it (browsers.pause_keeps_tabs),
+    so a first or second pause that saved memory is a Skip: that run never booted the kept disk."""
+    with browsers_on(ctx), failure_metric(ctx):
+        bid, sid, _ = _create_running(ctx)
+        try:
+            for n in (1, 2, 3):
+                code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+                if code != 200 or (b or {}).get("status") != "paused":
+                    raise Fail(f"pause {n} -> {code}: {str(b)[:160]}")
+                if n <= 2:
+                    _, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+                    if (row or {}).get("memory_saved") is True:
+                        raise Skip(f"pause {n} kept the browser's memory (flags.fork_stop_keeps_memory is on), so "
+                                   f"resume {n} restores it instead of cold-booting the kept disk: the journal replay "
+                                   "this check is for is not reached")
+                t0 = clock()
+                code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=180)
+                ctx.time(f"browser_resume_{n}", (clock() - t0) * 1000)
+                if code != 200 or (b or {}).get("status") != "running":
+                    _, row, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+                    raise Fail(f"resume {n} -> {code} {str((b or {}).get('code') or b)[:100]}; "
+                               f"the browser reads {(row or {}).get('status')} {str((row or {}).get('last_error') or '')[:120]}")
+                code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300})
+                url = isinstance(c, dict) and c.get("cdp_url") or ""
+                if code != 200 or not url:
+                    raise Fail(f"cdp-url after resume {n} -> {code}: {str(c)[:160]}")
+                if _resolves(url) and "Chrome" not in _cdp_version(url):
+                    raise Fail(f"CDP does not answer after resume {n}")
+                if n == 2:
+                    # Written on a cold-booted disk and NOT synced: the pause must keep it.
+                    ctx.exec(sid, "echo kept > /var/tmp/giga-resume-mark")  # a failed write fails here, as itself
+                if n == 3:
+                    kept, _, _ = ctx.exec(sid, "cat /var/tmp/giga-resume-mark 2>&1", check_rc=False)
+                    if "kept" not in kept:
+                        raise Fail(f"after resume 3 the disk lost what was written before pause 3: {kept[:120]!r}")
+            ctx.metric("resumes", 3)
+        except Fail:
+            _record_browser_log(ctx, sid)
+            raise
+        finally:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
 
 
 # In the guest: open tabs once, stamp a JS global in each, then (with "check") report which of
@@ -1196,6 +1272,22 @@ def _create_running(ctx, extra=None):
     return made["id"], sid, made.get("cdp_url") or ""
 
 
+def _public_site(ctx, sid, port, wait_s=30):
+    """The https origin (no trailing slash) of a site the check serves in a browser's guest on `port`,
+    reached the way any site on the web is: the sandbox's public preview URL, through the edge. A
+    restricted browser's Chromium may not open a connection to its guest's own loopback or addresses
+    (restrictedNetScript in apps/api/src/browsers/image.ts), so a check's site is never a name mapped
+    to 127.0.0.1. Returns once a request from the guest through that URL gets the site's 200."""
+    url = _expose(ctx, sid, port, public=True)["url"].split("?", 1)[0].rstrip("/")
+    out, _, _ = ctx.exec(sid, f"end=$(($(date +%s) + {wait_s})); while :; do"
+                              f" c=$(curl -s -o /dev/null -m 5 -w '%{{http_code}}' '{url}/');"
+                              " [ \"$c\" = 200 ] || [ $(date +%s) -ge $end ] && break; sleep 0.5; done; echo \"$c\"",
+                         timeout_ms=(wait_s + 15) * 1000, check_rc=False)
+    if out.split()[-1:] != ["200"]:
+        raise Fail(f"the guest's site on {port} did not answer 200 through its public preview {url} in {wait_s} s: {out.strip()[-80:]!r}")
+    return url
+
+
 def _one_pid(ctx, sid, which, wait_s=30):
     """The one process of that kind; a server that just restarted gets wait_s to settle on one."""
     end = clock() + wait_s
@@ -1390,3 +1482,262 @@ def _large_screenshot(ctx):
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# ── files: a page's downloads, and files put in for a page to upload ─────────
+
+FILES_PORT = 18126
+FILES_BYTES = 300_000
+UPLOAD_DIR = "/var/lib/pt-browser-files/uploads"
+
+# The form page's read(): the chosen file's name, size and bytes (base64), for the check to hash. Not
+# crypto.subtle: a page that is not a secure context (a site over plain http) has no crypto.subtle
+# (a digest there threw, the promise never settled, and Runtime.evaluate's awaitPromise never answered).
+# Whatever goes wrong answers {"error": ...}: a pending promise would only read as a timeout.
+_FILES_FORM_READ = (
+    'window.read = () => new Promise((res) => { const f = document.getElementById("f").files[0]; if (!f) return res(null);'
+    ' f.arrayBuffer().then((b) => { const u = new Uint8Array(b); let s = "";'
+    ' for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));'
+    ' res(JSON.stringify({ name: f.name, size: f.size, base64: btoa(s) })); })'
+    '.catch((e) => res(JSON.stringify({ error: String(e) }))); });'
+)
+_FILES_FORM_PAGE = f"<input type=file id=f><script>{_FILES_FORM_READ}</script>"
+
+# Runs in the guest as root, detached: a site with a download (deterministic bytes from a seed, as
+# _files_bytes makes them) and a form with a file input whose page reads the chosen file (_FILES_FORM_READ).
+_FILES_SERVER = r"""
+const http = require('http');
+const [seed, name] = [Number(process.argv[2]), process.argv[3]];
+const body = Buffer.alloc(%d); for (let i = 0; i < body.length; i++) body[i] = (i * 31 + seed) & 255;
+http.createServer((q, r) => {
+  if (q.url === '/file') { r.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="' + name + '"' }); return r.end(body); }
+  if (q.url === '/again') { r.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="again.crdownload"' }); return r.end('again'); }
+  if (q.url === '/form') { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(%s); }
+  r.writeHead(200, { 'content-type': 'text/html' }); r.end('<a id=d href=/file>get</a><a id=a href=/again>again</a>');
+}).listen(%d, '0.0.0.0', () => require('fs').writeFileSync('/tmp/giga-files.ready', ''));
+setTimeout(() => process.exit(0), 600000);
+""" % (FILES_BYTES, json.dumps(_FILES_FORM_PAGE), FILES_PORT)
+
+
+def _files_page_read(value):
+    """What the form page's read() answered (a Runtime.evaluate value), as {name, size, sha256}; or
+    the page's own answer (None, {"error": ...}) when it read no file."""
+    seen = json.loads(value or "null")
+    if not isinstance(seen, dict) or not isinstance(seen.get("base64"), str):
+        return seen
+    return {"name": seen.get("name"), "size": seen.get("size"), "sha256": hashlib.sha256(base64.b64decode(seen["base64"])).hexdigest()}
+
+
+def _files_bytes(seed):
+    return bytes((i * 31 + seed) & 255 for i in range(FILES_BYTES))
+
+
+def _files_restricted(ctx):
+    """A restricted browser, its sandbox adopted at once. A 503 while the current template builds
+    is waited out (restricted CDP needs the current image)."""
+    end = time.monotonic() + TEMPLATE_READY_S
+    while True:
+        try:
+            return _create_running(ctx, {"cdp_access": "restricted"})
+        except Skip:
+            if time.monotonic() > end:
+                raise
+            time.sleep(15)
+
+
+@check("browsers.files", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_files(ctx):
+    """A browser's files, as an agent with only a restricted CDP URL and its owner with the API see them:
+    a page's download (the agent sets nothing up) is listed with its sha256 and read back byte for byte,
+    and is still there after a pause and a resume; a file the owner uploads is set on a page's file
+    input over that CDP URL and the page reads the same bytes, while any other path in a file input
+    is refused; a client that set a download behavior and left sends no later download outside the
+    API's folder; names that try to leave the directory are refused; both files can be deleted."""
+    with browsers_on(ctx), failure_metric(ctx):
+        _files(ctx)
+
+
+def _files(ctx):
+    bid, sid, cdp_url = _files_restricted(ctx)
+    c = None
+    try:
+        tag, seed = os.urandom(4).hex(), int.from_bytes(os.urandom(1), "big")
+        name, want = f"giga-{tag} report.bin", _files_bytes(seed)
+        script = base64.b64encode(_FILES_SERVER.encode()).decode()
+        # setsid: the server outlives the exec session that starts it. A restricted browser's Chromium
+        # cannot reach its guest's own loopback, so the site is reached on its public preview URL.
+        out, _, _ = ctx.exec(sid, f"rm -f /tmp/giga-files.ready && echo {script} | base64 -d > /tmp/giga-files.js"
+                             f" && (setsid node /tmp/giga-files.js {seed} '{name}' </dev/null >/tmp/giga-files.out 2>&1 &)"
+                             " && i=0; until [ -f /tmp/giga-files.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done;"
+                             " [ -f /tmp/giga-files.ready ] && echo up || (echo down; tail -c 400 /tmp/giga-files.out)",
+                             timeout_ms=30000, check_rc=False)
+        if "up" not in str(out).split():
+            raise Fail(f"the guest's site is not listening on {FILES_PORT}: {str(out)[:300]}")
+        site = _public_site(ctx, sid, FILES_PORT)
+
+        # The agent: a page on the site, a click on its download link. It sets no download behavior.
+        c = _Cdp(cdp_url)
+        target = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+        s = (c.call("Target.attachToTarget", {"targetId": target.get("targetId"), "flatten": True}) or {}).get("sessionId")
+        if not s:
+            raise Fail("no page session through the restricted CDP URL")
+        c.call("Runtime.enable", session=s)
+        c.call("Page.navigate", {"url": f"{site}/"}, session=s)
+        time.sleep(1.5)
+        t0 = clock()
+        c.call("Runtime.evaluate", {"expression": "document.getElementById('d').click()"}, session=s)
+        listed = None
+        while clock() - t0 < 30:
+            code, l, _ = ctx.req("GET", f"/v1/browsers/{bid}/downloads")
+            if code != 200 or not isinstance(l, dict):
+                raise Fail(f"GET downloads -> {code}: {str(l)[:200]}")
+            listed = next((f for f in l.get("downloads", []) if f.get("name") == name), None)
+            if listed:
+                break
+            time.sleep(0.5)
+        if not listed:
+            raise Fail(f"the page's download was not listed within 30 s: {[f.get('name') for f in l.get('downloads', [])]}")
+        ctx.time("download_listed_after_click", (clock() - t0) * 1000)
+        sha = hashlib.sha256(want).hexdigest()
+        if (listed.get("size"), listed.get("sha256"), listed.get("mime")) != (FILES_BYTES, sha, "application/octet-stream"):
+            raise Fail(f"the listing says {listed}, want size {FILES_BYTES}, sha256 {sha[:12]}…, application/octet-stream")
+        path = f"/v1/browsers/{bid}/downloads/{urllib.parse.quote(name, safe='')}"
+        code, got, ms = ctx.req("GET", path, raw=True, timeout=120)
+        ctx.time("download_read", ms)
+        if code != 200 or got != want:
+            raise Fail(f"GET {path} -> {code}, {len(got) if isinstance(got, bytes) else got!r} bytes, not the {FILES_BYTES} the site sent")
+
+        # The owner puts a file in; the agent sets it on the page's file input; the page reads it.
+        up_bytes = (f"giga {tag} upload\n" * 4000).encode()
+        code, up, ms = ctx.req("POST", f"/v1/browsers/{bid}/uploads?name=giga-{tag}.txt", data=up_bytes,
+                               headers={"Content-Type": "application/octet-stream"}, timeout=120)
+        ctx.time("upload", ms)
+        if code != 201 or not isinstance(up, dict) or up.get("path") != f"{UPLOAD_DIR}/giga-{tag}.txt" \
+                or up.get("sha256") != hashlib.sha256(up_bytes).hexdigest():
+            raise Fail(f"POST uploads -> {code}: {str(up)[:200]}")
+        c.call("Page.navigate", {"url": f"{site}/form"}, session=s)
+        time.sleep(1.5)
+        root = ((c.call("DOM.getDocument", {"depth": 0}, session=s) or {}).get("root") or {}).get("nodeId")
+        node = (c.call("DOM.querySelector", {"nodeId": root, "selector": "#f"}, session=s) or {}).get("nodeId")
+        if not node:
+            raise Fail("no file input on the form page")
+        tried = {p: c.call("DOM.setFileInputFiles", {"nodeId": node, "files": [p]}, session=s, error=True)
+                 for p in ("/var/lib/platinum-browser/profile/Default/Cookies", f"/var/lib/platinum-browser/downloads/{name}",
+                           f"{UPLOAD_DIR}/../../platinum-browser/profile/Default/Cookies")}
+        let_in = [p for p, a in tried.items() if not (isinstance(a, dict) and 'cdp_access "restricted"' in str((a.get("error") or {}).get("message", "")))]
+        ctx.metric("file_input_other_paths_refused", f"{len(tried) - len(let_in)}/{len(tried)}")
+        if let_in:
+            raise Fail(f"a restricted client set a file input to {let_in}")
+        set_up = c.call("DOM.setFileInputFiles", {"nodeId": node, "files": [up["path"]]}, session=s, error=True)
+        if set_up != {}:
+            raise Fail(f"DOM.setFileInputFiles with the uploaded file's path -> {set_up}")
+        read = c.call("Runtime.evaluate", {"expression": "window.read()", "awaitPromise": True, "returnByValue": True}, session=s) or {}
+        seen = _files_page_read((read.get("result") or {}).get("value"))
+        if seen != {"name": f"giga-{tag}.txt", "size": len(up_bytes), "sha256": hashlib.sha256(up_bytes).hexdigest()}:
+            raise Fail(f"the page read {str(seen)[:200]} from its file input")
+        ctx.metric("page_read_upload", True)
+        c.close()
+        c = None
+
+        # A client that sets a download behavior and leaves (Playwright's connectOverCDP does): Chromium puts
+        # the default context back to its own behavior, and a later download must still be the API's, under a
+        # name it lists (the site asks for one ending in .crdownload), with nothing in Chromium's own folder.
+        other = _Cdp(cdp_url)
+        other.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": "/tmp/giga-pw", "eventsEnabled": True})
+        other.close()
+        time.sleep(3)
+        c = _Cdp(cdp_url)
+        target = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+        s = (c.call("Target.attachToTarget", {"targetId": target.get("targetId"), "flatten": True}) or {}).get("sessionId")
+        c.call("Runtime.enable", session=s)
+        c.call("Page.navigate", {"url": f"{site}/"}, session=s)
+        time.sleep(1.5)
+        c.call("Runtime.evaluate", {"expression": "document.getElementById('a').click()"}, session=s)
+        t0, names = clock(), []
+        while clock() - t0 < 30 and "again.download" not in names:
+            time.sleep(0.5)
+            names = [f.get("name") for f in (ctx.req("GET", f"/v1/browsers/{bid}/downloads")[1] or {}).get("downloads", [])]
+        if "again.download" not in names:
+            raise Fail(f"after a client set a download behavior and left, a page's download was not listed as again.download: {names}")
+        out, _, _ = ctx.exec(sid, "ls -A /var/lib/platinum-browser/Downloads 2>/dev/null | wc -l", check_rc=False)
+        if out.strip() not in ("", "0"):
+            raise Fail(f"{out.strip()} file(s) in Chromium's own download folder, which the API neither lists nor deletes")
+        ctx.metric("kept_after_client_reset", True)
+        c.close()
+        c = None
+        ctx.req("DELETE", f"/v1/browsers/{bid}/downloads/again.download")
+
+        # Names that try to leave the directory.
+        bad = {f"/v1/browsers/{bid}/downloads/..%2F..%2Fetc%2Fpasswd": "GET", f"/v1/browsers/{bid}/downloads/.bashrc": "GET",
+               f"/v1/browsers/{bid}/uploads?name=..%2Fprofile%2Fx": "POST"}
+        answers = {p: ctx.req(m, p, data=b"x" if m == "POST" else None, headers={"Content-Type": "application/octet-stream"})[0] for p, m in bad.items()}
+        if any(v != 400 for v in answers.values()):
+            raise Fail(f"a name that leaves the directory was not refused with 400: {answers}")
+
+        # A pause keeps them: refused while paused, there again after the resume.
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=120)
+        _want(code, b, "paused", "pause")
+        code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}/downloads")
+        if code != 409 or (b or {}).get("code") != "browser_not_running":
+            raise Fail(f"GET downloads of a paused browser -> {code}: {str(b)[:160]}")
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=240)
+        _want(code, b, "running", "resume")
+        code, got, _ = ctx.req("GET", path, raw=True, timeout=120)
+        if code != 200 or got != want:
+            raise Fail(f"after a pause and a resume GET {path} -> {code}, not the same bytes")
+        code, l, _ = ctx.req("GET", f"/v1/browsers/{bid}/uploads")
+        if code != 200 or f"giga-{tag}.txt" not in [f.get("name") for f in (l or {}).get("uploads", [])]:
+            raise Fail(f"after a pause and a resume the upload is not listed: {code} {str(l)[:160]}")
+        ctx.metric("kept_through_pause", True)
+
+        for p in (path, f"/v1/browsers/{bid}/uploads/giga-{tag}.txt"):
+            code, b, _ = ctx.req("DELETE", p)
+            if code != 200 or (b or {}).get("deleted") is not True:
+                raise Fail(f"DELETE {p} -> {code}: {str(b)[:160]}")
+        code, got, _ = ctx.req("GET", path, raw=True)
+        if code != 404:
+            raise Fail(f"a deleted download still reads ({code})")
+    except Fail:
+        _record_browser_log(ctx, sid)
+        raise
+    finally:
+        if c:
+            c.close()
+        code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    if code != 200:
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# An id no browser has: the routes below answer for it without a browser host.
+FILES_NOBODY = "brw_01KX0000000000000000000000"
+
+
+@check("browsers.files_contract", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_files_contract(ctx):
+    """The files routes' request contract, without making a browser (browsers.files makes one): a name that
+    leaves the directory, is hidden or is a partial download is refused with 400 bad_name on every route
+    before the browser is looked up, an upload with no name with 400 bad_request, and an unknown browser's
+    downloads and uploads answer the route's own 404, not the router's "no such route"."""
+    nobody = f"/v1/browsers/{FILES_NOBODY}"
+    octets = {"Content-Type": "application/octet-stream"}
+    want = {
+        "download name leaving the directory": ("GET", f"{nobody}/downloads/..%2F..%2Fetc%2Fpasswd", None, 400, "bad_name"),
+        "hidden download name": ("GET", f"{nobody}/downloads/.bashrc", None, 400, "bad_name"),
+        "delete a partial download": ("DELETE", f"{nobody}/downloads/report.crdownload", None, 400, "bad_name"),
+        "delete a hidden upload": ("DELETE", f"{nobody}/uploads/.env", None, 400, "bad_name"),
+        "upload name leaving the directory": ("POST", f"{nobody}/uploads?name=..%2Fprofile%2Fx", b"x", 400, "bad_name"),
+        "upload with no name": ("POST", f"{nobody}/uploads", b"x", 400, "bad_request"),
+        "downloads of an unknown browser": ("GET", f"{nobody}/downloads", None, 404, "not_found"),
+        "uploads of an unknown browser": ("GET", f"{nobody}/uploads", None, 404, "not_found"),
+        "upload into an unknown browser": ("POST", f"{nobody}/uploads?name=giga.txt", b"x", 404, "not_found"),
+    }
+    # It starts no browser, so it does not wait for a browser template.
+    with browsers_on(ctx, template=False), failure_metric(ctx):
+        got = {}
+        for name, (method, path, data, status, code) in want.items():
+            st, b, _ = ctx.req(method, path, data=data, headers=octets if data is not None else None, retry_503=False)
+            got[name] = st
+            b = b if isinstance(b, dict) else {}
+            if st != status or b.get("code") != code or b.get("error") == "no such route":
+                raise Fail(f"{name}: {method} {path} -> {st}: {str(b)[:160]} (want {status} {code}, the route's own answer)")
+        ctx.metric("contract", got)
