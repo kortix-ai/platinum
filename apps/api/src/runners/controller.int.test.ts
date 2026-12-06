@@ -764,8 +764,9 @@ dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config
     const [vm] = await vms();
     const lines = String(stdin.get(vm.sandbox_id)).split('\n');
     expect(lines[0]).toBe(`jit-for-${vm.runner_name}`);
+    // No CI_DOCKER_MIRROR: the VM's host has no guest input report offering the mirror's port (caches.int.test.ts).
     expect(lines.slice(1).filter(Boolean).sort()).toEqual([
-      'CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_ESLINT_CACHE=safe', 'CI_GIT_MIRROR=1', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1',
+      'CI_ACTION_CACHE=1', 'CI_ESLINT_CACHE=safe', 'CI_GIT_MIRROR=1', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1',
     ]);
 
     // acme/web (12) is neither listed for git nor for ESLint.
@@ -773,7 +774,7 @@ dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config
     await pass();
     const web = (await vms()).find((r: any) => r.repo === 'acme/web')!;
     expect(String(stdin.get(web.sandbox_id)).split('\n').slice(1).filter(Boolean).sort())
-      .toEqual(['CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1']);
+      .toEqual(['CI_ACTION_CACHE=1', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1']);
 
     // An organization's repositories share runners: no mirror at boot, the job's repository's at job start.
     await seedRepos('Organization');
