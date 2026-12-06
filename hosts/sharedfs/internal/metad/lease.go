@@ -853,9 +853,35 @@ func (v *Volume) batch(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	for i := range r.Ops {
 		bytes += len(r.Ops[i].Data) + 200 + len(r.Ops[i].Name) + len(r.Ops[i].Name2)
 	}
-	g := &gbatch{cid: cid, ep: ep, r: r, opKey: v.k.op(cid, ep, r.ID), bytes: bytes, done: make(chan struct{})}
-	v.submitBatch(g)
-	return g.res, g.attempts
+	var cs *ChunkStore
+	if len(r.Needs) > 0 {
+		var err error
+		if cs, err = v.chunks(); err != nil {
+			return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EIO, Detail: err.Error()}}, 0
+		}
+		cs.needWaits.Add(1)
+		if !needsWaitTxn(v.srv.kv) && !cs.needsStored(r.Needs, needsWait) {
+			return needsFailed(), 0
+		}
+	}
+	attempts := 0
+	for try := 0; ; try++ {
+		g := &gbatch{cid: cid, ep: ep, r: r, opKey: v.k.op(cid, ep, r.ID), bytes: bytes, done: make(chan struct{}), cs: cs}
+		if !needsWaitTxn(v.srv.kv) {
+			g.cs = nil // stored already (above)
+		}
+		v.submitBatch(g)
+		attempts += g.attempts
+		if g.res != needsResp {
+			return g.res, attempts
+		}
+		// its chunks were not there when its transaction was ready to
+		// commit: wait outside any transaction, then run it again
+		cs.needSlow.Add(1)
+		if try > 0 || !cs.needsStored(r.Needs, needsWait) {
+			return needsFailed(), attempts
+		}
+	}
 }
 
 // prefetch reads every key the batch's ops will read, in a few rounds, and

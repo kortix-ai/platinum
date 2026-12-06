@@ -166,20 +166,29 @@ type lease struct {
 	committed   uint64 // ops with seq ≤ this are committed in metad
 	inflight    []wire2.Req
 	inflightSeq []uint64
-	base        int                  // ops removed from the queue front so far
-	pend        map[uint64][]int     // ino → absolute queue positions of its pending ops
-	created     map[uint64]bool      // ino created in the pending queue
-	unsafe      map[uint64]bool      // ino has ops with side effects on others (no cancel)
-	waitUp      map[int]chan error   // absolute queue position → background chunk upload
-	held        map[uint64]time.Time // created file not closed yet → hold deadline (atomic create)
-	firstPub    map[uint64]int       // created ino → absolute queue position of its first publish
-	blockedOn   uint64               // the held create a timed flush stopped at
-	force       uint64               // ops with seq ≤ force are sent regardless of holds
-	kick        chan struct{}
-	done        chan struct{}
-	lastStamp   string
+	base        int                // ops removed from the queue front so far
+	pend        map[uint64][]int   // ino → absolute queue positions of its pending ops
+	created     map[uint64]bool    // ino created in the pending queue
+	unsafe      map[uint64]bool    // ino has ops with side effects on others (no cancel)
+	waitUp      map[int]chan error // absolute queue position → background chunk upload
+	waitNeeds   map[int][]string   // of those, the chunks an upload PUTs (all of them, without asking first)
+	// the uploads the batch in flight has not waited for (its Needs name
+	// their chunks; fmu): any answer but success waits for them (sendBatch)
+	upsOpen   []chan error
+	needs     []string             // the Needs of the batch in flight (fmu)
+	held      map[uint64]time.Time // created file not closed yet → hold deadline (atomic create)
+	firstPub  map[uint64]int       // created ino → absolute queue position of its first publish
+	blockedOn uint64               // the held create a timed flush stopped at
+	force     uint64               // ops with seq ≤ force are sent regardless of holds
+	kick      chan struct{}
+	done      chan struct{}
+	lastStamp string
 
 	fmu sync.Mutex // one batch in flight per lease, in order
+
+	// dlEnded: the locks served under it went to metad or were lost; none
+	// is served under it again (c.dlocks.mu; dlocks.go)
+	dlEnded bool
 }
 
 type deleg struct {
@@ -500,7 +509,7 @@ func (c *Client) grant(dir uint64, why string) {
 	l := &lease{c: c, dir: dir, gen: r.Gen, renewedAt: t0, grantedAt: t0, ttl: ttl, loaded: map[uint64]bool{}}
 	l.cond = sync.NewCond(&l.mu)
 	l.pend, l.created, l.unsafe = map[uint64][]int{}, map[uint64]bool{}, map[uint64]bool{}
-	l.waitUp = map[int]chan error{}
+	l.waitUp, l.waitNeeds = map[int]chan error{}, map[int][]string{}
 	l.held, l.firstPub = map[uint64]time.Time{}, map[uint64]int{}
 	l.kick, l.done = make(chan struct{}, 1), make(chan struct{})
 	// Stop shared mutations while we load the leased dir: everything that
@@ -1109,10 +1118,18 @@ func (c *Client) flush(l *lease) syscall.Errno {
 		lastSeq := l.seqs[n-1]
 		from := l.sentThrough
 		var ups []chan error
+		var needs []string
+		allNamed := true
 		for abs, ch := range l.waitUp {
 			if abs < l.base+n {
 				ups = append(ups, ch)
 				delete(l.waitUp, abs)
+				if nd, ok := l.waitNeeds[abs]; ok {
+					needs = append(needs, nd...)
+					delete(l.waitNeeds, abs)
+				} else {
+					allNamed = false
+				}
 			}
 		}
 		if n == len(l.ops) {
@@ -1165,18 +1182,33 @@ func (c *Client) flush(l *lease) syscall.Errno {
 		// connection, metad could commit a publish without its content, and
 		// with it the create the publish makes atomic): the journal keeps it
 		// for the next start, which reports what cannot be replayed.
-		var upErr error
-		tu := track("c:up_wait")
-		for _, ch := range ups {
-			if err := <-ch; err != nil && upErr == nil {
-				upErr = err
+		//
+		// Unless metad waits for them (ChunkWait): then the batch names
+		// every chunk the uploads PUT (Needs) and goes now; metad commits
+		// it only once those PUTs are stored. sendBatch waits for the
+		// uploads before anything but a plain success (a resend, a split,
+		// an op sent alone in shared mode, which names no chunks).
+		l.upsOpen = nil
+		if len(ups) > 0 && allNamed && len(needs) > 0 && c.k.chunkWait.Load() {
+			l.upsOpen, l.needs = ups, needs
+			c.stats.needBatches.Add(1)
+		} else {
+			l.needs = nil
+			var upErr error
+			tu := track("c:up_wait")
+			for _, ch := range ups {
+				if err := <-ch; err != nil && upErr == nil {
+					upErr = err
+				}
+			}
+			tu.done()
+			if upErr != nil {
+				return syscall.EIO
 			}
 		}
-		tu.done()
-		if upErr != nil {
-			return syscall.EIO
-		}
-		if errno := c.sendBatch(l, id, ops, seqs, touched, from, lastSeq); errno != 0 {
+		errno := c.sendBatch(l, id, ops, seqs, touched, from, lastSeq)
+		l.upsOpen, l.needs = nil, nil
+		if errno != 0 {
 			return errno
 		}
 	}
@@ -1195,7 +1227,7 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 		d.inflight[bs] = true
 		d.bmu.Unlock()
 		t0 := time.Now()
-		r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OBatch, ID: id}, Lease: l.dir, Gen: l.gen, Ops: ops}, time.Time{})
+		r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OBatch, ID: id}, Lease: l.dir, Gen: l.gen, Ops: ops, Needs: l.needs}, time.Time{})
 		d.bmu.Lock()
 		delete(d.inflight, bs)
 		if errno == 0 && r.Stamp != "" {
@@ -1236,6 +1268,11 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 		}
 		if errno == errStopped {
 			return syscall.EIO // the journal keeps the batch for the next start
+		}
+		// not committed (or not known to be): the uploads its Needs name
+		// are done before anything else is tried (flush)
+		if e := c.waitOpenUploads(l); e != 0 {
+			return e
 		}
 		if errno == syscall.EIO && len(ops) > 1 && r != nil && tooBig(r.Detail) {
 			// all-or-nothing and nothing committed: split and send in order
@@ -1293,6 +1330,24 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 		case <-time.After(back):
 		}
 	}
+}
+
+// waitOpenUploads waits for the uploads the batch in flight named in its
+// Needs instead of waiting for them (flush). EIO: one failed (the client
+// is stopping: the journal keeps the batch).
+func (c *Client) waitOpenUploads(l *lease) syscall.Errno {
+	ups := l.upsOpen
+	l.upsOpen = nil
+	var upErr error
+	for _, ch := range ups {
+		if err := <-ch; err != nil && upErr == nil {
+			upErr = err
+		}
+	}
+	if upErr != nil {
+		return syscall.EIO
+	}
+	return 0
 }
 
 // sendAround commits ops[:k] as a batch under id, ops[k] in shared mode,
@@ -1633,6 +1688,15 @@ func tooBig(detail string) bool {
 // mode) and a background flush finishes the release later; on exit the
 // journal stays for replay on the next start.
 func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno {
+	l.mu.Lock()
+	if l.finished || l.lost {
+		l.mu.Unlock()
+		return 0
+	}
+	l.mu.Unlock()
+	// the locks served under it move to metad while it is still active:
+	// what was written under them goes in its queue (dlocks.go)
+	c.endDeleg(l, false, why == "recall")
 	l.mu.Lock()
 	if l.finished || l.lost {
 		l.mu.Unlock()

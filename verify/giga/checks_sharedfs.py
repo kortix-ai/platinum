@@ -23,6 +23,7 @@ on a fleet of 3+ hosts they cover 3+ hosts with no change.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import json
 import time
 import uuid
 
@@ -672,4 +673,82 @@ def small_fsyncs_read_back(ctx):
         if res.strip() != "ok":
             raise Fail(f"the sandbox on {hosts[1]} read {res.strip()[:100]!r} for the {size}-byte file "
                        f"{hosts[0]} fsynced (sha256 {sha[:16]})")
+    _run(ctx, body)
+
+
+SQLITE_WRITE = """import json, sqlite3, sys, time
+db, who, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
+c = sqlite3.connect(db, timeout=60, isolation_level=None)
+c.execute("PRAGMA busy_timeout=60000")
+c.execute("PRAGMA journal_mode=delete")
+c.execute("PRAGMA synchronous=FULL")
+c.execute("CREATE TABLE IF NOT EXISTS t(who TEXT, seq INT, pad BLOB, PRIMARY KEY(who, seq))")
+n, lat, t0 = 0, [], time.time()
+while time.time() - t0 < secs:
+    s = time.perf_counter()
+    while True:
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT INTO t VALUES(?,?,randomblob(300))", (who, n + 1))
+            c.execute("COMMIT")
+            break
+        except sqlite3.OperationalError:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            time.sleep(0.005)
+    n += 1
+    lat.append((time.perf_counter() - s) * 1000)
+lat.sort()
+print(json.dumps({"who": who, "n": n, "p50": lat[len(lat) // 2] if lat else 0}))
+"""
+
+SQLITE_CHECK = """import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=60)
+ok = [r[0] for r in c.execute("PRAGMA integrity_check")]
+bad = []
+for kv in sys.argv[2].split(","):
+    w, n = kv.split("=")
+    rows = [r[0] for r in c.execute("SELECT seq FROM t WHERE who=? ORDER BY seq", (w,))]
+    if rows[:int(n)] != list(range(1, int(n) + 1)):
+        bad.append(w)
+print(json.dumps({"integrity": ok[:3], "bad": bad}))
+"""
+
+
+@check("volume.shared.sqlite_two_hosts", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def sqlite_two_hosts(ctx):
+    """Two sandboxes on different hosts commit to one SQLite database on a shared volume at once
+    (journal_mode=delete, synchronous=FULL: POSIX locks decide who writes). Every commit a writer
+    saw succeed must be in the database, read from both sandboxes, and PRAGMA integrity_check must
+    say ok. Locks a lease holder serves itself (client2 dlocks.go) move to metad when the other
+    host's lock recalls the lease. Metric: shared_sqlite_two_host_tx_s (commits per second, both
+    writers together)."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)[:2]
+        v = _volume(ctx, vols, "sqlite")
+        got = _place(ctx, hosts, 1)
+        sb = [got[hosts[0]][0], got[hosts[1]][0]]
+        _pmap(lambda s: _attach(ctx, s, v), sb)
+        db = f"{MNT}/sqlite/db"
+        for s in sb:
+            ctx.exec(s, f"mkdir -p {MNT}/sqlite; cat > /tmp/sqw.py <<'PYEOF'\n{SQLITE_WRITE}\nPYEOF\n"
+                        f"cat > /tmp/sqc.py <<'PYEOF'\n{SQLITE_CHECK}\nPYEOF")
+        ctx.exec(sb[0], f"python3 /tmp/sqw.py {db} init 0.1", timeout_ms=60000)
+        outs = _pmap(lambda i: ctx.exec(sb[i], f"python3 /tmp/sqw.py {db} w{i} 20", timeout_ms=180000)[0], [0, 1])
+        try:
+            res = [json.loads(o.strip().splitlines()[-1]) for o in outs]
+        except (ValueError, IndexError):
+            raise Fail(f"writers: {[o[:200] for o in outs]!r}")
+        ctx.metric("shared_sqlite_two_host_tx_s", sum(r["n"] for r in res) / 20.0)
+        expect = ",".join(f"{r['who']}={r['n']}" for r in res)
+        for s, h in zip(sb, hosts):
+            out, _, _ = ctx.exec(s, f"python3 /tmp/sqc.py {db} {expect}", timeout_ms=60000)
+            try:
+                chk = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                raise Fail(f"check on {h}: {out[:200]!r}")
+            if chk["integrity"] != ["ok"] or chk["bad"]:
+                raise Fail(f"on {h}: integrity {chk['integrity']}, writers missing acked commits {chk['bad']} (expected {expect})")
     _run(ctx, body)

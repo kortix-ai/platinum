@@ -65,8 +65,12 @@ type upChunk struct {
 	raw  []byte
 	bare bool   // raw is known not to compress (freshChunk)
 	mid  []byte // sha256 state after raw (freshChunk; nil: unknown)
-	done bool
-	err  error
+	// base, lo, hi: a delta PUT's base and the extent of its ranges
+	// (freshChunk): the pieces outside it are base's (reuseCuts)
+	base   string
+	lo, hi int
+	done   bool
+	err    error
 	// pieces: offset, length and sha of each FastCDC piece
 	cuts  []int
 	shas  []volfmt.SHA
@@ -141,6 +145,15 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 	}
 }
 
+// storing: a put is storing sha's local copy now (a retried upload of an
+// overlapped PUT, store.go putOverlapped, may run before the copy is
+// there: it is not "gone", it is not there yet).
+func (s *ChunkStore) storing(sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.publishing[sha] != nil
+}
+
 // storedSize: a queued chunk's local size (its stored form; 0 if unknown).
 func (s *ChunkStore) storedSize(sha string) int64 {
 	s.mu.Lock()
@@ -158,6 +171,7 @@ func (s *ChunkStore) uploadBatch(shas []string) {
 		if fc := s.takeFresh(sha); fc != nil {
 			// what its PUT kept: no read back, no decode (fresh.go)
 			c.raw, c.bare, c.mid = fc.raw, fc.bare, fc.state
+			c.base, c.lo, c.hi = fc.base, fc.lo, fc.hi
 			cs = append(cs, c)
 			continue
 		}
@@ -174,7 +188,7 @@ func (s *ChunkStore) uploadBatch(shas []string) {
 		}
 		if err != nil {
 			c.err = fmt.Errorf("local copy: %w", err)
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) && !s.storing(sha) {
 				// gone locally (dropped by hand): nothing to upload
 				c.err, c.done = nil, true
 			}
@@ -241,6 +255,13 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		go func(c *upChunk) {
 			defer cw.Done()
 			defer func() { <-csem }()
+			if c.base != "" {
+				if b := s.baseCuts(c.base); b != nil {
+					c.cuts, c.shas = reuseCuts(c.raw, b, c.lo, c.hi)
+					s.cutReuse.Add(1)
+					return
+				}
+			}
 			off := 0
 			for _, n := range cdc.Split(c.raw) {
 				c.cuts = append(c.cuts, n)
@@ -250,6 +271,9 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		}(c)
 	}
 	cw.Wait()
+	for _, c := range todo {
+		s.noteCuts(c.sha, c.cuts, c.shas, len(c.raw)) // the base of a later delta
+	}
 	var all []volfmt.SHA
 	for _, c := range todo {
 		if !c.fresh { // a chunk stored whole again reuses nothing

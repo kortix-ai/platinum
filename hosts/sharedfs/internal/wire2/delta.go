@@ -77,3 +77,33 @@ func ApplyDelta(base, d []byte) ([]byte, error) {
 	}
 	return out, nil
 }
+
+// DeltaExtent: the length of the chunk delta d makes and the extent [lo,
+// hi) of its ranges (lo = hi = n when it has none); ok false when d does
+// not parse (ApplyDelta refuses it).
+func DeltaExtent(d []byte) (n, lo, hi int64, ok bool) {
+	if len(d) < 12 || [4]byte(d[:4]) != deltaMagic {
+		return 0, 0, 0, false
+	}
+	n = int64(binary.LittleEndian.Uint32(d[4:]))
+	cnt := binary.LittleEndian.Uint32(d[8:])
+	lo, hi = n, 0
+	d = d[12:]
+	for i := uint32(0); i < cnt; i++ {
+		if len(d) < 8 {
+			return 0, 0, 0, false
+		}
+		off := int64(binary.LittleEndian.Uint32(d))
+		l := int64(binary.LittleEndian.Uint32(d[4:]))
+		d = d[8:]
+		if off+l > n || l > int64(len(d)) {
+			return 0, 0, 0, false
+		}
+		lo, hi = min(lo, off), max(hi, off+l)
+		d = d[l:]
+	}
+	if hi < lo {
+		hi = lo
+	}
+	return n, lo, hi, true
+}

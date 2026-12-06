@@ -491,9 +491,11 @@ func (c *Client) putDeltaOr(ctx context.Context, sha string, deltas map[string]c
 
 // leasedPublish queues a data publish and returns the predicted inode. With
 // upload != nil the chunks are still uploading and the batch carrying the
-// publish waits for the upload first. A file with several names is never
-// published under a lease (multiLinked): not handled.
-func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, bool, syscall.Errno) {
+// publish waits for the upload first, or (needs: every chunk the upload
+// PUTs, to a metad that waits for them) names them in its Needs and goes
+// at once. A file with several names is never published under a lease
+// (multiLinked): not handled.
+func (c *Client) leasedPublish(req wire2.Req, upload chan error, needs []string) (*wire2.Inode, bool, syscall.Errno) {
 	p := c.parentOf(req.Ino)
 	if p == 0 {
 		return nil, false, 0
@@ -522,6 +524,9 @@ func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, 
 		}
 		if upload != nil {
 			l.waitUp[len(l.ops)-1+l.base] = upload
+			if needs != nil {
+				l.waitNeeds[len(l.ops)-1+l.base] = needs
+			}
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
