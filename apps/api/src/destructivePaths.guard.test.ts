@@ -59,7 +59,8 @@ const DESTRUCTIVE: [string, RegExp, RegExp?][] = [
 DESTRUCTIVE.push(['browser delete (in-process)', /(?<!function )\bdeleteBrowser\((?!c\.get\('auth'\))/]);
 // A browser's sandbox deleted by its service acting for nobody (a reaper, a sweep): the same in-process
 // DELETE /v1/sandboxes/:id, reached through the service's own helpers with a system caller (ownerOf).
-DESTRUCTIVE.push(['browser sandbox delete as the system', /\b(?:failAndClean|deleteSandboxes)\(ownerOf\(/]);
+// The warm pool's keeper (browsers/warmPool.ts) deletes a pooled browser's sandbox as its org (poolAuth): nobody asked either.
+DESTRUCTIVE.push(['browser sandbox delete as the system', /\b(?:failAndClean|deleteSandboxes)\((?:ownerOf|poolAuth)\(/]);
 
 // A JSON response body naming a state is a report, not a write. Excluding it is
 // what keeps `return c.json({ ...sbx, state: 'deleted' })` in the Daytona compat
@@ -224,7 +225,9 @@ const PROOFS: Partial<Record<string, { token: string | string[]; what: string }>
   'never-held-data': { token: 'neverHeldData(', what: 'call neverHeldData()' },
   // The stale-start sweep's delete reads ready_at IS NULL itself; the stranded-start reaper's go through
   // failNeverReady()/failedNeverReady(), which require it.
-  'never-handed-out': { token: ['ready_at IS NULL', 'NeverReady('], what: 'read the browser\'s ready_at IS NULL, or fail the browser through failNeverReady() or pick it through failedNeverReady() (both require ready_at IS NULL)' },
+  // A pooled browser (browsers/warmPool.ts) is handed out only by the claim that clears its pool_key: the
+  // retire's UPDATE requires the key still set.
+  'never-handed-out': { token: ['ready_at IS NULL', 'NeverReady(', 'isNotNull(browsers.poolKey)'], what: 'read the browser\'s ready_at IS NULL, or fail the browser through failNeverReady() or pick it through failedNeverReady() (both require ready_at IS NULL), or require a pooled browser\'s pool_key still set (isNotNull(browsers.poolKey))' },
 };
 
 test('a safe label is backed by the proof at that site, not merely in that file', () => {

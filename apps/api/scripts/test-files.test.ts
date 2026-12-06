@@ -167,3 +167,45 @@ test('a shard whose dealt files select nothing fails instead of passing as empty
   expect(r.out).not.toContain('no files dealt to it');
   expect(r.started).toEqual([]);
 });
+
+// One retry of a few failed files: a flake passes with a warning, a real failure fails twice, and a run with
+// more failures than TEST_RETRY_MAX (a real break) retries nothing.
+function flakyStub(name: string) {
+  const d = join(dir, name);
+  mkdirSync(d);
+  // bad.test.ts always fails; flaky.test.ts fails on its first run only (a marker beside the stub).
+  writeFileSync(join(d, 'bun'), `#!/bin/bash\nf="\${@: -1}"\necho "ran $f"\necho "$f" >> "$START_LOG"\n`
+    + `case "$f" in bad*) exit 1;; flaky*) [ -e "${d}/$f.seen" ] && exit 0; touch "${d}/$f.seen"; exit 1;; esac\n`);
+  chmodSync(join(d, 'bun'), 0o755);
+  return { PATH: `${d}:${dir}:${process.env.PATH}`, TEST_DURATIONS: '' };
+}
+
+test('a file that fails once and passes on its retry passes, with a warning and both logs', () => {
+  const r = run(['a.test.ts', 'flaky.test.ts'], 2, flakyStub('bun-flaky'));
+  expect(r.code).toBe(0);
+  expect(r.out).toContain('retrying 1 failed file(s) once');
+  expect(r.out).toContain('::warning::flaky: flaky.test.ts failed, then passed on its retry');
+  expect(r.out).toContain('── flaky.test.ts: first attempt (failed; retried below) ──');
+  expect(r.out).toContain('0 failed, 1 passed on retry');
+  expect(r.started.filter((f) => f === 'flaky.test.ts').length).toBe(2);
+});
+
+test('a file that fails its retry too fails the run; files that passed are not run again', () => {
+  const r = run(['a.test.ts', 'bad.test.ts', 'flaky.test.ts'], 2, flakyStub('bun-bad'));
+  expect(r.code).toBe(1);
+  expect(r.out).toContain('1 failed, 1 passed on retry');
+  expect(r.out).toMatch(/FAIL bad\.test\.ts/);
+  expect(r.started.filter((f) => f === 'a.test.ts').length).toBe(1);
+  expect(r.started.filter((f) => f === 'bad.test.ts').length).toBe(2);
+});
+
+test('more failures than TEST_RETRY_MAX, or TEST_RETRY_FAILED=0, retries nothing', () => {
+  for (const env of [{ TEST_RETRY_MAX: '1' }, { TEST_RETRY_FAILED: '0' }]) {
+    const r = run(['bad1.test.ts', 'bad2.test.ts', 'flaky.test.ts'], 1, { ...flakyStub(`bun-max-${Object.keys(env)[0]}`), ...env });
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain('retrying');
+    expect(r.started.length).toBe(3);
+  }
+  const one = run(['flaky.test.ts'], 1, { ...flakyStub('bun-off'), TEST_RETRY_FAILED: '0' });
+  expect(one.code).toBe(1);
+});

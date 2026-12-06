@@ -1,6 +1,6 @@
 {
-  "id": "47f25dbd-9d88-4b6d-be41-0c5b7c0c6a09",
-  "prevId": "e47198f5-0bc7-4234-ad1e-098b5e6faeee",
+  "id": "8e2d49b1-beec-47f8-b754-bb9fca9e5d41",
+  "prevId": "6449b200-7bfc-4707-8610-6644001cfca9",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -5948,6 +5948,12 @@
         "pristine_at": {
           "name": "pristine_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pool_key": {
+          "name": "pool_key",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -27760,12 +27766,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -29161,12 +29161,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'async'"
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_by": {
           "name": "created_by",
