@@ -1,6 +1,6 @@
 {
-  "id": "edf8cd56-70ac-4756-8294-a9ce65f736c6",
-  "prevId": "066a0087-e878-46ab-874d-80f5ff2aed22",
+  "id": "6449b200-7bfc-4707-8610-6644001cfca9",
+  "prevId": "6786fa78-78ae-435c-8adc-7e3eae74ac59",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -19112,12 +19112,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "held": {
-          "name": "held",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": false
-        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp with time zone",
@@ -22410,6 +22404,19 @@
         "billed_through": {
           "name": "billed_through",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "durable": {
+          "name": "durable",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "host_id": {
+          "name": "host_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },

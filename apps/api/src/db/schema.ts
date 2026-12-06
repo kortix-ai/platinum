@@ -2407,6 +2407,16 @@ export const snapshots = pgTable('snapshots', {
   // Snapshot storage is settled up to here. NULL = nothing settled yet, so the
   // next settlement starts at created_at.
   billedThrough: timestamp('billed_through', { withTimezone: true }),
+  // A user snapshot that outlives its sandbox (an org's durableSnapshots,
+  // snapshotsDurable.ts): deleting the sandbox keeps its dir on the host and
+  // its storage billed until the snapshot itself is deleted, and new sandboxes
+  // can be created from it (POST /v1/sandboxes/from-snapshot). False for every
+  // row before the column and for every org without the setting.
+  durable: boolean('durable').notNull().default(false),
+  // The host whose disk holds the snapshot (snapshots/<sandbox>/<id>). The
+  // sandbox's own host_id moves when it resumes elsewhere; the snapshot does
+  // not. NULL for rows before the column: their sandbox's host is the guess.
+  hostId: text('host_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   sbxIdx: index('snapshots_sandbox_idx').on(t.sandboxId, t.createdAt),

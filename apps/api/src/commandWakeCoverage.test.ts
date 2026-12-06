@@ -49,7 +49,10 @@ function transactionalEnqueues(src: string): number[] {
 // A growing handler must not borrow a wake from the next route, even when
 // its own transaction/retry cleanup needs a longer source window.
 function wakeWindow(src: string, at: number): string {
-  const tail = src.slice(at, at + 18000);
+  // 24000: the create handler's spawn tail reaches its wake at +18195 chars
+  // (main: +17288) after the per-org create settings; the next-route cut below
+  // is what keeps a handler from borrowing another route's wake.
+  const tail = src.slice(at, at + 24000);
   const nextRoute = tail.search(/\n  \.(?:get|post|put|patch|delete)\(/);
   return nextRoute < 0 ? tail : tail.slice(0, nextRoute);
 }
@@ -123,7 +126,8 @@ test('the wake window cannot borrow a wake from the next route', () => {
   expect(wakeWindow(unrelated, 0)).not.toContain('wakeHost(');
   expect(wakeWindow(`${enqueue}\n${' '.repeat(13500)}wakeHost(host);`, 0)).toContain('wakeHost(');
   expect(wakeWindow(`${enqueue}\n${' '.repeat(16500)}wakeHost(host);`, 0)).toContain('wakeHost(');
-  expect(wakeWindow(`${enqueue}\n${' '.repeat(18000)}wakeHost(host);`, 0)).not.toContain('wakeHost(');
+  expect(wakeWindow(`${enqueue}\n${' '.repeat(18500)}wakeHost(host);`, 0)).toContain('wakeHost(');
+  expect(wakeWindow(`${enqueue}\n${' '.repeat(24000)}wakeHost(host);`, 0)).not.toContain('wakeHost(');
 });
 
 // This return-form terminal helper must not silently drop out of coverage.

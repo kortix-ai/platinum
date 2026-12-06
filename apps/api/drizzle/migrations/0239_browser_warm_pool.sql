@@ -10,7 +10,7 @@
 -- claim checks the pool has room for it, as a create would): sandbox_spawn_check_pool, as 0185 wrote it,
 -- with one more predicate. orgPool.ts orgPoolUsage reads the same way.
 --
--- Numbered 0238 behind wave 3's 0237 (auto mode), stamped after it: renumber and restamp if another lands first.
+-- Numbered 0239 behind main's 0238 (durable snapshots), stamped after it: renumber and restamp if another lands first.
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "pool_key" text;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION sandbox_spawn_check_pool(
   p_org text, p_cap integer,
