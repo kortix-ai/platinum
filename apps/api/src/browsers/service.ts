@@ -225,11 +225,13 @@ async function checkedView(b: Row, sbx: Sbx) {
   return v;
 }
 
-async function load(auth: AuthCtx, id: string): Promise<{ row: Row; sbx: Sbx }> {
+/** `pooled`: the warm pool's own fill reading the browser it is making (initializeSteps), which is
+ *  still pooled; every other read leaves pooled browsers out. */
+async function load(auth: AuthCtx, id: string, pooled = false): Promise<{ row: Row; sbx: Sbx }> {
   const [r] = await db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
     .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
     // A pooled browser (warmPool.ts) is no caller's until a create claims it.
-    .where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.poolKey))).limit(1);
+    .where(and(eq(browsers.id, id), orgScope(auth, browsers), pooled ? isNotNull(browsers.poolKey) : isNull(browsers.poolKey))).limit(1);
   if (!r) throw notFound();
   return { row: r.row, sbx: r.sbx?.state ? (r.sbx as NonNullable<Sbx>) : null };
 }
@@ -1634,7 +1636,9 @@ async function initializeSteps(
   // landing or a transient error minting the CDP URL, keeps the browser and answers a retryable
   // error: a retry with the same Idempotency-Key, or POST /v1/browsers/:id/cdp-url, hands it out.
   let v: BrowserView;
-  try { const { row, sbx } = await load(auth, id); v = view(row, sbx); }
+  // A warm-pool fill reads the browser it pooled (Dev lane 2026-12-06: with the pooled rows left out
+  // here, every fill failed "browser not found" and no create was ever served from a pool).
+  try { const { row, sbx } = await load(auth, id, !!input.pool); v = view(row, sbx); }
   catch (e) { throw notHandedOut(id, (e as Error).message); }
   // A check that already failed is the create's own error, with its code, as with the flag off.
   if (finishing && v.status === 'failed') {
