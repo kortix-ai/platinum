@@ -1530,6 +1530,7 @@ test('resume() spends one budget across the server hold and its polls, and a fai
   expect(Date.now() - t0).toBeLessThan(1_500);
   const failed = client((call) => json(call.method === 'POST' ? 202 : 200, { id: 'sbx_1', state: call.method === 'POST' ? 'starting' : 'failed-start' }));
   await expect(new Sandbox(failed.dn, 'sbx_1').resume({ waitTimeoutMs: 5_000 })).rejects.toThrow();
+});
 
 // files.write of any size: the edge refuses a request body over 100 MB before it
 // reaches the API, and a control plane may state a lower per-write limit.
