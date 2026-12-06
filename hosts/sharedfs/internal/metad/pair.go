@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -258,8 +259,8 @@ const (
 var noPairDefer atomic.Bool
 
 type pairWait struct {
-	since, next time.Time
-	tries       int
+	next  time.Time
+	tries int
 }
 
 // pairDefers: this node leaves the upload of a chunk it stores as primary
@@ -287,18 +288,50 @@ func (s *ChunkStore) deferUpload(sha string) bool {
 		s.pairWaits = map[string]*pairWait{}
 	}
 	now := time.Now()
-	s.pairWaits[sha] = &pairWait{since: now, next: now.Add(pairFirstCheck)}
+	w := &pairWait{next: now.Add(pairFirstCheck)}
+	s.pairWaits[sha] = w
+	if s.pairDue.IsZero() || w.next.Before(s.pairDue) {
+		s.pairDue = w.next
+	}
 	return true
 }
 
-// takeClaimFirst: sha's upload should first claim a copy already in S3
-// (once): it was deferred to the peer, or found unconfirmed at start.
-func (s *ChunkStore) takeClaimFirst(sha string) bool {
+// claimFirstOf claims, several at once, the chunks of an upload batch
+// marked to claim a copy already in S3 first (they were deferred to the
+// peer, or found unconfirmed at start); those claimed are not uploaded.
+func (s *ChunkStore) claimFirstOf(shas []string) map[string]bool {
+	var todo []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	ok := s.claimFirst[sha]
-	delete(s.claimFirst, sha)
-	return ok
+	for _, sha := range shas {
+		if s.claimFirst[sha] {
+			delete(s.claimFirst, sha)
+			todo = append(todo, sha)
+		}
+	}
+	s.mu.Unlock()
+	out := map[string]bool{}
+	if len(todo) == 0 {
+		return out
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, recipePutPar)
+	for _, sha := range todo {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(sha string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ok, err := s.claimChunk(mustSHA(sha)); err == nil && ok {
+				s.pairClaimed.Add(1)
+				mu.Lock()
+				out[sha] = true
+				mu.Unlock()
+			}
+		}(sha)
+	}
+	wg.Wait()
+	return out
 }
 
 // undefer (s.mu held): sha no longer waits for the peer; its upload here
@@ -315,12 +348,13 @@ func (s *ChunkStore) undeferLocked(sha string) {
 }
 
 // s3ID names the S3 store a "stored" answer is about: the peer's must be
-// this one (same bucket and prefix) for its upload to count here.
+// this one (same endpoint, region, bucket and prefix) for its upload to
+// count here.
 func (s *ChunkStore) s3ID() string {
 	if s.s3 == nil {
 		return ""
 	}
-	return s.s3.Bucket + "\x00" + s.s3.Prefix
+	return strings.Join([]string{s.s3.Endpoint, s.s3.Region, s.s3.Bucket, s.s3.Prefix}, "\x00")
 }
 
 type pairQuery struct {
@@ -413,21 +447,41 @@ func (s *ChunkStore) checkPair() bool {
 	now := time.Now()
 	var due []string
 	s.mu.Lock()
+	if len(s.pairWaits) == 0 || now.Before(s.pairDue) {
+		s.mu.Unlock()
+		return false // nothing due: no walk of the map under the lock
+	}
+	var soonest time.Time
 	for sha, w := range s.pairWaits {
 		if !w.next.After(now) {
-			due = append(due, sha)
-			if len(due) == pairCheckBatch {
-				break
+			if len(due) < pairCheckBatch {
+				due = append(due, sha)
 			}
+		} else if soonest.IsZero() || w.next.Before(soonest) {
+			soonest = w.next
 		}
+	}
+	s.pairDue = soonest
+	if len(due) == pairCheckBatch {
+		s.pairDue = now // the rest of the due ones: next round
 	}
 	s.mu.Unlock()
 	if len(due) == 0 {
 		return false
 	}
 	st, err := s.peerUploaded(due)
+	// the grace runs from the first failed answer, not from when each chunk
+	// was deferred: a restart of the peer is waited out, chunks the peer
+	// still uploads included
+	down := false
 	if err != nil {
 		s.pairErrs.Add(1)
+		if s.pairDown.IsZero() {
+			s.pairDown = now
+		}
+		down = now.Sub(s.pairDown) >= pairErrGrace
+	} else {
+		s.pairDown = time.Time{}
 	}
 	type conf struct {
 		sha string
@@ -448,18 +502,21 @@ func (s *ChunkStore) checkPair() bool {
 			continue // uploaded here meanwhile (enqueue)
 		}
 		if err != nil {
-			if now.Sub(w.since) < pairErrGrace {
-				w.tries++
-				w.next = now.Add(min(pairFirstCheck<<min(w.tries, 4), pairMaxBackoff))
+			if !down {
+				w.next = now.Add(pairFirstCheck)
+				s.notePairDueLocked(w.next)
 				continue
 			}
 		} else if at, ok := st.Stored[sha]; ok {
 			delete(s.pairWaits, sha)
-			confirm = append(confirm, conf{sha, time.Unix(0, at)})
+			// the peer's time, never past this node's clock: a copy is
+			// not trusted longer than the uploader trusts it
+			confirm = append(confirm, conf{sha, minTime(time.Unix(0, at), now)})
 			continue
 		} else if pending[sha] {
 			w.tries++
 			w.next = now.Add(min(pairFirstCheck<<min(w.tries, 4), pairMaxBackoff))
+			s.notePairDueLocked(w.next)
 			continue
 		}
 		s.undeferLocked(sha)
@@ -477,6 +534,20 @@ func (s *ChunkStore) checkPair() bool {
 		s.enqueue(sha)
 	}
 	return len(due) == pairCheckBatch
+}
+
+// notePairDueLocked (s.mu held): a deferred chunk is due at t.
+func (s *ChunkStore) notePairDueLocked(t time.Time) {
+	if s.pairDue.IsZero() || t.Before(s.pairDue) {
+		s.pairDue = t
+	}
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 // peerAt is path's URL on the peer, in this store's org (the peer's store

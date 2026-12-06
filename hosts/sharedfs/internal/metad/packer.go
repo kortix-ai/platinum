@@ -166,17 +166,14 @@ func (s *ChunkStore) storedSize(sha string) int64 {
 
 func (s *ChunkStore) uploadBatch(shas []string) {
 	cs := make([]*upChunk, 0, len(shas))
+	claimed := s.claimFirstOf(shas) // the peer of a pair may have stored them already (pair.go)
 	for _, sha := range shas {
 		c := &upChunk{sha: sha, h: mustSHA(sha)}
-		if s.takeClaimFirst(sha) {
-			// the peer of a pair may have stored it already (pair.go)
-			if ok, err := s.claimChunk(c.h); err == nil && ok {
-				s.pairClaimed.Add(1)
-				s.takeFresh(sha)
-				c.done = true
-				cs = append(cs, c)
-				continue
-			}
+		if claimed[sha] {
+			s.takeFresh(sha)
+			c.done = true
+			cs = append(cs, c)
+			continue
 		}
 		if fc := s.takeFresh(sha); fc != nil {
 			// what its PUT kept: no read back, no decode (fresh.go)

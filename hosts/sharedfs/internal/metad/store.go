@@ -87,6 +87,8 @@ type ChunkStore struct {
 	// whose upload here first claims a copy already in S3
 	pairWaits  map[string]*pairWait
 	claimFirst map[string]bool
+	pairDue    time.Time // no deferred chunk is due before this (mu)
+	pairDown   time.Time // since when the peer's answers fail (zero: they do not; pairChecker only)
 
 	puts, peerPuts, peerFails, gets, peerGets                         atomic.Int64
 	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs atomic.Int64

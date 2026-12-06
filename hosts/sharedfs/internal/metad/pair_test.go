@@ -384,9 +384,10 @@ func TestPairOneUpload(t *testing.T) {
 func TestPairUploaderDies(t *testing.T) {
 	shortPair(t)
 	f, u := newFakeS3(t)
-	dead, du := newFakeS3(t)
-	dead.down.Store(true) // node 1, the uploader with -durability peer, never gets its uploads through
-	e := newPair(t, pairOpts{durability: "peer", s3: [2]string{u, du}})
+	// S3 down: node 1, the uploader with -durability peer, never gets its
+	// uploads through (node 0 uploads nothing while it defers)
+	f.down.Store(true)
+	e := newPair(t, pairOpts{durability: "peer", s3: [2]string{u, u}})
 	const n = 8
 	var shas []string
 	for range n {
@@ -402,6 +403,7 @@ func TestPairUploaderDies(t *testing.T) {
 		t.Fatalf("took over %d, %d recipes, while the uploader was still uploading", cs0.pairTaken.Load(), f.countKind("recipes"))
 	}
 	e.s[1].Close()
+	f.down.Store(false)
 	waitFor(t, "node 0 uploads what the dead uploader held", func() bool {
 		st := cs0.S3Status(0)
 		return st["unconfirmed"].(int) == 0 && st["pending"].(int64) == 0
@@ -464,4 +466,44 @@ func TestPairOtherStoreUploadsOwn(t *testing.T) {
 	if !f.has("t/recipes/"+shaHex(raw)[:2]+"/"+shaHex(raw)) || e.s[0].chunks.pairConfirmed.Load() != 0 {
 		t.Fatalf("node 0 relied on a copy in another store (confirmed %d)", e.s[0].chunks.pairConfirmed.Load())
 	}
+}
+
+// The uploader answers "still uploading" for longer than the grace, then
+// cannot be reached for less than it (a restart): nothing is taken over.
+// Once it stays unreachable past the grace, everything is.
+func TestPairPeerRestartWaitedOut(t *testing.T) {
+	shortPair(t)
+	pairErrGrace = time.Second
+	f, u := newFakeS3(t)
+	f.down.Store(true) // the uploader's uploads never finish: it answers "pending"
+	var fail atomic.Bool
+	var prox *httptest.Server
+	e := newPair(t, pairOpts{durability: "peer", s3: [2]string{u, u}, proxy0: func(next string) string {
+		nu, _ := url.Parse(next)
+		rp := httputil.NewSingleHostReverseProxy(nu)
+		prox = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/chunks/uploaded" && fail.Load() {
+				http.Error(w, "restarting", 502)
+				return
+			}
+			rp.ServeHTTP(w, r)
+		}))
+		return prox.URL
+	}})
+	defer prox.Close()
+	cs0 := e.s[0].chunks
+	const n = 4
+	for range n {
+		raw := randChunk(64 << 10)
+		if st, msg := pairPut(t, e.http[0], shaHex(raw), dedupe.Encode(raw), codec); st != 200 {
+			t.Fatalf("%d %s", st, msg)
+		}
+	}
+	time.Sleep(1500 * time.Millisecond) // pending past the grace
+	fail.Store(true)
+	time.Sleep(500 * time.Millisecond) // unreachable for less than it
+	if got := cs0.pairTaken.Load(); got != 0 {
+		t.Fatalf("took over %d chunks during a %v outage of a peer still uploading them", got, 500*time.Millisecond)
+	}
+	waitFor(t, "take over once the peer stays unreachable", func() bool { return cs0.pairTaken.Load() == n })
 }
