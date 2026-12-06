@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "sharedfs-read-path",
   "pr": 4154,
-  "commit": "96d5f49a4b18",
+  "commit": "12e7072b69de",
   "claim": "Shared-volume cold 4 KiB random reads at qd16 on a fresh mount go from 92.8k to 127.2k IOPS, and warm sequential reads from 4.3 to 4.7 GiB/s.",
   "metrics": [
     {
@@ -46,7 +46,7 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "96d5f49a4b18",
+      "commit": "12e7072b69de",
       "detail": "rig run.sh seqread+rand 3 reps; local 2 GiB cold read through a fresh mount at read_ahead_kb 128/1024/4096",
       "source": "allen-metal + em-trusting-jang rig",
       "result": "pass"
