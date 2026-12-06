@@ -980,6 +980,9 @@ func main() {
 	// ctx.Done, but this covers the paths where the loop never started (secrets
 	// disabled, an early fatal) and costs nothing when there is nothing armed.
 	defer zeroizeAllSecrets("graceful shutdown")
+	// The residential counters exist only in this process: spool them, so the
+	// next one bills the bytes moved since the last report (upstream.go).
+	defer finalizeAllResidential()
 
 	// 1. Register (reuse persisted host id if any). If we have a persisted
 	// host api key from a prior register, prefer it over the env-provided
@@ -1060,6 +1063,10 @@ func main() {
 	if err := ensureL2Isolation(); err != nil {
 		log.Printf("[host-agent] WARN l2iso after egress recovery: %v", err)
 	}
+	// Fair guest network sharing (vm_fairshare.go, PT_NET_FAIR_LINK_MBPS; off
+	// by default): host qdiscs, then every recovered guest's TAP. AFTER
+	// recoverRunningVMs (it reads vms[]) and BEFORE the poll loop boots any VM.
+	fairShareStartup()
 	// 1.52. PHASE B of cross-tenant isolation: seed the per-TAP anti-spoof sets
 	// from the VMs we just recovered, then arm the anti-spoof rules. This can
 	// only run HERE, never in the capability check: the check runs before
@@ -5170,10 +5177,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "template.snapshot":
-		var p struct {
-			SandboxID    string `json:"sandboxId"`
-			TemplateName string `json:"templateName"`
-		}
+		var p templateSnapshotReq
 		_ = json.Unmarshal(c.Payload, &p)
 		// Serialize on templateName: two builders snapshotting into the
 		// SAME /var/platinum/data/snapshot-templates/<name>/ dir would race
@@ -5183,7 +5187,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// real risk: cross-sandbox same-template clobber.
 		muT, releaseT := snapTemplateLock("tplsnap:" + p.TemplateName)
 		muT.Lock()
-		res, err := snapshotTemplate(p.SandboxID, p.TemplateName)
+		res, err := snapshotTemplate(p.SandboxID, p.TemplateName, p.KeepPageCache)
 		releaseT()
 		if err != nil {
 			errMsg = err.Error()

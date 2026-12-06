@@ -413,6 +413,82 @@ func TestPtGuardInstall(t *testing.T) {
 	}
 }
 
+// The guard learns it runs in a browser from the create's env the host wrote
+// to /etc/pt-env (every browser create sets PT_BROWSER_START), on every
+// baseline run: a restored browser resumes the template's guard, whose kind
+// was the builder's. Another guest is told nothing, and a run that changes
+// nothing prints nothing.
+func TestGuestGuardKindFollowsTheCreateEnv(t *testing.T) {
+	if !strings.Contains(guestGuardInstall(vmRateLimits{DiskMBps: 200}), guestGuardKind) {
+		t.Fatalf("the install does not write the guard's kind")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	run := func(root string) string {
+		out, err := exec.Command("sh", "-c", "R="+root+"\n"+guestGuardKind).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	for _, c := range []struct {
+		name, env, before, want, says string
+	}{
+		{"a browser restored from a template whose guard knew nothing", "PT_BROWSER_START=1\nPT_BROWSER_UA=!b64!TW96aWxsYQ==\n", "", "browser", "guard kind: browser"},
+		{"a browser already known", "PT_BROWSER_START=1\n", "browser", "browser", ""},
+		{"a box with env of its own", "NODE_ENV=production\nMY_PT_BROWSER_X=1\n", "", "", ""},
+		// The control plane rewrites /etc/pt-env (O_TRUNC) right after a restore:
+		// a read that lands in between must not clear what the host set.
+		{"an empty read while the env is rewritten", "\n", "browser", "browser", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "run/pt/.keep", "")
+			if c.env != "" {
+				writeFile(t, root, "etc/pt-env", strings.TrimPrefix(c.env, "\n"))
+			}
+			if c.before != "" {
+				writeFile(t, root, "run/pt/guard.kind", c.before+"\n")
+			}
+			if got := run(root); got != c.says {
+				t.Errorf("said %q, want %q", got, c.says)
+			}
+			if got := readFile(t, root, "run/pt/guard.kind"); got != c.want {
+				t.Errorf("guard.kind %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// The host's own write of a restored browser's env tells the guard it is a
+// browser in the same exec, so it never depends on reading /etc/pt-env back
+// while the control plane rewrites it. Any other env writes no kind, and the
+// write never fails for it.
+func TestGuestEnvWriteTellsTheGuardItIsABrowser(t *testing.T) {
+	browser := guestEnvWriteScript("UFQ=", map[string]string{"PT_BROWSER_START": "1", "PT_BROWSER_UA": "x"})
+	other := guestEnvWriteScript("UFQ=", map[string]string{"NODE_ENV": "production", "MY_PT_BROWSER_X": "1"})
+	if !strings.Contains(browser, "base64 -d > /etc/pt-env") || !strings.Contains(browser, "echo browser > /run/pt/guard.kind; } 2>/dev/null || :") {
+		t.Errorf("a browser's env write does not set the guard's kind:\n%s", browser)
+	}
+	if strings.Contains(other, "guard.kind") {
+		t.Errorf("another env write sets the guard's kind:\n%s", other)
+	}
+	for name, src := range map[string]string{"browser": browser, "other": other} {
+		if !strings.Contains(src, "mv -f /etc/pt-env.new /etc/pt-env") {
+			t.Errorf("%s: the env write is not a temp file and a rename:\n%s", name, src)
+		}
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for name, src := range map[string]string{"browser": browser, "other": other} {
+		if out, err := exec.Command("sh", "-n", "-c", guestPathPrefix+src).CombinedOutput(); err != nil {
+			t.Errorf("%s: sh -n: %v %s", name, err, out)
+		}
+	}
+}
+
 // memRoot is a fake guest under sustained full memory pressure: init, the
 // agent, an interactive shell holding the most memory, and two work
 // processes, node (the biggest of the work) and eslint.
@@ -458,19 +534,31 @@ func TestPtGuardWorkMemoryHighLeavesTheCacheFloor(t *testing.T) {
 		t.Skip("no sh")
 	}
 	for _, c := range []struct {
-		name string
-		memK int64
-		want int64
+		name    string
+		memK    int64
+		browser bool
+		want    int64
 	}{
 		// 63.6 GiB: minus 1 GiB control, minus a tenth (6.4 GiB).
-		{"a 64 GB box", 66700008, 66700008*1024 - 1<<30 - 66700008*1024/10},
+		{"a 64 GB box", 66700008, false, 66700008*1024 - 1<<30 - 66700008*1024/10},
 		// 4 GiB: control 256 MiB (1/16), floor 1 GiB (the minimum).
-		{"a 4 GB box", 4194304, 4194304*1024 - 256<<20 - 1<<30},
+		{"a 4 GB box", 4194304, false, 4194304*1024 - 256<<20 - 1<<30},
 		// 2 GiB: never under half of RAM.
-		{"a 2 GB box", 2097152, 2097152 * 1024 / 2},
+		{"a 2 GB box", 2097152, false, 2097152 * 1024 / 2},
+		// A browser guest: the 1 GiB minimum is at most an eighth of RAM. On its
+		// 2 GiB: control 256 MiB (its least), floor 256 MiB. Before, the half of RAM
+		// above left Chromium 1 GiB, and 8 tabs of 160 MiB thrashed at that ceiling
+		// with 700 MB available (e2e 2026-12-03).
+		{"a 2 GB browser", 2097152, true, 2097152*1024 - 256<<20 - 256<<20},
+		{"a 4 GB browser", 4194304, true, 4194304*1024 - 256<<20 - 512<<20},
+		// From 8 GiB an eighth is the 1 GiB minimum itself: as any box.
+		{"an 8 GB browser", 8388608, true, 8388608*1024 - 512<<20 - 1<<30},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root := memRoot(t)
+			if c.browser {
+				writeFile(t, root, "run/pt/guard.kind", "browser\n")
+			}
 			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\nSwapTotal:      %d kB\n", c.memK, c.memK/4))
 			writeFile(t, root, "proc/pressure/memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
 			runGuard(t, root, "PT_GUARD_ONCE=1")
@@ -769,18 +857,433 @@ func TestPtGuardDoesNotPickASleepPagingIn(t *testing.T) {
 	}
 }
 
+// A browser's tabs stalled under a full memory stall while the API's status
+// probe (`sh -c 'exec node -e ...'`, one per GET, started by the agent) pages
+// itself in: the probe is the only process that grows (8 MiB a second) and
+// holds less than pt-hog's ceiling, so slowing it would do nothing. It is
+// never slowed. In a browser guest the biggest process is judged instead and
+// the heaviest tab goes, as when a tab is the biggest or when the tabs sit
+// swapped out behind the browser process. In any other guest (a box running
+// its own Chromium for tests) nothing outside the probe's own program is
+// touched: nothing happens. Before, the probe was slowed ("slowed node (pid
+// 1693), which holds 0.0 GB"), exited, and from then on the guard wanted a
+// pick growing 64 MiB a second, which a stalled tab never is: 17 minutes
+// unresponsive with nothing taken (e2e 2026-12-03).
+func TestPtGuardTakesATabWhenAStatusProbeIsThePick(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name            string
+		guest           bool   // a browser guest
+		browser, tab    int    // resident pages of the browser process and of each heavy tab
+		swappedKB       string // each heavy tab's VmSwap
+		want, wantEvent string
+	}{
+		{"a heavy tab is the biggest", true, 25600, 179200, "0", "KILL 93",
+			"stopped chromium (pid 93, 0.7 GB), which its program marks as the first to give up memory."},
+		{"the tabs are swapped out behind the browser process", true, 76800, 12800, "600000", "KILL 93",
+			"stopped chromium (pid 93, 0.6 GB), a part of chromium (pid 90) its program marks as the first to give up memory."},
+		{"not a browser guest", false, 25600, 179200, "0", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			if c.guest {
+				writeFile(t, root, "run/pt/guard.kind", "browser\n")
+			}
+			proc(t, root, "70", "sh", "1", 256, "0", "666")
+			proc(t, root, "80", "node", "70", 12800, "0", "670")
+			proc(t, root, "90", "chromium", "70", c.browser, "0", "680")
+			proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+			proc(t, root, "92", "chromium", "91", c.tab-2560, "300", "1010")
+			proc(t, root, "93", "chromium", "91", c.tab, "300", "1012")
+			for _, p := range []string{"92", "93"} {
+				r := c.tab
+				if p == "92" {
+					r -= 2560
+				}
+				writeFile(t, root, "proc/"+p+"/status", fmt.Sprintf("Name:\tchromium\nVmRSS:\t%d kB\nVmSwap:\t%s kB\n", r*4, c.swappedKB))
+			}
+			proc(t, root, "99", "node", "50", 7680, "0", "650") // the probe, under the agent
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "70\n80\n90\n91\n92\n93\n99\n")
+			nap(t, root, decayAfterKill+`; echo "900000 $((7680 + (n + 1) * 2048)) 10 1 0 0 0" > $R/proc/99/statm`)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+			if got := readFile(t, root, "run/pt/killed"); got != c.want {
+				t.Errorf("killed %q, want %q", got, c.want)
+			}
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+				t.Errorf("pt-hog holds %q: something was slowed", got)
+			}
+			ev := readFile(t, root, "run/pt/events")
+			if !strings.Contains(ev, c.wantEvent) || strings.Contains(ev, "slowed") || strings.Contains(ev, "paused") {
+				t.Errorf("events lack %q or slowed or paused something:\n%s", c.wantEvent, ev)
+			}
+			if c.wantEvent == "" && ev != "" {
+				t.Errorf("a guest that is not a browser lost something for a probe:\n%s", ev)
+			}
+		})
+	}
+}
+
+// The CDP proxy (node, 40 MiB) pages itself back in, 2 MiB a second, and is
+// the pick, while every tab is small: 8 renderers of 55 MiB, marked to go
+// first, under a 200 MiB browser process. Nothing in the proxy's program is a
+// tab, no tab holds more than pt-hog's ceiling, and the browser process holds
+// more than its big tabs together. In a browser guest the proxy is never
+// slowed, paused or killed (every client would drop): the tab the kernel
+// ranks highest goes, however small. In any other guest nothing happens.
+// Before, the proxy was slowed, paused and killed (adversarial review of
+// #3967, and a rig run 2026-11-30, #3881).
+func TestPtGuardNeverSlowsTheProxyWhenEveryTabIsSmall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name        string
+		guest       bool
+		big         int // pages of the one bigger tab, 0 for none
+		want, event string
+	}{
+		{"every tab is small", true, 0, "KILL 108",
+			"stopped chromium (pid 108, 0.0 GB), a part of chromium (pid 90) its program marks as the first to give up memory."},
+		{"the browser process holds more than its one big tab", true, 25600, "KILL 109",
+			"stopped chromium (pid 109, 0.1 GB), a part of chromium (pid 90) its program marks as the first to give up memory."},
+		{"not a browser guest", false, 0, "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			if c.guest {
+				writeFile(t, root, "run/pt/guard.kind", "browser\n")
+			}
+			proc(t, root, "70", "sh", "1", 256, "0", "666")
+			proc(t, root, "80", "node", "70", 10240, "0", "670") // the proxy, 40 MiB
+			proc(t, root, "90", "chromium", "70", 51200, "0", "680")
+			proc(t, root, "91", "chromium", "90", 2560, "0", "660")
+			procs := "70\n80\n90\n91\n"
+			for i := 0; i < 8; i++ {
+				pid := fmt.Sprint(101 + i)
+				proc(t, root, pid, "chromium", "91", 14080, "300", fmt.Sprint(1001+i)) // 55 MiB
+				procs += pid + "\n"
+			}
+			if c.big > 0 {
+				proc(t, root, "109", "chromium", "91", c.big, "300", "990") // 100 MiB, ranked lower
+				procs += "109\n"
+			}
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", procs)
+			nap(t, root, decayAfterKill+`; echo "900000 $((10240 + (n + 1) * 512)) 10 1 0 0 0" > $R/proc/80/statm`)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+			if got := readFile(t, root, "run/pt/killed"); got != c.want {
+				t.Errorf("killed %q, want %q", got, c.want)
+			}
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+				t.Errorf("pt-hog holds %q: the proxy was slowed", got)
+			}
+			ev := readFile(t, root, "run/pt/events")
+			if !strings.Contains(ev, c.event) || strings.Contains(ev, "node") {
+				t.Errorf("events lack %q or name the proxy:\n%s", c.event, ev)
+			}
+			if c.event == "" && ev != "" {
+				t.Errorf("a guest that is not a browser lost something for a small pick:\n%s", ev)
+			}
+		})
+	}
+}
+
+// A process outside the browser was the pick, was slowed and exited while the
+// stall went on, and the browser's tabs, stalled, never grow: the guard still
+// takes the heaviest tab (the browser marks it to go first), where before it
+// waited for a pick growing 64 MiB a second and took nothing for as long as
+// the stall lasted. Nothing else is slowed.
+func TestPtGuardTakesATabAfterTheSlowedPickExits(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "70", "sh", "1", 256, "0", "666")
+	proc(t, root, "77", "python3", "70", 25600, "0", "690")
+	proc(t, root, "80", "node", "70", 12800, "0", "670")
+	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+	proc(t, root, "92", "chromium", "91", 153600, "300", "1010")
+	proc(t, root, "93", "chromium", "91", 179200, "300", "1012")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "70\n77\n80\n90\n91\n92\n93\n")
+	// The guard's nap: python3 grows 4 MiB a second until it is slowed, then
+	// exits (its /proc entry goes) and the stall stays at 48%, until a tab is
+	// killed.
+	writeFile(t, root, "run/pt/sleep", fmt.Sprintf(`#!/bin/sh
+R=%[1]s
+if grep -qx 77 $R/sys/fs/cgroup/pt-hog/cgroup.procs 2>/dev/null; then rm -rf $R/proc/77
+elif [ -d $R/proc/77 ]; then read -r a b rest < $R/proc/77/statm; echo "$a $((b + 1024)) $rest" > $R/proc/77/statm; fi
+[ -e $R/run/pt/killed ] && printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n' > $R/proc/pressure/memory
+exec sleep "$1"
+`, root))
+	if err := os.Chmod(filepath.Join(root, "run/pt/sleep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=5"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 93" {
+		t.Errorf("killed %q, want the browser's heaviest tab (93) after the slowed pick exited", got)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, want := range []string{
+		"slowed python3 (pid 77)",
+		"stopped chromium (pid 93, 0.7 GB), which its program marks as the first to give up memory.",
+	} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events lack %q:\n%s", want, ev)
+		}
+	}
+	if strings.Count(ev, "slowed") != 1 {
+		t.Errorf("something besides the first pick was slowed:\n%s", ev)
+	}
+}
+
+// Forty CLIs of 50 MiB each, started by one script in one process group, fill a
+// box (2 GiB together) beside a 60 MiB daemon, the biggest single process: the
+// pick is small, so it is never slowed itself, but it is still weighed against
+// its group, and the group is slowed, paused and stopped as a whole (prod
+// 2026-11-28 with every member under pt-hog's ceiling). The previous head of
+// #3967 did nothing and left the box stalled.
+func TestPtGuardStopsAGroupOfSmallProcesses(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	member(t, root, "260", "daemon", "1", "260", 15360, "0") // 60 MiB, alone in its group
+	member(t, root, "700", "bash", "1", "700", 1000, "0")
+	work := "260\n700\n"
+	var want []string
+	for i := 0; i < 40; i++ {
+		pid := fmt.Sprint(701 + i)
+		member(t, root, pid, "cli", "700", "700", 12800, "0") // 50 MiB
+		work += pid + "\n"
+		want = append(want, pid)
+	}
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+	killed := strings.Fields(strings.ReplaceAll(readFile(t, root, "run/pt/killed"), "KILL", ""))
+	sort.Strings(killed)
+	sort.Strings(want)
+	if strings.Join(killed, " ") != strings.Join(want, " ") {
+		t.Errorf("killed %v, want the 40 processes of the group (701-740)", killed)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, w := range []string{
+		"slowed the 40 processes of cli's group (pgid 700), which hold 2.0 GB together",
+		"stopped the 40 processes of cli's group (pgid 700, 2.0 GB) so the box stays usable",
+	} {
+		if !strings.Contains(ev, w) {
+			t.Errorf("events lack %q:\n%s", w, ev)
+		}
+	}
+	if strings.Contains(ev, "daemon") {
+		t.Errorf("the small pick itself was slowed:\n%s", ev)
+	}
+}
+
+// browserFrame writes a browser as its supervisor runs it (2026-12-03, Dev):
+// the supervisor shell (70), the subshell looping the CDP proxy (75), the proxy
+// (80: node, parent that shell, uid 1000), the Chromium browser process (90,
+// parent the supervisor, uid 1000), its zygote (91) and the tabs under it,
+// marked to go first, pid -> resident pages, ranked by pid order and score.
+func browserFrame(t *testing.T, root string, proxy, browser int, tabs map[string]int, scores map[string]string) string {
+	t.Helper()
+	writeFile(t, root, "run/pt/guard.kind", "browser\n")
+	proc(t, root, "70", "sh", "1", 256, "0", "666")
+	proc(t, root, "75", "sh", "70", 256, "0", "666")
+	proc(t, root, "80", "node", "75", proxy, "0", "670")
+	writeFile(t, root, "proc/80/status", "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\n")
+	proc(t, root, "90", "chromium", "70", browser, "0", "680")
+	writeFile(t, root, "proc/90/status", "Name:\tchromium\nUid:\t1000\t1000\t1000\t1000\n")
+	proc(t, root, "91", "chromium", "90", 2560, "0", "660")
+	work := "70\n75\n80\n90\n91\n"
+	for _, pid := range []string{"92", "93", "94"} {
+		if pages, ok := tabs[pid]; ok {
+			proc(t, root, pid, "chromium", "91", pages, "300", scores[pid])
+			work += pid + "\n"
+		}
+	}
+	return work
+}
+
+// In a browser guest the browser's own frame, the CDP proxy and the Chromium
+// browser process, is never slowed, paused or killed, however big or fast:
+// the proxy growing 8 MiB a second past pt-hog's ceiling, a burst of 80 MiB a
+// second (a restricted browser's filter buffering a big screenshot frame), a
+// proxy holding 100 MiB, or the browser process as the pick. A tab goes
+// instead. Before, each was slowed, then paused, then killed: the proxy takes
+// every client with it, the browser process the whole session (review of
+// #3967).
+func TestPtGuardNeverTouchesTheBrowsersFrame(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	tabs3 := map[string]int{"92": 38400, "93": 40960, "94": 35840} // 150, 160, 140 MiB
+	scores := map[string]string{"92": "1010", "93": "1012", "94": "1011"}
+	for _, c := range []struct {
+		name           string
+		proxy, browser int
+		tabs           map[string]int
+		grow           string // the proxy's pages after n+1 naps
+		ticks          string
+		first          string
+	}{
+		{"the proxy grows 8 MiB a second past pt-hog's ceiling", 10240, 12800, tabs3, "10240 + (n + 1) * 2048", "8", "KILL 93"},
+		{"the proxy bursts 80 MiB a second", 10240, 12800, tabs3, "10240 + (n + 1) * 20480", "3", "KILL 93"},
+		{"the proxy holds 100 MiB", 25600, 20480, map[string]int{"92": 23040, "93": 23040, "94": 23040}, "", "3", "KILL 93"},
+		{"the browser process is the pick", 10240, 51200, map[string]int{"92": 12800, "93": 12800, "94": 12800}, "", "3", "KILL 93"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", browserFrame(t, root, c.proxy, c.browser, c.tabs, scores))
+			step := "inc=900000 avg=70"
+			if c.grow != "" {
+				step += `; echo "900000 $((` + c.grow + `)) 10 1 0 0 0" > $R/proc/80/statm`
+			}
+			nap(t, root, step) // the stall never ends: the guard keeps acting
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=" + c.ticks}, memTicks...)...)
+			killed := readFile(t, root, "run/pt/killed")
+			if !strings.HasPrefix(killed, c.first) {
+				t.Errorf("killed %q, want %s first", killed, c.first)
+			}
+			for _, k := range strings.Split(killed, "\n") {
+				if k != "KILL 92" && k != "KILL 93" && k != "KILL 94" {
+					t.Errorf("killed %q: only tabs may go (all: %q)", k, killed)
+				}
+			}
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+				t.Errorf("pt-hog holds %q: the frame was slowed", got)
+			}
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.freeze"); got == "1" {
+				t.Errorf("pt-hog is frozen")
+			}
+			if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "slowed") || strings.Contains(ev, "paused") || strings.Contains(ev, "node") {
+				t.Errorf("events slow, pause or name the proxy:\n%s", ev)
+			}
+		})
+	}
+}
+
+// The frame runs as the browser's user: a root process named like Chromium (a
+// root chromedriver, a crash handler reparented to init) is never protected.
+// As the pick, holding 200 MiB beside small tabs, it is slowed as any hog; the
+// browser user's browser process in the same place costs a tab instead.
+func TestPtGuardProtectsOnlyTheBrowsersOwnChromium(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name, uid, hog, killed string
+	}{
+		{"a root chromium", "0", "90", ""},
+		{"the browser user's chromium", "1000", "", "KILL 93"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			work := browserFrame(t, root, 10240, 51200, map[string]int{"92": 12800, "93": 12800, "94": 12800},
+				map[string]string{"92": "1010", "93": "1012", "94": "1011"})
+			writeFile(t, root, "proc/90/status", "Name:\tchromium\nUid:\t"+c.uid+"\t"+c.uid+"\t"+c.uid+"\t"+c.uid+"\n")
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=1"}, memTicks...)...)
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != c.hog {
+				t.Errorf("pt-hog holds %q, want %q", got, c.hog)
+			}
+			if got := readFile(t, root, "run/pt/killed"); got != c.killed {
+				t.Errorf("killed %q, want %q", got, c.killed)
+			}
+		})
+	}
+}
+
+// The backstop: a protected process that alone holds more than half of the
+// guest's RAM is a leak, not the frame. A proxy holding 60% of a 2 GiB browser
+// with no tab to take is an ordinary pick: slowed, paused, then killed (the
+// supervisor starts it again), not left to stall the box until the kernel's
+// OOM kill. One holding 30% with no tab is left alone.
+func TestPtGuardBackstopsALeakingProxy(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	const ramK = 2097152 // 2 GiB
+	for _, c := range []struct {
+		name   string
+		share  int // per cent of RAM the proxy holds
+		killed string
+		events []string
+	}{
+		{"a proxy holding 60%", 60, "KILL 80", []string{"slowed node (pid 80)", "paused node (pid 80)", "stopped node (pid 80, 1.2 GB)"}},
+		{"a proxy holding 30%", 30, "", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\n", ramK))
+			work := browserFrame(t, root, ramK/4*c.share/100, 25600, map[string]int{}, nil)
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+			if got := readFile(t, root, "run/pt/killed"); got != c.killed {
+				t.Errorf("killed %q, want %q", got, c.killed)
+			}
+			ev := readFile(t, root, "run/pt/events")
+			for _, w := range c.events {
+				if !strings.Contains(ev, w) {
+					t.Errorf("events lack %q:\n%s", w, ev)
+				}
+			}
+			if c.events == nil && ev != "" {
+				t.Errorf("a proxy under half of RAM was acted on:\n%s", ev)
+			}
+		})
+	}
+}
+
+// Only the frame is protected: a user's own process in a browser guest (run as
+// root through the exec API) is the hog and is slowed as ever, and outside a
+// browser guest the same proxy-shaped node holding 100 MiB is slowed as before.
+func TestPtGuardProtectsOnlyTheFrameOfABrowser(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	t.Run("a user's process in a browser guest", func(t *testing.T) {
+		root := memRoot(t)
+		work := browserFrame(t, root, 10240, 12800, map[string]int{"92": 12800}, map[string]string{"92": "1010"})
+		proc(t, root, "77", "python3", "50", 307200, "0", "700")
+		writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work+"77\n")
+		runGuard(t, root, append([]string{"PT_GUARD_TICKS=1"}, memTicks...)...)
+		if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "77" {
+			t.Errorf("pt-hog holds %q, want the user's python3 (77)", got)
+		}
+	})
+	t.Run("not a browser guest", func(t *testing.T) {
+		root := memRoot(t)
+		work := browserFrame(t, root, 25600, 20480, map[string]int{"92": 23040}, map[string]string{"92": "1010"})
+		writeFile(t, root, "run/pt/guard.kind", "\n")
+		writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+		runGuard(t, root, append([]string{"PT_GUARD_TICKS=1"}, memTicks...)...)
+		if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "80" {
+			t.Errorf("pt-hog holds %q, want the node (80), as before", got)
+		}
+	})
+}
+
 // A headful browser in the shape its supervisor runs it: beside Chromium, the
 // display server it draws on (Xvfb, the biggest process here and unmarked)
 // and the window manager. The display is never the pick: slowing it stalls
 // every tab and killing it takes the browser down. The browser's heaviest tab
 // is killed instead, and nothing is slowed.
 func TestPtGuardNeverPicksTheDisplayOfAHeadfulBrowser(t *testing.T) {
+	// Xvfb, and TigerVNC's Xvnc, which replaced it so the display also streams to live links.
+	for _, display := range []string{"Xvfb", "Xtigervnc"} {
+		t.Run(display, func(t *testing.T) { ptGuardSparesDisplay(t, display) })
+	}
+}
+
+func ptGuardSparesDisplay(t *testing.T, display string) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
 	root := memRoot(t)
 	proc(t, root, "70", "sh", "1", 256, "0", "666")
-	proc(t, root, "75", "Xvfb", "70", 307200, "0", "700")
+	proc(t, root, "75", display, "70", 307200, "0", "700")
 	proc(t, root, "76", "openbox", "70", 2560, "0", "666")
 	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
 	proc(t, root, "91", "chromium", "90", 12800, "0", "670")
@@ -794,7 +1297,7 @@ func TestPtGuardNeverPicksTheDisplayOfAHeadfulBrowser(t *testing.T) {
 	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
 		t.Errorf("pt-hog holds %q: something was slowed", got)
 	}
-	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "Xvfb") || strings.Contains(ev, "openbox") {
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, display) || strings.Contains(ev, "openbox") {
 		t.Errorf("events touch the display:\n%s", ev)
 	}
 }

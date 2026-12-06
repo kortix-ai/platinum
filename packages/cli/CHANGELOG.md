@@ -3,14 +3,17 @@
 ## Unreleased
 
 ### Added
-- Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
-  --console-events` turns them on.
+- `pt browser create --start-url <url>` opens the URL in the browser's start tab before it prints the CDP URL.
+- `pt browser save-profile <id> <profile> --require-origins o1,o2 [--min-cookies n]`: a guarded save, refused (and the
+  profile kept) when the browser holds too few cookies for those origins.
 
 ## 0.9.0
 
-The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.8.2 lacked everything below.
+The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.2 lacked everything below.
 
 ### Added
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
+  --console-events` turns them on.
 - `pt browser profile create|list|get|rm|upload|download`, `pt browser save-profile <id> <profile>` and
   `pt browser create --browser-profile bpf_…`: saved cookies and localStorage that a new browser starts with.
 - `pt browser live-url <id>` (`--mode view|control`, `--ttl`, `--cdp`) prints a link to the browser's screen;
@@ -37,6 +40,10 @@ The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb
   rows that carry every pair. Repeat the flag for more pairs.
 - `pt browser profile create <name> --sealed` and `pt browser profile seal <id>` make a sealed profile: browsers still load
   it and save to it, and `download` is refused for every key. `pt browser profile list` shows a `sealed` column.
+- Full browser profiles: `pt browser profile create <name> --full` and `pt browser save-profile <id> <profile-id> --full`
+  keep a browser's whole Chromium profile directory (IndexedDB, service workers, saved passwords) as versions;
+  `pt browser profile upload|download <id> <file> --archive` move a tar.zst of it; `pt browser profile versions <id>` and
+  `pt browser profile rollback <id> <version>` list and restore versions.
 
 ## 0.8.2
 

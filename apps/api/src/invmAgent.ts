@@ -1036,7 +1036,7 @@ export async function openProxyReplyStream<A extends { ok: boolean; error?: stri
   return { ack, size, stream, release };
 }
 
-type ReadFileStreamResult = {
+export type ReadFileStreamResult = {
   size: number;
   mode: number;
   /** The payload: the whole file, or the requested window when `range` is given. */

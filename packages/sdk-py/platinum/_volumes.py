@@ -1252,18 +1252,32 @@ def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
     return {} if sync_mode is None else {"sync_mode": sync_mode}
 
 
+def _type_body(type: Optional[str], sync_mode: Optional[str]) -> Dict[str, Any]:
+    return {**({} if type is None else {"type": type}), **_sync_body(sync_mode)}
+
+
 def _create_body(name: str, type: Optional[str], sync_mode: Optional[str]) -> Dict[str, Any]:
-    return {"name": name, **({} if type is None else {"type": type}), **_sync_body(sync_mode)}
+    return {"name": name, **_type_body(type, sync_mode)}
 
 class _Volumes:
     def __init__(self, client: Any):
         self._c = client
 
-    def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """The volume called ``name``, created as a ``"block"`` volume (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored: a new volume is ``"drive"``, and an existing one opens in the mode it has."""
+    def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> Volume:
+        """The volume called ``name``, created if it does not exist.
+
+        A new volume is ``"sharedfs"`` unless ``type`` is ``"block"`` or ``sync_mode`` is ``"git"``
+        (``"drive"`` alone does not ask for block here); with no ``type`` and no host serving shared
+        volumes it is ``"block"``. ``type="sharedfs"`` where no host serves them is a 503
+        ``sharedfs_unavailable``, and with ``sync_mode="git"`` a 400.
+
+        An existing volume opens as it is: ``type`` is ignored, so a volume of the other type comes
+        back without an error (check :attr:`Volume.type`). With ``sync_mode``, an existing volume in
+        the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where
+        the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
-        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
+        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_type_body(type, sync_mode)))
 
     def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> Volume:
         """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
@@ -1896,10 +1910,10 @@ class _AsyncVolumes:
     def __init__(self, client: Any):
         self._c = client
 
-    async def open(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+    async def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> AsyncVolume:
         if _VOLUME_ID.match(str(name or "")):
             return await self.get(name)
-        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
+        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_type_body(type, sync_mode)))
 
     async def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> AsyncVolume:
         _volume_segment(name)

@@ -32,7 +32,7 @@ import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw, recipeRefsRaw } from './format';
-import { forgetPacks, reapPendingChunks } from './chunks';
+import { forgetPacks } from './chunks';
 import { reapRecipeBundles, volBundleReapIO } from './bundles';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
@@ -406,7 +406,6 @@ export async function runRetention(now = Date.now(), retain: typeof retainVolume
   // purge does not look at pins: its expired commits wait for a pass that
   // gets through it.
   const purged = await purgeExpired(now - trashMs, new Set(failed));
-  await reapPendingChunks(now).catch((e) => console.warn(`[vol-gc] reap pending chunk claims: ${e?.message ?? e}`));
   await dropIdleSubimages(now - (days * DAY));
   // Row reaping is housekeeping: a slow batch must not fail the pass (its
   // purge already ran) nor keep the stale-job page below from running.
@@ -1963,17 +1962,6 @@ function volLoopDb(): object | null {
 
 export function runReapers(): Promise<void> {
   return runInLane(volLoopDb(), reapAll);
-}
-
-/**
- * Run `fn` on the reapers' client (volLoopDb), for other background volume
- * jobs that must not hold request connections (vol/chunkCatalogCopy.ts).
- * Its statements get the same VOL_LOOP_STATEMENT_DEADLINE_MS. `fn` awaits its
- * statements: a drizzle query returned unawaited is lazy, and runs where it is
- * awaited, outside the lane.
- */
-export function inVolLoopLane<T>(fn: () => Promise<T>): Promise<T> {
-  return runInLane(volLoopDb(), fn);
 }
 
 /**

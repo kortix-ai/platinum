@@ -1,0 +1,128 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-profile-external-id",
+  "pr": 4104,
+  "commit": "d364e75eb3dec483f6c3240ccb472653f59a06fb",
+  "claim": "Kortix can name each account's profile by its own id, hold one browser per profile with a 409 naming the holder, and read final usage and per-profile proxy bytes: 5/5 racing creates converge.",
+  "metrics": [
+    {
+      "name": "racing creates of one account's profile that answer the profile's id",
+      "unit": "answers",
+      "before": 1,
+      "after": 5,
+      "n": 5,
+      "where_before": "dev",
+      "where_after": "local",
+      "source": "Before: 5 concurrent POST /v1/browsers/profiles {name} of one name on api-dev.platinum.dev (main df4edce6d): [201 with id] + 4 x [409 name_taken, no id]; {external_id} answered 400 Unrecognized key (scratch race.ts). After: giga browsers.profile_external_id against bun src/server.ts at this commit on Postgres 18, both migration lanes: 5 concurrent creates of one external_id answered one id, 1 created (metric racing_creates_answered_one_id=5/5, run 20261205T110936-4586b4)."
+    },
+    {
+      "name": "second creates from a profile its exclusive browser holds that are refused naming the holder",
+      "unit": "creates",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/browsers.profileAccounts.int.test.ts (bun 1.4.2, Postgres 18, both migration lanes). After (42344e6c8): an exclusive and a plain create from the held profile both answered 409 profile_in_use with browser_id = the holder, no browser made. Before (source reverted to gh/main df4edce6d): the exclusive create answered 400 Unrecognized key, and the off test shows two creates from one profile both 201."
+    },
+    {
+      "name": "giga browsers.profile_external_id passing against a local API",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.profile_external_id, API from bun src/server.ts (bun 1.4.2) on one migrated Postgres 18. Before: the 5 changed source files reverted to gh/main df4edce6d, run 20261205T111005-d85294 FAIL (create with external_id -> 400). After: this commit, run 20261205T110936-4586b4 PASS."
+    },
+    {
+      "name": "Dev, main: a deleted browser's residential_bytes read at the delete, as a share of its final count",
+      "unit": "%",
+      "after": 19.7,
+      "n": 1,
+      "where": "dev",
+      "source": "GET /v1/browsers/brw_01M92XHNMFT46S6Q09623MPC5N on api-dev.platinum.dev, managed proxy US, 4 pages loaded over restricted CDP: residential_bytes 956779 at the delete, 4846456 at +2, +5 and +12 min (scratch measure.ts, run1.jsonl). Documented in docs/browsers-profiles.md: read usage 2 min or more after the delete."
+    },
+    {
+      "name": "Dev, main: browsers from one profile (managed proxy US) leaving from the same exit IP",
+      "unit": "browsers",
+      "after": 2,
+      "n": 2,
+      "where": "dev",
+      "source": "Two browsers created one after the other from profile bpf_01M92XHNK1S4747G80J9Z195E1 on api-dev.platinum.dev with proxy {type: managed, country: US}: proxy.exit_ip 136.62.149.89 for both (scratch measure.ts, run1.jsonl, 2026-12-05 10:56 UTC)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_browsers_profile_accounts.py::browsers.profile_external_id",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.profile_external_id against bun src/server.ts at this commit: PASS, run 20261205T110936-4586b4",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against an API built from gh/main df4edce6d source on the same DB (run 20261205T111005-d85294): FAIL, create with external_id -> 400 body: Unrecognized key external_id."
+    },
+    {
+      "id": "apps/api/src/api/browsers.profileExternalId.int.test.ts (5 tests: off by default, idempotent create, 5 racing creates converge, lookup and org isolation, PATCH 409 external_id_taken and clear)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pa_extid_1796468422 at 464bda68e, and again at 42344e6c8 on pa_accts_1796470023 mise exec bun@1.4.2 -- bun test src/api/browsers.profileExternalId.int.test.ts: 5 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With profiles.ts, browserProfiles.ts, config.ts, schema.ts and service.ts reverted to gh/main df4edce6d: 0 pass, 5 fail; the off test received a 400 where 403 browser_accounts_not_enabled was expected, the create test 400 where 201 was expected."
+    },
+    {
+      "id": "apps/api/src/api/browsers.profileAccounts.int.test.ts (7 tests: off by default, exclusive hold and 409 naming the holder, two exclusive creates at once, holder gone or failed create frees it, usage.final, billing events include=browser with profile_id, a profile's usage)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pa4104_1796472797 mise exec bun@1.4.2 -- bun test src/api/browsers.profileAccounts.int.test.ts at d364e75eb: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With browserProfiles.ts, billingEvents.ts, browsers/profiles.ts and browsers/usage.ts put back to efcf35c45: 4 pass, 3 fail (no /profiles/:id/usage route, no profile_id on include=browser); with the source of gh/main: 0 pass, all fail."
+    },
+    {
+      "id": "verify/giga/test_browsers_profile_accounts.py",
+      "kind": "unit",
+      "command": "python3 unittest discover verify/giga -p test_browsers_profile_accounts.py: 8 tests OK (both checks pass on the contract, fail without it; the heavy check also reads the profile's usage and profile_id on the feed)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/browser-profile-external-id.test.ts and packages/sdk-py/tests/test_browser_profile_external_id.py",
+      "kind": "unit",
+      "command": "at d364e75eb: sdk-ts bun test 253 pass, 2 skip, 0 fail and tsc clean; sdk-py python -m pytest 274 passed, 7 skipped; MCP packages/mcp bun test test/browsers.test.ts 26 pass, 0 fail (browser_get passes usage.final through)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api integration files: 9 browser files, both new files, billingEventsTypeIndex, volumeBillingEvents, residentialProxy, usageReaderConsistency and the browser/billing importers (19 files)",
+      "kind": "integration",
+      "command": "cd apps/api && cat int2.txt | scripts/test-files.sh $L 1 at d364e75eb (bun 1.4.2): 19 file(s) in 69s, 1 at a time: 0 failed",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "464bda68ec5f9057976a8335acb503b9d96d548e",
+      "result": "pass",
+      "detail": "browsers.profile_external_id PASS on a local API at this commit (run 20261205T110936-4586b4): without the grant a create with external_id answered 403 browser_accounts_not_enabled and made nothing; with it, an idempotent create, 5 racing creates answered one id, ?external_id= found exactly it, PATCH 409 external_id_taken named the holder; the grant was put back.",
+      "source": "verify/giga/giga.py run --target local --check browsers.profile_external_id,browsers.profile_tenancy (both PASS), API from bun src/server.ts on a throwaway Postgres 18 with both migration lanes applied"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic tests browsers.profile_external_id and browsers.profile_exclusive on the load lane, and a live-dev eval of this commit",
+      "why": "The lane runs both on this PR's head (they grant browserAccounts with the lane's operator credential; the exclusive check needs browser hosts, which a local API has not); Dev runs main, so a live-dev eval waits for the merge."
+    },
+    {
+      "what": "usage.final on Dev for this commit",
+      "why": "Dev runs main. The int test drives every input of the rule (delete age, finalized_at, meter quiet); the 2-minute bound is the Dev measurement on main recorded in metrics."
+    }
+  ],
+  "rollback": "Unset the grant: PATCH /internal/admin/org-overrides/$ORG {\"unset\": [\"browserAccounts\"]}, then revert the PR. Migration 0221 (two nullable columns) and the hand-lane indexes are expand-only and may stay.",
+  "links": [
+    "docs/browsers-profiles.md",
+    "docs/billing.md",
+    "apps/api/src/browsers/profileLease.ts",
+    "verify/giga/checks_browsers_profile_accounts.py",
+    "apps/api/src/api/browsers.profileExternalId.int.test.ts",
+    "apps/api/src/api/browsers.profileAccounts.int.test.ts"
+  ]
+}

@@ -2,12 +2,14 @@
 // what a view and a control link's commands become, what an agent's become while a handoff is
 // active, the page's own Platinum.* calls, and the guest's events on their way to a link.
 
-import { beforeEach, expect, test } from 'bun:test';
+import { beforeEach, expect, setSystemTime, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { _test, cdpMessage, retireLiveRelay, tagCdpSocket } from './liveRelay';
+import { SCREEN_MESSAGE_MAX, _test, cdpMessage, CONTEXT_BYTES_PER_ORG, CONTEXT_BYTES_PER_SANDBOX, CONTEXT_EVENT_MAX, CONTEXTS_MAX, retireLiveRelay, screenPathLike, screenRefusal, tagCdpSocket } from './liveRelay';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { HANDOFF_SETTLE_MS, type HandoffRecord, type LiveClaims } from './live';
+import { RFB_SLICE_STEPS, RFB_VERSION } from './rfbScope';
+import { K, __setConfigValueForTest } from '../config';
 
 type Sent = { toGuest: string[]; toClient: string[]; closed?: [number, string] };
 function socket(port = 3000, sbx = 'sbx_A') {
@@ -33,6 +35,11 @@ const handoff = (over: Partial<HandoffRecord> = {}): HandoffRecord => ({
   expires_at: new Date(Date.now() + 600_000).toISOString(), ended_at: null, note: null, ...over,
 });
 const msg = (m: object) => JSON.stringify(m);
+/** An evaluation's answer whose script threw `Error: <message>` (liveScope.ts thrownAnswer). */
+const thrown = (id: number, message: string, sessionId?: string) => {
+  const exception = { type: 'object', subtype: 'error', className: 'Error', description: `Error: ${message}` };
+  return { id, ...(sessionId ? { sessionId } : {}), result: { result: exception, exceptionDetails: { exceptionId: 1, text: message, lineNumber: 0, columnNumber: 0, exception } } };
+};
 /** A handoff every control-plane process has read by now: its control links take input. */
 const settled = (over: Partial<HandoffRecord> = {}) => handoff({ input_at: new Date(Date.now() - 1).toISOString(), ...over });
 /** A live link's client once the relay's own target discovery is answered, as Chromium answers it. */
@@ -386,6 +393,7 @@ test('block "all": an answer to a command sent before the handoff is withheld; o
   await tagCdpSocket(ws.data);
   const client = ws.data.wrapClient(ws);
   // Sent before the handoff: no gate, the gateway forwards it as it is.
+  expect(cdpMessage(ws, msg({ id: 39, method: 'DOM.getOuterHTML', params: { nodeId: 1 }, sessionId: 'S' }))).toBe(false);
   expect(cdpMessage(ws, msg({ id: 40, method: 'Runtime.evaluate', params: { expression: 'waitForCode()', awaitPromise: true, returnByValue: true }, sessionId: 'S' }))).toBe(false);
   _test.gates.set('sbx_A', handoff({ block: 'all' }));
   cdpMessage(ws, msg({ id: 41, method: 'Target.getTargets', params: {} }));
@@ -393,8 +401,12 @@ test('block "all": an answer to a command sent before the handoff is withheld; o
   const relayId = JSON.parse(s.toGuest.at(-1)!).id;
   expect(relayId).toBeLessThan(0);
   client.send(msg({ id: 40, sessionId: 'S', result: { result: { type: 'string', value: '482913' } } }));
-  const late = JSON.parse(s.toClient.at(-1)!);
-  expect(late).toEqual({ id: 40, sessionId: 'S', error: { code: -32000, message: 'the answer is withheld: a person has control of this browser (handoff hnd_A); send the command again once it ends' } });
+  // An evaluation's answer is withheld as its script throwing the refusal (a CDP error there
+  // Playwright reports as a navigation); any other answer as a CDP error.
+  const why = 'the answer is withheld: a person has control of this browser (handoff hnd_A); retry once it ends';
+  expect(JSON.parse(s.toClient.at(-1)!)).toEqual(thrown(40, why, 'S'));
+  client.send(msg({ id: 39, sessionId: 'S', result: { outerHTML: '<input value=482913>' } }));
+  expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 39, sessionId: 'S', error: { code: -32000, message: why } });
   client.send(msg({ id: relayId, result: { targetInfos: [{ targetId: 'T', type: 'page', title: 'Code 482913', url: 'https://a.example/cb?code=482913' }] } }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 41, result: { targetInfos: [{ targetId: 'T', type: 'page', title: '', url: 'https://a.example/cb' }] } });
   // Under block "input" answers pass as they are.
@@ -420,7 +432,7 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   // Chromium answers the evaluate (id 7) with what the person typed: withheld.
   client.send(msg({ id: 7, sessionId: 'S', result: { result: { type: 'string', value: '482913' } } }));
   expect(s.toClient.join('')).not.toContain('482913');
-  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('the answer is withheld');
+  expect(JSON.parse(s.toClient.at(-1)!).result.exceptionDetails.text).toContain('the answer is withheld');
   // And the release's answer comes back under the agent's id 7.
   client.send(msg({ id: sent.id, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 7, sessionId: 'S', result: {} });
@@ -430,6 +442,305 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   _test.gates.delete('sbx_A');
   client.send(msg({ id: late, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 8, sessionId: 'S', result: {} });
+});
+
+test('block "all": right after refusing a Runtime.evaluate in a named context, the relay announces the context again, as Chromium announced it', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const ctx = (id: number, frameId: string, over: object = {}) => ({
+    id, origin: 'https://a.example', name: '', uniqueId: `-1.${id}`, auxData: { isDefault: true, type: 'default', frameId }, ...over,
+  });
+  const utility = ctx(6, 'F', { name: '__utility', auxData: { isDefault: false, type: 'isolated', frameId: 'F' } });
+  // Before the handoff: the main world and an isolated one on page session S, and a context on session D.
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(5, 'F') }, sessionId: 'S' }));
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: utility }, sessionId: 'S' }));
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'G') }, sessionId: 'D' }));
+  _test.started(handoff({ block: 'all' }));
+  // During it, one made by the person's navigation.
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(7, 'F') }, sessionId: 'S' }));
+  const refuse = (id: number, params: object, sessionId: string) => {
+    const n = s.toClient.length;
+    expect(cdpMessage(ws, msg({ id, method: 'Runtime.evaluate', params, sessionId }))).toBe(true);
+    const out = s.toClient.slice(n).map((m) => JSON.parse(m));
+    expect(out[0]).toEqual(thrown(id, 'Runtime.evaluate is refused: a person has control of this browser (handoff hnd_A); retry once it ends', sessionId));
+    return out.slice(1);
+  };
+  const again = (context: object, sessionId: string) => [{ method: 'Runtime.executionContextCreated', params: { context }, sessionId }];
+  expect(refuse(1, { expression: 'setUp()', contextId: 5 }, 'S')).toEqual(again(ctx(5, 'F'), 'S'));
+  expect(refuse(2, { expression: 'setUp()', uniqueContextId: '-1.6' }, 'S')).toEqual(again(utility, 'S'));
+  expect(refuse(3, { expression: 'setUp()', contextId: 7 }, 'S')).toEqual(again(ctx(7, 'F'), 'S'));
+  // Not again: the session's default context (none named), and one Chromium has since destroyed,
+  // cleared, or whose session detached.
+  expect(refuse(4, { expression: '1' }, 'S')).toEqual([]);
+  client.send(msg({ method: 'Runtime.executionContextDestroyed', params: { executionContextId: 7, executionContextUniqueId: '-1.7' }, sessionId: 'S' }));
+  expect(refuse(5, { expression: 'setUp()', contextId: 7 }, 'S')).toEqual([]);
+  client.send(msg({ method: 'Target.detachedFromTarget', params: { sessionId: 'D', targetId: 'TD' } }));
+  expect(refuse(6, { expression: 'setUp()', contextId: 1 }, 'D')).toEqual([]);
+  client.send(msg({ method: 'Runtime.executionContextsCleared', params: {}, sessionId: 'S' }));
+  expect(refuse(7, { expression: 'setUp()', contextId: 5 }, 'S')).toEqual([]);
+  expect(s.toGuest).toEqual([]);
+});
+
+test('block "input": the agent\'s refused click carries to its next handle lookup in that handoff, and no further', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const h = handoff({ id: 'hnd_I', block: 'input' });
+  _test.started(h);
+  const call = (id: number) => msg({ id, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' }, sessionId: 'S' });
+  expect(cdpMessage(ws, call(1))).toBe(true);
+  expect(cdpMessage(ws, msg({ id: 2, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 1, y: 1 }, sessionId: 'S' }))).toBe(true);
+  // Playwright's cleanup of the attempt (a call that returns a value) runs; its next lookup is refused.
+  expect(cdpMessage(ws, msg({ id: 8, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '(h) => h.stop()', objectId: 'i', returnByValue: true }, sessionId: 'S' }))).toBe(true);
+  expect(cdpMessage(ws, call(3))).toBe(true);
+  expect(cdpMessage(ws, call(4))).toBe(true);
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1, 8, 4]);
+  const why = 'Input.dispatchMouseEvent is refused: a person has control of this browser (handoff hnd_I); retry once it ends';
+  expect(s.toClient.map((m) => JSON.parse(m))).toEqual([{ id: 2, sessionId: 'S', error: { code: -32000, message: why } }, thrown(3, why, 'S')]);
+  // Refused again, then the handoff ends: the read after it is the agent's, untouched, and the
+  // next handoff's first read is not answered with the last one's refusal.
+  cdpMessage(ws, msg({ id: 5, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S' }));
+  _test.ended({ ...h, status: 'done' });
+  expect(cdpMessage(ws, call(6))).toBe(false);
+  _test.started({ ...h, id: 'hnd_J' });
+  expect(cdpMessage(ws, call(7))).toBe(true);
+  expect(JSON.parse(s.toGuest.at(-1)!).id).toBe(7);
+  // The review's carry probe: a key refused on tab A does not answer a lookup on tab B, then or
+  // 5 s later; nor tab A's own, 5 s later.
+  const onB = (id: number) => msg({ id, method: 'Runtime.callFunctionOn', params: { functionDeclaration: 'function(){ return this.body }', objectId: 'b' }, sessionId: 'B' });
+  cdpMessage(ws, msg({ id: 9, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
+  expect(cdpMessage(ws, onB(10))).toBe(true);
+  try {
+    setSystemTime(new Date(Date.now() + 5000));
+    expect(cdpMessage(ws, onB(11))).toBe(true);
+    expect(cdpMessage(ws, call(12))).toBe(true);
+  } finally { setSystemTime(); }
+  expect(s.toGuest.slice(-3).map((m) => JSON.parse(m).id)).toEqual([10, 11, 12]);
+});
+
+test('an agent\'s execution contexts are kept small: Chromium\'s fields only, no outsized event, at most CONTEXTS_MAX per connection, charged to its sandbox', async () => {
+  const { ws } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const kept = () => [...ws.data.cdp.agent.contexts.values()] as { sessionId: string; context: any; bytes: number }[];
+  const bytes = () => kept().reduce((n, v) => n + JSON.stringify(v.context).length, 0);
+  // The review's PoC: an isolated world named with 1 MiB, announced on 64 sessions (each attach + Runtime.enable re-announces).
+  const name = 'W'.repeat(1 << 20);
+  for (let i = 0; i < 64; i++) {
+    client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin: '://', name: '', uniqueId: `u${i}`, auxData: { isDefault: true, type: 'default', frameId: 'F' } } }, sessionId: `S${i}` }));
+    client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 2, origin: '://', name, uniqueId: `w${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: `S${i}` }));
+  }
+  expect(kept().length).toBe(64);
+  expect(kept().some((v) => v.context.name === name)).toBe(false);
+  expect(bytes()).toBeLessThan(64 * 200);
+  // Only the fields an announcement needs.
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 3, origin: 'https://a.example', name: 'w', uniqueId: 'u', extra: 'x'.repeat(100), auxData: { isDefault: false, type: 'isolated', frameId: 'F', extra: 'y' } } }, sessionId: 'S0' }));
+  expect(kept().at(-1)!.context).toEqual({ id: 3, origin: 'https://a.example', name: 'w', uniqueId: 'u', auxData: { isDefault: false, type: 'isolated', frameId: 'F' } });
+  // However many sessions: at most CONTEXTS_MAX, the oldest going first, each event at most CONTEXT_EVENT_MAX.
+  const near = 'n'.repeat(CONTEXT_EVENT_MAX - 300);
+  for (let i = 0; i < 3 * CONTEXTS_MAX; i++) {
+    client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 10 + i, origin: '://', name: near, uniqueId: `x${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: `T${i % 700}` }));
+  }
+  expect(kept().length).toBe(CONTEXTS_MAX);
+  expect(kept().at(-1)!.context.id).toBe(10 + 3 * CONTEXTS_MAX - 1);
+  expect(bytes()).toBeLessThanOrEqual(CONTEXTS_MAX * CONTEXT_EVENT_MAX);
+  // What it keeps is charged to its sandbox: exactly what it holds.
+  const held = kept().reduce((n, v) => n + v.bytes, 0);
+  expect(_test.contextBudget().heldBytes).toBe(held);
+  // A detached session's go with it, and their charge.
+  const t5 = kept().filter((v) => v.sessionId === 'T5');
+  expect(t5.length).toBeGreaterThan(0);
+  client.send(msg({ method: 'Target.detachedFromTarget', params: { sessionId: 'T5' } }));
+  expect(kept().filter((v) => v.sessionId === 'T5').length).toBe(0);
+  expect(_test.contextBudget().heldBytes).toBe(held - t5.reduce((n, v) => n + v.bytes, 0));
+  // Many connections to one sandbox: together at most CONTEXT_BYTES_PER_SANDBOX; a closed one gives its share back.
+  const more = [];
+  for (let c = 0; c < 8; c++) {
+    const o = socket();
+    await tagCdpSocket(o.ws.data);
+    const oc = o.ws.data.wrapClient(o.ws);
+    for (let i = 0; i < CONTEXTS_MAX; i++) {
+      oc.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: i, origin: '://', name: near, uniqueId: `c${c}.${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: 'S' }));
+    }
+    more.push(o.ws);
+  }
+  expect(_test.contextBudget().busiestSandboxBytes).toBeLessThanOrEqual(CONTEXT_BYTES_PER_SANDBOX);
+  expect(_test.contextBudget().refusedSandbox).toBeGreaterThan(0);
+  for (const w of [ws, ...more]) w.readyState = 3;
+  _test.sweep();
+  expect(_test.contextBudget().heldBytes).toBe(0);
+});
+
+test('block "all": a withheld answer is followed by the one context its evaluation named announced again, once in the handoff; other contexts, and their handles, stay', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const ctx = (id: number, sessionId: string) => ({ id, origin: 'https://a.example', name: '', uniqueId: `-1.${id}`, auxData: { isDefault: true, type: 'default', frameId: `F${sessionId}` } });
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'S') }, sessionId: 'S' }));
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(2, 'S') }, sessionId: 'S' }));
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(3, 'D') }, sessionId: 'D' }));
+  // In flight when the handoff starts: Playwright setting context 1 up (a Runtime.evaluate naming it),
+  // Puppeteer setting context 3 up (a callFunctionOn naming it), an evaluate on an object (no
+  // context named: Playwright's page.evaluate), and a DOM read.
+  cdpMessage(ws, msg({ id: 40, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 1 }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 43, method: 'Runtime.callFunctionOn', params: { functionDeclaration: 'setUp', executionContextId: 3 }, sessionId: 'D' }));
+  cdpMessage(ws, msg({ id: 42, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'utility' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 41, method: 'DOM.getDocument', params: {}, sessionId: 'S' }));
+  _test.started(handoff({ block: 'all' }));
+  const why = 'the answer is withheld: a person has control of this browser (handoff hnd_A); retry once it ends';
+  const out = (send: () => void) => { const n = s.toClient.length; send(); return s.toClient.slice(n).map((m) => JSON.parse(m)); };
+  expect(out(() => client.send(msg({ id: 40, sessionId: 'S', result: { result: { type: 'object', className: 'UtilityScript', objectId: 'o1' } } })))).toEqual([
+    thrown(40, why, 'S'), { method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'S') }, sessionId: 'S' },
+  ]);
+  expect(out(() => client.send(msg({ id: 43, sessionId: 'D', result: { result: { type: 'object', objectId: 'u3' } } })))).toEqual([
+    thrown(43, why, 'D'), { method: 'Runtime.executionContextCreated', params: { context: ctx(3, 'D') }, sessionId: 'D' },
+  ]);
+  // No context named: nothing announced, so the handles the agent holds in its contexts stay.
+  expect(out(() => client.send(msg({ id: 42, sessionId: 'S', result: { result: { type: 'number', value: 1 } } })))).toEqual([thrown(42, why, 'S')]);
+  expect(out(() => client.send(msg({ id: 41, sessionId: 'S', result: { root: { nodeId: 1 } } })))).toEqual([{ id: 41, sessionId: 'S', error: { code: -32000, message: why } }]);
+});
+
+test('block "all": withheld answers do not amplify: many evaluations in flight naming contexts announce each context at most once in the handoff', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  // The review's withheld-amp shape: 250 worlds on one session, 1000 evaluations in flight before the handoff.
+  for (let i = 1; i <= 250; i++) client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: i, origin: '://', name: `w${i}`, uniqueId: `u${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: 'S' }));
+  for (let i = 0; i < 1000; i++) {
+    cdpMessage(ws, msg({ id: 1000 + i, method: 'Runtime.evaluate', params: { expression: 'new Promise(r => setTimeout(r, 1500))', awaitPromise: true, ...(i % 2 ? { contextId: 1 + (i % 250) } : {}) }, sessionId: 'S' }));
+  }
+  _test.started(handoff({ block: 'all' }));
+  const n = s.toClient.length;
+  for (let i = 0; i < 1000; i++) client.send(msg({ id: 1000 + i, sessionId: 'S', result: { result: { type: 'undefined' } } }));
+  const sent = s.toClient.slice(n).map((m) => JSON.parse(m));
+  const again = sent.filter((m) => m.method === 'Runtime.executionContextCreated');
+  expect(sent.length - again.length).toBe(1000);
+  // 500 named a context, the last 256 of them are kept (INFLIGHT_MAX), 125 distinct contexts among those.
+  expect(again.length).toBe(new Set(again.map((m) => m.params.context.id)).size);
+  expect(again.length).toBeLessThanOrEqual(256);
+  // A later handoff announces again: once per context per handoff.
+  _test.ended(handoff({ block: 'all', status: 'done' }));
+  cdpMessage(ws, msg({ id: 5000, method: 'Runtime.evaluate', params: { expression: '1', contextId: 7 }, sessionId: 'S' }));
+  _test.started(handoff({ id: 'hnd_B', block: 'all' }));
+  const m = s.toClient.length;
+  client.send(msg({ id: 5000, sessionId: 'S', result: { result: { type: 'number', value: 1 } } }));
+  expect(s.toClient.slice(m).map((x) => JSON.parse(x).method ?? 'answer')).toEqual(['answer', 'Runtime.executionContextCreated']);
+});
+
+test('what an agent can make one connection keep of its own strings is bounded: no long id is noted or carried, an answer settles its note, at most INFLIGHT_MAX wait', async () => {
+  const { ws } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const agent = ws.data.cdp.agent;
+  const kept = () => [...agent.inflight].reduce((n: number, [k, v]: [string, any]) => n + k.length + (v.uniqueContextId?.length ?? 0) + (v.sessionId?.length ?? 0), 0)
+    + [...agent.gate.refusedAction].reduce((n: number, [k, v]: [string, any]) => n + k.length + v.message.length, 0);
+  // The review's PoC (no handoff): 256 evaluates naming a 1 MiB unique context id, and 64 more on 1 MiB session ids.
+  const big = 'u'.repeat(1 << 20);
+  for (let i = 0; i < 256; i++) cdpMessage(ws, msg({ id: i + 1, method: 'Runtime.evaluate', params: { expression: '1', uniqueContextId: big + i } }));
+  for (let i = 0; i < 64; i++) cdpMessage(ws, msg({ id: 1000 + i, method: 'Runtime.evaluate', params: { expression: '1', contextId: 1 }, sessionId: big + i }));
+  expect(agent.inflight.size).toBe(0);
+  // The carry PoC: 64 refused `Input.<1 MiB>` (and 64 refused inputs on 1 MiB sessions) during a handoff.
+  const h = handoff({ id: 'hnd_M', block: 'input' });
+  _test.started(h);
+  for (let i = 0; i < 64; i++) cdpMessage(ws, msg({ id: 2000 + i, method: `Input.${'x'.repeat(1 << 20)}`, params: {}, sessionId: `S${i}` }));
+  for (let i = 0; i < 64; i++) cdpMessage(ws, msg({ id: 3000 + i, method: 'Input.insertText', params: { text: 'x' }, sessionId: big + i }));
+  _test.ended({ ...h, status: 'done' });
+  expect(agent.gate.refusedAction.size).toBe(0);
+  expect(kept()).toBe(0);
+  // Chromium's own shapes are noted, and settled by their answers, with or without a handoff.
+  cdpMessage(ws, msg({ id: 4000, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 3 }, sessionId: 'A'.repeat(32) }));
+  cdpMessage(ws, msg({ id: 4001, method: 'Runtime.evaluate', params: { expression: 'setUp()', uniqueContextId: '-4105553476254093939.-5466496442315839416' } }));
+  expect(agent.inflight.size).toBe(2);
+  client.send(msg({ id: 4000, result: { result: { type: 'object', objectId: 'o' } }, sessionId: 'A'.repeat(32) }));
+  client.send(msg({ id: 4001, result: { result: { type: 'object', objectId: 'p' } } }));
+  expect(agent.inflight.size).toBe(0);
+  _test.started({ ...h, id: 'hnd_N' });
+  cdpMessage(ws, msg({ id: 4002, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 4 }, sessionId: 'S' }));
+  expect(agent.inflight.size).toBe(1);
+  client.send(msg({ id: 4002, result: { result: { type: 'object', objectId: 'q' } }, sessionId: 'S' }));
+  expect(agent.inflight.size).toBe(0);
+  _test.ended({ ...h, id: 'hnd_N', status: 'done' });
+  // Never answered: at most INFLIGHT_MAX wait, the latest.
+  for (let i = 0; i < 1000; i++) cdpMessage(ws, msg({ id: 5000 + i, method: 'Runtime.evaluate', params: { expression: '1', contextId: 1 }, sessionId: 'S' }));
+  expect(agent.inflight.size).toBe(256);
+  expect([...agent.inflight.keys()].at(-1)).toBe('S\n5999');
+});
+
+test('one org cannot take the process\'s context budget: each org keeps at most CONTEXT_BYTES_PER_ORG, the others keep theirs, and refusals are logged', async () => {
+  const warn = spyOn(console, 'warn').mockImplementation(() => {});
+  const conns: any[] = [];
+  try {
+    const near = 'n'.repeat(CONTEXT_EVENT_MAX - 300);
+    const fill = async (org: string, sbx: string, n: number) => {
+      const o = socket(3000, sbx);
+      o.ws.data.orgId = org;
+      await tagCdpSocket(o.ws.data);
+      const c = o.ws.data.wrapClient(o.ws);
+      for (let i = 0; i < n; i++) c.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: i, origin: '://', name: near, uniqueId: `${sbx}.${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: 'S' }));
+      conns.push(o.ws);
+      return o.ws.data.cdp.agent;
+    };
+    // The review's PoC: one org, many sandboxes, each connection at its cap.
+    for (let x = 0; x < 16; x++) for (let j = 0; j < 4; j++) await fill('org_attacker', `sbx_X${x}`, CONTEXTS_MAX);
+    expect(_test.orgContextBudget().busiestSandboxBytes).toBeLessThanOrEqual(CONTEXT_BYTES_PER_ORG);
+    expect(_test.orgContextBudget().heldBytes).toBeLessThanOrEqual(CONTEXT_BYTES_PER_ORG);
+    // Another org's agent still keeps its contexts.
+    const victim = await fill('org_victim', 'sbx_V', 10);
+    expect(victim.contexts.size).toBe(10);
+    expect(warn.mock.calls.some((c) => String(c[0]).startsWith('[browsers] live contexts, per org:'))).toBe(true);
+  } finally {
+    for (const w of conns) w.readyState = 3;
+    _test.sweep();
+    warn.mockRestore();
+  }
+  expect(_test.orgContextBudget().heldBytes).toBe(0);
+  expect(_test.contextBudget().heldBytes).toBe(0);
+});
+
+test('block "all": the once-per-hold record of contexts announced again starts afresh after a time with no hold, even under the same hold id (a fence\'s)', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin: 'https://a.example', name: '', uniqueId: 'u1', auxData: { isDefault: true, type: 'default', frameId: 'F' } } }, sessionId: 'S' }));
+  const episode = () => {
+    cdpMessage(ws, msg({ id: 7, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 1 }, sessionId: 'S' }));
+    _test.gates.set('sbx_A', handoff({ id: 'unconfirmed', block: 'all' }));
+    const n = s.toClient.length;
+    client.send(msg({ id: 7, sessionId: 'S', result: { result: { type: 'object', objectId: 'o' } } }));
+    const out = s.toClient.slice(n).map((m) => JSON.parse(m).method ?? 'answer');
+    _test.gates.delete('sbx_A');
+    // The agent's client sees a message with no hold.
+    client.send(msg({ method: 'Page.frameStoppedLoading', params: { frameId: 'F' }, sessionId: 'S' }));
+    return out;
+  };
+  expect(episode()).toEqual(['answer', 'Runtime.executionContextCreated']);
+  expect(episode()).toEqual(['answer', 'Runtime.executionContextCreated']);
+});
+
+test('block "all": the once-per-hold record also starts afresh when the agent sends something with no hold, though Chromium sends it nothing meanwhile', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin: 'https://a.example', name: '', uniqueId: 'u1', auxData: { isDefault: true, type: 'default', frameId: 'F' } } }, sessionId: 'S' }));
+  const episode = (id: number) => {
+    // Sent with no hold (it is also what is noted), and nothing from Chromium between holds.
+    expect(cdpMessage(ws, msg({ id, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 1 }, sessionId: 'S' }))).toBe(false);
+    _test.gates.set('sbx_A', handoff({ id: 'unconfirmed', block: 'all' }));
+    const n = s.toClient.length;
+    client.send(msg({ id, sessionId: 'S', result: { result: { type: 'object', objectId: 'o' } } }));
+    _test.gates.delete('sbx_A');
+    return s.toClient.slice(n).map((m) => JSON.parse(m).method ?? 'answer');
+  };
+  expect(episode(7)).toEqual(['answer', 'Runtime.executionContextCreated']);
+  expect(episode(8)).toEqual(['answer', 'Runtime.executionContextCreated']);
 });
 
 test('a drive link opens and moves web pages, steps only to history it was shown, and is never held by a handoff', async () => {
@@ -793,6 +1104,7 @@ function fakeDb(o: {
   active?: () => HandoffRecord[]; pollRow?: () => Record<string, unknown>;
   ackBefore?: (k: AckKind) => unknown; ack?: (k: AckKind) => unknown;
   waiting?: (n: number) => number | Error | 'standby'; due?: () => boolean; times?: () => { written_at?: string; input_at?: string };
+  waitingOn?: (n: number) => string[];
   mine?: () => boolean; tidy?: (tag: string) => unknown; endedStandby?: () => unknown; hold?: Promise<void>; ms?: number; fail?: boolean;
 } = {}) {
   const log: string[] = [];
@@ -821,9 +1133,11 @@ function fakeDb(o: {
           standby: false, active: o.active?.() ?? [], ...o.pollRow?.() }];
       }
       if (tag === 'acks') {
-        const w = o.waiting?.(checks++) ?? 0;
+        const n = checks++;
+        const w = o.waiting?.(n) ?? 0;
         if (w instanceof Error) throw w;
-        return [{ standby: w === 'standby', mine: o.mine?.() ?? true, ...o.times?.(), due: o.due?.() ?? false, waiting: w === 'standby' ? 0 : w }];
+        return [{ standby: w === 'standby', mine: o.mine?.() ?? true, ...o.times?.(), due: o.due?.() ?? false, waiting: w === 'standby' ? 0 : w,
+          waiting_on: o.waitingOn?.(n) ?? [] }];
       }
       const rows = await o.tidy?.(tag);
       if (tag === 'ended') return [{ standby: o.endedStandby ? o.endedStandby() : false, rows: Array.isArray(rows) ? rows : [] }];
@@ -872,6 +1186,49 @@ test('early open: every other process acked a read after the write, so held inpu
   type(ws, 3, 'c');
   expect(guestMethods(s).at(-1)).toEqual([3, 'Input.insertText']);
   expect(fake.log.filter((k) => k === 'acks').length).toBe(1);
+});
+
+test('a held handoff says, once, how long the person\'s input waited, how it opened and which process it waited on', async () => {
+  // Dev 12-05 (#4097): the first input after Take control waited ~5 s, and nothing said which process held it.
+  const lines: string[] = [];
+  const spy = spyOn(console, 'log').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+  try {
+    const lagging = 'cp-b.4242.9f3e read 2026-12-05T01:00:57.100000Z, written 900 ms ago';
+    const fake = fakeDb({ active: () => [..._test.gates.values()], waiting: (n) => (n < 2 ? 1 : 0), waitingOn: (n) => (n < 2 ? [lagging] : []) });
+    const { ws } = await personOn(fake, 'hnd_LOGACK');
+    type(ws, 1, 'a');
+    type(ws, 2, 'b');
+    await Bun.sleep(450);
+    const mine = lines.filter((l) => l.includes('handoff hnd_LOGACK'));
+    expect(mine).toHaveLength(1);
+    // It names the process it waited on, though the check that let it go waited on none.
+    expect(mine[0]!.replace(/waited \d+ ms/, 'waited N ms')).toBe(
+      `[browsers] live: handoff hnd_LOGACK: the person's input waited N ms, opened on every other process's ack; 3 ack check(s), 0 failed; it waited on ${lagging}`);
+    // Still stuck: the line names the process, and says the database's clock opened it.
+    lines.length = 0;
+    _test.reset();
+    let due = false;
+    const stuck = fakeDb({ active: () => [..._test.gates.values()], waiting: () => 1, due: () => due, waitingOn: () => [lagging] });
+    const p = await personOn(stuck, 'hnd_LOGDUE');
+    type(p.ws, 1, 'a');
+    await Bun.sleep(200);
+    due = true;
+    await Bun.sleep(250);
+    const line = lines.find((l) => l.includes('handoff hnd_LOGDUE'));
+    expect(line).toContain('opened at input_at, on the database\'s clock');
+    expect(line).toContain(`it waited on ${lagging}`);
+    // A handoff that ends first: its line says the input was refused.
+    lines.length = 0;
+    _test.reset();
+    const never = fakeDb({ active: () => [..._test.gates.values()], waiting: () => 1, waitingOn: () => [lagging] });
+    const q = await personOn(never, 'hnd_LOGEND');
+    type(q.ws, 1, 'a');
+    await Bun.sleep(200);
+    _test.ended({ ...q.h, status: 'done' });
+    expect(lines.filter((l) => l.includes('handoff hnd_LOGEND'))).toEqual([
+      expect.stringMatching(/the person's input waited \d+ ms, refused \(the handoff it waited for \(hnd_LOGEND\) ended before it took control\); \d+ ack check\(s\), 0 failed; it waited on cp-b\.4242\.9f3e/),
+    ]);
+  } finally { spy.mockRestore(); }
 });
 
 test('a lagging ack holds the input: the acks are read every ACK_CHECK_MS until every one is past the write, then it goes on in order', async () => {
@@ -1105,7 +1462,7 @@ test('the fence: a cold process whose database does not answer opens the agent h
   expect(client.send(consoleMsg)).toBe(1);
   expect(s.toClient).toEqual([]);
   expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
-  expect(JSON.parse(s.toClient.at(-1)!).error.message).toBe('Runtime.evaluate is refused: this control plane cannot rule out that a person has control of this '
+  expect(JSON.parse(s.toClient.at(-1)!).result.exceptionDetails.text).toBe('Runtime.evaluate is refused: this control plane cannot rule out that a person has control of this '
     + 'browser: it has no read of the handoffs yet (its database is not answering), so it holds every agent until a read lands; retry in a few seconds');
   // The stalled poll lands at last: its ack write ran when the database answered, and the read
   // right after it counts. The agent is let go.
@@ -1151,7 +1508,7 @@ test('the fence: a read counts from when it was sent, not when it landed; a hand
   expect(_test.lastReadAt()).toBeGreaterThanOrEqual(sent);
   expect(_test.lastReadAt()).toBeLessThan(sent + 100);
   expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
-  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('a person has control of this browser (handoff hnd_READ)');
+  expect(JSON.parse(s.toClient.at(-1)!).result.exceptionDetails.text).toContain('a person has control of this browser (handoff hnd_READ)');
 });
 
 // ── held input: order, a moving pointer, a replaced handoff ──────────────────────────────────
@@ -1327,7 +1684,7 @@ test('shutdown: retireLiveRelay holds every agent from that moment, for good; th
   expect(client.send(consoleMsg)).toBe(1);
   expect(s.toClient.length).toBe(n);
   expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
-  expect(JSON.parse(s.toClient.at(-1)!).error.message).toBe('Runtime.evaluate is refused: this control plane cannot rule out that a person has '
+  expect(JSON.parse(s.toClient.at(-1)!).result.exceptionDetails.text).toBe('Runtime.evaluate is refused: this control plane cannot rule out that a person has '
     + 'control of this browser: it is shutting down and no longer reads the handoffs, so it holds every agent; retry in a few seconds');
   // The poll lands, its read sent in time: it does not count. The idle note goes after its ack.
   release();
@@ -1400,4 +1757,221 @@ test('gracefulShutdown retires the relay before it closes the live WebSockets, a
   expect(src).toMatch(/import \{[^}]*retireLiveRelay[^}]*\} from '\.\/browsers\/liveRelay';/);
   expect(src.match(/retireLiveRelay\(/g)?.length).toBe(1);
   expect(src).toContain("process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));");
+});
+
+// ── the display stream (rfbScope.ts) ────────────────────────────────────────
+
+/** A display stream's socket: what reaches the guest and the viewer, as bytes. */
+function screenSocket(sbx = 'sbx_A') {
+  const s = { toGuest: [] as Uint8Array[], toClient: [] as (string | Uint8Array)[], closed: undefined as [number, string] | undefined };
+  const data: any = {
+    kind: 'sandbox-proxy', sbxId: sbx, previewPort: 3000, pendingFromClient: [], pendingBytes: 0,
+    upstream: { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (m: Uint8Array) => s.toGuest.push(m) },
+  };
+  const ws: any = {
+    data, readyState: 1,
+    send: (m: string | Uint8Array) => { s.toClient.push(m); return m.length; },
+    close: (code: number, reason: string) => { s.closed = [code, reason]; ws.readyState = 3; },
+    getBufferedAmount: () => 0,
+  };
+  return { ws, s };
+}
+const B = (...x: number[]) => Uint8Array.from(x);
+const V = new TextEncoder().encode(RFB_VERSION);
+const cat = (...p: Uint8Array[]) => { const o = new Uint8Array(p.reduce((a, x) => a + x.length, 0)); let i = 0; for (const x of p) { o.set(x, i); i += x.length; } return o; };
+const serverInit = () => { const b = new Uint8Array(24 + 7); const v = new DataView(b.buffer); v.setUint16(0, 1920); v.setUint16(2, 1080);
+  b.set([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8], 4); v.setUint32(20, 7); b.set(new TextEncoder().encode('browser'), 24); return b; };
+const key = (k: number, down = true) => { const b = new Uint8Array(8); b[0] = 4; b[1] = down ? 1 : 0; new DataView(b.buffer).setUint32(4, k); return b; };
+const ptr = (mask: number, x: number, y: number) => { const b = new Uint8Array(6); const v = new DataView(b.buffer); b[0] = 5; b[1] = mask; v.setUint16(2, x); v.setUint16(4, y); return b; };
+/** A display stream through its handshake, as noVNC and Xvnc make it. */
+async function openScreen(mode: 'view' | 'control' | 'drive', over: Partial<LiveClaims> = {}) {
+  const { ws, s } = screenSocket();
+  await tagCdpSocket(ws.data, link({ m: mode, ...over }), { screen: true });
+  const guest = ws.data.wrapClient(ws);
+  guest.send(V);
+  cdpMessage(ws, V);
+  guest.send(B(1, 1));
+  cdpMessage(ws, B(1));
+  guest.send(B(0, 0, 0, 0));
+  cdpMessage(ws, B(0));
+  guest.send(serverInit());
+  s.toGuest.length = 0; s.toClient.length = 0;
+  return { ws, s, guest };
+}
+
+test('a display stream: RFB both ways through the filter, the client\'s shared flag forced, never a CDP message', async () => {
+  const { ws, s } = screenSocket();
+  await tagCdpSocket(ws.data, link({ m: 'view' }), { screen: true });
+  const guest = ws.data.wrapClient(ws);
+  expect(guest.send(V)).toBe(V.length);
+  expect(cdpMessage(ws, V)).toBe(true);
+  guest.send(B(2, 2, 1));
+  expect(s.toClient.slice(-1)).toEqual([B(1, 1)]);
+  cdpMessage(ws, B(1));
+  guest.send(B(0, 0, 0, 0));
+  cdpMessage(ws, B(0));
+  expect(s.toGuest).toEqual([V, B(1), B(1)]);
+  expect(s.toClient.every((m) => typeof m !== 'string')).toBe(true);
+  expect(_test.sockets.has(ws)).toBe(true);
+});
+
+test('view and control streams carry pixels only: keys, pointer and clipboard never reach the guest; a guest text frame never reaches the viewer', async () => {
+  for (const mode of ['view', 'control'] as const) {
+    const { ws, s, guest } = await openScreen(mode);
+    cdpMessage(ws, cat(key(0xff09), key(0xff09, false), key(0x61), key(0x61, false), ptr(4, 600, 600), ptr(0, 600, 600), ptr(1, 600, 600)));
+    cdpMessage(ws, cat(B(6, 0, 0, 0, 0, 0, 0, 4), new TextEncoder().encode('pass')));
+    expect(s.toGuest).toEqual([]);
+    expect(s.closed).toBeUndefined();
+    expect(guest.send('{"pt":"page","x":0,"y":0,"w":1920,"h":1080}')).toBe(1);
+    expect(s.toClient).toEqual([]);
+  }
+});
+
+test('the page\'s clipboard never reaches a viewer: the guest\'s ServerCutText is dropped, the bell beside it goes', async () => {
+  const { s, guest } = await openScreen('control');
+  const text = new TextEncoder().encode('copied secret');
+  const cut = cat(B(3, 0, 0, 0), (() => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, text.length); return b; })(), text);
+  // Split: the cut's header in one frame, its text and a Bell in the next.
+  expect(guest.send(cut.subarray(0, 5))).toBe(1);
+  guest.send(cat(cut.subarray(5), B(2)));
+  expect(s.toClient).toEqual([B(2)]);
+});
+
+test('a text frame from the viewer, or a message type off the list, closes the stream', async () => {
+  const a = await openScreen('control');
+  cdpMessage(a.ws, '{"id":1,"method":"Runtime.evaluate","params":{"expression":"document.cookie"}}');
+  expect(a.s.closed).toEqual([1003, 'display stream: RFB is binary']);
+  expect(a.s.toGuest).toEqual([]);
+  const b = await openScreen('control');
+  cdpMessage(b.ws, B(255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+  expect(b.s.closed).toEqual([1008, 'display stream: client message type 255 is not allowed']);
+  expect(b.s.toGuest).toEqual([]);
+});
+
+test('a display stream closes when its link is revoked, and when its handoff ends; another link\'s stays', async () => {
+  const a = await openScreen('control', { k: 'lvl_R' });
+  _test.revoked('sbx_A', 'lvl_R');
+  expect(a.s.closed).toEqual([1008, 'live link revoked']);
+
+  _test.gates.set('sbx_A', handoff());
+  const own = await openScreen('control', { k: 'lvl_H', h: 'hnd_A' });
+  const other = await openScreen('control', { k: 'lvl_O' });
+  _test.ended(handoff({ status: 'done' }));
+  expect(own.s.closed).toEqual([1000, 'handoff done']);
+  expect(other.s.closed).toBeUndefined();
+  // A stream carries RFB only: no Platinum.* text reaches it.
+  expect(other.s.toClient.filter((m) => typeof m === 'string')).toEqual([]);
+});
+
+test('a display stream is never closed or blanked by a handoff that is not its own: it is the person\'s view, like a live link', async () => {
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  const { ws, s, guest } = await openScreen('control');
+  cdpMessage(ws, B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56));
+  expect(s.toGuest).toEqual([B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56)]);
+  guest.send(B(2));
+  expect(s.toClient).toEqual([B(2)]);
+  expect(s.closed).toBeUndefined();
+});
+
+test('a browser whose display does not answer RFB (an older template) closes the stream', async () => {
+  _test.setScreenGreetingMs(30);
+  const { ws, s } = screenSocket();
+  await tagCdpSocket(ws.data, link({ m: 'view' }), { screen: true });
+  ws.data.wrapClient(ws);
+  await Bun.sleep(80);
+  expect(s.closed?.[0]).toBe(1011);
+  // And a CDP endpoint answering in its place is not RFB either.
+  const b = screenSocket();
+  await tagCdpSocket(b.ws.data, link({ m: 'view' }), { screen: true });
+  b.ws.data.wrapClient(b.ws).send(new TextEncoder().encode('{"id":1,"result":{}}'));
+  expect(b.s.closed).toEqual([1011, 'display stream: the browser\'s display does not speak RFB 3.8']);
+});
+
+test('a stream opened for a drive link carries pixels only: its keys and pointer never reach the guest, even during a handoff', async () => {
+  // liveUpgrade never opens one (a drive link has no display stream); were one opened, it is a control stream.
+  const { ws, s } = await openScreen('drive');
+  const fbur = B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56);
+  cdpMessage(ws, cat(key(0x61), ptr(1, 10, 10), key(0x61, false), ptr(0, 10, 10), fbur));
+  expect(s.toGuest).toEqual([fbur]);
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() - 1).toISOString() }));
+  cdpMessage(ws, cat(key(0xffe3), key(0x74), ptr(4, 50, 50)));
+  expect(s.toGuest).toEqual([fbur]);
+  expect(s.closed).toBeUndefined();
+});
+
+test('a viewer\'s message over 64 KiB closes the stream and nothing of it reaches the guest; a flood of small ones closes it at the budget', async () => {
+  const { ws, s } = await openScreen('view');
+  const fbur = B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56);
+  cdpMessage(ws, new Uint8Array(SCREEN_MESSAGE_MAX + 1).fill(3));
+  expect(s.toGuest).toEqual([]);
+  expect(s.closed).toEqual([1009, `display stream: a message over ${SCREEN_MESSAGE_MAX} bytes`]);
+  // 6,553 update requests in one 64 KiB message: the stream's first 2,000 messages go on (the handshake's
+  // three among them), then it closes.
+  const b = await openScreen('view', { k: 'lvl_2' });
+  const many = new Uint8Array(Math.floor(SCREEN_MESSAGE_MAX / 10) * 10);
+  for (let i = 0; i < many.length; i += 10) many.set(fbur, i);
+  cdpMessage(b.ws, many);
+  expect(b.s.toGuest.reduce((a, x) => a + x.length, 0)).toBe(1998 * 10);
+  expect(b.s.closed).toEqual([1008, 'display stream: the viewer sent more than 2000 messages in a second']);
+});
+
+test('a flood from the display is parsed a slice at a time, in order, at later turns of the event loop, and closes at the budget', async () => {
+  const { ws, s, guest } = await openScreen('view');
+  // 200,000 Bells in one guest message: one slice now, the rest in later turns, never all at once.
+  guest.send(new Uint8Array(200_000).fill(2));
+  const first = s.toClient.reduce((a, x) => a + (x as Uint8Array).length, 0);
+  expect(first).toBe(RFB_SLICE_STEPS);
+  const total = () => s.toClient.reduce((a, x) => a + (x as Uint8Array).length, 0);
+  for (let i = 0; i < 300 && total() < 200_000; i++) await Bun.sleep(10);
+  // Every Bell, once all turns ran: under the 250,000 a second.
+  expect(total()).toBe(200_000);
+  expect(s.closed).toBeUndefined();
+  // 300,000 more: over the budget in any one second, so closed.
+  guest.send(new Uint8Array(300_000).fill(2));
+  for (let i = 0; i < 300 && !s.closed; i++) await Bun.sleep(10);
+  expect(s.closed).toEqual([1008, 'display stream: the display sent more than 250000 parts in a second']);
+});
+
+test('switching display streaming off closes the open streams of that org at the next poll; another org\'s stay', async () => {
+  __setConfigValueForTest(K.BROWSER_DISPLAY_STREAM, true);
+  try {
+    const a = await openScreen('view', { o: 'org_A' });
+    const b = await openScreen('view', { o: 'org_B', k: 'lvl_B' });
+    _test.closeStreamsOff();
+    expect([a.s.closed, b.s.closed]).toEqual([undefined, undefined]);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_A: { browserDisplayStream: false } });
+    _test.closeStreamsOff();
+    expect(a.s.closed).toEqual([1008, 'display stream: display streaming is off']);
+    expect(b.s.closed).toBeUndefined();
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    __setConfigValueForTest(K.BROWSER_DISPLAY_STREAM, undefined);
+  }
+});
+
+test('the display stream\'s path opens for a live link only: a preview token there is refused, in any spelling', () => {
+  const req = (path: string, host = '3000-01kxa0000000000000000000aa.sbx.example', headers: Record<string, string> = {}) =>
+    new Request(`https://${host}${path}`, { headers: { host, upgrade: 'websocket', ...headers } });
+  for (const p of ['/.pt/screen?t=preview.sig', '/.pt/screen', '/.PT/screen?t=x', '/.pt/%73creen?t=x', '/x/%2e%70%74/screen?t=x', '/.pt%2fscreen?t=x', '/a/.pt']) {
+    const r = screenRefusal(req(p, undefined, { 'x-pt-token': 'preview.sig' }));
+    expect(r?.status).toBe(404);
+    expect(r?.headers.get('x-pt-edge-verdict')).toBe('live-screen-needs-live-link');
+  }
+  // CDP paths, another port, and a live token (liveUpgrade's to judge) are not this check's.
+  expect(screenRefusal(req('/devtools/browser/x?t=preview.sig'))).toBeNull();
+  expect(screenRefusal(req('/?t=preview.sig'))).toBeNull();
+  expect(screenRefusal(req('/.pt/screen?t=p', '8080-01kxa0000000000000000000aa.sbx.example'))).toBeNull();
+  expect(screenRefusal(req('/.pt/screen?t=lv1.a.b'))).toBeNull();
+  expect(screenPathLike('/.ptx/screen')).toBe(false);
+  expect(screenPathLike('/apt/screen')).toBe(false);
+});
+
+test('Platinum.getLiveInfo says whether the browser streams its display', async () => {
+  for (const display of [true, false]) {
+    const { ws, s } = socket();
+    await tagCdpSocket(ws.data, link(), { display });
+    openLive(ws, s);
+    cdpMessage(ws, msg({ id: 7, method: 'Platinum.getLiveInfo' }));
+    expect(JSON.parse(s.toClient.at(-1)!).result.screen).toBe(display);
+  }
 });

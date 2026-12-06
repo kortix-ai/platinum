@@ -114,6 +114,41 @@ const guestZram = `if [ -z "$R" ] && [ -r /proc/swaps ] && [ "$(wc -l < /proc/sw
 fi
 `
 
+// guestGuardKind tells the guard the guest is a browser: its create's env,
+// which the host writes to /etc/pt-env, names PT_BROWSER_* (every browser
+// create sets PT_BROWSER_START). Checked on every baseline run, not only with
+// a new guard: a restored browser resumes the template's guard and its tmpfs
+// (on Dev its kind was empty), and the env stays on the root disk through a
+// cold boot (written before it, so nothing races it there) or a move to
+// another host. Only ever raised to "browser", never cleared: on a restore the
+// control plane rewrites /etc/pt-env (O_TRUNC) while this may read it, so an
+// empty read proves nothing; the host's own env write sets it first
+// (guestEnvGuardKind). The guard reads /run/pt/guard.kind every 10 s
+// (pt-guard.sh "browser"). Another guest keeps every default; a user who names
+// PT_BROWSER_* in their own box's env changes only their own box's guard.
+const guestGuardKind = `hk=
+read -r hk 2>/dev/null < "$R/run/pt/guard.kind"
+if [ "$hk" != browser ] && grep -qs '^PT_BROWSER_' "$R/etc/pt-env"; then
+  echo browser > "$R/run/pt/guard.kind" && echo "guard kind: browser"
+fi
+`
+
+// guestEnvGuardKind is appended to the host's write of a restored guest's env
+// (snapshot.go writeGuestEnv): with the env in hand, the guard learns it runs
+// in a browser in the same exec, never from a read of /etc/pt-env back while
+// the control plane rewrites it (sandboxes.ts; #3957 makes that rewrite
+// atomic, which this does not count on). "" for any other env. Never fails the
+// env write.
+func guestEnvGuardKind(env map[string]string) string {
+	for k := range env {
+		if strings.HasPrefix(k, "PT_BROWSER_") {
+			return "\n{ " + strings.ReplaceAll(strings.TrimSpace(guestRunTmpfs), "\n", "; ") +
+				"; echo browser > /run/pt/guard.kind; } 2>/dev/null || :\n"
+		}
+	}
+	return ""
+}
+
 // guestGuardInstall is the install, appended to the baseline script. Only in
 // a real guest ($R empty): the baseline's tests run on a fake root.
 func guestGuardInstall(lim vmRateLimits) string {
@@ -126,7 +161,7 @@ func guestGuardInstall(lim vmRateLimits) string {
 	}
 	return guestScratchCaches + guestZram + fmt.Sprintf(`if [ -z "$R" ] && [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
 %s  if grep -qs ' /run/pt tmpfs ' /proc/mounts; then
-    v=%s gp=
+%s    v=%s gp=
     read -r have 2>/dev/null < /run/pt/guard.version || have=
     read -r gp 2>/dev/null < /run/pt/guard.pid || gp=
     gc=
@@ -146,5 +181,5 @@ PTGUARD
     fi
   fi
 fi
-`, guestRunTmpfs, ptGuardVersion(), strings.TrimRight(ptGuardScript, "\n"), bps)
+`, guestRunTmpfs, guestGuardKind, ptGuardVersion(), strings.TrimRight(ptGuardScript, "\n"), bps)
 }

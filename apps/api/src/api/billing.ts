@@ -21,13 +21,13 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { billingMode, cfgBool, cfgJson, cfgNumber } from '../config';
+import { billingMode, browserAccountsEnabled, cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor, orgIsPostpaid } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
-import { getOrgUsageFromRollup, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
+import { getOrgUsageFromRollup, getOrgUsageBySandbox, getOrgUsageSeries, countSandboxesCreated } from '../billing';
 import { usageReadDb } from '../usageReadDb';
 import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit, otherRegionsUsageMicros } from '../spendLimits';
@@ -1540,6 +1540,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // than dropped (see otherRegionsUsageMicros for what it can and cannot cover).
     // Whole settled hours from the hourly rollup, edges raw (getOrgUsageFromRollup).
     const usage = await getOrgUsageFromRollup(orgId, since, usageReadDb());
+    usage.sandboxes_created = await countSandboxesCreated(orgId, Date.parse(usage.since), usageReadDb());
     const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since));
     if (other > 0) {
       usage.by_event['other_regions/-'] = { units: 0, micros: other, rows: 0 };
@@ -1569,7 +1570,14 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const raw = c.req.query('cursor');
     const after = raw ? decodeEventCursor(raw) : null;
     if (raw && !after) return err(c, 400, 'invalid_cursor', 'cursor is not one this endpoint returned');
-    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after }));
+    // include=browser: each event names the browser its sandbox runs. Browser profile accounts
+    // (limits.org_overrides[org].browserAccounts); refused without the grant.
+    const include = c.req.query('include');
+    if (include !== undefined && include !== 'browser') return err(c, 400, 'bad_request', 'include takes browser');
+    if (include === 'browser' && !browserAccountsEnabled(auth.orgId, auth.role === 'admin')) {
+      return err(c, 403, 'browser_accounts_not_enabled', 'include=browser is not enabled for this organization');
+    }
+    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after, browser: include === 'browser' }));
   })
 
   // ── Automatic tier upgrades ─────────────────────────────────────────────

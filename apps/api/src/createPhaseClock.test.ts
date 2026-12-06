@@ -40,7 +40,8 @@ test('charged steps are carved out of the next mark, so the parts still add up',
 // before maybeWait, so a caller's `wait` never inflates it.
 test('the create handler marks its phases in order and logs before it waits', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  const start = src.indexOf("  .post('/', async (c) => {");
+  // The create, however it is wrapped (a caller may put a wrapper around the handler).
+  const start = src.indexOf("\n  .post('/', ");
   const end = src.indexOf("const finalState = await maybeWait(c, sbxId, 'provisioning'", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);

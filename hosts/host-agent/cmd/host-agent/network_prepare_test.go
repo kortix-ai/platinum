@@ -59,6 +59,7 @@ func installTapNetFake(t *testing.T, delay time.Duration) *tapNetFake {
 	f := &tapNetFake{spans: map[string]stepSpan{}, calls: map[string]int{}, delay: delay, fail: map[string]error{}}
 	old := tapNet
 	tapNet.createLink = func(string) error { return f.run("createLink") }
+	tapNet.shape = func(string, string) error { return f.run("shape") }
 	tapNet.joinBridge = func(string) error { return f.run("joinBridge") }
 	tapNet.releaseBindings = func(string) { f.run("releaseBindings") }
 	tapNet.stageBindings = func(string, l2iso.Binding) { f.run("stageBindings") }
@@ -175,6 +176,7 @@ func TestTapNetRunsTheRealSteps(t *testing.T) {
 		}
 	}
 	same("createLink", tapNet.createLink, createTapLink)
+	same("shape", tapNet.shape, fairShareAttachTap)
 	same("joinBridge", tapNet.joinBridge, joinTapBridge)
 	same("releaseBindings", tapNet.releaseBindings, releaseTapBindings)
 	same("clearEgress", tapNet.clearEgress, clearEgressZombie)

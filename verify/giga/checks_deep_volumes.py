@@ -268,7 +268,10 @@ def _crud(ctx, vols):
     raise_bad(bad)
 
 
-@check("volume.deep.create_refused_leaves_nothing", "volume", needs=("fleet",))
+# serial: used_volumes is the whole org's count, and VOLUME_LOCK holds only this process. The lane runs
+# the volume checks in three giga processes at once (steps.sh "3 rounds at once"); another round's
+# create or delete in this check's window moved the count (lane run of #3923 12-05, #4017 3/3).
+@check("volume.deep.create_refused_leaves_nothing", "volume", needs=("fleet",), serial=True)
 def create_refused_leaves_nothing(ctx):
     """A refused create leaves no volume behind. Always: a create onto a name the org already uses
     is refused 409 volume_exists, alone and ten at once, and used_volumes does not move. When the
@@ -732,7 +735,10 @@ def _history(ctx, vols, v):
     raise_bad(bad)
 
 
-@check("volume.deep.fork_refused_leaves_nothing", "volume", needs=("fleet",))
+# serial: used_volumes is the whole org's count, and VOLUME_LOCK holds only this process. The lane runs
+# the volume checks in three giga processes at once (steps.sh "3 rounds at once"); another round's
+# create or delete in this check's window moved the count (lane run of #3923 12-05, #4017 3/3).
+@check("volume.deep.fork_refused_leaves_nothing", "volume", needs=("fleet",), serial=True)
 def fork_refused_leaves_nothing(ctx):
     """A refused fork leaves no volume behind and is answered without the fork's copies. Always:
     a fork onto a name the org already uses is refused 409 volume_exists, alone and ten at once,

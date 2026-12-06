@@ -79,12 +79,20 @@ type vmRateLimits struct {
 // vmRateLimitsFromEnv reads the flags. Read on every boot and restore, so a
 // change to host.env takes effect at the agent's next restart without anything
 // cached in between.
+//
+// While fair sharing is active (vm_fairshare.go) the NIC bucket is the guest
+// budget instead of PT_VM_NET_MBPS: the host's tc classes set each guest's
+// rate, and its TX ceiling there is never above PT_VM_NET_MBPS.
 func vmRateLimitsFromEnv() vmRateLimits {
-	return vmRateLimits{
+	l := vmRateLimits{
 		NetMbps:  vmRateEnv(envVMNetMbps, vmRateMaxNetMbps),
 		DiskMBps: vmRateEnv(envVMDiskMBps, vmRateMaxDiskMBps),
 		DiskIOPS: vmRateEnv(envVMDiskIOPS, vmRateMaxDiskIOPS),
 	}
+	if fs := fairShareCHNetMbps(); fs > 0 {
+		l.NetMbps = fs
+	}
+	return l
 }
 
 // vmRateEnvWarned dedupes the bad-value log: a typo is said once, not per boot.

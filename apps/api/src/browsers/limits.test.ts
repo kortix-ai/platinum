@@ -3,12 +3,13 @@
 // resolution (config.ts browserIdleTimeoutDefault), and the prices the limits carry. No database.
 import { afterEach, expect, test } from 'bun:test';
 import { MAX_DURATION_MAX, browserPrices, expiresAt, lifetimeCreateBody, lifetimeInputError, lifetimeView, readLifetime } from './limits';
-import { K, __setConfigValueForTest, browserIdleTimeoutDefault } from '../config';
+import { K, __setConfigValueForTest, browserCamoWave3, browserIdleTimeoutDefault } from '../config';
 import { quotedPrices } from '../billingFinalize';
 import { BROWSER_SANDBOX } from './image';
 
 afterEach(() => {
   __setConfigValueForTest(K.BROWSERS_DEFAULT_IDLE_TIMEOUT, undefined);
+  __setConfigValueForTest(K.BROWSERS_CAMO_WAVE3, undefined);
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
   __setConfigValueForTest(K.TIERS, undefined);
   __setConfigValueForTest(K.RESIDENTIAL_PRICE, undefined);
@@ -95,4 +96,13 @@ test('the running price is what billing charges: no disk while flags.bill_storag
   expect(browserPrices().running_hour_usd).toBe(0.08712);
   __setConfigValueForTest(K.BILL_STORAGE, false);
   expect(browserPrices().running_hour_usd).toBe(0.0864);
+});
+
+test('camouflage wave 3 is off by default, and an org\'s own boolean wins over the flag either way', () => {
+  expect(browserCamoWave3('org_a')).toBe(false);
+  expect(browserCamoWave3(null)).toBe(false);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { camoWave3: true }, org_b: { camoWave3: false }, org_c: { residentialProxy: true } });
+  expect([browserCamoWave3('org_a'), browserCamoWave3('org_b'), browserCamoWave3('org_c'), browserCamoWave3('org_d')]).toEqual([true, false, false, false]);
+  __setConfigValueForTest(K.BROWSERS_CAMO_WAVE3, true);
+  expect([browserCamoWave3('org_a'), browserCamoWave3('org_b'), browserCamoWave3('org_c'), browserCamoWave3('org_d'), browserCamoWave3(undefined)]).toEqual([true, false, true, true, true]);
 });

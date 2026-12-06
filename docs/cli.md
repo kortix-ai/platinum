@@ -205,15 +205,18 @@ pt vol log data                              # history, newest first
 | --- | --- |
 | `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--browser-profile bpf_…] [--metadata key=value]` | Creates a browser and prints its CDP URL. `--idle-timeout 0` never pauses it. `--browser-profile` starts it from a saved profile. Repeat `--metadata` for more tags |
 | `pt browser create [--headful] [--cdp-access restricted] [--max-duration minutes] [--on-expire pause\|delete]` | `--headful` runs a real Chromium window. `--cdp-access restricted` keeps cookies out of reach of CDP clients ([Restricted CDP](browsers.md#restricted-cdp)). `--max-duration` caps the run time, then pauses or deletes |
+| `pt browser create --start-url <url>` | Opens an http(s) URL in the browser's start tab before it prints the CDP URL. See [Open a page at create](browsers.md#open-a-page-at-create) |
 | `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Signs every request under the platform's key / one of your signing keys. See [Web Bot Auth](browsers-identity.md#sign-requests-with-web-bot-auth) |
+| `pt browser create --record` / `--viewport WIDTHxHEIGHT` | [Records](browsers-recordings.md) the tab the agent is on while the browser runs / sets a headless browser's [page viewport](browsers.md#set-the-viewport) |
 | `pt browser list [--limit n] [--offset n] [--metadata key=value]` / `pt browser get <id>` | Lists browsers, only those tagged with every pair when `--metadata` is given / shows one |
 | `pt browser pause <id>` / `pt browser resume <id>` | Pauses (closes every CDP connection) / resumes and prints a fresh CDP URL |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mints a CDP URL (60 to 86400 s, default 3600). `--rotate` stops every earlier URL and live link |
-| `pt browser live-url <id> [--mode view\|control\|drive] [--ttl seconds] [--cdp]` | Prints a [live link](browsers-manage.md#share-a-live-view)'s page, or its CDP URL with `--cdp` |
+| `pt browser live-url <id> [--mode view\|control\|drive] [--ttl seconds] [--cdp\|--screen]` | Prints a [live link](browsers-manage.md#share-a-live-view)'s page, its CDP URL with `--cdp`, or a headful browser's display stream with `--screen` |
 | `pt browser revoke-live-url <id> <link-id>` | Revokes one live link. Open connections on it close |
 | `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | [Hands the browser to a person](browsers-manage.md#hand-off-to-a-person) and back. `start` prints their control link |
 | `pt browser rm <id>` | Deletes the browser and its profile |
-| `pt browser save-profile <id> <profile-id>` | Saves the browser's cookies and localStorage into a [saved profile](browsers-profiles.md). Prints the cookie count and origins, never values |
+| `pt browser recording list <id>` / `get <id> <recording-id>` / `download <id> <recording-id> [--out file]` / `rm <id> <recording-id>` | Lists a browser's [recordings](browsers-recordings.md) / prints one's MP4 URL / writes its MP4 to a file (mode 0600; `-` for stdout) / deletes it |
+| `pt browser save-profile <id> <profile-id> [--require-origins o1,o2] [--min-cookies n]` | Saves the browser's cookies and localStorage into a [saved profile](browsers-profiles.md). Prints the cookie count and origins, never values. `--require-origins` makes it a [guarded save](browsers-profiles.md#guard-a-save): refused, and the profile kept, when the browser holds no cookie for an origin (fewer than `--min-cookies`) |
 | `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manages saved profiles. `--sealed` makes a profile no key can download |
 | `pt browser profile seal <id>` | [Seals](browsers-profiles.md#seal-a-profile) a profile. Permanent |
 | `pt browser profile upload <id> <file.json>` / `download <id> [file]` | Replaces a profile with a Playwright `storageState` file / writes its state to a file (mode 0600) or stdout. The state holds live session cookies |

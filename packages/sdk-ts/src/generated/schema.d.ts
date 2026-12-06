@@ -4,6 +4,38 @@
  */
 
 export interface paths {
+    "/v1/browsers/credentials/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersCredentialsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersCredentialsId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1BrowsersCredentialsId"];
+        trace?: never;
+    };
+    "/v1/browsers/extensions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersExtensionsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersExtensionsId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles/{id}": {
         parameters: {
             query?: never;
@@ -52,6 +84,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/credentials/{credential}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdCredentialsCredential"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/downloads/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdDownloadsName"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdDownloadsName"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/live-url/{link}": {
         parameters: {
             query?: never;
@@ -63,6 +127,38 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["deleteV1BrowsersIdLiveurlLink"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/recordings/{rid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdRecordingsRid"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdRecordingsRid"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/uploads/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdUploadsName"];
         options?: never;
         head?: never;
         patch?: never;
@@ -372,6 +468,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersCredentials"];
+        put?: never;
+        post: operations["postV1BrowsersCredentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/extensions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersExtensions"];
+        put?: never;
+        post: operations["postV1BrowsersExtensions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles": {
         parameters: {
             query?: never;
@@ -382,6 +526,22 @@ export interface paths {
         get: operations["getV1BrowsersProfiles"];
         put?: never;
         post: operations["postV1BrowsersProfiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdArchive"];
+        put: operations["putV1BrowsersProfilesIdArchive"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -404,6 +564,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/signing-keys": {
         parameters: {
             query?: never;
@@ -414,6 +606,86 @@ export interface paths {
         get: operations["getV1BrowsersSigningkeys"];
         put?: never;
         post: operations["postV1BrowsersSigningkeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/captcha": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdCaptcha"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/downloads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdDownloads"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/recordings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdRecordings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdUploads"];
+        put?: never;
+        post: operations["postV1BrowsersIdUploads"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1044,6 +1316,22 @@ export interface paths {
         patch: operations["patchV1SandboxesIdEnv"];
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersProfilesIdRollback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/signing-keys/{id}/rotate": {
         parameters: {
             query?: never;
@@ -1060,6 +1348,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/captcha/solve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCaptchaSolve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/cdp-url": {
         parameters: {
             query?: never;
@@ -1070,6 +1374,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersIdCdpurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCredentials"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1118,6 +1438,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersIdLiveurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLogin"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1831,6 +2167,8 @@ export interface components {
             url: string;
             /** @description wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error. */
             cdp_url: string;
+            /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization. */
+            screen_url: string | null;
             expires_at: string;
         };
         /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
@@ -1874,6 +2212,11 @@ export interface components {
             web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
+            captcha?: components["schemas"]["BrowserCaptcha"];
+            /** @description Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes. */
+            solve_captchas: boolean;
+            /** @description The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value. */
+            credential_ids?: string[];
             last_error: string | null;
             /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
             proxy?: components["schemas"]["BrowserProxyView"] | null;
@@ -1885,6 +2228,117 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings. */
+            record: boolean;
+            /** @description The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew. */
+            viewport: {
+                width: number;
+                height: number;
+            } | null;
+            /** @description The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none. */
+            extensions?: components["schemas"]["BrowserAttachedExtension"][];
+        };
+        /** @description One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete. */
+        BrowserRecording: {
+            /** @description brec_<ulid> */
+            id: string;
+            browser_id: string;
+            /**
+             * @description recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
+             * @enum {string}
+             */
+            status: "recording" | "ready";
+            /** @description When its first frame was taken. */
+            started_at: string;
+            /** @description When its last frame was taken; null while recording. */
+            ended_at: string | null;
+            /**
+             * @description Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.
+             * @enum {string|null}
+             */
+            end_reason: "paused" | "deleted" | "handoff" | "limit" | "error" | null;
+            /** @description From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still. */
+            duration_ms: number;
+            /** @description The MP4's size. */
+            size_bytes: number;
+            /** @description The video's width in pixels: the tab's, scaled down to fit 1280x800. */
+            width: number | null;
+            height: number | null;
+            /** @enum {string} */
+            content_type: "video/mp4";
+            /** @description When it is erased (its retention after it ended). null while recording. */
+            expires_at: string | null;
+        };
+        BrowserAttachedExtension: {
+            /** @description bex_… in your extension store. */
+            id: string;
+            name: string;
+            version: string;
+            /** @description The ID Chromium gives it: chrome-extension://<chrome_id>/. */
+            chrome_id: string;
+        };
+        BrowserExtension: {
+            /** @description bex_<ulid>. */
+            id: string;
+            /** @description The upload's `name`, else the manifest's (localized from its default locale). */
+            name: string;
+            version: string;
+            description: string | null;
+            /** @description The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser. */
+            chrome_id: string;
+            /** @description API permissions it asks for, optional ones included. */
+            permissions: string[];
+            /** @description Host patterns it asks for, optional ones and content script matches included. */
+            host_permissions: string[];
+            /** @description The dangerous permissions the upload allowed by name (allow_permissions). */
+            allowed_permissions: string[];
+            /** @description Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today's rules on every read and create. Empty: any browser takes it. */
+            restricted_blockers: string[];
+            /** @description The upload's size. */
+            size_bytes: number;
+            unpacked_bytes: number;
+            files: number;
+            /** @description SHA-256 of the upload, hex. */
+            sha256: string;
+            created_at: string;
+        };
+        /** @description CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser. */
+        BrowserCaptcha: {
+            /**
+             * @description auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.
+             * @enum {string}
+             */
+            solve: "auto" | "manual" | "off";
+            /** @description The most solves this browser may ask for in its life (the create's, or the platform default when lower). */
+            max_solves?: number;
+            /** @description The most this browser may spend on solves, USD. */
+            max_spend_usd?: number;
+            /** @description Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs. */
+            share_custom_proxy?: boolean;
+        };
+        /** @description One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free). */
+        BrowserCaptchaSolve: {
+            /** @description cap_<ulid> */
+            id: string;
+            /** @enum {string} */
+            type: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest";
+            /** @description The page's host (never its path). */
+            host?: string | null;
+            /** @enum {string} */
+            mode?: "auto" | "manual";
+            /** @enum {string} */
+            status: "pending" | "passed" | "solved" | "failed";
+            /** @enum {string} */
+            method?: "waited" | "solver";
+            /** @description Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ... */
+            code?: string | null;
+            /** @description Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver). */
+            via_exit?: boolean;
+            /** @description What this solve cost; 0 unless solved. */
+            price_usd: number;
+            latency_ms?: number | null;
+            created_at: string;
+            settled_at?: string | null;
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -1893,7 +2347,7 @@ export interface components {
             server: string | null;
             /** @description Whether a username was given. */
             authenticated: boolean;
-            /** @description The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer. */
+            /** @description The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer. */
             exit_ip: string | null;
             /** @description ISO 3166-1 alpha-2 the browser presents as. */
             country: string | null;
@@ -1902,7 +2356,7 @@ export interface components {
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -1938,11 +2392,20 @@ export interface components {
             /** @description On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes. */
             console_events?: boolean;
         };
-        /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
+        /** @description A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values. */
         BrowserProfile: {
             /** @description bpf_<ulid> */
             id: string;
             name: string;
+            /**
+             * @description state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.
+             * @enum {string}
+             */
+            format: "state" | "full";
+            /** @description A full profile's current version; null for a state profile or before the first save. */
+            archive: components["schemas"]["BrowserProfileArchive"] | null;
+            /** @description Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed. */
+            chromium_restarted?: boolean;
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
             origins: string[];
@@ -1958,6 +2421,108 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it. */
+            external_id: string | null;
+            /** @description The browser that holds this profile (created with exclusive: true) until it is deleted; null when none. */
+            exclusive_browser_id: string | null;
+            /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
+            created?: boolean;
+            /** @description The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux. */
+            fingerprint: components["schemas"]["BrowserProfileMachine"] | null;
+        };
+        /** @description The network part of the estimate, in US dollars at the list per-GiB prices. */
+        BrowserProfileCostBreakdown: {
+            egress: number;
+            residential: number;
+        };
+        /** @description What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it. */
+        BrowserProfileUsage: {
+            profile_id: string;
+            /** @description Always true: these numbers are an estimate, not the bill. */
+            estimate: boolean;
+            /** @description This region's browsers started from the profile, deleted ones included. */
+            browsers: number;
+            /** @description Bytes those browsers sent out, the residential proxy's included. */
+            egress_bytes: number;
+            /** @description Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress. */
+            residential_bytes: number;
+            /** @description The sum of breakdown_usd. */
+            estimated_cost_usd: number;
+            breakdown_usd: components["schemas"]["BrowserProfileCostBreakdown"];
+        };
+        /** @description One kept version of a full profile. */
+        BrowserProfileArchive: {
+            version: number;
+            /** @description The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it. */
+            bytes: number;
+            /** @description The tar stream it decompresses to. */
+            unpacked_bytes: number;
+            files: number;
+            /** @description The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer). */
+            chromium_version: string;
+            /** @description Of the tar.zst. */
+            sha256: string;
+            /** @enum {string} */
+            source: "capture" | "upload";
+            /** @description The browser a capture came from. */
+            browser_id: string | null;
+            /** Format: date-time */
+            saved_at: string;
+        };
+        /** @description One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes. */
+        BrowserFile: {
+            name: string;
+            /** @description Bytes. */
+            size: number;
+            /** @description The type the name's extension says; application/octet-stream when none. */
+            mime: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Of the bytes, hex. */
+            sha256: string;
+        };
+        BrowserUpload: components["schemas"]["BrowserFile"] & {
+            /** @description Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input. */
+            path: string;
+        };
+        /** @description What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed. */
+        BrowserDownloads: {
+            downloads: components["schemas"]["BrowserFile"][];
+            /** @description Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it. */
+            running: {
+                name: string;
+                received_bytes: number;
+                /** @description 0 when the site gave no length. */
+                total_bytes: number;
+                /** Format: date-time */
+                started_at: string | null;
+            }[];
+            total_bytes: number;
+            /** @description A download over it is cancelled and not kept. */
+            max_file_bytes: number;
+            /** @description A download that would take the total over it, running ones counted, is cancelled and not kept. */
+            max_total_bytes: number;
+            /** @description Files kept in all; one more is cancelled and not kept. */
+            max_files: number;
+            /** @description More than 1000 files: the newest 1000 are listed. */
+            truncated: boolean;
+        };
+        /** @description The files put into the browser for its pages to upload, newest first. */
+        BrowserUploads: {
+            uploads: components["schemas"]["BrowserUpload"][];
+            total_bytes: number;
+            max_file_bytes: number;
+            max_total_bytes: number;
+            truncated: boolean;
+        };
+        /**
+         * @description The operating system a browser's fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.
+         * @enum {string}
+         */
+        BrowserPlatform: "linux" | "windows" | "mac";
+        /** @description The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile. */
+        BrowserProfileMachine: {
+            platform: components["schemas"]["BrowserPlatform"];
         };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
@@ -2020,6 +2585,64 @@ export interface components {
             retires_at: string | null;
             /** Format: date-time */
             created_at: string;
+        };
+        /** @description A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser's own login step, in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. Enabled per organization: without the grant every route answers 404 credentials_not_enabled. */
+        BrowserCredential: {
+            /** @description bcr_<ulid> */
+            id: string;
+            /** @description Unique in the organization; credentials are named by it or by id. */
+            name: string;
+            /** @description The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted. */
+            origins: string[];
+            /** @description Where a login starts when the call names no url; on one of the origins. */
+            login_url: string | null;
+            /** @description Whether it holds a TOTP secret, so a login answers a code step by itself. */
+            has_totp: boolean;
+            /** Format: date-time */
+            last_used_at: string | null;
+            /** @description The last login's status (BrowserLogin.status), or error:<code>. */
+            last_outcome: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login. */
+        BrowserCredentialTotp: string | {
+            secret: string;
+            /** @default 6 */
+            digits: number;
+            /** @default 30 */
+            period: number;
+            /**
+             * @default SHA1
+             * @enum {string}
+             */
+            algorithm: "SHA1" | "SHA256" | "SHA512";
+        };
+        /**
+         * @description logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. cross_origin_form: the form would post to another origin or into another window; nothing was typed into it.
+         * @enum {string}
+         */
+        BrowserLoginStatus: "logged_in" | "no_login_form" | "login_failed" | "needs_code" | "other_origin" | "insecure" | "unexpected_form" | "cross_origin_form";
+        BrowserLogin: {
+            status: components["schemas"]["BrowserLoginStatus"];
+            credential_id: string;
+            /** @description The credential's name. */
+            credential: string;
+            /** @description The origin the login tab ended on. */
+            origin: string | null;
+            /** @description What was typed (never the values). */
+            typed: {
+                username: boolean;
+                password: boolean;
+                totp: boolean;
+            };
+            /** @description Forms submitted (a username page, a password page and a code page are three). */
+            steps: number;
+            /** @description Cookies copied into the browser's own context on logged_in. */
+            cookies: number;
+            duration_ms: number;
         };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
@@ -2161,6 +2784,37 @@ export interface components {
             };
         };
         /**
+         * @description Also the webhook event name (x-pt-event).
+         * @enum {string}
+         */
+        BrowserEventType: "browser.created" | "browser.ready" | "browser.failed" | "browser.paused" | "browser.resumed" | "browser.deleted";
+        /** @description One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`. */
+        BrowserEvent: {
+            /** @description bev_… The same id in the list and in the webhook delivery: dedupe on it. */
+            id: string;
+            type: components["schemas"]["BrowserEventType"];
+            browser_id: string;
+            org_id: string;
+            /** @description The browser status when the event was recorded (a Browser `status` value). */
+            status: string;
+            sandbox_id: string | null;
+            region: string | null;
+            /** @description 1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list. */
+            seq: number;
+            /** Format: date-time */
+            occurred_at: string;
+            /** @description Why the browser failed. browser.failed only. */
+            reason?: string;
+        };
+        /** @description Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored. */
+        BrowserEventPage: {
+            rows: components["schemas"]["BrowserEvent"][];
+            has_more: boolean;
+            next_cursor: string | null;
+            /** @description Events older than this are not returned. */
+            retention_days: number;
+        };
+        /**
          * @description What the volume meter bills.
          * @enum {string}
          */
@@ -2217,6 +2871,15 @@ export interface components {
             ts: string;
             /** @description Set on `volume.storage` events; null on the others. */
             resource: components["schemas"]["BillingEventResource"] | null;
+            /** @description Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox. */
+            browser?: {
+                id: string;
+                metadata: {
+                    [key: string]: string;
+                };
+                /** @description The saved profile (bpf_…) the browser started from; null when none. */
+                profile_id: string | null;
+            } | null;
         };
         BillingEventPage: {
             events: components["schemas"]["BillingEvent"][];
@@ -2458,6 +3121,11 @@ export interface components {
             orgId?: string;
             templateId?: string;
             hostId?: string | null;
+            /**
+             * Format: date-time
+             * @description Hard lifetime (ttl_seconds): deleted at this time; null = none.
+             */
+            expires_at?: string | null;
             /** @enum {string} */
             state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "restoring" | "migrating" | "archiving" | "archived" | "unarchiving" | "failed-provision" | "failed-start" | "lost" | "deleted";
             /** @enum {string} */
@@ -2583,6 +3251,11 @@ export interface components {
             pool_fallback?: string | null;
             /** @description Host pool it landed in ('general' or the requested pool). */
             placed_pool?: string | null;
+            /**
+             * Format: date-time
+             * @description Present when the create set ttl_seconds: the sandbox is deleted at this time.
+             */
+            expires_at?: string;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
             /** @description Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them. */
@@ -3234,6 +3907,8 @@ export interface components {
             /** @description The sum of breakdown_usd. */
             estimated_cost_usd: number;
             breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
+            /** @description Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true. */
+            final?: boolean;
         };
         /** @description Estimated dollars by what was used. */
         BrowserCostBreakdown: {
@@ -3245,18 +3920,20 @@ export interface components {
             egress: number;
             residential: number;
         };
-        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
+        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, and how many more a create would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
         BrowserLimits: {
             /** @description Browsers whose sandbox runs now; the same count as the list's X-Total-Running header. */
             running: number;
-            /** @description Browsers the pool fits with nothing else running. */
+            /** @description Browsers the pool fits with nothing else running: the organization's ceiling, not a promise that the region has room for them. */
             max_running: number;
-            /** @description Browsers that fit now, beside everything the organization runs (its sandboxes included). */
+            /** @description Browsers a create would place now: what the pool has room for beside everything the organization runs (its sandboxes included), and no more than the region's machines can take, each browser whole on one machine. 0 while no machine has room for one browser, however much room the pool or the region has in total. */
             available: number;
             browser_size: components["schemas"]["BrowserSize"];
             pool: components["schemas"]["BrowserPoolUse"];
             /** @description The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never. */
             default_idle_timeout_minutes: number;
+            /** @description The platform a new browser's fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none. */
+            default_platform: components["schemas"]["BrowserPlatform"];
             /** @description The largest max_duration_minutes a create takes. */
             max_duration_minutes_max: number;
             prices: components["schemas"]["BrowserPrices"];
@@ -3295,6 +3972,172 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    origins?: string[];
+                    /** @description null removes it. */
+                    login_url?: string | null;
+                    username?: string;
+                    password?: string;
+                    /** @description null removes it. */
+                    totp_secret?: components["schemas"]["BrowserCredentialTotp"] | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersExtensionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserExtension"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersExtensionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersProfilesId: {
         parameters: {
             query?: never;
@@ -3375,6 +4218,8 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile's `profile_id`. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string | null;
                 };
             };
         };
@@ -3524,6 +4369,104 @@ export interface operations {
             };
         };
     };
+    deleteV1BrowsersIdCredentialsCredential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                credential: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        credential_ids: string[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdDownloadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdDownloadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        name: string;
+                        /** @enum {boolean} */
+                        deleted?: true;
+                        cancelled?: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     deleteV1BrowsersIdLiveurlLink: {
         parameters: {
             query?: never;
@@ -3546,6 +4489,108 @@ export interface operations {
                         id: string;
                         /** @enum {boolean} */
                         revoked: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdRecordingsRid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserRecording"] & {
+                        /** @description The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored. */
+                        url: string | null;
+                        url_expires_at: string | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdRecordingsRid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdUploadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        name: string;
+                        /** @enum {boolean} */
+                        deleted: true;
                     };
                 };
             };
@@ -3637,6 +4682,8 @@ export interface operations {
                     auto_resume?: boolean;
                     /** @description Spend cap for this sandbox over its life, in dollars; null removes it. */
                     max_cost_usd?: number | null;
+                    /** @description A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged. */
+                    ttl_seconds?: number;
                 };
             };
         };
@@ -4839,6 +5886,7 @@ export interface operations {
             query?: {
                 cursor?: string;
                 event_type?: string;
+                include?: string;
                 limit?: number;
             };
             header?: never;
@@ -4973,10 +6021,14 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
                     profile_id?: string;
+                    /** @description Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world ("world": "MAIN"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one. */
+                    extensions?: string[];
+                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    exclusive?: boolean;
                     /**
-                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
+                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
                      * @default full
                      * @enum {string}
                      */
@@ -4988,14 +6040,14 @@ export interface operations {
                     console_events?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
-                        /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */
+                        /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit's timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser's region reaches the internet from (us-east: America/New_York). */
                         country?: string;
                         /** @description IANA timezone, over the country's. */
                         timezone?: string;
                         /** @description BCP 47 locale such as de-DE, over the country's first language. */
                         locale?: string;
                         /**
-                         * @description Default linux: the browser's real OS, so its fonts and network stack agree with it.
+                         * @description The operating system the browser presents. Default: the profile's pinned platform (BrowserProfile.fingerprint), else the installation's default (GET /v1/browsers/limits default_platform, linux). Given here, it wins for this browser and does not change the profile's pin. With windows or mac the fonts and text rendering stay Linux's, which fingerprint checkers that compare them with the OS flag.
                          * @enum {string}
                          */
                         platform?: "linux" | "windows" | "mac";
@@ -5006,6 +6058,8 @@ export interface operations {
                      * @default false
                      */
                     headful?: boolean;
+                    /** @description An http(s) URL the browser's start tab opens before the create answers, so the browser is handed out (a CDP URL, a live link) already on that page. The create answers once the navigation COMMITTED: the site's response headers arrived and the tab holds its document; the page may still be loading (DOMContentLoaded and load can come later). It opens last, after the proxy, the profile's cookies and the request signer are in, so its first request goes out as every later one does. An HTTP error page (404, 500) commits like any page. With cdp_access "restricted": the public web only (no loopback, private, link-local or local address, nor Chromium's DevTools port on any host), 400 otherwise. A navigation Chromium ends with an error (a name that does not resolve, a refused connection, a TLS error, a download, a 204) or that does not commit within 30 s fails the create with 422 start_url_failed and Chromium's reason (net::ERR_...), and the browser is cleaned up. Omitted: the browser starts on about:blank. */
+                    start_url?: string;
                     /**
                      * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. true signs under the platform's key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization's own keys. An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.
                      * @default false
@@ -5014,10 +6068,42 @@ export interface operations {
                         /** @description One of your organization's signing keys (GET /v1/browsers/signing-keys). */
                         key_id: string;
                     };
+                    /**
+                     * @description The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create, and shown on every read. While a handoff is active the browser clicks nothing. An organization creates at most browsers.solve_captchas_per_hour of these in any hour in each region (20 unless the installation sets otherwise), deleted ones counted: 429 solve_captchas_rate_limited with Retry-After past it. 400 with web_bot_auth or fingerprint false. Sites' terms may forbid automated solving.
+                     * @default false
+                     */
+                    solve_captchas?: boolean;
                     /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it. */
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description CAPTCHA solving (docs/browsers-captcha.md). "auto" (recommended): the browser waits for a widget to pass by itself, then solves it and puts the token in the page, so the client never sees a CAPTCHA. "manual": only when POST /v1/browsers/{id}/captcha/solve asks. Each successful solve is billed (billing event browser.captcha_solve); failures are free. 403 captcha_solving_not_enabled unless the organization has been granted it; 400 with web_bot_auth. */
+                    captcha?: {
+                        /** @enum {string} */
+                        solve: "auto" | "manual" | "off";
+                        /** @description At most this many solves in the browser's life (the platform default caps it too). */
+                        max_solves?: number;
+                        /** @description At most this much spent on solves in the browser's life. */
+                        max_spend_usd?: number;
+                        /**
+                         * @description With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. Default false. A managed proxy's exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit).
+                         * @default false
+                         */
+                        share_custom_proxy?: boolean;
+                    };
+                    /**
+                     * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
+                     * @default false
+                     */
+                    record?: boolean;
+                    /** @description The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing is emulated, so a page reads the same size from every API. Default: the fingerprint's drawn window. 400 for a headful browser, whose window fills its 1920x1080 display. */
+                    viewport?: {
+                        /** @description CSS pixels. Headless Chromium draws no window narrower than 500. */
+                        width: number;
+                        height: number;
+                    };
+                    /** @description Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. Not with headful: true (400 credentials_not_on_headful) or a recording (400 credentials_not_with_recording): the display could show the username and the code. Not with a proxy of your own (400 credentials_need_managed_proxy): no proxy, or the managed one. An unknown one, 404 credential_not_found. */
+                    credentials?: string[];
                 };
             };
         };
@@ -5047,6 +6133,191 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1BrowsersCredentials: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserCredential"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Unique in the organization: 1-64 letters, digits, "_" and "-". */
+                    name: string;
+                    /** @description Exact https origins the password may be typed on: https://host[:port], no path, no wildcard. https://example.com does not cover https://www.example.com. */
+                    origins: string[];
+                    /** @description Where a login starts by default: https, on one of the origins. Omitted: the first origin. */
+                    login_url?: string;
+                    /** @description Write-only. */
+                    username: string;
+                    /** @description Write-only. */
+                    password: string;
+                    totp_secret?: components["schemas"]["BrowserCredentialTotp"];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                since?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersExtensions: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserExtension"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersExtensions: {
+        parameters: {
+            query?: {
+                name?: string;
+                allow_permissions?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserExtension"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getV1BrowsersProfiles: {
@@ -5058,6 +6329,7 @@ export interface operations {
                 };
                 limit?: number;
                 offset?: number;
+                external_id?: string;
             };
             header?: never;
             path?: never;
@@ -5097,8 +6369,14 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description Unique in the org. */
-                    name: string;
+                    /** @description Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder's `profile_id`). Left out with an external_id: the profile is named after it. */
+                    name?: string;
+                    /**
+                     * @description full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload.
+                     * @default state
+                     * @enum {string}
+                     */
+                    format?: "state" | "full";
                     /**
                      * @description false makes a sealed profile: it loads and saves, and its state is never downloaded.
                      * @default true
@@ -5108,12 +6386,85 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string;
                 };
             };
         };
         responses: {
             /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description OK */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdArchive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zstd": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1BrowsersProfilesIdArchive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/zstd": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5192,6 +6543,72 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersProfilesIdUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfileUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {string} */
+                        format: "state" | "full";
+                        /** @description The version a browser loads. */
+                        current: number | null;
+                        /** @description Newest first: the last 3 saves by default, and the current one. */
+                        versions: components["schemas"]["BrowserProfileArchive"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersSigningkeys: {
         parameters: {
             query?: {
@@ -5254,6 +6671,208 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdCaptcha: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        settings: components["schemas"]["BrowserCaptcha"];
+                        totals: {
+                            solved: number;
+                            passed: number;
+                            failed: number;
+                            pending: number;
+                            /** @description What the solved ones cost, USD. */
+                            spend_usd: number;
+                            /** @description Times the ladder moved (or tried to move) this browser to another exit because a site kept rejecting it. Free. */
+                            exit_moves: number;
+                        };
+                        /** @description Newest first (?limit=, at most 200). */
+                        solves: components["schemas"]["BrowserCaptchaSolve"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdDownloads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserDownloads"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                since?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdRecordings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50). */
+                        rows: components["schemas"]["BrowserRecording"][];
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdUploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserUploads"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdUploads: {
+        parameters: {
+            query?: {
+                name?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserUpload"];
                 };
             };
             /** @description Unauthorized */
@@ -5510,6 +7129,8 @@ export interface operations {
                     max_cost_usd?: number;
                     /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
                     backup_interval_min?: number;
+                    /** @description Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime. */
+                    ttl_seconds?: number;
                     metadata?: {
                         [key: string]: unknown;
                     };
@@ -7356,6 +8977,42 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersProfilesIdRollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description A kept version (GET /v1/browsers/profiles/{id}/versions). */
+                    version: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersSigningkeysIdRotate: {
         parameters: {
             query?: never;
@@ -7399,6 +9056,57 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersIdCaptchaSolve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    type?: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest";
+                    /** @description reCAPTCHA v3: the action the site asks its token for. The token is returned, for the site's own call. */
+                    action?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description One entry per CAPTCHA the pass found open: outcome solved (billed) or failed (free, with its code). */
+                        captchas: {
+                            type?: string;
+                            url?: string;
+                            /** @enum {string} */
+                            outcome?: "solved" | "passed" | "failed";
+                            code?: string;
+                            ms?: number;
+                            solve_id?: string;
+                            /** @description reCAPTCHA v3 only: the token, for the site's own call. */
+                            token?: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersIdCdpurl: {
         parameters: {
             query?: never;
@@ -7429,6 +9137,45 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Names or bcr_ ids. */
+                    credentials: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        credential_ids: string[];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -7578,6 +9325,42 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersIdLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description An attached credential, by name or bcr_ id. */
+                    credential: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserLogin"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersIdPause: {
         parameters: {
             query?: never;
@@ -7648,8 +9431,22 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description The profile to overwrite with this running browser's cookies and localStorage. */
+                    /** @description The profile to save this running browser into: a new version of a full profile, or its storage state replaced. */
                     profile_id: string;
+                    /**
+                     * @description The profile's own format when left out. full closes and restarts the browser's Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.
+                     * @enum {string}
+                     */
+                    format?: "state" | "full";
+                    /**
+                     * @description Full only: keep the Cache API storage of service workers, which is left out by default.
+                     * @default false
+                     */
+                    service_worker_cache?: boolean;
+                    /** @description A guarded save: http(s) origins (scheme, host and optional port, such as https://github.com) the browser's cookie jar must hold cookies for. A cookie counts for an origin when the browser would send it there: its domain is the origin's host (or a parent domain, for a domain cookie), it is not Secure on an http origin, and it has not expired. A jar short of any origin is refused with 409 profile_save_refused and the profile is left exactly as it was, so a browser that was signed out (or never signed in) cannot replace a good profile. */
+                    require_origins?: string[];
+                    /** @description With require_origins: the cookies each origin needs (default 1); a site that keeps a preference cookie after sign-out needs its signed-in count here. Alone: the cookies the whole jar needs. Short of it, 409 profile_save_refused and the profile is left as it was. */
+                    min_cookies?: number;
                 };
             };
         };
@@ -7669,6 +9466,22 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code: string;
+                        /** @description profile_save_refused: the origins of require_origins the jar is short of; empty when min_cookies alone counted the whole jar. Never a cookie's name or value. */
+                        missing_origins?: string[];
+                        /** @description profile_save_refused: the cookies the jar held. */
+                        cookie_count?: number;
+                    };
+                };
             };
         };
     };

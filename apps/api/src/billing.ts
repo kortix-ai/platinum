@@ -19,7 +19,7 @@ import { flushRequestUsage } from './requestMeter';
 import { db } from './db/client';
 import { billingReadDb } from './billingReadDb';
 import { billingEvents, sandboxes } from './db/schema';
-import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
+import { usagePeriod, usageWindow, usageSeries, usageMicros, USAGE_DIVISORS } from './usageSource';
 import { HOUR_MS, rollupCoverage } from './adminRollups';
 import { sql } from 'drizzle-orm';
 export { billingReadDb };
@@ -1706,6 +1706,20 @@ export async function getOrgUsageFromRollup(orgId: string, sinceMs?: number,
   return out;
 }
 
+/**
+ * Sandboxes this org created since `sinceMs`, deleted ones included. Counted
+ * from the sandboxes table: no billing event is written per create, so the
+ * roll-up's by_event never carried one and the dashboard's count was always 0.
+ * Rows are hard-deleted about 30 days after a soft delete, so a window longer
+ * than that can undercount sandboxes deleted early in it.
+ */
+export async function countSandboxesCreated(orgId: string, sinceMs: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<number> {
+  const [r] = await ex.execute(sql`
+    SELECT count(*)::int AS n FROM ${sandboxes}
+     WHERE org_id = ${orgId} AND created_at >= ${new Date(sinceMs).toISOString()}::timestamptz`) as any[];
+  return Number(r?.n ?? 0);
+}
+
 // Volumes keep their own receipts (volumeMetering.ts) and never write
 // usage_events, so the org readers add them as their own resource lines:
 // `units` is GiB-hours, `rows` is receipt-days.
@@ -1768,6 +1782,16 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
 // writes every 60s — no new collection, no host overhead. cpu-seconds are
 // vCPU-seconds (quantity = seconds × vcpu); the ram_mb rows were stored ÷10
 // (see emitUptimeRow's bigint workaround) so we ×10 to recover MB-seconds.
+//
+// The residential proxy is a sandbox's own charge too (egressMetering.ts,
+// sandbox.residential_proxy, priced per GiB), and for a browser on the managed
+// proxy it is most of what the sandbox costs: on Dev 2026-12-05 a browser that
+// pulled 30 MB billed $0.0116 of compute and $0.224 of proxy. Both per-sandbox
+// views used to leave it out, so that browser read $0.0117 per sandbox while the
+// org total carried the $0.224. Egress (sandbox.egress, $0.04/GiB) stays out: one
+// row per sandbox-hour with traffic is most of an org's raw rows (297k in 30
+// days on the largest org, 2026-12-05) for a small share of the money.
+const PER_SANDBOX_EVENT_TYPES = sql`('sandbox.uptime', 'sandbox.requests', 'sandbox.residential_proxy')`;
 
 type SandboxUsage = {
   since: string;
@@ -1777,8 +1801,9 @@ type SandboxUsage = {
   ram_gb_hours: number;    // GB-hours
   storage_gb_hours: number; // GiB-hours of disk (0 unless flags.bill_storage on)
   requests: number;         // external requests through the sandbox proxy (src/requestMeter.ts)
+  residential_bytes: number; // bytes through the residential proxy, both directions (egressMetering.ts)
   cost_usd: number;
-  cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number };
+  cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number; residential: number };
 };
 
 // Single-sandbox roll-up. Caller MUST org-scope the sandbox first (so a leaked
@@ -1793,10 +1818,11 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
       FROM ${usageWindow(since)} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id = ${sandboxId}
-       AND event_type IN ('sandbox.uptime', 'sandbox.requests')
+       AND event_type IN ${PER_SANDBOX_EVENT_TYPES}
      GROUP BY size_class
   `);
   let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0, storGibSec = 0, storMicros = 0, requests = 0, reqMicros = 0;
+  let resiBytes = 0, resiMicros = 0;
   for (const r of (rows as any[])) {
     if (r.size_class === 'cpu')     { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
     // RAM: accumulate both the legacy MB-second rows (×10) and the new
@@ -1806,6 +1832,8 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     // storage: quantity is GiB-seconds, price is per GiB-HOUR → micros is ×3600.
     if (r.size_class === 'storage') { storGibSec = Number(r.units); storMicros = Number(r.micros) / 3600; }
     if (r.size_class === 'requests') { requests = Number(r.units); reqMicros = Number(r.micros); }
+    // residential: quantity is bytes, price is per GiB.
+    if (r.size_class === 'residential_bytes') { resiBytes = Number(r.units); resiMicros = Number(r.micros) / USAGE_DIVISORS.residential_bytes; }
   }
   return {
     since: since.toISOString(),
@@ -1815,12 +1843,14 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     ram_gb_hours: +(ramMbSec / 1024 / 3600).toFixed(4),
     storage_gb_hours: +(storGibSec / 3600).toFixed(4),
     requests,
-    cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros) / 1_000_000).toFixed(6),
+    residential_bytes: resiBytes,
+    cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros + resiMicros) / 1_000_000).toFixed(6),
     cost_breakdown_usd: {
       cpu: +(cpuMicros / 1_000_000).toFixed(6),
       ram: +(ramMicros / 1_000_000).toFixed(6),
       storage: +(storMicros / 1_000_000).toFixed(6),
       requests: +(reqMicros / 1_000_000).toFixed(6),
+      residential: +(resiMicros / 1_000_000).toFixed(6),
     },
   };
 }
@@ -1855,13 +1885,14 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
            COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.uptime' AND be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
+           COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.residential_proxy' THEN be.quantity END), 0) AS residential_bytes,
            COALESCE(SUM(${usageMicros('be')}), 0)                                         AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
       LEFT JOIN runner_vms rv ON rv.sandbox_id = be.sandbox_id AND rv.org_id = be.org_id
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
-       AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
+       AND be.event_type IN ${PER_SANDBOX_EVENT_TYPES}
      GROUP BY be.sandbox_id, s.name, rv.label, rv.repo
      ORDER BY micros DESC
      LIMIT ${lim + 1}
@@ -1887,6 +1918,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
       disk_gb_hours: +Number(r.disk_gib_hours ?? 0).toFixed(4),
+      residential_bytes: Number(r.residential_bytes ?? 0),
       cost_usd: +(Number(r.micros) / 1_000_000).toFixed(6),
     })),
   };
@@ -1905,7 +1937,14 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
   // timezone (prod runs Asia/Kolkata) and emit non-UTC day boundaries the
   // UTC-aligned client gap-fill can't match — so truncate `ts AT TIME ZONE
   // 'UTC'` and hand back a clean ...T..:00:00Z string, bucket-tz-agnostic.
-  const rows = await ex.execute(sql`
+  // Whole settled hours come from the hourly rollup, only the edges are read
+  // raw: the same split getOrgUsageFromRollup uses for the totals. A raw read
+  // of 30 days apportions every storage segment of every archived sandbox per
+  // bucket, which on an org with hundreds of them ran long enough that the
+  // chart sat on its loading state.
+  const nowMs = Date.now();
+  const sinceMs0 = since.getTime();
+  const raw = (fromMs: number, toMs: number) => ex.execute(sql`
     SELECT to_char(date_trunc(${b}, ts AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
            -- ram_gib rows store GiB-seconds directly; legacy ram_mb rows store
@@ -1915,13 +1954,39 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
            COALESCE(SUM(${usageMicros()}), 0) AS micros
-      FROM ${usageSeries(since, Date.now(), b)} usage_events
+      FROM ${usageSeries(fromMs, toMs, b)} usage_events
      WHERE org_id = ${orgId}
-     GROUP BY 1
-     ORDER BY 1
-  `);
+     GROUP BY 1`) as Promise<any[]>;
+  const cov = await rollupCoverage(ex as any, 'usage').catch(() => null);
+  const lo = cov ? Math.max(Math.ceil(sinceMs0 / HOUR_MS) * HOUR_MS, Math.ceil(cov.from / HOUR_MS) * HOUR_MS) : NaN;
+  const hi = cov ? Math.min(Math.floor(cov.to / HOUR_MS) * HOUR_MS, Math.floor(nowMs / HOUR_MS) * HOUR_MS - USAGE_ROLLUP_SETTLE_MS) : NaN;
+  let rows: any[];
+  if (!cov || !(hi - lo >= USAGE_ROLLUP_MIN_SPAN_MS)) {
+    rows = await raw(sinceMs0, nowMs);
+  } else {
+    const rolled = await ex.execute(sql`
+      SELECT to_char(date_trunc(${b}, bucket AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
+             COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
+             COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
+                               WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
+             COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
+             COALESCE(SUM(micros), 0) AS micros
+        FROM admin_usage_hourly
+       WHERE org_id = ${orgId} AND bucket >= ${new Date(lo).toISOString()}::timestamptz AND bucket < ${new Date(hi).toISOString()}::timestamptz
+       GROUP BY 1`) as any[];
+    // A day bucket can hold raw edge hours and rollup hours: sum them per bucket.
+    const merged = new Map<string, any>();
+    for (const r of [...(await raw(sinceMs0, lo)), ...rolled, ...(await raw(hi, nowMs))]) {
+      const m = merged.get(r.bucket) ?? merged.set(r.bucket, { bucket: r.bucket, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, micros: 0 }).get(r.bucket);
+      m.cpu_seconds += Number(r.cpu_seconds ?? 0);
+      m.ram_gib_seconds += Number(r.ram_gib_seconds ?? 0);
+      m.requests += Number(r.requests ?? 0);
+      m.micros += Number(r.micros ?? 0);
+    }
+    rows = [...merged.values()];
+  }
   // Volume cost joins the cost line only; it has no cpu/ram/request shape.
-  const vols = await volumeSeriesSpend(orgId, since.getTime(), b);
+  const vols = await volumeSeriesSpend(orgId, since.getTime(), b, ex);
   const points = (rows as any[]).map((r) => {
     const bucketIso = new Date(r.bucket).toISOString();
     const micros = Number(r.micros ?? 0) + (vols.get(bucketIso) ?? 0);

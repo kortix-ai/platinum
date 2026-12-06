@@ -529,4 +529,20 @@ describe('volume type', () => {
     expect((await pt.volumes.create('data', { type: 'block', syncMode: 'git' })).type).toBe('block');
     expect(seen).toEqual([{ name: 'data' }, { name: 'data', type: 'sharedfs' }, { name: 'data', type: 'block', sync_mode: 'git' }]);
   });
+
+  test('open sends type in the PUT body as create does, only when given', async () => {
+    const seen: any[] = [];
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      seen.push({ method: init?.method, path: new URL(String(url)).pathname, body });
+      return json(201, { ...VOL, ...(body.type ? { type: body.type } : {}) });
+    }) as typeof fetch });
+    expect((await pt.volumes.open('data')).type).toBe('block');
+    expect((await pt.volumes.open('data', { type: 'block' })).type).toBe('block');
+    expect((await pt.volumes.open('data', { type: 'sharedfs' })).type).toBe('sharedfs');
+    await pt.volumes.open('data', { type: 'block', syncMode: 'git' });
+    expect(seen.map((c) => c.method)).toEqual(['PUT', 'PUT', 'PUT', 'PUT']);
+    expect(seen.map((c) => c.path)).toEqual(Array(4).fill('/v1/volumes/data'));
+    expect(seen.map((c) => c.body)).toEqual([{}, { type: 'block' }, { type: 'sharedfs' }, { type: 'block', sync_mode: 'git' }]);
+  });
 });

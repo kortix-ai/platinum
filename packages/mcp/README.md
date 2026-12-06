@@ -48,7 +48,8 @@ Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (40 tools)
 `secret_bind`, `secret_unbind`, `secret_delete`
 
 **browsers** (when the server has browsers on) — read: `browser_list`, `browser_get`;
-exec: `browser_navigate`, `browser_read_page` (text / links / html, paged), `browser_screenshot` (JPEG ≤ 1 MB),
+write: `browser_upload` (and, with `selector` and exec granted too, onto a file input);
+exec: `browser_downloads`, `browser_download_read` (text, or base64 for a binary file, paged), `browser_navigate`, `browser_read_page` (text / links / html, paged), `browser_screenshot` (JPEG ≤ 1 MB),
 `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`,
 `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`,
 `browser_captcha_detect`; manage: `browser_create`, `browser_delete`; solve (opt-in): `browser_captcha_solve`
