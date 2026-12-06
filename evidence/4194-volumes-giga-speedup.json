@@ -377,6 +377,42 @@
       "n": 20,
       "where": "local",
       "source": "go test ./internal/client2 -run TestGetBodyOneBuffer -v (before: the sized read disabled)"
+    },
+    {
+      "name": "#4137: read 1.5 GB from the root disk after 12 s idle, disk caps on",
+      "unit": "s",
+      "before": 6.97,
+      "after": 0.14,
+      "n": 1,
+      "where": "bench",
+      "source": "PR #4137 rig runs on allen-metal (4 vCPU / 4 GB guest, CH v52, fio libaio direct=1 in guest, root disk caps on: PT_VM_DISK_MBPS=200, PT_VM_DISK_IOPS=10000); each after-idle run follows 12 s of quiet; before = today's 1 s bucket, after = PT_VM_DISK_BURST_S=10"
+    },
+    {
+      "name": "#4137: 60k random 4 KiB reads from the root disk after 12 s idle, disk caps on",
+      "unit": "s",
+      "before": 5.13,
+      "after": 0.1,
+      "n": 1,
+      "where": "bench",
+      "source": "PR #4137 rig runs on allen-metal (4 vCPU / 4 GB guest, CH v52, fio libaio direct=1 in guest, root disk caps on: PT_VM_DISK_MBPS=200, PT_VM_DISK_IOPS=10000); each after-idle run follows 12 s of quiet; before = today's 1 s bucket, after = PT_VM_DISK_BURST_S=10"
+    },
+    {
+      "name": "#4137: write 1.5 GB to the root disk after 12 s idle, disk caps on",
+      "unit": "s",
+      "before": 6.92,
+      "after": 0.11,
+      "n": 1,
+      "where": "bench",
+      "source": "PR #4137 rig runs on allen-metal (4 vCPU / 4 GB guest, CH v52, fio libaio direct=1 in guest, root disk caps on: PT_VM_DISK_MBPS=200, PT_VM_DISK_IOPS=10000); each after-idle run follows 12 s of quiet; before = today's 1 s bucket, after = PT_VM_DISK_BURST_S=10"
+    },
+    {
+      "name": "#4137: sustained root-disk write for 30 s, disk caps on (the cap must still hold)",
+      "unit": "MB/s",
+      "before": 202,
+      "after": 217,
+      "n": 1,
+      "where": "bench",
+      "source": "PR #4137 rig runs on allen-metal (4 vCPU / 4 GB guest, CH v52, fio libaio direct=1 in guest, root disk caps on: PT_VM_DISK_MBPS=200, PT_VM_DISK_IOPS=10000); each after-idle run follows 12 s of quiet; before = today's 1 s bucket, after = PT_VM_DISK_BURST_S=10"
     }
   ],
   "tests": [
@@ -635,6 +671,21 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "on 22001e925 (read leases without the budget bound), -count=30 under -race: at least 3 runs failed with inode cache 1083 over budget + pinned"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_disklimits_test.go: TestOrgDiskLimitsKeepTheHostsBurst",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestOrgDiskLimitsKeepTheHostsBurst -count=1 (linux container)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 7d7a0828e (#4137 before the vmRateLimitsFor fix) it fails: org rate on a host without one: burst 0, want 10"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_ratelimit_test.go: TestDiskBurstOffKeepsOneSecondBuckets, TestDiskBurstDeepensOnlyTheDiskBuckets, TestDiskBurstNeedsARateAndCannotOverflow",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run 'DiskBurst|DiskLimits|RateLimit' -count=1 (linux container)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -728,9 +779,16 @@
       "detail": "#4154: rig run.sh seqread+rand 3 reps; local 2 GiB cold read through a fresh mount at read_ahead_kb 128/1024/4096",
       "source": "allen-metal + em-trusting-jang rig",
       "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "183d79f0c3721d3f22c7275d4652bd423e687ada",
+      "result": "pass",
+      "detail": "#4137: burst probe on allen-metal, root disk with the prod caps, 1 s bucket vs PT_VM_DISK_BURST_S=10 vs caps off (PR #4137 body tables)",
+      "source": "fio and dd runs in a 4 vCPU guest on allen-metal"
     }
   ],
-  "rollback": "Revert the squash commit. No storage format or migration change; PT_SHAREDFS_KEEP_S is off by default. A guest relay and host from either side of the revert negotiate nodefs features, so mixed versions fall back to the older path.",
+  "rollback": "Revert the squash commit. No storage format or migration change; PT_SHAREDFS_KEEP_S is off by default. A guest relay and host from either side of the revert negotiate nodefs features, so mixed versions fall back to the older path. PT_VM_DISK_BURST_S is unset by default.",
   "not_measured": [
     {
       "what": "#4130: the pre-prod gate on the PR head",
@@ -847,11 +905,20 @@
     {
       "what": "#4154: pre-prod gate on the PR head",
       "why": "to be run when the PR is queued"
+    },
+    {
+      "what": "#4137: dynamic test: a giga check of a bursting guest disk",
+      "why": "PT_VM_DISK_BURST_S is unset by default, so the lane hosts run today's one-second buckets; a giga check needs a host with the knob set, which is a host config change for the owner"
+    },
+    {
+      "what": "#4137: burst on a prod host",
+      "why": "the knob reaches hosts only through host.env and a host roll, which need Allen's go"
     }
   ],
   "links": [
     "hosts/sharedfs/internal/wire2/delta.go",
     "hosts/sharedfs/internal/metad/packer.go",
-    "https://github.com/kortix-ai/platinum/pull/4138"
+    "https://github.com/kortix-ai/platinum/pull/4138",
+    "hosts/host-agent/cmd/host-agent/vm_ratelimit.go"
   ]
 }
