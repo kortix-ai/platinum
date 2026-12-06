@@ -1,7 +1,7 @@
 ---
 icon: Sliders
 title: Manage browsers
-description: List, tag, pause, resume and delete browsers, mint fresh CDP URLs, and share a live view.
+description: List, tag, pause, resume and delete browsers, mint fresh CDP URLs, share a live view, and follow browser events.
 ---
 
 A browser runs until you pause or delete it. This page shows how to find your browsers, pause them when idle, hand out CDP URLs and live links, and delete them. To create one, see [Browsers](browsers.md).
@@ -35,7 +35,7 @@ Each browser carries `started_in_ms`: how long its create took, from the request
 
 | Status | Meaning |
 | --- | --- |
-| `starting` | Being created. |
+| `starting` | Being created, or created and Chromium has not answered yet. |
 | `running` | Ready for connections. |
 | `unresponsive` | Running, but Chromium does not answer. It restarts by itself within about a minute. |
 | `pausing` | Pause in progress. |
@@ -43,6 +43,10 @@ Each browser carries `started_in_ms`: how long its create took, from the request
 | `resuming` | Resume in progress, or waking after a connection. |
 | `failed` | Could not start. See `last_error`. |
 | `deleted` | Deleted. |
+
+A create that fails leaves nothing behind. Its sandbox is deleted, and the browser is not in `list` or its `total`. `get` by id still reads it as `failed`, with `last_error`. If that cleanup itself fails, the `failed` browser stays in `list`. Delete it to finish the cleanup.
+
+A create can return a browser before its Chromium answers. Until Chromium first answers, for up to 90 seconds, `get` shows `starting`. Connect anyway: `cdp-url` works, and a connection waits for Chromium. Once Chromium has answered, or after those 90 seconds, a browser that does not answer shows as `unresponsive`.
 
 A browser whose sandbox is deleted through the sandbox API shows as `deleted`.
 
@@ -122,7 +126,9 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bea
 
 You can also skip `resume`. Connecting with a valid CDP URL wakes a paused browser.
 
-The profile on disk survives a pause. Memory may not. Plan to lose open tabs, session cookies not yet written to disk, and live network connections. To keep a login reliably, [save it to a profile](browsers-profiles.md).
+A client that reconnects by itself when its connection closes wakes the browser again, so it undoes every pause, an idle one included. If the browser should stay paused, do not reconnect on close.
+
+The profile on disk survives a pause, and so do the browser's [downloads and uploads](browsers-files.md). Memory may not. Plan to lose open tabs, session cookies not yet written to disk, and live network connections. To keep a login reliably, [save it to a profile](browsers-profiles.md).
 
 ### Set an idle timeout
 
@@ -243,10 +249,52 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 | --- | --- |
 | `url` | The page to show or embed. |
 | `cdp_url` | The same link as a CDP WebSocket URL, for a viewer of your own. |
+| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, for a `drive` link or a [limited link](#limit-a-link-to-origins), and while display streaming is off for your organization. |
 | `expires_at` | After this, the link opens no new connection. A connection already open stays open. |
 | `id` | The link's id, to revoke it. |
 
 `mode` defaults to `view`. The other modes are `control` and `drive`. `ttl_seconds` is 60 to 86400, default 3600. Mint one link per viewer.
+
+### Limit a link to origins
+
+A `control` or `drive` link can be limited to the sites a person needs, for example the sign-in page of one account. Pass `allowed_origins`. While the link is connected, every top-level page in the browser stays on those origins.
+
+```ts
+const link = await client.browsers.liveUrl(browser.id, {
+  mode: "drive",
+  allowedOrigins: ["https://www.linkedin.com"],
+  allowSubdomains: true,
+});
+```
+```python
+link = client.browsers.live_url(browser["id"], mode="drive",
+                                allowed_origins=["https://www.linkedin.com"], allow_subdomains=True)
+```
+```bash
+pt browser live-url brw_01... --mode drive --allowed-origins https://www.linkedin.com --allow-subdomains
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "drive", "allowed_origins": ["https://www.linkedin.com"], "allow_subdomains": true}'
+```
+
+- `allowed_origins` takes 1 to 20 `http` or `https` origins on the public web, with no path, such as `https://www.linkedin.com`. Each one allows that scheme, host and port.
+- `allow_subdomains: true` allows each origin's site and every host under it, with the same scheme and port. `https://www.linkedin.com` then allows `https://*.linkedin.com`. Use it for sign-ins that move between hosts of one site.
+- A sign-in that sends the person to another site needs that site listed too, for example `https://accounts.google.com` for single sign-on with Google. Listing more origins widens what the person can open.
+- The answer also carries `allowed_origins`, `allow_subdomains` and `origin_rules`. `origin_rules` is what the browser enforces.
+
+What is stopped: a link click, a form post, every hop of a redirect, a script or `meta` refresh that changes the page, `window.open` and `target="_blank"` with or without an opener, a history step, and an address typed into the live page. The tab stays where it was, and the live page says the address was blocked. A new tab that a page opened only to go elsewhere is closed. A page that opens with no request to hold, such as one the allowed page had the browser prefetch or prerender, or a service worker's answer, is sent back as it opens, and the live page shows nothing of it.
+
+What is not limited:
+
+- Frames inside an allowed page, such as a captcha or a sign-in widget, and the requests an allowed page makes, including a prefetch of another site's page. A prefetch carries no cookies.
+- A service worker that another origin installed earlier still checks that origin for its own update. That is a request, not a page.
+- The agent's own page opens. A `Page.navigate`, a new tab with a URL, a reload or a history step sent on the agent's CDP connection goes anywhere, as Playwright's `goto` and `newPage` do. The limited link shows a tab that is off its origins no frames and sends it no input. It has no display stream either: its `screen_url` is `null`, because the display would show every tab and the address bar.
+
+While a limited link is connected, a navigation that a page starts, such as a link click, a form or a script, is held to the link's origins whoever caused it, the agent's clicks included. The browser cannot tell which connection's input started it. Navigate the agent with `goto`, or close the link first.
+
+The limit is enforced inside the browser, not by the live page. While a limited link is connected, the browser holds each top-level page request and lets only allowed ones through. `data:`, `blob:`, `javascript:`, `file:` and `chrome:` pages cannot be opened. A browser created before limited links existed cannot enforce one. Its link closes on connect, so create a new browser.
 
 ### Embed the live page
 
@@ -259,15 +307,65 @@ Use the `url` as an iframe's `src`. Any site may frame it.
   allow="clipboard-read; clipboard-write"></iframe>
 ```
 
-The page shows the browser's tabs and follows the tab the agent uses. A `control` link sends your mouse and keyboard after you press **Take control**. The link rides in the URL fragment, which no server receives. Whoever holds the URL holds the link, so treat it as a secret.
+The page shows the browser's tabs and follows the tab the agent uses. A `control` link sends your mouse and keyboard after you press **Take control**. A `drive` link also has an address bar. A [limited link](#limit-a-link-to-origins) names its origins and says when a page was blocked. The link rides in the URL fragment, which no server receives. Whoever holds the URL holds the link, so treat it as a secret.
 
 The page posts `{ type: "platinum.live", event }` to its parent window. `event` is `connected`, `disconnected` or `handoff_ended`.
 
-The live view shows page content only. Native pickers, permission prompts and file choosers do not appear.
+On a headless browser the live view shows page content only: native pickers and permission prompts do not appear. On a headful browser it streams the whole window from its [display](#stream-a-headful-browsers-display).
 
 ### Build your own viewer
 
 Connect any CDP client to the link's `cdp_url`. Both modes accept target discovery and screencast commands, such as `Page.startScreencast` and `Page.captureScreenshot`. A `control` link also accepts `Input` commands, `Page.reload` and `Page.handleJavaScriptDialog`. A `drive` link also accepts `Target.createTarget`, `Target.closeTarget`, `Page.navigate`, `Page.navigateToHistoryEntry` and `Page.stopLoading`. Any other command answers a CDP error, and the connection stays open.
+
+A key the page does not handle would reach Chromium's own shortcuts, so a `control` link's keys are checked one event at a time:
+
+- Without Ctrl, only the keys a person types with go on: letters, digits, punctuation, Space, Enter, Tab, Escape, the editing and navigation keys, the numpad, Shift, CapsLock, NumLock, and accent and IME keys. Shift+Escape is refused.
+- With Ctrl held, only A, C, V, X, Y, Z, F and the editing keys go on. With Ctrl and Shift held, only Z, V and the editing keys but Delete.
+- Alt and Meta are refused, and so is the wheel with Ctrl held, which zooms.
+
+### Stream a headful browser's display
+
+A headful browser's `screen_url` streams its whole display: the window, its tabs and its address bar. It is in early access: it is `null` until display streaming is on for your organization. When it goes off, open streams close. The live page uses it by itself, and falls back to screencast frames when it cannot connect. On a development region, a key took 31 ms to reach the screen, against 110 ms over screencast frames, at about 32 frames a second against 13.
+
+The stream is RFB (the VNC protocol, version 3.8) inside a WebSocket with the subprotocol `binary`. Use noVNC or any RFB 3.8 client.
+
+```ts
+const link = await client.browsers.liveUrl(browser.id, { mode: "control" });
+console.log(link.screen_url); // null for a headless browser
+```
+```python
+link = client.browsers.live_url(browser["id"], mode="control")
+print(link["screen_url"])  # None for a headless browser
+```
+```bash
+pt browser live-url brw_01... --mode control --screen
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "control"}'
+```
+
+```js
+import RFB from "@novnc/novnc/core/rfb.js";
+const rfb = new RFB(element, link.screen_url, { shared: true, wsProtocols: ["binary"] });
+rfb.viewOnly = true; // a control link's input goes over cdp_url
+rfb.scaleViewport = true;
+```
+
+The control plane reads every message of the stream, both ways:
+
+- The stream carries the screen only for a `view` link and an unlimited `control` link. Keys and pointer events sent on it never reach the browser. A `control` link sends input over its `cdp_url`, under the rules above.
+- A `drive` link and a [limited link](#limit-a-link-to-origins) have no stream: the `screen_url` is `null`, and the token is refused on the stream's path. A `drive` link can send a tab to a private address, and the link then shows that tab nothing. The display shows whatever tab is in front, so it would show that tab. To watch a headful browser that a person drives, mint a `view` link beside the `drive` link and draw its `screen_url`. The dashboard does that.
+- A display stream shows the whole screen. Anyone with a `view` link sees every window. That includes a tab on a private address that a `drive` link's CDP view hides. Mint a `view` link only for people who may see everything the browser shows.
+- The clipboard never crosses, either way. The screen size never changes.
+- A message outside the protocol's allowed set closes the stream.
+- A viewer that sends more than 2,000 messages or 256 KiB in a second closes the stream. So does one WebSocket message over 64 KiB. noVNC sends tens of messages a second.
+- A browser takes three streams at a time. A fourth gets a 429.
+
+The stream closes when its link is revoked or its handoff ends, as a CDP link does. The browser's CDP URL never opens it. On a browser started before the display stream shipped, it closes within 10 seconds.
+
+The stream's path is as exposed as the CDP port. A preview token sent straight to a host's edge skips the control plane unless the edge peer gate is on (`EDGE_PEER_GATE=enforce`). On a [restricted browser](browsers.md#restricted-cdp), that also skips the restricted filter, which reads CDP only. Run the gate on a self-hosted deployment that hands out restricted headful browsers.
 
 ### Revoke a live link
 
@@ -321,11 +419,22 @@ While the handoff is active, connections made with the browser's CDP URL (the ag
 - `block: "input"`, the default, refuses input, navigation, and opening, closing or switching tabs. Other commands pass, script included, so script can still change the page.
 - `block: "all"` refuses every command except what keeps the browser responsive, and sends the agent no page content. Use it when the person types a password or a code.
 
-In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
+On a browser that [records](browsers-recordings.md), `block: "all"` also stops the recording until the handoff ends, so nothing the person types is recorded.
+
+In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers an error that names the handoff and says when to retry, for example `Page.navigate is refused: a person has control of this browser (handoff hnd_…); retry once it ends`. The connection stays open, and the agent can retry after the handoff ends.
+
+Playwright and Puppeteer agents read that message:
+
+- `page.goto`, `page.evaluate`, `keyboard.type`, `locator.click` and `locator.fill` fail at once with it, instead of retrying until their timeout. A refused script call throws the message inside the script.
+- Once the handoff ends, the agent's next `page.evaluate` or click works without a reconnect, also on a page the person opened during the handoff. An execution context named by a refused evaluation starts afresh and loses the handles taken in it.
+- An action inside an out-of-process iframe still retries until its timeout.
+- A worker evaluate refused during the handoff keeps failing until the worker restarts.
 
 Live links are not held: every `control` or `drive` link can act during a handoff. So give an agent the CDP URL, never a control link.
 
 A handoff's first moments are the exception. Each control-plane process reads a new handoff within about a second. Until every process has read it, the input of a `control` or `drive` link waits, then goes on in order. The wait is usually about a second. It ends at the handoff's `input_at` at most, 8.5 seconds after the start. If the person's control-plane process cannot reach the database, it waits up to 13.5 seconds. The screencast is not held.
+
+A browser created with [`solve_captchas`](browsers-identity.md#let-the-browser-click-turnstile) clicks nothing during a handoff. Starting a handoff resumes such a browser first if it is paused. If the browser cannot stop its solver, the start answers `503 browser_not_ready`.
 
 A handoff ends when the person presses a button, when you complete it, or when its timeout passes. `timeout_seconds` is 30 to 3600, default 600. The handoff's link stops working when it ends.
 
@@ -380,14 +489,59 @@ pt browser rm brw_01...
 curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+## Follow browser events
+
+A browser records an event each time the browsers API changes its state. Read the events, or receive them as [webhooks](webhooks.md#order-browser-events).
+
+| Event | When | `status` |
+| --- | --- | --- |
+| `browser.created` | The create has made the browser's sandbox. | `starting` |
+| `browser.ready` | Chromium answers, and the create returns. | `running` |
+| `browser.failed` | The create failed. A create not ready within 10 minutes fails, and so does one that stopped (in a deploy, say) and is still not ready after 15 minutes. `reason` says why. | `failed` |
+| `browser.paused` | `pause` returned. | `paused`, or `pausing` while the stop finishes |
+| `browser.resumed` | `resume` returned, and Chromium answers again. | `running` |
+| `browser.deleted` | `delete` deleted the browser, or its sandbox was deleted through the sandbox API about 10 minutes earlier. A repeated `delete` adds no event. | `deleted` |
+
+Each event is `{ id, type, browser_id, org_id, status, sandbox_id, region, seq, occurred_at }`. A `browser.failed` event adds `reason`. `status` is the browser's status when the event was recorded.
+
+`seq` counts 1, 2, 3 for each browser. Sort a browser's events by `seq`. A gap in `seq` means you missed an event.
+
+A create refused before its sandbox exists records no event. The create call returns the error instead.
+
+```ts
+// GET /v1/browsers/{id}/events and GET /v1/browsers/events (see the curl tab).
+```
+```python
+# GET /v1/browsers/{id}/events and GET /v1/browsers/events (see the curl tab).
+```
+```bash
+pt api /v1/browsers/brw_01.../events
+pt api /v1/browsers/events --query "since=2026-12-01T00:00:00Z&limit=100"
+```
+```curl
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID/events" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/browsers/events?since=2026-12-01T00:00:00Z&limit=100" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The list holds the last 7 days, oldest first. A page holds 1 to 200 events, default 50. Pass `next_cursor` back as `cursor` for the next page. `next_cursor` is `null` on the last page. `since` starts the list at that time.
+
+The list of every browser's events leaves out the last 5 seconds. An event can be stored a moment after a later one, and the delay lets it show first. To follow the list, read again with `since` set to the last `occurred_at` you saw, and dedupe on `id`. One browser's list shows each event at once.
+
+An idle pause, a resume on connect, and a Chromium restart send no browser event. The browser's sandbox sends `sandbox.state_updated` for the first two.
+
 ## Errors
 
 | Code | Status | Meaning |
 | --- | --- | --- |
-| `browser_not_running` | 409 | `pause` and rotate need a `running` browser. Minting fails on a `starting`, `failed` or `deleted` browser. |
+| `browser_not_running` | 409 | `pause` and rotate need a `running` browser. Minting fails on a `starting`, `failed` or `deleted` browser, and on a paused [restricted](browsers.md#restricted-cdp) browser created under earlier rules: resume it first. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `handoff_active` | 409 | The browser already has an active handoff. |
+| `bad_request` | 400 | For `allowed_origins`: a `view` link, a value that is not an `http` or `https` origin on the public web, more than 20, or `allow_subdomains` on a public suffix such as `github.io`. |
 | `no_active_handoff` | 409 | There is no active handoff to complete. |
+| `browser_recording_hold_failed` | 502 | A handoff with `block: "all"` on a [recorded](browsers-recordings.md) browser, and the recording could not be paused. The handoff was not started. |
 | `sandbox_deleting` | 409 | The browser is being deleted at the end of its `max_duration_minutes`. |
-| `browser_not_ready` | 503 | Chromium is not answering. Retry after the `Retry-After` seconds. |
-| `browser_not_ready` | 504 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |
+| `browser_not_ready` | 503 | Chromium is not answering, bringing a restricted browser up to date failed, or a `solve_captchas` browser could not stop its solver for a handoff. Retry after the `Retry-After` seconds. After a `resume` that answers it, ask for a CDP URL: the browser is running. |
+| `browser_cdp_restrict_stale` | 409 | A restricted browser created under earlier rules failed to come up to date three times within an hour. Its URLs no longer work. Create a new browser from the same profile. |
+| `browser_restricted_stale` | 409 | The sandbox API's `/start`, `/resume` or `?resume=true` on a restricted browser created under earlier rules. Resume it through the browser instead: `POST /v1/browsers/{id}/resume`. A connection that would wake it is refused with 403 and this code. |
+| `browser_not_ready` | 500 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |
+| `browser_failed` | 500 | `resume` could not bring the browser back: it is `failed`. Delete it and create a new one. A saved profile keeps its logins. |

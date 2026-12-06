@@ -115,9 +115,9 @@ ci_runner_cache() {
 }
 ci_runner_cache || echo "run-job: warn: runner cache setup failed; continuing without it" >&2
 
-# Git warm cache (run-job.git.sh): the repository's mirror from the runner
-# cache in the background, and the runner's git template pointing at it.
-# Before archive steering, which chains its job-started hook. Never fatal.
+# Git warm cache (run-job.git.sh): the runner's git template, whose
+# checkout fetch asks the runner cache for the job's repository's mirror.
+# Nothing is downloaded here. Never fatal.
 if [ -f "$ROOT/opt/ci/run-job.git.sh" ]; then
   # shellcheck source=/dev/null
   . "$ROOT/opt/ci/run-job.git.sh"

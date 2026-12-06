@@ -215,3 +215,20 @@ dbTest('a stop asked to discard memory tells the host so; a plain stop does not'
   expect(byId[plain]).toMatchObject({ sandboxId: plain });
   expect(byId[plain]).not.toHaveProperty('discardMemory');
 });
+
+dbTest("a browser sandbox's stop leaves its CDP exposure as it is: a URL a client holds keeps working", async () => {
+  const make = async (metadata: Record<string, unknown>) => {
+    const id = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+    sandboxIds.push(id);
+    await pg!`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb, metadata = ${pg!.json(metadata as any)} WHERE id = ${id}`;
+    return id;
+  };
+  const row = async (id: string) => (await pg!`SELECT exposed_ports, metadata FROM sandboxes WHERE id = ${id}`)[0];
+  const exposure = { exposures: { 3000: { public: false, has_token: true, generation: 2 } }, revoked_generations: { 3000: 2 } };
+  const browser = await make({ browser_id: 'brw_stop', ...exposure });
+  const plain = await make({ ...exposure, owner: 'someone' });
+  const before = { browser: await row(browser), plain: await row(plain) };
+  for (const id of [browser, plain]) expect(await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId })).toBeTruthy();
+  expect(await row(browser)).toEqual(before.browser);
+  expect(await row(plain)).toEqual(before.plain);
+});

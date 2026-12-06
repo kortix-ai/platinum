@@ -91,6 +91,51 @@ func TestEgressChainScriptKeepsTheStepOrder(t *testing.T) {
 	}
 }
 
+// A managed-proxy browser's chain (egresspolicy.Wire.WebOnly): IPv6 refused,
+// DNS to its two resolvers, and a logged drop as the last rule, so nothing but
+// the proxied :80/:443 and that DNS leaves the sandbox. The same script for the
+// policy without webOnly still ends in accept.
+func TestEgressChainScriptWebOnlyEndsInADrop(t *testing.T) {
+	// With and without an NFLOG listener on this host (dropLogPrefix).
+	dropLogOnce.Do(func() {})
+	prev := dropLogBound.Load()
+	t.Cleanup(func() { dropLogBound.Store(prev) })
+	w := egresspolicy.Wire{V: 2, Proxy: true, Upstream: true, WebOnly: true, AllowDNS: []string{"1.1.1.1/32", "8.8.8.8/32"}}
+	for _, bound := range []bool{false, true} {
+		dropLogBound.Store(bound)
+		got := egressChainScript("egress_pt_tap_1", "10.42.0.9", mustPolicy(t, w), nil)
+		var rules []string
+		for _, l := range strings.Split(got, "\n") {
+			if strings.HasPrefix(l, "add rule inet platinum_filter egress_pt_tap_1 ") {
+				rules = append(rules, strings.TrimPrefix(l, "add rule inet platinum_filter egress_pt_tap_1 "))
+			}
+		}
+		first := 0
+		if bound {
+			first = 1 // the IPv6 refusal's own log copy
+		}
+		if len(rules) < 3 || !strings.Contains(rules[first], "nfproto ipv6 counter reject") {
+			t.Fatalf("IPv6 must be refused first (log listener %v):\n%s", bound, got)
+		}
+		if rules[len(rules)-1] != "drop" || strings.Contains(rules[len(rules)-2], "log group 4210") != bound {
+			t.Fatalf("a webOnly chain must end in a drop, logged when a listener is bound (%v):\n%s", bound, got)
+		}
+		for _, r := range rules {
+			if r == "accept" {
+				t.Fatalf("a webOnly chain has an accept-everything rule:\n%s", got)
+			}
+		}
+		if !strings.Contains(got, "ip daddr 8.8.8.8/32 udp dport 53 accept") {
+			t.Fatalf("DNS to the image's resolvers must stay open:\n%s", got)
+		}
+	}
+	dropLogBound.Store(false)
+	w.WebOnly = false
+	if plain := egressChainScript("egress_pt_tap_1", "10.42.0.9", mustPolicy(t, w), nil); !strings.Contains(plain, "add rule inet platinum_filter egress_pt_tap_1 accept\n") {
+		t.Fatalf("the upstream without webOnly must keep its terminal accept:\n%s", plain)
+	}
+}
+
 func TestEgressChainIsOneTransaction(t *testing.T) {
 	forward := strings.Join([]string{
 		"table inet platinum_filter {",

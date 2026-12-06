@@ -156,14 +156,62 @@ and is keyed by `(org, GitHub repository id)` like every entry above.
 
 | Prefix | Script in the VM | What it holds |
 |---|---|---|
-| `/git/v1` | `run-job.git.sh` | one bare mirror per tenant, as a manifest and packs; checkout borrows it as an alternate |
+| `/git/v1` | `run-job.git.sh` | one bare mirror per tenant (its default branch alone), as a manifest and packs, served during the job's checkout to a token that can read it; checkout borrows it as an alternate |
 | `/actions/v1` | `run-job.actions.sh` | public action tarballs (shared), a per-tenant manifest of what its jobs used, and the runner's report |
 | `/releases/v1` | `run-job.actions.sh`, `release-redirect.cjs` | public release assets of the listed repositories; a miss is a 302 to GitHub |
 | `/eslint/v1` | `run-job.eslint.sh`, `eslint-cache.cjs` | per-ref lint result files, written under the same trusted-event rules as actions/cache |
 
 The git mirror is fetched with a token the control plane mints for that one
 repository (`POST /internal/hosts/self/runner-cache/git-source`, contents:read),
-and only for a repository whose runner VMs ran on this host in the last day.
+and only for a repository whose runner VMs ran (or took a job of it) on this
+host in the last day. It holds the repository's default branch alone (the
+`defaultBranch` the control plane returns; unknown: no mirror): no other branch
+and no tag. The job's own ref comes from GitHub in its checkout, with the job's
+token. A mirror an earlier version made with every branch and tag is cut to
+the default branch at its next refresh and repacked, so the other refs'
+objects are gone too, and it is not served before that.
+
+Who gets it, and when (`src/server.ts`, `src/checkout.ts`):
+
+- Never at boot, nor when the job starts. `run-job.git.sh` gives the runner a
+  git template whose `core.alternateRefsCommand` is its `on-fetch.sh`, which git
+  runs when a fetch in a repository made from the template negotiates. It asks
+  the cache only when that fetch is of the job's own repository
+  (`remote.origin.url` is `$GITHUB_SERVER_URL/$GITHUB_REPOSITORY`) and carries a
+  token (actions/checkout's `http.<server>/.extraheader`): that is, during the
+  job's checkout. It names `GITHUB_REPOSITORY_ID` (`?repo=`) and forwards the
+  token in `x-ci-git-authorization`.
+- The cache serves only a VM whose binding's job (GitHub's webhook naming this
+  runner) is of that repository, waiting up to `PT_RUNNER_CACHE_BINDING_WAIT_MS`
+  for the webhook. Repository-scoped and organization runners are treated alike.
+- And only when GitHub says the checkout's token can read that repository: the
+  cache asks for the repository's git ref advertisement
+  (`<upstream>/<owner>/<name>.git/info/refs?service=git-upload-pack`) with it,
+  which answers 200 only to a token with contents: read. A job whose workflow
+  gives its token no contents permission gets nothing. The job's token
+  permissions are not in GitHub's webhook or anything the control plane
+  records; they reach only the runner, inside the VM, which is why the token
+  itself is checked. No token, a token that cannot, no answer, or a host with
+  no way to check: no mirror (403). The answer is kept for 30 minutes per (VM,
+  job, repository, token), and a job may try at most 4 tokens.
+
+The download is on the checkout's clock, so `on-fetch.sh` gives up after
+`CI_GIT_JOB_WAIT_S` (default 30 s) and takes a mirror only when its download,
+the bytes of every file the manifest lists (each pack and its index), is
+within the bound of the path it comes over. Where run-job.sh reaches the cache
+over the host's vsock relay (that is then the job's cache URL), it asks there
+first, up to `CI_GIT_JOB_MAX_DOWNLOAD_MB` (default 4096), past the NIC's speed
+cap. Over the bridge, the bound is `CI_GIT_JOB_BRIDGE_MAX_DOWNLOAD_MB` (default
+1024): at the NIC cap a bigger mirror takes longer than the checkout it saves.
+A relay that does not answer (no connection, or its 502) sends it to the
+bridge, within the same wait. A 4xx from the cache (no job of that repository,
+a token that cannot read it, no mirror) is an answer, and the bridge is not
+asked again. Without the relay (a host agent or runner image without it), the
+bridge is the only path, as before. A VM gets `CI_GIT_MIRROR` (`1` for a
+repository-scoped runner, `job` for an organization's, handled alike) only when
+the `git` lists name its repository (an organization runner: one of its org's
+repositories or owners), or, with no lists, always; in auto mode, when the
+repository (or org) is busy.
 Which VMs use which cache is the control plane's `runners.caches` (every cache
 off by default; `runners/caches.ts`), sent to `run-job.sh` after the JIT config.
 A host can take one off with `PT_RUNNER_CACHE_{GIT,ACTIONS,RELEASES,ESLINT}=0`.

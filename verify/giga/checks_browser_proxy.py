@@ -111,8 +111,10 @@ def _no_secret(where, body, secret):
 
 
 # Where the supervisor reads a launch file and logs a Chromium exit (apps/api/src/browsers/image.ts
-# LAUNCH_DIR, APP_LOG): a quick managed browser has neither, its switches came with the create's env.
+# LAUNCH_DIR, APP_LOG): a quick managed browser has neither, its switches came with the create's env,
+# unless the exit's zone redrew its identity (proxy.ts LAUNCH_FP_FILE, the redrawn fingerprint).
 LAUNCH_FLAGS_FILE = "/var/lib/pt-browser-launch/flags"
+LAUNCH_FP_FILE = "/var/lib/pt-browser-launch/fp"
 APP_LOG = "/var/log/pt-app.log"
 MANAGED_SWITCHES = ("--webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic")
 
@@ -221,7 +223,8 @@ def _proxy(ctx):
             ctx.metric("managed_proxy", {k: p.get(k) for k in ("exit_ip", "timezone", "locale")})
             ctx.time("managed_proxy_create", ms)
             # Chromium carries the proxy's switches from its first start: they ride on the create's
-            # env (image.ts LAUNCH_FLAGS_ENV), with no launch file and no restart.
+            # env (image.ts LAUNCH_FLAGS_ENV), with no launch file and no restart, unless the exit's
+            # zone redrew the identity (service.ts follow): then one restart, into the answer's zone.
             sid = b["sandbox_id"]
             out, end = "", time.monotonic() + 10
             while not out and time.monotonic() < end:
@@ -239,10 +242,45 @@ def _proxy(ctx):
                                  f"grep -c 'Chromium exited' {APP_LOG} 2>/dev/null; true", check_rc=False)[0].split()
             if "nolog" in seen:
                 raise Fail(f"a managed browser has no {APP_LOG}: whether Chromium restarted cannot be read")
+            redrawn = None
             if "file" in seen:
-                raise Fail(f"a managed browser has a launch file ({LAUNCH_FLAGS_FILE}): its switches did not come with the create's env")
-            if seen and seen[-1].isdigit() and int(seen[-1]) > 0:
+                fp = ctx.exec(sid, f"cat {LAUNCH_FP_FILE} 2>/dev/null; true", check_rc=False)[0].strip()
+                try:
+                    redrawn = json.loads(base64.b64decode(fp)).get("timezone") if fp else None
+                except ValueError:
+                    redrawn = None
+                if not redrawn:
+                    raise Fail(f"a managed browser has a launch file ({LAUNCH_FLAGS_FILE}) and no redrawn identity: its switches did not come with the create's env")
+                if redrawn != p.get("timezone"):
+                    raise Fail(f"a managed browser was relaunched in {redrawn}, but its answer says {p.get('timezone')}")
+                ctx.metric("managed_proxy_redrawn_zone", redrawn)
+            if seen and seen[-1].isdigit() and int(seen[-1]) > (1 if redrawn else 0):
                 raise Fail(f"a managed browser's Chromium was restarted ({seen[-1]} exit lines in {APP_LOG})")
+            # Chromium resolves over HTTPS through the exit (image.ts DOH_POLICY): the managed policy
+            # is in place, and the running Chromium started after it was written (it reads policy at
+            # start only). A port other than 80/443 leaves nothing from a host that enforces webOnly
+            # (host-agent netPolicyV 5); an older host still lets it out, so that is a metric.
+            out, _, _ = ctx.exec(sid, "f=/etc/opt/chrome_for_testing/policies/managed/pt-doh.json; cat $f; echo; "
+                                      "p=$(for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = chromium ] && "
+                                      "! tr '\\0' ' ' <$d/cmdline | grep -q -- --type= && echo ${d#/proc/} && break; done); "
+                                      "echo policy_mtime=$(stat -c %Y $f) chromium_start=$(( $(date +%s) - $(ps -o etimes= -p $p) ))",
+                                 timeout_ms=30000, check_rc=False)
+            lines = out.strip().splitlines()
+            try:
+                pol = json.loads(lines[0])
+            except (ValueError, IndexError):
+                raise Fail(f"no DNS-over-HTTPS policy in the managed browser's guest: {out[:200]!r}")
+            if pol != {"DnsOverHttpsMode": "secure", "DnsOverHttpsTemplates": "https://chrome.cloudflare-dns.com/dns-query https://dns.google/dns-query{?dns}"}:
+                raise Fail(f"DNS-over-HTTPS policy reads {pol}")
+            marks = dict(kv.split("=", 1) for kv in (lines[-1].split() if lines else []) if "=" in kv)
+            try:
+                if int(marks["chromium_start"]) + 1 < int(marks["policy_mtime"]):
+                    raise Fail(f"Chromium started before its DNS-over-HTTPS policy was written: {marks}")
+            except (KeyError, ValueError):
+                raise Fail(f"could not read Chromium's start against the policy: {out[-200:]!r}")
+            port, _, _ = ctx.exec(sid, "curl -s -m 8 -o /dev/null -w '%{http_code}' http://portquiz.net:8080/ || true",
+                                  timeout_ms=30000, check_rc=False)
+            ctx.metric("managed_proxy_port_8080", "blocked" if port.strip() in ("", "000") else f"open ({port.strip()})")
         finally:
             ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
     elif (code, b.get("code")) in ((400, "residential_proxy_unavailable"), (402, "residential_proxy_requires_payment")):

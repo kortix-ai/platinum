@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  activeHandoff, addressTarget, controllerOf, displayUrl, fitRect, hiddenTab, hiddenText, hueOf, isInteractive, isSecure, isTransitional, needsRescreen, privateHost,
-  nextAfterClose, openedNote, openViewTab, phaseOf, pressTakes, releasePlan, proxyLine, reconnectDelay, screencastSize, searchWithView, SEARCH_URL, timeLeft, uaSummary,
+  activeHandoff, addressTarget, canQueue, controllerOf, expiryFact, liveWanted, slowHint, displayUrl, fitRect, hiddenTab, hiddenText, hueOf, isInteractive, isSecure, isTransitional, needsRescreen, privateHost,
+  nextAfterClose, openedNote, openViewTab, phaseOf, pressTakes, releasePlan, proxyLine, reconnectDelay, screencastSize, screenNote, searchWithView, SEARCH_URL, timeLeft, uaSummary,
   uptime, viewHref, viewIdFromSearch,
 } from '../app/dashboard/browser-view';
 
@@ -16,12 +16,27 @@ const live = (state: string) => ({ state });
 test('the screen: every browser status and live state has one phase; an action this page started wins', () => {
   assert.equal(phaseOf(null, live('idle')), 'loading');
   assert.equal(phaseOf({}, live('idle')), 'loading');
+  // Not read yet, the view connects anyway: a page on screen is a running browser's, before the read says so.
+  assert.equal(phaseOf(null, live('connecting')), 'loading');
+  assert.equal(phaseOf(null, live('closed')), 'loading');
+  assert.equal(phaseOf(null, live('live')), 'live');
+  assert.equal(phaseOf(null, live('empty')), 'empty');
+  assert.equal(phaseOf(null, live('live'), null, true), 'gone');
   for (const s of ['starting', 'resuming', 'pausing', 'unresponsive', 'paused', 'failed']) assert.equal(phaseOf({ status: s }, live('idle')), s);
   assert.equal(phaseOf({ status: 'running' }, live('idle')), 'connecting');
   assert.equal(phaseOf({ status: 'running' }, live('connecting')), 'connecting');
   assert.equal(phaseOf({ status: 'running' }, live('live')), 'live');
   assert.equal(phaseOf({ status: 'running' }, live('empty')), 'empty');
   assert.equal(phaseOf({ status: 'running' }, live('closed')), 'lost');
+  // One read whose probe of Chromium failed does not take down a socket that shows the page (Dev, 12-05:
+  // after a failed navigation the view was torn down and reconnected 2.3 s later).
+  assert.equal(phaseOf({ status: 'unresponsive' }, live('live')), 'live');
+  assert.equal(phaseOf({ status: 'unresponsive' }, live('empty')), 'empty');
+  assert.equal(phaseOf({ status: 'unresponsive' }, live('closed')), 'unresponsive');
+  assert.equal(phaseOf({ status: 'starting' }, live('live')), 'live');
+  // Where Chromium is gone or going, the read wins whatever the socket says.
+  for (const s of ['paused', 'pausing', 'failed'] as const) assert.equal(phaseOf({ status: s }, live('live')), s);
+  assert.equal(phaseOf({ status: 'deleted' }, live('live')), 'gone');
   // A status the view does not know reads as starting (it is read again until it settles), never as live.
   assert.equal(phaseOf({ status: 'warming' }, live('live')), 'starting');
   // Pressed here, before the browser says so.
@@ -122,8 +137,8 @@ test('closing a tab shows the one to its right, else its left; closing another k
   assert.ok(hueOf('https://news.ycombinator.com/') % 45 === 0);
 });
 
-test('a lost connection retries at 1, 2, 4, 8, then every 10 seconds', () => {
-  assert.deepEqual([0, 1, 2, 3, 4, 5, 50].map(reconnectDelay), [1000, 2000, 4000, 8000, 10000, 10000, 10000]);
+test('a lost connection retries at once, then at 1, 2, 4, 8, then every 10 seconds', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 50].map(reconnectDelay), [0, 1000, 2000, 4000, 8000, 10000, 10000, 10000]);
 });
 
 test('the facts: uptime, the proxy exit, the identity a page reads, a handoff\'s time left', () => {
@@ -215,7 +230,7 @@ test('the New Tab page renders: an empty New Tab, live, the omnibox focused, Tak
   assert.match(view, /const to = addressTarget\(text\);\n    if \(!to\) return;[\s\S]{0,80}const ok = await live\.navigate\(to\.url\);/);
   // +: a real new tab, then the omnibox focused for its address.
   assert.match(view, /const newTab = async \(\) => \{\n    const tid = await live\.openTab\(\);\n    if \(tid\) setTimeout\(\(\) => \{ addrRef\.current\?\.focus\(\); addrRef\.current\?\.select\(\); \}, 0\);/);
-  assert.match(view, /h\(TabStrip, \{ live, enabled: canDrive, onNew: newTab, onClose: closeTab,/);
+  assert.match(view, /h\(TabStrip, \{ live, enabled: canDrive, canNew: canOpen, onNew: newTab, onClose: closeTab,/);
   // A drive link the API refused is said as that, never as a lost connection.
   assert.match(view, /if \(String\(live\.note \|\| ''\)\.startsWith\(DRIVE_REFUSED\)\)/);
 });
@@ -263,4 +278,121 @@ test('handing control back: the agent\'s tab to the front, and the tabs the pers
   assert.deepEqual(openedNote(2), { text: 'You opened 2 tabs', sub: 'they stay open for the agent' });
   assert.deepEqual(openedNote(1), { text: 'You opened 1 tab', sub: 'it stays open for the agent' });
   assert.equal(openedNote(0), null);
+});
+
+
+test('what the live picture needs said: a crash, input that waits for a handoff or is not taken, a tab in the background', () => {
+  const now = Date.parse('2026-12-05T01:00:00Z');
+  const base = { phase: 'live' as const, screen: 'ok', input: 'ok', settlingUntil: null as number | null, stillAt: null as number | null, now };
+  assert.equal(screenNote(base), null);
+  // Only while live: every other phase has its own card.
+  assert.equal(screenNote({ ...base, phase: 'connecting', screen: 'crashed' }), null);
+  assert.deepEqual(screenNote({ ...base, screen: 'crashed' })!.kind, 'crashed');
+  assert.equal(screenNote({ ...base, screen: 'crashed' })!.status, 'Crashed');
+  // The person's input waits while their handoff opens it (Dev, 12-05: 5.0 s): said as that, with the time
+  // left when the handoff's input_at is ahead, never as a hung page.
+  const taking = screenNote({ ...base, input: 'stalled', settlingUntil: now + 10_000, inputAt: now + 4200 })!;
+  assert.equal(taking.kind, 'taking');
+  assert.match(taking.sub, /within 5 s/);
+  // input_at behind this page's clock (clocks differ): no number, still not "not responding".
+  const skewed = screenNote({ ...base, input: 'stalled', settlingUntil: now + 10_000, inputAt: now - 900 })!;
+  assert.equal(skewed.kind, 'taking');
+  assert.match(skewed.sub, /in a moment/);
+  assert.equal(screenNote({ ...base, input: 'waiting', settlingUntil: now + 300 })!.kind, 'taking');
+  // Once the handoff's input is open, input not taken is the page's.
+  assert.equal(screenNote({ ...base, input: 'stalled', settlingUntil: now - 1 })!.kind, 'stalled');
+  assert.equal(screenNote({ ...base, input: 'stalled' })!.status, 'Not responding');
+  assert.equal(screenNote({ ...base, input: 'waiting' }), null);
+  const bg = screenNote({ ...base, screen: 'background', stillAt: now - 12_000 })!;
+  assert.equal(bg.kind, 'background');
+  assert.match(bg.sub, /still taken 12 s ago/);
+  assert.match(screenNote({ ...base, screen: 'background', stillAt: now - 1200 })!.sub, /still taken just now/);
+  // The status line still reads live: the page is shown, as a still.
+  assert.match(bg.status, /^Live/);
+  // A crash outranks the rest.
+  assert.equal(screenNote({ ...base, screen: 'crashed', input: 'stalled' })!.kind, 'crashed');
+});
+
+test('the view connects while the browser is read, and its first reads may have started as the page loaded', () => {
+  const src = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowserView.tsx'), 'utf8');
+  // Unread, no socket: a live link's socket resumes a paused browser (review of #4097). The link is minted beside
+  // the read (the prime), so the socket opens the moment the read says running.
+  assert.match(src, /useBrowserLive\(api, b \|\| \{ id, status: 'starting' \}/);
+  assert.equal(liveWanted('starting'), 'keep');
+  // The drawer has no seed from the list: a row may be older than a pause.
+  const tab = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowsersTab.tsx'), 'utf8');
+  assert.doesNotMatch(tab, /seed/);
+  assert.match(tab, /useBrowserLive\(api, b \|\| \{ id, status: 'starting' \}\)/);
+  assert.match(src, /primeFromLocation\(window\.location, fetchCall\(/);
+  assert.match(src, /takePrimed\(id, 'browser'\)/);
+  // A drop reconnects with the link that worked (use-live.ts reconnect), at once the first time.
+  assert.match(src, /live\.reconnect\(\)/);
+});
+
+
+test('"+" and the address bar stay usable while the view connects or reconnects to a running browser', () => {
+  for (const p of ['live', 'empty', 'connecting', 'lost'] as const) assert.equal(canQueue(p), true, p);
+  for (const p of ['loading', 'starting', 'resuming', 'pausing', 'deleting', 'unresponsive', 'paused', 'failed', 'gone'] as const) assert.equal(canQueue(p), false, p);
+  const src = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowserView.tsx'), 'utf8');
+  assert.match(src, /h\(TabStrip, \{ live, enabled: canDrive, canNew: canOpen,/);
+  assert.match(src, /h\(Omnibox, \{ live, cur, enabled: canOpen,/);
+});
+
+test('the run limit is said as what comes: a running browser "Pauses at", never "Paused at" (12-05, a running browser read "Paused at 01:07 AM")', () => {
+  const now = new Date(2026, 11, 5, 0, 30).getTime();
+  const time = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const day = (d: Date) => `Dec ${d.getDate()}`;
+  const at = (h: number, m: number, dd = 5) => new Date(2026, 11, dd, h, m).toISOString();
+  const row = (b: object) => { const f = expiryFact(b, now, time, day); return f && [f.label, f.value]; };
+  assert.equal(expiryFact({ expires_at: null }, now), null);
+  assert.equal(expiryFact({}, now), null);
+  assert.deepEqual(row({ expires_at: at(1, 7), on_expire: 'pause', status: 'running' }), ['Pauses at', '01:07']);
+  assert.deepEqual(row({ expires_at: at(1, 7), status: 'running' }), ['Pauses at', '01:07']);
+  assert.deepEqual(row({ expires_at: at(1, 7), on_expire: 'delete', status: 'running' }), ['Deletes at', '01:07']);
+  assert.match(expiryFact({ expires_at: at(1, 7) }, now, time, day)!.title, /max_duration_minutes/);
+  // Another day is named.
+  assert.deepEqual(row({ expires_at: at(9, 0, 7), status: 'running' }), ['Pauses at', 'Dec 7, 09:00']);
+  // Past it and still running, the pause is under way (it comes within a minute); the past tense once it happened.
+  assert.deepEqual(row({ expires_at: at(0, 29), status: 'running' }), ['Pausing', 'now (its limit was 00:29)']);
+  assert.deepEqual(row({ expires_at: at(0, 29), status: 'paused' }), ['Paused at', '00:29']);
+  assert.deepEqual(row({ expires_at: at(0, 29), on_expire: 'delete', status: 'deleted' }), ['Deleted at', '00:29']);
+  const src = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowserView.tsx'), 'utf8');
+  assert.doesNotMatch(src, /'Paused at'|'Deleted at'/);
+  assert.match(src, /const expiry = expiryFact\(b, now\);/);
+});
+
+
+test('a status read that says Chromium did not answer (or is not up yet) never closes a live socket; gone or going does', () => {
+  // The Dev timeline, 12-05: one slow in-guest probe read `unresponsive`, the view closed its socket (26.9 s)
+  // and opened it again (29.2 s), "+" disabled between. The socket now stays (use-live.ts active).
+  assert.equal(liveWanted('running'), true);
+  // Kept, not opened: unread (a socket would resume a paused browser), starting (its mint is refused); a socket
+  // that is up stays up.
+  for (const s of [undefined, null, 'unresponsive', 'starting', 'resuming', 'warming']) assert.equal(liveWanted(s), 'keep', String(s));
+  for (const s of ['paused', 'pausing', 'deleted', 'failed', 'stopped']) assert.equal(liveWanted(s), false, s);
+  const hook = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/use-live.ts'), 'utf8');
+  assert.match(hook, /if \(opts\.active === false\) \{ stop\(\);/);
+  assert.match(hook, /if \(opts\.active === true && \(!sessionRef\.current \|\| stateRef\.current === 'closed'\)\) void start\(\);/);
+  // ... and it says so, without stopping anything.
+  assert.match(slowHint('unresponsive', 'live'), /slow to answer/);
+  assert.equal(slowHint('unresponsive', 'closed'), '');
+  assert.equal(slowHint('running', 'live'), '');
+  const parts = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/browser-parts.tsx'), 'utf8');
+  assert.match(parts, /active: liveWanted\(browser\.status\),/);
+  const view = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowserView.tsx'), 'utf8');
+  assert.match(view, /const slow = slowHint\(b\?\.status, live\.state\);/);
+  // ... but not forever: while the read says so, Chromium must answer Browser.getVersion over the socket in
+  // UNRESPONSIVE_ASK_MS, or the socket closes and the view shows the browser's state (review of #4097: a wedged
+  // Chromium read "Live" for good).
+  assert.match(view, /if \(b\?\.status !== 'unresponsive' \|\| \(live\.state !== 'live' && live\.state !== 'empty'\)\) return undefined;/);
+  assert.match(view, /liveRef\.current\.call\('Browser\.getVersion'\)/);
+  assert.match(view, /liveRef\.current\.drop\('Chromium does not answer'\)/);
+  assert.equal(phaseOf({ status: 'unresponsive' }, live('closed')), 'unresponsive');
+});
+
+test('banners: only their titles are live regions; the text that ticks every second is not read out each time', () => {
+  const view = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowserView.tsx'), 'utf8');
+  assert.doesNotMatch(view, /className: 'bv-banner', role: 'status'/);
+  assert.match(view, /h\('span', \{ role: 'status' \}, note\.title \+ '\. '\), h\('span', \{ className: 'bv-banner-why' \}, note\.sub\)/);
+  assert.match(view, /h\('span', \{ role: 'status' \}, 'Connection lost\. '\), retryAt > now/);
 });

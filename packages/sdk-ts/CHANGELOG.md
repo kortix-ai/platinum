@@ -2,11 +2,69 @@
 
 ## Unreleased
 
+## 0.12.0
+
+The client for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.11.0 lacked everything below: it drops `start_url`, `captcha` and the `saveProfile` options without a word.
+
+### Added
+- `browsers.create({ captcha: { solve: 'auto' | 'manual' | 'off', max_solves, max_spend_usd } })`: the browser solves
+  CAPTCHAs (each success billed, failures free); `browsers.captcha.solve(id, { type, action })` solves what is open now and
+  `browsers.captcha.get(id)` reports what it solved, passed and spent. Granted per organization. `solve_captchas: true`
+  clicks Cloudflare Turnstile checkboxes.
+- `browsers.create({ mode: 'auto' })`: the browser picks what the create leaves out (its egress, CAPTCHA solving) and
+  moves to the residential exit when a site blocks it; a browser carries `mode` and `auto`. Granted per organization.
+- The managed proxy takes a `state`, `city`, `asn`, `network: 'residential' | 'mobile'` and `strict_target`; a browser's
+  `proxy` reads `exit_city`, `exit_region`, `exit_asn` and `exit_in_target`.
+- `browsers.credentials.create|list|get|update|delete` (write-only usernames, passwords and TOTP secrets),
+  `browsers.create({ credentials })`, `browsers.login(id, { credential })`, `browsers.attachCredentials(id, names)` and
+  `browsers.detachCredential(id, credential)`.
+- `browsers.extensions.upload|list|get|delete` (a CRX or a zip, manifest_version 3) and `browsers.create({ extensions })`.
+- `browsers.liveUrl(id, { mode: 'drive' })` also opens, closes and moves tabs; `allowed_origins` and `allow_subdomains`
+  keep the pages on those origins while the link is connected.
+- `browsers.events(id)` and `browsers.allEvents()`: browser lifecycle events of the last 7 days.
+- Full profiles: `browsers.profiles.versions(id)`, `rollback`, `releaseLease`, the archive download and upload, and
+  `saveProfile(id, profileId, { format: 'full', serviceWorkerCache })`, which saves the whole profile directory.
+- `browsers.create({ profile_id, persist: true })` makes the browser save itself into the profile at every stop (pause,
+  delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. A browser carries `profile_id`, `persist`,
+  `last_persist_at` and `last_persist_error`. `browsers.loadProfile(id, profileId)` loads a profile into a running browser,
+  replacing what it stores. `browsers.delete` waits as long as `pause`, since a persist browser saves first.
+- `browsers.profiles.create(name | null, { external_id })`: your own id for a profile, unique in the organization. A create
+  that names one the organization already has returns that profile as it is (`created: false`), so a retry never makes a
+  second one. `profiles.list({ external_id })`, `profiles.findByExternalId(id)` and `profiles.update(id, { external_id })`
+  (`null` clears it). `BrowserProfile` gains `external_id` and, on a create that named one, `created`. Needs the
+  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it).
+- `browsers.create({ profile_id, exclusive: true })`: the browser holds the profile until it is deleted; any other
+  create from it answers 409 `profile_in_use` with the holder's `browser_id`. `BrowserProfile.exclusive_browser_id`
+  names the holder, and `BrowserUsage.final` says a deleted browser's usage no longer changes. Same grant.
+- `browsers.profiles.usage(id)`: what the browsers started from a profile sent (`BrowserProfileUsage`: `browsers`,
+  `egress_bytes`, `residential_bytes`, `estimated_cost_usd`), this region's, deleted ones included. Same grant.
+- `browsers.create({ start_url })`: the start tab opens an http(s) URL before `create` resolves, which it does once the
+  navigation committed. A navigation that fails fails the create (422 `start_url_failed`).
+- `browsers.saveProfile(id, profileId, { requireOrigins, minCookies })`: a guarded save. A browser whose cookie jar is
+  short of them is refused with a `ConflictError` (`profile_save_refused`, `missing_origins` on its body) and the
+  profile keeps what it had.
+- `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
+  pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
+  `path` there; `browsers.setFileInput(cdp, selector, paths)` sets those paths on a file input over a CDP session you hold.
+- `browsers.create({ record: true })` records the tab the agent is on as an H.264 MP4 while the browser runs;
+  `browsers.recordings.list|get|delete` list a browser's recordings, give one with its MP4 `url`, and delete one.
+  `browsers.create({ viewport: { width, height } })` sets a headless browser's page viewport.
+- `browsers.extensions.upload|list|get|delete` manage your organization's Chrome extensions (a CRX or a zip, manifest_version 3,
+  at most 10 MiB), and `browsers.create({ extensions: [id] })` loads up to 5 into a browser. A browser carries `extensions`.
+
 ## 0.11.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.
 
 ### Added
+- A live link of a headful browser carries `screen_url`: its whole screen as RFB (VNC) in a WebSocket, for noVNC or any
+  RFB 3.8 client, pixels only. `null` for a headless browser, for a drive link, and while display streaming
+  (early access) is off for the organization.
+- A saved profile carries `fingerprint` (`{ platform }`, or null until a browser saves into it): the machine it is pinned to,
+  which every browser started from it presents unless `create({ fingerprint: { platform } })` names another.
+  `browsers.limits()` carries `default_platform`, what a create presents when neither it nor its profile names a platform.
+- `volumes.open(name, { type })` opens or creates a volume of the given type (`'sharedfs'` or `'block'`), sent as `create`
+  sends it. An existing volume opens as it is: `type` is ignored, so check `volume.type`.
 - `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
   folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
   commit (`409 path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
@@ -15,6 +73,11 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
   `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
   carries `console_events`.
+- `browsers.create({ proxy: { type: 'managed', state, city, asn, network } })` targets the residential exit by ISO 3166-2
+  state, city, autonomous system number, or the mobile pool, where the deployment's providers serve it (400
+  `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`, `exit_region`,
+  `exit_asn` and `exit_in_target`. An exit in another network than `asn` fails the create (502
+  `proxy_exit_asn_mismatch`); `strict_target: true` fails one outside the state or city (502 `proxy_exit_outside_target`).
 - `browsers.profiles.create|list|get|update|delete|upload|download` (a Playwright `storageState`), `browsers.saveProfile(id,
   profileId)` and `browsers.create({ profile_id })`: saved cookies and localStorage that a new browser starts with.
   `BrowserStatus` gains `unresponsive`.
@@ -67,6 +130,10 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa
 - `browsers.profiles.create(name, { exportable: false })` and `browsers.profiles.update(id, { exportable: false })` make a
   sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
   `browsers.profiles.update(id, { metadata })` replaces a profile's metadata.
+- Full browser profiles: `browsers.profiles.create(name, { format: 'full' })` and
+  `browsers.saveProfile(id, profileId, { format: 'full' })` keep a browser's whole Chromium profile directory as versions
+  (the save restarts its Chromium: `chromium_restarted`). `browsers.profiles.uploadArchive`, `downloadArchive`, `versions` and
+  `rollback`. A profile carries `format` and `archive`.
 - `browsers.create({ max_duration_minutes: 60, on_expire: 'delete' })` caps how long a browser runs in one go: at
   `expires_at` the server pauses it, or deletes it with `on_expire: 'delete'`. A browser carries `max_duration_minutes`,
   `on_expire` and `expires_at`.

@@ -300,6 +300,13 @@ async function softDeleteOrganization(
       deleted_by = EXCLUDED.deleted_by,
       reason     = EXCLUDED.reason
   `);
+  // Browser credentials (browsers/credentials.ts) are an org's sealed logins to other sites, not a
+  // record its archive keeps: they are erased with the org, here, after the tombstone (a failure
+  // fails the call, and a retry, whose upsert above is a no-op, erases them). The org's browsers
+  // in this region are detached from them; another region's keep dangling ids no login can use.
+  // Profiles, signing keys and org secrets are not touched: archived, like the org.
+  await dbGlobal.execute(sql`DELETE FROM browser_credentials WHERE org_id = ${organization.id}`);
+  await db.execute(sql`UPDATE browsers SET credential_ids = NULL WHERE org_id = ${organization.id} AND credential_ids IS NOT NULL`);
   // Drop the memo so the write-gate bites on the very next request rather than
   // up to one TTL later. Other processes converge on their own expiry.
   invalidateOrgTombstone(organization.id);

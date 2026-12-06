@@ -21,14 +21,25 @@ package main
 // ── Metering ────────────────────────────────────────────────────────────────
 // The provider bills bytes in both directions on the proxy socket, so that is
 // what is counted: every byte read from or written to the upstream connection,
-// TLS and CONNECT overhead included. Counters are cumulative per sandbox for
-// the life of this process and reported under their own epoch (resiEpoch), so a
-// restart starts a new epoch instead of a counter that went backwards.
+// TLS and CONNECT overhead included. A counter starts at 0, under a random
+// epoch minted with it, at the sandbox's first residential connection while it
+// has none. It outlives a policy re-push that replaces the proxy entry (the same
+// life), and leaves the live set when the entry is removed (the stop, or a
+// policy without the proxy): that spools its count as a final. Connections still
+// open then keep counting on it, and the last of them to close spools a larger
+// final for the same epoch; a final the spool cannot take is tried again a
+// bounded number of times (resiFinalRetry), since nothing else carries it. The
+// control plane bills a counter only past the highest value its epoch has
+// reported, so a counter that restarts at 0 must never reuse an epoch: one
+// process-wide epoch let every life after a sandbox's first on this host go
+// unbilled until it outgrew the earlier one.
 
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -37,6 +48,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +65,12 @@ const (
 )
 
 var errUpstreamRefused = errors.New("residential proxy not granted to this sandbox")
+
+// errProxyEntryRetired refuses a dial whose proxy entry was removed (the stop)
+// or replaced (a policy re-push) while its handler held it. Its connection
+// would be refused anyway; the dial must not reach the provider or open a
+// counter that no stop will finalize.
+var errProxyEntryRetired = errors.New("the sandbox's egress proxy entry was retired")
 
 // ── credential cache ────────────────────────────────────────────────────────
 
@@ -175,6 +193,9 @@ func dialForEntry(ent *proxyEntry, v egresspolicy.Verdict, host string, dst neti
 	if !ent.policy.ViaUpstream(host) {
 		return dialUpstreamForPolicy(ent.policy, v, host, dst, port)
 	}
+	if ent.retired.Load() {
+		return nil, errProxyEntryRetired
+	}
 	target, err := upstreamTarget(ent.policy, v, host, dst, port)
 	if err != nil {
 		return nil, err
@@ -183,7 +204,11 @@ func dialForEntry(ent *proxyEntry, v egresspolicy.Verdict, host string, dst neti
 	if err != nil {
 		return nil, err
 	}
-	n := residentialCounter(ent.sandboxID)
+	rc := residentialCounterFor(ent)
+	if rc == nil {
+		return nil, errProxyEntryRetired
+	}
+	n := &rc.Uint64
 	c, err := connectVia(u, target, n)
 	if err != nil && retryableUpstream(err) {
 		// 503/504 from the provider is "no exit / exit failed", which a second
@@ -191,9 +216,38 @@ func dialForEntry(ent *proxyEntry, v egresspolicy.Verdict, host string, dst neti
 		c, err = connectVia(u, target, n)
 	}
 	if err != nil {
+		rc.release()
 		return nil, err
 	}
-	return c, nil
+	hc := &heldConn{Conn: c, rc: rc}
+	if ent.retired.Load() {
+		// Retired while dialing. Closing spools the CONNECT's bytes.
+		hc.Close()
+		return nil, errProxyEntryRetired
+	}
+	return hc, nil
+}
+
+// heldConn is a guest connection's residential tunnel. Closing it releases the
+// counter it counts on, once.
+type heldConn struct {
+	net.Conn
+	rc   *resiCounter
+	once sync.Once
+}
+
+func (h *heldConn) Close() error {
+	err := h.Conn.Close()
+	h.once.Do(h.rc.release)
+	return err
+}
+
+// CloseWrite keeps splice's half-close reachable through the wrapper.
+func (h *heldConn) CloseWrite() error {
+	if cw, ok := h.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return h.Close()
 }
 
 type upstreamStatusError struct{ code int }
@@ -288,23 +342,134 @@ func (c *countingConn) CloseWrite() error {
 
 // ── counters ────────────────────────────────────────────────────────────────
 
-// resiEpoch names this process's residential counters on the meter wire. It
-// never collides with an nft counter epoch, which is exactly 8 hex characters.
-var resiEpoch = "rp" + newMeterEpoch()
+// resiCounter is one life of a sandbox's residential counter and the epoch it
+// is reported under.
+type resiCounter struct {
+	atomic.Uint64
+	sandboxID, epoch string
+	// The stop's final can come before the last byte: a splice drains after
+	// closeAll, and a dial can hold the counter across the stop. open counts the
+	// guest connections still counting on it, final is set by the stop, and the
+	// last connection to close spools a larger final for the same epoch.
+	mu      sync.Mutex
+	open    int
+	final   bool
+	spooled uint64 // the largest count spooled as a final
+	// A final the spool did not take: retries counts the failed writes since
+	// the last one that went through, retryArmed a try waiting on its timer.
+	retries    int
+	retryArmed bool
+}
+
+// resiFinalRetry is how long each next try of a final the spool did not take
+// waits, and so how many there are. The counter has left resiCounters by then,
+// so no live record carries its count: without a retry the bytes since the last
+// final are never billed. Test seams, with resiSpoolAppend.
+var (
+	resiFinalRetry  = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}
+	resiSpoolAppend = meterSpoolAppend
+)
+
+// release is a guest connection's close.
+func (c *resiCounter) release() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.open--
+	if c.open == 0 && c.final {
+		c.spoolFinalLocked()
+	}
+}
+
+// spoolFinalLocked spools the count when it is past the last final spooled.
+// The control plane bills a final only past what the epoch already reported.
+func (c *resiCounter) spoolFinalLocked() {
+	v := c.Load()
+	if v == 0 || v <= c.spooled {
+		return
+	}
+	r := meterRecord{SandboxID: c.sandboxID, Epoch: c.epoch, ResidentialBytes: v, Final: true, At: time.Now().Unix()}
+	if err := resiSpoolAppend(r); err != nil {
+		c.retryFinalLocked(v, err)
+		return
+	}
+	c.spooled = v
+	c.retries = 0
+}
+
+// retryFinalLocked arms the next try of a final the spool did not take, unless
+// one is armed already (it spools the count as it is then) or the tries are
+// spent (logged as lost).
+func (c *resiCounter) retryFinalLocked(v uint64, err error) {
+	if c.retryArmed {
+		return
+	}
+	if c.retries >= len(resiFinalRetry) {
+		log.Printf("[residential] ERROR spool final for %s (epoch %s, %d bytes): %v; given up after %d tries",
+			c.sandboxID, c.epoch, v, err, c.retries+1)
+		return
+	}
+	wait := resiFinalRetry[c.retries]
+	c.retries++
+	c.retryArmed = true
+	log.Printf("[residential] WARN spool final for %s: %v; trying again in %s", c.sandboxID, err, wait)
+	time.AfterFunc(wait, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.retryArmed = false
+		c.spoolFinalLocked()
+	})
+}
+
+// newResiEpoch names one counter's life on the meter wire. The "rp" prefix
+// never collides with an nft counter epoch, which is exactly 8 hex characters,
+// and 64 random bits keep two lives of one sandbox from ever sharing a cursor.
+func newResiEpoch() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("rp%016x", uint64(time.Now().UnixNano()))
+	}
+	return "rp" + hex.EncodeToString(b[:])
+}
+
+// isResiEpoch tells a residential epoch from an nft counter's.
+func isResiEpoch(epoch string) bool { return strings.HasPrefix(epoch, "rp") }
 
 var resiCounters = struct {
 	sync.Mutex
-	m map[string]*atomic.Uint64
-}{m: map[string]*atomic.Uint64{}}
+	m map[string]*resiCounter
+}{m: map[string]*resiCounter{}}
 
-func residentialCounter(sandboxID string) *atomic.Uint64 {
+// residentialCounter is the sandbox's live counter, started at 0 under a new
+// epoch when it has none.
+func residentialCounter(sandboxID string) *resiCounter {
 	resiCounters.Lock()
 	defer resiCounters.Unlock()
+	return residentialCounterLocked(sandboxID)
+}
+
+func residentialCounterLocked(sandboxID string) *resiCounter {
 	n := resiCounters.m[sandboxID]
 	if n == nil {
-		n = &atomic.Uint64{}
+		n = &resiCounter{sandboxID: sandboxID, epoch: newResiEpoch()}
 		resiCounters.m[sandboxID] = n
 	}
+	return n
+}
+
+// residentialCounterFor is the counter a guest connection through ent counts
+// on, held until release; nil once ent is retired. proxyUnregister retires the
+// entry before it finalizes, and the check is under the counters' lock, so a
+// dial either holds the counter the stop then finalizes or opens none.
+func residentialCounterFor(ent *proxyEntry) *resiCounter {
+	resiCounters.Lock()
+	defer resiCounters.Unlock()
+	if ent.retired.Load() {
+		return nil
+	}
+	n := residentialCounterLocked(ent.sandboxID)
+	n.mu.Lock()
+	n.open++
+	n.mu.Unlock()
 	return n
 }
 
@@ -319,33 +484,52 @@ func residentialLiveRecords(lastAcked map[meterKey]meterAck, now time.Time) []me
 		if v == 0 {
 			continue
 		}
-		if a, ok := lastAcked[meterKey{sid, resiEpoch}]; ok && a.bytes == v && now.Sub(a.at) < meterRefreshEvery {
+		if a, ok := lastAcked[meterKey{sid, n.epoch}]; ok && a.bytes == v && now.Sub(a.at) < meterRefreshEvery {
 			continue
 		}
-		out = append(out, meterRecord{SandboxID: sid, Epoch: resiEpoch, ResidentialBytes: v})
+		out = append(out, meterRecord{SandboxID: sid, Epoch: n.epoch, ResidentialBytes: v})
 	}
 	return out
 }
 
-func residentialCounterLive(sandboxID string) bool {
+// residentialEpochLive is whether epoch is the sandbox's live counter.
+func residentialEpochLive(sandboxID, epoch string) bool {
 	resiCounters.Lock()
 	defer resiCounters.Unlock()
-	return resiCounters.m[sandboxID] != nil
+	n := resiCounters.m[sandboxID]
+	return n != nil && n.epoch == epoch
 }
 
 // finalizeResidential spools the sandbox's last count when its proxy entry goes
-// away, so a sandbox stopped between two reports is still billed in full.
+// away, so a sandbox stopped between two reports is still billed in full. Its
+// next counter starts under a new epoch; bytes still moving on this one are
+// spooled when its last connection closes.
 func finalizeResidential(sandboxID string) {
 	forgetUpstreamURL(sandboxID)
 	resiCounters.Lock()
 	n := resiCounters.m[sandboxID]
 	delete(resiCounters.m, sandboxID)
 	resiCounters.Unlock()
-	if n == nil || n.Load() == 0 {
+	if n == nil {
 		return
 	}
-	r := meterRecord{SandboxID: sandboxID, Epoch: resiEpoch, ResidentialBytes: n.Load(), Final: true, At: time.Now().Unix()}
-	if err := meterSpoolAppend(r); err != nil {
-		log.Printf("[residential] WARN spool final for %s: %v", sandboxID, err)
+	n.mu.Lock()
+	n.final = true
+	n.spoolFinalLocked()
+	n.mu.Unlock()
+}
+
+// finalizeAllResidential spools every live counter. The counters exist only in
+// this process, so on a graceful shutdown the bytes since the last report
+// would otherwise go unbilled with it.
+func finalizeAllResidential() {
+	resiCounters.Lock()
+	ids := make([]string, 0, len(resiCounters.m))
+	for sid := range resiCounters.m {
+		ids = append(ids, sid)
+	}
+	resiCounters.Unlock()
+	for _, sid := range ids {
+		finalizeResidential(sid)
 	}
 }

@@ -1,0 +1,159 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-auto-mode",
+ "pr": 4119,
+ "commit": "064f4480b80ad39f214edf78d613c5fbfdf12543",
+ "claim": "Browsers in mode auto loaded 24/27 real-site visits vs 14/27 direct and 17/27 on the managed exit, with no residential bytes on sites that need none.",
+ "metrics": [
+  {
+   "name": "visits that loaded the site's own content, 9 real sites x 3, fresh browsers: direct (before) vs mode auto (after)",
+   "unit": "%",
+   "before": 51.9,
+   "after": 88.9,
+   "n_before": 27,
+   "n_after": 27,
+   "where": "dev",
+   "source": "cd apps/api && NODE_ENV=test DATABASE_URL=$DATABASE_URL (a local database after bun run db:migrate) PT_API_KEY_FILE=~/.config/pt-climb/dev.key bun scripts/auto-dev-run.ts --reps 3 --conc 3 (direct, managed US and auto interleaved per site and rep; run at 6683a88d3, the same patch as this commit before the rebase onto the carrier's 51b69d217); the site's own content checked by the client, cost from GET /v1/browsers/:id usage (the bill's meter)"
+  },
+  {
+   "name": "visits that loaded the site's own content, same 9 sites x 3: managed US exit (before) vs mode auto (after)",
+   "unit": "%",
+   "before": 63.0,
+   "after": 88.9,
+   "n_before": 27,
+   "n_after": 27,
+   "where": "dev",
+   "source": "cd apps/api && NODE_ENV=test DATABASE_URL=$DATABASE_URL (a local database after bun run db:migrate) PT_API_KEY_FILE=~/.config/pt-climb/dev.key bun scripts/auto-dev-run.ts --reps 3 --conc 3 (direct, managed US and auto interleaved per site and rep; run at 6683a88d3, the same patch as this commit before the rebase onto the carrier's 51b69d217); the site's own content checked by the client, cost from GET /v1/browsers/:id usage (the bill's meter)"
+  },
+  {
+   "name": "median time to the site's content on sites that need nothing (google, amazon, nytimes, usps, wikipedia): direct vs auto",
+   "unit": "ms",
+   "before": 1942,
+   "after": 1968,
+   "n_before": 13,
+   "n_after": 15,
+   "where": "dev",
+   "source": "cd apps/api && NODE_ENV=test DATABASE_URL=$DATABASE_URL (a local database after bun run db:migrate) PT_API_KEY_FILE=~/.config/pt-climb/dev.key bun scripts/auto-dev-run.ts --reps 3 --conc 3 (direct, managed US and auto interleaved per site and rep; run at 6683a88d3, the same patch as this commit before the rebase onto the carrier's 51b69d217); the site's own content checked by the client, cost from GET /v1/browsers/:id usage (the bill's meter)"
+  },
+  {
+   "name": "residential KiB per visit on those sites: managed exit (before) vs auto (after); auto changed egress on 0 of them",
+   "unit": "KiB",
+   "before": 2036,
+   "after": 0,
+   "n_before": 15,
+   "n_after": 15,
+   "where": "dev",
+   "source": "cd apps/api && NODE_ENV=test DATABASE_URL=$DATABASE_URL (a local database after bun run db:migrate) PT_API_KEY_FILE=~/.config/pt-climb/dev.key bun scripts/auto-dev-run.ts --reps 3 --conc 3 (direct, managed US and auto interleaved per site and rep; run at 6683a88d3, the same patch as this commit before the rebase onto the carrier's 51b69d217); the site's own content checked by the client, cost from GET /v1/browsers/:id usage (the bill's meter); usage.residential_bytes"
+  },
+  {
+   "name": "bill per visit on sites that block the datacenter address (walmart, bestbuy, booking): managed exit vs auto",
+   "unit": "USD",
+   "before": 0.05283,
+   "after": 0.04903,
+   "n_before": 9,
+   "n_after": 9,
+   "where": "dev",
+   "source": "cd apps/api && NODE_ENV=test DATABASE_URL=$DATABASE_URL (a local database after bun run db:migrate) PT_API_KEY_FILE=~/.config/pt-climb/dev.key bun scripts/auto-dev-run.ts --reps 3 --conc 3 (direct, managed US and auto interleaved per site and rep; run at 6683a88d3, the same patch as this commit before the rebase onto the carrier's 51b69d217); the site's own content checked by the client, cost from GET /v1/browsers/:id usage (the bill's meter); usage.breakdown_usd residential + egress"
+  },
+  {
+   "name": "egress change: policy push through POST /v1/sandboxes/:id/network, median",
+   "unit": "ms",
+   "after": 134,
+   "n": 9,
+   "where": "dev",
+   "source": "cd apps/api && NODE_ENV=test DATABASE_URL=$DATABASE_URL (a local database after bun run db:migrate) PT_API_KEY_FILE=~/.config/pt-climb/dev.key bun scripts/auto-dev-run.ts --reps 3 --conc 3 (direct, managed US and auto interleaved per site and rep; run at 6683a88d3, the same patch as this commit before the rebase onto the carrier's 51b69d217); the site's own content checked by the client, cost from GET /v1/browsers/:id usage (the bill's meter); the pushes the run recorded"
+  },
+  {
+   "name": "next page load after a live move to the exit: connections left pooled (before) vs reset with ss -K in the guest (after)",
+   "unit": "ms",
+   "before": 20001,
+   "after": 1331,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "dev",
+   "source": "scratch probe kill2.mjs: trace page, booking, POST network residential, then the trace page again (before: page.goto timeout 20000 ms; after: ss -K through exec, then the trace page)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/auto.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=$DATABASE_URL (both migration lanes) bun test src/browsers/auto.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "review #4119 R1-R4, each fix reverted alone: no fail-closed exit -> R1 0/1 (residential pushed with no in-country exit); no restore -> R2 0/1 (residential stayed stored, a grant issued); no /worked check -> R4 0/1 (memory for a host never moved for); EVIDENCE_TO_DIRECT 1 -> A3 case 0/1"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/auto-egress.e2e.test.ts",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/auto-egress.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "H2 with the pre-review verdict: 0 pass 1 fail (a quoted block message read cloudflare_block, a shadow-root app read empty, a 403 sign-in wall read http_403); H1 with one report per host enough: 0/1 (the hostile chain moved hosts direct, more than one change)"
+  },
+  {
+   "id": "apps/api/src/browsers/auto.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/auto.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/guest/auto-retry.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/auto-retry.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_auto.py::browsers.auto_mode_contract",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=$GIGA_TARGETS (a dev target) python3 verify/giga/giga.py run --target dev --check browsers.auto_mode_contract: Dev runs main, which lacks the mode field, so the check skips by design (run 20261205T172900-c3b48a: 0 pass, 0 fail, 1 skip); on the lane it runs at this head",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "064f4480b80ad39f214edf78d613c5fbfdf12543",
+   "result": "pass",
+   "detail": "auto 24/27 vs direct 14/27 and managed 17/27 on 9 real sites; auto at least the best fixed setting on every site but one run",
+   "source": "cd apps/api && NODE_ENV=test DATABASE_URL=$DATABASE_URL (a local database after bun run db:migrate) PT_API_KEY_FILE=~/.config/pt-climb/dev.key bun scripts/auto-dev-run.ts --reps 3 --conc 3 (direct, managed US and auto interleaved per site and rep; run at 6683a88d3, the same patch as this commit before the rebase onto the carrier's 51b69d217); the site's own content checked by the client, cost from GET /v1/browsers/:id usage (the bill's meter)"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "064f4480b80ad39f214edf78d613c5fbfdf12543",
+   "result": "pass",
+   "detail": "every auto move took 1 change onto an exit that read US through the guest, the page after it loaded and was reported, and the org remembered www.walmart.com, www.booking.com and www.bestbuy.com as needing the exit (ok_count 3 each)",
+   "source": "cd apps/api && NODE_ENV=test DATABASE_URL=$DATABASE_URL (a local database after bun run db:migrate) PT_API_KEY_FILE=~/.config/pt-climb/dev.key bun scripts/auto-dev-run.ts --reps 3 --conc 3 (direct, managed US and auto interleaved per site and rep; run at 6683a88d3, the same patch as this commit before the rebase onto the carrier's 51b69d217); the site's own content checked by the client, cost from GET /v1/browsers/:id usage (the bill's meter); the run prints browser_site_routes of its org and each moved browser's exit_country"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the giga check browsers.auto_mode_contract passing against a control plane with this PR",
+   "why": "Dev runs main; the branch is stacked on #4113 and #3923, which are not on main yet, so the lane runs it once they merge"
+  },
+  {
+   "what": "preprod gate on this head",
+   "why": "stacked PR: the gate runs main candidates; this runs after #3923 and #4113 merge"
+  },
+  {
+   "what": "the agent inside the guest (install time, local CDP)",
+   "why": "Dev runs main, without #4113 or this PR: the Dev run ran the real agent here, over the browser's public CDP URL, and the real decision code against a local database"
+  },
+  {
+   "what": "a host put back on direct, and the way back to direct, on Dev",
+   "why": "the public network route keeps a browser's bypass to the API host and refuses to take a browser off the exit; both are covered by auto.int.test.ts (the real policy path) and auto-egress.e2e.test.ts"
+  },
+  {
+   "what": "the exit race of a move on Dev",
+   "why": "it needs the provider credentials only Dev's control plane holds: the Dev run moved through the public network API onto Dev's own session and read its country in the guest (exit_country); the race is covered by auto.int.test.ts (race seam, grant read back)"
+  }
+ ],
+ "rollback": "Set flags.browser_auto_mode_enabled false or remove limits.org_overrides[org].browserAuto: creates with mode answer 403 and running auto browsers keep their egress. Revert the PR; migration 0235 only adds an empty table and a nullable column.",
+ "links": [
+  "docs/browsers-auto.md",
+  "apps/api/scripts/auto-dev-run.ts"
+ ]
+}

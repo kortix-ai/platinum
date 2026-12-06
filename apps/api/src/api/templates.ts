@@ -1,3 +1,4 @@
+import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { Hono } from 'hono';
 import { publicTemplate } from './publicShape';
 import type { Context } from 'hono';
@@ -1033,6 +1034,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (parent.state !== 'ready') {
       return c.json({ error: `parent template is ${parent.state}, not ready` }, 409);
+    }
+    // A global live browser template (browsers/liveImage.ts) holds a running Chromium in its image
+    // and is the browsers service's alone; the keeper deletes it within a day, which would take a
+    // child derived from it along (deprecated with its parent). Admins included.
+    if (isLiveBrowserTemplate(parent)) {
+      return c.json({ error: 'this template is reserved for Platinum Browsers and cannot be derived from', code: 'template_reserved' }, 403);
     }
     // Name collision: callers use content-addressed names (seed-<proj>-<sha>),
     // so an existing ready row under the same name IS the answer — return it.
@@ -2161,6 +2168,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ('deny' in scope) return scope.deny;
     const [snap] = await db.select().from(snapshots).where(eq(snapshots.id, body.snapshot_id)).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
+    // A snapshot of a sealed browser's sandbox holds that profile's state (browsers/sealedSandbox.ts).
+    const { browserSandboxSealed, sealedRefusal } = await import('../browsers/sealedSandbox');
+    if (snap.sandboxId && await browserSandboxSealed(snap.sandboxId)) {
+      const refusal = sealedRefusal('making a template from its snapshot');
+      return c.json(refusal.body, refusal.status);
+    }
     // The snapshot's manifest_key is the on-disk path; rootfs lives next to it.
     const tplId = `tpl_${ulid()}`;
     const rootfsPath = (snap as any).manifestKey ?? `/var/platinum/data/snapshots/${snap.sandboxId}/${snap.id}/rootfs-template.ext4`;

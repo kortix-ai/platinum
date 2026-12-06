@@ -15,7 +15,8 @@ package main
 //   patchSnapshotConfig  rewrites tap/mac/disk/vsock socket in a CH config.json
 //                        so the cloned snapshot points at THIS sandbox's net + disk
 //   prepGuestForSnapshot in-VM sync + drop_caches + zero-touch free RAM so the
-//                        snapshot's unique bytes are minimal (KSM-merges aggressively)
+//                        snapshot's unique bytes are minimal (KSM-merges aggressively);
+//                        a template snapshot with keepPageCache only syncs (prepTemplateGuest)
 //   guestSendRaw         length-prefixed JSON RPC to invm-agent via vsock
 //
 // All snapshot ops share the snapTemplateLock mutex per (sandbox or template)
@@ -717,8 +718,9 @@ type snapshotMeta struct {
 // snapshotTemplate pauses a running pool VM, takes a CH snapshot under
 // /var/platinum/data/snapshot-templates/<name>/, and copies the live rootfs into
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
-// the source sandbox is deleted). Source VM is killed afterwards.
-func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
+// the source sandbox is deleted). Source VM is killed afterwards. keepPageCache
+// leaves the guest's page cache in the image (prepTemplateGuest).
+func snapshotTemplate(sandboxID, templateName string, keepPageCache bool) (_ any, err error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -775,10 +777,9 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	// it through its record: its release hands the capture back to root.
 	chownForRunningCH(v.apiSock, snapDir)
 
-	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
-	// Drops the unique-per-clone byte count after restore because zeroed pages
-	// KSM-merge to a single shared page across all clones. Best-effort.
-	prepGuestForSnapshot(sandboxID)
+	// Pre-snapshot prep inside the guest (prepTemplateGuest): a sync, and unless the
+	// caller keeps the page cache, drop_caches and a zero-touch of free RAM. Best-effort.
+	prepTemplateGuest(sandboxID, keepPageCache)
 
 	start := time.Now()
 	if out, perr := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); perr != nil {
@@ -800,6 +801,14 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	// on this one.
 	if out, _, _, cerr := runReflink("warm-capture "+sandboxID, true, "cp", "--reflink=auto", srcRootfs, tplRootfs); cerr != nil {
 		return nil, fmt.Errorf("copy rootfs to template: %w: %s", cerr, out)
+	}
+
+	// Before meta.json, which makes the snapshot visible (scanSnapshotTemplates):
+	// the heartbeat never reports a kept-cache image without its mark.
+	if keepPageCache {
+		if werr := markPageCacheKept(snapDir); werr != nil {
+			log.Printf("[host-agent] snapshot-template %s: page-cache mark not written (%v); the control plane re-bakes it once", templateName, werr)
+		}
 	}
 
 	// Write meta so future restores know the snapshot's guest IP/MAC.
@@ -826,15 +835,25 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 		}
 		return nil
 	})
-	log.Printf("[host-agent] snapshot-template %s built in %dms (snap=%dms size=%dMB guestIp=%s)",
-		templateName, totalMs, snapMs, size/1024/1024, meta.GuestIP)
+	// The memory image's allocated bytes, which is what every clone's prefault
+	// copies in (it skips holes). size counts the sparse files' lengths instead.
+	var memData int64
+	if fi, serr := os.Stat(filepath.Join(snapDir, "memory-ranges")); serr == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			memData = st.Blocks * 512
+		}
+	}
+	log.Printf("[host-agent] snapshot-template %s built in %dms (snap=%dms size=%dMB memData=%dMB keepPageCache=%v guestIp=%s)",
+		templateName, totalMs, snapMs, size/1024/1024, memData/1024/1024, keepPageCache, meta.GuestIP)
 	return map[string]any{
-		"path":      snapDir,
-		"guestIp":   meta.GuestIP,
-		"guestMac":  meta.GuestMac,
-		"sizeBytes": size,
-		"snapMs":    snapMs,
-		"totalMs":   totalMs,
+		"path":          snapDir,
+		"guestIp":       meta.GuestIP,
+		"guestMac":      meta.GuestMac,
+		"sizeBytes":     size,
+		"memDataBytes":  memData,
+		"keptPageCache": keepPageCache,
+		"snapMs":        snapMs,
+		"totalMs":       totalMs,
 	}, nil
 }
 
@@ -1002,10 +1021,29 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		return "", fmt.Errorf("snap meta: %w", err)
 	}
+	// Every file the restore opens, before it makes a jail. A template dropped
+	// under this restore (template.drop_snapshot for a re-bake, or a bake emptying
+	// the dir) then fails here with nothing to undo, and the control plane boots
+	// the sandbox cold instead (apps/api restoreColdFallback.ts matches this
+	// message, and the meta one above, exactly).
+	if err := checkSnapshotTemplateFiles(snapDir, templateName); err != nil {
+		return "", err
+	}
 	return restoreCloneFrom(sandboxID, cloneImage{
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true,
 	}, cpu, ramMb, envVars, egress)
+}
+
+// checkSnapshotTemplateFiles reports the first file a template restore needs
+// that is missing, as "snapshot-template <name> missing <file>: <stat error>".
+func checkSnapshotTemplateFiles(snapDir, templateName string) error {
+	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs-template.ext4"} {
+		if _, err := os.Stat(filepath.Join(snapDir, f)); err != nil {
+			return fmt.Errorf("snapshot-template %s missing %s: %w", templateName, f, err)
+		}
+	}
+	return nil
 }
 
 // restoreCloneFrom starts sandboxID from img: memory, processes and disk as the
@@ -1170,6 +1208,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		"--restore", "source_url=file://" + cloneSnapDir + ",memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
+	// A template's wake-up list for CH to replay, or a request to record it
+	// (template_hot.go), after any warm of the image above. Never fails the restore.
+	templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
@@ -1538,6 +1579,85 @@ func prepGuestForSnapshot(sandboxID string) {
 	_ = guestSendRaw(sandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
 }
 
+// templatePageCacheV is advertised on every heartbeat (volBeatFields): this agent
+// honours keepPageCache and marks the snapshots it baked that way. The control
+// plane re-bakes, once, a browser template snapshot that a host with it reports
+// without the mark: one an older agent baked with the cache dropped
+// (seedBaker.ts pageCacheRebakeStep).
+const templatePageCacheV = 1
+
+// pageCacheKeptFile, in a snapshot-template dir, marks an image taken with the
+// guest page cache kept (keepPageCache). scanSnapshotTemplates reports it.
+const pageCacheKeptFile = "page-cache-kept"
+
+func markPageCacheKept(snapDir string) error {
+	return os.WriteFile(filepath.Join(snapDir, pageCacheKeptFile), nil, 0o644)
+}
+
+// templateSnapshotReq is the template.snapshot command's payload (seedBaker.ts
+// templateSnapshotPayload).
+type templateSnapshotReq struct {
+	SandboxID    string `json:"sandboxId"`
+	TemplateName string `json:"templateName"`
+	// KeepPageCache: snapshot the builder with its guest page cache (prepTemplateGuest).
+	// The seed baker sets it for the browser templates. Absent (an older control
+	// plane, every other template) is false, the drop as before.
+	KeepPageCache bool `json:"keepPageCache"`
+}
+
+// prepTemplateGuest readies a template builder's guest for its snapshot.
+//
+// The default is prepGuestForSnapshot: sync, drop_caches=3, then touch and free
+// 64 MiB, so clones would have zero pages for KSM to merge. KSM is off: every
+// clone runs mergeable=false (patchSnapshotConfig), and CH v52 refuses mergeable
+// with shared=on. Nor does the drop make the image smaller. A builder boots
+// without the free-page-reporting balloon (liveResize:false opts it out,
+// freePageReportingArgs), so CH writes every page the guest ever touched: the
+// dropped pages ship in the image as stale data, and the guest only loses its
+// index to them.
+//
+// What the drop costs is every clone's first reads. A browser template's builder
+// starts Chromium once so its files are in the page cache (apps/api
+// browsers/image.ts CAPTURE_HOLD). Dropped, each clone reads them again from its
+// own reflinked rootfs, a new inode whose host page cache no other clone shares,
+// so from NVMe: ~196 MB and 1.5 s on its first Chromium start, and with 10
+// creates at once on one host the guests spent 59% of their time in IO wait (p50,
+// up to 80%) and the first CDP answer took 6.8 s p50 (Dev, 2026-12-03). Kept,
+// those pages are in the template's memory image, one file in the host page
+// cache that every clone faults from (warmOneSnapshot reads it in after the bake).
+//
+// keepPageCache keeps them: a plain sync (what stopDiskOnly sends), so the
+// rootfs copy holds what the guest wrote, and nothing dropped. The image holds
+// the same pages either way; the prefault (CH patch 0004) skips only holes.
+func prepTemplateGuest(sandboxID string, keepPageCache bool) {
+	if keepPageCache {
+		templatePrepSync(sandboxID)
+		return
+	}
+	templatePrepDropCache(sandboxID)
+}
+
+// The two preps, as variables so a test can see which one ran.
+var (
+	templatePrepDropCache = prepGuestForSnapshot
+	templatePrepSync      = syncGuestForSnapshot
+)
+
+// syncGuestForSnapshot flushes the guest's dirty pages to its disk and keeps its
+// page cache. Best-effort like prepGuestForSnapshot: a guest that does not answer
+// is snapshotted anyway, and says so.
+func syncGuestForSnapshot(sandboxID string) {
+	out, err := guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
+	if m, ok := out.(map[string]any); err == nil && ok {
+		if rc, _ := m["exit_code"].(int); rc != 0 {
+			err = fmt.Errorf("exit %d: %v", rc, m["stderr"])
+		}
+	}
+	if err != nil {
+		log.Printf("[host-agent] snapshot-template %s: guest sync failed (%v); snapshotting anyway", sandboxID, err)
+	}
+}
+
 // writeGuestEnv lands KEY=VALUE lines at /etc/pt-env inside the running
 // guest (vsock exec, base64 payload so values survive the shell). Used by
 // restoreClone so per-sandbox env is visible to the resumed daemon's pollers
@@ -1565,12 +1685,7 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 		return fmt.Errorf("dial guest: %w", err)
 	}
 	defer conn.Close()
-	enc := base64.StdEncoding.EncodeToString([]byte(b.String()))
-	// A temp file, then rename: a restored browser's guest reads this file while it is written,
-	// and a truncate-then-write gave it a torn file (no fingerprint; e2e 2026-12-03).
-	// A write that fails part-way removes its temp file: it holds the env, and the snapshot scrub
-	// cleans /etc/pt-env, not this name.
-	script := fmt.Sprintf("{ printf '%%s' '%s' | base64 -d > /etc/pt-env.new && mv -f /etc/pt-env.new /etc/pt-env; } || { rm -f /etc/pt-env.new; exit 1; }", enc)
+	script := guestEnvWriteScript(base64.StdEncoding.EncodeToString([]byte(b.String())), env)
 	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		return fmt.Errorf("exec write: %w", err)
 	}
@@ -1582,6 +1697,20 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 		return fmt.Errorf("env write exit=%d err=%s", r.ExitCode, r.Error)
 	}
 	return nil
+}
+
+// guestEnvWriteScript writes the base64 env file to /etc/pt-env and, for a
+// browser's env, the guard's kind in the same exec (guest_guard.go
+// guestEnvGuardKind): the control plane rewrites /etc/pt-env right after a
+// restore, and a baseline reading it then could miss the browser's keys.
+//
+// The env goes to a temp file, then a rename: a restored browser's guest reads this file while it
+// is written, and a truncate-then-write gave it a torn file (no fingerprint; e2e 2026-12-03).
+// A write that fails part-way removes its temp file: it holds the env, and the snapshot scrub
+// cleans /etc/pt-env, not this name. A failed write exits 1 before the guard's kind, which never
+// fails the exec itself.
+func guestEnvWriteScript(enc string, env map[string]string) string {
+	return fmt.Sprintf("{ printf '%%s' '%s' | base64 -d > /etc/pt-env.new && mv -f /etc/pt-env.new /etc/pt-env; } || { rm -f /etc/pt-env.new; exit 1; }", enc) + guestEnvGuardKind(env)
 }
 
 // guestSyncClock sets the guest's wall clock to the host's current time on
@@ -1846,9 +1975,7 @@ func setGuestMAC(sandboxID, mac string) {
 		return
 	}
 	defer conn.Close()
-	script := fmt.Sprintf(`cur=$(cat /sys/class/net/eth0/address 2>/dev/null); `+
-		`if [ "$cur" != %q ]; then ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
-		`printf '%%s' "$(cat /sys/class/net/eth0/address 2>/dev/null)"`, mac, mac)
+	script := setGuestMACScript(mac)
 	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		log.Printf("[host-agent] %s set-mac write: %v", sandboxID, err)
 		return
@@ -1860,6 +1987,31 @@ func setGuestMAC(sandboxID, mac string) {
 	}
 	log.Printf("[host-agent] %s set-mac want=%s got=%q exit=%d err=%q",
 		sandboxID, mac, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error)
+}
+
+// setGuestMACScript is setGuestMAC's in-guest half. The link bounce makes the
+// kernel drop eth0's IPv6 link-local address and add a new one (from the new
+// MAC) as TENTATIVE: duplicate address detection holds it there for 1-2 s (a
+// random delay up to 1 s, one probe, a 1 s wait) and then clears the flag. A
+// restore releases the guest's workload about 0.3 s after the bounce (the env
+// write after verifyGuestOnIP), so that change landed after it had started.
+// Chromium's NetworkChangeNotifier reads a changed flag on a known address as
+// an IP address change and fails a navigation that is still resolving or
+// connecting with net::ERR_NETWORK_CHANGED: 10 of 90 first navigations of bare
+// Dev browsers (Browser Arena, 2026-12-04); its net log showed
+// NETWORK_IP_ADDRESSES_CHANGED in 3 of 3 replays of this sequence, none with
+// DAD off. DAD has nothing to find here: the MAC, and so the link-local
+// address, is host-allocated and unique, and the global IPv6 address is
+// already added NODAD (netconf6Apply). With accept_dad 0 the new link-local is
+// final the moment the link is up, before anything in the guest starts. The
+// kernel skips DAD only when both all/ and eth0/ are below 1; all/ is 0 by
+// default and left alone. Paths are under $PT_SETMAC_ROOT (empty in a guest)
+// so a test can run it on a fake root.
+func setGuestMACScript(mac string) string {
+	return fmt.Sprintf(`R=${PT_SETMAC_ROOT:-}; cur=$(cat "$R/sys/class/net/eth0/address" 2>/dev/null); `+
+		`if [ "$cur" != %q ]; then echo 0 >"$R/proc/sys/net/ipv6/conf/eth0/accept_dad" 2>/dev/null; `+
+		`ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
+		`printf '%%s' "$(cat "$R/sys/class/net/eth0/address" 2>/dev/null)"`, mac, mac)
 }
 
 // startGuestNetKeepalive launches a low-rate, pure-TX UDP keepalive INSIDE the

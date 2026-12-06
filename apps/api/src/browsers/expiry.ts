@@ -21,6 +21,10 @@
 // (a transient 409 such as memory_fork_in_progress, a 5xx) leaves the browser as it was, so the
 // next pass tries again.
 //
+// A persist browser (persist.ts) saves into its profile before either: its save-then-stop runs off
+// the pass (persist.ts startPersistStop), so one slow save never holds up the other browsers'
+// expiry. The same pass stops idle persist browsers, which the reconciler's idle sweep leaves to it.
+//
 // Region leader only, every minute, one pass at a time: browsers and sandboxes are regional.
 
 import { sql } from 'drizzle-orm';
@@ -31,6 +35,7 @@ import type { AuthCtx } from '../auth';
 import { BrowserError, deleteBrowser } from './service';
 import { LIFETIME_KEY, expiredSql, readLifetime } from './limits';
 import { deletingSql } from './lifetimeKey';
+import { PERSIST_SAVE_BUDGET_MS, saveBeforeStop, startPersistStop, stopIdlePersistBrowsers } from './persist';
 
 /** Expired browsers acted on per pass; the next pass takes the rest. */
 const EXPIRY_BATCH = 500;
@@ -42,8 +47,9 @@ export const EXPIRY_SWEEP_MS = 60_000;
 /** last_error of a browser the sweep deleted. */
 export const EXPIRED_DELETE = 'deleted at its max_duration_minutes (on_expire "delete")';
 
-type Expired = { id: string; org_id: string; sandbox_id: string; host_id: string | null; lifetime: unknown };
-export type ExpiryPass = { paused: string[]; deleted: string[]; skipped?: true };
+type Expired = { id: string; org_id: string; sandbox_id: string; host_id: string | null; lifetime: unknown; persist?: boolean; profile_id?: string | null };
+/** `persisting`: persist browsers whose save-then-stop (expiry, or the idle timeout) this pass started. */
+export type ExpiryPass = { paused: string[]; deleted: string[]; persisting?: string[]; skipped?: true };
 
 /** The browser's own org acting on its own browser: the sandbox route checks it as any caller. */
 const ownerOf = (orgId: string): AuthCtx => ({ orgId, apiKeyId: null, role: 'org', orgRole: 'owner' });
@@ -65,7 +71,7 @@ async function pass(): Promise<ExpiryPass> {
   const out: ExpiryPass = { paused: [], deleted: [] };
   // A browser that failed, never became ready, or is already deleted is left alone.
   const rows = await db.execute(sql`
-    SELECT b.id, b.org_id, s.id AS sandbox_id, s.host_id, s.metadata -> ${LIFETIME_KEY} AS lifetime
+    SELECT b.id, b.org_id, s.id AS sandbox_id, s.host_id, s.metadata -> ${LIFETIME_KEY} AS lifetime, b.persist, b.profile_id
       FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
      WHERE b.ready_at IS NOT NULL AND b.failed_at IS NULL AND b.deleted_at IS NULL
        AND s.deleted_at IS NULL AND s.state = 'running'
@@ -75,6 +81,16 @@ async function pass(): Promise<ExpiryPass> {
   for (const r of rows) {
     const lifetime = readLifetime(r.lifetime);
     if (!lifetime) continue;
+    if (r.persist) {
+      // The delete saves first itself (service.ts deleteBrowser); a pause is saved here.
+      const b = { id: r.id, orgId: r.org_id, profileId: r.profile_id ?? null, persist: true, sandboxId: r.sandbox_id };
+      const work = lifetime.onExpire === 'delete' ? () => expireByDelete(r, { saveBudgetMs: PERSIST_SAVE_BUDGET_MS }) : async () => {
+        const release = await saveBeforeStop(b, PERSIST_SAVE_BUDGET_MS);
+        try { await expireByPause(r); } finally { await release(); }
+      };
+      if (startPersistStop(r.id, r.org_id, work)) (out.persisting ??= []).push(r.id);
+      continue;
+    }
     try {
       if (lifetime.onExpire === 'delete') {
         const done = await expireByDelete(r);
@@ -107,8 +123,15 @@ async function pass(): Promise<ExpiryPass> {
       console.warn(`[browsers] pending expiry delete of ${r.id} failed (retried next pass): ${e?.message ?? e}`);
     }
   }
-  if (out.paused.length || out.deleted.length) {
-    console.log(`[browsers] max_duration_minutes reached: paused ${out.paused.length}, deleted ${out.deleted.length}`);
+  // Idle persist browsers: saved, then stopped (persist.ts).
+  try {
+    const idle = await stopIdlePersistBrowsers();
+    if (idle.length) (out.persisting ??= []).push(...idle);
+  } catch (e: any) {
+    console.warn(`[browsers] idle persist browsers not swept (retried next pass): ${e?.message ?? e}`);
+  }
+  if (out.paused.length || out.deleted.length || out.persisting?.length) {
+    console.log(`[browsers] max_duration_minutes reached: paused ${out.paused.length}, deleted ${out.deleted.length}; persist browsers saving then stopping ${out.persisting?.length ?? 0}`);
   }
   return out;
 }
@@ -145,12 +168,12 @@ async function releaseDeleting(sandboxId: string): Promise<void> {
                         WHERE id = ${sandboxId} AND (metadata -> ${LIFETIME_KEY} -> 'deleting') IS NOT NULL`);
 }
 
-async function expireByDelete(r: Expired, opts: { pending?: boolean } = {}): Promise<'deleted' | 'paused' | null> {
+async function expireByDelete(r: Expired, opts: { pending?: boolean; saveBudgetMs?: number } = {}): Promise<'deleted' | 'paused' | null> {
   // deleteBrowser stamps deleted_at with this process's clock, after its sandbox delete answered.
   const before = new Date();
   try {
     // DESTROY(browser-expired-delete): the owner's on_expire "delete"; the sandbox goes through DELETE /v1/sandboxes/:id first.
-    await deleteBrowser(ownerOf(r.org_id), r.id);
+    await deleteBrowser(ownerOf(r.org_id), r.id, opts.saveBudgetMs);
   } catch (e) {
     if (!(e instanceof BrowserError) || e.code !== 'sandbox_has_children') throw e;
     // A live child keeps the sandbox: the delete stays pending, stamped with this try, only while

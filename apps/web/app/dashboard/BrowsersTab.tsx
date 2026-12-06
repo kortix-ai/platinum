@@ -15,7 +15,7 @@ import {
   Activity, Fav, LiveCanvas, OpenPage, Svg, TopToasts, badgeClass, blankTab, errText, h, label, noPage, topToast, useBrowserLive,
 } from './browser-parts';
 import { BrowserView } from './BrowserView';
-import { openViewTab, searchWithView, viewHref, viewIdFromSearch } from './browser-view';
+import { liveWanted, needsRescreen, openViewTab, screencastSize, searchWithView, viewHref, viewIdFromSearch } from './browser-view';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
 //
@@ -43,7 +43,24 @@ const TRANSITIONAL = new Set(['starting', 'unresponsive', 'pausing', 'resuming']
 // The screen in the panel: a slim bar naming the watched tab above the whole
 // page, scaled to fit; a click opens it full size, in a browser tab of its own (BrowserView.tsx).
 function LiveScreen({ live, browser, onOpen }) {
-  const running = browser.status === 'running';
+  // Frames as big as the screen is on this display (browser-view.ts screencastSize), not the session's default.
+  const screenRef = useRef(null);
+  const liveRef = useRef(live);
+  liveRef.current = live;
+  useEffect(() => {
+    const el = screenRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    let last = null;
+    const ro = new ResizeObserver(([e]) => {
+      const next = screencastSize(e.contentRect, window.devicePixelRatio || 1);
+      if (e.contentRect.width > 0 && needsRescreen(last, next)) { last = next; liveRef.current.screencast(next); }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  // A read that says Chromium did not answer (or is not up yet) does not hide a socket that shows the page
+  // (browser-view.ts liveWanted).
+  const running = browser.status === 'running' || (liveWanted(browser.status) === 'keep' && (live.state === 'live' || live.state === 'empty'));
   const cur = live.tabs.find((t) => t.id === live.watched);
   const isLive = running && live.state === 'live';
   const empty = noPage(live, browser), blank = blankTab(live, browser);
@@ -55,7 +72,7 @@ function LiveScreen({ live, browser, onOpen }) {
       cur ? h(Fav, { url: cur.url }) : null,
       h('span', { className: 'brw-trunc flex-1' }, cur ? (urlLabel(cur.url) || tabName(cur)) : ''),
       isLive && h('span', { className: 'brw-live' }, h('span', { className: 'brw-dot on' }), 'live')),
-    h('div', { className: 'brw-screen' + (isLive ? ' is-live' : ' is-dim'), role: isLive ? 'button' : undefined, tabIndex: isLive ? 0 : -1,
+    h('div', { ref: screenRef, className: 'brw-screen' + (isLive ? ' is-live' : ' is-dim'), role: isLive ? 'button' : undefined, tabIndex: isLive ? 0 : -1,
       'aria-label': isLive ? 'open the live view in a new tab' : undefined,
       onClick: () => isLive && onOpen(), onKeyDown: (e) => { if (isLive && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } } },
       h(LiveCanvas, { live, className: 'brw-canvas' }),
@@ -155,6 +172,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending, onFull }
     return () => clearInterval(t);
   }, [b]);
 
+  // The socket opens once this read says running: a list row may be older than a pause, and a socket resumes it.
   const live = useBrowserLive(api, b || { id, status: 'starting' });
   const busy = pending[id];
   const status = busy ? busy.replace('…', '') : b?.status;
