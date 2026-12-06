@@ -1727,16 +1727,26 @@ async function claimFromPool(
   invalidateSbx(sandboxId);
   await recordBrowserEvent(id, 'browser.created', 'starting');
   // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
-  // a pooled browser): proven to run before the browser is handed out; one that cannot start fails the
-  // create with its own code, as a cold create's would.
-  if (got.captchaToken && input.captcha) {
-    try { await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null); }
-    catch (e) {
+  // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
+  // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
+  // in_progress, and an agent that cannot start fails the create with its own code and deletes the
+  // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
+  let ready = true;
+  if (input.captcha) {
+    try {
+      if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null);
+    } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
       throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
     }
+    const now = new Date();
+    const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
+      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+    ready = readied.length > 0;
+    if (ready) await billFromHandOut(id, sandboxId, now);
   }
-  await recordBrowserEvent(id, 'browser.ready', 'running');
+  if (ready) await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);

@@ -148,7 +148,11 @@ export type ClaimFields = {
   createdAt: Date;
   /** The built-in CAPTCHA solving the create asked for, written on the claimed row with its agent's token
    *  hash, as a create inserts them (the token names the browser, so it is minted once the claim has
-   *  picked one); the caller installs the agent with the token before it hands the browser out. */
+   *  picked one). The browser is then not handed out yet: the row's ready mark is cleared and the
+   *  sandbox's billing held, as a cold create's are while its agent goes in, and the caller marks it
+   *  ready and starts its billing (billingHold.ts startBilling) once the agent is proven to run. Until
+   *  then a retry with its Idempotency-Key answers 409 in_progress, and an agent that cannot start fails
+   *  the create and deletes the browser, unbilled (forfeitUnbilled), as a cold create's would. */
   captcha?: { settings: unknown; mint: (browserId: string) => { token: string; hash: string } };
 };
 
@@ -188,6 +192,8 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
     // claims and creates of one org go one at a time, so the room checked below is the room there is.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`);
     const now = new Date();
+    // Handed out by the claim itself, or (an agent to install first) only once the caller has proven it.
+    const handOut = !f.captcha;
     const pick = sql`(SELECT p.id FROM ${browsers} p JOIN ${sandboxes} s ON s.id = p.sandbox_id
       WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
         AND p.ready_at IS NOT NULL AND p.chromium_answered_at IS NOT NULL
@@ -196,7 +202,7 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
     const [row] = await tx.update(browsers).set({
       poolKey: null, name: f.name, metadata: f.metadata, idleTimeoutMinutes: f.idleTimeoutMinutes,
       idempotencyKey: f.idempotencyKey, actorKey: f.actorKey, createdBy: f.createdBy,
-      createdAt: f.createdAt, readyAt: now, updatedAt: now, lastError: null,
+      createdAt: f.createdAt, readyAt: handOut ? now : null, updatedAt: now, lastError: null,
     }).where(and(sql`${browsers.id} = ${pick}`, eq(browsers.orgId, orgId)))
       .returning({ id: browsers.id, sandboxId: browsers.sandboxId });
     if (!row?.sandboxId) return null;
@@ -217,9 +223,11 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
       SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
         ${caps.maxTotalCpu}::bigint, ${caps.maxTotalRamMb}::bigint, ${caps.maxTotalDiskGb}::bigint)`) as unknown as Array<{ admitted: boolean }>;
     if (!room?.admitted) throw new PoolClaimRace();
+    // Not handed out yet: held from here until the caller's ready mark lifts it (the sampler skips a held
+    // watermark), so the agent's install is never billed, and a failed one costs nothing.
     await tx.execute(sql`
       UPDATE sandbox_billing_watermark SET billed_through = ${now.toISOString()}::timestamptz,
-             storage_billed_through = ${now.toISOString()}::timestamptz, updated_at = now()
+             storage_billed_through = ${now.toISOString()}::timestamptz, updated_at = now()${handOut ? sql`` : sql`, held = TRUE`}
        WHERE sandbox_id = ${row.sandboxId}`);
     // The CAPTCHA solving the create asked for, as a create inserts it: with the claim, never apart from it.
     if (f.captcha) {
