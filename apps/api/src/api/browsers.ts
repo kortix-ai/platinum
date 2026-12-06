@@ -61,6 +61,10 @@ const CreateFields = z.object({
   // true: CDP clients get the page's console calls and uncaught errors, and pages can tell a
   // client is attached (browsers/guest/cdp-proxy.cjs part 4). Off by default.
   console_events: z.boolean().optional(),
+  // true: the browser never requests the built-in ad, ad-measurement and analytics-beacon hosts
+  // (browsers/adHosts.ts), on any egress: they fail in the guest (browsers/service.ts writeAdHosts).
+  // Off by default: a page can tell, as it can for a person's ad blocker.
+  block_ads: z.boolean().optional(),
   fingerprint: FingerprintBody.optional(),
   // Cost guardrail (browsers/limits.ts): paused, or deleted, once it has run this long in one go.
   max_duration_minutes: z.number().int().min(1).max(10080).optional(),

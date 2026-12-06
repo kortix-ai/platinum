@@ -50,7 +50,7 @@ import {
 } from './fingerprint';
 import type { Geo } from './geo';
 import {
-  EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
+  EXIT_ADVICE, PROFILE_EXIT_ADVICE, adHostsCmd, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
   resolvedTarget, type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
 import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
@@ -794,6 +794,9 @@ type CreateInput = {
   /** CDP clients' Runtime domain reaches Chromium: they get the page's console calls and uncaught
    *  errors, and pages can tell a client is attached (guest/cdp-proxy.cjs part 4). Off by default. */
   console_events?: boolean;
+  /** The browser never sends a request to the ad and tracker hosts of adHosts.ts (writeAdHosts), on
+   *  any egress. Off by default. */
+  block_ads?: boolean;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
   /** The start tab opens it before the create answers, committed (startUrl.ts). */
@@ -1576,6 +1579,10 @@ async function initializeSteps(
       }
     }
     if (input.console_events) await markConsoleEvents(auth, id, sid);
+    if (input.block_ads && !await writeAdHosts(sid)) {
+      await failAndClean(auth, id, BLOCK_ADS_FAILED);
+      throw new BrowserError(500, 'browser_block_ads_failed', BLOCK_ADS_FAILED);
+    }
     // The solver goes in beside the steps below (two guest calls), and is proven before the browser
     // is handed out. Settled to its error, so a step below that fails first leaves nothing unhandled.
     const solver = input.solve_captchas ? installSolver(sid).then(() => null, (e: Error) => e) : null;
@@ -1670,7 +1677,7 @@ async function initializeSteps(
   // A warm-pool fill is handed to nobody: no URL is minted (its claim mints the first one).
   if (input.pool) return v;
   try {
-    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
+    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events, block_ads: !!input.block_ads };
     // The last look before it is handed out: a client gone by now never gets it either.
     if (gone?.aborted) throw new Error(ABANDONED);
     return out;
@@ -1729,7 +1736,10 @@ async function claimFromPool(
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);
     if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);
-    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false };
+    // block_ads on a pooled browser: its running Chromium follows the hosts file, so the claim writes it
+    // before the answer and the browser stays a claim (one guest call) instead of a create.
+    if (input.block_ads && !await writeAdHosts(sandboxId)) throw new BrowserError(500, 'browser_block_ads_failed', BLOCK_ADS_FAILED);
+    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false, block_ads: !!input.block_ads };
     // As on the regular path: a client gone before the answer (no Idempotency-Key) never gets it, so it goes.
     if (gone?.aborted) throw new Error(ABANDONED);
     return { status: 201, body };
@@ -1821,6 +1831,24 @@ async function markConsoleEvents(auth: AuthCtx, id: string, sandboxId: string): 
   const why = 'console events could not be turned on in the browser';
   await failAndClean(auth, id, why);
   throw new BrowserError(500, 'browser_console_events_failed', why);
+}
+
+/**
+ * block_ads: the ad, ad-measurement and analytics-beacon hosts of adHosts.ts go into the guest's
+ * /etc/hosts (proxy.ts adHostsCmd, the residential bytes saver's ad sub-flag's own write), each on an
+ * address that never leaves the guest, before the create answers. Chromium reads the file before any
+ * DNS lookup, over DNS-over-HTTPS too, and follows a change while it runs, so a request to one of them
+ * fails in the guest at once: no lookup, no connection, no byte through a residential exit. It works on
+ * every egress (none, custom proxy, managed proxy), and on a warm pool claim. The file is on the
+ * browser's disk, so a pause and resume keep it. A page can tell these requests failed, as it can for
+ * a person's ad blocker, which is why it is the caller's choice and off by default. Measured on Dev
+ * (2026-12-06, 30 popular pages, the managed US exit): see the PR's evidence. True when the block is
+ * in place; false when the guest step failed (the create then fails rather than hand out a browser
+ * that loads them).
+ */
+export const BLOCK_ADS_FAILED = 'the ad and tracker block could not be written in the browser';
+async function writeAdHosts(sandboxId: string): Promise<boolean> {
+  try { return ((await execInvm(sandboxId, ['sh', '-c', adHostsCmd()], 15_000))?.exit_code ?? 1) === 0; } catch { return false; }
 }
 
 /**

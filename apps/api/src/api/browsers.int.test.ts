@@ -134,6 +134,8 @@ const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: strin
 let wbaReady = true;
 // Whether the guest's CDP proxy says it loaded the CAPTCHA solver (solve_captchas creates prove it).
 let solverLoads = true;
+// The exit code the guest's ad-hosts write answers (browsers/proxy.ts adHostsCmd).
+let adsExit = 0;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
@@ -158,7 +160,7 @@ mock.module('../invmAgent', () => ({
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
     }
     // The residential bytes saver's ad and tracker hosts (browsers/proxy.ts adHostsCmd).
-    if (cmd[0] === 'sh' && cmd[2]?.includes('pt-saver-ads')) { guestCalls.push({ op: 'ads-hosts', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '448\n' }; }
+    if (cmd[0] === 'sh' && cmd[2]?.includes('pt-saver-ads')) { guestCalls.push({ op: 'ads-hosts', sandboxId, argv: cmd }); return { ok: true, exit_code: adsExit, stdout: '448\n' }; }
     // A managed proxy's DNS-over-HTTPS policy (image.ts writeDohPolicyCmd).
     if (cmd[0] === 'sh' && cmd[3] === 'doh-policy') { guestCalls.push({ op: 'doh-policy', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
     // The solver put in place and proven loaded by the CDP proxy (image.ts captchaSolverInstallCmd).
@@ -1852,6 +1854,54 @@ dbTest('an org with the residential bytes saver starts its managed browsers with
   } finally {
     await setConfig(K.ORG_OVERRIDES, before, 'browsers.int.test');
     await loadConfig();
+  }
+}, 30_000);
+
+dbTest('block_ads: the ad and tracker hosts go into the guest before the create answers, with or without a proxy; the answer says so; a failed write fails the create', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  try {
+    // No proxy: the hosts file is written once, in this browser's guest, and the answer says block_ads true.
+    guestCalls.length = 0; calls.length = 0;
+    let r = await call(orgA, 'POST', '/v1/browsers', { block_ads: true });
+    expect(r.status).toBe(201);
+    expect(r.body.block_ads).toBe(true);
+    const writes = guestCalls.filter((g) => g.op === 'ads-hosts');
+    expect(writes.map((g) => g.sandboxId)).toEqual([r.body.sandbox_id]);
+    // The listed hosts, each on an address that never leaves the guest.
+    expect(writes[0].argv![2]).toContain('0.0.0.0 pagead2.googlesyndication.com # pt-saver-ads');
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // Through the managed proxy too: an org without the saver still gets the block when the create asks.
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"US","timezone":"America/Chicago"}}';
+    guestCalls.length = 0; calls.length = 0;
+    r = await call(orgB, 'POST', '/v1/browsers', { block_ads: true, proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBe(201);
+    expect(r.body.block_ads).toBe(true);
+    expect(guestCalls.filter((g) => g.op === 'ads-hosts').map((g) => g.sandboxId)).toEqual([r.body.sandbox_id]);
+    await call(orgB, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // Left out: no write, and the answer says false.
+    guestCalls.length = 0; calls.length = 0;
+    r = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(r.status).toBe(201);
+    expect(r.body.block_ads).toBe(false);
+    expect(guestCalls.some((g) => g.op === 'ads-hosts')).toBe(false);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // Not a boolean: a 400 before any sandbox.
+    calls.length = 0;
+    r = await call(orgA, 'POST', '/v1/browsers', { block_ads: 'yes' });
+    expect(r.status).toBe(400);
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/')).toBe(false);
+    // The write fails: the create fails with its code and the browser is cleaned up, never handed out.
+    adsExit = 1;
+    guestCalls.length = 0; calls.length = 0;
+    r = await call(orgA, 'POST', '/v1/browsers', { block_ads: true });
+    expect(r.status).toBe(500);
+    expect(r.body.code).toBe('browser_block_ads_failed');
+    const made = guestCalls.find((g) => g.op === 'ads-hosts')!.sandboxId;
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${made}`)).toBe(true);
+  } finally {
+    adsExit = 0;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
   }
 }, 30_000);
 

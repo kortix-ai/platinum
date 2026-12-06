@@ -64,13 +64,14 @@ export const poolTtlMs = (): number => { try { return Math.max(2, cfgNumber(K.BR
 
 /**
  * What a create may ask for and still be served from the pool: what the claim sets (the row's name and
- * metadata, the sandbox's idle timeout and run time), and the bucket itself (headful, the managed
- * proxy's country, restricted CDP, this region). Anything else a create carries changes the browser
+ * metadata, the sandbox's idle timeout and run time, block_ads: the hosts file a running Chromium
+ * follows, service.ts writeAdHosts), and the bucket itself (headful, the managed proxy's country,
+ * restricted CDP, this region). Anything else a create carries changes the browser
  * itself (a profile, a fingerprint, a viewport, a start page, extensions, credentials, request signing,
  * CAPTCHA solving or mode auto, a recording, console events, a custom or targeted proxy), so it takes
  * the regular path. A field a later change adds is not in this list, so it takes the regular path too.
  */
-const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access']);
+const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access', 'block_ads']);
 
 /** The pool a create can be served from, or null when it asks for anything a pooled browser lacks. */
 export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket[] = poolBuckets()): PoolBucket | null {
