@@ -51,8 +51,13 @@ def browsers_captcha_challenge_click(ctx):
                 if ms is None:
                     raise Fail("captchaClick: the challenge page was still there after 60 s, and the client never clicked")
                 ctx.time("browsers_captcha_challenge_click_pass", ms)
-                rep = _report(ctx, bid)
-                passed = [s for s in rep.get("solves", []) if s.get("type") == "cloudflare_challenge" and s.get("status") == "passed"]
+                # The agent reports the pass once it has read the page gone twice, a second apart: shortly after "welcome".
+                end, rep, passed = clock() + 20, {}, []
+                while not passed and clock() < end:
+                    rep = _report(ctx, bid)
+                    passed = [s for s in rep.get("solves", []) if s.get("type") == "cloudflare_challenge" and s.get("status") == "passed"]
+                    if not passed:
+                        time.sleep(1)
                 if not passed or rep.get("totals", {}).get("spend_usd") != 0 or rep.get("totals", {}).get("solved") != 0:
                     raise Fail(f"the click's pass is not one free passed row: {str(rep)[:300]}")
             finally:
