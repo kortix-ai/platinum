@@ -1726,13 +1726,23 @@ function preferAsync(c: any): { async: boolean; waitMs: number } {
 /** The sandbox row runtimeVolumeGate read for this request, for loadSandbox. */
 const GATE_SBX = 'volumes.gateSandbox';
 
-async function loadSandbox(c: any) {
-  const auth = c.get('auth') as AuthCtx;
+/**
+ * The caller's whole sandbox row, read at most once per request: on a POST the
+ * gates (sealedVolumeGate, runtimeVolumeGate) read it first and the handler
+ * takes it from here.
+ */
+async function sandboxRow(c: any) {
   const id = c.req.param('id');
-  // A POST read the row already, a moment ago in this request (runtimeVolumeGate).
   const gated = c.get(GATE_SBX) as typeof sandboxes.$inferSelect | undefined;
-  const [sbx] = gated?.id === id ? [gated]
-    : await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  if (gated?.id === id) return gated;
+  const auth = c.get('auth') as AuthCtx;
+  const [sbx] = await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  if (sbx) c.set(GATE_SBX, sbx);
+  return sbx;
+}
+
+async function loadSandbox(c: any) {
+  const sbx = await sandboxRow(c);
   if (!sbx || sbx.deletedAt) throw new VolConflict(404, 'sandbox_not_found', 'sandbox not found');
   return sbx;
 }
@@ -1925,17 +1935,11 @@ async function enqueueTx(hostId: string, sandboxId: string, op: string, payload:
  */
 async function runtimeVolumeGate(c: any, next: () => Promise<void>) {
   if (c.req.method !== 'POST') return next();
-  const auth = c.get('auth') as AuthCtx;
-  const id = c.req.param('id');
-  // The whole row, read under the same scope loadSandbox reads it with: the
-  // handler takes it from here instead of reading it again. sealedVolumeGate
-  // may have read it already in this request.
-  const gated = c.get(GATE_SBX) as typeof sandboxes.$inferSelect | undefined;
-  const [sbx] = gated?.id === id ? [gated] : await db.select().from(sandboxes)
-    .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  // The whole row: the handler takes it from here instead of reading it again.
+  // sealedVolumeGate may have read it already in this request.
+  const sbx = await sandboxRow(c);
   if (!sbx) return next(); // the route's own 404
-  c.set(GATE_SBX, sbx);
-  const refusal = runtimeRefusal(`/${id}/volumes`, sbx.runtime);
+  const refusal = runtimeRefusal(`/${c.req.param('id')}/volumes`, sbx.runtime);
   if (refusal) return c.json(refusal.body, refusal.status);
   return next();
 }
@@ -1948,12 +1952,13 @@ async function sealedVolumeGate(c: any, next: () => Promise<void>) {
   if (!what) return next();
   const auth = c.get('auth') as AuthCtx;
   // The whole row on a POST: runtimeVolumeGate and the handler take it from
-  // here (GATE_SBX) instead of reading it again.
-  const [sbx] = await db.select().from(sandboxes)
-    .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  // here (sandboxRow) instead of reading it again. Other methods need only the
+  // metadata.
+  const [sbx] = c.req.method === 'POST' ? [await sandboxRow(c)]
+    : await db.select({ metadata: sandboxes.metadata }).from(sandboxes)
+      .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
   // A warm-pool browser's sandbox is no caller's until claimed: not found, as on every other route.
   if (sbx && pooledBrowserSandbox(sbx.metadata)) return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
-  if (sbx && c.req.method === 'POST') c.set(GATE_SBX, sbx);
   if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next(); // the route's own answer
   const refusal = sealedRefusal(what);
   await audit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
