@@ -35,10 +35,11 @@ import {
 import { isPasteKey, keyParams, mouseParams, wheelParams } from './live-session';
 import { ScreenInput, ScreenView } from './screen-view';
 import { DISPLAY, showScreen } from './screen';
-import { isEmptyTab, isNewTabPage, tabName } from './browser-tabs';
+import { hostOf, isEmptyTab, isNewTabPage, tabName } from './browser-tabs';
 import {
   activeHandoff, addressTarget, canQueue, controllerOf, displayUrl, endOwnHandoff, expiryFact, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
   phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, screenNote, slowHint, TAKING_MS, timeLeft, uaSummary, uptime,
+  CAPTCHA_AFTER_MOVE_MS, CAPTCHA_CHIP_TEXT, CAPTCHA_PENDING_READ_MS, captchaChip, captchaReadable, newestSolve,
 } from './browser-view';
 import { fetchCall, primeFromLocation, takePrimed } from './live-prime';
 
@@ -103,6 +104,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const [notice, setNotice] = useState('');
   const [enteredAt, setEnteredAt] = useState(() => Date.now());
   const [tookAt, setTookAt] = useState(0);          // when this page last took control (its clock)
+  const [cap, setCap] = useState(null);             // the newest CAPTCHA solve, and when this page first saw it so
   const rootRef = useRef(null);
   const cvRef = useRef(null);
   const stageRef = useRef(null);
@@ -186,6 +188,33 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const settlingUntil = interact && tookAt ? tookAt + TAKING_MS : null;
   const inputAt = mine && handoff?.id === mine && handoff.input_at ? Date.parse(handoff.input_at) : null;
   const note = hidden || ntp ? null : screenNote({ phase, screen: live.screen, input: live.input, settlingUntil, inputAt, stillAt: live.stillAt, now });
+
+  // ── the CAPTCHA chip (browser-view.ts captchaChip): the browser's newest solve, from its CAPTCHA report ──
+  // Read with the view's own reads of the browser (every 15 s while live), a few times in the 11 s after the
+  // tabs move (a page loaded: the agent asks for a solve once its free wait is over), and at the view's 2 s
+  // pace only while a solve is pending. A browser created without solving has no report: nothing is read.
+  const capOn = captchaReadable(b) && b.status === 'running';
+  const readCaptcha = useCallback(() => {
+    api.get(`/v1/browsers/${id}/captcha?limit=1`, { quiet: true }).then((r) => {
+      const s = newestSolve(r);
+      setCap((prev) => (!s ? null : { solve: s, seenAt: prev && prev.solve.id === s.id && prev.solve.status === s.status ? prev.seenAt : Date.now() }));
+    }).catch(() => {});
+  }, [api, id]);
+  useEffect(() => { if (capOn) readCaptcha(); }, [capOn, tick, readCaptcha]);
+  const moved = live.trail[0]?.k ?? null;
+  useEffect(() => {
+    if (!capOn || moved == null) return undefined;
+    const ts = CAPTCHA_AFTER_MOVE_MS.map((ms) => setTimeout(readCaptcha, ms));
+    return () => { for (const t of ts) clearTimeout(t); };
+  }, [capOn, moved, readCaptcha]);
+  const capPending = cap?.solve.status === 'pending';
+  useEffect(() => {
+    if (!capOn || !capPending) return undefined;
+    const t = setInterval(readCaptcha, CAPTCHA_PENDING_READ_MS);
+    return () => clearInterval(t);
+  }, [capOn, capPending, readCaptcha]);
+  const chip = capOn && cur && phase === 'live' && !hidden && !ntp
+    ? captchaChip(cap?.solve, { now, host: hostOf(cur.url), seenAt: cap?.seenAt ?? 0, driving: controller === 'you' }) : null;
 
   // In a tab of its own (Open, Launch & open), the tab's title names the browser.
   useEffect(() => {
@@ -520,7 +549,8 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             live.loading
               ? h(NavButton, { n: 'x', label: 'Stop', disabled: !canDrive, onClick: () => live.stop() })
               : h(NavButton, { n: 'reload', label: 'Reload', disabled: !canDrive || !cur || ntp, onClick: () => live.reload() }),
-            h(Omnibox, { live, cur, enabled: canOpen, inputRef: addrRef, onDone: () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); } }),
+            h(Omnibox, { live, cur, enabled: canOpen, inputRef: addrRef, onDone: () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); },
+              chip, chipTakes: canDrive && phase === 'live' && !hidden && controller !== 'other', onChip: () => { void take(); } }),
             h('button', { type: 'button', className: 'bv-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow, disabled: !canDrive,
               title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), h('span', { className: 'bv-wide' }, 'Follow agent')),
             h(ControlPill, { controller, handoff, enabled: canDrive && phase === 'live' && !hidden, now, onTake: take, onRelease: () => release(), onEndTheirs: endTheirs })),
@@ -652,7 +682,7 @@ function TabStrip({ live, enabled, canNew, onNew, onClose, isHidden }) {
 // The address bar: the shown tab's URL (without https://) until it is focused; Enter opens what was
 // typed (a URL, else a search: browser-view.ts addressTarget) in the shown tab, or a new one when none
 // is open; Esc puts the URL back.
-function Omnibox({ live, cur, enabled, inputRef, onDone }) {
+function Omnibox({ live, cur, enabled, inputRef, onDone, chip, chipTakes, onChip }) {
   const url = cur?.url || '';
   const [text, setText] = useState('');
   const [editing, setEditing] = useState(false);
@@ -698,7 +728,24 @@ function Omnibox({ live, cur, enabled, inputRef, onDone }) {
         e.stopPropagation();
         if (e.key === 'Escape') { e.preventDefault(); setEditing(false); setText(url === 'about:blank' ? '' : url); e.currentTarget.blur(); onDone?.(); }
       } }),
+    // The CAPTCHA chip, at the bar's right end as Chrome's page chips are; hidden while an address is typed
+    // (not merely while the bar has focus: a New Tab focuses it, and a view nobody types in keeps it).
+    // Always in the tree, so a screen reader hears it change.
+    h('span', { className: 'bv-chips', role: 'status' }, chip && !editing && h(CaptchaChip, { kind: chip, takes: chipTakes, onTake: onChip })),
     why && h('div', { className: 'bv-omni-err', role: 'alert' }, h(Svg, { n: 'warn', s: 13 }), h('span', null, why)));
+}
+
+// "Solving CAPTCHA…" with a spinner, "CAPTCHA solved", or "CAPTCHA needs you": a button that takes control.
+function CaptchaChip({ kind, takes, onTake }) {
+  const text = CAPTCHA_CHIP_TEXT[kind];
+  if (kind === 'needs') {
+    return h('button', { type: 'button', className: 'bv-chip needs', disabled: !takes, onClick: onTake,
+      title: 'Take control to solve it', 'aria-label': text + ': take control to solve it' },
+      h(Svg, { n: 'hand', s: 14 }), h('span', { className: 'bv-chip-t' }, text));
+  }
+  return h('span', { className: 'bv-chip ' + kind, title: text },
+    kind === 'solving' ? h('span', { className: 'bv-chip-spin', 'aria-hidden': true }) : h(Svg, { n: 'check', s: 14 }),
+    h('span', { className: 'bv-chip-t' }, text));
 }
 
 function ControlPill({ controller, handoff, enabled, now, onTake, onRelease, onEndTheirs }) {

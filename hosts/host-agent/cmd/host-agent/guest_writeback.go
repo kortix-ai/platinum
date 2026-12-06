@@ -69,6 +69,27 @@ func guestWritebackFor(lim vmRateLimits) guestWriteback {
 	}
 }
 
+// scriptFrom is script for a sandbox whose disk rate may differ from the
+// host's: its limits are w, the host flags' are host. When they are the same
+// it is script exactly. Otherwise a key still at the host's value (what a
+// boot or capture on this host set) is also raised to w's: an org given a
+// faster disk than the host's is not held to the host's dirty limits after a
+// restore. Lowering is as in script.
+func (w guestWriteback) scriptFrom(host guestWriteback) string {
+	if w == host {
+		return w.script()
+	}
+	return fmt.Sprintf(`for kv in dirty_bytes=%d=%d dirty_background_bytes=%d=%d dirty_expire_centisecs=%d=%d dirty_writeback_centisecs=%d=%d; do
+  k=${kv%%%%=*} rest=${kv#*=} want=${rest%%%%=*} base=${rest#*=}
+  have=$(cat "$R/proc/sys/vm/$k" 2>/dev/null) || continue
+  [ -n "$have" ] || continue
+  if [ "$have" = 0 ] || [ "$have" -gt "$want" ] 2>/dev/null || { [ "$have" = "$base" ] && [ "$want" -gt "$have" ] 2>/dev/null; }; then
+    echo "$want" > "$R/proc/sys/vm/$k" 2>/dev/null && echo "writeback $k $have -> $want"
+  fi
+done
+`, w.HardBytes, host.HardBytes, w.BgBytes, host.BgBytes, w.ExpireCs, host.ExpireCs, w.WakeupCs, host.WakeupCs)
+}
+
 // cmdline is the kernel command line form, applied by the kernel at every
 // cold boot (the image's own sysctl.d, applied later, still wins). The hard
 // limit first: writing a *_bytes key zeroes its *_ratio twin.

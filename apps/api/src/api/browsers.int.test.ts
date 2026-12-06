@@ -84,12 +84,15 @@ mock.module('../compat/core/dispatch', () => ({
     }
     if (method === 'POST' && path === '/') {
       const { browser_id: _callerTag, browser_profile_id: _callerProfile, ...callerMeta } = body.metadata ?? {};
-      const metadata = { ...callerMeta, ...(service ?? {}) };
+      // As the real create: the service's billing hold goes on the watermark, not the metadata (billingHold.ts).
+      const { browserBillingHeld: held, ...serviceMeta } = service ?? {};
+      const metadata = { ...callerMeta, ...serviceMeta };
       if (duringCreate) { const f = duringCreate; duringCreate = null; await f(metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
       await pg`UPDATE sandboxes SET exposed_ports = ${unexposed ? pg.json([]) : pg.json([3000])},
                  metadata = ${pg.json(unexposed ? metadata : { ...metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${id}`;
+      if (held === true) await pg`UPDATE sandbox_billing_watermark SET held = true WHERE sandbox_id = ${id}`;
       lastSandbox = id;
       // A create whose hold saw the box running exposes the port and says so.
       return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
@@ -1047,7 +1050,7 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   const created = calls.find((c) => c.method === 'POST' && c.path === '/')!;
   const [row] = await pg`SELECT id, sandbox_id FROM browsers WHERE org_id = ${orgA} AND failed_at IS NOT NULL`;
   expect(row.sandbox_id).toBeTruthy();
-  expect(created.service).toEqual({ browser_id: row.id });
+  expect(created.service).toEqual({ browser_id: row.id, browserBillingHeld: true });
   expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
 
   const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
@@ -1267,7 +1270,7 @@ dbTest('the browser\'s tag rides on the service channel, not in the create body 
   const made = await call(orgA, 'POST', '/v1/browsers', { name: 'channel' });
   expect(made.status).toBe(201);
   const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
-  expect(create.service).toEqual({ browser_id: made.body.id });
+  expect(create.service).toEqual({ browser_id: made.body.id, browserBillingHeld: true });
   expect(create.body.metadata?.browser_id).toBeUndefined();
   const [row] = await pg`SELECT metadata->>'browser_id' AS b FROM sandboxes WHERE id = ${made.body.sandbox_id}`;
   expect(row.b).toBe(made.body.id);
@@ -1284,7 +1287,7 @@ dbTest('a browser started from a profile carries the profile on the service chan
     made = await call(orgA, 'POST', '/v1/browsers', { name: 'from-profile', profile_id: pid });
     expect(made.status).toBe(201);
     const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
-    expect(create.service).toEqual({ browser_id: made.body.id, browser_profile_id: pid });
+    expect(create.service).toEqual({ browser_id: made.body.id, browser_profile_id: pid, browserBillingHeld: true });
     expect(create.body.metadata?.browser_profile_id).toBeUndefined();
     const [row] = await pg`SELECT metadata->>'browser_profile_id' AS p FROM sandboxes WHERE id = ${made.body.sandbox_id}`;
     expect(row.p).toBe(pid);
@@ -2039,7 +2042,7 @@ dbTest('a managed exit outside the country is moved on from before the browser i
       expect(pushes).toEqual([r.body.sandbox_id]);
       expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
       // A browser without a profile starts at its own first exit: nothing on the service channel.
-      expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: r.body.id });
+      expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: r.body.id, browserBillingHeld: true });
       await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
     }
   } finally {
@@ -2090,7 +2093,7 @@ dbTest('a profile keeps its exit only while it is in the country: the next brows
     const first = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
     expect(first.status).toBe(201);
     made.push(first.body.id);
-    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: first.body.id, browser_profile_id: pid });
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: first.body.id, browser_profile_id: pid, browserBillingHeld: true });
     expect(await sessionOfRow(first.body.sandbox_id)).toBe(1);
     expect(pushes).toHaveLength(1);
     // The next browser from the profile is created on that exit, through the service channel, and stays on it.
@@ -2098,7 +2101,7 @@ dbTest('a profile keeps its exit only while it is in the country: the next brows
     const second = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
     expect(second.status).toBe(201);
     made.push(second.body.id);
-    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: second.body.id, browser_profile_id: pid, residentialSession: 1 });
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: second.body.id, browser_profile_id: pid, residentialSession: 1, browserBillingHeld: true });
     expect(await sessionOfRow(second.body.sandbox_id)).toBe(1);
     expect(second.body.proxy.exit_ip).toBe('198.51.100.60');
     expect(pushes).toEqual([]);
@@ -2108,7 +2111,7 @@ dbTest('a profile keeps its exit only while it is in the country: the next brows
     const de = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'DE' } });
     expect(de.status).toBe(201);
     made.push(de.body.id);
-    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: de.body.id, browser_profile_id: pid });
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: de.body.id, browser_profile_id: pid, browserBillingHeld: true });
   } finally {
     exitBySession = null;
     for (const id of made) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
@@ -2172,19 +2175,47 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !String(g.path).includes('/dns-query'))).toEqual([]);
     const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
     expect(typeof create.service.residentialExitRaceUntil).toBe('number');
+    // Not billed while it starts, billed from its hand-out (billingHold.ts): created held, the hold
+    // lifted at its ready mark and the billing watermark moved to exactly that instant.
+    expect(create.service.browserBillingHeld).toBe(true);
+    const [bill] = await pg`SELECT w.billed_through, b.ready_at, w.held FROM browsers b
+      JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id WHERE b.id = ${r.body.id}`;
+    expect(bill.held).toBeNull();
+    expect(new Date(bill.billed_through).getTime()).toBe(new Date(bill.ready_at).getTime());
     const [sbx] = await pg`SELECT metadata FROM sandboxes WHERE id = ${r.body.sandbox_id}`;
     expect(sbx.metadata.residentialExitKey).toMatch(/^[0-9a-f]{16}$/);
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 
+    // An untargeted race's answer (Cloudflare's trace) names no zone: the winner's own session is looked up
+    // once, and the page runs that zone (Dev 2026-12-06: with the race the zone matched the exit 4 of 11
+    // times). America/Phoenix is no zone the US draw makes, so only the exit's lookup can have put it there.
+    guestCalls.length = 0; calls.length = 0;
+    const zoneAsked: string[] = [];
+    exitRaceSeams.race = async (c) => ({ win: { key: c[0]!.key, index: 0, ms: 410, ip: '198.51.100.62', country: 'US', wrongCountry: false }, tried: 2, seen: ['a', 'b'], ms: 410 });
+    exitRaceSeams.zone = async (url) => { zoneAsked.push(url); return { ms: 80, ip: '198.51.100.62', country: 'US', timezone: 'America/Phoenix', city: 'Phoenix', region: 'Arizona' }; };
+    const us = await call(orgA, 'POST', '/v1/browsers', { name: 'raced-us', proxy: { type: 'managed', country: 'US' } });
+    expect(us.status).toBe(201);
+    expect(zoneAsked).toHaveLength(1);
+    expect(us.body.proxy.exit_ip).toBe('198.51.100.62');
+    expect(us.body.proxy.timezone).toBe('America/Phoenix');
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !String(g.path).includes('/dns-query'))).toEqual([]);
+    exitRaceSeams.zone = undefined;
+    await call(orgA, 'DELETE', `/v1/browsers/${us.body.id}`);
+
     guestCalls.length = 0; calls.length = 0;
     exitRaceSeams.race = async () => ({ win: null, tried: 4, seen: ['no answer within 4000 ms after 4000 ms', 'the proxy answered 502 after 900 ms'], ms: EXIT_RACE_BUDGET_MS });
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'no-exit', proxy: { type: 'managed', country: 'ME' } });
-    expect([dead.status, dead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    // A coded 500, never a 502: the edge swaps a 502's body for its own page (Dev 2026-12-06).
+    expect([dead.status, dead.body.code]).toEqual([500, 'proxy_exit_unreachable']);
     expect(dead.body.error).toContain(`no residential exit in ME answered within ${EXIT_RACE_BUDGET_MS} ms (4 tried`);
     expect(dead.body.error).toContain('the proxy answered 502');
     expect(guestCalls.filter((g) => g.op === 'proxy-probe')).toEqual([]);
     const [row] = await pg`SELECT sandbox_id, failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'no-exit'`;
     expect(row.failed_at).toBeTruthy();
+    // Never handed out: its start forfeited before its sandbox went (billingHold.ts), so the delete's
+    // flush bills from the failure on, nothing of the start (Dev 2026-12-06: ~22 s billed per failure).
+    const [forfeit] = await pg`SELECT billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${row.sandbox_id}`;
+    expect(new Date(forfeit.billed_through).getTime()).toBeGreaterThanOrEqual(new Date(row.failed_at).getTime());
     expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
 
     // A profile's browser is not raced: its guest runs the lookup.
@@ -2199,7 +2230,7 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     await call(orgA, 'DELETE', `/v1/browsers/${pr.body.id}`);
     await call(orgA, 'DELETE', `/v1/browsers/profiles/${p.body.id}`);
   } finally {
-    delete exitRaceSeams.race; delete exitRaceSeams.allowed; delete exitRaceSeams.candidates;
+    delete exitRaceSeams.race; delete exitRaceSeams.allowed; delete exitRaceSeams.candidates; delete exitRaceSeams.zone;
     await setConfig(K.ORG_OVERRIDES, before, 'browsers.int.test');
     await loadConfig();
   }
@@ -2913,7 +2944,7 @@ dbTest('a profile whose exits were all elsewhere starts its next browser past ev
     const next = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
     expect(next.status).toBe(201);
     made.push(next.body.id);
-    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 3 });
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 3, browserBillingHeld: true });
     expect(next.body.proxy.exit_ip).toBe('198.51.100.60');
     expect(pushes).toEqual([]);
     expect(await profileRecord(pid, 'US')).toBe(3);
@@ -2952,14 +2983,14 @@ dbTest('an exit no lookup places fails the create with 503 proxy_exit_unverified
     calls.length = 0;
     const again = await call(orgA, 'POST', '/v1/browsers', { name: 'unplaced-2', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
     expect([again.status, again.body.code]).toEqual([503, 'proxy_exit_unverified']);
-    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: expect.any(String), browser_profile_id: pid });
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: expect.any(String), browser_profile_id: pid, browserBillingHeld: true });
     expect(await profileState(pid, 'US')).toEqual({ n: 1, u: 0 });
     // The next browser starts on exit 1, in the US, and is served without a move.
     calls.length = 0; pushes.length = 0;
     const next = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
     expect(next.status).toBe(201);
     made.push(next.body.id);
-    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 1 });
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 1, browserBillingHeld: true });
     expect(pushes).toEqual([]);
   } finally {
     exitBySession = null;
@@ -2996,7 +3027,7 @@ dbTest('a profile browser that moved before its exit went unplaced records the e
     const next = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
     expect(next.status).toBe(201);
     made.push(next.body.id);
-    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 2 });
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 2, browserBillingHeld: true });
   } finally {
     exitBySession = null;
     fallbackAnswer = '{"ok":true,"status":200,"body":null}';
@@ -3045,3 +3076,15 @@ dbTest('a resume whose sandbox fails to start answers browser_failed and the bro
     await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
   }
 }, 120_000);
+
+dbTest('the CAPTCHA report of a deleted browser is still read, as its GET is (the docs read it after a trial); a solve on it is not', async () => {
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'captcha-report-after-delete' });
+  expect(r.status).toBe(201);
+  expect((await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`)).status).toBe(200);
+  // Dev 2026-12-06: 404 once deleted, while GET /v1/browsers/:id still answered 200 with its usage.
+  const rep = await call(orgA, 'GET', `/v1/browsers/${r.body.id}/captcha`);
+  expect(rep.status).toBe(200);
+  expect(rep.body.totals).toMatchObject({ solved: 0, failed: 0, spend_usd: 0 });
+  expect((await call(orgB, 'GET', `/v1/browsers/${r.body.id}/captcha`)).status).toBe(404);
+  expect((await call(orgA, 'POST', `/v1/browsers/${r.body.id}/captcha/solve`, {})).status).toBe(404);
+});

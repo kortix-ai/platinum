@@ -23,6 +23,7 @@
 //      used, requested}, never a bare message (limitRefusal).
 import { VolConflict, type VolumeRecord } from './commits';
 import { volLimits } from '../config';
+import { neverExpireStoredCeiling } from './retention';
 
 const GIB = 1024 ** 3;
 
@@ -63,12 +64,34 @@ export function subPathImageMaxBytes(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' 
   return Math.max(volumeSizeCap(v), subPathMaxBytes(v));
 }
 
+/**
+ * A volume's stored-bytes budget (service.ts assertStoredBudget), history and
+ * pending uploads included:
+ *   - no retention, or a window: its size cap x vol.stored_bytes_factor;
+ *   - never_expire: the larger of limits.vol_never_expire_stored_bytes and
+ *     size cap x factor, so keeping every commit never lowers a large
+ *     volume's budget;
+ *   - never_expire with retention.max_stored_bytes: the smaller of that value
+ *     and the budget without it. A client's value only lowers its own
+ *     volume's budget, never raises it past the platform's.
+ * So an operator who lowers limits.vol_never_expire_stored_bytes lowers at
+ * once every never_expire volume whose budget comes from it, never below size
+ * cap x factor. The org's budget applies on top of each.
+ */
+export function volumeStoredBudget(v: Pick<VolumeRecord, 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number): number {
+  const sized = volumeSizeCap(v) * storedFactor;
+  const r = v.retention;
+  if (r?.mode !== 'never_expire') return sized;
+  const without = Math.max(neverExpireStoredCeiling(), sized);
+  return r.max_stored_bytes != null ? Math.min(Number(r.max_stored_bytes), without) : without;
+}
+
 /** The per-volume limits a client needs before it writes (GET /v1/volumes/:v `limits`). */
-export function volumeLimitsOf(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb'>, storedFactor: number) {
+export function volumeLimitsOf(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number) {
   const size = volumeSizeCap(v);
   return {
     size_bytes: size,
-    stored_bytes: size * storedFactor,
+    stored_bytes: volumeStoredBudget(v, storedFactor),
     sub_path_max_bytes: subPathMaxBytes(v),
     max_file_bytes: size,
     single_put_max_bytes: SINGLE_PUT_MAX_BYTES,

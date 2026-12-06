@@ -163,6 +163,54 @@ test('remove() sends removes in the plan of one commit; an API that does not cou
   expect('removes' in gw.plan).toBe(false);
 });
 
+// base_id rides on the plan and the commit of an upload. An API that does
+// not echo it did not check it: that plan is cancelled, never committed. A
+// 409 head_moved commit released the upload: no cancel follows it.
+test('base_id goes on the plan and the commit; a plan answer without its echo is refused and cancelled; head_moved is raised', async () => {
+  const run = async (mode: 'echo' | 'no-echo' | 'head-moved') => {
+    const calls: string[] = [];
+    let plan: any;
+    let commit: any;
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const p = new URL(String(url)).pathname;
+      calls.push(`${init?.method ?? 'GET'} ${p}`);
+      if (p.endsWith('/files/upload') && init?.method === 'POST') {
+        plan = JSON.parse(init.body);
+        return json(200, { upload_id: 'vu_1', missing: [], ...(mode !== 'no-echo' && plan.base_id ? { base_id: plan.base_id } : {}) });
+      }
+      if (p.endsWith('/commit')) {
+        commit = JSON.parse(init.body);
+        if (mode === 'head-moved') return json(409, { code: 'head_moved', error: 'the volume head moved', head_commit_id: 'vc_9', upload_released: true });
+        return json(200, { commit_id: 'vc_2', outcome: 'fast', head_commit_id: 'vc_2', overwritten: [], skipped: [], files: 1 });
+      }
+      if (init?.method === 'DELETE') return json(200, { upload_id: 'vu_1', cancelled: true, staged_bytes: 0 });
+      return json(200, VOL);
+    }) as typeof fetch });
+    const vol = await dn.volumes.get('data');
+    const r = await vol.files.upload((up) => { up.file(fill(4, 'k'), '/k.txt'); }, { overwrite: true, base_id: 'vc_1' }).catch((e) => e);
+    return { r, calls, plan, commit };
+  };
+  const ok = await run('echo');
+  expect(ok.plan.base_id).toBe('vc_1');
+  expect(ok.commit).toEqual({ base_id: 'vc_1' });
+  expect(ok.r.commit_id).toBe('vc_2');
+  const old = await run('no-echo');
+  expect(old.r).toBeInstanceOf(ConflictError);
+  expect(old.r.code).toBe('base_id_unsupported');
+  expect(old.calls).toContain(`DELETE /v1/volumes/${VOL.id}/files/upload/vu_1`);
+  expect(old.calls.filter((c) => c.endsWith('/commit'))).toHaveLength(0);
+  const moved = await run('head-moved');
+  expect(moved.r).toBeInstanceOf(ConflictError);
+  expect(moved.r.code).toBe('head_moved');
+  expect(moved.calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(0);
+  expect(moved.calls.filter((c) => c.endsWith('/commit'))).toHaveLength(1);
+  // Without base_id neither call carries one.
+  const gw = gateway();
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });
+  await (await dn.volumes.get('data')).files.upload((up) => { up.file(fill(2, 'x'), '/x'); });
+  expect('base_id' in gw.plan).toBe(false);
+});
+
 test('a directory upload never follows a symlink out of the tree', async () => {
   const gw = gateway();
   const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });
@@ -285,6 +333,20 @@ describe('volume errors are typed', () => {
       expect(check(e)).toBe(true);
     });
   }
+
+  test('quota_exceeded on a never_expire volume carries maxWithoutMaxStoredBytes, typed; absent otherwise', async () => {
+    const GIB = 1024 ** 3;
+    const body = { code: 'quota_exceeded', limit: 'stored_bytes', scope: 'volume', max: 8 * GIB, retention: 'never_expire', max_without_max_stored_bytes: 400 * GIB };
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async () => json(403, body)) as typeof fetch });
+    const e: QuotaExceededError = await dn.volumes.get('data').catch((x) => x);
+    expect(e).toBeInstanceOf(QuotaExceededError);
+    const without: number | undefined = e.maxWithoutMaxStoredBytes;
+    expect(without).toBe(400 * GIB);
+    expect(e.max).toBe(8 * GIB);
+    const plain = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async () => json(403, { code: 'quota_exceeded', limit: 'volumes', max: 3 })) as typeof fetch });
+    const e2: QuotaExceededError = await plain.volumes.get('data').catch((x) => x);
+    expect(e2.maxWithoutMaxStoredBytes).toBeUndefined();
+  });
 
   test('commit_failed is retried, then thrown', async () => {
     const urls: string[] = [];
@@ -544,5 +606,61 @@ describe('volume type', () => {
     expect(seen.map((c) => c.method)).toEqual(['PUT', 'PUT', 'PUT', 'PUT']);
     expect(seen.map((c) => c.path)).toEqual(Array(4).fill('/v1/volumes/data'));
     expect(seen.map((c) => c.body)).toEqual([{}, { type: 'block' }, { type: 'sharedfs' }, { type: 'block', sync_mode: 'git' }]);
+  });
+});
+
+describe('volume retention', () => {
+  test('create and open send retention only when given, setRetention PATCHes it (null too), and it reads back', async () => {
+    const seen: Array<{ method: string; path: string; body: any }> = [];
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      seen.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname, body });
+      return json(201, { ...VOL, retention: body && 'retention' in body ? body.retention : null });
+    }) as typeof fetch });
+    const forever = { mode: 'never_expire' as const, max_stored_bytes: 2 * 1024 ** 3 };
+    expect((await pt.volumes.create('data', { retention: forever })).data.retention).toEqual(forever);
+    expect((await pt.volumes.create('data')).data.retention).toBeNull();
+    await pt.volumes.open('cfg', { retention: { mode: 'window', days: 30, keep_last: 200 } });
+    await pt.volumes.open('cfg');
+    expect((await pt.volumes.setRetention('cfg', null)).data.retention).toBeNull();
+    await pt.volumes.setRetention('cfg', { mode: 'never_expire' });
+    expect(seen).toEqual([
+      { method: 'POST', path: '/v1/volumes', body: { name: 'data', retention: forever } },
+      { method: 'POST', path: '/v1/volumes', body: { name: 'data' } },
+      { method: 'PUT', path: '/v1/volumes/cfg', body: { retention: { mode: 'window', days: 30, keep_last: 200 } } },
+      { method: 'PUT', path: '/v1/volumes/cfg', body: {} },
+      { method: 'PATCH', path: '/v1/volumes/cfg', body: { retention: null } },
+      { method: 'PATCH', path: '/v1/volumes/cfg', body: { retention: { mode: 'never_expire' } } },
+    ]);
+  });
+});
+
+describe('volume redaction', () => {
+  test('redact sends the commits, reason and only the flags given; redaction reads one back; a refusal is a typed error with its body', async () => {
+    const seen: Array<{ method: string; path: string; body: any }> = [];
+    const REC = { id: 'vrd_1', volume_id: VOL.id, state: 'done', dry_run: false, commits: ['vc_2'], reason: 'r', removed_paths: [{ commit_id: 'vc_2', paths: ['secret.env'] }] };
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const path = new URL(String(url)).pathname;
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      seen.push({ method: init?.method ?? 'GET', path, body });
+      if (path === '/v1/volumes/data') return json(200, VOL);
+      if (body?.commits?.[0] === 'vc_live') return json(409, { code: 'content_still_live', error: 'kept', holders: [{ commit_id: 'vc_3', paths: ['secret.env'] }] });
+      return json(200, { ...REC, dry_run: !!body?.dry_run });
+    }) as typeof fetch });
+    const vol = await pt.volumes.get('data');
+    expect((await vol.redact(['vc_2'], { reason: 'r', dryRun: true })).dry_run).toBe(true);
+    const done = await vol.redact(['vc_2'], { reason: 'r', confirmDataLoss: true });
+    expect(done.removed_paths).toEqual([{ commit_id: 'vc_2', paths: ['secret.env'] }]);
+    expect((await vol.redaction('vrd_1')).id).toBe('vrd_1');
+    const e: ConflictError = await vol.redact(['vc_live'], { reason: 'r', confirmDataLoss: true }).catch((x) => x);
+    expect(e).toBeInstanceOf(ConflictError);
+    expect(e.code).toBe('content_still_live');
+    expect((e.body as any).holders).toEqual([{ commit_id: 'vc_3', paths: ['secret.env'] }]);
+    expect(seen.slice(1)).toEqual([
+      { method: 'POST', path: `/v1/volumes/${VOL.id}/redactions`, body: { commits: ['vc_2'], reason: 'r', dry_run: true } },
+      { method: 'POST', path: `/v1/volumes/${VOL.id}/redactions`, body: { commits: ['vc_2'], reason: 'r', confirm_data_loss: true } },
+      { method: 'GET', path: `/v1/volumes/${VOL.id}/redactions/vrd_1`, body: undefined },
+      { method: 'POST', path: `/v1/volumes/${VOL.id}/redactions`, body: { commits: ['vc_live'], reason: 'r', confirm_data_loss: true } },
+    ]);
   });
 });

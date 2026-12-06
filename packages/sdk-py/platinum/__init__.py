@@ -27,8 +27,10 @@ import copy
 import base64
 import codecs
 import json as _json
+import concurrent.futures
 import os
 import re
+import threading
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -494,6 +496,8 @@ class Platinum:
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
         self.browsers = _Browsers(self)
+        #: Snapshots by id: find or delete one after its sandbox is gone. See :class:`_Snapshots`.
+        self.snapshots = _Snapshots(self)
         self.secrets = _Secrets(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
@@ -621,6 +625,25 @@ _TYPE_DEPRECATED = ("sandboxes.create(type=...) is ignored by the API and is no 
                     "The parameter will be removed in the next minor release.")
 _SNAPSHOT_NAME_DEPRECATED = ("snapshot(name=...) is ignored by the API and is no longer sent. "
                              "The parameter will be removed in the next minor release.")
+
+
+class _Snapshots:
+    """Snapshots by their id alone. A durable snapshot (an organization
+    setting) outlives its sandbox; these find and delete it after the sandbox
+    is gone. Boot a new sandbox from one with ``sandboxes.from_snapshot()``."""
+
+    def __init__(self, c: "Platinum"):
+        self._c = c
+
+    def get(self, snapshot_id: str) -> dict[str, Any]:
+        """GET /v1/sandboxes/snapshots/:id. ``sandbox_deleted`` says whether its sandbox is gone."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
+
+    def delete(self, snapshot_id: str) -> dict[str, Any]:
+        """DELETE /v1/sandboxes/snapshots/:id: its row, its bill and its disk on the host."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
 
 
 class _Sandboxes:
@@ -778,6 +801,29 @@ class _Sandboxes:
         s = self.get(sandbox_id)
         return Sandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                        host_id=s.get("hostId"))
+
+    def from_snapshot(self, snapshot_id: str, *, wait_for_running: bool = False,
+                      wait_timeout_ms: Optional[int] = None) -> "Sandbox":
+        """A new sandbox from one of your organization's snapshots (POST
+        /v1/sandboxes/from-snapshot), on the host that holds it. With durable
+        snapshots on for the organization, this also works after the
+        snapshot's sandbox was deleted. Waits like create(): with
+        ``wait_for_running=True`` (or ``wait_timeout_ms``) it returns only once
+        the sandbox is running, or raises."""
+        query = None
+        rpc_timeout = None
+        effective_wait = wait_timeout_ms if wait_timeout_ms is not None else 60_000
+        if wait_for_running or wait_timeout_ms is not None:
+            query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
+            rpc_timeout = effective_wait / 1000.0 + 30.0
+        started = time.time()
+        r = self._c.request("POST", "/v1/sandboxes/from-snapshot", json={"snapshot_id": snapshot_id},
+                            query=query, timeout=rpc_timeout)
+        sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"))
+        if query is not None and r.get("state") != "running":
+            sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                            poll_past_deadline=False, last=r)
+        return sbx
 
     def list(self, *, limit: int = 50, offset: int = 0,
              state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,
@@ -2111,8 +2157,22 @@ class Sandbox:
         if not isinstance(r, dict) or r.get("state") != "stopped":
             self.wait_state("stopped", timeout=wait_timeout_ms / 1000.0)
 
-    def resume(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
+    def resume(self, wait_timeout_ms: int = 30_000) -> None:
+        """Resume a paused sandbox (alias of start(): memory and disk come back)
+        and return once it is running, as pause() returns once it is stopped. A
+        command sent right after resume() reaches a running sandbox instead of
+        a 409 sandbox_not_running. One budget covers the server's hold and the
+        polls after it, as in start(). Restoring an archived sandbox can take
+        longer than the 30 s default: pass a larger ``wait_timeout_ms``."""
+        started = time.time()
+        r = self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={},
+            query={"wait_for_state": "running", "wait_timeout_ms": wait_timeout_ms},
+            timeout=wait_timeout_ms / 1000.0 + 30.0)
+        if isinstance(r, dict) and r.get("state") == "running":
+            return
+        self._wait_until("running", started + wait_timeout_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                             poll_past_deadline=False, last=r)
 
     def fork(self) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json={}))
@@ -2426,12 +2486,76 @@ class Sandbox:
         return f"<Sandbox id={self.id}>"
 
 
+
+#: The largest file body ``files.write()`` sends in one request. The edge in
+#: front of the API refuses a request body over 100 MB with an HTML 413 that never
+#: reaches the API, so a larger write goes up in parts of this size and the guest
+#: joins them. A control plane whose per-write limit is lower answers 413 with
+#: ``max_bytes``, and the write is redone in parts of that size.
+FILE_WRITE_PART_BYTES = 64 * 1024 * 1024
+_FILE_WRITE_PARTS_IN_FLIGHT = 4
+# The most parts one files.write() sends: 16 GiB at 64 MiB each.
+_FILE_WRITE_MAX_PARTS = 256
+# Joins the parts into the destination in place: an existing file keeps its inode and mode. Every
+# part must exist first, so a join missing one never touches the destination. The parts are
+# removed whatever happens.
+_JOIN_PARTS_SH = ('d=$1; shift; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; '
+                  '[ $rc = 0 ] && { cat -- "$@" > "$d"; rc=$?; }; rm -f -- "$@"; exit $rc')
+# Joins the parts into a sibling temp file, flushes it and renames it over the destination.
+_JOIN_PARTS_ATOMIC_SH = ('d=$1; t=$2; shift 2; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; '
+                         '[ $rc = 0 ] && { cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; }; '
+                         'rm -f -- "$@" "$t"; exit $rc')
+
+def _write_limit_from(e: BaseException) -> Optional[int]:
+    """The per-write limit a 413 from the API states (``max_bytes``), or None (the edge's HTML 413 states none)."""
+    if not isinstance(e, PlatinumError) or e.status != 413 or not isinstance(e.body, dict):
+        return None
+    m = e.body.get("max_bytes")
+    return m if isinstance(m, int) and not isinstance(m, bool) and m > 0 else None
+
+
+def _sized_file_body(body: "_Bytes") -> "tuple[_Bytes, int]":
+    """The body and its size in bytes, encoding a str only when it might exceed one part."""
+    if isinstance(body, str):
+        if len(body) * 4 <= FILE_WRITE_PART_BYTES:
+            return body, len(body) * 4
+        data = body.encode("utf-8")
+        return data, len(data)
+    return body, len(body)
+
+
+def _file_parts(path: str, size: int, part_bytes: int) -> "tuple[List[str], str]":
+    """Hidden files next to ``path`` for each part (same directory, so a rename stays on one
+    filesystem), and the atomic join's temp path. Raises the 413 a write over the part cap
+    would get."""
+    n = (size + part_bytes - 1) // part_bytes
+    if n > _FILE_WRITE_MAX_PARTS:
+        raise PlatinumError(413, {"code": "payload_too_large", "max_bytes": part_bytes * _FILE_WRITE_MAX_PARTS},
+                            f"files.write({path}): {size} bytes would take {n} parts of {part_bytes} bytes; "
+                            f"the most is {_FILE_WRITE_MAX_PARTS}", code="payload_too_large")
+    d = path[:path.rfind("/") + 1]
+    tag = os.urandom(6).hex()
+    return [f"{d}.pt-part-{tag}-{i}" for i in range(n)], f"{d}.pt-part-{tag}-all"
+
+def _join_argv(path: str, parts: List[str], tmp: str, atomic: bool) -> List[str]:
+    if atomic:
+        return ["sh", "-c", _JOIN_PARTS_ATOMIC_SH, "sh", path, tmp, *parts]
+    return ["sh", "-c", _JOIN_PARTS_SH, "sh", path, *parts]
+
+
+def _join_failed(path: str, parts: List[str], r: Any) -> PlatinumError:
+    return PlatinumError(500, {"stderr": r.stderr, "exit_code": r.exit_code},
+                         f"files.write({path}): joining {len(parts)} parts failed (exit {r.exit_code}): {r.stderr[:300]}",
+                         code="file_write_join_failed")
+
+
 class _SandboxFiles:
     """vsock file ops — small reads/writes anywhere in the guest FS."""
 
     def __init__(self, sbx: "Sandbox"):
         self._c = sbx._c
         self._id = sbx.id
+        self._sbx = sbx
 
     def read(self, path: str, timeout: Optional[float] = None) -> bytes:
         return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
@@ -2459,6 +2583,20 @@ class _SandboxFiles:
         becomes a regular file, hard links keep the old bytes, and the old
         file's ownership and mode are not inherited.
         """
+        body, size = _sized_file_body(body)
+        if size > FILE_WRITE_PART_BYTES:
+            return self._write_in_parts(path, body, FILE_WRITE_PART_BYTES, timeout, atomic)
+        try:
+            self._put_once(path, body, timeout, atomic)
+        except PlatinumError as e:
+            # A control plane whose per-write limit is below this body says so: send it in parts of that size.
+            limit = _write_limit_from(e)
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            if limit is None or limit >= len(data):
+                raise
+            self._write_in_parts(path, data, limit, timeout, atomic)
+
+    def _put_once(self, path: str, body: _Bytes, timeout: Optional[float], atomic: bool) -> None:
         route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
         if atomic:
             route += "/atomic"
@@ -2471,6 +2609,56 @@ class _SandboxFiles:
             if atomic and e.code != "sandbox_not_found":
                 raise _atomic_route_missing(route, e) from e
             raise
+
+    def _write_in_parts(self, path: str, body: _Bytes, part_bytes: int, timeout: Optional[float],
+                        atomic: bool, retried: bool = False) -> None:
+        """``write()`` for a body over one request's limit: each part goes to a
+        hidden file next to ``path``, up to four at a time, then one exec joins
+        them and removes the parts. A plain write joins in place, so an existing
+        file keeps its inode and mode (and, as with a single write, a join that
+        fails part way leaves the file partly written); ``atomic`` joins into a
+        temp file, flushes it and renames it over ``path``, so a failure leaves
+        the old file. The first failed part stops the rest; the parts are
+        removed after any failure, once nothing is still uploading."""
+        data = memoryview(body.encode("utf-8") if isinstance(body, str) else body)
+        parts, tmp = _file_parts(path, len(data), part_bytes)
+        stop = threading.Event()
+
+        def remove_parts() -> None:
+            try:
+                self._sbx.exec(["rm", "-f", "--", *parts, tmp], timeout_ms=60_000)
+            except Exception:
+                pass
+
+        def put(i: int) -> None:
+            if stop.is_set():
+                return
+            try:
+                self._put_once(parts[i], bytes(data[i * part_bytes:(i + 1) * part_bytes]), timeout, False)
+            except BaseException:
+                stop.set()
+                raise
+
+        joined = False
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(_FILE_WRITE_PARTS_IN_FLIGHT, len(parts))) as pool:
+                futures = [pool.submit(put, i) for i in range(len(parts))]
+                # Every part settles before anything is removed (the pool's exit waits).
+            failed = [e for e in (f.exception() for f in futures) if e is not None]
+            if failed:
+                limit = _write_limit_from(failed[0])
+                if limit is not None and limit < part_bytes and not retried:
+                    remove_parts()
+                    joined = True  # cleaned up here; the retry owns its own parts
+                    return self._write_in_parts(path, data.tobytes(), limit, timeout, atomic, retried=True)
+                raise failed[0]
+            r = self._sbx.exec(_join_argv(path, parts, tmp, atomic), timeout_ms=MAX_EXEC_TIMEOUT_MS)
+            if r.exit_code != 0:
+                raise _join_failed(path, parts, r)
+            joined = True
+        finally:
+            if not joined:
+                remove_parts()
 
     def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         """``write(path, body, atomic=True)``, named for what it guarantees.

@@ -67,6 +67,12 @@ export const EXIT_RACE_TARGET = { host: 'www.cloudflare.com', port: 443, path: '
 export const EXIT_RACE_LOOKUP_TARGET = { host: 'ipinfo.io', port: 443, path: '/json', format: 'json' } as const;
 /** The race is over by then, with or without a winner. */
 export const EXIT_RACE_BUDGET_MS = 4_000;
+/** An untargeted race reads Cloudflare's trace, which names no zone; without one the browser kept the
+ *  zone drawn at the create (Dev 2026-12-06, managed US: the page's zone matched the exit 4 of 11 times with
+ *  the race, 11 of 11 without). So the winner's zone comes from one lookup through its own session
+ *  (EXIT_RACE_LOOKUP_TARGET, the same lookup the guest's exit check makes), started the moment it wins,
+ *  beside the restore, and given at most this long. Its record on the sandbox does not wait for it. */
+export const EXIT_RACE_ZONE_MS = 3_000;
 /** The race's deadline as the sandbox records it: a grant waits for the winner until then. */
 export const EXIT_RACE_HOLD_MS = 4_500;
 /** The longest CONNECT answer head, and the longest trace answer, read from the far end. */
@@ -296,7 +302,7 @@ export type ExitRace = {
 };
 
 /** Test seams: what startExitRace uses when its caller passes none (the create passes none). */
-export const exitRaceSeams: { candidates?: typeof exitRaceCandidates; allowed?: (orgId: string) => Promise<boolean>; race?: typeof raceExits } = {};
+export const exitRaceSeams: { candidates?: typeof exitRaceCandidates; allowed?: (orgId: string) => Promise<boolean>; race?: typeof raceExits; zone?: (url: string) => Promise<ExitAnswer> } = {};
 
 /**
  * Starts a browser's exit race, or null when it does not apply: the org does not have it, the
@@ -314,6 +320,8 @@ export function startExitRace(
   deps: {
     enabled?: (orgId: string) => boolean; allowed?: (orgId: string) => Promise<boolean>; candidates?: typeof exitRaceCandidates;
     race?: typeof raceExits; record?: typeof recordExitRace; now?: () => number;
+    /** The winner's zone lookup through its session's URL (EXIT_RACE_ZONE_MS). */
+    zone?: (url: string) => Promise<ExitAnswer>;
   } = {},
 ): ExitRace | null {
   if (!managed || profileId || !(deps.enabled ?? browserExitRaceEnabled)(orgId)) return null;
@@ -334,6 +342,19 @@ export function startExitRace(
     .then((o) => ({ ...o, provider: plan.provider }), (e) => ({ ...none, seen: [`the race failed: ${String((e as Error)?.message ?? e).slice(0, 80)}`], provider: plan.provider }));
   const record = deps.record ?? recordExitRace;
   const cc = country ? country.toUpperCase() : null;
+  // A winner from the asked country whose answer named no zone (an untargeted race's) is looked up through
+  // its own session as soon as it wins. Only an answer from the same exit IP counts.
+  const lookUp = deps.zone ?? exitRaceSeams.zone ?? ((url: string) => probeExit(url, EXIT_RACE_LOOKUP_TARGET, EXIT_RACE_ZONE_MS));
+  type Zone = { found: Pick<ExitAnswer, 'timezone' | 'city' | 'region' | 'asn'> | null; why: string };
+  const zone: Promise<Zone | null> = result.then((o) => {
+    const w = o.win, c = w ? plan.candidates[w.index] : undefined;
+    if (!w || w.wrongCountry || w.timezone || !c) return null;
+    return lookUp(c.url).then(
+      (a): Zone => (a.ip !== w.ip ? { found: null, why: `its zone lookup left through ${a.ip}` }
+        : a.timezone ? { found: { timezone: a.timezone, ...(a.city ? { city: a.city } : {}), ...(a.region ? { region: a.region } : {}), ...(a.asn != null ? { asn: a.asn } : {}) }, why: a.timezone }
+          : { found: null, why: 'its zone lookup named no zone' }),
+      (e: Error): Zone => ({ found: null, why: `its zone lookup failed: ${String(e?.message ?? e).slice(0, 80)}` }));
+  });
   return {
     until: t0 + EXIT_RACE_HOLD_MS,
     result,
@@ -341,11 +362,13 @@ export function startExitRace(
       const o = await result;
       // An exit from another country is never kept: the create's exit step moves it on (managedExit),
       // and the sandbox's key would hold the grant on the wrong one. It is one of the tries `seen` names.
-      const w = o.win && !o.win.wrongCountry ? { ...o.win, provider: o.provider } : null;
-      const kept = await record(sandboxId, w ? { key: w.key, provider: w.provider } : null).catch(() => false);
+      const won = o.win && !o.win.wrongCountry ? { ...o.win, provider: o.provider } : null;
+      const kept = await record(sandboxId, won ? { key: won.key, provider: won.provider } : null).catch(() => false);
+      const z = won ? await zone : null;
+      const w = won && z?.found ? { ...won, ...z.found } : won;
       const tries = o.seen.map((x, i) => `#${i + 1} ${x}`).filter(Boolean).join('; ');
       console.log(w
-        ? `[exit-race] ${browserId} ${sandboxId}: exit ${w.index + 1} of ${o.tried} tried won in ${w.ms} ms, ${w.ip} ${w.country ?? '??'}`
+        ? `[exit-race] ${browserId} ${sandboxId}: exit ${w.index + 1} of ${o.tried} tried won in ${w.ms} ms, ${w.ip} ${w.country ?? '??'}${z ? ` (zone: ${z.why})` : ''}`
           + `${w.wrongCountry ? ` (none from ${cc} answered)` : ''} (${o.provider})${kept ? '' : '; not kept: the sandbox was granted its own session first'} [${tries}]`
         : o.tried
           ? `[exit-race] ${browserId} ${sandboxId}: no exit${cc ? ` in ${cc}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${o.tried} tried) [${tries}]`

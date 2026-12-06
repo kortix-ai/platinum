@@ -73,3 +73,54 @@ test('multipart: the one file part as a byte range, its filename, and what is re
   const r2 = await at(body([`Content-Disposition: form-data; name="f"; filename="big.bin"\r\n\r\n${big}`])) as { start: number; end: number };
   expect(r2.end - r2.start).toBe(big.length);
 });
+
+test('an upload over one transport write splits into parts no larger than one write, covering every byte once', async () => {
+  const { partRanges, uploadFileMax, UPLOAD_FILE_MAX } = await import('./files');
+  const { maxWriteFilePayloadBytes } = await import('../invmAgent');
+  const one = maxWriteFilePayloadBytes();
+  expect(uploadFileMax()).toBe(UPLOAD_FILE_MAX);
+  expect(UPLOAD_FILE_MAX).toBeGreaterThan(one);
+  for (const size of [1, one - 1, one, one + 1, 2 * one, 50 * 2 ** 20, UPLOAD_FILE_MAX]) {
+    const r = partRanges(size, one);
+    expect(r.length).toBe(Math.ceil(size / one));
+    expect(r[0]!.start).toBe(0);
+    expect(r.at(-1)!.end).toBe(size);
+    for (let i = 0; i < r.length; i++) {
+      expect(r[i]!.end - r[i]!.start).toBeGreaterThan(0);
+      expect(r[i]!.end - r[i]!.start).toBeLessThanOrEqual(one);
+      if (i > 0) expect(r[i]!.start).toBe(r[i - 1]!.end);
+    }
+  }
+  expect(partRanges(0, one)).toEqual([]);
+  expect(() => partRanges(10, 0)).toThrow();
+});
+
+test('the join step: parts in order replace the file whole, then are removed; a failed join keeps the old file and removes the parts', async () => {
+  const { joinPartsCmd } = await import('./files');
+  const dir = mkdtempSync(join(tmpdir(), 'pt-join-'));
+  try {
+    const dest = join(dir, 'up loaded "x".bin');
+    writeFileSync(dest, 'OLD');
+    const parts = ['a', 'b', 'c'].map((p, i) => { const f = join(dir, `t-${i}`); writeFileSync(f, p.repeat(3 + i)); return f; });
+    const run = (argv: string[]) => {
+      const r = Bun.spawnSync(argv, { stdout: 'pipe', stderr: 'pipe' });
+      return JSON.parse(r.stdout.toString().trim().split('\n').pop()!);
+    };
+    expect(run(joinPartsCmd(dest, join(dir, 't-all'), parts))).toEqual({ ok: true });
+    expect(readFileSync(dest, 'utf8')).toBe('aaabbbbccccc');
+    expect((Bun.spawnSync(['stat', '-c', '%a', dest]).stdout.toString().trim())).toBe('644');
+    for (const p of [...parts, join(dir, "t-all")]) expect(await Bun.file(p).exists()).toBe(false);
+
+    writeFileSync(dest, 'KEEP');
+    const more = [join(dir, 'u-0'), join(dir, 'u-missing')];
+    writeFileSync(more[0]!, 'zz');
+    const failed = run(joinPartsCmd(dest, join(dir, 'u-all'), more));
+    expect(failed.ok).toBe(false);
+    expect(failed.code).toBe('join_failed');
+    expect(readFileSync(dest, 'utf8')).toBe('KEEP');
+    expect(await Bun.file(more[0]!).exists()).toBe(false);
+    expect(await Bun.file(join(dir, 'u-all')).exists()).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

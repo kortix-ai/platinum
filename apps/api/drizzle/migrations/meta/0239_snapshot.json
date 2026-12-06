@@ -1,6 +1,6 @@
 {
-  "id": "42ffc6e0-8b01-44b6-8ca5-fc5e419e48ce",
-  "prevId": "7b09b575-fd6a-4a7d-a2e6-c65ddf9c9c5d",
+  "id": "6449b200-7bfc-4707-8610-6644001cfca9",
+  "prevId": "6786fa78-78ae-435c-8adc-7e3eae74ac59",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -5948,6 +5948,12 @@
         "pristine_at": {
           "name": "pristine_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pool_key": {
+          "name": "pool_key",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -18777,92 +18783,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.runner_trace_spans": {
-      "name": "runner_trace_spans",
-      "schema": "",
-      "columns": {
-        "trace_id": {
-          "name": "trace_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "span": {
-          "name": "span",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "at": {
-          "name": "at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "source": {
-          "name": "source",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "clock": {
-          "name": "clock",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "attrs": {
-          "name": "attrs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recorded_at": {
-          "name": "recorded_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "runner_trace_spans_recorded_idx": {
-          "name": "runner_trace_spans_recorded_idx",
-          "columns": [
-            {
-              "expression": "recorded_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {
-        "runner_trace_spans_pkey": {
-          "name": "runner_trace_spans_pkey",
-          "columns": [
-            "trace_id",
-            "span"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.runner_vms": {
       "name": "runner_vms",
       "schema": "",
@@ -19003,12 +18923,6 @@
         "guest_vcpu": {
           "name": "guest_vcpu",
           "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "trace_id": {
-          "name": "trace_id",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -22490,6 +22404,19 @@
         "billed_through": {
           "name": "billed_through",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "durable": {
+          "name": "durable",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "host_id": {
+          "name": "host_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },

@@ -26,7 +26,7 @@
 // list never shows a later row before an earlier one. A browser's own list shows rows at once,
 // in seq order (see "reads" below), and a gap in seq says one is missing.
 
-import { and, asc, eq, gte, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { orgScope } from '../api/_helpers';
@@ -80,7 +80,8 @@ export async function recordBrowserEvent(
                ${type}, ${status}, b.sandbox_id, COALESCE(s.region, b.region), ${reason ?? null},
                date_trunc('milliseconds', clock_timestamp())
           FROM browsers b LEFT JOIN sandboxes s ON s.id = b.sandbox_id
-         WHERE b.id = ${browserId}
+         -- A pooled browser (warmPool.ts) is no caller's yet: its org hears of it from its claim on.
+         WHERE b.id = ${browserId} AND b.pool_key IS NULL
         RETURNING id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at
       `) as unknown as Record<string, any>[];
       const r = rows[0];
@@ -163,7 +164,8 @@ export async function listBrowserEvents(auth: AuthCtx, opts: {
 /** Whether the browser is the caller's (deleted ones included: their events stay readable). */
 export async function browserVisible(auth: AuthCtx, id: string): Promise<boolean> {
   const [r] = await db.select({ id: browsers.id }).from(browsers)
-    .where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
+    // A pooled browser (warmPool.ts) is no caller's until a create claims it.
+    .where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.poolKey))).limit(1);
   return !!r;
 }
 

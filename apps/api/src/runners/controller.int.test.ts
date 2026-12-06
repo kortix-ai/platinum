@@ -412,7 +412,7 @@ async function withRunnerConfig(hostPool: string, entry: Record<string, unknown>
 }
 const createBodies = () => calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body);
 
-dbTest('a runner VM asks for runners.host_pool first, with the general fleet behind it, only when the org is granted the pool', async () => {
+dbTest('a runner VM asks for runners.host_pool first, with the general fleet behind it unless runners.host_pool_fallback is off, only when the org is granted the pool', async () => {
   // No pool configured: the general fleet, no pool in the create.
   await queue();
   await pass();
@@ -438,7 +438,24 @@ dbTest('a runner VM asks for runners.host_pool first, with the general fleet beh
     expect(createBodies().length).toBe(1);
     expect(createBodies()[0]).toMatchObject({ pool: 'fast', pool_fallback: 'any' });
   });
-  expect((await vms()).map((r: any) => r.state)).toEqual(['idle', 'idle', 'idle']);
+
+  // Granted, with runners.host_pool_fallback off: the pool only. A full pool is then the
+  // no-capacity 503, which the controller paces (controllerHardening.int.test.ts).
+  await withRunnerConfig('fast', { pools: ['fast'] }, async () => {
+    await setConfig(K.RUNNERS_HOST_POOL_FALLBACK, false, 'controller.int.test');
+    await loadConfig();
+    try {
+      calls.length = 0;
+      await queue();
+      await pass();
+      expect(createBodies().length).toBe(1);
+      expect(createBodies()[0]).toMatchObject({ pool: 'fast', pool_fallback: 'none' });
+    } finally {
+      await setConfig(K.RUNNERS_HOST_POOL_FALLBACK, true, 'controller.int.test');
+      await loadConfig();
+    }
+  });
+  expect((await vms()).map((r: any) => r.state)).toEqual(['idle', 'idle', 'idle', 'idle']);
 }, 30_000);
 
 dbTest("an org's maxRunners limit replaces the default cap", async () => {

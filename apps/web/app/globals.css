@@ -1537,66 +1537,137 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
 .bv-body { flex: 1 1 auto; min-height: 0; display: flex; }
 .bv-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 
-/* the browser's own chrome: tab strip over a toolbar, like a browser window */
-.bv-chrome { flex-shrink: 0; background: var(--bv-strip); border-bottom: 1px solid var(--bv-line); }
-.bv-tabs { height: 38px; display: flex; align-items: flex-end; gap: 1px; padding: 0 8px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+/* the browser's own chrome, drawn as a default desktop Chrome window (owner, 12-06): a tab strip over a toolbar, the
+ * shown tab joined to the toolbar by two inside curves, round back / forward / reload buttons and a pill address bar.
+ * Neutral greys and the system font, light or dark by the system's colour scheme as Chrome's default theme is (not by
+ * the dashboard's theme), and none of Platinum's colours: the frame reads as a browser. Generic icons only, no logos.
+ * Its own tokens (--cr-*), so nothing in it follows the zinc ramp. The page under it (.bv-stage) keeps the view's. */
+.bv-chrome {
+  --cr-frame: #dee1e6; --cr-toolbar: #ffffff; --cr-text: #202124; --cr-text-2: #5f6368; --cr-icon: #5f6368;
+  --cr-sep: #a8abb0; --cr-tab-hover: #ebedf0; --cr-omni: #f1f3f4; --cr-omni-hover: #e8eaed; --cr-omni-focus: #ffffff;
+  --cr-hover: rgba(60, 64, 67, .08); --cr-press: rgba(60, 64, 67, .16); --cr-line: #dadce0; --cr-menu: #ffffff;
+  --cr-blue: #1a73e8; --cr-blue-text: #1967d2; --cr-blue-soft: #e8f0fe; --cr-on-blue: #ffffff; --cr-amber: #b06000; --cr-red: #d93025;
+  --cr-green: #137333; --cr-green-soft: #e6f4ea;
+  --cr-shadow: 0 4px 12px rgba(60, 64, 67, .18), 0 1px 3px rgba(60, 64, 67, .3);
+  flex-shrink: 0; background: var(--cr-frame); color: var(--cr-text); color-scheme: light;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, Cantarell, 'Noto Sans', 'Helvetica Neue', Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  .bv-chrome {
+    --cr-frame: #202124; --cr-toolbar: #35363a; --cr-text: #e8eaed; --cr-text-2: #9aa0a6; --cr-icon: #e8eaed;
+    --cr-sep: #5f6368; --cr-tab-hover: #2b2c2f; --cr-omni: #202124; --cr-omni-hover: #292a2d; --cr-omni-focus: #202124;
+    --cr-hover: rgba(232, 234, 237, .1); --cr-press: rgba(232, 234, 237, .16); --cr-line: #1b1c1e; --cr-menu: #2d2e31;
+    --cr-blue: #8ab4f8; --cr-blue-text: #8ab4f8; --cr-blue-soft: #394457; --cr-on-blue: #202124; --cr-amber: #fdd663; --cr-red: #f28b82;
+    --cr-green: #81c995; --cr-green-soft: #2a3d30;
+    --cr-shadow: 0 4px 12px rgba(0, 0, 0, .4), 0 1px 3px rgba(0, 0, 0, .5);
+    color-scheme: dark;
+  }
+}
+.bv-tabs { height: 42px; display: flex; align-items: flex-end; padding: 0 8px 0 10px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .bv-tabs::-webkit-scrollbar { display: none; }
-.bv-tab { position: relative; flex: 0 1 224px; min-width: 56px; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 10px;
-  color: var(--color-zinc-400); cursor: pointer; user-select: none; border: 1px solid transparent; border-bottom: 0; }
-.bv-tab:hover { color: var(--color-zinc-200); background: var(--bv-hover); }
-.bv-tab.on { color: var(--color-zinc-50); background: var(--bv-bar); border-color: var(--bv-line); margin-bottom: -1px; height: 33px; }
-.bv-tab:focus-visible { outline: 1px solid var(--bv-accent); outline-offset: -1px; }
-.bv-tab-name { flex: 1 1 auto; font-size: 12px; }
-.bv-tab-agent { position: absolute; top: -1px; left: -1px; right: -1px; height: 2px; background: var(--bv-accent); }
-.bv-tab-badge { display: inline-flex; color: var(--bv-accent); flex-shrink: 0; }
-.bv-tab-you { display: inline-flex; color: var(--color-zinc-500); flex-shrink: 0; }
-.bv-tab-off { width: 16px; height: 16px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--color-zinc-500);
-  border: 1px dashed var(--bv-line); }
-.bv-tab.off .bv-tab-name { color: var(--color-zinc-500); }
-.bv-tab-x { width: 20px; height: 20px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0;
-  background: none; border: 0; color: var(--color-zinc-500); cursor: pointer; opacity: 0; }
-.bv-tab:hover .bv-tab-x, .bv-tab.on .bv-tab-x, .bv-tab:focus-within .bv-tab-x { opacity: 1; }
-.bv-tab-x:hover { color: var(--color-zinc-50); background: var(--bv-hover); }
-.bv-tab.loading .brw-fav { animation: bv-blink 1s ease-in-out infinite; }
+.bv-tab { position: relative; flex: 0 1 240px; min-width: 56px; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px;
+  color: var(--cr-text-2); border-radius: 8px 8px 0 0; cursor: default; user-select: none; container-type: inline-size; }
+/* the hairline between two tabs: none beside the shown tab or the one under the pointer */
+.bv-tab:not(.on)::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 1px; background: var(--cr-sep); }
+.bv-tabs > .bv-tab:first-child::before, .bv-tab.on + .bv-tab::before, .bv-tab:not(.on):hover::before, .bv-tab:hover + .bv-tab:not(.on)::before { opacity: 0; }
+.bv-tab:not(.on):hover { background: var(--cr-tab-hover); color: var(--cr-text); }
+.bv-tab.on { z-index: 1; background: var(--cr-toolbar); color: var(--cr-text); }
+/* the shown tab's feet: two inside curves that join it to the toolbar */
+.bv-tab.on::before, .bv-tab.on::after { content: ''; position: absolute; bottom: 0; width: 8px; height: 8px; pointer-events: none; }
+.bv-tab.on::before { left: -8px; background: radial-gradient(circle at 0 0, transparent 7.5px, var(--cr-toolbar) 8px); }
+.bv-tab.on::after { right: -8px; background: radial-gradient(circle at 100% 0, transparent 7.5px, var(--cr-toolbar) 8px); }
+.bv-tab:focus-visible { outline: 2px solid var(--cr-blue); outline-offset: -2px; }
+.bv-tab-name { flex: 1 1 auto; font-size: 12px; line-height: 16px; text-overflow: clip;
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent); }
+.bv-tab-agent { position: absolute; top: 0; left: 10px; right: 10px; height: 2px; border-radius: 0 0 2px 2px; background: var(--cr-blue); }
+.bv-tab-badge { display: inline-flex; color: var(--cr-blue); flex-shrink: 0; }
+.bv-tab-you { display: inline-flex; color: var(--cr-text-2); flex-shrink: 0; }
+/* the favicon: the host's letter on a round tile (browser-parts.tsx Fav), tinted by host, in the frame's own scheme */
+.bv-chrome .bv-tab .brw-fav { border-radius: 50%; font-family: inherit; font-size: 9px; font-weight: 600; background: var(--cr-omni-hover); color: var(--cr-text-2); }
+.bv-chrome .bv-tab .brw-fav.tinted { background: hsl(var(--fav-h) 70% 92%); color: hsl(var(--fav-h) 55% 30%); }
+@media (prefers-color-scheme: dark) { .bv-chrome .bv-tab .brw-fav.tinted { background: hsl(var(--fav-h) 45% 22%); color: hsl(var(--fav-h) 80% 82%); } }
+/* loading: the favicon turns into a spinning ring, as Chrome's throbber */
+.bv-chrome .bv-tab.loading .brw-fav { background: transparent; color: transparent; border: 2px solid var(--cr-blue); border-right-color: transparent; animation: bv-spin .8s linear infinite; }
+@keyframes bv-spin { to { transform: rotate(360deg); } }
 @keyframes bv-blink { 50% { opacity: .35; } }
-.bv-newtab { flex-shrink: 0; width: 30px; height: 30px; margin: 0 0 1px 4px; display: inline-flex; align-items: center; justify-content: center;
-  background: none; border: 0; color: var(--color-zinc-400); cursor: pointer; }
-.bv-newtab:hover:not(:disabled) { color: var(--color-zinc-50); background: var(--bv-hover); }
-.bv-newtab:disabled, .bv-tab-x:disabled { opacity: .35; cursor: not-allowed; }
-.bv-toolbar { height: 44px; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--bv-bar); }
-.bv-nav { width: 32px; height: 32px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0;
-  background: none; border: 0; color: var(--color-zinc-300); cursor: pointer; }
-.bv-nav:hover:not(:disabled) { color: var(--color-zinc-50); background: var(--bv-hover); }
-.bv-nav:disabled { opacity: .3; cursor: not-allowed; }
-.bv-nav:focus-visible, .bv-newtab:focus-visible, .bv-follow:focus-visible { outline: 1px solid var(--bv-accent); outline-offset: -1px; }
-.bv-omni { flex: 1 1 auto; min-width: 120px; height: 32px; margin: 0 6px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
-  background: var(--bv-strip); border: 1px solid transparent; }
-.bv-omni:hover { border-color: var(--bv-line); }
-.bv-omni.focus { background: var(--bv-bar); border-color: var(--bv-accent); box-shadow: 0 0 0 3px color-mix(in oklab, var(--bv-accent) 22%, transparent); }
-.bv-omni-ic { display: inline-flex; color: var(--color-zinc-500); flex-shrink: 0; }
-.bv-omni-input { flex: 1; min-width: 0; height: 100%; padding: 0; background: transparent; border: 0; outline: none; font: inherit; font-size: 13px; color: var(--color-zinc-100); }
-.bv-omni-input::placeholder { color: var(--color-zinc-500); }
-.bv-omni-input:disabled { cursor: not-allowed; }
-.bv-omni { position: relative; }
-.bv-omni.refused { border-color: color-mix(in oklab, var(--color-red-400) 55%, transparent); }
-.bv-omni-err { position: absolute; left: -1px; right: -1px; top: calc(100% + 4px); z-index: 3; display: flex; align-items: flex-start; gap: 8px;
-  padding: 8px 10px; font-size: 12px; line-height: 1.45; color: var(--color-zinc-100); background: var(--color-zinc-950);
-  border: 1px solid color-mix(in oklab, var(--color-red-400) 55%, transparent); box-shadow: 0 14px 40px rgba(0,0,0,.35); }
-.bv-omni-err svg { color: var(--color-red-400); flex-shrink: 0; margin-top: 2px; }
-.bv-follow { height: 30px; flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; padding: 0 9px; font: inherit; font-size: 12px;
-  color: var(--color-zinc-400); background: none; border: 1px solid transparent; cursor: pointer; white-space: nowrap; }
-.bv-follow:hover:not(:disabled) { color: var(--color-zinc-100); background: var(--bv-hover); }
-.bv-follow.on { color: var(--bv-accent); }
-.bv-follow:disabled { opacity: .35; cursor: not-allowed; }
-.bv-control { flex-shrink: 0; display: flex; align-items: center; gap: 8px; margin-left: 4px; padding-left: 10px; border-left: 1px solid var(--bv-line); white-space: nowrap; }
-.bv-control-who { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--color-zinc-400); }
-.bv-control.you .bv-control-who { color: var(--bv-accent); font-weight: 500; }
-.bv-control.other .bv-control-who { color: var(--color-amber-400); font-weight: 500; }
-.bv-control-t { color: var(--color-zinc-500); font-weight: 400; }
+.bv-tab-off { width: 16px; height: 16px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--cr-text-2);
+  border: 1px dashed var(--cr-sep); border-radius: 50%; }
+.bv-tab.off .bv-tab-name { color: var(--cr-text-2); }
+.bv-tab-x { width: 20px; height: 20px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  background: none; border: 0; border-radius: 50%; color: var(--cr-text-2); cursor: default; }
+.bv-tab-x:hover:not(:disabled) { color: var(--cr-text); background: var(--cr-hover); }
+.bv-tab-x:active:not(:disabled) { background: var(--cr-press); }
+/* a narrow tab in the background shows its favicon and title only, as Chrome's do */
+@container (max-width: 84px) { .bv-tab:not(.on) .bv-tab-x { display: none; } }
+.bv-newtab { flex-shrink: 0; align-self: center; width: 28px; height: 28px; margin: 5px 0 0 6px; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; background: none; border: 0; border-radius: 50%; color: var(--cr-icon); cursor: default; }
+.bv-newtab svg { width: 16px; height: 16px; }
+.bv-newtab:hover:not(:disabled) { background: var(--cr-hover); }
+.bv-newtab:active:not(:disabled) { background: var(--cr-press); }
+.bv-newtab:disabled, .bv-tab-x:disabled { opacity: .38; cursor: default; }
+.bv-toolbar { height: 44px; display: flex; align-items: center; gap: 2px; padding: 0 8px 0 6px; background: var(--cr-toolbar); border-bottom: 1px solid var(--cr-line); }
+.bv-nav { width: 34px; height: 34px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  background: none; border: 0; border-radius: 50%; color: var(--cr-icon); cursor: default; }
+.bv-nav svg { width: 18px; height: 18px; }
+.bv-nav:hover:not(:disabled) { background: var(--cr-hover); }
+.bv-nav:active:not(:disabled) { background: var(--cr-press); }
+.bv-nav:disabled { opacity: .38; }
+.bv-chrome :is(.bv-nav, .bv-newtab, .bv-follow, .bv-tab-x):focus-visible { outline: 2px solid var(--cr-blue); outline-offset: 0; }
+/* the address bar: a grey pill; focused, it lifts to the toolbar's colour with a blue ring */
+.bv-omni { position: relative; flex: 1 1 auto; min-width: 120px; height: 34px; margin: 0 6px; display: flex; align-items: center; gap: 10px; padding: 0 16px 0 13px;
+  background: var(--cr-omni); border: 0; border-radius: 17px; transition: background-color .12s; }
+.bv-omni:hover { background: var(--cr-omni-hover); }
+.bv-omni.refused { box-shadow: 0 0 0 1px var(--cr-red); }
+.bv-omni.focus { background: var(--cr-omni-focus); box-shadow: 0 0 0 2px var(--cr-blue); }
+.bv-omni-ic { display: inline-flex; color: var(--cr-icon); flex-shrink: 0; }
+.bv-omni-ic svg { width: 15px; height: 15px; }
+.bv-omni-input { flex: 1; min-width: 0; height: 100%; padding: 0; background: transparent; border: 0; outline: none; font: inherit; font-size: 14px; color: var(--cr-text); }
+.bv-omni-input::placeholder { color: var(--cr-text-2); }
+.bv-omni-input:disabled { cursor: default; color: var(--cr-text-2); }
+.bv-omni-err { position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 3; display: flex; align-items: flex-start; gap: 8px;
+  padding: 10px 14px; font-size: 13px; line-height: 1.45; color: var(--cr-text); background: var(--cr-menu); border-radius: 8px; box-shadow: var(--cr-shadow); }
+.bv-omni-err svg { color: var(--cr-red); flex-shrink: 0; margin-top: 2px; }
+/* the CAPTCHA chip at the bar's right end (BrowserView.tsx CaptchaChip), as Chrome's page chips: a small pill,
+ * grey with a spinner while solving, green once solved, blue (a button that takes control) when it needs you */
+/* a real box (display: contents can take a live region out of the accessibility tree); empty, it gives back the gap */
+.bv-chips { flex-shrink: 0; display: inline-flex; align-items: center; margin-right: -8px; }
+.bv-chips:empty { margin-left: -10px; margin-right: 0; }
+.bv-chip { flex-shrink: 0; height: 24px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 0; border-radius: 12px;
+  font: inherit; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; background: var(--cr-hover); color: var(--cr-text-2);
+  animation: bv-chip-in .18s ease-out; }
+.bv-chip.solved { color: var(--cr-green); background: var(--cr-green-soft); }
+.bv-chip.needs { color: var(--cr-blue-text); background: var(--cr-blue-soft); cursor: default; }
+.bv-chip.needs:hover:not(:disabled) { background: color-mix(in srgb, var(--cr-blue-soft) 86%, var(--cr-blue)); }
+.bv-chip.needs:disabled { opacity: .6; }
+.bv-chip.needs:focus-visible { outline: 2px solid var(--cr-blue); outline-offset: 1px; }
+.bv-chip-spin { width: 12px; height: 12px; flex-shrink: 0; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: bv-spin .8s linear infinite; }
+@keyframes bv-chip-in { from { opacity: 0; transform: scale(.92); } }
+.bv-follow { height: 32px; flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; font: inherit; font-size: 13px;
+  color: var(--cr-icon); background: none; border: 0; border-radius: 16px; cursor: default; white-space: nowrap; }
+.bv-follow:hover:not(:disabled) { color: var(--cr-text); background: var(--cr-hover); }
+.bv-follow.on { color: var(--cr-blue-text); background: var(--cr-blue-soft); }
+.bv-follow.on:hover:not(:disabled) { color: var(--cr-blue-text); background: color-mix(in srgb, var(--cr-blue-soft) 86%, var(--cr-blue)); }
+.bv-follow:disabled { opacity: .38; }
+.bv-control { flex-shrink: 0; display: flex; align-items: center; gap: 8px; margin-left: 2px; padding-left: 4px; white-space: nowrap; }
+.bv-control-who { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--cr-text-2); }
+.bv-control.you .bv-control-who { color: var(--cr-blue-text); font-weight: 500; }
+.bv-control.other .bv-control-who { color: var(--cr-amber); font-weight: 500; }
+.bv-control-t { color: var(--cr-text-2); font-weight: 400; }
+/* its buttons as Chrome's: a filled blue pill for Take control, a tonal one for Release, a plain one for End it */
+.bv-control .ui-btn { height: 32px; padding: 0 16px; border: 0; border-radius: 16px; font-family: inherit; font-size: 13px; font-weight: 500; box-shadow: none; cursor: default; }
+.bv-control .ui-btn[data-variant='accent'] { background: var(--cr-blue); color: var(--cr-on-blue); }
+.bv-control .ui-btn[data-variant='accent']:hover:not(:disabled) { background: color-mix(in srgb, var(--cr-blue) 88%, var(--cr-text)); }
+.bv-control .ui-btn[data-variant='accent']:disabled { background: var(--cr-press); color: var(--cr-text-2); }
+.bv-control .ui-btn[data-variant='secondary'] { background: var(--cr-blue-soft); color: var(--cr-blue-text); }
+.bv-control .ui-btn[data-variant='secondary']:hover:not(:disabled) { background: color-mix(in srgb, var(--cr-blue-soft) 86%, var(--cr-blue)); }
+.bv-control .ui-btn[data-variant='ghost'] { background: none; color: var(--cr-blue-text); }
+.bv-control .ui-btn[data-variant='ghost']:hover:not(:disabled) { background: var(--cr-hover); }
+.bv-control .ui-btn:focus-visible { outline: 2px solid var(--cr-blue); outline-offset: 2px; }
 .bv-chrome.off .bv-tabs { opacity: .55; }
-.bv-note { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 14px; font-size: 12px; color: var(--color-zinc-300);
-  background: var(--bv-bar); border-top: 1px solid var(--bv-line); }
-.bv-note svg { color: var(--bv-accent); flex-shrink: 0; }
+/* a note under the toolbar, as Chrome's info bar */
+.bv-note { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 16px; font-size: 13px; color: var(--cr-text);
+  background: var(--cr-toolbar); border-bottom: 1px solid var(--cr-line); }
+.bv-note svg { color: var(--cr-blue); flex-shrink: 0; }
 
 /* the page: fitted to the stage in whole pixels, so frames never move the layout */
 .bv-stage { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; background: var(--bv-stage); }
@@ -1683,10 +1754,17 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
 @media (max-width: 520px) {
   /* a phone: pause, delete and the screenshot live in the details panel ("Manage") */
   .bv-actions > :nth-child(n+3):not(:nth-last-child(-n+2)) { display: none; }
-  .bv-omni { margin: 0 2px; min-width: 80px; }
+  .bv-omni { margin: 0 4px; min-width: 80px; padding: 0 12px 0 11px; gap: 8px; }
   .bv-nav[aria-label='Forward'], .bv-follow, .bv-control-who, .bv-control .ui-btn svg { display: none; }
-  .bv-control { border-left: 0; padding-left: 0; }
-  .bv-toolbar { padding: 0 4px; gap: 2px; }
+  .bv-control { padding-left: 0; margin-left: 0; }
+  .bv-control .ui-btn { padding: 0 12px; }
+  /* a phone: the CAPTCHA chip is its icon (the button keeps its name) */
+  .bv-chip-t { display: none; }
+  .bv-chip { padding: 0 6px; }
+  .bv-chips { margin-right: -6px; }
+  .bv-chips:empty { margin-left: -8px; margin-right: 0; }
+  .bv-toolbar { padding: 0 6px 0 4px; gap: 0; }
 }
-@media (prefers-reduced-motion: reduce) { .bv, .bv-progress::after, .bv-dot.wait, .bv-tab.loading .brw-fav { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .bv, .bv-progress::after, .bv-dot.wait, .bv-chrome .bv-tab.loading .brw-fav { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .bv-chip, .bv-chip-spin { animation: none; } }
 

@@ -29,8 +29,12 @@ import (
 // every restore identical to the cold-boot topology. A snapshot that never had
 // an fs device is a no-op.
 //
+// The NIC's and guest disks' rate limiters are set to lim: the caller passes
+// vmRateLimitsFor(sandboxID), the host flags with the sandbox's own disk
+// numbers when its org has them (vm_disklimits.go).
+//
 // Atomic via tmp + rename. Idempotent.
-func rewriteSnapConfigForRestore(cfgPath string) error {
+func rewriteSnapConfigForRestore(cfgPath string, lim vmRateLimits) error {
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return fmt.Errorf("read: %w", err)
@@ -48,7 +52,7 @@ func rewriteSnapConfigForRestore(cfgPath string) error {
 		// host_mac back needs CAP_NET_ADMIN, which the dropped CH lacks.
 		stripNetHostMAC(c)
 	}
-	if lim := vmRateLimitsFromEnv(); applyVMRateLimitsToSnapConfig(c, lim) {
+	if applyVMRateLimitsToSnapConfig(c, lim) {
 		log.Printf("[host-agent] restore config %s: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
 			cfgPath, lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
 	}

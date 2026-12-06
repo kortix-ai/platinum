@@ -130,3 +130,23 @@ test('wiring: only a create on the service channel narrows its residential proxy
   expect(src).toMatch(/netPolicy = normalizeNetwork\(raw\) \?\? c\.get\('inheritedNetwork'\) \?\? null;\s*(\/\/[^\n]*\n\s*)*if \(serviceMeta && netPolicy\?\.residential\) netPolicy = browserResidential\(netPolicy\);/);
   expect(src.match(/browserResidential\(/g)).toHaveLength(1);
 });
+
+// browserBillingHeld keeps a starting browser's sandbox out of the usage sampler until the browser
+// is handed out (billingHold.ts): a caller who set it would run a sandbox the sampler never bills.
+test('a caller cannot hold a sandbox out of billing: browserBillingHeld is reserved, and not carried to a fork', () => {
+  expect(stripReservedMetadata({ browserBillingHeld: true, team: 'growth' })).toEqual({ team: 'growth' });
+  expect(stripReservedMetadata({ browserBillingHeld: 'true' })).toEqual({});
+  const src = readFileSync(new URL('./sandboxes.ts', import.meta.url), 'utf8');
+  const uncarried = src.slice(src.indexOf('const UNCARRIED_METADATA = new Set(['), src.indexOf(']);', src.indexOf('const UNCARRIED_METADATA = new Set([')));
+  expect(uncarried).toContain("'browserBillingHeld'");
+});
+
+test('the service channel carries the billing hold only beside its browser_id, and only as true', () => {
+  const of = (sandboxes as Record<string, any>).serviceMetadataOf as (c: unknown) => unknown;
+  const id = 'brw_01KZ00000000000000000000AA';
+  expect(of({ env: { __serviceMetadata: { browser_id: id, browserBillingHeld: true } } })).toEqual({ browser_id: id, browserBillingHeld: true });
+  expect(of({ env: { __serviceMetadata: { browserBillingHeld: true } } })).toBeNull();
+  for (const bad of ['true', 1, false, null]) {
+    expect(of({ env: { __serviceMetadata: { browser_id: id, browserBillingHeld: bad } } })).toEqual({ browser_id: id });
+  }
+});

@@ -189,8 +189,59 @@ export async function removeFile(auth: AuthCtx, id: string, kind: 'downloads' | 
   return typeof a.cancelled === 'number' ? { name, cancelled: a.cancelled as number } : { name, deleted: true as const };
 }
 
-/** The most one upload may be: UPLOAD_FILE_MAX, or less where the host transport takes less in one write. */
-export const uploadFileMax = () => Math.min(UPLOAD_FILE_MAX, maxWriteFilePayloadBytes());
+/** The most one upload may be. A file over one write through the host transport goes up in parts (writeInParts). */
+export const uploadFileMax = () => UPLOAD_FILE_MAX;
+
+/** Where an upload's parts and its joined file wait: root's, beside UPLOAD_DIR (so the move into it is one rename), never listed. */
+const PARTS_DIR = `${FILES_DIR}/parts`;
+/** Parts written at a time. */
+const PART_CONCURRENCY = 3;
+const JOIN_TIMEOUT_MS = 120_000;
+
+/** The byte ranges `size` splits into, each at most `partBytes`. */
+export function partRanges(size: number, partBytes: number): Array<{ start: number; end: number }> {
+  if (!(partBytes > 0)) throw new Error('partBytes must be positive');
+  const out: Array<{ start: number; end: number }> = [];
+  for (let start = 0; start < size; start += partBytes) out.push({ start, end: Math.min(size, start + partBytes) });
+  return out;
+}
+
+/** The guest step that joins `parts` (in order) into `dest`: through a temp file in PARTS_DIR, then renamed over
+ *  `dest`, so a reader sees the old file or the whole new one. Paths are arguments, never spliced into the script.
+ *  The parts and the temp file are removed whatever happens. Answers the step's one JSON line. */
+export function joinPartsCmd(dest: string, joined: string, parts: string[]): string[] {
+  const script = 'dest=$1; tmp=$2; shift 2; '
+    + 'if cat -- "$@" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$dest"; '
+    + 'then rm -f -- "$@"; echo \'{"ok":true}\'; else rc=$?; rm -f -- "$tmp" "$@"; echo "{\\"ok\\":false,\\"code\\":\\"join_failed\\",\\"error\\":\\"exit $rc\\"}"; fi';
+  return ['sh', '-c', script, 'join', dest, joined, ...parts];
+}
+
+/** Write `size` bytes as parts no larger than one transport write, then join them into `dest` in the guest. */
+async function writeInParts(
+  sid: string, dest: string, size: number, partBytes: number,
+  body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal?: AbortSignal,
+): Promise<void> {
+  const tag = ulid().toLowerCase();
+  const ranges = partRanges(size, partBytes);
+  const parts = ranges.map((_, i) => `${PARTS_DIR}/${tag}-${i}`);
+  const joined = `${PARTS_DIR}/${tag}-all`;
+  try {
+    await step(sid, ['sh', '-c', 'mkdir -p -m 0700 -- "$1" && echo \'{"ok":true}\'', 'mkdir', PARTS_DIR]);
+    let next = 0;
+    const worker = async () => {
+      while (next < ranges.length) {
+        const i = next++;
+        const { start, end } = ranges[i]!;
+        await writeFileStream(sid, parts[i]!, await body(start, end), end - start, 0o600, 120_000, signal);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(PART_CONCURRENCY, ranges.length) }, worker));
+  } catch (e) {
+    await execInvm(sid, ['rm', '-f', '--', ...parts], STEP_TIMEOUT_MS).catch(() => {});
+    throw e;
+  }
+  await step(sid, joinPartsCmd(dest, joined, parts), JOIN_TIMEOUT_MS);
+}
 
 /**
  * Write `size` bytes from `body` into the browser as UPLOAD_DIR/<name> (a file of that name is
@@ -199,7 +250,7 @@ export const uploadFileMax = () => Math.min(UPLOAD_FILE_MAX, maxWriteFilePayload
  */
 export async function putUpload(
   auth: AuthCtx, id: string, rawName: string, size: number, sha256: string,
-  body: () => Promise<ReadableStream<Uint8Array>>, signal?: AbortSignal,
+  body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal?: AbortSignal,
 ): Promise<BrowserUpload> {
   const name = fileName(rawName);
   if (!name) throw badName();
@@ -214,7 +265,9 @@ export async function putUpload(
         + 'Delete some first (DELETE /v1/browsers/:id/uploads/:name).');
     }
     const path = `${UPLOAD_DIR}/${name}`;
-    await writeFileStream(sid, path, await body(), size, 0o644, 120_000, signal);
+    const one = maxWriteFilePayloadBytes();
+    if (size <= one) await writeFileStream(sid, path, await body(0, size), size, 0o644, 120_000, signal);
+    else await writeInParts(sid, path, size, one, body, signal);
     return { name, path, size, sha256, mime: mimeOf(name), created_at: new Date().toISOString() };
   });
 }

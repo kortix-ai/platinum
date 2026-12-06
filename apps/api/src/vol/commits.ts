@@ -65,11 +65,31 @@ export function intentLeaseMs(): number {
  */
 export async function beginIntent(args: {
   volumeId: string; orgId: string; hostId: string; mountId?: string | null; commitId: string; baseCommitId?: string | null;
+  /**
+   * The base's image sha as the caller read it (a files API write, an upload
+   * plan): a base that has another image now is refused with 409
+   * base_changed, and no intent opens.
+   */
+  baseImageSha?: string | null;
   /** Bytes reserved against the stored-bytes budget while the intent is open (file writes and upload plans). */
   pendingBytes?: number;
   /** Lease length; default intentLeaseMs(). An upload plan's lapses with the plan on its gateway. */
   leaseMs?: number;
 }, ex: Tx = db): Promise<{ intentId: string; leaseExpiresAt: Date }> {
+  // The base row FOR SHARE, in the transaction that opens the intent: a
+  // redaction's final transaction (vol/redact.ts) locks it FOR UPDATE before
+  // it reads the blockers, so this intent is either seen there or opened
+  // after the redaction committed, on the image this read returns. The
+  // intent takes no volume row lock (its row has no foreign key).
+  if (args.baseCommitId && ex === db) return db.transaction((tx: Tx) => beginIntent(args, tx));
+  if (args.baseCommitId) {
+    const [b] = await ex.select({ id: volumeCommits.id, imageSha: volumeCommits.imageSha }).from(volumeCommits)
+      .where(eq(volumeCommits.id, args.baseCommitId)).limit(1).for('share');
+    if (args.baseImageSha && b && b.imageSha !== args.baseImageSha) {
+      throw new VolConflict(409, 'base_changed', `base commit ${b.id} got a new image since it was read (a redaction scrubbed it); retry`,
+        { commit_id: b.id, retryable: true, retry_after: 1 });
+    }
+  }
   const leaseExpiresAt = new Date(Date.now() + (args.leaseMs ?? intentLeaseMs()));
   const [existing] = await ex.select().from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.commitId, args.commitId), eq(volumeCommitIntents.volumeId, args.volumeId))).limit(1);
@@ -126,6 +146,17 @@ export async function beginIntentGuarded(args: {
   return null;
 }
 
+/**
+ * True while a merge is queued or running on the volume: submitCommit's
+ * requireHead refuses every commit then (busy), so a write bound to a base
+ * cannot land until the merge has moved the head.
+ */
+export async function mergePending(volumeId: string, ex: Tx = db): Promise<boolean> {
+  const [busy] = await ex.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
+    .where(and(eq(volumeMergeJobs.volumeId, volumeId), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1);
+  return !!busy;
+}
+
 export async function finishIntent(intentId: string, state: 'done' | 'released', ex: Tx = db): Promise<void> {
   await finishIntentQuery(ex, intentId, state);
 }
@@ -157,6 +188,14 @@ type SubmitArgs = {
    * base, so only a commit straight onto that base keeps the check true.
    */
   requireHead?: boolean;
+  /**
+   * The base's image sha as the writer read it (the files API). A redaction
+   * (vol/redact.ts) may give the base a scrubbed image after the read; a
+   * commit built on the old one carries its residue and is refused with 409
+   * base_changed. A mount needs none: its base is held by the mount row,
+   * which blocks a redaction.
+   */
+  baseImageSha?: string | null;
   mountId?: string | null;
   sandboxId?: string | null;
   subPath?: string;
@@ -930,6 +969,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
 
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
       throw new VolConflict(409, 'conflict', `base commit ${args.baseCommitId} is not a commit of this volume`);
+    }
+    if (args.baseImageSha && base && base.imageSha !== args.baseImageSha) {
+      throw new VolConflict(409, 'base_changed', `base commit ${base.id} got a new image while this write was built (a redaction scrubbed it); retry`, { retryable: true, retry_after: 1 });
     }
     // What the writing mount is known to have been given.
     // A sole writer (root disk, exclusive mount) was fenced above to commit

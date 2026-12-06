@@ -52,18 +52,23 @@ export function isSharedfs(v: { fsType?: string | null } | null | undefined): bo
  * The type a create asks for, from the request alone: the same request makes
  * the same type whatever the fleet is doing. Absent: sharedfs, the default
  * for every new volume (product decision, 2026-11-18); block is the explicit
- * opt-in. A request that names sync_mode, a block-only field, without a type
- * is block, as it always was. Whether a host serves shared volumes now is the
- * caller's check (createFsType): an explicit sharedfs create where none does
- * is refused, never turned into block; an untyped one is block there.
+ * opt-in. A request that names sync_mode or retention, block-only fields,
+ * without a type is block, as it always was for sync_mode. Whether a host
+ * serves shared volumes now is the caller's check (createFsType): an explicit
+ * sharedfs create where none does is refused, never turned into block; an
+ * untyped one is block there.
  */
 export function parseFsType(body: Record<string, unknown> | null | undefined): FsType | { problem: string } {
   const v = body?.type;
   const syncMode = body?.sync_mode !== undefined && body?.sync_mode !== null && body?.sync_mode !== '';
-  if (v === undefined || v === null || v === '') return syncMode ? 'block' : 'sharedfs';
+  const retention = body?.retention !== undefined && body?.retention !== null;
+  if (v === undefined || v === null || v === '') return syncMode || retention ? 'block' : 'sharedfs';
   if (v === 'sharedfs' || v === 'block') {
     if (v === 'sharedfs' && syncMode) {
       return { problem: 'sync_mode applies to block volumes only; a sharedfs volume is always shared live' };
+    }
+    if (v === 'sharedfs' && retention) {
+      return { problem: 'retention applies to block volumes only: a shared volume keeps its history on the default policy' };
     }
     return v;
   }

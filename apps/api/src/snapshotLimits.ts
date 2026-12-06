@@ -84,8 +84,10 @@ export async function countUserSnapshots(tx: Executor, sandboxId: string, orgId:
       + (SELECT count(*) FROM host_commands
           WHERE sandbox_id = ${sandboxId} AND op = 'sandbox.snapshot'
             AND status IN ('pending', 'in_progress') AND payload->>'snapshotKind' = 'user') AS sandbox_used,
+      -- A durable snapshot outlives its sandbox (snapshotsDurable.ts) and still
+      -- holds disk and a bill, so it counts until it is deleted itself.
       (SELECT count(*) FROM snapshots s JOIN sandboxes sb ON sb.id = s.sandbox_id
-          WHERE sb.org_id = ${orgId} AND sb.deleted_at IS NULL AND s.kind = 'user') AS org_used`) as any;
+          WHERE sb.org_id = ${orgId} AND (sb.deleted_at IS NULL OR s.durable) AND s.kind = 'user') AS org_used`) as any;
   const r = (Array.isArray(rows) ? rows[0] : rows?.rows?.[0]) ?? {};
   return { sandbox: Number(r.sandbox_used ?? 0), org: Number(r.org_used ?? 0) };
 }
