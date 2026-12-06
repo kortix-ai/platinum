@@ -130,6 +130,14 @@ type HelloOK struct {
 	// Store: the id of the store metad serves (its marker row); "" from a
 	// metad that predates it.
 	Store string `json:"store,omitempty"`
+	// ChunkWait: lease batches may carry ReqL.Needs (metad commits one only
+	// once the chunks it names are stored). Absent: a batch is sent only
+	// after its chunks' PUTs were answered.
+	ChunkWait bool `json:"cw,omitempty"`
+	// LockDeleg: a lease holder may serve the locks of a file it alone
+	// locks (ReqL.LockDeleg, client2 dlocks.go): another client's lock or
+	// lock test on that file recalls the lease first.
+	LockDeleg bool `json:"ld,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when

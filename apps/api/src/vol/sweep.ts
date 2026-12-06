@@ -1701,7 +1701,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             try {
               const blocks = await readMap(seg, v);
               if (!blocks) {
-                if (!v.deleted) throw new SweepAbort(`maps/${seg} is referenced but missing`);
+                // Named first: an alert shortens the reason, and without the
+                // volume and root finding them meant reading every image.json.
+                if (!v.deleted) throw new SweepAbort(`volume ${v.id} root ${r.commitId ?? r.imageKey}: maps/${seg} is referenced but missing`);
                 missing.n++;
                 return;
               }

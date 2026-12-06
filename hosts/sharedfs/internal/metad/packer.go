@@ -32,7 +32,11 @@ import (
 // the batch's unfinished chunks back after a backoff (uploadFailed).
 
 const (
-	packWorkers = 8
+	// packWorkers: batches stored at once. With -durability s3 a batch is
+	// what arrived within batchFillAck (a few chunks), and a client's ack
+	// waits for its batch's PUTs: 8 workers held a 128-wide client to 8
+	// batches per S3 round trip (585 MB/s at 100 ms PUTs; 32: 860)
+	packWorkers = 32
 	// maxReusePacks: a chunk reuses stored pieces from at most this many
 	// packs (beyond, it is stored whole again in the new one). Each is one
 	// more GET, in parallel, on a cold read; five versions of a file each 1%
@@ -44,7 +48,13 @@ const (
 	// batch fills for at most this long: the most batching adds to a
 	// durable write's ack (beside the PUTs it then waits for)
 	batchFillAck = time.Millisecond
-	recipePutPar = 16
+	// batchArrivePoll: how often a lone chunk's batch (-durability s3)
+	// looks again whether a PUT is still on its way (one that fails never
+	// reaches the queue to wake it). Not a precise sleep: a timer this
+	// short fires on the runtime's next poll, often ~1 ms later, which
+	// is why a lone chunk with nothing arriving does not wait for one.
+	batchArrivePoll = 50 * time.Microsecond
+	recipePutPar    = 16
 )
 
 var cdc = volfmt.NewChunker(volfmt.FileCDC)
@@ -55,8 +65,12 @@ type upChunk struct {
 	raw  []byte
 	bare bool   // raw is known not to compress (freshChunk)
 	mid  []byte // sha256 state after raw (freshChunk; nil: unknown)
-	done bool
-	err  error
+	// base, lo, hi: a delta PUT's base and the extent of its ranges
+	// (freshChunk): the pieces outside it are base's (reuseCuts)
+	base   string
+	lo, hi int
+	done   bool
+	err    error
 	// pieces: offset, length and sha of each FastCDC piece
 	cuts  []int
 	shas  []volfmt.SHA
@@ -90,20 +104,32 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 		batch := []string{first}
 		bytes := s.storedSize(first)
 		wait := batchFill
-		if s.durability == "s3" {
+		ack := s.durability == "s3"
+		if ack {
 			// a client's ack waits on this batch: fill it only as long as
 			// a pack's worth keeps arriving (a writer streams 64 PUTs at
-			// once), at most batchFillAck
+			// once), at most batchFillAck. A lone chunk with no other PUT
+			// on its way (an fsync of a small write) goes at once: the
+			// window would only add to that fsync, and group nothing.
 			wait = batchFillAck
 		}
 		fill := time.NewTimer(wait)
 	collect:
 		for len(batch) < batchChunks && bytes < batchBytes {
+			var recheck <-chan time.Time
+			if ack && len(batch) == 1 {
+				if len(s.upq) == 0 && s.arriving.Load() == 0 {
+					break collect
+				}
+				recheck = time.After(batchArrivePoll)
+			}
 			select {
 			case sha := <-s.upq:
 				batch = append(batch, sha)
 				bytes += s.storedSize(sha)
+			case <-recheck:
 			case <-fill.C:
+				s.fillWaits.Add(1)
 				break collect
 			case <-quit:
 				fill.Stop()
@@ -117,6 +143,15 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 			return
 		}
 	}
+}
+
+// storing: a put is storing sha's local copy now (a retried upload of an
+// overlapped PUT, store.go putOverlapped, may run before the copy is
+// there: it is not "gone", it is not there yet).
+func (s *ChunkStore) storing(sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.publishing[sha] != nil
 }
 
 // storedSize: a queued chunk's local size (its stored form; 0 if unknown).
@@ -136,6 +171,7 @@ func (s *ChunkStore) uploadBatch(shas []string) {
 		if fc := s.takeFresh(sha); fc != nil {
 			// what its PUT kept: no read back, no decode (fresh.go)
 			c.raw, c.bare, c.mid = fc.raw, fc.bare, fc.state
+			c.base, c.lo, c.hi = fc.base, fc.lo, fc.hi
 			cs = append(cs, c)
 			continue
 		}
@@ -152,7 +188,7 @@ func (s *ChunkStore) uploadBatch(shas []string) {
 		}
 		if err != nil {
 			c.err = fmt.Errorf("local copy: %w", err)
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) && !s.storing(sha) {
 				// gone locally (dropped by hand): nothing to upload
 				c.err, c.done = nil, true
 			}
@@ -219,6 +255,13 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		go func(c *upChunk) {
 			defer cw.Done()
 			defer func() { <-csem }()
+			if c.base != "" {
+				if b := s.baseCuts(c.base); b != nil {
+					c.cuts, c.shas = reuseCuts(c.raw, b, c.lo, c.hi)
+					s.cutReuse.Add(1)
+					return
+				}
+			}
 			off := 0
 			for _, n := range cdc.Split(c.raw) {
 				c.cuts = append(c.cuts, n)
@@ -228,6 +271,9 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		}(c)
 	}
 	cw.Wait()
+	for _, c := range todo {
+		s.noteCuts(c.sha, c.cuts, c.shas, len(c.raw)) // the base of a later delta
+	}
 	var all []volfmt.SHA
 	for _, c := range todo {
 		if !c.fresh { // a chunk stored whole again reuses nothing
@@ -370,7 +416,8 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 	for _, p := range packs {
 		newPack[p.sha] = p
 	}
-	sem := make(chan struct{}, recipePutPar)
+	// every recipe of the batch at once (s3PutSlots bounds the process):
+	// 16 at a time made a batch of n chunks n/16 S3 round trips
 	stored := make([]bool, len(todo))
 	var needs [][]*built
 	for i, c := range todo {
@@ -388,10 +435,8 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		}
 		needs = append(needs, mine)
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(i int, c *upChunk, raw []byte) {
 			defer wg.Done()
-			defer func() { <-sem }()
 			if err := s.recipePut(c.h, raw); err != nil {
 				c.err = fmt.Errorf("recipe put: %w", err)
 				return
@@ -513,7 +558,9 @@ func (s *ChunkStore) putRetry(key string, body net.Buffers, bodySha string, crea
 		hedge = &s3HedgeAck
 	}
 	for i := 0; ; i++ {
+		s3PutSlot <- struct{}{}
 		_, err := s.s3.putObjectH(key, body, bodySha, createOnly, hedge)
+		<-s3PutSlot
 		if err == nil {
 			return nil
 		}
@@ -577,6 +624,15 @@ func (s *ChunkStore) uploadFailed(sha string, err error) {
 // waitStored blocks until sha's upload succeeds, an attempt fails, or the
 // deadline passes (-durability s3).
 func (s *ChunkStore) waitStored(sha string, deadline time.Time) error {
+	return s.waitStoredQ(sha, deadline, nil)
+}
+
+// waitStoredQ: waitStored; queued (nil: none) is called once sha is in the
+// upload queue or stored (it may be called again: it must be idempotent).
+func (s *ChunkStore) waitStoredQ(sha string, deadline time.Time, queued func()) error {
+	if queued != nil {
+		defer queued()
+	}
 	for {
 		ch := make(chan error, 1)
 		s.mu.Lock()
@@ -587,6 +643,9 @@ func (s *ChunkStore) waitStored(sha string, deadline time.Time) error {
 		s.waiters[sha] = append(s.waiters[sha], ch)
 		s.mu.Unlock()
 		s.enqueue(sha)
+		if queued != nil {
+			queued()
+		}
 		t := time.NewTimer(time.Until(deadline))
 		select {
 		case err := <-ch:

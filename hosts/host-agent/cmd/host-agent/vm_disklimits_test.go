@@ -536,3 +536,29 @@ func TestForgottenOverrideIsNeverWrittenBack(t *testing.T) {
 		t.Errorf("the store must be written only by noteSandboxDiskLimits (%d mentions)", n)
 	}
 }
+
+// PT_VM_DISK_BURST_S deepens the buckets of the disk rates in force: an org
+// rate keeps the host's burst, and an org rate on a host with no disk rate of
+// its own gets it too.
+func TestOrgDiskLimitsKeepTheHostsBurst(t *testing.T) {
+	setProdRateEnv(t)
+	t.Setenv(envVMDiskBurstS, "10")
+	noteFor(t, "sandbox.create", "sbx_burst", `{"sandboxId":"sbx_burst","diskLimits":{"mbps":2000,"iops":50000}}`)
+	if got := vmRateLimitsFor("sbx_burst"); got.DiskBurstS != 10 {
+		t.Errorf("org rate over a host rate: burst %d, want 10", got.DiskBurstS)
+	}
+
+	setVMRateEnv(t, "500", "", "")
+	t.Setenv(envVMDiskBurstS, "10")
+	if got := vmRateLimitsFromEnv(); got.DiskBurstS != 0 {
+		t.Errorf("no disk rate on the host: burst %d, want 0", got.DiskBurstS)
+	}
+	got := vmRateLimitsFor("sbx_burst")
+	if got.DiskBurstS != 10 {
+		t.Fatalf("org rate on a host without one: burst %d, want 10", got.DiskBurstS)
+	}
+	d := withDiskRateLimits([]string{rlRoot}, got)[0]
+	if want := rlRoot + ",bw_size=20000000000,bw_refill_time=10000,ops_size=500000,ops_refill_time=10000"; d != want {
+		t.Errorf("disk = %q, want %q", d, want)
+	}
+}

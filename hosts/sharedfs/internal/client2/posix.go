@@ -449,6 +449,16 @@ func xattrOut(v []byte, dest []byte) (uint32, syscall.Errno) {
 }
 
 func (n *node) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, syscall.Errno) {
+	if attr == SubleaseXattr {
+		v, errno := n.c.sublease(n.ino)
+		if errno != 0 {
+			return 0, errno
+		}
+		return xattrOut(v, dest)
+	}
+	if arg, ok := strings.CutPrefix(attr, SubleaseWaitXattr+"."); ok {
+		return xattrOut(n.c.subWait(ctx, arg), dest)
+	}
 	n.c.revalOther(ctx, "getxattr", n.ino)
 	defer track("getxattr").done()
 	if errno := n.c.may(ctx, n, mayRead); errno != 0 {
@@ -501,6 +511,9 @@ func (n *node) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errn
 }
 
 func (n *node) Setxattr(ctx context.Context, attr string, data []byte, flags uint32) syscall.Errno {
+	if attr == SubleaseXattr {
+		return n.c.subleaseRelease(n.ino, data)
+	}
 	n.c.revalOther(ctx, "setxattr", n.ino)
 	defer track("setxattr").done()
 	if errno := n.c.may(ctx, n, mayWrite); errno != 0 {
