@@ -1236,6 +1236,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/redactions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVRedactionsId"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/source/runs": {
         parameters: {
             query?: never;
@@ -1950,6 +1966,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1VolumesVHeartbeat"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/redactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVRedactions"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3606,6 +3638,8 @@ export interface components {
             file_count?: number;
             overwritten_count?: number;
             tags?: string[];
+            /** @description When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise. */
+            redacted_at?: string | null;
             stats?: {
                 [key: string]: unknown;
             };
@@ -3613,6 +3647,70 @@ export interface components {
             overwritten?: components["schemas"]["PathReport"][];
             /** @description Only on GET …/commits/{ref}. */
             skipped?: components["schemas"]["PathReport"][];
+        };
+        /** @description One redaction of a block volume's versions. Never holds file content: removed_paths are the paths each redacted version added or changed. */
+        VolumeRedaction: {
+            id: string;
+            volume_id: string;
+            /**
+             * @description running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.
+             * @enum {string}
+             */
+            state: "running" | "cleaning" | "done" | "failed";
+            dry_run: boolean;
+            commits: string[];
+            reason: string;
+            requested_by?: {
+                api_key_id?: string | null;
+                user_id?: string | null;
+            };
+            created_at: string;
+            finished_at?: string | null;
+            removed_paths?: {
+                commit_id?: string;
+                paths?: string[];
+            }[];
+            plan: {
+                versions?: {
+                    commit_id?: string;
+                    /** @description The version its content is measured against. */
+                    base_id?: string | null;
+                    sub_path?: string;
+                }[];
+                /** @description Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed. */
+                holders?: {
+                    commit_id?: string;
+                    live?: {
+                        path?: string | null;
+                        /** @enum {string} */
+                        owner?: "file" | "journal" | "metadata";
+                        units?: number;
+                    }[];
+                    residue_units?: number;
+                    journal_units?: number;
+                }[];
+                /** @description The holders that get a new image with the units zeroed; every file reads as before. */
+                scrub?: string[];
+                /** @description 4 KiB units of redacted content. */
+                units?: number | null;
+                journal_units?: number | null;
+                forks?: {
+                    volume_id?: string;
+                    name?: string;
+                    commit_id?: string;
+                }[];
+                /** @description mounts, replicas, uploads, merges, unflushed, sub_path_versions. */
+                blockers?: {
+                    [key: string]: unknown;
+                } | null;
+                /** @description The refusal the redaction would get (dry run) or got. */
+                refusal?: {
+                    [key: string]: unknown;
+                } | null;
+            };
+            error?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** @description The outcome of one commit. `merged`: someone committed first and the changed paths were laid over the new head (per-file last write wins); `overwritten` lists newer paths this commit replaced, `skipped` the deletes that lost. */
         CommitResult: {
@@ -8986,6 +9084,45 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVRedactionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1VolumesVSourceRuns: {
         parameters: {
             query?: never;
@@ -11081,6 +11218,123 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1VolumesVRedactions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Commit ids of the volume. Never the head. */
+                    commits: string[];
+                    /** @description Why; kept on the record and the audit entry. */
+                    reason: string;
+                    /**
+                     * @description Required (true) unless dry_run.
+                     * @enum {boolean}
+                     */
+                    confirm_data_loss?: true;
+                    /** @description Compute the plan (the versions, the holders to scrub, blockers and forks) and change nothing. */
+                    dry_run?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

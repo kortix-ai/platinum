@@ -46,7 +46,7 @@ var drainSkipOps = map[string]bool{
 	"template.patch": true, "template.materialize": true,
 	"volume.gateway.mkrootfs": true, "volume.gateway.subimage": true,
 	"volume.gateway.merge": true, "volume.gateway.mkempty": true, "volume.prewarm": true,
-	"volume.gateway.convert": true,
+	"volume.gateway.convert": true, "volume.gateway.redact": true,
 }
 
 // drainWaitCount is how many in-flight commands shutdown waits for.

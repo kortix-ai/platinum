@@ -634,3 +634,33 @@ describe('volume retention', () => {
     ]);
   });
 });
+
+describe('volume redaction', () => {
+  test('redact sends the commits, reason and only the flags given; redaction reads one back; a refusal is a typed error with its body', async () => {
+    const seen: Array<{ method: string; path: string; body: any }> = [];
+    const REC = { id: 'vrd_1', volume_id: VOL.id, state: 'done', dry_run: false, commits: ['vc_2'], reason: 'r', removed_paths: [{ commit_id: 'vc_2', paths: ['secret.env'] }] };
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const path = new URL(String(url)).pathname;
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      seen.push({ method: init?.method ?? 'GET', path, body });
+      if (path === '/v1/volumes/data') return json(200, VOL);
+      if (body?.commits?.[0] === 'vc_live') return json(409, { code: 'content_still_live', error: 'kept', holders: [{ commit_id: 'vc_3', paths: ['secret.env'] }] });
+      return json(200, { ...REC, dry_run: !!body?.dry_run });
+    }) as typeof fetch });
+    const vol = await pt.volumes.get('data');
+    expect((await vol.redact(['vc_2'], { reason: 'r', dryRun: true })).dry_run).toBe(true);
+    const done = await vol.redact(['vc_2'], { reason: 'r', confirmDataLoss: true });
+    expect(done.removed_paths).toEqual([{ commit_id: 'vc_2', paths: ['secret.env'] }]);
+    expect((await vol.redaction('vrd_1')).id).toBe('vrd_1');
+    const e: ConflictError = await vol.redact(['vc_live'], { reason: 'r', confirmDataLoss: true }).catch((x) => x);
+    expect(e).toBeInstanceOf(ConflictError);
+    expect(e.code).toBe('content_still_live');
+    expect((e.body as any).holders).toEqual([{ commit_id: 'vc_3', paths: ['secret.env'] }]);
+    expect(seen.slice(1)).toEqual([
+      { method: 'POST', path: `/v1/volumes/${VOL.id}/redactions`, body: { commits: ['vc_2'], reason: 'r', dry_run: true } },
+      { method: 'POST', path: `/v1/volumes/${VOL.id}/redactions`, body: { commits: ['vc_2'], reason: 'r', confirm_data_loss: true } },
+      { method: 'GET', path: `/v1/volumes/${VOL.id}/redactions/vrd_1`, body: undefined },
+      { method: 'POST', path: `/v1/volumes/${VOL.id}/redactions`, body: { commits: ['vc_live'], reason: 'r', confirm_data_loss: true } },
+    ]);
+  });
+});

@@ -923,14 +923,17 @@ async function reapPurgedCommits(cutoff: ReturnType<typeof sql>): Promise<number
   const sdb = sweepDb();
   const kept = sql`NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id)
           AND NOT EXISTS (SELECT 1 FROM volume_tags t WHERE t.commit_id = c.id)`;
+  // A redacted version (vol/redact.ts) is purged and stays while its volume
+  // lives: its row is the tombstone the history lists, and the redaction
+  // deletes its files.
   const s3 = volS3();
   if (!s3) {
     const [r] = await sdb.execute(sql`WITH d AS (DELETE FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
-          WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} LIMIT 5000) AND ${kept} RETURNING 1) SELECT count(*)::int AS n FROM d`) as any[];
+          WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} AND (redacted_at IS NULL OR EXISTS (SELECT 1 FROM volumes v WHERE v.id = volume_id AND v.deleted_at IS NOT NULL)) LIMIT 5000) AND ${kept} RETURNING 1) SELECT count(*)::int AS n FROM d`) as any[];
     return Number(r?.n ?? 0);
   }
   const rows = await sdb.execute(sql`SELECT c.id, c.org_id, c.volume_id FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
-        WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} LIMIT 5000) AND ${kept}`) as Array<{ id: string; org_id: string; volume_id: string }>;
+        WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} AND (redacted_at IS NULL OR EXISTS (SELECT 1 FROM volumes v WHERE v.id = volume_id AND v.deleted_at IS NOT NULL)) LIMIT 5000) AND ${kept}`) as Array<{ id: string; org_id: string; volume_id: string }>;
   const gone: string[] = [];
   await eachLimit(rows, 16, async (r) => {
     const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.id);
@@ -945,7 +948,8 @@ async function reapPurgedCommits(cutoff: ReturnType<typeof sql>): Promise<number
   for (let i = 0; i < gone.length; i += 1000) {
     const ids = gone.slice(i, i + 1000);
     const [r] = await sdb.execute(sql`WITH d AS (DELETE FROM volume_commits c
-        WHERE c.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) AND c.purged_at IS NOT NULL AND ${kept} RETURNING 1)
+        WHERE c.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) AND c.purged_at IS NOT NULL
+          AND (c.redacted_at IS NULL OR EXISTS (SELECT 1 FROM volumes v WHERE v.id = c.volume_id AND v.deleted_at IS NOT NULL)) AND ${kept} RETURNING 1)
       SELECT count(*)::int AS n FROM d`) as any[];
     n += Number(r?.n ?? 0);
   }
@@ -1070,11 +1074,14 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
           // As before the claim: a failed delete leaves the commit unpurged
           // and as expired as the read found it (an expired_at the claim
           // wrote, from the same now() as purged_at, is taken back too), for
-          // the next pass to try again.
+          // the next pass to try again. Never a redacted one: a redaction
+          // that tombstoned it since the claim kept the claim's purged_at
+          // (vol/redact.ts COALESCE), and a tombstone is never revived; its
+          // files go with the redaction's cleanup or the reaper.
           if (purgeFaults?.takeBack) await purgeFaults.takeBack(r.id);
           await sdb.execute(sql`UPDATE volume_commits
             SET purged_at = NULL, expired_at = CASE WHEN expired_at = purged_at THEN NULL ELSE expired_at END
-            WHERE id = ${r.id} AND purged_at = ${claimed.at}::timestamptz`);
+            WHERE id = ${r.id} AND purged_at = ${claimed.at}::timestamptz AND redacted_at IS NULL`);
           throw e;
         }
         n++;
@@ -2299,6 +2306,8 @@ async function reapAll(): Promise<void> {
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
   await step('merge-fifo', reapMergeJobs);
+  // Redactions whose command ended without the hook, and the bucket work of applied ones (vol/redact.ts).
+  await step('redactions', async () => { await (await import('./redact')).resumeRedactions(); });
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-drain', drainDriveLog);
   await step('drive-log-compact', reapDriveLog);
@@ -2433,7 +2442,7 @@ async function reapDeadGatewayCommands(): Promise<void> {
            error_message = 'gateway host lost before the command finished; requeued on another gateway'
       FROM hosts h
      WHERE h.id = c.host_id
-       AND c.op IN ('volume.gateway.merge', 'volume.gateway.subimage', 'volume.gateway.mkempty', 'volume.gateway.convert', 'volume.flush_l2')
+       AND c.op IN ('volume.gateway.merge', 'volume.gateway.subimage', 'volume.gateway.mkempty', 'volume.gateway.convert', 'volume.gateway.redact', 'volume.flush_l2')
        AND c.status IN ('pending', 'in_progress')
        AND c.created_at < now() - interval '30 seconds'
        AND (h.state = 'lost' OR h.vol_v < 1 OR h.last_heartbeat IS NULL OR h.last_heartbeat < now() - interval '60 seconds')
@@ -2443,7 +2452,8 @@ async function reapDeadGatewayCommands(): Promise<void> {
     console.warn(`[vol] ${c.op} ${c.id} was on a dead gateway host; failed and requeued`);
     if (c.op === 'volume.gateway.merge') await onMergeCommandFailed(c.id, 'gateway host lost before the merge finished');
     // A flush_l2 needs nothing: the fast-ack reconciler sends another.
-    else if (c.op !== 'volume.flush_l2' && c.op !== 'volume.gateway.convert' && c.volume_id) notifyVol(subimageKey(c.volume_id));
+    // A redaction's record is finished by the next redactions step (resumeRedactions).
+    else if (c.op !== 'volume.flush_l2' && c.op !== 'volume.gateway.convert' && c.op !== 'volume.gateway.redact' && c.volume_id) notifyVol(subimageKey(c.volume_id));
   }
 }
 
