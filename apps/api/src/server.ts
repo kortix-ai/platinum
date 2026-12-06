@@ -7,6 +7,7 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats, proxyWebSocketStats } from './proxyAdmission';
 import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
+import { drainRequestsAndStreams } from './streamHolds';
 import { bindServerRequest, responseStreamDiagnostics, setServerRequestTimeout, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
@@ -3134,7 +3135,7 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_proxy_websockets_busiest_client Open preview WebSockets of the busiest client address (no address label, by design).`,
     `# TYPE platinum_cp_proxy_websockets_busiest_client gauge`,
     `platinum_cp_proxy_websockets_busiest_client ${proxyWebSockets.busiestClient}`,
-    `# HELP platinum_cp_sandbox_holds Long-held guest calls open now (process waits, process streams, file watches, terminals); see sandboxHolds.ts.`,
+    `# HELP platinum_cp_sandbox_holds Long-held guest calls open now (process waits, process streams, file watches, terminals, streamed execs); see sandboxHolds.ts.`,
     `# TYPE platinum_cp_sandbox_holds gauge`,
     ...SANDBOX_HOLD_KINDS.map((k) => `platinum_cp_sandbox_holds{kind="${k}"} ${holds.active[k]}`),
     `# HELP platinum_cp_sandbox_holds_busiest_sandbox Long-held calls open on the busiest sandbox (no sandbox label, by design).`,
@@ -4508,11 +4509,13 @@ async function gracefulShutdown(signal: string) {
   for (const ws of liveWS) { try { ws.close(1012, 'server restarting'); } catch {} }
   // (the listener was already closed at the top of this function — ordering note there)
   const deadline = drainDeadline;
-  while (Date.now() < deadline && inFlight > 0) {
-    await Bun.sleep(100);
-  }
-  if (inFlight > 0) {
-    console.warn(`[control-plane] drain timed out with inFlight=${inFlight} — forcing exit`);
+  // A streamed response (a long /exec) is no longer in flight once its handler
+  // returned the 200, yet its body is still open: the drain waits for those
+  // too, and asks them to finish with a typed answer just before the deadline
+  // (streamHolds.ts), instead of exiting under them.
+  const left = await drainRequestsAndStreams(deadline, () => inFlight);
+  if (left.inFlight > 0 || left.streams > 0) {
+    console.warn(`[control-plane] drain timed out with inFlight=${left.inFlight} streams=${left.streams} — forcing exit`);
   } else {
     console.log(`[control-plane] drain complete`);
   }

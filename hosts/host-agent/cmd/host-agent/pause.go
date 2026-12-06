@@ -2407,7 +2407,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	// rewriteSnapConfigForRestore for the CH --restore stall it causes) and
 	// clear mergeable so legacy v51 stop-snaps restore.
 	timing.begin("snapshot_config")
-	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json")); err != nil {
+	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json"), vmRateLimitsFor(sandboxID)); err != nil {
 		log.Printf("[host-agent] resume %s: rewrite snap config: %v", sandboxID, err)
 	}
 	step("config-ready")

@@ -11,7 +11,7 @@ const TEMPLATE_INTERNAL_FIELDS = [
   'chunkSize', 'chunkCount',
 ] as const;
 
-const SNAPSHOT_INTERNAL_FIELDS = ['manifestKey', 'manifestSignature'] as const;
+const SNAPSHOT_INTERNAL_FIELDS = ['manifestKey', 'manifestSignature', 'hostId'] as const;
 
 function omit<T extends Record<string, unknown>>(row: T, keys: readonly string[]): T {
   const out: Record<string, unknown> = { ...row };
