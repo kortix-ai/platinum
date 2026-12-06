@@ -1,0 +1,73 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-mount-wait",
+  "pr": 4131,
+  "commit": "40f6c62406f53502e5d10551dc19be5ee633d240",
+  "claim": "An attach that starts a shared volume's client sees its mount as it lands: 51 ms -> 7 ms p50 on the rig; handover a->b 114 ms -> 17 ms.",
+  "metrics": [
+    {
+      "name": "client mount to seen by the wait, cold mounts against the rig metad",
+      "unit": "ms",
+      "before": 51.1,
+      "after": 7.1,
+      "n": 15,
+      "where": "bench",
+      "source": "mwbench on jang (both detectors on the same mounts; true mount p50 7.5 ms): ssh jang 'flock -w 1800 /tmp/sfsperf.lock timeout 900 sudo /tmp/mounttime-mwbench 127.0.0.1:7700 127.0.0.1:7701 /srv/sfsperf/mounttime /srv/sfsperf/bin/pt-sharedfs'"
+    },
+    {
+      "name": "sharedfsReady from client start, in-memory metad, fastest of 5",
+      "unit": "ms",
+      "before": 50.8,
+      "after": 3.0,
+      "n": 5,
+      "where": "bench",
+      "source": "sudo SHAREDFS_TEST_BIN=/tmp/pt-sharedfs-wt ./hat.test -test.run TestSharedfsReadySeesTheMountWhenItLands -test.v on allen-metal, origin/main vs this branch"
+    },
+    {
+      "name": "handover a to b (TestSharedfsHandoverReplacesTheClient log)",
+      "unit": "ms",
+      "before": 114,
+      "after": 17,
+      "n": 5,
+      "where": "bench",
+      "source": "sudo SHAREDFS_TEST_BIN=... ./hat.test -test.count=5 -test.run TestSharedfsHandover -test.v on allen-metal"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/sharedfs_mountwait_linux_test.go: TestSharedfsReadySeesTheMountWhenItLands",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && sudo SHAREDFS_TEST_BIN=/path/to/sharedfs go test ./cmd/host-agent -run SharedfsReadySees",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on origin/main every start was seen after 50.8-53.5 ms (>= 40 ms): the test fails"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent: Sharedfs* and VolShare* tests",
+      "kind": "integration",
+      "command": "sudo SHAREDFS_TEST_BIN=/tmp/pt-sharedfs-wt ./hat.test -test.count=5 -test.run 'TestSharedfsHandover|TestSharedfsReconcile|TestVolShare'",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "40f6c62406f53502e5d10551dc19be5ee633d240",
+      "result": "pass",
+      "detail": "rig mount bench on jang under the rig lock and root FUSE tests on allen-metal; TestSharedfsDeadClientRestarts fails identically on origin/main on that host",
+      "source": "mwbench and hat.test runs listed in metrics"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: a shared-volume attach on the lane",
+      "why": "the lane's hosts serve no shared volumes, so every volume.shared giga check skips there; the host-agent path is proven by the root FUSE test instead"
+    },
+    {
+      "what": "attach latency on a prod host",
+      "why": "host-agent changes reach hosts only with a host roll, which needs Allen's go"
+    }
+  ],
+  "rollback": "git revert of the PR's commits; no schema, format or data change"
+}

@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-keep-client",
+  "pr": 4134,
+  "commit": "b9e060cca81b3a6ed2321cd78eb1f1c14215fbc1",
+  "claim": "With PT_SHAREDFS_KEEP_S set, an attach of a recently detached shared volume finds its client mounted: mount wait 4.65 -> 0.07 ms p50 on a loopback metad. Off by default.",
+  "metrics": [
+    {
+      "name": "attach wait for the shared-volume client's mount (sharedfsReady), p50",
+      "unit": "ms",
+      "before": 4.65,
+      "after": 0.07,
+      "n": 10,
+      "where": "local",
+      "source": "allen-metal: sudo SHAREDFS_TEST_BIN=/tmp/mount-time-pt-sharedfs ./host-agent.test -test.run TestSharedfsKeptClientIsReadyAtOnce -test.v (metad in memory on loopback; cold n=11, kept n=10)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/sharedfs_keep_linux_test.go::TestSharedfsKeepHoldsAnIdleClientUntilTheKeepOrItsCredentialRunsOut",
+      "kind": "unit",
+      "command": "GOOS=linux go test -c ./cmd/host-agent && sudo ./host-agent.test -test.run TestSharedfsKeep -test.count=3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the reconcile's keep check bypassed (stop every unwanted client) it fails: 'keep on: client 0 after the last detach, want the same pid still up'"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/sharedfs_keep_linux_test.go::TestSharedfsKeptClientIsReadyAtOnce",
+      "kind": "integration",
+      "command": "sudo SHAREDFS_TEST_BIN=/tmp/mount-time-pt-sharedfs ./host-agent.test -test.run TestSharedfsKeptClientIsReadyAtOnce",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the keep check bypassed it fails: 'kept: client 0 after the detach (mounted false)'"
+    },
+    {
+      "id": "host-agent Sharedfs and VolShare tests as root on allen-metal",
+      "kind": "integration",
+      "command": "sudo SHAREDFS_TEST_BIN=/tmp/mount-time-pt-sharedfs ./host-agent.test -test.run 'Sharedfs|VolShare'",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b9e060cca81b3a6ed2321cd78eb1f1c14215fbc1",
+      "result": "pass",
+      "detail": "allen-metal rig: keep tests and 30 Sharedfs/VolShare tests pass; TestSharedfsDeadClientRestarts fails identically on origin/main on that host",
+      "source": "cross-built test binary run as root on allen-metal with the scratch pt-sharedfs client"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "not run from this session; the knob is off by default, so the lane runs the old path"
+    },
+    {
+      "what": "dynamic test: a giga check of a kept client",
+      "why": "the lane hosts serve no shared volumes and the knob is off by default; a giga check needs a host with PT_SHAREDFS_KEEP_S set, which is a host config change for the owner"
+    },
+    {
+      "what": "cold start against prod metad",
+      "why": "only loopback (4.65 ms) and the rig metad on jang (7.1 ms, #4131) were measured; prod hostMount is logged by #4131's perf line"
+    }
+  ],
+  "rollback": "unset PT_SHAREDFS_KEEP_S on the host and restart the agent, or git revert of the PR's commit; no schema or data change"
+}
