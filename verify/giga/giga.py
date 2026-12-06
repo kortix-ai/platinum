@@ -269,17 +269,6 @@ SERIAL_POOL_SAFE = frozenset({
 })
 
 
-class _PoolCtx:
-    """What checks_browsers.browsers_on() reads of a check context, for the pool's own hold on the flag."""
-
-    def __init__(self, target):
-        self.t = target
-        self.req = target.req
-
-    def note(self, msg):
-        print(f"[serial-pool] {msg}", flush=True)
-
-
 def serial_pool(checks, target, run_id, width, walls_path=None):
     """The pooled serial checks, `width` at a time, with browsers switched on once for all of them.
 
@@ -294,7 +283,10 @@ def serial_pool(checks, target, run_id, width, walls_path=None):
     if walls is not None:
         # A chain the file does not know goes first, as in longest_first.
         order.sort(key=lambda ch: -sum(walls.get(c.id, float("inf")) for c in ch))
-    hold = cb.browsers_on(_PoolCtx(target))
+    # A real check context (core.Ctx: req, note, t), not a stand-in: the first gate with the pool (861bcd04b,
+    # 2026-12-06) died on `'Target' object has no attribute 'req'` and none of the 69 pooled checks ran.
+    hold_ctx = core.Ctx(target, run_id)
+    hold = cb.browsers_on(hold_ctx)
     try:
         hold.__enter__()
     except (core.Skip, core.Fail) as e:
@@ -304,6 +296,8 @@ def serial_pool(checks, target, run_id, width, walls_path=None):
         for c in checks:
             yield core.run_check(c, target, run_id)
         return
+    for n in hold_ctx.notes:
+        print(f"[serial-pool] {n}", flush=True)
     print(f"[serial-pool] {len(checks)} checks in {len(order)} chains, {width} at a time, browsers held on", flush=True)
     try:
         with cf.ThreadPoolExecutor(max(1, width)) as ex:

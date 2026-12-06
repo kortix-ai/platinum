@@ -110,5 +110,51 @@ class Pool(unittest.TestCase):
                 pass
         self.assertEqual(self.args.serial_pool, 1)
 
+class RealHold(unittest.TestCase):
+    """serial_pool through the real core.Ctx and checks_browsers.browsers_on, against a local HTTP stand-in for
+    the API (browsers already on, a ready browser template). The first gate with the pool died on
+    `'Target' object has no attribute 'req'`: a fake target hid it."""
+
+    def test_the_pool_holds_browsers_through_a_real_context(self):
+        import http.server
+        import json as _json
+        import threading as _t
+
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen.append(self.path)
+                if self.path.startswith("/v1/browsers"):
+                    body = {"rows": [], "total": 0}
+                elif self.path.startswith("/v1/templates"):
+                    body = {"rows": [{"name": "browser-x", "state": "ready"}]}
+                else:
+                    body = {}
+                b = _json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        _t.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            target = giga.core.Target(name="local", api=f"http://127.0.0.1:{srv.server_address[1]}", key="k")
+            checks = [fake_check("a.1", "checks_a", [])[0], fake_check("b.1", "checks_b", [])[0]]
+            ran = []
+            with patch.object(giga.core, "run_check", lambda c, t, r: ran.append(c.id) or {"check": c.id, "status": "pass"}):
+                out = list(giga.serial_pool(checks, target, "r1", 2))
+            self.assertEqual(sorted(r["check"] for r in out), ["a.1", "b.1"])
+            self.assertEqual(sorted(ran), ["a.1", "b.1"])
+            self.assertTrue(any(p.startswith("/v1/browsers") for p in seen))   # the hold asked the target
+        finally:
+            srv.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
