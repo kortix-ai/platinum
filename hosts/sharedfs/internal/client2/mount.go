@@ -119,6 +119,9 @@ func Mount(cfg Config) error {
 		c.Close()
 		return fmt.Errorf("mount %s: %w", cfg.Mountpoint, err)
 	}
+	if err := mountReadahead(cfg.Mountpoint, mw>>10); err != nil {
+		c.logf("mount readahead: %v (kernel default kept)", err)
+	}
 	ks := srv.KernelSettings()
 	c.logf("fuse init: kernel %d.%d flags=%#x; max_write=%d max_background=%d exp=%v",
 		ks.Major, ks.Minor, ks.Flags64(), mw, mb, c.ExpNames())

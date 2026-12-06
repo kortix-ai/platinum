@@ -128,6 +128,13 @@ func (s *store) getFrom(ctx context.Context, base, url string) ([]byte, int, err
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
+	if n := resp.ContentLength; n >= 0 && n <= dedupe.MaxStored {
+		// a chunk's length is known: read it into one buffer, not one
+		// that doubles its way up to 1 MiB (eight copies and allocations)
+		b := make([]byte, n)
+		_, err := io.ReadFull(resp.Body, b)
+		return b, resp.StatusCode, err
+	}
 	b, err := io.ReadAll(resp.Body)
 	return b, resp.StatusCode, err
 }
