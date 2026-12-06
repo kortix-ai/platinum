@@ -19,7 +19,8 @@ package client2
 //	nodefperm  no default_permissions: the daemon checks permissions
 //	cfr        copy_file_range done in the daemon (a chunk-list clone when
 //	           both files are shared)
-//	rmtree     rm -rf collapses into one trash rename per directory
+//	rmtree     (on by default) rm -rf collapses into one trash rename per
+//	           directory; metad reclaims the trash in the background
 //	mmapjournal lease journals are written by copying into a MAP_SHARED
 //	           mapping of the file (same crash guarantee, no write(2) per op)
 //	wbehind    (on by default) a 1 MiB chunk completed by a write is hashed and
@@ -40,7 +41,7 @@ import (
 )
 
 // expOn: on unless the mount's -x removes them.
-var expOn = []string{"wbehind"}
+var expOn = []string{"wbehind", "rmtree"}
 
 var expAll = []string{"noflush", "killpriv", "symlinks", "leasettl", "memfile", "gc400", "cfr", "rmtree", "mmapjournal", "nodefperm", "noopendir"}
 
