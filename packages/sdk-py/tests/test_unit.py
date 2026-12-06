@@ -361,6 +361,56 @@ def test_in_budget_exec_is_unchanged_and_reports_no_clamp():
     assert bodies[1]["timeout_ms"] == 30_000
 
 
+# Since 2026-12-05 the API answers an exec whose timeout_ms is over
+# MAX_EXEC_TIMEOUT_MS as a stream: 200 at once, a space every 15 s while the
+# command runs, then the JSON body (header x-pt-exec-streamed: 1). JSON allows
+# leading whitespace, so the SDK reads it like any other answer; pinned here so
+# a stricter parser cannot creep in.
+_STREAMED_HEADERS = {"content-type": "application/json", "x-pt-exec-streamed": "1"}
+_STREAMED_BODY = json.dumps({"result": {"ok": True, "stdout": "done\n", "exit_code": 0}}).encode()
+
+
+def test_streamed_exec_answer_parses_as_the_result():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", b" ", b" ", _STREAMED_BODY]))
+
+    r = Sandbox(make_client(handler), "sbx_1").sh("sleep 100; echo done", timeout_ms=150_000)
+    assert bodies[0]["timeout_ms"] == 150_000
+    assert r.stdout == "done\n"
+    assert r.exit_code == 0
+    assert r.timeout_ms_clamped is None
+
+
+def test_streamed_exec_error_body_raises_with_the_body():
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", json.dumps(
+            {"error": "the command ran, but its output is larger", "code": "output_too_large", "max_bytes": 16777216}).encode()]))
+
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "yes"], timeout_ms=150_000)
+    assert ei.value.code == "exec_failed"
+    assert ei.value.body["code"] == "output_too_large"
+
+
+def test_async_streamed_exec_answer_parses_as_the_result():
+    async def chunks():
+        for c in (b" ", b" ", _STREAMED_BODY):
+            yield c
+
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=chunks())
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            r = await AsyncSandbox(dn, "sbx_1").exec(["sh", "-c", "sleep 100; echo done"], timeout_ms=150_000)
+            assert r.stdout == "done\n"
+            assert r.exit_code == 0
+    run(go())
+
+
 # ── waits ──────────────────────────────────────────────────────────────────
 
 def test_wait_running_polls_at_least_once():
@@ -2922,3 +2972,109 @@ def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
 
     run(scenario())
     assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2
+
+
+# ── exec_reply_cut: the command ran, so it is never sent again ─────────────
+# The API answers 500 exec_reply_cut when the command ran and its reply was cut
+# on the way back. Sending the call again runs the command again, so
+# ``command_ran: True`` wins over any other retry signal (_retry.should_retry).
+
+_REPLY_CUT = {
+    "error": "the command ran in the sandbox, but its reply was cut off on the way back",
+    "code": "exec_reply_cut", "retryable": False, "command_ran": True,
+}
+
+
+def test_exec_reply_cut_is_raised_after_one_request():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json=_REPLY_CUT)
+    with pytest.raises(ServerError) as ei:
+        Sandbox(make_client(handler), "sbx_1").sh("echo run >> /tmp/runs")
+    assert len(calls) == 1
+    assert ei.value.code == "exec_reply_cut"
+    assert ei.value.body["command_ran"] is True
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (503, {"code": "exec_reply_cut", "command_ran": True}, {}),
+    (500, _REPLY_CUT, {"should-retry": "true"}),
+    (500, {**_REPLY_CUT, "retryable": True}, {}),
+])
+def test_command_ran_is_not_retried_where_status_or_header_alone_would_be(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError):
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as c:
+            await AsyncSandbox(c, "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    calls.clear()
+    with pytest.raises(PlatinumError):
+        run(go())
+    assert len(calls) == 1
+
+
+_TRANSPORT_LOST = {
+    "error": "exec lost its connection to the sandbox after the command was sent",
+    "code": "exec_transport", "retryable": False, "command_ran": None,
+}
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (500, _TRANSPORT_LOST, {}),
+    (503, {"code": "exec_transport", "command_ran": None}, {}),
+    (500, _TRANSPORT_LOST, {"should-retry": "true"}),
+])
+def test_exec_transport_command_ran_null_is_sent_once(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+    assert ei.value.code == "exec_transport"
+
+
+def test_a_500_on_post_exec_is_never_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json={"error": "internal error", "code": "internal"})
+    with pytest.raises(ServerError):
+        Sandbox(make_client(handler), "sbx_1").exec("true")
+    assert len(calls) == 1
+
+
+def test_command_ran_true_on_an_idempotent_502_is_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(502, json=_REPLY_CUT)
+    with pytest.raises(ServerError):
+        make_client(handler).request("GET", "/v1/sandboxes/sbx_1")
+    assert len(calls) == 1
+
+
+def test_command_ran_false_keeps_its_retry():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"code": "exec_output_budget_exhausted", "retryable": True, "command_ran": False},
+                                  headers={"retry-after": "0"})
+        return httpx.Response(200, json={"result": {"ok": True, "stdout": "once\n", "exit_code": 0}})
+    assert Sandbox(make_client(handler), "sbx_1").exec("true").stdout == "once\n"
+    assert len(calls) == 2

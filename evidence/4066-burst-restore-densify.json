@@ -1,0 +1,115 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "burst-restore-densify",
+ "pr": 4066,
+ "commit": "e2e14119efe332567e4a516b75327997f56d1137",
+ "claim": "An org with templateDensify / restoreFastNet gets a dense capture rootfs (slowest burst clone 1,290 to 14 ms) and restores without the shell MAC stamp; off unless set.",
+ "metrics": [
+  {
+   "name": "restoreClone clone= phase, 19 restores at once on one Dev host, slowest",
+   "unit": "ms",
+   "before": 1290,
+   "after": 14,
+   "n": 19,
+   "where": "dev",
+   "source": "host-agent journal [perf] restoreClone lines on Dev h3 (51.159.110.159), 20 creates at once of stateful template bench-node22-warm (node:22) via scratch rawtti.mjs CONC=20; before: capture as made (1,187 extents), 2026-12-04 22:06Z; after: the same capture densified on the host the way densify.go does it (cp --sparse=never, cmp-identical, touch -r, mv -T: 1 extent), 22:27Z"
+  },
+  {
+   "name": "wall time of reflink copies of the capture rootfs on the Dev host",
+   "unit": "ms",
+   "before": 591,
+   "after": 15,
+   "n_before": 8,
+   "n_after": 20,
+   "where": "dev",
+   "source": "scratch reflink_probe.sh / reflink_dense.sh as root on Dev h3 (kernel 6.8.0-146, XFS): 8 concurrent cp --reflink=always of the sparse rootfs-template.ext4 (591 ms; 8 sequential 553 ms) against 20 concurrent from a dense copy (15 ms; one alone 5 ms); probe dirs removed"
+  },
+  {
+   "name": "create of a stateful template, 8 at once, slowest (Dev, main, giga template.stateful_burst_restore)",
+   "unit": "ms",
+   "before": 678,
+   "n_before": 8,
+   "where": "dev",
+   "source": "cd verify/giga && GIGA_TARGETS=(dev target, key_file ~/.config/pt-climb/dev.key) python3 giga.py run --target dev --check template.stateful_burst_restore, run 20261204T223932-d92dc6: solo 353, burst p50 619, max 678, 8 of 8 restored"
+  },
+  {
+   "name": "reconf= phase (shell MAC stamp + reconfigure_net) of one restore, Dev, main",
+   "unit": "ms",
+   "before": 110,
+   "n_before": 2,
+   "where": "dev",
+   "source": "host-agent journal on Dev 3RB8DD (51.159.221.6), 2026-12-05 12:58:49-51Z: restoreClone TOTAL=241ms reconf=110ms (sbx_01M934JADV100ED3CG5CBHYA7D) and TOTAL=315ms reconf=183ms (sbx_01M934JBT7TGE98VFY6JH2JXN4), creates of stateful template bench-node22-warm via ~/dev/sbx-bench timeline probe"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/densify_test.go (6 tests)",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test -count=1 -run Densify ./cmd/host-agent/: ok (go 1.27.4)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "TestDensifyBootSweepTouchesOnlyCapturesThatAskedForIt fails with the marker check removed from densifyAllTemplateRootfs: 'a capture that did not ask was rewritten: allocated 67108864, was 393216'; on main densify.go does not exist"
+  },
+  {
+   "id": "verify/giga/checks_stateful_template.py::template.stateful_burst_restore",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge), with the operator key the check sets templateDensify for its org and restores it. Not run when this file was committed: it needs this host-agent on a host. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/templateDensify.test.ts (5 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/templateDensify.test.ts: 5 pass (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the resolver does not exist (the import fails) and the seed baker sends no densify field"
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/clone_hygiene_test.go::TestStartCloneHygieneReportsANativeAgentOnlyWhenItAnswered",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test -count=1 -run 'CloneHygiene|Hygiene|Restore|ForkClone|Densify|MemClone' ./cmd/host-agent/: ok",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with snapshot.go stamping unconditionally or skipping on nativeAgent alone, the source checks fail: the stamp must be skipped only for fastNet AND native, restoreClone must pass false, restore_clone must pass the payload's fastNet"
+  },
+  {
+   "id": "apps/api/src/restoreFastNet.test.ts (3 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/restoreFastNet.test.ts: 3 pass (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the resolver does not exist (the import fails) and the restore_clone payload has no fastNet"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "e2e14119efe332567e4a516b75327997f56d1137",
+   "result": "pass",
+   "detail": "template.stateful_burst_restore PASS on Dev (main, before this change) twice: 8 of 8 restored, slowest 678 ms; the check's flow and ceiling work against a live API",
+   "source": "giga runs 20261204T223453-5792d4 and 20261204T223932-d92dc6"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the host-agent change itself on a live host before merge",
+   "why": "host binaries reach Dev only from main (deploy-hosts.yml); the densify half was applied by hand on Dev h3 and measured, the setGuestMAC skip was not"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head"
+  },
+  {
+   "what": "reconf= after restoreFastNet on a host",
+   "why": "needs this host-agent on a host; the lane's template.stateful_burst_restore turns restoreFastNet on for its org and records the restore times"
+  }
+ ],
+ "rollback": "Unset templateDensify / restoreFastNet for the org (both flags default off): captures stay sparse and restores run the MAC stamp. Captures already densified stay dense (same bytes). Or revert this PR.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4066",
+  "hosts/host-agent/cmd/host-agent/densify.go",
+  "verify/giga/checks_stateful_template.py",
+  "folded from #4068"
+ ]
+}

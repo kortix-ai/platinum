@@ -205,9 +205,20 @@ const TIER_NUMERIC_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: the idle timeout a create gets when it names none (browserIdleTimeoutDefault).
   'browserIdleTimeoutMinutes',
+  // Spawn bursts for one org or tier (orgSpawnLimits). The two rates are in
+  // TIER_RATE_FIELDS: a fraction of a create per second is a real setting.
+  'spawnBurst', 'spawnIpBurst',
+  // One org's write bucket (orgMutLimits): its burst. The rate is in TIER_RATE_FIELDS.
+  'mutBurst',
   // Browsers: one org's CAPTCHA solves and their spend per UTC day (browsers/captcha.ts orgCaptchaCaps).
   'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
+  // One org's /exec output cap in MiB (orgExecOutputMaxBytes). Typed here only;
+  // the resolver reads the org's own entry, never a tier.
+  'execOutputMaxMiB',
 ]);
+
+// Rates: any non-negative finite number (0.5 creates/s tightens an abusive org).
+const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePerS']);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
@@ -239,7 +250,17 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // or off for one org, whatever residential.targeting_enabled says (residentialTargetingEnabled).
 // browserAuto grants mode "auto" to one org's browsers (browserAutoEnabled): off for every org
 // that has not been granted it.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'residentialTargeting', 'browserActionSpeed', 'browserAuto']);
+// Per-org booleans; each field's resolver (execWaitComingUpEnabled, templateDensifyEnabled,
+// restoreFastNetEnabled, execLongStreamEnabled,
+// schedBurstSpreadEnabled, spawnFewerRoundTripsEnabled, ...) says what it turns on.
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips']);
+
+
+
+// One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
+// entry only (a tier never carries them). Stored values above the clamp are
+// accepted here and clamped by the resolver; the admin PATCH refuses them.
+const ORG_DISK_LIMIT_FIELDS = new Set(['vmDiskMBps', 'vmDiskIOPS']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -287,6 +308,14 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserActionSpeed',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
+  // /exec waits for a sandbox on its way to running: execWaitComingUpEnabled().
+  'execWaitComingUp',
+  // The org's stateful-template captures get a dense rootfs on each host: templateDensifyEnabled().
+  'templateDensify',
+  // The org's restores skip the shell MAC stamp for a native agent: restoreFastNetEnabled().
+  'restoreFastNet',
+  // One org's creates placed by the burst-spread pick: flags.sched_burst_spread, schedBurstSpreadEnabled().
+  'schedBurstSpread',
   // The exit race of a managed-proxy browser for one org: flags.browser_exit_race, browserExitRaceEnabled().
   'browserExitRace',
   // A headful browser's display stream for one org: flags.browser_display_stream, browserDisplayStreamEnabled().
@@ -297,12 +326,24 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserAccounts',
   // Camouflage wave 4 (and so wave 3) for one org's new browsers: browsers.camo_wave4, browserCamoWave().
   'camoWave4',
+  // One org's create/clone/fork skip database round trips: flags.spawn_fewer_round_trips, spawnFewerRoundTripsEnabled().
+  'spawnFewerRoundTrips',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
+  // One org's create burst waits for spawn slots with burst room: orgSpawnBurstQueue().
+  'spawnBurstQueue',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Spawn request rate for one org: orgSpawnLimits().
+  'spawnRatePerS', 'spawnBurst', 'spawnIpRatePerS', 'spawnIpBurst',
+  // One org's write bucket: orgMutLimits().
+  'mutRatePerS', 'mutBurst',
+  // Long commands over one /exec for one org: flags.exec_long_stream, execLongStreamEnabled().
+  'execLongStream',
+  // One org's own guest disk limits in place of each host's: orgDiskLimits().
+  'vmDiskMBps', 'vmDiskIOPS',
   // Browsers: the residential bytes saver for one org, browserProxySaver(), and its ad and
   // tracker sub-flag, browserProxySaverAds().
   'proxySaver',
@@ -320,6 +361,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Browsers that read like a person's for one org (start-tab focus, mouse pressure, headful boot):
   // browserHumanLikeEnabled().
   'browserHumanLike',
+  // One org's /exec may return more than 16 MiB: orgExecOutputMaxBytes().
+  'execOutputMaxMiB',
 ]);
 
 /**
@@ -337,6 +380,10 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
  * pretend to own the field set.
  */
 function checkLimitField(at: string, field: string, raw: unknown): string | null {
+  if (TIER_RATE_FIELDS.has(field)) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
+    return `${at}.${field} must be a non-negative finite number, got ${j(raw)}`;
+  }
   if (TIER_BOOL_OR_NUMERIC_FIELDS.has(field)) {
     if (typeof raw === 'boolean') return null;
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
@@ -456,6 +503,17 @@ export function validateOrgOverrides(v: unknown): string | null {
       }
       if (ORG_BOOL_FIELDS.has(field)) {
         if (typeof raw !== 'boolean') return `${at}.${field} must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'spawnBurstQueue') {
+        // One org's create burst waits for spawn slots with burst room (orgSpawnBurstQueue).
+        if (typeof raw !== 'boolean') return `${at}.spawnBurstQueue must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (ORG_DISK_LIMIT_FIELDS.has(field)) {
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+          return `${at}.${field} must be a non-negative whole number, got ${j(raw)}`;
+        }
         continue;
       }
       if (field === 'residentialProvider') {
@@ -1123,6 +1181,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. The bounded RPO is on for everyone; per-org volRpo = false stays as the incident switch.', internal: true },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured providers (RESIDENTIAL_PROXY_PROVIDERS, an ordered list such as brightdata,iproyal; RESIDENTIAL_PROXY_PROVIDER is a list of one; default iproyal; each provider credential in its own env keys, OPS.md 6c), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off. limits.org_overrides[orgId].residentialProvider = "brightdata" puts the new residential sessions of one org on that provider while it is configured and healthy; a session keeps its provider afterwards.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
+  'flags.exec_wait_coming_up': { type: 'boolean', default: false, category: 'flags', description: 'POST /:id/exec on a sandbox in provisioning, starting, resuming or restoring waits for it (up to 30 s, inside the request budget) instead of answering 409 sandbox_not_running. Per org: limits.org_overrides[org].execWaitComingUp (true/false) wins over this. OFF = 409 at once, as before.' },
+  'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
+  'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
+  'flags.spawn_fewer_round_trips': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create, clone or fork takes fewer sequential database round trips (prod: ~20 ms each). (1) The credit gate\'s ADMIT answer is reused per org (creditGateCache.ts), aged from when its query was SENT and never past 2 s of that, end to end (the create\'s p_credit re-check included; the same 2 s a create already reused its own answer for), refreshed in the background once it is 1 s old; a refusal or a failed lookup is never kept. An org that runs out, is suspended (postpaid orgs too) or is deleted is refused within 2 s on every control plane, and at once on the one that wrote the suspension, tombstone or postpaid change. (2) A create\'s template lookup is refreshed in the background once its 5 s cache entry is half way, so steady traffic stops paying the miss; no entry is ever served past 5 s, as before. (3) A create placed by an early reservation takes the host facts (region, snapshot presence, policy versions, pool) from the reservation statement\'s RETURNING instead of re-reading the host in its transaction, draws its vsock cid without a probe (the unique index and the retry arbitrate, as on the plain path) and leaves a name collision to the unique index (409 name_taken, as on the plain path). (4) The create response\'s region comes from the facts the create already holds instead of a read after COMMIT. (5) Clone and fork, once the source is loaded and authorised, send their pre-transaction reads together (each still judged at its place, in the same order; none for a memory fork), and their insert transaction in two flights: the spawn lock with the locked pool count, then the child row, its host command (built without re-reading the row it inserts) and its billing anchor with COMMIT; the first vsock cid without a probe, as in (3). OFF (default) = every one of these exactly as before. Per org: limits.org_overrides[org].spawnFewerRoundTrips (true/false) wins over this for that org.' },
+  'flags.sched_burst_spread': { type: 'boolean', default: false, category: 'flags', description: 'A burst of creates spreads over the fleet (scheduler.ts reserveSpread): placement reads every candidate host with its ranking keys, then chooses in the control plane, counting in each host\'s in-flight depth the creates this process has placed there whose host commands are not committed yet, and reserves the chosen host with the same gates and atomic capacity re-check. Locality still ranks first and the RAM/CPU lottery still breaks ties. OFF = placement is the one-statement pick as before, which a burst that arrives within one spawn transaction places on the lottery alone (Dev: 19 of 20 creates on one host). Costs one extra read per create while on, and an org that has it skips the collapsed terminal create path. Per org: limits.org_overrides[org].schedBurstSpread (true/false) wins over this for that org\'s creates.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume blocks through the regional L2 (policy.l2). Rollout switch (on in production since 2026-11-06): flip the code default, then delete.', internal: true },
@@ -1180,6 +1243,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // It has run on dev's hosts since 2026-08-30 (celld 0.6.2 since 2026-10-19,
   // infra/celld/README.md). Turn it on deliberately, per environment.
   'flags.signups_paused': { type: 'boolean', default: false, category: 'flags', description: 'Emergency brake for self-serve signups. ON = every new account is refused (an invited address and PT_ADMIN_EMAILS still get in) and GET /v1/auth/config reports signupsOpen:false, so the dashboard hides Sign up. Existing users sign in as before. Live within the config refresh (~20 s); the env allowlist needs a release to change.' },
+  'flags.spawn_burst_queue': { type: 'boolean', default: false, category: 'flags', description: 'A create waiting for a spawn slot (spawnAdmission.ts) gets burst room: 256 waiters and a 2 s grace instead of 64 and 750 ms, so a 100-create burst on one control plane is admitted whole instead of shedding its tail with 503 spawn_busy. Per org: limits.org_overrides[org].spawnBurstQueue (true/false) wins over this. OFF = 64 / 750 ms, as before.' },
+  'flags.exec_long_stream': { type: 'boolean', default: false, category: 'flags', description: 'Long commands over one POST /v1/sandboxes/:id/exec. OFF (default) = a timeout_ms over ~85 s is lowered to ~85 s (timeout_ms_clamped), because the edge cuts a request that has sent no bytes at ~90 s. ON = such a call answers 200 at once, sends a space every 15 s while the command runs, then the same JSON body, and the command gets its timeout_ms up to 290 s (x-pt-exec-streamed: 1). Calls at or under ~85 s are unchanged either way. Per-org: limits.org_overrides[orgId].execLongStream = true enables one org while this is off, false disables one org while it is on.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host. One org: limits.org_overrides[org].cell (true or false) wins over this flag.' },
   // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
   // purpose. Capture OFF means the settlement transaction runs exactly as it
@@ -1743,6 +1808,11 @@ export const K = {
   RESIDENTIAL_FAILOVER_PAST_CAP: 'residential.failover_past_cap',
   RESIDENTIAL_TARGETING_ENABLED: 'residential.targeting_enabled',
   PTXP:             'flags.ptxp_enabled',
+  EXEC_WAIT_COMING_UP: 'flags.exec_wait_coming_up',
+  TEMPLATE_DENSIFY: 'flags.template_densify',
+  RESTORE_FAST_NET: 'flags.restore_fast_net',
+  SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
+  SPAWN_FEWER_ROUND_TRIPS: 'flags.spawn_fewer_round_trips',
   SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
@@ -1791,6 +1861,8 @@ export const K = {
   VOL_MAX_TAGS:     'vol.max_tags',
   VOL_FORK_GROW:    'flags.vol_fork_grow',
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
+  SPAWN_BURST_QUEUE: 'flags.spawn_burst_queue',
+  EXEC_LONG_STREAM: 'flags.exec_long_stream',
   SIGNUPS_PAUSED:   'flags.signups_paused',
   PROMOTIONS:       'flags.promotions',
   USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
@@ -3018,6 +3090,84 @@ export function scratchDiskEnabled(orgId: string): boolean {
 }
 
 /**
+ * Does /exec wait for this org's sandboxes that are on their way to running?
+ * The org's own execWaitComingUp (true/false), else flags.exec_wait_coming_up
+ * (default off). Never throws.
+ */
+export function execWaitComingUpEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { execWaitComingUp?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.execWaitComingUp; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.EXEC_WAIT_COMING_UP);
+}
+
+/**
+ * Do this org's restores skip the shell MAC stamp for a native agent? The
+ * org's own restoreFastNet (true/false), else flags.restore_fast_net (default
+ * off). Never throws.
+ */
+export function restoreFastNetEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { restoreFastNet?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.restoreFastNet; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.RESTORE_FAST_NET); } catch { return false; }
+}
+
+/**
+ * Should a capture of this org's template be densified on the host? The org's
+ * own templateDensify (true/false), else flags.template_densify (default off).
+ * A platform template (no org) follows the flag. Never throws.
+ */
+export function templateDensifyEnabled(orgId: string | null | undefined): boolean {
+  if (orgId) {
+    let override: unknown;
+    try { override = (cfgJson<Record<string, { templateDensify?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.templateDensify; }
+    catch { override = undefined; }
+    if (override === true) return true;
+    if (override === false) return false;
+  }
+  try { return cfgBool(K.TEMPLATE_DENSIFY); } catch { return false; }
+}
+
+/**
+ * The burst-spread pick (scheduler.ts reserveSpread) for an org's creates: its
+ * explicit `schedBurstSpread` override, else flags.sched_burst_spread (default
+ * off). `true` enables one org while the flag is off; `false` disables one org
+ * while it is on. Read once per create (api/sandboxes.ts). Never throws.
+ */
+export function schedBurstSpreadEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { schedBurstSpread?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.schedBurstSpread; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.SCHED_BURST_SPREAD); } catch { return false; }
+}
+
+/**
+ * Fewer sequential database round trips on an org's create, clone and fork (see
+ * flags.spawn_fewer_round_trips): its explicit `spawnFewerRoundTrips` override,
+ * else the flag (default off). `true` enables one org while the flag is off;
+ * `false` disables one org while it is on. Never throws.
+ */
+export function spawnFewerRoundTripsEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { spawnFewerRoundTrips?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.spawnFewerRoundTrips; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.SPAWN_FEWER_ROUND_TRIPS); } catch { return false; }
+}
+
+/**
  * PTXP (the Platinum Experience) for an org: its explicit `ptxp` override, else
  * flags.ptxp_enabled (default off). `true` enables one org while the flag is
  * off; `false` disables one org while it is on. No admin bypass: an org that
@@ -3033,6 +3183,21 @@ export function ptxpEnabled(orgId: string | null | undefined): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.PTXP);
+}
+
+/**
+ * Does this org's create burst wait for spawn slots with burst room? Its own
+ * spawnBurstQueue (true/false), else flags.spawn_burst_queue (default off).
+ * Never throws.
+ */
+export function orgSpawnBurstQueue(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { spawnBurstQueue?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.spawnBurstQueue; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.SPAWN_BURST_QUEUE);
 }
 
 /**
@@ -3054,6 +3219,24 @@ export function cellRuntimeEnabled(orgId: string | null | undefined): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.CELL_RUNTIME);
+}
+
+/**
+ * Long commands over one /exec for an org (sandboxes.ts streamExec): its explicit
+ * `execLongStream` override, else flags.exec_long_stream (default off). `true`
+ * enables one org while the flag is off; `false` disables one org while it is
+ * on. Off, a timeout_ms over MAX_EXEC_TIMEOUT_MS is clamped to it exactly as it
+ * always was; on, such a call streams and its command gets up to 290 s. A call
+ * at or under MAX_EXEC_TIMEOUT_MS is the same either way.
+ */
+export function execLongStreamEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { execLongStream?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.execLongStream; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.EXEC_LONG_STREAM);
 }
 
 /**
@@ -3401,6 +3584,59 @@ export function orgMaxApps(orgId: string): number {
 // override wins, else the tier's, else `def` (runners/vm.ts ORG_MAX_RUNNERS:
 // config.ts sits under everything, so the default is passed in). 0 is a real
 // value: no runners for this org. Never throws.
+/**
+ * The most one org's own disk limits may be (orgDiskLimits): far past what one
+ * host's NVMe does, so a typo cannot hand out an unbounded bucket.
+ */
+export const ORG_VM_DISK_MBPS_MAX = 5000;
+export const ORG_VM_DISK_IOPS_MAX = 500_000;
+
+/** One org's own guest disk limits, as a VM-booting host command carries them. */
+export type OrgDiskLimits = { mbps?: number; iops?: number };
+
+/**
+ * One org's own disk limits in place of each host's PT_VM_DISK_MBPS /
+ * PT_VM_DISK_IOPS (host-agent vm_disklimits.go): its vmDiskMBps (MB/s per
+ * guest disk) and vmDiskIOPS (operations/s per guest disk) from
+ * limits.org_overrides. Only the org's own entry counts, never its tier. A
+ * value clamps to ORG_VM_DISK_*_MAX; 0, a fraction or a non-number is unset
+ * (the host's own value for that field). undefined when the org sets neither,
+ * so its commands are unchanged. Never throws.
+ */
+export function orgDiskLimits(orgId: string | null | undefined): OrgDiskLimits | undefined {
+  if (!orgId) return undefined;
+  try {
+    const o = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId];
+    if (!o || typeof o !== 'object') return undefined;
+    const own = (k: string, max: number): number | undefined => {
+      const v = o[k];
+      return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? Math.min(v, max) : undefined;
+    };
+    const mbps = own('vmDiskMBps', ORG_VM_DISK_MBPS_MAX);
+    const iops = own('vmDiskIOPS', ORG_VM_DISK_IOPS_MAX);
+    if (mbps === undefined && iops === undefined) return undefined;
+    return { ...(mbps !== undefined ? { mbps } : {}), ...(iops !== undefined ? { iops } : {}) };
+  } catch { return undefined; }
+}
+
+// anyOrgDiskLimits' answer for the overrides map it last saw (the cached
+// object is replaced on every config load, so identity is its version).
+let diskLimitsSeen: { map: unknown; any: boolean } | undefined;
+
+/**
+ * Does any org have its own disk limits? Lets the enqueue path skip looking up
+ * a sandbox's org while no org uses the setting (the default). Never throws.
+ */
+export function anyOrgDiskLimits(): boolean {
+  let map: unknown;
+  try { map = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES); } catch { return false; }
+  if (diskLimitsSeen && diskLimitsSeen.map === map) return diskLimitsSeen.any;
+  const any = !!map && typeof map === 'object'
+    && Object.keys(map as Record<string, unknown>).some((org) => orgDiskLimits(org) !== undefined);
+  diskLimitsSeen = { map, any };
+  return any;
+}
+
 export function orgMaxRunners(orgId: string, def: number): number {
   try {
     const o = resolveOrgEntry(orgId) as { tier?: string; maxRunners?: unknown } | undefined;
@@ -3409,6 +3645,129 @@ export function orgMaxRunners(orgId: string, def: number): number {
     const fromTier = tierBundle(o?.tier).maxRunners;
     return ok(fromTier) ? fromTier : def;
   } catch { return def; }
+}
+
+/**
+ * The most one org's own write bucket may be raised to (orgMutLimits), so a
+ * typo cannot make an org unlimited: 50x the platform's 20/s and burst 60.
+ */
+export const ORG_MUT_RATE_MAX = 1000;
+export const ORG_MUT_BURST_MAX = 10000;
+
+/**
+ * One org's write bucket (orgMutationLimit.ts): its own mutRatePerS / mutBurst
+ * from limits.org_overrides, else the platform's numbers it is handed
+ * (PT_ORG_MUT_RATE / PT_ORG_MUT_BURST). Only the org's own entry counts, never
+ * its tier, and values clamp to ORG_MUT_*_MAX. A platform rate of 0 (the
+ * limiter switched off) stays 0. An org with neither field is limited exactly
+ * as before. Never throws.
+ */
+export function orgMutLimits(orgId: string, ratePerS: number, burst: number): { ratePerS: number; burst: number } {
+  try {
+    const o = resolveOrgEntry(orgId) as Record<string, unknown> | undefined;
+    if (!o || typeof o !== 'object' || ratePerS <= 0) return { ratePerS, burst };
+    const own = (k: string, max: number): number | undefined => {
+      const v = o[k];
+      return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, max) : undefined;
+    };
+    return { ratePerS: own('mutRatePerS', ORG_MUT_RATE_MAX) ?? ratePerS, burst: own('mutBurst', ORG_MUT_BURST_MAX) ?? burst };
+  } catch { return { ratePerS, burst }; }
+}
+
+/** One org's spawn request limits, as spawnThrottled hands them to spawnAdmit. */
+export type OrgSpawnLimits = {
+  orgRatePerS: number; orgBurst: number;
+  ipRatePerS: number; ipBurst: number;
+  /**
+   * True when the org's per-IP limits are its own (an override or its tier set
+   * one). Its IP bucket is then keyed by org as well. The plain per-IP bucket is
+   * shared by every org behind that address, and rateCheck rewrites a bucket's
+   * rate and burst on every call, so one org's raised limit on that shared key
+   * would raise or lower it for its neighbours too.
+   */
+  ipOwnBucket: boolean;
+};
+
+/**
+ * The spawn rate limits for one org: limits.org_overrides, then its tier, then
+ * the platform defaults passed in (limits.spawn_org_* and PT_SPAWN_*).
+ *
+ * The platform defaults are tuned against abuse: an IP that creates many orgs,
+ * or one org that floods creates. A known customer that creates 100 sandboxes
+ * at once from one CI runner trips the per-IP burst of 20 and waits ~16 s in
+ * 429 retries. Giving that org its own numbers fixes it without loosening
+ * anyone else.
+ *
+ * A field counts only when it is a POSITIVE finite number. A stored 0 or a
+ * garbage value inherits the next level, as orgPoolLimits does: a per-org 0
+ * must not switch a limiter off. Values are clamped to the maximum of the
+ * matching platform key, so a typo cannot make an org unlimited (the admin
+ * PATCH refuses them outright). spawnIpRatePerS / spawnIpBurst are read from
+ * the org's own override only; a tier's are ignored. Never throws.
+ */
+export function orgSpawnLimits(
+  orgId: string,
+  orgRatePerS: number, orgBurst: number, ipRatePerS: number, ipBurst: number,
+): OrgSpawnLimits {
+  const def: OrgSpawnLimits = { orgRatePerS, orgBurst, ipRatePerS, ipBurst, ipOwnBucket: false };
+  try {
+    const o = resolveOrgEntry(orgId) as Record<string, unknown> | undefined;
+    if (!o || typeof o !== 'object') return def;
+    const base = tierBundle(o.tier);
+    const rateMax = REGISTRY[K.SPAWN_ORG_RATE_PER_S].max!;
+    const burstMax = REGISTRY[K.SPAWN_ORG_BURST].max!;
+    // The per-IP numbers come from the org's OWN override only, never its tier.
+    // An org with its own IP numbers gets its own IP bucket, so a tier carrying
+    // them would hand every org on it (t1 is $5 and a verified email away) a
+    // separate per-IP bucket: one address with K such orgs would get K bursts,
+    // which is the abuse the shared per-IP bucket exists to stop. The org-bucket
+    // numbers may come from the tier: that bucket is the org's own either way.
+    const own = (k: string, max: number, fromTier: boolean): number | undefined => {
+      for (const v of fromTier ? [o[k], base[k]] : [o[k]]) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.min(v, max);
+      }
+      return undefined;
+    };
+    // A platform rate of 0 is an operator's "this limiter is off" (an incident
+    // dial). An org's own numbers never switch it back on for that org alone.
+    const ipOn = ipRatePerS > 0;
+    const ipRate = ipOn ? own('spawnIpRatePerS', rateMax, false) : undefined;
+    const ipBurstOwn = ipOn ? own('spawnIpBurst', burstMax, false) : undefined;
+    return {
+      orgRatePerS: orgRatePerS > 0 ? (own('spawnRatePerS', rateMax, true) ?? orgRatePerS) : 0,
+      orgBurst: own('spawnBurst', burstMax, true) ?? orgBurst,
+      ipRatePerS: ipRate ?? ipRatePerS,
+      ipBurst: ipBurstOwn ?? ipBurst,
+      ipOwnBucket: ipRate !== undefined || ipBurstOwn !== undefined,
+    };
+  } catch { return def; }
+}
+
+/** /exec's output cap for every org without its own (invmAgent.ts MAX_RPC_REPLY_BYTES). */
+export const EXEC_OUTPUT_DEFAULT_MIB = 16;
+/**
+ * The smallest and largest execOutputMaxMiB. 256 MiB holds the largest read
+ * measured: a 128 MiB base64-text file (178,956,972 bytes) through `base64 < f`
+ * is 241,748,892 bytes of stdout, ~233.5 MiB once JSON-escaped.
+ */
+export const EXEC_OUTPUT_MIN_MIB = 17;
+export const EXEC_OUTPUT_MAX_MIB = 256;
+
+/**
+ * The most one /exec of this org may return, in bytes: stdout and stderr
+ * together, as the guest's JSON reply. The org's own execOutputMaxMiB from
+ * limits.org_overrides, clamped to 17..256 MiB. Unset, at most 16, or not a
+ * number: 16 MiB, the platform cap, and /exec runs exactly as before. Only the
+ * org's own entry counts, never its tier. Never throws.
+ */
+export function orgExecOutputMaxBytes(orgId: string | null | undefined): number {
+  const dflt = EXEC_OUTPUT_DEFAULT_MIB * 1024 * 1024;
+  if (!orgId) return dflt;
+  try {
+    const v = (resolveOrgEntry(orgId) as Record<string, unknown> | undefined)?.execOutputMaxMiB;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= EXEC_OUTPUT_DEFAULT_MIB) return dflt;
+    return Math.min(Math.max(Math.floor(v), EXEC_OUTPUT_MIN_MIB), EXEC_OUTPUT_MAX_MIB) * 1024 * 1024;
+  } catch { return dflt; }
 }
 
 // For the admin GET — every key with its effective value, default, and source.
@@ -3504,9 +3863,46 @@ export async function patchOrgOverride(
   // path only: the stored-map validator stays lenient (a failure there drops
   // every org's overrides, see validateOrgOverrides).
   // Past VOL_GROW_MAX_GIB only an exact class is taken, for the same reason.
+  // orgSpawnLimits reads a 0 as "inherit" and clamps a value over the platform
+  // key's maximum, so an operator would see one number stored and get another.
+  // Refused here; unset a field to inherit. (The stored-map validator stays
+  // lenient for the reason above.)
+  for (const [field, max, integer] of [
+    ['spawnRatePerS', REGISTRY[K.SPAWN_ORG_RATE_PER_S].max!, false],
+    ['spawnIpRatePerS', REGISTRY[K.SPAWN_ORG_RATE_PER_S].max!, false],
+    ['spawnBurst', REGISTRY[K.SPAWN_ORG_BURST].max!, true],
+    ['spawnIpBurst', REGISTRY[K.SPAWN_ORG_BURST].max!, true],
+    ['mutRatePerS', ORG_MUT_RATE_MAX, false],
+    ['mutBurst', ORG_MUT_BURST_MAX, true],
+  ] as const) {
+    const v = set[field];
+    if (v === undefined) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > max || (integer && !Number.isInteger(v))) {
+      throw new Error(`set.${field} must be ${integer ? 'an integer' : 'a number'} above 0 and at most ${max} (unset it to inherit the tier or platform value), got ${JSON.stringify(v)}`);
+    }
+  }
+  // orgExecOutputMaxBytes reads anything at or under 16 as "unset" and clamps
+  // past the ceiling, so an operator would see one number stored and get
+  // another. Refused here; unset the field for the default.
+  if (set.execOutputMaxMiB !== undefined) {
+    const v = set.execOutputMaxMiB;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < EXEC_OUTPUT_MIN_MIB || v > EXEC_OUTPUT_MAX_MIB) {
+      throw new Error(`set.execOutputMaxMiB must be an integer from ${EXEC_OUTPUT_MIN_MIB} to ${EXEC_OUTPUT_MAX_MIB} (unset it for the default ${EXEC_OUTPUT_DEFAULT_MIB} MiB), got ${JSON.stringify(v)}`);
+    }
+  }
   if (typeof set.volMaxGiB === 'number' && (set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB
     || (set.volMaxGiB > VOL_GROW_MAX_GIB && !(VOL_SIZE_CLASSES_GIB as readonly number[]).includes(set.volMaxGiB)))) {
     throw new Error(`set.volMaxGiB must be at most ${VOL_GROW_MAX_GIB}, or exactly one of the size classes ${VOL_SIZE_CLASSES_GIB.filter((c) => c > VOL_GROW_MAX_GIB).join(', ')} GiB, got ${set.volMaxGiB}`);
+  }
+  // An org's own disk limits: a whole number above 0, at most the clamp. 0 is
+  // refused rather than stored: it would read as "the host's limits", which is
+  // what unsetting the field says.
+  for (const [field, max] of [['vmDiskMBps', ORG_VM_DISK_MBPS_MAX], ['vmDiskIOPS', ORG_VM_DISK_IOPS_MAX]] as const) {
+    const v = set[field];
+    if (v === undefined) continue;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || v > max) {
+      throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
+    }
   }
 
   // app_config is a GLOBAL table. This was the fourth writer of it still on the

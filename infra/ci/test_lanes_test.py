@@ -256,24 +256,23 @@ class PullRequestRules(unittest.TestCase):
             self.assertFalse(ok, title)
             self.assertTrue(any("label it `feature`" in p for p in problems), title)
         for title in ("fix(api): a", "test(giga): b", "docs: c", "evidence: d", "featured(x): e"):
-            self.assertTrue(tl.pr_verdict(self.needs(), title, ["ready-for-test"], lambda: None, lambda: ("success", "✅ · light 158/158"))[0], title)
-        self.assertTrue(tl.pr_verdict(self.needs(feature_evidence="success"), "perf(cas): b", ["ready-for-test", "feature"], lambda: None, lambda: ("success", "✅ x PASS · light 153/153"))[0])
+            self.assertTrue(tl.pr_verdict(self.needs(), title, ["ready-for-test"], lambda: None)[0], title)
+        self.assertTrue(tl.pr_verdict(self.needs(feature_evidence="success"), "perf(cas): b", ["ready-for-test", "feature"], lambda: None)[0])
 
     def test_a_one_commit_pr_is_judged_by_the_subject_its_squash_carries(self):
         # 2026-11-15 #3359: titled fix(billing), one commit perf(billing); the squash merged as perf(...)
         # and the release gate failed every candidate after it with "#3359 no evidence".
-        green = lambda: ("success", "✅ · light 158/158")
-        ok, problems, _ = tl.pr_verdict(self.needs(), "fix(billing): a", ["ready-for-test"], lambda: None, green,
+        ok, problems, _ = tl.pr_verdict(self.needs(), "fix(billing): a", ["ready-for-test"], lambda: None,
                                         subject="perf(billing): the parked-segment pass reads the parked boxes first")
         self.assertFalse(ok)
         self.assertTrue(any("only commit is a feat or perf commit" in p and "perf(billing)" in p for p in problems), problems)
         # Labelled a feature, or a subject that is not one: no rule.
         self.assertTrue(tl.pr_verdict(self.needs(feature_evidence="success"), "fix(billing): a", ["ready-for-test", "feature"],
-                                      lambda: None, green, subject="perf(billing): b")[0])
+                                      lambda: None, subject="perf(billing): b")[0])
         for subject in ("", "fix(billing): b", "featured: c"):
-            self.assertTrue(tl.pr_verdict(self.needs(), "fix(billing): a", ["ready-for-test"], lambda: None, green, subject=subject)[0], subject)
+            self.assertTrue(tl.pr_verdict(self.needs(), "fix(billing): a", ["ready-for-test"], lambda: None, subject=subject)[0], subject)
         # A feat/perf title already names the label once, not twice.
-        _, problems, _ = tl.pr_verdict(self.needs(), "perf(x): a", ["ready-for-test"], lambda: None, green, subject="perf(x): a")
+        _, problems, _ = tl.pr_verdict(self.needs(), "perf(x): a", ["ready-for-test"], lambda: None, subject="perf(x): a")
         self.assertEqual(sum("feature" in p for p in problems), 1, problems)
 
     def test_squash_subject_reads_only_a_one_commit_pr(self):
@@ -297,7 +296,7 @@ class PullRequestRules(unittest.TestCase):
     def test_a_label_event_repeats_the_suite_verdict_instead_of_greening_over_it(self):
         labels = ["ready-for-test", "feature"]
         quiet = self.needs("skipped", feature_evidence="success")   # adding `feature` after the suite ran
-        self.assertTrue(tl.pr_verdict(quiet, "perf(x): y", labels, lambda: "success", lambda: ("success", "✅ x PASS · light 153/153"))[0])
+        self.assertTrue(tl.pr_verdict(quiet, "perf(x): y", labels, lambda: "success")[0])
         ok, problems, _ = tl.pr_verdict(quiet, "perf(x): y", labels, lambda: "failure")
         self.assertFalse(ok)
         self.assertIn("last gate: failure", problems[-1])
@@ -326,10 +325,10 @@ class PullRequestRules(unittest.TestCase):
         # #3084's draft head a482d2ee1: the gate was skipped, GitHub read mergeable_state=clean, and the
         # head had no lane run. A draft's gate now runs and is red; ready, the same PR is judged as usual.
         n, labels = self.needs(feature_evidence="success"), ["ready-for-test", "feature"]
-        ok, problems, _ = tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: ("success", "✅"), draft=True)
+        ok, problems, _ = tl.pr_verdict(n, "perf(x): y", labels, lambda: None, draft=True)
         self.assertFalse(ok)
         self.assertIn("a draft", problems[0])
-        self.assertTrue(tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: ("success", "✅"), draft=False)[0])
+        self.assertTrue(tl.pr_verdict(n, "perf(x): y", labels, lambda: None, draft=False)[0])
         self.assertFalse(tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None, draft=True)[0])
 
     def test_the_draft_state_is_read_live(self):
@@ -348,34 +347,21 @@ class PullRequestRules(unittest.TestCase):
         self.assertIn("if: ${{ always() }}", gate)
         self.assertNotIn("draft", gate.split("if:")[-1].split("\n")[0])
 
-    def test_a_feature_pr_merges_only_once_its_dynamic_test_passed_on_this_head(self):
-        # pr-dynamic.py rolls the head onto the lane, runs its evidence's giga checks and posts
-        # `Benchmaxxer / dynamic`; a feature PR is red until that status is green on this exact head.
-        n, labels = self.needs(feature_evidence="success"), ["ready-for-test", "feature"]
-        ok, problems, _ = tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: None)
-        self.assertFalse(ok)
-        self.assertIn("has not happened on this head", problems[-1])
-        ok, problems, _ = tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: ("pending", "rolling the lane"))
-        self.assertFalse(ok)
-        self.assertIn("running on the lane: rolling the lane", problems[-1])
-        for st in ("failure", "error"):
-            ok, problems, _ = tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: (st, "❌ x FAIL"))
-            self.assertFalse(ok, st)
-            self.assertIn("did not pass on the lane: ❌ x FAIL", problems[-1])
-        self.assertTrue(tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: ("success", "✅"))[0])
-        def boom():
-            raise tl.urllib.error.URLError("down")
-        self.assertFalse(tl.pr_verdict(n, "perf(x): y", labels, lambda: None, boom)[0])     # unreadable: not a pass
-        self.assertFalse(tl.pr_verdict(n, "perf(x): y", labels, lambda: None)[0])           # no lookup: not proven
-        # Owner, 2026-11-09 ("enforced before merge, all should pass"): a fix needs its lane run too, the light
-        # suite as the bench ran it on this head (submitted as regress: no named check).
-        ok, problems, _ = tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None)
-        self.assertFalse(ok)
-        self.assertIn("lane run has not happened on this head", problems[-1])
-        self.assertFalse(tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None, lambda: ("failure", "❌ light suite failed"))[0])
-        self.assertTrue(tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None,
-                                      lambda: ("success", "✅ light suite + lifecycle (no named check) · light 158/158"))[0])
-        self.assertFalse(tl.pr_verdict(self.needs(), "feat(x): y", ["ready-for-test", "feature"], lambda: None, lambda: None)[0])
+    def test_a_pr_merges_on_its_suite_and_rules_without_a_lane_run(self):
+        # Owner 2026-12-06: the load lane gates prod (the pre-prod gate on staging's head), not main. A PR
+        # whose suite and rules pass is green with no `Benchmaxxer / dynamic` status at all, a feature too.
+        feat = self.needs(feature_evidence="success")
+        self.assertEqual(tl.pr_verdict(feat, "perf(x): y", ["ready-for-test", "feature"], lambda: None), (True, [], tl.verdict(feat)[2]))
+        self.assertTrue(tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None)[0])
+        # What still makes it red is unchanged: the suite, the PR's rules, its evidence.
+        self.assertFalse(tl.pr_verdict(self.needs(api_int="failure"), "fix(x): y", ["ready-for-test"], lambda: None)[0])
+        self.assertFalse(tl.pr_verdict(self.needs(), "feat(x): y", ["ready-for-test"], lambda: None)[0])   # no feature label
+        self.assertFalse(tl.pr_verdict(self.needs(), "fix(x): y", [], lambda: None)[0])                    # not admitted
+
+    def test_the_gate_reads_no_lane_status(self):
+        src = open(tl.__file__).read()
+        self.assertNotIn("Benchmaxxer / dynamic\"", src.split("def pr_verdict(")[1].split("\ndef ")[0])
+        self.assertNotIn("dynamic_status(", src)
 
     def test_a_feature_pr_with_red_evidence_is_red(self):
         self.assertFalse(tl.pr_verdict(self.needs(feature_evidence="failure"), "feat(x): y", ["ready-for-test", "feature"], lambda: None)[0])
