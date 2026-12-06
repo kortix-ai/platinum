@@ -64,13 +64,15 @@ type dlockTable struct {
 	// (another mount wanted the directory or the file): not served again
 	// until then, so a file two mounts lock goes to metad instead of
 	// costing the holder its lease at every renewed delegation. coolN:
-	// how many times in a row (the wait doubles, dlockCoolMin..Max).
+	// how many times in a row (the wait doubles, dlockCoolMin..Max). The
+	// least is longer than a directory's own wait after a recall (30 s),
+	// or the next lease would serve the file and be recalled again.
 	cool  map[uint64]time.Time
 	coolN map[uint64]int
 }
 
 const (
-	dlockCoolMin = 30 * time.Second
+	dlockCoolMin = 2 * time.Minute
 	dlockCoolMax = 10 * time.Minute
 )
 
