@@ -50,8 +50,9 @@ export const MAX_FIELD_CHARS = 1024;
 export const LOGIN_PACE = Object.freeze({ max: 10, windowS: 600 });
 /** Refusals in a row (login_failed) after which a credential stops until it is updated. */
 export const LOGIN_REFUSALS_MAX = 3;
-/** The guest step: a few page loads and up to MAX_STEPS forms. */
-const LOGIN_TIMEOUT_MS = 120_000;
+/** The guest step: a few page loads and up to MAX_STEPS forms. The script stops itself before it
+ *  (credentialGuest.ts LOGIN_DEADLINE_MS), so it is never killed with a login's tab open. */
+export const LOGIN_TIMEOUT_MS = 120_000;
 /** One login per credential at a time; a mark older than this (a crashed control plane) is stale. */
 export const LOGIN_LOCK_S = 150;
 
@@ -428,6 +429,7 @@ const GUEST_CODES: Record<string, [number, string]> = {
   fill_failed: [502, 'the login form could not be filled'],
   totp_clock: [502, 'the browser\'s clock is outside the TOTP codes sent to it'],
   browser_not_ready: [503, 'Chromium is not answering in the browser; retry shortly'],
+  login_timeout: [504, 'the login did not finish in time; it was stopped and its tab closed'],
 };
 
 /** The script's one-line answer, or why there is none. Never carries the output into an error,

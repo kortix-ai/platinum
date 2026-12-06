@@ -11,10 +11,10 @@ process.env.PT_SECRETS_KEY ??= '6c'.repeat(32);
 
 const {
   base32Decode, canonicalOrigin, canonicalOrigins, checkLoginUrl, credentialAad, credentialView, hotp, openSecret, originAllowed,
-  parseTotp, totpWindows, CredentialInputError, MAX_ORIGINS,
+  parseTotp, totpWindows, CredentialInputError, MAX_ORIGINS, LOGIN_TIMEOUT_MS,
 } = await import('./credentials');
 const { encryptWithAad } = await import('../secrets');
-const { loginCmd, CREDENTIAL_GUEST_SCRIPT, RESTRICTED_MARK } = await import('./credentialGuest');
+const { loginCmd, CREDENTIAL_GUEST_SCRIPT, RESTRICTED_MARK, LOGIN_DEADLINE_MS, CLOSE_WAIT_MS } = await import('./credentialGuest');
 const { readFileSync } = await import('node:fs');
 const { join } = await import('node:path');
 
@@ -128,6 +128,11 @@ test('a read shows the name, origins, login URL and has_totp: never a username, 
   for (const secret of ['alice@example.com', 'correct horse battery staple', 'JBSWY3DPEHPK3PXP', r.secretEnc.c]) expect(text).not.toContain(secret);
 });
 
+test('the guest step stops itself, closing its tab, before the exec timeout would kill it', () => {
+  // Killed, it would leave the tab to Chromium's dispose with the page's script on (credentialGuest.ts).
+  expect(LOGIN_DEADLINE_MS + 3 * CLOSE_WAIT_MS + 5_000).toBeLessThanOrEqual(LOGIN_TIMEOUT_MS);
+});
+
 test('the guest step takes the login as a file: its argv carries a path, never a value', () => {
   const argv = loginCmd('/var/lib/pt-browser-launch/login-01J.json');
   expect(argv).toEqual(['node', '-e', CREDENTIAL_GUEST_SCRIPT, '/var/lib/pt-browser-launch/login-01J.json']);
@@ -135,7 +140,7 @@ test('the guest step takes the login as a file: its argv carries a path, never a
   // that does not hide its context (the filter carries the mark).
   expect(CREDENTIAL_GUEST_SCRIPT.indexOf('fs.unlinkSync(payloadPath)')).toBeLessThan(CREDENTIAL_GUEST_SCRIPT.indexOf('await connect()'));
   // And proves its tab hidden from a client of the proxy before it types anything.
-  expect(CREDENTIAL_GUEST_SCRIPT).toContain('try { await proveHidden(tab.targetId, ctx); await untouched(cdp, ctx, tab.targetId); r = await login(tab, p); }');
+  expect(CREDENTIAL_GUEST_SCRIPT).toContain('const work = (async () => { await proveHidden(tab.targetId, ctx); await untouched(cdp, ctx, tab.targetId); return login(tab, p); })();');
   expect(readFileSync(join(import.meta.dir, 'guest/cdp-filter.cjs'), 'utf8')).toContain(RESTRICTED_MARK);
 });
 
