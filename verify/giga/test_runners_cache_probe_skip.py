@@ -4,6 +4,7 @@ On the lane the target already holds runner templates built from main's recipe, 
 tree's. The check must run on the image this tree's recipe builds (runner_image_2404.json's name), built
 from the spec when the target lacks it: an older image's run-job.sh does not take CI_RUNNER_CACHE on stdin."""
 import json
+import urllib.parse
 import unittest
 from unittest.mock import Mock
 
@@ -25,7 +26,8 @@ def fake_ctx(templates):
         if method == "GET" and path == "/v1/templates":
             return 200, [{"name": n, "state": "ready", "createdAt": t} for n, t in templates.items()], 1
         if method == "GET" and path.startswith("/v1/templates?name="):
-            return 200, [], 1
+            name = urllib.parse.unquote(path.split("=", 1)[1])
+            return 200, [{"id": "tpl_recipe", "name": n, "state": "ready"} for n in templates if n == name], 1
         if method == "POST" and path == "/v1/templates/from-spec":
             built.append(body["name"])
             return 202, {"id": "tpl_recipe"}, 1

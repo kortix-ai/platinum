@@ -302,17 +302,16 @@ def _templates(ctx, query=""):
     return [t for t in rows if isinstance(t, dict)]
 
 
-def _runner_template(ctx, exact=False):
+def _runner_template(ctx, from_spec=False):
     """The newest ready 24.04 runner template this target has, built here from the recipe if none.
-    exact: only the recipe's own image (runner_image_2404.json's name), for a check of what this
-    tree's recipe adds that an older image lacks."""
+    from_spec: the template of this release's own recipe (runner_image_2404.json), built if missing,
+    for a check of what the recipe changed rather than of whatever image the target runs."""
+    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
+                   key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
+    if built and not from_spec:
+        return built[-1]["name"]
     with open(RUNNER_SPEC) as f:
         spec = json.load(f)
-    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))
-                    and (not exact or t.get("name") == spec["name"])),
-                   key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
-    if built:
-        return built[-1]["name"]
     spec.pop("global", None)   # an org template: a tenant key cannot make a global one
     name = spec["name"]
     if not RUNNER_TEMPLATE.match(name):
@@ -427,7 +426,7 @@ def runners_cache_probe_skip(ctx):
     host drops guest connections to :7470, runners/caches.ts runnerCacheSwitch) skips run-job.sh's
     runner cache probe: one log line and no wait, where a probe on such a host waits about 6.9 s.
     run-job.sh must also take the key on stdin. Never registers with GitHub."""
-    name = _runner_template(ctx, exact=True)
+    name = _runner_template(ctx, from_spec=True)
     sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
     _, rc, _ = ctx.exec(sid, "grep -q 'CI_RUNNER_CACHE=\\*|' /opt/ci/run-job.sh", check_rc=False)
     if rc != 0:
@@ -439,6 +438,42 @@ def runners_cache_probe_skip(ctx):
     if int(m.group(1)) > 1000:
         raise Fail(f"{name}: the skipped probe still took {m.group(1)} ms")
     ctx.metric("runner_cache_probe_skipped_ms", int(m.group(1)))
+
+
+# run-job.sticky.sh's ci_sticky_never_kept, alone, as root in the VM, on a job file per case as the
+# JOB_STARTED hook writes it: what it prints is why the job's disk copy is skipped (empty: committed).
+STICKY_NEVER_KEPT = r"""d="$(mktemp -d)"; mkdir -p "$d/var/lib/ci/sticky"
+c() { printf '%s\n' "$@" > "$d/var/lib/ci/sticky/job"; printf '%s=' "$1"; RUN_JOB_ROOT="$d" bash -c '. /opt/ci/run-job.sticky.sh; ci_sticky_never_kept'; echo; }
+c pr event=pull_request repo=o/r repo_id=1 head_repo=o/r head_repo_id=1 ref=refs/pull/7/merge default_branch=main
+c branch event=push repo=o/r repo_id=1 ref=refs/heads/feature default_branch=main
+c main event=push repo=o/r repo_id=1 ref=refs/heads/main default_branch=main
+c fork event=pull_request repo=o/r repo_id=1 head_repo=x/r head_repo_id=2 ref=refs/pull/7/merge default_branch=main
+rm -rf "$d"
+"""
+
+
+@check("runners.sticky_skip_unkept", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_sticky_skip_unkept(ctx):
+    """A runner VM on a sticky disk skips the BuildKit trim, the Docker stop and the disk commit for
+    a job whose copy the sweep never promotes (runners/sticky.ts refusal): a pull request of the
+    repository's own branches and a push to another branch, as well as a fork's pull request. A push
+    to the default branch is still committed. Runs run-job.sticky.sh's ci_sticky_never_kept from this
+    release's runner image on one job file per case. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, STICKY_NEVER_KEPT, timeout_ms=30000)
+    got = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    want = {
+        "pr": "a job of event pull_request, which never writes the disk",
+        "branch": "a job on feature, not the default branch main",
+        "main": "",
+        "fork": "a pull request from a fork (x/r)",
+    }
+    bad = {k: got.get(k) for k, v in want.items() if got.get(k, "?").strip() != v}
+    if bad:
+        expected = {k: want[k] for k in bad}
+        raise Fail(f"{name}: ci_sticky_never_kept answered {bad!r}, expected {expected!r}")
+    ctx.metric("sticky_skip_cases", len(want))
 
 
 GIT_MIRROR_PROBE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runner_git_mirror_probe.sh")
