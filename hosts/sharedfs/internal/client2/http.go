@@ -432,8 +432,9 @@ func (s *store) fetchInto(ctx context.Context, fd *os.File, chunks []string) (in
 // putWidth: chunk PUTs one client keeps in flight (the transport's
 // MaxConnsPerHost). With -durability s3 or peer a PUT is answered only once
 // the chunk is in S3 or on the second metad, so a publish moves at most
-// putWidth MiB per ack time: 8 in flight capped an fsync near 80 MiB/s, and
-// with S3 PUTs of 100 ms 64 acked 409 MB/s, 128 560 MB/s, 256 764 MB/s
-// (metad.TestS3DurablePutThroughput). Each in flight holds its 1 MiB chunk,
-// here and on metad until S3 has it.
-const putWidth = 128
+// putWidth MiB per ack time: 8 in flight capped an fsync near 80 MiB/s. With
+// S3 PUTs of 100 ms metad acked 977 MB/s at 128 and 1497 MB/s at 256
+// (metad.TestS3DurablePutThroughput, medians of 3). Each in flight holds its
+// 1 MiB chunk here, and on metad until S3 has it (metad bounds what it holds
+// across clients: putAdmitMax).
+const putWidth = 256
