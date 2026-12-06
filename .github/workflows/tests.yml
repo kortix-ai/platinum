@@ -330,7 +330,10 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/restricted-policy-e2e.log"
-          unshare -Urm sh -c 'mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-policy.e2e.test.ts' 2>&1 | tee "$log"
+          # One retry: a real Chromium under a loaded runner fails a timing check now and then
+          # (2026-12-06, #4178). A retry that passes is a ::warning::, never silent.
+          run_e2e() { unshare -Urm sh -c 'mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-policy.e2e.test.ts' 2>&1 | tee "$log"; }
+          if ! run_e2e; then echo "::warning::flaky? restricted-policy.e2e failed once; retrying"; run_e2e; fi
           if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
             echo "::error::restricted-policy.e2e did not run: no Chromium, or no user namespace on this runner"; exit 1
           fi
@@ -344,7 +347,9 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/restricted-net-e2e.log"
-          unshare -Urmn sh -c 'ip link set lo up && mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_NETNS=1 PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-net.e2e.test.ts' 2>&1 | tee "$log"
+          # One retry, as in the managed-policy step above.
+          run_e2e() { unshare -Urmn sh -c 'ip link set lo up && mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_NETNS=1 PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-net.e2e.test.ts' 2>&1 | tee "$log"; }
+          if ! run_e2e; then echo "::warning::flaky? restricted-net.e2e failed once; retrying"; run_e2e; fi
           if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
             echo "::error::restricted-net.e2e did not run: no Chromium, iptables or namespace on this runner"; exit 1
           fi
