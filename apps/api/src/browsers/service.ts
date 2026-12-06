@@ -1073,7 +1073,8 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
     const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
     const miss = r.missed[0];
     if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
-    throw new BrowserError(502, 'proxy_exit_unreachable',
+    // 500, as every other proxy_exit_unreachable: the edge swaps a 502's body for its own page.
+    throw new BrowserError(500, 'proxy_exit_unreachable',
       `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
       + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
   }
@@ -2185,9 +2186,11 @@ export async function listBrowsers(auth: AuthCtx, limit: number, offset: number,
 const touch = (id: string) => db.update(browsers).set({ updatedAt: new Date() }).where(eq(browsers.id, id));
 
 /** What the CAPTCHA routes need of a browser (captcha.ts): its org, sandbox and settings. A deleted one is not found. */
-export async function captchaRow(auth: AuthCtx, id: string) {
+/** The browser whose CAPTCHA solves are asked for. `deleted`: a deleted one too (its report is read
+ *  after a trial, as GET /v1/browsers/:id reads it); a solve needs a live one. */
+export async function captchaRow(auth: AuthCtx, id: string, opts: { deleted?: boolean } = {}) {
   const [r] = await db.select({ id: browsers.id, orgId: browsers.orgId, sandboxId: browsers.sandboxId, captcha: browsers.captcha })
-    .from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.deletedAt), isNull(browsers.poolKey))).limit(1);
+    .from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), opts.deleted ? undefined : isNull(browsers.deletedAt), isNull(browsers.poolKey))).limit(1);
   if (!r) throw notFound();
   return r;
 }

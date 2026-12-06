@@ -2838,7 +2838,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // docs/internal/drive-to-shared.md). A run in this process: `volumes` (ids)
   // or `org_ids` (in that order, smallest drive first), at most `max`,
   // `parallel` volumes at once. `rollback` moves converted ones back.
-  // `dry_run` lists what a run would take. GET …/:id reads a run; POST
+  // `dry_run` lists what a run would take; a volume named in `volumes` that
+  // has its own retention is listed with blocked "own_retention" (a run
+  // stops it at the check). GET …/:id reads a run; POST
   // …/:id/stop stops it after the volumes in flight.
   .post('/vol/drive-to-shared', async (c) => {
     const body = z.object({

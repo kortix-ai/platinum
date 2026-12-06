@@ -3,6 +3,23 @@
 ## Unreleased
 
 ### Added
+- `VolumeData.retention` and `VolumeRetention`: a block volume's own history retention, `{ mode: 'never_expire' }` (optional
+  `max_stored_bytes`) or `{ mode: 'window', days, keep_last }`, null for the default policy. `volumes.create(name, { retention })`
+  and `volumes.open(name, { retention })` set it on a new volume (an open of an existing volume with another one is a 409
+  `retention_mismatch`); `volumes.setRetention(nameOrId, retention | null)` changes it. A `403 quota_exceeded` with
+  `limit: "stored_bytes"` on a `never_expire` volume names the way out; when its `max_stored_bytes` holds the budget
+  down and the budget without it takes the write, `QuotaExceededError.maxWithoutMaxStoredBytes` (the body's
+  `max_without_max_stored_bytes`) is that budget.
+- `files.upload(fill, { base_id })` lands the upload only with that commit as its parent, on the volume's head: another
+  write that landed first raises a `ConflictError` (`head_moved`) and nothing changes. It is never merged. An API that does
+  not echo `base_id` in its plan answer is refused with `base_id_unsupported` and the plan is cancelled. It needs an
+  upload of one plan (10,000 files).
+- `volume.redact(commits, { reason, dryRun?, confirmDataLoss? })` removes, for good, the content block volume versions added
+  or changed; every other version reads as before. `dryRun: true` returns the plan and changes nothing. A kept version that
+  still serves the content is a 409 `content_still_live` naming it and the path. A named version that changed only content
+  its base already serves is a 422 `nothing_to_redact` naming `added_by`, the version to add. `volume.redaction(id)` reads a
+  redaction back (`VolumeRedaction`). `VolumeCommit.redacted_at` marks a redacted version's tombstone; every other read of it is a
+  410 `version_redacted`.
 - `client.sandboxes.fromSnapshot(snapshotId, { waitForRunning })`: a new sandbox from one of your organization's
   snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
   snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a

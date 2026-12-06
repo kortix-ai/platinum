@@ -182,11 +182,16 @@ export class VolumeBusyError extends ConflictError {
 export class QuotaExceededError extends ForbiddenError {
   readonly limit?: string;
   readonly max?: number;
+  /** On a `stored_bytes` refusal of a `never_expire` volume whose `retention.max_stored_bytes` holds its budget down,
+   *  when the budget without that value takes the refused write: that budget (the body's `max_without_max_stored_bytes`).
+   *  A `PATCH` that removes `max_stored_bytes` gives it. Undefined when no such `PATCH` lets the write pass. */
+  readonly maxWithoutMaxStoredBytes?: number;
   constructor(status: number, body: unknown, message: string, code = 'quota_exceeded') {
     super(status, body, message, code);
     this.name = 'QuotaExceededError';
     this.limit = bodyField<string>(body, 'limit');
     this.max = bodyField<number>(body, 'max');
+    this.maxWithoutMaxStoredBytes = bodyField<number>(body, 'max_without_max_stored_bytes');
   }
 }
 

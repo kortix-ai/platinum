@@ -320,8 +320,11 @@ export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
 export const CAPTCHA_AGENT_FILE = `${LAUNCH_DIR}/captcha-agent.cjs`;
 export const CAPTCHA_AGENT_JS = guestFile('captcha-agent.cjs');
 export const CAPTCHA_CONFIG = `${LAUNCH_DIR}/captcha.json`;
-/** What the agent logs once it runs (guest/captcha-agent.cjs main). */
-export const CAPTCHA_AGENT_READY = /\[pt-captcha\] (watching for CAPTCHAs|manual mode)/;
+/** What the agent logs once it runs (guest/captcha-agent.cjs startLine), in each of its modes:
+ *  CAPTCHAs only, solving only when asked, or (mode "auto") every page on its egress. */
+const AGENT_START_LINES = ['watching for CAPTCHAs', 'manual mode', 'watching pages'] as const;
+const AGENT_READY_ERE = `\\[pt-captcha\\] (${AGENT_START_LINES.join('|')})`;
+export const CAPTCHA_AGENT_READY = new RegExp(AGENT_READY_ERE);
 /**
  * Puts the agent the create wrote beside its file in place (root's, 0644), then proves the
  * supervisor runs it from the log. Exit 3: not moved; 4: not running within `waitS` seconds.
@@ -329,7 +332,7 @@ export const CAPTCHA_AGENT_READY = /\[pt-captcha\] (watching for CAPTCHAs|manual
 export function captchaAgentInstallCmd(waitS: number): string[] {
   const tmp = `${CAPTCHA_AGENT_FILE}.new`;
   return ['sh', '-c', `chown root:root ${tmp} ${CAPTCHA_CONFIG} && chmod 644 ${tmp} && chmod 600 ${CAPTCHA_CONFIG} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
-i=0; until grep -aqE '\\[pt-captcha\\] (watching for CAPTCHAs|manual mode)' ${APP_LOG}; do
+i=0; until grep -aqE '${AGENT_READY_ERE}' ${APP_LOG}; do
   i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
 done`];
 }
@@ -533,6 +536,11 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
  * one command at a time, a page's connection got through in 19 of 20 reinstalls on Dev).
  * Idempotent. Exits non-zero when the rules did not go in, which ends the supervisor (after
  * RESTRICTED_NET_TRIES), or fails the create or the upgrade.
+ *
+ * One install at a time (RESTRICTED_NET_LOCK, flock, held by this shell only): the supervisor's and
+ * the create's own (restrictedNetCmd) start in the same millisecond on a restored guest, and both
+ * found no jump and added one (Dev 2026-12-06: two identical jumps in OUTPUT, packets through the
+ * chain twice). Where /run is not this user's to write (a test's user namespace), the lock is in /tmp.
  */
 export const RESTRICTED_NET_CHAIN = 'PT_RESTRICTED';
 export const RESTRICTED_NET_USER = 'kernel';
@@ -540,8 +548,13 @@ export const RESTRICTED_NET_USER = 'kernel';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 export const RESTRICTED_PROOF_PORT: number = (require('./guest/cdp-filter.cjs') as { PROOF_PORT: number }).PROOF_PORT;
 const LOOPBACK_PORT_EXEMPT = [CHROMIUM_CDP_PORT, PROXY_FORWARDER_PORT, RESTRICTED_PROOF_PORT];
+export const RESTRICTED_NET_LOCK = '/run/pt-restricted-net.lock';
+/** How long an install waits for one already running (each takes about half a second). */
+const RESTRICTED_NET_LOCK_WAIT_S = 10;
 export function restrictedNetScript(user: string = RESTRICTED_NET_USER, exempt: readonly number[] = LOOPBACK_PORT_EXEMPT): string {
   const c = RESTRICTED_NET_CHAIN;
+  const lock = `l=${RESTRICTED_NET_LOCK}; [ -w /run ] || l=/tmp/pt-restricted-net.lock
+exec 8>>"$l" && flock -w ${RESTRICTED_NET_LOCK_WAIT_S} 8 || exit 1`;
   const jump = `-m owner --uid-owner ${user} -j ${c}`;
   const rules = (t: string, loop: string, linkLocal: string, ports: readonly number[]) => {
     const commit = ['*filter', `:${c} -`,
@@ -553,7 +566,7 @@ export function restrictedNetScript(user: string = RESTRICTED_NET_USER, exempt: 
     return `j=; ${t} -w -C OUTPUT ${jump} 2>/dev/null || j='-I OUTPUT 1 ${jump}'
 printf '%s\\n' ${commit.map((l) => `'${l}'`).join(' ')} \${j:+"$j"} COMMIT | ${t}-restore -w --noflush || exit 1`;
   };
-  return `${rules('iptables', '127.0.0.0/8', '169.254.0.0/16', exempt)}\n${rules('ip6tables', '::1/128', 'fe80::/10', [])}\n`;
+  return `${lock}\n${rules('iptables', '127.0.0.0/8', '169.254.0.0/16', exempt)}\n${rules('ip6tables', '::1/128', 'fe80::/10', [])}\n`;
 }
 /** Succeeds when the rules are in this guest (a reboot from an older template empties them). */
 export const RESTRICTED_NET_CHECK = `iptables -w -C OUTPUT -m owner --uid-owner ${RESTRICTED_NET_USER} -j ${RESTRICTED_NET_CHAIN} 2>/dev/null && ip6tables -w -C OUTPUT -m owner --uid-owner ${RESTRICTED_NET_USER} -j ${RESTRICTED_NET_CHAIN} 2>/dev/null`;

@@ -54,6 +54,8 @@ const scratch = () => { const d = mkdtempSync(join(tmpdir(), 'pt-restricted-net-
 const proxyPort = 21000 + Math.floor(Math.random() * 4000) * 2, devtools = proxyPort + 1, proofPort = proxyPort + 2;
 /** A second CDP proxy in front of the same Chromium, started by a test of its own. */
 const secondProxy = proxyPort + 3;
+/** A third, for the test of the proof's own port. */
+const thirdProxy = proxyPort + 4;
 let lootHits: string[] = [];
 const loot = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => { lootHits.push(new URL(req.url).pathname); return new Response(`<title>loot</title>${LOOT}`, { headers: { 'content-type': 'text/html' } }); } });
 const site = Bun.serve({
@@ -68,7 +70,7 @@ const SITE = `http://pt-site.test:${site.port}`;
 const REBIND = `http://rebind.test:${loot.port}`;
 const PROXY = `ws://127.0.0.1:${proxyPort}/`;
 /** The rules as the guest installs them, for this namespace's one user and the ports the test needs. */
-const installRules = () => Bun.spawnSync(['sh', '-c', restrictedNetScript('0', [proxyPort, devtools, proofPort, site.port!, secondProxy])]);
+const installRules = () => Bun.spawnSync(['sh', '-c', restrictedNetScript('0', [proxyPort, devtools, proofPort, site.port!, secondProxy, thirdProxy])]);
 /** Without the rules the proxy's own policy proof refuses every client; with PT_TEST_NET_RULES=off,
  *  its network step is left out (as no production proxy can), so the routes show what gets through. */
 const NO_NET_FILTER = join(mkdtempSync(join(tmpdir(), 'pt-restricted-net-f-')), 'filter-no-net.cjs');
@@ -178,6 +180,46 @@ test.skipIf(!run)('route 2: a redirect to the loopback IP, with Runtime.evaluate
   c.close();
 }, 120_000);
 
+// Dev 2026-12-06: the proof's TLS site took another port whenever PROOF_PORT was in use, and the rules
+// refuse Chromium that port, so the proof failed and every client waited or got a 503. It now waits for
+// PROOF_PORT. Held when a fresh proxy's first client comes, it proves within 1 s of the port coming free,
+// and says so in its log line. It runs before the tests that flood the loopback and reinstall the rules:
+// after them a connection to the proof's port took 3 s here (a SYN sent again), which is not what it asserts.
+test.skipIf(!run || !RULES)('the proxy\'s policy proof waits for its own port: held at the start, it proves within 1 s of the port coming free', async () => {
+  const net = await import('node:net');
+  const holder = net.createServer();
+  await new Promise<void>((r) => holder.listen(proofPort, '127.0.0.1', () => r()));
+  const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+    env: { ...process.env, PT_PROXY_PORT: String(thirdProxy), PT_CHROMIUM_PORT: String(devtools), PT_PROXY_HOST: '127.0.0.1',
+      PT_CDP_FILTER_FILE: FILTER, PT_PROOF_PORT: String(proofPort), PT_BROWSER_CDP_ACCESS: 'restricted',
+      PT_CDP_DOWNLOAD_DIR: join(scratch(), 'dl') } as Record<string, string>,
+    stdout: 'pipe', stderr: 'inherit',
+  });
+  procs.push(p);
+  let out = '';
+  const reader = p.stdout.getReader();
+  (async () => { for (;;) { const { value, done } = await reader.read(); if (done) return; out += new TextDecoder().decode(value); } })();
+  for (let i = 0; i < 50; i++) {
+    await Bun.sleep(100);
+    if (await fetch(`http://127.0.0.1:${thirdProxy}/`).then(() => true, () => false)) break;
+  }
+  const t0 = Date.now();
+  const status = upgradeStatus(thirdProxy);
+  await Bun.sleep(300);
+  const freed = Date.now();
+  holder.close();
+  expect(await status).toStartWith('HTTP/1.1 101 ');
+  const after = Date.now() - freed;
+  for (let i = 0; i < 20 && !out.includes('policy proof'); i++) await Bun.sleep(50);
+  const line = out.split('\n').find((l) => l.includes('policy proof')) ?? '';
+  console.log('[restricted-net] proof with its port held 300 ms:', JSON.stringify({ total_ms: Date.now() - t0, after_free_ms: after, line }));
+  expect(after).toBeLessThan(1000);
+  expect(line).toContain('policy proof passed');
+  expect(line).toContain(`port=${proofPort} (tries `);
+  expect(line).toContain('in use: yes');
+  p.kill(9);
+}, 60_000);
+
 test.skipIf(!run)('the create\'s proof sees the rules: 0 with them, 6 without', async () => {
   const [, , , , js] = restrictedCdpProbeCmd(15);
   const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${proxyPort},C=${devtools};`)], { stdout: 'pipe', stderr: 'ignore' });
@@ -251,3 +293,4 @@ test.skipIf(!run || !RULES)('the proxy\'s own policy proof needs the rules: with
   expect(await c.text(s)).toBe('a public site');
   c.close();
 }, 60_000);
+
