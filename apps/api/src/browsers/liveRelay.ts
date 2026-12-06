@@ -140,10 +140,11 @@ import {
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
-  CONTROL_METHODS, evaluationAnswer, filter, gateCommand, judgeEvent, namedContext, newGateState, parseMessage, POLICIES, screencastFrame, sessionShows,
+  CONTROL_METHODS, evaluationAnswer, filter, gateCommand, judgeEvent, namedContext, newGateState, parseMessage, policyFor, POLICIES, screencastFrame, sessionShows,
   stripAnswer, thrownAnswer, VIEW_METHODS,
-  type FilterState, type Gate, type GateState, type HandoffBlock, type LiveMode, type RefusedContext,
+  type FilterState, type Gate, type GateState, type HandoffBlock, type LiveMode, type Policy, type RefusedContext,
 } from './liveScope';
+import { originGuard } from './liveOrigins';
 
 const POLL_MS = HANDOFF_POLL_MS;
 /** After a tab was last seen on a page a link does not show, how long its frames and stills stay
@@ -161,6 +162,14 @@ let discoveryStartMs = 10_000;
 /** A read older than this is not trusted for a new connection: it reads again first. */
 const FRESH_MS = POLL_MS;
 const CONNECT_READ_TIMEOUT_MS = 2000;
+/** How long an agent's command waits for a read of the handoffs, when it meets this process fenced
+ *  with no handoff known (agentWaits), before it is refused as fenced. One poll is three statements;
+ *  a process's first one also opens its own database client, which can take longer than the connect's
+ *  own 2 s wait (ensureFresh). With that wait, under FENCE_AFTER_MS: past it, an outage. */
+const AGENT_WAIT_MS = 5000;
+let agentWaitMs = AGENT_WAIT_MS;
+/** Commands, or bytes of them, an agent may have waiting at once; past either, refused as fenced. */
+const AGENT_WAIT_MAX = 256, AGENT_WAIT_BYTES = 1 << 20;
 /** How long a display stream waits for the display's RFB greeting before it closes. */
 let screenGreetingMs = 10_000;
 /** From this long after the last landed read was sent, this process may be missing a handoff whose
@@ -195,6 +204,10 @@ type Ws = import('bun').ServerWebSocket<SandboxProxyWSData>;
 type TargetInfo = { targetId: string; type?: string; url?: string; [k: string]: unknown };
 type LiveState = {
   link: LiveClaims; sessions: Map<string, { targetId?: string; type?: string; url?: string }>; st: FilterState;
+  /** The link's scope: its mode's, or, limited to origins, that with its rules on top (liveScope.ts policyFor). */
+  policy?: Policy;
+  /** A link limited to origins: its rules as the guest must name them first (limitUpstream), and whether it has. */
+  guard?: { want: string; acked: boolean };
   /** Target discovery is on for this connection (the relay's own Target.setDiscoverTargets answered). */
   ready: boolean;
   /** Client messages that came before that answer, in order. */
@@ -243,6 +256,8 @@ type AgentState = {
   contexts: Map<string, { sessionId: string; context: Context; bytes: number }>;
   inflight: Map<string, RefusedContext>;
   announced: Set<string>; announcedIn?: string;
+  /** Its commands waiting for this process's next read of the handoffs (agentWaits), in order. */
+  waiting?: { msgs: string[]; bytes: number };
 };
 type CdpTag = { live?: LiveState; screen?: ScreenState; agent?: AgentState; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
@@ -747,10 +762,13 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     if (!row) return refused('no-browser');
     // A headless browser has no display to stream: its view is the CDP screencast. A headful one
     // streams it behind flags.browser_display_stream (per org: browserDisplayStream).
-    // A drive link has none either (live.ts screenFor).
+    // A drive link or a link limited to origins has none either (live.ts screenFor).
     const headful = kindOfTemplate(row.template) === 'headful';
-    const display = headful && browserDisplayStreamEnabled(link.o) && screenFor(link.m);
-    if (screen && !display) return refused(!headful ? 'no-display' : !screenFor(link.m) ? 'screen-drive' : 'screen-off');
+    const limited = !!link.a?.length;
+    const display = headful && browserDisplayStreamEnabled(link.o) && screenFor(link.m, limited);
+    if (screen && !display) {
+      return refused(!headful ? 'no-display' : link.m === 'drive' ? 'screen-drive' : limited ? 'screen-limited' : 'screen-off');
+    }
     const rev = await db.execute(sql`SELECT 1 FROM token_revocations WHERE token = ${revocationKey(link.b, link.k)} LIMIT 1`) as any[];
     if (rev.length) return refused('revoked');
     if (link.h) {
@@ -772,6 +790,7 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     const g = JSON.parse(Buffer.from(inner.split('.')[0]!, 'base64url').toString('utf8')).g ?? 0;
     if (g !== link.g) return refused('rotated');
     url.searchParams.set('t', inner);
+    limitUpstream(url, link);
     const headers = new Headers(req.headers);
     for (const h of ['x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) headers.delete(h);
     return { req: new Request(url.toString(), { method: req.method, headers }), link, screen, display };
@@ -810,6 +829,7 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, 
     const sessions = new Map();
     const live: LiveState = {
       link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false,
+      policy: policyFor(link.m, link.a), ...(link.a ? { guard: { want: link.a.join(','), acked: false } } : {}),
       stills: new Map(), heldUntil: new Map(), frameWait: new Map(), input: [], inputBytes: 0, inputMoves: 0, lastMove: false,
       screen: !!opts.display,
     };
@@ -1130,6 +1150,7 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
   return {
     data: ws.data,
     send: (m: string | Uint8Array) => {
+      if (live.guard && !live.guard.acked) return guardAck(ws, live, typeof m === 'string' ? parseMessage(m) : undefined);
       if (typeof m !== 'string') return ws.send(m);
       const o = parseMessage(m);
       const mine = ownAnswer(own, o);
@@ -1177,6 +1198,28 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
     close: (code?: number, reason?: string) => ws.close(code, reason),
     getBufferedAmount: () => ws.getBufferedAmount(),
   };
+}
+
+/** The guest's limit for a link limited to origins (guest/origin-guard.cjs), asked for in the
+ *  upstream request's query (the edge strips only the preview token): any the client put there is
+ *  dropped, and the link's own rules, from its signed token, go in their place. */
+export function limitUpstream(url: URL, link: LiveClaims): void {
+  for (const k of [...url.searchParams.keys()]) if (k.toLowerCase() === originGuard.PARAM) url.searchParams.delete(k);
+  if (link.a?.length) url.searchParams.set(originGuard.PARAM, link.a.join(','));
+}
+
+/** A limited link's first message from the guest must be its guard's `Platinum.originGuard`, naming
+ *  exactly the link's rules: until then none of the client's messages go on (they are held, as for
+ *  discovery). Anything else first is a guest whose proxy does not limit links (it predates them, or
+ *  ignored the query): the link closes, and never runs unlimited. Counts as delivered (1 byte). */
+function guardAck(ws: Ws, live: LiveState, m: any): number {
+  const got = m?.method === 'Platinum.originGuard' && Array.isArray(m.params?.origins) ? m.params.origins.join(',') : null;
+  if (got !== live.guard!.want) {
+    closeWs(ws, 1011, 'live link: this browser cannot limit a live link to origins (its CDP proxy predates allowed_origins); create a new browser');
+    return 1;
+  }
+  live.guard!.acked = true;
+  return 1;
 }
 
 /** What the edge leg delivers a display stream's guest messages to: RFB through the session (what
@@ -1242,7 +1285,7 @@ function discoveryEvent(live: LiveState, e: any): boolean | undefined {
     live.infos.set(t.targetId, t);
     live.st.targets.set(t.targetId, { type: t.type, url: t.url });
     // Seen on a page this link does not show: its pictures are held until holdMs after the last sighting.
-    const isWeb = POLICIES[live.link.m as LiveMode]?.webTarget ?? filter.webTarget;
+    const isWeb = live.policy?.webTarget ?? filter.webTarget;
     if (!isWeb({ type: t.type, url: t.url })) hide(live, t.targetId);
   } else if (e.method === 'Target.targetDestroyed' && typeof e.params?.targetId === 'string') {
     live.infos.delete(e.params.targetId);
@@ -1264,7 +1307,7 @@ function hide(live: LiveState, targetId: string) {
  *  still, a shown frame has come since it was (or FRAME_WAIT_MS passed). Best effort: it knows where
  *  a tab is from what Chromium reports. */
 function liveShows(live: LiveState, sessionId: string, still = false): boolean {
-  const policy = POLICIES[live.link.m as LiveMode];
+  const policy = live.policy;
   const tid = live.sessions.get(sessionId)?.targetId;
   if (!policy || !sessionShows(policy, live.sessions, live.st, sessionId)) {
     if (tid !== undefined) hide(live, tid);
@@ -1322,6 +1365,17 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
     return true;
   }
   const t = text(message);
+  // Fenced with no handoff known (no read landed yet: a cold process, or one that went idle as the
+  // agent reconnected): its commands wait for the read this process is making, in order, rather than
+  // be refused for a moment's ignorance (Prod 2026-12-05: 2 of 12 reconnects within a second of a
+  // close refused Browser.setDownloadBehavior, which agent-browser and Playwright send on connect).
+  if (tag.agent && (tag.agent.waiting || agentWaits(ws.data.sbxId))) return waitForRead(ws, tag, t);
+  return agentCommand(ws, tag, t);
+}
+
+/** An agent's command judged by what holds its browser now: false when nothing does (the gateway
+ *  forwards it as it came), true when handled here (forwarded as the hold lets, or answered). */
+function agentCommand(ws: Ws, tag: CdpTag, t: string): boolean {
   const gate = agentHold(ws.data.sbxId);
   // What goes on to Chromium under the agent's own id is noted (noteInflight): all of it with no
   // hold (the gateway forwards it), and what block "input" lets through. Under block "all"
@@ -1339,11 +1393,49 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   return true;
 }
 
+/** This process is fenced only for want of a read it is able to make: reading (not retired, the poll
+ *  on) and no handoff known for this browser (a known one holds the agent as it always did). */
+const agentWaits = (sbxId: string) => pollingOn && !retired && fenced() && !activeGate(sbxId);
+
+/**
+ * An agent's command that meets agentWaits waits, with every command after it, for a read of the
+ * handoffs to land, at most agentWaitMs, then all are judged in order as they would have been (a read
+ * that shows a handoff holds them under it; none landing refuses them as fenced, as before). Past
+ * AGENT_WAIT_MAX commands or AGENT_WAIT_BYTES waiting, one is refused as fenced at once.
+ */
+function waitForRead(ws: Ws, tag: CdpTag, t: string): true {
+  const agent = tag.agent!;
+  if (agent.waiting && (agent.waiting.msgs.length >= AGENT_WAIT_MAX || agent.waiting.bytes + t.length > AGENT_WAIT_BYTES)) {
+    const gate = agentHold(ws.data.sbxId);
+    const v = gate && gateCommand(t, gate, agent.gate);
+    if (v && 'reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
+    return true;
+  }
+  if (agent.waiting) { agent.waiting.msgs.push(t); agent.waiting.bytes += t.length; return true; }
+  const waiting = agent.waiting = { msgs: [t], bytes: t.length };
+  const until = Date.now() + agentWaitMs;
+  void (async () => {
+    while (agentWaits(ws.data.sbxId) && Date.now() < until && ws.readyState === 1) {
+      const before = lastReadAt;
+      await Promise.race([pollOnce(), sleep(Math.max(0, until - Date.now()))]);
+      if (lastReadAt === before) await sleep(Math.min(100, Math.max(0, until - Date.now())));
+    }
+    // Judged in order; a command that comes meanwhile queues behind them until the last is judged.
+    while (waiting.msgs.length) {
+      const m = waiting.msgs.shift()!;
+      if (ws.readyState !== 1) break;
+      if (!agentCommand(ws, tag, m)) forwardSandboxProxyMessage(ws, m);
+    }
+    agent.waiting = undefined;
+  })().catch((e) => { agent.waiting = undefined; console.warn('[browsers] live: an agent\'s wait for a read failed:', (e as Error).message); });
+  return true;
+}
+
 /** A live link's command (parsed as `m`), judged by its scope: forwarded, or answered here. */
 function liveCommand(ws: Ws, live: LiveState, t: string, m: any) {
   if (clientDiscovery(ws, live, m)) return;
   // A mode this process has no policy for takes nothing (never the restricted filter's own default).
-  const policy = POLICIES[live.link.m as LiveMode];
+  const policy = live.policy;
   if (!policy) {
     send(ws, { id: Number.isSafeInteger(m?.id) ? m.id : 0, error: { code: -32601, message: `this live link's mode (${String(live.link.m)}) takes no command here` } });
     return;
@@ -1555,7 +1647,7 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
     const gate = gates.get(link.s);
     reply({
       result: {
-        mode: link.m, link_id: link.k, browser_id: link.b, expires_at: new Date(link.x * 1000).toISOString(),
+        mode: link.m, link_id: link.k, browser_id: link.b, expires_at: new Date(link.x * 1000).toISOString(), origin_rules: link.a ?? null,
         handoff: handoffInfo(gate), own_handoff: !!link.h && gate?.id === link.h, screen: live.screen,
       },
     });
@@ -1611,6 +1703,7 @@ export const _test = {
   /** A client made as the relay's own are (without the watchdog), for a test's wrapper around it. */
   makePollDb: () => makeRaw('test').db,
   setDiscoveryStartMs(ms: number) { discoveryStartMs = ms; },
+  setAgentWaitMs(ms: number) { agentWaitMs = ms; },
   setHoldMs(ms: number) { holdMs = ms; },
   setScreenGreetingMs(ms: number) { screenGreetingMs = ms; },
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */
@@ -1621,7 +1714,7 @@ export const _test = {
     lastReadAt = 0; ackedAt = null; ackSentAt = -Infinity; wroteRow = false; gcAt = 0; steps = Promise.resolve(); retired = false;
     pollSeq = 0; seenIn.clear(); redo = false;
     pollingOn = true; discoveryStartMs = 10_000; screenGreetingMs = 10_000; holdMs = 300; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;
-    watchdogMs = POLL_DEADLINE_MS + 1000; localSlackMs = 5000;
+    watchdogMs = POLL_DEADLINE_MS + 1000; localSlackMs = 5000; agentWaitMs = AGENT_WAIT_MS;
     if (timer) { clearInterval(timer); timer = null; }
   },
 };

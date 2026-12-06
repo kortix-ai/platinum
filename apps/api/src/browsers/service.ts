@@ -33,13 +33,13 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAnswerAtRestoreOn, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, cfgBool, cfgNumber, K } from '../config';
+import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
 } from './image';
@@ -50,19 +50,23 @@ import {
 import type { Geo } from './geo';
 import {
   EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
-  type Follow, type ProxyRequest, type ResolvedProxy,
+  resolvedTarget, type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
 import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
-import { attachedView, type AttachedExtension } from './extensions';
+import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
 import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
+import { targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
+import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
+import { solverConfigured } from './captchaSolver';
 import { inFlightOnce } from './inflight';
 import { waitForCdp } from './cdpWait';
 import { finishRecording, reassertHandoffHold, recorderSettings, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
 import type { RecorderSettings } from './recordingGuest';
+import type { ProfileStep } from './profiles';
 import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
 
@@ -163,11 +167,17 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     web_bot_auth: b.webBotAuthTokenHash !== null,
     // CAPTCHA solving (captcha.ts): off, or the mode and the caps in force.
     captcha: captchaView(b.captcha),
+    // mode "auto" (auto.ts): the browser picks its egress and moves when a site blocks it.
+    mode: b.auto ? 'auto' as const : null,
+    auto: autoView(b.auto),
     // Whether it clicks Cloudflare Turnstile checkboxes itself (guest/captcha-solver.cjs), as created.
     solve_captchas: b.solveCaptchas,
     // The org's login credentials it may sign in with (credentials.ts): ids, never a value.
     credential_ids: b.credentialIds ?? [],
     metadata: metadataView(b.metadata),
+    // The profile it started from, and whether it saves back into it at every stop (persist.ts).
+    profile_id: b.profileId ?? null, persist: b.persist,
+    last_persist_at: b.lastPersistAt?.toISOString() ?? null, last_persist_error: b.lastPersistError ?? null,
     // Created with record: true: its running periods are recorded (recordings.ts).
     record: b.record,
     // The page's viewport the create asked for; null: the fingerprint's drawn window.
@@ -714,12 +724,25 @@ async function failAndClean(auth: AuthCtx, id: string, why: string, afterReady =
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
   if (!afterReady && row?.readyAt && !row.failedAt && !row.deletedAt) return false;
   if (!row) return true;
+  let swept = true;
   try { await deleteSandboxes(auth, row); }
-  catch (e) { console.warn('[browsers] cleanup', id, (e as Error).message); return true; }
+  catch (e) { console.warn('[browsers] cleanup', id, (e as Error).message); swept = false; }
+  // A create that failed gives its profile back: another create may take it now.
+  await releaseProfile(row, auth.role === 'admin');
+  if (!swept) return true;
   const done = new Date();
   await db.update(browsers).set({ deletedAt: done, updatedAt: done })
     .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNotNull(browsers.failedAt)));
   return true;
+}
+
+/** A browser that is gone (deleted, or its create failed) gives up the profile it holds
+ *  (profileLease.ts). Only one that may hold one costs a statement: a persist browser always took
+ *  it, any other only under the org's browserAccounts grant (exclusive: true). */
+async function releaseProfile(b: Pick<Row, 'id' | 'orgId' | 'persist'>, isAdmin = false): Promise<void> {
+  if (!b.persist && !browserAccountsEnabled(b.orgId, isAdmin)) return;
+  const { releaseLease } = await import('./profileLease');
+  await releaseLease(b.orgId, b.id).catch((e) => console.warn('[browsers] profile release', b.id, (e as Error).message));
 }
 
 // A create whose client closed the request before the browser was handed out, and that sent no
@@ -771,14 +794,24 @@ type CreateInput = {
   web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** With profileId: save into the profile at every stop the API makes (persist.ts), holding it (profileLease.ts). */
+  persist?: boolean;
   /** The browser clicks Cloudflare Turnstile and challenge checkboxes itself (guest/captcha-solver.cjs). */
   solve_captchas?: boolean;
   /** Created from a sealed profile: the browser is marked (sealed_at) and saves only into sealed profiles. */
   sealed?: boolean;
+  /** A holding create's (persist or exclusive) profile read, run once the lease is held: its `sealed` and `prepare` stand for the two above. */
+  loadProfile?: () => Promise<{ pin: Machine | null; sealed: boolean; prepare?: ProfileStep }>;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
-  /** CAPTCHA solving (captcha.ts), checked by the route; null or absent = off. */
+  /** CAPTCHA solving (captcha.ts), checked by the route; null = off, absent = not given (mode
+   *  "auto" may then turn it on). */
   captcha?: CaptchaSettings | null;
+  /** "auto" (auto.ts): what the caller left out is chosen by the browser, and its egress changes
+   *  when a site blocks it. Resolved by the create into `auto`. */
+  mode?: 'auto';
+  /** Set by the create for mode "auto": the browser's egress state (auto.ts autoAtCreate). */
+  auto?: AutoState;
   /** Record every running period as video (recordings.ts). */
   record?: boolean;
   /** The page's viewport, headless only (fingerprint.ts withViewport). */
@@ -793,11 +826,18 @@ type CreateInput = {
   /** Runs before the browser is handed out (a saved profile's load): once Chromium answers, or,
    *  marked `early`, at once on a restored create (it waits for Chromium itself).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
-  prepare?: ((sandboxId: string, opts?: { chromiumUp?: boolean }) => Promise<void>) & { early?: boolean };
-  /** Runs with the new browser's id before anything is made (profileLease.ts holdExclusive): its
-   *  BrowserError refuses the create. The caller releases what it took if the create then fails. */
-  claim?: (browserId: string) => Promise<void>;
+  prepare?: ProfileStep;
+  /** With profileId and the org's browserAccounts grant (checked by the route): hold the profile
+   *  without persisting into it (profileLease.ts). A persist create always holds it. */
+  exclusive?: boolean;
 };
+
+/** mode "auto" at create (auto.ts autoCreateFields): fills only what the caller left out. */
+async function withAuto(auth: AuthCtx, input: CreateInput): Promise<CreateInput> {
+  try {
+    return { ...input, ...await autoCreateFields(auth.orgId, input, captchaSolvingEnabled(auth.orgId) && solverConfigured()) };
+  } catch (e) { if (e instanceof AutoError) throw new BrowserError(e.status, e.code, e.message); throw e; }
+}
 
 /** `clientSignal`: the create request's own (the route passes it), aborted when the client
  *  disconnects. A create without an Idempotency-Key whose client is gone before the browser is
@@ -816,6 +856,7 @@ export async function createBrowser(
     : undefined;
   const replayed = await prior();
   if (replayed) return { status: 200, body: await replay(auth, replayed) };
+  if (input.mode === 'auto') input = await withAuto(auth, input);
 
   // Checked before anything exists, so a bad zone or locale is a 400, not a failed browser.
   if (input.fingerprint) {
@@ -854,30 +895,32 @@ export async function createBrowser(
   // the control plane holds its recordings to, whatever the config says later.
   if (input.record) input = { ...input, recorder: recorderSettings() };
   // A proxy, request signing, restricted CDP, the CAPTCHA solver, recording, a viewport and extensions all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha || !!input.auto
     || !!input.record || !!input.viewport || !!input.extensions?.length);
   const id = `brw_${ulid()}`;
-  if (input.claim) await input.claim(id);
-  const proxy = input.proxy ? resolveProxy(input.proxy) : null;
+  const proxy = input.proxy ? resolveProxy(input.proxy, auth.orgId) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
-  const cap = input.captcha ? mintCaptchaToken(id) : null;
+  // The guest's agent presents this token for the CAPTCHA routes and for auto's (captcha.ts).
+  const cap = input.captcha || input.auto ? mintCaptchaToken(id) : null;
   // The machine it presents (fingerprint.ts machineFor), drawn only for the current recipe's
   // guest. It goes on the row for a save to pin; a browser without one presents Chromium as it
   // is, on the guest's own OS.
-  const machine = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template
+  let machine = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template
     ? null : machineFor(input, id, browserDefaultPlatform());
   const insert = (q: Pick<typeof db, 'insert'>) => q.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     ...(cap ? { captcha: input.captcha!, captchaTokenHash: cap.hash } : {}),
-    metadata: input.metadata ?? null, solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? null,
+    ...(input.auto ? { auto: input.auto } : {}),
+    metadata: input.metadata ?? null, profileId: input.profileId ?? null, persist: !!input.persist,
+    solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? null,
     fingerprint: machine ?? { platform: 'linux' },
     ...(input.recorder ? { recordingLimits: { maxSegmentMs: input.recorder.maxSegmentMs, maxSegmentBytes: input.recorder.maxSegmentBytes } } : {}),
     ...(input.extensions?.length ? { extensions: input.extensions.map(attachedView) } : {}),
     ...(input.credentialIds?.length ? { credentialIds: input.credentialIds } : {}),
     cdpAccess: input.cdp_access ?? 'full',
-    sealedAt: input.sealed ? new Date() : null,
+    sealedAt: input.sealed ? new Date() : null, pristineAt: new Date(),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -891,6 +934,41 @@ export async function createBrowser(
     const winner = await prior();
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
+  }
+  // The profile's one holder (profileLease.ts): a persist create always, an exclusive one under the
+  // grant. Taken once the row exists, so a holder left by a create that died is judged by its row;
+  // before any sandbox. Refused, the row goes as a refusal before any sandbox does, so a retry with
+  // the key tries again.
+  if (input.profileId && (input.persist || input.exclusive)) {
+    const { takeLease } = await import('./profileLease');
+    try { await takeLease(auth.orgId, input.profileId, id); }
+    catch (e) { await db.delete(browsers).where(eq(browsers.id, id)); throw e; }
+  }
+  // The profile is read once the lease is held: no save of a previous holder lands after the read.
+  // That read is also where its pinned machine and seal come from, so the machine the row recorded
+  // above (drawn without the pin) is drawn again from it, and rewritten when it differs.
+  if (input.loadProfile) {
+    try {
+      const { sealed, prepare, pin } = await input.loadProfile();
+      // The route checked the extensions against the seal as it stood then: a profile sealed since (or only
+      // now read) still keeps out one that could export its state.
+      if (sealed && input.extensions?.length) {
+        const why = await sealedExtensionRefusal(auth.orgId, input.extensions);
+        if (why) throw new BrowserError(400, 'extension_not_allowed', `extensions: ${why}`);
+      }
+      input = { ...input, sealed, prepare, profilePin: pin };
+      const pinned = machine ? machineFor(input, id, browserDefaultPlatform()) : null;
+      const moved = !!pinned && (pinned.seed !== machine!.seed || pinned.platform !== machine!.platform);
+      if (moved) machine = pinned;
+      if (sealed || moved) {
+        await db.update(browsers).set({ ...(sealed ? { sealedAt: new Date() } : {}), ...(moved ? { fingerprint: machine! } : {}) })
+          .where(eq(browsers.id, id));
+      }
+    } catch (e) {
+      await releaseProfile({ id, orgId: auth.orgId, persist: !!input.persist }, auth.role === 'admin');
+      await db.delete(browsers).where(eq(browsers.id, id));
+      throw e;
+    }
   }
   return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal, cap?.token ?? null) };
 }
@@ -962,13 +1040,25 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
   // through the session the sandbox now uses. No exit in the asked country within its budget fails
   // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
   // its own session first) leaves the lookup to the guest, as with the race off.
+  // A targeted race passed over exits in the country but outside the rest of the target (its ASN, or
+  // with strict_target its state or city): with none left, the create fails with that target's code,
+  // as the guest's check would after the same tries.
   const r = opts.race?.settled ? await opts.race.settled : null;
   if (r && !r.win && r.tried > 0) {
+    const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
+    const miss = r.missed[0];
+    if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
     throw new BrowserError(502, 'proxy_exit_unreachable',
       `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
       + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
   }
-  const exit = r?.win && r.kept ? { ip: r.win.ip, country: r.win.country } : undefined;
+  // The exit the race kept is the one used: its IP and country, and for a targeted race its city,
+  // region, AS number and zone too, are what the browser's read records (proxyView: exit_ip, and
+  // exit_city, exit_region, exit_asn, exit_in_target).
+  const exit = r?.win && r.kept
+    ? { ip: r.win.ip, country: r.win.country, timezone: r.win.timezone ?? null,
+      ...(r.win.city ? { city: r.win.city } : {}), ...(r.win.region ? { region: r.win.region } : {}), ...(r.win.asn != null ? { asn: r.win.asn } : {}) }
+    : undefined;
   const applied = await applyProxy(sandboxId, proxy, {
     geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
     saver: opts.saver ?? false, ads: opts.ads ?? false,
@@ -995,13 +1085,19 @@ const validZone = (tz: unknown): tz is string => {
   try { checkFingerprintInput({ timezone: tz }); return true; } catch { return false; }
 };
 
+/** A managed target as a short stable string: its fields in a fixed order, hashed. */
+const targetKeyOf = (proxy: Extract<ResolvedProxy, { type: 'managed' }>): string =>
+  createHash('sha256').update(JSON.stringify(Object.entries(targetFields(resolvedTarget(proxy))).sort(([x], [y]) => (x < y ? -1 : 1)))).digest('hex').slice(0, 12);
+
 /** The proxy session a profile's exit belongs to, which keys its remembered zone. A managed exit
  *  is kept per (org, profile, requested country) (residentialGrants.ts); a custom proxy is its type,
  *  host and port (hashed, never its credentials) and requested country. Not the country the exit
  *  lands in: a run that names no country, or another proxy, exiting in the same country would
  *  otherwise overwrite this session's zone. */
 function exitSessionKey(proxy: ResolvedProxy, country: string): string {
-  if (proxy.type === 'managed') return `managed:${country}`;
+  // A targeted exit (a state, city, ASN or the mobile pool) is its own session: the same profile in two
+  // cities remembers two exits (residentialTargeting.ts targetedSessionKey keeps the provider's apart).
+  if (proxy.type === 'managed') return proxy.target ? `managed:${country}:${targetKeyOf(proxy)}` : `managed:${country}`;
   const where = createHash('sha256').update(`${proxy.upstream.host.toLowerCase()}:${proxy.upstream.port}`).digest('hex').slice(0, 16);
   return `custom:${where}:${country}`;
 }
@@ -1164,9 +1260,14 @@ async function initializeSteps(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}), ...(machine ? { platform: machine.platform } : {}) };
     const placeNamed = !!(fpIn.country || fpIn.timezone || fpIn.locale);
     const proxyCountry = proxy?.country?.toUpperCase() ?? null;
+    // A targeted state names the zone too (residentialTargeting.ts targetZone). A targeted city is
+    // always left to the exit, state or not (El Paso is in Texas and on Mountain time): the fingerprint
+    // follows the zone the lookup gives, with the state's only when it gives none (proxy.ts geoLookupFor).
+    const proxyZone = proxy?.type === 'managed' ? targetZone(proxy.target) : null;
     if (!placeNamed && input.fingerprint !== false) {
       if (proxy) {
         if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry)) fpIn.country = proxyCountry;
+        if (proxyZone && fpIn.country && !(proxy.type === 'managed' && proxy.target?.city)) fpIn.timezone = proxyZone;
       } else if (!input.profileId) {
         // The region the sandbox create lands in: the one asked for, else the template's, else this
         // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
@@ -1207,7 +1308,7 @@ async function initializeSteps(
       ? (geo, lookup) => {
         if (!geo.country || !SUPPORTED_COUNTRIES.includes(geo.country)) return null;
         const found = lookup?.country === geo.country && geo.timezone && lookup.timezone === geo.timezone ? geo.timezone : null;
-        if (found && lookup?.ip && exitKey) seen.exit = { ip: lookup.ip, tz: found };
+        if (found && lookup?.ip && exitKey && !lookup.zoneFromTarget) seen.exit = { ip: lookup.ip, tz: found };
         const zone = found ?? (keptExit && (!lookup?.ip || lookup.ip === keptExit.ip) ? keptExit.tz : null);
         const next = draw({ ...fpIn, country: geo.country, ...(zone ? { timezone: zone } : {}) });
         // Nothing changes: no redraw, and Chromium keeps the identity it started with.
@@ -1237,9 +1338,9 @@ async function initializeSteps(
     // every exit it tried: the provider keeps each for days, so starting again on them would only
     // find them elsewhere again. An exit no lookup could place (proxy_exit_unverified) is counted
     // against, and given up only when that happens again in a row (exitSession.ts).
-    const exitCountry = proxy?.type === 'managed' ? proxy.country : null;
-    const sticky = !!(exitCountry && input.profileId);
-    const start = sticky ? await profileExitState(auth.orgId, input.profileId!, exitCountry!) : { n: 0, unverified: 0 };
+    const exitTarget: ResidentialTarget | null = proxy?.type === 'managed' ? resolvedTarget(proxy) : null;
+    const sticky = !!(proxy?.type === 'managed' && proxy.country && input.profileId);
+    const start = sticky ? await profileExitState(auth.orgId, input.profileId!, exitTarget!) : { n: 0, unverified: 0 };
     const startSession = start.n;
     let session = startSession;
     // How the exit is checked, built once (exitStep): the fingerprint and its place, the exit's
@@ -1255,14 +1356,14 @@ async function initializeSteps(
       try {
         await setUpProxy(auth, id, sid, proxy!, exitOpts!, launch);
       } catch (e) {
-        if (sticky && e instanceof BrowserError && e.code === 'proxy_exit_country_mismatch') {
-          await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session + 1);
+        if (sticky && e instanceof BrowserError && (e.code === 'proxy_exit_country_mismatch' || e.code === 'proxy_exit_asn_mismatch' || e.code === 'proxy_exit_outside_target')) {
+          await recordProfileExitSession(auth.orgId, input.profileId!, exitTarget!, session + 1);
         } else if (sticky && e instanceof BrowserError && e.code === 'proxy_exit_unverified') {
-          await recordProfileExitUnverified(auth.orgId, input.profileId!, exitCountry!, session);
+          await recordProfileExitUnverified(auth.orgId, input.profileId!, exitTarget!, session);
         }
         throw e;
       }
-      if (sticky && (session !== startSession || start.unverified > 0)) await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session);
+      if (sticky && (session !== startSession || start.unverified > 0)) await recordProfileExitSession(auth.orgId, input.profileId!, exitTarget!, session);
       // The zone the exit had into the profile's memory when it is new (exit_zones).
       const exit = seen.exit;
       const same = keptExit && exit && keptExit.ip === exit.ip && keptExit.tz === exit.tz
@@ -1277,6 +1378,8 @@ async function initializeSteps(
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
+      // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
+      ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
@@ -1333,6 +1436,8 @@ async function initializeSteps(
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.
+      // The lease first: a row deleted before its lease is released would name a holder no region has.
+      await releaseProfile({ id, orgId: auth.orgId, persist: !!input.persist }, auth.role === 'admin');
       await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt)));
       throw passthrough(res);
     }
@@ -1445,8 +1550,9 @@ async function initializeSteps(
       throw initFailed(why);
     }
     // The CAPTCHA agent goes in once the page's identity and proxy are settled, and is proven to run.
-    if (captchaToken && input.captcha) {
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha); }
+    // An auto browser runs it too: its verdict on each page is what moves the egress (auto.ts).
+    if (captchaToken && (input.captcha || input.auto)) {
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1609,7 +1715,9 @@ async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: '
   try {
     if (step === 'write') {
       await writeFilter(sandboxId);
-      ok = await execOk(sandboxId, writeRestrictedPolicyCmd());
+      // The policy, then the network layer (image.ts restrictedNetScript): both as the supervisor writes them
+      // when it has the create's env, and a guest restored without it has neither.
+      ok = await execOk(sandboxId, writeRestrictedPolicyCmd()) && await execOk(sandboxId, restrictedNetCmd());
     } else {
       // Proven, then recorded as this control plane's generation, in the guest and here
       // (keepRestrictedCurrent and restrictedGate.ts read them).
@@ -1937,8 +2045,13 @@ export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserVi
   // A recording ends with the running period: the recorder finishes it and its chunks are read
   // out before the guest stops (bounded; what does not make it is read out at the next run).
   const hold = row.record ? await finishRecording(row, 'paused') : null;
+  // A persist browser saves into its profile first (one save at a time, held until the stop is
+  // done); a failed save is recorded and the pause goes on.
+  const release = row.persist ? await (await import('./persist')).saveBeforeStop(row) : async () => {};
+  let res: Awaited<ReturnType<typeof sbxCall>>;
   // The stop claim closes every open CDP connection; the URLs stay valid (cdpClose.ts).
-  const res = await sbxCall(auth, 'POST', `/${row.sandboxId}/pause`, {}, { wait_for_state: 'stopped', wait_timeout_ms: 60_000 });
+  try { res = await sbxCall(auth, 'POST', `/${row.sandboxId}/pause`, {}, { wait_for_state: 'stopped', wait_timeout_ms: 60_000 }); }
+  finally { await release(); }
   if (res.status >= 400 && hold) void releaseRecorder(row.sandboxId!, hold);
   if (res.status === 409 && res.body?.code === 'sandbox_not_running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
   if (res.status >= 400) throw passthrough(res);
@@ -2038,7 +2151,8 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   return mintCdp(auth, sid, ttlS);
 }
 
-export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: string; status: 'deleted' }> {
+/** `saveBudgetMs`: how long a persist browser's save may hold the delete (a sweep's delete gives it longer). */
+export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: number): Promise<{ id: string; status: 'deleted' }> {
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
   if (!row) throw notFound();
   // A running recorded browser's last recording is finished and read out before its guest goes.
@@ -2046,20 +2160,29 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, row.sandboxId)).limit(1);
     if (s?.state === 'running') await finishRecording(row, 'deleted');
   }
-  // Always sweep the sandboxes, even for a browser already marked deleted: a
-  // repeated DELETE is how a leftover sandbox gets removed. Swept first, so a sweep that
-  // fails leaves the browser undeleted for the expiry sweep's next pass to retry.
-  await deleteSandboxes(auth, row);
-  if (!row.deletedAt) {
-    const now = new Date();
-    const marked = await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt))).returning({ id: browsers.id });
-    if (marked.length) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
-  } else if (row.failedAt) {
-    // A failed create's cleanup already hid the row (failAndClean) without a browser.deleted; the
-    // first explicit DELETE of it records one, once.
-    const [had] = await db.execute(sql`SELECT 1 AS one FROM browser_events WHERE browser_id = ${id} AND type = 'browser.deleted' LIMIT 1`) as unknown as Record<string, unknown>[];
-    if (!had) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
-  }
+  // A running persist browser saves into its profile first (a paused one saved when it paused; a
+  // second DELETE waits for the first one's save instead of saving again); a failed save is
+  // recorded and never blocks the delete.
+  const release = row.persist && !row.deletedAt ? await (await import('./persist')).saveBeforeStop(row, saveBudgetMs) : async () => {};
+  try {
+    // Always sweep the sandboxes, even for a browser already marked deleted: a
+    // repeated DELETE is how a leftover sandbox gets removed. Swept first, so a sweep that
+    // fails leaves the browser undeleted for the expiry sweep's next pass to retry.
+    await deleteSandboxes(auth, row);
+    if (!row.deletedAt) {
+      const now = new Date();
+      const marked = await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt))).returning({ id: browsers.id });
+      if (marked.length) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
+    } else if (row.failedAt) {
+      // A failed create's cleanup already hid the row (failAndClean) without a browser.deleted; the
+      // first explicit DELETE of it records one, once.
+      const [had] = await db.execute(sql`SELECT 1 AS one FROM browser_events WHERE browser_id = ${id} AND type = 'browser.deleted' LIMIT 1`) as unknown as Record<string, unknown>[];
+      if (!had) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
+    }
+  } finally { await release(); }
+  // The profile it held is let go after its last save, so the next holder starts from that save. On
+  // every DELETE, a repeated one too: that is how a release that failed is retried.
+  await releaseProfile(row, auth.role === 'admin');
   // Its recordings stay (until their retention); one still open ended with it.
   if (row.record) await settleOpen(id).catch((e) => console.warn(`[browsers] recordings of ${id}: ${(e as Error).message}`));
   return { id, status: 'deleted' };
@@ -2095,11 +2218,12 @@ export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> 
           AND COALESCE(s.deleted_at, b.updated_at) < ${cutoff.toISOString()}::timestamptz
         LIMIT ${ORPHAN_BATCH})
        AND browsers.deleted_at IS NULL
-    RETURNING browsers.id`) as unknown as { id: string }[];
+    RETURNING browsers.id, browsers.org_id, browsers.persist`) as unknown as { id: string; org_id: string; persist: boolean }[];
   const ids = Array.from(rows, (r) => r.id);
   // Each row this UPDATE changed, once: browser.deleted, as a DELETE of the browser records it.
   for (const id of ids) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
   if (ids.length) console.log(`[browsers] marked ${ids.length} browser(s) deleted whose sandbox was deleted`);
+  for (const r of rows) await releaseProfile({ id: r.id, orgId: r.org_id, persist: r.persist });
   return ids;
 }
 

@@ -41,8 +41,8 @@ import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pushEffectivePolicy } from '../api/secrets';
 import { withExitMoveSlot } from '../policyApplyGate';
-import { residentialSessionKey } from '../residentialProxy';
-import { EXIT_SESSION_STATE_PREFIX, MAX_RESIDENTIAL_SESSION, RESIDENTIAL_SESSION_KEY } from '../residentialGrants';
+import { EXIT_SESSION_STATE_PREFIX, MAX_RESIDENTIAL_SESSION, RESIDENTIAL_SESSION_KEY, profileSessionKeyFor } from '../residentialGrants';
+import type { ResidentialTarget } from '../residentialTargeting';
 
 /** How long a move waits for the host to take the policy again (an nftables apply is sub-100 ms;
  *  Dev measured 0.18-0.23 s end to end). It holds a transaction that long, so it is short. */
@@ -56,10 +56,14 @@ const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** The move's push: on its own slots. */
 const movePush = (id: string, waitMs: number, out?: { shed: boolean }) => pushEffectivePolicy(id, waitMs, out, { slot: withExitMoveSlot });
 
-/** The profile's record in one country, under the profile's first session key: the row names
- *  neither the profile nor the org in its key. */
-export function profileExitStateKey(orgId: string, profileId: string, country: string): string {
-  return EXIT_SESSION_STATE_PREFIX + residentialSessionKey('', { country: country.toLowerCase(), profile: { orgId, profileId } });
+/** The profile's record for one target (a country alone, or a state, city, ASN or the mobile pool in
+ *  it), under the profile's first session key for that target (residentialGrants.ts
+ *  profileSessionKeyFor; for a country alone, the key it always was): the row names neither the
+ *  profile nor the org in its key. Per target, so a targeted browser that moves its exit never moves
+ *  the record its profile's untargeted browsers start on, and two cities of one profile keep two
+ *  (residentialExitRecord.guard.test.ts). */
+export function profileExitStateKey(orgId: string, profileId: string, target: ResidentialTarget): string {
+  return EXIT_SESSION_STATE_PREFIX + profileSessionKeyFor({ orgId, profileId }, target);
 }
 
 const sessionNumber = (v: unknown): number =>
@@ -71,9 +75,9 @@ export const EXIT_UNVERIFIED_MOVE_AFTER = 2;
 
 /** A profile's record in one country: the number its next browser starts on, and how many
  *  refusals in a row that number's exit has had because no lookup could place it. */
-export async function profileExitState(orgId: string, profileId: string, country: string): Promise<{ n: number; unverified: number }> {
+export async function profileExitState(orgId: string, profileId: string, target: ResidentialTarget): Promise<{ n: number; unverified: number }> {
   try {
-    const rows = await db.execute(sql`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgId, profileId, country)}`) as unknown as Array<{ value: unknown }>;
+    const rows = await db.execute(sql`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgId, profileId, target)}`) as unknown as Array<{ value: unknown }>;
     const v = rows[0]?.value;
     const parsed = (typeof v === 'string' ? JSON.parse(v) : v) as { n?: unknown; u?: unknown } | null | undefined;
     const u = parsed?.u;
@@ -86,8 +90,8 @@ export async function profileExitState(orgId: string, profileId: string, country
 
 /** The session number a browser from this profile starts on in this country: its last accepted
  *  exit's, else 0. A failed read is 0 too: the exit is checked either way. */
-export async function profileExitSession(orgId: string, profileId: string, country: string): Promise<number> {
-  return (await profileExitState(orgId, profileId, country)).n;
+export async function profileExitSession(orgId: string, profileId: string, target: ResidentialTarget): Promise<number> {
+  return (await profileExitState(orgId, profileId, target)).n;
 }
 
 // The stored number and count, read as 0 when they are not numbers.
@@ -101,13 +105,13 @@ const STORED_U = sql.raw(`(CASE WHEN jsonb_typeof(region_state.value->'u') = 'nu
  * the session records after residentialGrants.ts RECORD_TTL_DAYS, by when no provider keeps the
  * exit anyway (IPRoyal's sessions, the longest, last 7 days).
  */
-export async function recordProfileExitSession(orgId: string, profileId: string, country: string, n: number): Promise<void> {
+export async function recordProfileExitSession(orgId: string, profileId: string, target: ResidentialTarget, n: number): Promise<void> {
   if (!validNumber(n)) return;
   const value = JSON.stringify({ n, orgId });
   try {
     await db.execute(sql`
       INSERT INTO region_state (key, value, updated_by, updated_at)
-      VALUES (${profileExitStateKey(orgId, profileId, country)}, ${value}::jsonb, 'browsers-exit-session', now())
+      VALUES (${profileExitStateKey(orgId, profileId, target)}, ${value}::jsonb, 'browsers-exit-session', now())
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
        WHERE ${STORED_N} < ${n}::numeric OR (${STORED_N} = ${n}::numeric AND ${STORED_U} > 0)`);
   } catch (e) {
@@ -121,14 +125,14 @@ export async function recordProfileExitSession(orgId: string, profileId: string,
  * EXIT_UNVERIFIED_MOVE_AFTER-th in a row moves the record to n + 1; one behind the record changes
  * nothing. Best effort, like recordProfileExitSession.
  */
-export async function recordProfileExitUnverified(orgId: string, profileId: string, country: string, n: number): Promise<void> {
+export async function recordProfileExitUnverified(orgId: string, profileId: string, target: ResidentialTarget, n: number): Promise<void> {
   if (!validNumber(n)) return;
   const first = JSON.stringify({ n, u: 1, orgId });
   const next = JSON.stringify({ n: Math.min(n + 1, MAX_RESIDENTIAL_SESSION), orgId });
   try {
     await db.execute(sql`
       INSERT INTO region_state (key, value, updated_by, updated_at)
-      VALUES (${profileExitStateKey(orgId, profileId, country)}, ${first}::jsonb, 'browsers-exit-session', now())
+      VALUES (${profileExitStateKey(orgId, profileId, target)}, ${first}::jsonb, 'browsers-exit-session', now())
       ON CONFLICT (key) DO UPDATE SET value = CASE
           WHEN ${STORED_N} < ${n}::numeric THEN EXCLUDED.value
           WHEN ${STORED_U} + 1 >= ${EXIT_UNVERIFIED_MOVE_AFTER}::numeric THEN ${next}::jsonb

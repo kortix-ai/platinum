@@ -8,7 +8,7 @@ import { hostname, networkInterfaces } from 'node:os';
 import { POLICIES, type Policy } from '../liveScope';
 
 type Verdict = { forward?: string; reply?: string };
-type Target = { targetId?: string; type?: string; url?: string };
+type Target = { targetId?: string; type?: string; url?: string; private?: boolean };
 type Sessions = Map<string, Target>;
 type State = { sessions: Sessions; targets: Map<string, Target>; history: Map<string, Map<number, string>>; asked: Map<string, string>; paused: Map<string, string>; requests: Map<string, string>; contexts: Map<string, number> };
 type Watch = (port: number, onReady: () => void, onLost: (why: string) => void) => { targets: Map<string, Target>; close(): void };
@@ -182,6 +182,23 @@ test('Chromium gets the message as checked: a duplicate key or an escape cannot 
   expect(refusal(filter.command('{"id":1,"meth\\u006fd":"Storage.getCookies"}', web)).error.code).toBe(-32601);
   expect(refusal(cmd({ id: 1, method: 'Runtime.evaluate.Network.getAllCookies' })).error.code).toBe(-32601);
   expect(refusal(cmd({ id: 1, method: '__proto__' })).error.code).toBe(-32601);
+});
+
+test('params nested too deeply to serialize are refused with -32600, never thrown (adversarial review of #4063)', () => {
+  const deep = (n: number) => '['.repeat(n) + ']'.repeat(n);
+  for (const method of ['Runtime.evaluate', 'Runtime.releaseObject']) {
+    // JSON.parse takes the depth; JSON.stringify of the same object throws a RangeError.
+    const text = `{"id":7,"method":"${method}","sessionId":"S","params":{"expression":"1","deep":${deep(200_000)}}}`;
+    let v: Verdict | undefined;
+    expect(() => { v = filter.command(text, web); }).not.toThrow();
+    expect([method, v?.forward, refusal(v!)?.id, refusal(v!)?.error.code, refusal(v!)?.sessionId]).toEqual([method, undefined, 7, -32600, 'S']);
+  }
+  // An ordinary message of the same method still goes through.
+  expect(cmd({ id: 8, method: 'Runtime.evaluate', params: { expression: '1' } }).forward).toBeDefined();
+  // A sessionId nested that deep is answered as no session, never walked (wave-3 check, finding 2).
+  let v: Verdict | undefined;
+  expect(() => { v = filter.command(`{"id":9,"method":"Page.navigate","sessionId":${deep(200_000)},"params":{"url":"https://example.com/"}}`, web); }).not.toThrow();
+  expect([v?.forward, refusal(v!)?.id, refusal(v!)?.error.code, refusal(v!)?.error.message]).toEqual([undefined, 9, -32001, 'No session object on this connection']);
 });
 
 test('a session on one of Chromium\'s own pages takes no command but its release', () => {
@@ -961,6 +978,26 @@ test('private contexts: a client hears of none of their targets, and an auto-att
   const n = st.outbox.length;
   expect(e({ method: 'Target.attachedToTarget', params: { sessionId: 'HS3', targetInfo: { ...info('P4', PRIV), openerId: 'P2' }, waitingForDebugger: true } })).toBeNull();
   expect(st.outbox.slice(n)).toEqual([{ method: 'Target.detachFromTarget', params: { sessionId: 'HS3' }, sessionId: undefined }]);
+});
+
+test('private contexts: no event naming one of their targets or the context reaches a client, and no command names one, the client told of it or not', () => {
+  const st = filter.newState(new Map()) as PState;
+  // Only the connection's discovery session (watchTargets) saw P9, in a private context; the client heard nothing of it.
+  st.targets.set('P9', { type: 'page', url: 'https://login.example/', private: true });
+  st.targets.set('T9', { type: 'page', url: 'https://a.example/', private: false });
+  const e = (m: object) => filter.event(JSON.stringify(m), st.sessions, st);
+  for (const m of [
+    { method: 'Platinum.navigationBlocked', params: { url: 'https://login.example/signin', targetId: 'P9', redirect: false } },
+    { method: 'Browser.downloadWillBegin', params: { frameId: 'P9', guid: 'g', url: 'https://login.example/f', suggestedFilename: 'f' } },
+    { method: 'Platinum.anything', params: { browserContextId: PRIV } },
+  ]) expect(e(m)).toBeNull();
+  const theirs = JSON.stringify({ method: 'Platinum.navigationBlocked', params: { url: 'https://a.example/x', targetId: 'T9', redirect: false } });
+  expect(filter.event(theirs, st.sessions, st)).toBe(theirs);
+  // Its id names nothing, though the client never saw it.
+  for (const method of ['Target.closeTarget', 'Target.attachToTarget', 'Target.activateTarget']) {
+    expect(JSON.parse(filter.command(JSON.stringify({ id: 1, method, params: { targetId: 'P9' } }), st.sessions, st).reply!).error.code).toBe(-32602);
+  }
+  expect(filter.command(JSON.stringify({ id: 2, method: 'Target.closeTarget', params: { targetId: 'T9' } }), st.sessions, st).forward).toBeString();
 });
 
 test('private contexts: a command naming one of their targets or the context is answered as Chromium answers an unknown one', () => {

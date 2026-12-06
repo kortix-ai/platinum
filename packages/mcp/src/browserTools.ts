@@ -495,6 +495,7 @@ export function registerBrowserTools(
   const { can, pool } = opts;
   const browserId = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid browser id')
     .describe('Browser id (brw_…), from browser_create or browser_list.');
+  const profileId = z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, 'invalid profile id');
   const tabId = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid tab id')
     .describe('Tab id, from browser_tab_list or browser_tab_new.');
   const timeoutMs = (def: number, max = 120_000) => z.number().int().min(100).max(max).default(def);
@@ -503,22 +504,31 @@ export function registerBrowserTools(
     id: z.string(), name: z.string().nullable(), status: z.string(), region: z.string().nullable(), headful: z.boolean(),
     idle_timeout_minutes: z.number().int().nullable(), last_error: z.string().nullable(),
     created_at: z.string().nullable(),
+    // The saved profile it started from, and whether it saves back into it at every stop.
+    profile_id: z.string().nullable(), persist: z.boolean(),
     // The proxy as the API reads it back: never its username or password.
     proxy: z.object({
       type: z.string(), server: z.string().nullable(), authenticated: z.boolean(), exit_ip: z.string().nullable(),
       country: z.string().nullable(), timezone: z.string().nullable(), locale: z.string().nullable(),
+      // A managed proxy with targeting only: what was asked, and where the exit lookup placed it.
+      state: z.string().nullable().optional(), city: z.string().nullable().optional(), asn: z.number().int().nullable().optional(),
+      network: z.string().optional(), strict_target: z.boolean().optional(), exit_city: z.string().nullable().optional(),
+      exit_region: z.string().nullable().optional(), exit_asn: z.number().int().nullable().optional(),
+      exit_in_target: z.boolean().nullable().optional(),
     }).nullable().optional(),
   };
   const row = (b: Browser) => ({
     id: b.id, name: b.name ?? null, status: String(b.status), region: b.region ?? null, headful: b.headful === true,
     idle_timeout_minutes: typeof b.idle_timeout_minutes === 'number' ? b.idle_timeout_minutes : null,
     last_error: b.last_error ?? null, created_at: b.created_at ?? null,
+    profile_id: b.profile_id ?? null, persist: b.persist === true,
     proxy: b.proxy ?? null,
   });
   const rowLine = (r: ReturnType<typeof row>) =>
     `${r.id}  ${r.status.padEnd(9)} ${(r.name ?? '-').padEnd(20)} ${r.region ?? ''}`
     + `${r.headful ? '  headful' : ''}`
     + `${r.idle_timeout_minutes ? `  pauses after ${r.idle_timeout_minutes}m idle` : '  never auto-pauses'}`
+    + `${r.persist ? `  saves into ${r.profile_id} at every stop` : ''}`
     + `${r.last_error ? `  error: ${r.last_error}` : ''}`;
 
   // browser_get's cost guardrails: the API's usage estimate and the maximum run time, as it reads them.
@@ -614,6 +624,12 @@ export function registerBrowserTools(
         z.object({
           type: z.literal('managed'),
           country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe("Exit country, ISO 3166-1 alpha-2, e.g. 'US'."),
+          state: z.string().max(16).optional().describe("Exit state or region, ISO 3166-2, e.g. 'US-CA'. Sets the timezone where it names one."),
+          city: z.string().max(200).optional().describe("Exit city as commonly spelled in English, e.g. 'New York'. Needs a country or a state."),
+          asn: z.union([z.number().int().min(1), z.string().max(16)]).optional().describe("Exit network's autonomous system number, e.g. 7922 or 'AS7922'."),
+          network: z.enum(['residential', 'mobile']).optional().describe("Exit pool: 'residential' (default) or 'mobile' (mobile carriers)."),
+          strict_target: z.boolean().optional().describe('true: fail the create when the exit lookup places the exit outside the state or city, '
+            + 'instead of reporting it. Only when the user asks for it; needs a state or a city.'),
         }).strict(),
         z.object({
           type: z.literal('custom').optional(),
@@ -624,7 +640,8 @@ export function registerBrowserTools(
         }).strict(),
       ]).optional().describe(
         "Route the browser through a proxy. {type:'managed', country:'US'} is Platinum's residential proxy (billed per GiB, "
-        + "needs an org that has bought credits); {server, username, password} is the user's own. Only pass credentials the "
+        + "needs an org that has bought credits), targeted further with state, city, asn or network:'mobile' only when the user asks "
+        + "(a combination the deployment's providers do not serve is refused, saying which); {server, username, password} is the user's own. Only pass credentials the "
         + 'user gave you for this. The timezone and languages follow the proxy country, else the exit country; WebRTC cannot leak around it. '
         + 'Reads never show the credentials.'),
       headful: z.boolean().optional()
@@ -636,6 +653,11 @@ export function registerBrowserTools(
         + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
       console_events: z.boolean().optional().describe('true: CDP clients get the page\'s console calls and uncaught errors, and pages can '
         + 'tell a client is attached (sites flag "developer tools open"). Off by default, so sites cannot tell. Fixed at create.'),
+      profile_id: profileId.optional().describe('A saved profile (bpf_…) to start from, signed in: its cookies and localStorage, or its whole profile directory. '
+        + 'Sealed profiles are refused here: these tools read cookies over CDP.'),
+      persist: z.boolean().optional().describe('With profile_id: every pause, delete, idle pause and maximum-run-time stop saves the browser into '
+        + 'the profile first, so the next browser from it starts where this one left off. The browser holds the profile until it is deleted '
+        + '(any other browser from it gets profile_in_use naming this one); omit it to only read the profile.'),
       // Offered only with the opt-in solve group, as browser_captcha_solve is.
       ...(can('solve') ? {
         solve_captchas: z.boolean().optional().describe('The browser clicks Cloudflare Turnstile and challenge checkboxes itself while '
@@ -656,12 +678,17 @@ export function registerBrowserTools(
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas, captcha, credentials, start_url }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas, captcha, credentials, start_url, profile_id, persist }, extra) => {
     try {
+      // A sealed profile's state never reaches a client that reads cookies over CDP, as these tools do.
+      if (profile_id && (await client.browsers.profiles.get(profile_id)).exportable === false) {
+        return fail(new BrowserToolError(`Profile ${profile_id} is sealed (exportable: false): these browser tools read cookies over CDP, `
+          + 'so they do not start or load sealed profiles. Start the browser through the API or SDK, ideally with cdp_access "restricted".'));
+      }
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, credentials, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, profile_id, persist, credentials, ...(country ? { fingerprint: { country } } : {}),
         ...(can('solve') && solve_captchas !== undefined ? { solve_captchas } : {}),
         ...(start_url ? { start_url } : {}),
         ...(can('solve') && captcha !== undefined ? { captcha } : {}),
@@ -672,7 +699,8 @@ export function registerBrowserTools(
       const idle = r.idle_timeout_minutes ? `pauses itself after ${r.idle_timeout_minutes}m idle` : 'never pauses by itself';
       const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
       const via = r.proxy ? `, via ${r.proxy.type === 'managed' ? 'the residential proxy' : r.proxy.server}`
-        + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}` : '';
+        + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.exit_city ? `, ${r.proxy.exit_city}` : ''}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}`
+        + `${r.proxy.exit_in_target === false ? ' [the exit lookup places it outside the state, city or ASN asked for]' : ''}` : '';
       return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`
         + (start_url ? `, on ${start_url}` : ''),
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
@@ -862,6 +890,39 @@ export function registerBrowserTools(
     }
   });
 
+  if (can('manage')) server.registerTool('browser_load_profile', {
+    title: 'Load profile into browser',
+    description: 'Load a saved profile into a running browser, replacing everything it stores: Chromium restarts on the profile '
+      + '(open tabs close, page tools reconnect). The browser keeps its fingerprint and proxy exit. A browser created with persist '
+      + 'loads only its own profile. Sealed profiles are refused here: these tools read cookies over CDP.',
+    inputSchema: { browser_id: browserId, profile_id: profileId.describe('The saved profile (bpf_…) to load.') },
+    outputSchema: {
+      browser_id: z.string(), profile_id: z.string(), format: z.string(), chromium_restarted: z.boolean(),
+      cookie_count: z.number().int(), origins: z.array(z.string()), archive_version: z.number().int().nullable(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  }, async ({ browser_id, profile_id }) => {
+    try {
+      // A sealed profile's state never reaches a client that reads cookies over CDP, as these tools do.
+      if ((await client.browsers.profiles.get(profile_id)).exportable === false) {
+        return fail(new BrowserToolError(`Profile ${profile_id} is sealed (exportable: false): these browser tools read cookies over CDP, `
+          + 'so they do not start or load sealed profiles. Load it through the API or SDK instead.'));
+      }
+      const p = await client.browsers.loadProfile(browser_id, profile_id);
+      // Chromium restarted: the pooled CDP link is dead; the next page tool reconnects.
+      if (p.chromium_restarted) pool.forget(client, browser_id);
+      const r = {
+        browser_id, profile_id: p.id, format: p.format, chromium_restarted: p.chromium_restarted === true,
+        cookie_count: p.cookie_count, origins: p.origins ?? [], archive_version: p.archive?.version ?? null,
+      };
+      const what = r.format === 'full' ? `full profile version ${r.archive_version}` : `${r.cookie_count} cookies, ${r.origins.length} origins`;
+      return out(r.chromium_restarted ? ['Chromium restarted on the loaded profile: open tabs closed'] : [],
+        [`loaded profile ${r.profile_id} into browser ${browser_id}: ${what}`], r);
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
   // ═══ Files ═══════════════════════════════════════════════════════════════
   // What the browser's pages downloaded (exec, like every tool that shows page content: a site picks
   // the names and the bytes), and files put in for a page to upload (write; onto a file input, which
@@ -971,6 +1032,47 @@ export function registerBrowserTools(
       }
       return out(notes, [`uploaded ${u.name} (${u.size} bytes) to ${u.path}`, ...(selector ? [`set on ${selector} in the current tab`] : [])],
         { browser_id, name: u.name, size: u.size, mime: u.mime, created_at: u.created_at, sha256: u.sha256, path: u.path, set_on: selector ?? null });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  // A live link: a person watches or uses the browser without its CDP URL. In manage: the link is a
+  // credential that hands a person the browser's screen (and, in control or drive, its mouse and keys).
+  if (can('manage')) server.registerTool('browser_live_url', {
+    title: 'Live link for a person',
+    description:
+      'Make a link a person opens to watch (mode view) or use (control, drive) this browser, without its CDP URL. '
+      + 'Give `url` to that person only: anyone holding it has that access until expires_at. '
+      + 'allowed_origins (control or drive): while the link is connected, every top-level page in the browser stays on these '
+      + 'http(s) origins, e.g. ["https://www.linkedin.com"] for a sign-in; clicks, redirects, form posts, scripts, new tabs and the '
+      + 'link\'s own address bar that would leave them are stopped in the browser. Your own browser tools are not limited. '
+      + 'allow_subdomains: each origin\'s site and every host under it (sign-ins that hop between hosts of one site).',
+    inputSchema: {
+      browser_id: browserId,
+      mode: z.enum(['view', 'control', 'drive']).optional().describe('view (default): watch. control: also mouse, keys and text. drive: also tabs and an address bar.'),
+      ttl_seconds: z.number().int().min(60).max(86400).optional().describe('How long the link opens new connections (default 3600).'),
+      allowed_origins: z.array(z.string().max(300)).min(1).max(20).optional().describe('control or drive only: the origins the browser\'s pages may be on while the link is connected.'),
+      allow_subdomains: z.boolean().optional().describe('With allowed_origins: allow each origin\'s site and its subdomains.'),
+    },
+    outputSchema: {
+      browser_id: z.string(), link_id: z.string(), mode: z.string(), url: z.string(), expires_at: z.string(),
+      origin_rules: z.array(z.string()).nullable(),
+    },
+    annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async ({ browser_id, mode, ttl_seconds, allowed_origins, allow_subdomains }) => {
+    try {
+      const l = await client.browsers.liveUrl(browser_id, {
+        ...(mode !== undefined ? { mode } : {}), ...(ttl_seconds !== undefined ? { ttlSeconds: ttl_seconds } : {}),
+        ...(allowed_origins !== undefined ? { allowedOrigins: allowed_origins } : {}),
+        ...(allow_subdomains !== undefined ? { allowSubdomains: allow_subdomains } : {}),
+      });
+      const rules = l.origin_rules ?? null;
+      return out(
+        ['the url is a credential for that person: share it with them only', ...(rules ? [`limited to ${rules.join(', ')}`] : [])],
+        [`${l.mode} link ${l.id} for browser ${browser_id}, until ${l.expires_at}:`, l.url],
+        { browser_id, link_id: l.id, mode: l.mode, url: l.url, expires_at: l.expires_at, origin_rules: rules },
+      );
     } catch (e) {
       return failWithOffCheck(e, browser_id);
     }

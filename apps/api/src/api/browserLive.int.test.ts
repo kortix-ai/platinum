@@ -235,6 +235,13 @@ dbTest('the display stream: a headful browser\'s link opens it on /.pt/screen; a
     expect(drive.body.screen_url).toBeNull();
     expect(verdict(await upgrade(screenOf(drive.body.cdp_url)))).toBe('live-screen-drive');
     expect(await upgrade(drive.body.cdp_url)).toMatchObject({ screen: false, display: false, link: { m: 'drive' } });
+    // Nor does a control link limited to origins: the display shows every tab and the address bar, its
+    // CDP view only the tabs on its origins. Its CDP link says it has none, so its page uses the screencast.
+    const limited = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control', allowed_origins: ['https://www.linkedin.com'] });
+    expect(limited.status).toBe(200);
+    expect(limited.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(limited.body.cdp_url)))).toBe('live-screen-limited');
+    expect(await upgrade(limited.body.cdp_url)).toMatchObject({ screen: false, display: false, link: { m: 'control' } });
     // A view link has it.
     const view = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'view' });
     expect(verdict(await upgrade(view.body.screen_url))).toBe('through');
@@ -478,4 +485,54 @@ dbTest('another process: a handoff started or ended elsewhere reaches this one b
   await _test.pollOnce();
   await _test.tidied();
   expect(closed).toEqual([1008, 'live link revoked']);
+});
+
+dbTest('allowed_origins: a control or drive link carries its origin rules in its token, and its upgrade asks the guest for them', async () => {
+  const path = `/v1/browsers/${browserId}/live-url`;
+  const r = await call(orgA, 'POST', path, { mode: 'drive', allowed_origins: ['https://www.LinkedIn.com/', 'https://accounts.google.com'], allow_subdomains: true });
+  expect(r.status).toBe(200);
+  expect(r.body).toMatchObject({ mode: 'drive', allow_subdomains: true,
+    allowed_origins: ['https://www.linkedin.com', 'https://accounts.google.com'], origin_rules: ['https://*.linkedin.com', 'https://*.google.com'] });
+  const t = new URL(r.body.cdp_url.replace(/^ws/, 'http')).searchParams.get('t')!;
+  expect(readLiveToken(t)!.a).toEqual(['https://*.linkedin.com', 'https://*.google.com']);
+  // The upgrade sends the rules on to the guest; one the client put in its URL is replaced.
+  const up = await upgrade(`${r.body.cdp_url}&pt_origins=${encodeURIComponent('https://evil.example')}&PT_ORIGINS=x`);
+  expect(verdict(up)).toBe('through');
+  const q = new URL((up as { req: Request }).req.url).searchParams;
+  expect(q.getAll('pt_origins')).toEqual(['https://*.linkedin.com,https://*.google.com']);
+  expect(q.has('PT_ORIGINS')).toBe(false);
+  // An unlimited link asks the guest for nothing, whatever its client adds.
+  const plain = await call(orgA, 'POST', path, { mode: 'drive' });
+  expect(plain.body.allowed_origins).toBeUndefined();
+  const pu = await upgrade(`${plain.body.cdp_url}&pt_origins=${encodeURIComponent('https://evil.example')}`);
+  expect(new URL((pu as { req: Request }).req.url).searchParams.has('pt_origins')).toBe(false);
+  // The rules cannot be changed: the signature covers them.
+  const [p, body, sig] = t.split('.');
+  const wider = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body!, 'base64url').toString()), a: ['https://*.example.com'] })).toString('base64url');
+  expect(verdict(await upgrade(r.body.cdp_url.replace(t, `${p}.${wider}.${sig}`)))).toBe('live-bad-token');
+  // Exact origins without allow_subdomains; a control link takes them too.
+  const c = await call(orgA, 'POST', path, { mode: 'control', allowed_origins: ['https://www.linkedin.com'] });
+  expect(c.status).toBe(200);
+  expect(c.body).toMatchObject({ allow_subdomains: false, origin_rules: ['https://www.linkedin.com'] });
+  // Refused: a view link, allow_subdomains alone, paths, private or local hosts, a public suffix with subdomains, other schemes, too many.
+  for (const [body, why] of [
+    [{ mode: 'view', allowed_origins: ['https://a.example'] }, 'a view link cannot navigate'],
+    [{ mode: 'drive', allow_subdomains: true }, 'needs allowed_origins'],
+    [{ mode: 'drive', allowed_origins: [] }, 'allowed_origins'],
+    [{ mode: 'drive', allowed_origins: ['https://www.linkedin.com/login'] }, 'is not an origin'],
+    [{ mode: 'drive', allowed_origins: ['https://user:pw@www.linkedin.com'] }, 'carries credentials'],
+    [{ mode: 'drive', allowed_origins: ['http://localhost:3000'] }, 'not on the public web'],
+    [{ mode: 'drive', allowed_origins: ['http://10.0.0.5'] }, 'not on the public web'],
+    [{ mode: 'drive', allowed_origins: ['https://example.com:9222'] }, 'not on the public web'],
+    [{ mode: 'drive', allowed_origins: ['https://github.io'], allow_subdomains: true }, 'public suffix'],
+    [{ mode: 'drive', allowed_origins: ['data:text/html,x'] }, 'not an http(s) origin'],
+    [{ mode: 'drive', allowed_origins: Array.from({ length: 21 }, (_, i) => `https://s${i}.example.com`) }, 'allowed_origins'],
+  ] as const) {
+    const res = await call(orgA, 'POST', path, body);
+    expect([why, res.status]).toEqual([why, 400]);
+    expect(String(res.body.error)).toContain(why);
+  }
+  // A site on a private suffix is that site, not the suffix.
+  const gh = await call(orgA, 'POST', path, { mode: 'drive', allowed_origins: ['https://acme.github.io'], allow_subdomains: true });
+  expect(gh.body.origin_rules).toEqual(['https://*.acme.github.io']);
 });

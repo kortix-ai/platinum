@@ -7,27 +7,28 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   API_CREATE_FIELDS, API_ONLY_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, MAX_EXTENSIONS, PLATFORMS,
-  PROXY_COUNTRIES, START_URL_MAX, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
+  PROXY_COUNTRIES, PROXY_STATES, START_URL_MAX, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
   countryName, durationLabel, fieldCount, flagOf, money, noLocaleNote, regionChoices, residentialCostLine, residentialNote,
   runCost, startSeconds, timeoutMinutes, type CreateForm,
 } from '../app/dashboard/browser-create';
+import { snippet } from '../app/dashboard/browser-connect';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
-/** The whole body the form posts. */
-const full = (form: Partial<CreateForm>) => {
-  const out = buildCreateBody(form);
+/** The whole body the form posts. The org may target (me.features.residentialTargetingEnabled) unless a test says otherwise. */
+const full = (form: Partial<CreateForm>, targeting = true) => {
+  const out = buildCreateBody(form, { targeting });
   assert.equal(out.error, undefined, `unexpected refusal: ${out.error}`);
   return out.body!;
 };
 // Every create carries the timeout (max_duration_minutes, 15 unless set). body() checks it is there and
 // leaves it out, so each test below reads as the options it sets.
-const body = (form: Partial<CreateForm>) => {
-  const { max_duration_minutes, ...rest } = full(form);
+const body = (form: Partial<CreateForm>, targeting = true) => {
+  const { max_duration_minutes, ...rest } = full(form, targeting);
   assert.equal(max_duration_minutes, timeoutMinutes(form) ?? 15);
   return rest;
 };
 const refused = (form: Partial<CreateForm>, field: keyof CreateForm, says: RegExp, row?: number) => {
-  const out = buildCreateBody(form);
+  const out = buildCreateBody(form, { targeting: true });
   assert.equal(out.body, undefined, `expected a refusal for ${JSON.stringify(form)}`);
   assert.equal(out.field, field);
   assert.match(out.error!, says);
@@ -313,7 +314,47 @@ test('the panel follows the API contract on main', () => {
     return [...proxy.slice(from, proxy.indexOf('}).strict();', from)).matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
   };
   assert.deepEqual(Object.keys(full(FULL).proxy as object).sort(), keysOf('Custom'));
-  assert.deepEqual(Object.keys(full({ network: 'managed', managedCountry: 'US' }).proxy as object).sort(), keysOf('Managed'));
+  // Every key of a managed proxy, targeting included, is settable from the panel.
+  const managedFull = { network: 'managed', managedCountry: 'US', managedState: 'US-CA', managedCity: 'Los Angeles', managedAsn: 'AS7922', managedNetwork: 'mobile', managedStrict: true } as const;
+  assert.deepEqual(Object.keys(body(managedFull).proxy as object).sort(), keysOf('Managed'));
+  // The states the panel offers are the API's full tables (residentialTargeting.ts US, CA, AU), in its order.
+  const targeting = read('../../api/src/residentialTargeting.ts');
+  for (const cc of ['US', 'CA', 'AU']) {
+    const from = targeting.indexOf(`const ${cc}: Record<string, [string, string]> = {`);
+    const table = targeting.slice(from, targeting.indexOf('};', from));
+    const api = [...table.matchAll(/(\w+): \['([^']+)', '[^']+'\]/g)].map((m) => [`${cc}-${m[1]}`, m[2]]);
+    assert.ok(api.length > 5, `the API's ${cc} table was read`);
+    assert.deepEqual(PROXY_STATES[cc]!.map(([c, n]) => [c, n]), api, `the panel's ${cc} states are the API's`);
+  }
+});
+
+test('a managed proxy\'s state, city, ASN and pool: sent as the API takes them, refused as it would refuse them', () => {
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'us', managedState: 'us-ca' }), { proxy: { type: 'managed', country: 'US', state: 'US-CA' } });
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'DE', managedCity: '  Frankfurt   am Main ' }), { proxy: { type: 'managed', country: 'DE', city: 'Frankfurt am Main' } });
+  assert.deepEqual(body({ network: 'managed', managedAsn: 'as7922' }), { proxy: { type: 'managed', asn: 7922 } });
+  assert.deepEqual(body({ network: 'managed', managedNetwork: 'mobile' }), { proxy: { type: 'managed', network: 'mobile' } });
+  // Left at their defaults, they add nothing: the body is what it was.
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'US', managedNetwork: 'residential' }), { proxy: { type: 'managed', country: 'US' } });
+  // Only for the managed proxy.
+  assert.deepEqual(body({ network: 'direct', managedState: 'US-CA', managedCity: 'Austin', managedAsn: '7922', managedNetwork: 'mobile' }), {});
+  refused({ network: 'managed', managedState: 'US-CA' }, 'managedState', /pick the exit country first/);
+  refused({ network: 'managed', managedCountry: 'DE', managedState: 'US-CA' }, 'managedState', /not a state of DE/);
+  refused({ network: 'managed', managedCity: 'Paris' }, 'managedCity', /pick the exit country first/);
+  refused({ network: 'managed', managedCountry: 'FR', managedCity: 'Paris; rm' }, 'managedCity', /letters, spaces/);
+  refused({ network: 'managed', managedAsn: 'AS0' }, 'managedAsn', /autonomous system number/);
+  refused({ network: 'managed', managedAsn: '4294967296' }, 'managedAsn', /autonomous system number/);
+  refused({ network: 'managed', managedNetwork: 'satellite' as any }, 'managedNetwork', /residential or mobile/);
+  // The panel's cURL code carries them as the panel sends them.
+  const code = snippet({ lang: 'curl', client: 'playwright', body: full({ network: 'managed', managedCountry: 'US', managedCity: 'Austin', managedNetwork: 'mobile' }), apiUrl: 'https://api.example.com' }).code.replace(/\s+/g, '');
+  assert.match(code, /"proxy":\{"type":"managed","country":"US","city":"Austin","network":"mobile"\}/);
+});
+
+test('the panel picks a state from the country\'s list, and another country clears it', () => {
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /const states = PROXY_STATES\[form\.managedCountry\];/);
+  assert.match(src, /states && field\('managedState', 'State', h\(NativeSelect, /);
+  assert.match(src, /'managedCountry' in patch && patch\.managedCountry !== f\.managedCountry \? \{ managedState: '' \} : \{\}/);
+  assert.match(src, /options: \[\{ value: 'residential', label: 'Residential' \}, \{ value: 'mobile', label: 'Mobile' \}\]/);
 });
 
 // The tab opens the panel, and the panel posts what browser-create.ts builds.
@@ -333,7 +374,7 @@ test('BrowsersTab opens NewBrowserPanel, and the panel launches what browser-cre
   assert.match(panel, /return h\(Drawer, \{ title: 'New browser', onClose, width: 'min\(1180px, 100vw\)', flush: true, footer \}/);
   // The form on screen, or the one the credits callout launches instead (the same form with no proxy).
   assert.match(panel, /const f = next && typeof next === 'object' && 'network' in next \? next : form;/);
-  assert.match(panel, /const out = buildCreateBody\(f\);/);
+  assert.match(panel, /const out = buildCreateBody\(f, \{ targeting \}\);/);
   assert.match(panel, /onClick: \(\) => launch\(\{ \.\.\.form, network: 'direct' \}\) \}, 'Launch with no proxy'\)/);
   assert.match(panel, /api\.post\('\/v1\/browsers', out\.body, \{ quiet: true \}\)/);
   // The button counts the start up live; it never promises a worst case ("up to 90 s").
@@ -498,6 +539,40 @@ test('a start reads in tenths of a second', () => {
   assert.equal(startSeconds(0), '0.0 s');
   assert.equal(startSeconds(1260), '1.3 s');
   assert.equal(startSeconds(-5), '0.0 s');
+});
+
+test('re-review 3: targeting controls only for an org that may target, by the API\'s own /me rule', () => {
+  // The API's /me says so with the same predicate create enforces (residentialGrants.ts).
+  const auth = read('../../api/src/api/auth.ts');
+  assert.match(auth, /residentialTargetingEnabled: residentialProxyConfigured\(\) && cfgBool\(K\.RESIDENTIAL_PROXY\) && residentialTargetingEnabled\(auth\.orgId\),/);
+  const grants = read('../../api/src/residentialGrants.ts');
+  assert.match(grants, /export function residentialTargetingOff\(res: unknown, orgId: string \| null\)[^\n]*\n[^\n]*residentialTargetingEnabled\(orgId\)/);
+  // The panel reads the feature from /me, and every targeting control is behind it.
+  const tab = read('../app/dashboard/BrowsersTab.tsx');
+  assert.match(tab, /showNew && h\(NewBrowserPanel, \{ api, ui, me,/);
+  const panel = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(panel, /const targeting = !!me\?\.features\?\.residentialTargetingEnabled;/);
+  // The controls live in `target`, which shows only with targeting and the managed proxy.
+  assert.match(panel, /targeting && form\.network === 'managed' && target\)/);
+  const target = panel.slice(panel.indexOf('const target = h('), panel.indexOf('const location = h('));
+  for (const key of ['managedState', 'managedCity', 'managedAsn', 'managedNetwork', 'managedStrict']) {
+    assert.match(target, new RegExp(`fid\\('${key}'\\)|text\\('${key}'`), `the panel has a control for ${key}`);
+    const outside = panel.slice(0, panel.indexOf('const target = h(')) + panel.slice(panel.indexOf('const location = h('));
+    assert.doesNotMatch(outside, new RegExp(`fid\\('${key}'\\)|text\\('${key}'`), `${key} has no control outside the targeting block`);
+  }
+  assert.equal((panel.match(/buildCreateBody\((form|f), \{ targeting \}\)/g) ?? []).length, 2, 'the code and the launch build with the same rule');
+  // Off, nothing beyond the country is sent, whatever the form holds.
+  const typed = { network: 'managed', managedCountry: 'US', managedState: 'US-CA', managedCity: 'Austin', managedAsn: '7922', managedNetwork: 'mobile', managedStrict: true } as const;
+  assert.deepEqual(body(typed, false), { proxy: { type: 'managed', country: 'US' } });
+  const { max_duration_minutes: _m, ...off } = buildCreateBody(typed).body!;
+  assert.deepEqual(off, { proxy: { type: 'managed', country: 'US' } }, 'off unless the caller says the org may target');
+});
+
+test('re-review 2/8: strict_target is sent with a state or city only; a city of combining marks alone is refused', () => {
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'US', managedCity: 'Austin', managedStrict: true }),
+    { proxy: { type: 'managed', country: 'US', city: 'Austin', strict_target: true } });
+  refused({ network: 'managed', managedCountry: 'US', managedStrict: true }, 'managedStrict', /needs a state or a city/);
+  refused({ network: 'managed', managedCountry: 'FR', managedCity: '\u0301\u0301' }, 'managedCity', /letters, spaces/);
 });
 
 test('extensions: the panel sends the ids picked, each once, and refuses more than the API takes', () => {

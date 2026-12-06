@@ -14,6 +14,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { createServer } from 'node:net';
 import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { claimPorts } from '../../test/ports';
 import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
 
 function findChrome(): string | null {
@@ -39,7 +40,19 @@ const SESSION = 'httponly-session-7f3a9c';
 const procs: { kill: (s?: number) => void }[] = [];
 const dirs: string[] = [];
 const scratch = () => { const d = mkdtempSync(join(tmpdir(), 'pt-restricted-policy-')); dirs.push(d); return d; };
-const proxyPort = 21000 + Math.floor(Math.random() * 4000) * 2, devtools = proxyPort + 1;
+/** A filter as the guest loads it, but with its policy proof's network step left out: this mount
+ *  namespace has none of the guest's network rules (image.ts restrictedNetScript), which
+ *  restricted-net.e2e.test.ts runs, with that step. Production has no such switch. */
+const withoutNetRules = (file: string) => {
+  const w = join(scratch(), 'filter-no-net.cjs');
+  writeFileSync(w, `const f = require(${JSON.stringify(file)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: (port) => f.policyProven(port, { net: false }) }) };
+`);
+  return w;
+};
+const FILTER_NO_NET = withoutNetRules(FILTER);
+// Three guests' proxy and DevTools ports, claimed across the parallel test files (test/ports.ts).
+const proxyPort = await claimPorts(6), devtools = proxyPort + 1;
 const fileDir = scratch();
 writeFileSync(join(fileDir, 'Cookies'), FILE_SECRET);
 const site = Bun.serve({
@@ -114,7 +127,7 @@ beforeAll(async () => {
   writeFileSync(join(POLICY_DIR!, 'pt-restricted-cdp.json'), JSON.stringify(policy));
   downloads = join(scratch(), 'downloads');
   [profile] = await Promise.all([
-    startGuest(proxyPort, devtools, { PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted', PT_CDP_DOWNLOAD_DIR: downloads }),
+    startGuest(proxyPort, devtools, { PT_CDP_FILTER_FILE: FILTER_NO_NET, PT_BROWSER_CDP_ACCESS: 'restricted', PT_CDP_DOWNLOAD_DIR: downloads }),
     startGuest(FULL.proxy, FULL.devtools, {}),
     startGuest(WAITING.proxy, WAITING.devtools, { PT_BROWSER_CDP_ACCESS: 'restricted' }),
   ]);
@@ -386,7 +399,7 @@ test.skipIf(!run || !pub)('policy and filter: a page off loopback gets neither u
 
 test.skipIf(!run)('policy: the create\'s proof passes only where the policy holds and the filter refuses the cookies', async () => {
   const exitOf = async (proxy: number, devtoolsPort: number, waitS: number) => {
-    const [, , , , js] = restrictedCdpProbeCmd(waitS);
+    const [, , , , js] = restrictedCdpProbeCmd(waitS, false);
     const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${proxy},C=${devtoolsPort};`)], { stdout: 'pipe', stderr: 'ignore' });
     const code = await p.exited;
     expect(await new Response(p.stdout).text()).toBe('');
@@ -507,11 +520,11 @@ async function chromiumWithPolicy(policyFor: (port: number) => object): Promise<
 }
 
 test.skipIf(!run)('policy: the filter\'s proof also needs certificate warnings closed; a Chromium whose policy lets them be passed fails it', async () => {
-  const f = require(FILTER) as { provePolicy(port: number, path: string): Promise<boolean> };
+  const f = require(FILTER) as { provePolicy(port: number, path: string, opts?: { net?: boolean }): Promise<boolean> };
   const prove = async (port: number) => {
     const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json() as { webSocketDebuggerUrl: string };
     const t0 = performance.now();
-    const ok = await f.provePolicy(port, new URL(webSocketDebuggerUrl).pathname);
+    const ok = await f.provePolicy(port, new URL(webSocketDebuggerUrl).pathname, { net: false });
     return { ok, ms: Math.round(performance.now() - t0) };
   };
   // Everything else the restricted policy holds, held: only the warning page's override is left on.
@@ -536,9 +549,9 @@ test.skipIf(!run)('policy: the in-guest proof needs this filter generation answe
     const proxy = devtoolsPort - 1;
     procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
       env: { ...process.env, PT_PROXY_PORT: String(proxy), PT_CHROMIUM_PORT: String(devtoolsPort), PT_PROXY_HOST: '127.0.0.1',
-        PT_CDP_FILTER_FILE: file, PT_BROWSER_CDP_ACCESS: 'restricted' } as Record<string, string>, stdout: 'ignore', stderr: 'ignore',
+        PT_CDP_FILTER_FILE: withoutNetRules(file), PT_BROWSER_CDP_ACCESS: 'restricted' } as Record<string, string>, stdout: 'ignore', stderr: 'ignore',
     }));
-    const [, , , , js] = restrictedCdpProbeCmd(8);
+    const [, , , , js] = restrictedCdpProbeCmd(8, false);
     const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${proxy},C=${devtoolsPort};`)], { stdout: 'pipe', stderr: 'ignore' });
     exits[label] = await p.exited;
   }

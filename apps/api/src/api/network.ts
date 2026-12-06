@@ -3,7 +3,10 @@ import { and, eq, inArray, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { egressCidr } from './egressCidr';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { isPlaceholder } from '../orgSecrets/placeholder';
-import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured } from '../residentialProxy';
+import {
+  configuredResidentialProviders, RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured, ResidentialTargetingUnsupported,
+} from '../residentialProxy';
+import { normalizeTarget, ResidentialTargetInvalid, targetFields, targetingRefusal, targetOf } from '../residentialTargeting';
 import { isoCountryProblem } from '../isoCountry';
 import { publicApiUrl } from '../publicUrl';
 
@@ -205,6 +208,14 @@ const ResidentialZ = z.union([
   z.boolean(),
   z.object({
     country: z.string().max(8).optional(),
+    // Targeting beyond the country (residentialTargeting.ts): ISO 3166-2, a city name, an ASN,
+    // the mobile pool. Refused when no configured provider serves the combination.
+    state: z.string().max(16).optional(),
+    city: z.string().max(200).optional(),
+    asn: z.union([z.number(), z.string().max(16)]).optional(),
+    network: z.enum(['residential', 'mobile']).optional(),
+    // Refuse an exit the control plane's lookup places outside the state or city (residentialExit.ts).
+    strict_target: z.boolean().optional(),
     bypass: z.array(z.string().max(300)).max(32).optional(),
     // Read-only: GET shows it for a managed-proxy browser's sandbox, whose policy keeps it
     // whatever a POST says (browserNetworkUpdate). Accepted so the read-back can be sent back;
@@ -260,7 +271,7 @@ export interface NetworkPolicy {
    *  complete list of hosts dialed directly: defaults plus the caller's. Holds
    *  no credential: the host fetches the proxy URL separately. `webOnly`: a
    *  browser's sandbox (browserResidential), never a caller's. */
-  residential?: { country: string | null; bypass: string[]; webOnly?: true };
+  residential?: { country: string | null; bypass: string[]; webOnly?: true; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true };
 }
 
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
@@ -431,9 +442,16 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
   // Two letters is not a country: `uk` would reach the provider, which targets by ISO code.
   const notIso = country === null ? null : isoCountryProblem(opts.country!.trim());
   if (notIso) throw new Error(`residential_proxy.country: ${notIso}`);
+  // A state, city, ASN or the mobile pool: normalized, then refused unless a configured
+  // provider serves the combination (a state may also give the country).
+  let target;
+  try { target = normalizeTarget({ country, state: opts.state, city: opts.city, asn: opts.asn, network: opts.network, strict_target: opts.strict_target }); }
+  catch (e) { if (e instanceof ResidentialTargetInvalid) throw new Error(`residential_proxy.${e.message}`); throw e; }
+  const refused = targetingRefusal(configuredResidentialProviders(), target);
+  if (refused) throw new ResidentialTargetingUnsupported(`residential_proxy: ${refused}`);
   const bypass = uniq([...RESIDENTIAL_DEFAULT_BYPASS, ...(opts.bypass ?? []).map(normalizeDomain)]);
   if (bypass.length > MAX_LIST) throw new Error(`residential_proxy.bypass: too many hosts (${MAX_LIST - RESIDENTIAL_DEFAULT_BYPASS.length} max)`);
-  return { country, bypass };
+  return { country: target.country, bypass, ...targetFields(target) };
 }
 
 /**
@@ -458,8 +476,13 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
  *
  * A caller's address allow is refused: the host refuses webOnly beside one (an allowed address
  * on every port is what webOnly closes), so it would fail the apply instead.
+ *
+ * `direct`: hosts an auto browser (browsers/auto.ts) keeps on the datacenter address while on the
+ * exit, because they block residential exits (Google search) or already loaded directly. Only the
+ * control plane's own decision puts a host here; POST /:id/network never does (browserNetworkUpdate
+ * passes none), so a caller still cannot open a bypass on a managed browser.
  */
-export function browserResidential(p: NetworkPolicy, apiHost: string | null = platformApiHost()): NetworkPolicy {
+export function browserResidential(p: NetworkPolicy, apiHost: string | null = platformApiHost(), direct: readonly string[] = []): NetworkPolicy {
   if (!p.residential) return p;
   if (p.allow.length) {
     throw new Error('a managed-proxy browser\'s sandbox takes no address in allow_out: its traffic leaves through the residential exit, on ports 80 and 443 only');
@@ -467,7 +490,8 @@ export function browserResidential(p: NetworkPolicy, apiHost: string | null = pl
   return {
     ...p,
     allowDns: uniq([...p.allowDns, ...GUEST_RESOLVERS]),
-    residential: { country: p.residential.country, bypass: apiHost ? [apiHost] : [], webOnly: true },
+    // Its targeting (a state, city, ASN, the mobile pool) rides along: the sandbox's exit is the one asked for.
+    residential: { country: p.residential.country, ...targetFields(targetOf(p.residential)), bypass: uniq([...(apiHost ? [apiHost] : []), ...direct.map(normalizeDomain)]), webOnly: true },
   };
 }
 
@@ -483,10 +507,11 @@ export function platformApiHost(): string | null {
  * service sets). A residential proxy in the request gets the browser's shape whatever the
  * request says of it (browserResidential), so re-sending GET's `owned` block keeps webOnly and
  * the bypass. A request without one, on a sandbox that has the managed proxy, is refused: it
- * would move the browser's traffic to the datacenter address.
+ * would move the browser's traffic to the datacenter address. `direct`: the hosts an auto browser
+ * on the exit keeps on the datacenter address (browsers/auto.ts autoDirectFor), kept in the bypass.
  */
-export function browserNetworkUpdate(next: NetworkPolicy, stored: NetworkPolicy | null): { policy: NetworkPolicy } | { refused: string } {
-  if (next.residential) return { policy: browserResidential(next) };
+export function browserNetworkUpdate(next: NetworkPolicy, stored: NetworkPolicy | null, direct: readonly string[] = []): { policy: NetworkPolicy } | { refused: string } {
+  if (next.residential) return { policy: browserResidential(next, platformApiHost(), direct) };
   if (stored?.residential?.webOnly) {
     return { refused: 'this sandbox is a browser\'s with the managed residential proxy, which its network policy keeps: '
       + 'send residential_proxy with the rest of the policy, or create a browser without a managed proxy' };
@@ -617,11 +642,11 @@ function ownedView(t: NetworkPolicy) {
  *  echoing them would round-trip them into the caller's list). `web_only` only
  *  for a managed-proxy browser's sandbox (browserResidential); the input takes
  *  it back and asks nothing by it, so the round trip holds. */
-function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[]; web_only?: true } } {
+function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[]; web_only?: true; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true } } {
   if (!p.residential) return {};
   const defaults = new Set(RESIDENTIAL_DEFAULT_BYPASS);
   return { residential_proxy: {
-    country: p.residential.country, bypass: p.residential.bypass.filter((d) => !defaults.has(d)),
+    country: p.residential.country, ...targetFields(targetOf(p.residential)), bypass: p.residential.bypass.filter((d) => !defaults.has(d)),
     ...(p.residential.webOnly ? { web_only: true as const } : {}),
   } };
 }

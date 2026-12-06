@@ -26,7 +26,9 @@ import {
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { MAX_RESIDENTIAL_SESSION, residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { MAX_RESIDENTIAL_SESSION, residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor, residentialTargetingOff } from '../residentialGrants';
+import { checkResidentialExit, type SandboxExit } from '../residentialExit';
+import { hasTargeting, targetOf } from '../residentialTargeting';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
@@ -4462,6 +4464,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = new ResidentialProxyUnavailable();
       return c.json({ error: e.message, code: e.code }, 400);
     }
+    // Targeting waits for residential.targeting_enabled: an older node grants the country alone.
+    const targetingOff = residentialTargetingOff(netPolicy?.residential, auth.orgId);
+    if (targetingOff) return c.json({ error: targetingOff.message, code: targetingOff.code }, 400);
 
     // ── idempotency replay lookup (opt-in, gated on the header) ──────────────
     // Deliberately placed HERE: after the body parse (we hash the parsed body,
@@ -4604,6 +4609,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (netPolicy?.residential) {
       const e = await residentialBudgetRefusal();
       if (e) return c.json({ error: e.message, code: e.code }, 503);
+    }
+    // A TARGETED residential proxy's exit is looked up before anything is made
+    // (residentialExit.ts): the sandbox's id is minted here, so the lookup asks the
+    // provider for the very session the host's grant will carry. An exit outside the
+    // ASN (or, with strict_target, the state or city) refuses the create. A browser's
+    // sandbox is not looked up here: the browser checks its exit in its guest.
+    let presetSbxId: string | null = null;
+    let residentialExit: SandboxExit | null = null;
+    if (netPolicy?.residential && hasTargeting(targetOf(netPolicy.residential)) && !serviceMeta?.browser_id) {
+      presetSbxId = `sbx_${ulid()}`;
+      const checked = await checkResidentialExit({ id: presetSbxId, orgId: auth.orgId, metadata: raw.metadata ?? null }, netPolicy.residential);
+      if (checked?.refusal) {
+        return c.json({ error: `residential_proxy: ${checked.refusal.message}`, code: checked.refusal.code, residential_exit: checked.exit }, 502);
+      }
+      residentialExit = checked?.exit ?? null;
     }
 
     // ── org secrets, attached in the same request that creates the box ───────
@@ -6118,7 +6138,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         outcome = { kind: 'policy_unsupported', hostId: placement.hostId };
         return;
       }
-      const sbxId = `sbx_${ulid()}`;
+      const sbxId = presetSbxId ?? `sbx_${ulid()}`;
       const terminalMountPlan = terminalGates && terminalPrivateMounts && optimisticMounts
         ? terminalCreateMountPlan(sbxId, auth.orgId, placement.hostId, preparedMounts) : null;
       optimisticMountAttempt = !!terminalMountPlan;
@@ -7164,6 +7184,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
+      // Where the control plane's lookup saw a targeted residential exit (residentialExit.ts).
+      ...(residentialExit ? { residential_exit: residentialExit } : {}),
       ...(ttlExpiresAt ? { expires_at: expiresAtJson(ttlExpiresAt) } : {}),
       ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts, waitedMountsRead ?? createMountsRead) : {}),
     };
@@ -12632,7 +12654,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const lite = await loadSbxLite(c);
     if (lite.sbx && !lite.sbx.deletedAt && typeof (lite.sbx.metadata as any)?.browser_id === 'string') {
       let upd: ReturnType<typeof browserNetworkUpdate>;
-      try { upd = browserNetworkUpdate(policy, storedPolicy(lite.sbx)); }
+      const direct = policy.residential ? await (await import('../browsers/auto')).autoDirectFor((lite.sbx.metadata as any).browser_id) : [];
+      try { upd = browserNetworkUpdate(policy, storedPolicy(lite.sbx), direct); }
       catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400); }
       if ('refused' in upd) return c.json({ error: upd.refused, code: 'browser_managed_proxy' }, 409);
       policy = upd.policy;
@@ -12640,14 +12663,27 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Same paid-org rule as create, asked of the SANDBOX's org: that is the org
     // the host's grant re-check asks about. A missing or deleted row falls
     // through to applyNetworkPolicy's own 404.
+    let residentialExit: SandboxExit | null = null;
     if (policy.residential) {
       const { sbx } = lite;
+      // Targeting is the sandbox's org's to have (residential.targeting_enabled or its override).
+      const targetingOff = residentialTargetingOff(policy.residential, sbx?.orgId ?? auth.orgId);
+      if (targetingOff) return c.json({ error: targetingOff.message, code: targetingOff.code }, 400);
       if (sbx && !sbx.deletedAt && !(await residentialProxyPaidFor(sbx.orgId))) {
         const e = new ResidentialProxyRequiresPayment();
         return c.json({ error: e.message, code: e.code }, 402);
       }
       const e = await residentialBudgetRefusal();
       if (e) return c.json({ error: e.message, code: e.code }, 503);
+      // A targeted exit is looked up through this sandbox's own session before the policy is
+      // applied (residentialExit.ts), and refused like a create's.
+      if (sbx && !sbx.deletedAt) {
+        const checked = await checkResidentialExit({ id: sbx.id, orgId: sbx.orgId, metadata: sbx.metadata }, policy.residential);
+        if (checked?.refusal) {
+          return c.json({ error: `residential_proxy: ${checked.refusal.message}`, code: checked.refusal.code, residential_exit: checked.exit }, 502);
+        }
+        residentialExit = checked?.exit ?? null;
+      }
     }
     const res = await applyNetworkPolicy(c, id, policy);
     if (!res.ok) return res.response;
@@ -12663,6 +12699,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ok: true, ...toPublicView(res.wire, res.pending ? null : new Date().toISOString(), policy),
       pending: res.pending,
       ...(res.warning ? { warning: res.warning } : {}),
+      ...(residentialExit ? { residential_exit: residentialExit } : {}),
     });
   })
 

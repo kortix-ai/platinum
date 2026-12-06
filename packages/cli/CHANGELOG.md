@@ -2,7 +2,20 @@
 
 ## Unreleased
 
+## 0.10.0
+
+The CLI for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.9.0 lacked everything below.
+
 ### Added
+- `pt browser create --captcha auto|manual|off [--captcha-max-solves n] [--captcha-max-spend usd]` and
+  `pt browser captcha solve <id>`; `--solve-captchas` clicks Cloudflare Turnstile checkboxes.
+- `pt browser live-url <id> --mode drive` also opens, closes and moves tabs; `--allowed-origins o1,o2`
+  (`--allow-subdomains`) keeps the pages on those origins while the link is connected.
+- Full profiles: `pt browser profile create --full`, and `pt browser save-profile <id> <profile> --full` saves the whole
+  profile directory as a new version (`--service-worker-cache` keeps service workers' Cache API storage).
+- `pt browser create --browser-profile <id> --persist` makes the browser save itself into the profile at every stop,
+  holding the profile until it is deleted. `pt browser load-profile <id> <profile-id>` loads a profile into a running browser, replacing
+  what it stores.
 - `pt browser create --start-url <url>` opens the URL in the browser's start tab before it prints the CDP URL.
 - `pt browser save-profile <id> <profile> --require-origins o1,o2 [--min-cookies n]`: a guarded save, refused (and the
   profile kept) when the browser holds too few cookies for those origins.

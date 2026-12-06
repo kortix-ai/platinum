@@ -317,6 +317,67 @@ export const POLICIES: Record<LiveMode, Policy> = {
   },
 };
 
+// ── a link limited to origins ───────────────────────────────────────────────
+// A control or drive link minted with allowed_origins (liveOrigins.ts) carries its rules in its token.
+// Its scope is its mode's, and on top of it, judged here on every command and every target:
+//   - Page.navigate and Target.createTarget only to an allowed origin, or a blank page (no data:,
+//     which would have no request for the guest to pause); a history step only to an entry, shown
+//     to this connection, on an allowed origin; a drop only of allowed URLs; no key with Alt or Meta
+//     (the browser's own history shortcuts);
+//   - a page tab is shown and driven only while its URL is blank or on an allowed origin, so a tab
+//     the agent took elsewhere, or one a page took there with no request the guest could pause (a
+//     service worker's answer, the back/forward cache), shows nothing and takes no input.
+// The guest enforces the same rules on every top-level navigation in the browser while the link is
+// connected, whoever starts it (guest/origin-guard.cjs); the relay lets none of the link's messages
+// through until the guest has said so (liveRelay.ts).
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const guard = require('./guest/origin-guard.cjs') as {
+  parseRules(list: unknown): unknown[] | null;
+  opens(rules: unknown[], url: unknown): boolean;
+  shows(rules: unknown[], url: unknown): boolean;
+};
+/** Alt and Meta in CDP's modifier bits. */
+const ALT_META = 1 | 4;
+
+/** A drop of URLs (what a drop navigates a tab to) only of allowed ones; anything else the scope's own check decides. */
+function dropsAllowed(rules: unknown[], p: any): boolean {
+  const items = Array.isArray(p?.data?.items) ? p.data.items : [];
+  return items.every((it: any) => !it || typeof it !== 'object' || !/uri-list|x-moz-url/i.test(String(it.mimeType || ''))
+    || String(it.data || '').split(/\r?\n/).every((l) => { const x = l.trim(); return !x || x.startsWith('#') || guard.opens(rules, x); }));
+}
+
+/**
+ * A link's scope: its mode's (POLICIES), or, for a link limited to origins, that scope with the
+ * rules above on top. Undefined (the link takes nothing) when its rules do not parse.
+ */
+export function policyFor(mode: LiveMode, origins?: readonly string[]): Policy | undefined {
+  const base = POLICIES[mode];
+  if (!base || origins === undefined) return base;
+  const rules = guard.parseRules(origins);
+  if (!rules) return undefined;
+  const checks = new Map(base.checks);
+  const also = (method: string, more: Check) => {
+    const first = base.checks.get(method);
+    checks.set(method, (p, m, st) => (!first || first(p, m, st)) && more(p, m, st));
+  };
+  also('Page.navigate', (p) => guard.opens(rules, p.url));
+  also('Target.createTarget', (p) => guard.opens(rules, p.url));
+  also('Page.navigateToHistoryEntry', (p, m, st) => {
+    const url = (st?.history as Map<string, Map<unknown, unknown>> | undefined)?.get(typeof m?.sessionId === 'string' ? m.sessionId : '')?.get(p.entryId);
+    return typeof url === 'string' && guard.opens(rules, url);
+  });
+  also('Input.dispatchDragEvent', (p) => dropsAllowed(rules, p));
+  also('Input.dispatchKeyEvent', (p) => Number.isSafeInteger(p.modifiers ?? 0) && !((p.modifiers ?? 0) & ALT_META));
+  const isWeb = base.webTarget ?? filter.webTarget;
+  return {
+    methods: base.methods,
+    checks,
+    webTarget: (t) => isWeb(t) && (t.type !== 'page' || guard.shows(rules, t.url)),
+    refused: `${base.refused}; this live link is limited to its allowed origins (${origins.join(', ')})`,
+  };
+}
+
 // ── handoff: the agent's connections while a person has control ─────────────
 
 export type HandoffBlock = 'input' | 'all';

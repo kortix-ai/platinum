@@ -41,6 +41,7 @@
     "browsers-extensions",
     "browsers-agent-browser",
     "browsers-captcha",
+    "browsers-auto",
     "---Runners---",
     "runners",
     "---Inference---",

@@ -92,6 +92,7 @@ const create = defineCommand({
     'console-events': { type: 'boolean', description: 'CDP clients get the page\'s console calls and uncaught errors; pages can then tell a client is attached (default off)' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
+    persist: { type: 'boolean', description: 'With --browser-profile: save into the profile at every pause, delete, idle timeout and max-duration stop; it holds the profile until deleted' },
     'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
     'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
@@ -121,6 +122,10 @@ const create = defineCommand({
     if (metadata) body.metadata = metadata;
     if (args.name) body.name = args.name;
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
+    if (args.persist) {
+      if (!body.profile_id) throw new CliError('--persist needs --browser-profile: the profile the browser saves into');
+      body.persist = true;
+    }
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
     if (args['max-duration'] !== undefined) body.max_duration_minutes = Number(args['max-duration']);
     if (args['on-expire'] !== undefined) body.on_expire = args['on-expire'];
@@ -276,6 +281,8 @@ const liveUrl = defineCommand({
     mode: { type: 'string', description: 'view (default), control, or drive (also opens, closes and moves tabs)' },
     ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
+    'allowed-origins': { type: 'string', description: 'control or drive: comma-separated http(s) origins the browser\'s pages stay on while the link is connected' },
+    'allow-subdomains': { type: 'boolean', description: 'With --allowed-origins: also each origin\'s site and every host under it' },
     screen: { type: 'boolean', description: 'Print the display stream\'s URL (RFB in a WebSocket; headful browsers) instead of the page' },
   },
   run: handler(async (ctx, args) => {
@@ -283,6 +290,9 @@ const liveUrl = defineCommand({
     const mode = oneOf('mode', args.mode, ['view', 'control', 'drive']);
     if (mode) body.mode = mode;
     if (args.ttl) body.ttl_seconds = Number(args.ttl);
+    const origins = args['allowed-origins'];
+    if (origins !== undefined) body.allowed_origins = String(origins).split(',').map((o) => o.trim()).filter(Boolean);
+    if (args['allow-subdomains']) body.allow_subdomains = true;
     printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp, !!args.screen);
   }),
 });
@@ -361,12 +371,12 @@ const PROFILE_COLS: Column[] = [
 const PROFILE_ID = { type: 'positional', required: true, description: 'Profile id (bpf_…)' } as const;
 
 /** What a save or upload stored: counts and origins, never a cookie value. */
-function printStored(ctx: { output: string }, p: any): void {
+function printStored(ctx: { output: string }, p: any, why: 'copy' | 'load' = 'copy'): void {
   if (ctx.output !== 'table') return render(p, ctx.output);
   if (p.format === 'full') {
     const a = p.archive ?? {};
     process.stdout.write(`${p.id}: full profile version ${a.version}, ${a.bytes} bytes (${a.files} files, Chromium ${termSafe(String(a.chromium_version))})\n`);
-    if (p.chromium_restarted) process.stdout.write('Chromium was restarted to copy the profile: its open tabs closed and CDP clients must reconnect.\n');
+    if (p.chromium_restarted) process.stdout.write(`Chromium was restarted to ${why} the profile: its open tabs closed and CDP clients must reconnect.\n`);
     return;
   }
   const origins = (p.origins ?? []).map(termSafe);
@@ -477,11 +487,21 @@ const profileRollback = defineCommand({
     printStored(ctx, await ctx.client.post(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}/rollback`, { version }));
   }),
 });
+const profileRelease = defineCommand({
+  meta: { name: 'release', description: 'Take a profile back from the browser that holds it; that browser saves nothing more into it.' },
+  args: { ...GLOBAL_ARGS, id: PROFILE_ID },
+  run: handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id, 'profile id');
+    const r = await ctx.client.del(`/v1/browsers/profiles/${id}/lease`);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    note(ctx, paint.green('✓') + ` released ${id}`);
+  }),
+});
 const profile = defineCommand({
   meta: { name: 'profile', description: 'Manage saved profiles (cookies + localStorage, or the whole profile directory, a browser starts with).' },
   subCommands: {
     create: profileCreate, list: profileList, ls: profileList, get: profileGet, seal: profileSeal, rm: profileRm, delete: profileRm,
-    upload: profileUpload, download: profileDownload, versions: profileVersions, rollback: profileRollback,
+    upload: profileUpload, download: profileDownload, versions: profileVersions, rollback: profileRollback, release: profileRelease,
   },
 });
 const saveProfile = defineCommand({
@@ -505,6 +525,15 @@ const saveProfile = defineCommand({
     if (args.full) body.format = 'full';
     if (args['service-worker-cache']) body.service_worker_cache = true;
     printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/save-profile`, body));
+  }),
+});
+
+const loadProfile = defineCommand({
+  meta: { name: 'load-profile', description: 'Load a profile into a running browser, replacing its cookies + localStorage, or (a full profile) its whole profile directory.' },
+  args: { ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID },
+  run: handler(async (ctx, args) => {
+    const profileId = resourceIdSegment(args['profile-id'], 'profile id');
+    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/load-profile`, { profile_id: profileId }), 'load');
   }),
 });
 
@@ -615,7 +644,7 @@ const signingKey = defineCommand({
 
 export const browserCommand = defineCommand({
   meta: { name: 'browser', description: 'Manage browsers (headless Chromium driven over CDP).' },
-  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, captcha, profile, 'signing-key': signingKey, rm, delete: rm },
+  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, 'load-profile': loadProfile, captcha, profile, 'signing-key': signingKey, rm, delete: rm },
 });
 
 // Live links and the handoff (defined above, beside cdp-url).

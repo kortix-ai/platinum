@@ -567,7 +567,7 @@ export interface AttachedExtension { id: string; name: string; version: string; 
  * extension_not_allowed, naming the reasons).
  */
 export async function extensionsForCreate(
-  auth: AuthCtx, ids: readonly string[], browser: { restricted: boolean; profileId?: string },
+  auth: AuthCtx, ids: readonly string[], browser: { restricted: boolean; profileId?: string; sealed?: boolean },
 ): Promise<AttachedExtension[]> {
   if (!ids.length) return [];
   if (new Set(ids).size !== ids.length) throw refuse(400, 'bad_request', 'extensions: an extension is named twice');
@@ -576,7 +576,9 @@ export async function extensionsForCreate(
     .where(and(inArray(browserExtensions.id, [...ids]), eq(browserExtensions.orgId, auth.orgId)));
   const missing = ids.filter((id) => !rows.some((r) => r.id === id));
   if (missing.length) throw refuse(404, 'extension_not_found', `no such extension in your organization: ${missing.join(', ')}`);
-  const sealed = browser.profileId
+  // `browser.sealed`: the profile's seal as the create's own read of it saw it (profileLoader), so the
+  // check and the mark the browser gets agree; else read here.
+  const sealed = browser.sealed !== undefined ? browser.sealed : browser.profileId
     ? (await dbGlobal.select({ exportable: browserProfiles.exportable }).from(browserProfiles)
       .where(and(eq(browserProfiles.id, browser.profileId), eq(browserProfiles.orgId, auth.orgId))).limit(1))[0]?.exportable === false
     : false;
@@ -601,3 +603,27 @@ export async function extensionsForCreate(
 /** What a browser's reads show of its extensions. */
 export const attachedView = (e: Pick<AttachedExtension, 'id' | 'name' | 'version' | 'chrome_id'>) =>
   ({ id: e.id, name: e.name, version: e.version, chrome_id: e.chrome_id });
+
+/**
+ * Why a browser that carries these extensions (a row's `extensions`) may not hold a sealed profile's
+ * state, or null when it may. The create-time rule (extensionsForCreate) kept for the later ways a
+ * browser comes to hold one: load-profile into it, a save from it into a sealed profile, a persist
+ * browser's save at a stop, and a create whose profile was sealed after the route checked. From the
+ * stored permissions and today's list; an extension no longer in the store cannot be checked and counts
+ * as one that fails.
+ */
+export async function sealedExtensionRefusal(orgId: string, attached: ReadonlyArray<{ id: string }> | null | undefined): Promise<string | null> {
+  if (!attached?.length) return null;
+  const ids = attached.map((e) => e.id);
+  const rows = await dbGlobal.select(COLS).from(browserExtensions)
+    .where(and(inArray(browserExtensions.id, ids), eq(browserExtensions.orgId, orgId)));
+  const why = ids.map((id) => {
+    const r = rows.find((x) => x.id === id);
+    if (!r) return `${id}: no longer in your store, so its permissions cannot be checked`;
+    const b = restrictedBlockers(r);
+    return b.length ? `${r.id} (${r.name}): ${b.join('; ')}` : '';
+  }).filter(Boolean);
+  return why.length
+    ? `a browser that holds a sealed profile's state keeps it inside Platinum, and these extensions ask for more than that allows (the permissions ${[...RESTRICTED_PERMISSIONS].join(', ')}; content scripts in the page's own world only): ${why.join(' | ')}`
+    : null;
+}

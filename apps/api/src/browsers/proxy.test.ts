@@ -14,7 +14,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { BROWSER_SUPERVISOR, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, HEADFUL_SUPERVISOR, expandedSupervisor, guestFiles, RESTART_NOW_FILE, writeDohPolicyCmd, writeRestrictedPolicyCmd } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { adHostsCmd, applyProxy, checkProxy, saverFlags, switchesInForceCmd, DOH_PROBE_URLS, EXIT_ACQUIRE, EXIT_CHECK_DEADLINE_MS, EXIT_CHECK_URL, EXIT_MOVE_MIN_LEFT_MS, EXIT_TRIES, fingerprintLaunch, forwarderConfig, GEO_FALLBACK_URL, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, LOOKUP_TRIES_S, managedExit, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { adHostsCmd, applyProxy, checkProxy, saverFlags, switchesInForceCmd, DOH_PROBE_URLS, EXIT_ACQUIRE, EXIT_CHECK_DEADLINE_MS, EXIT_CHECK_URL, EXIT_MOVE_MIN_LEFT_MS, EXIT_TRIES, fingerprintLaunch, forwarderConfig, GEO_FALLBACK_URL, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, LOOKUP_TRIES_S, managedExit, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork, type ResolvedProxy } from './proxy';
 import { browserResidential } from '../api/network';
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { fingerprintFor } from './fingerprint';
@@ -317,6 +317,95 @@ test('a managed exit outside the country is moved on from, and the browser start
 });
 
 const UNPLACED: Record<string, Answer> = { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 503, body: null }) };
+
+// ── a targeted managed exit (residentialTargeting.ts): the ASN, and with strict_target the state and city ──
+
+const exitIn = (ip: string, o: { asn?: number; city?: string; region?: string; country?: string } = {}) => say({
+  ok: true, status: 200,
+  body: { ip, country: o.country ?? 'US', timezone: 'America/Los_Angeles', ...(o.city ? { city: o.city } : {}), ...(o.region ? { region: o.region } : {}),
+    ...(o.asn ? { org: `AS${o.asn} Example Network` } : {}) },
+});
+const targeted = (target: { state?: string; city?: string; asn?: number; strict_target?: true }): ResolvedProxy => ({ type: 'managed', country: 'US', target });
+
+test('a targeted exit outside the ASN asked for is moved on from like one outside the country: the same one request per exit, and the next exit is served', async () => {
+  const { state, rotate } = exitsInTurn([
+    { [GEO_LOOKUP_URL]: exitIn('203.0.113.1', { asn: 701 }) },
+    { [GEO_LOOKUP_URL]: exitIn('203.0.113.2', { asn: 7922, city: 'Austin', region: 'Texas' }) },
+  ]);
+  const r = await applyProxy('sbx_t', targeted({ asn: 7922 }), { rotate });
+  expect(state.moves).toBe(1);
+  expect(r.exitIp).toBe('203.0.113.2');
+  expect(r.place).toEqual({ city: 'Austin', region: 'Texas', asn: 7922 });
+  // Targeting asks nothing more of the exit than a country does: one lookup per exit, no second lookup, no exit check.
+  expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+  // And the browser records the exit it ended on.
+  const view = proxyView(targeted({ asn: 7922 }), { exitIp: r.exitIp, geo: r.geo, place: r.place });
+  expect([view.exit_ip, view.exit_asn, view.exit_city, view.exit_region, view.exit_in_target]).toEqual(['203.0.113.2', 7922, 'Austin', 'Texas', true]);
+});
+
+test('no exit in the ASN after EXIT_TRIES exits fails closed with 502 proxy_exit_asn_mismatch, before Chromium restarts', async () => {
+  const { state, rotate } = exitsInTurn([{ [GEO_LOOKUP_URL]: exitIn('203.0.113.1', { asn: 701 }) }]);
+  const e = await applyProxy('sbx_t', targeted({ asn: 7922 }), { rotate }).then(() => null, (x: unknown) => x) as BrowserError;
+  expect([e.status, e.code]).toEqual([502, 'proxy_exit_asn_mismatch']);
+  expect(e.message).toContain(`${EXIT_TRIES} exits were tried`);
+  expect(state.moves).toBe(EXIT_TRIES - 1);
+  expect(wroteFlags).toEqual([]);
+  expect(restarts).toEqual([]);
+  // With no way to move, it fails closed on the first exit.
+  const none = await applyProxy('sbx_t', targeted({ asn: 7922 })).then(() => null, (x: unknown) => x) as BrowserError;
+  expect([none.code, none.message.includes('tried')]).toEqual(['proxy_exit_asn_mismatch', false]);
+});
+
+test('an exit whose lookup does not name its network is not judged by it: served without a move', async () => {
+  const { state, rotate } = exitsInTurn([{ [GEO_LOOKUP_URL]: exitIn('203.0.113.3') }]);
+  const r = await applyProxy('sbx_t', targeted({ asn: 7922 }), { rotate });
+  expect([state.moves, r.exitIp, r.place?.asn ?? null]).toEqual([0, '203.0.113.3', null]);
+});
+
+test('a state or city is a reason to move only with strict_target; without it the exit is served and the view says it is outside', async () => {
+  const outside = { [GEO_LOOKUP_URL]: exitIn('203.0.113.4', { city: 'Dallas', region: 'Texas' }) };
+  const inside = { [GEO_LOOKUP_URL]: exitIn('203.0.113.5', { city: 'Los Angeles', region: 'California' }) };
+  const strict = exitsInTurn([outside, inside]);
+  const r = await applyProxy('sbx_t', targeted({ state: 'US-CA', strict_target: true }), { rotate: strict.rotate });
+  expect([strict.state.moves, r.exitIp]).toEqual([1, '203.0.113.5']);
+  const loose = exitsInTurn([outside, inside]);
+  const l = await applyProxy('sbx_t', targeted({ state: 'US-CA' }), { rotate: loose.rotate });
+  expect([loose.state.moves, l.exitIp]).toEqual([0, '203.0.113.4']);
+  expect(proxyView(targeted({ state: 'US-CA' }), { exitIp: l.exitIp, geo: l.geo, place: l.place }).exit_in_target).toBe(false);
+  const never = exitsInTurn([outside]);
+  const e = await applyProxy('sbx_t', targeted({ state: 'US-CA', strict_target: true }), { rotate: never.rotate }).then(() => null, (x: unknown) => x) as BrowserError;
+  expect([e.status, e.code, never.state.moves]).toEqual([502, 'proxy_exit_outside_target', EXIT_TRIES - 1]);
+});
+
+test('a target that is missed moves only with the time a move needs, within the same deadline as a country', async () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  Date.now = () => clock;
+  try {
+    let moves = 0;
+    const late = async () => { clock += EXIT_CHECK_DEADLINE_MS - EXIT_MOVE_MIN_LEFT_MS + 1; return { ok: true, status: 200, body: { ip: '203.0.113.1', country: 'US', org: 'AS701 Example' } }; };
+    const miss = (l: any) => (l.asn === 7922 ? null : { code: 'proxy_exit_asn_mismatch' as const, message: 'the exit is in another network' });
+    const e = await managedExit(late as any, 'US', async () => { moves++; }, { accept: miss }).then(() => null, (x: unknown) => x) as BrowserError;
+    expect([e.code, moves]).toEqual(['proxy_exit_asn_mismatch', 0]);
+    expect(e.message).toContain(', and the check ran out of time');
+  } finally { Date.now = realNow; }
+});
+
+test('a targeted exit is acquired within EXIT_ACQUIRE.capMs too, however its probes hang, and a move that finds the target costs no more than one that finds the country', async () => {
+  const was = EXIT_ACQUIRE.capMs;
+  EXIT_ACQUIRE.capMs = 300;
+  try {
+    let rotated = 0;
+    guest(() => new Promise<Answer>(() => {}), false);
+    const t0 = Date.now();
+    const e = await applyProxy('sbx_t', targeted({ asn: 7922, state: 'US-CA', strict_target: true }), { rotate: async () => { rotated++; } }).then(() => null, (x: unknown) => x) as BrowserError;
+    const took = Date.now() - t0;
+    expect([e.status, e.code, rotated]).toEqual([500, 'proxy_exit_unreachable', 0]);
+    expect(took).toBeGreaterThanOrEqual(250);
+    expect(took).toBeLessThan(1_500);
+    expect(wroteFlags).toEqual([]);
+  } finally { EXIT_ACQUIRE.capMs = was; }
+});
 
 test('an exit no lookup places is asked once more, and is served once a lookup places it in the country', async () => {
   // The lookups fail on the first asking (rate limited, an outage) and answer on the second.

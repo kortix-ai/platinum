@@ -45,7 +45,8 @@ import { browserExitRaceEnabled } from '../config';
 import { creditGateBlockReason } from '../billingGate';
 import { exitRaceCandidates, recordExitRace, residentialBudgetRefusal, residentialProxyPaidFor } from '../residentialGrants';
 import { exitRaceSessionKey } from '../residentialProxy';
-import { parseTrace } from './geo';
+import { exitTargetRefusal, hasTargeting, targetOf, type ResidentialTarget } from '../residentialTargeting';
+import { parseLookup, parseTrace } from './geo';
 
 export { parseTrace };
 
@@ -58,6 +59,12 @@ export const EXIT_RACE_HEDGE_MS = 1_500;
 /** What each candidate asks through its exit: Cloudflare's trace (not on the residential bypass
  *  list, so a browser's own requests to it leave through the same exit). */
 export const EXIT_RACE_TARGET = { host: 'www.cloudflare.com', port: 443, path: '/cdn-cgi/trace' } as const;
+/** What a TARGETED race asks instead (a state, city, ASN or the mobile pool): the lookup the guest's
+ *  exit check makes (proxy.ts GEO_LOOKUP_URL, residentialExit.ts), whose JSON also names the exit's
+ *  city, region, AS number and zone. The same one GET per candidate, so targeting adds no request and
+ *  no step: an exit outside the ASN asked for, or with strict_target outside the state or city, is
+ *  passed over inside the race's own budget, as one from another country is. */
+export const EXIT_RACE_LOOKUP_TARGET = { host: 'ipinfo.io', port: 443, path: '/json', format: 'json' } as const;
 /** The race is over by then, with or without a winner. */
 export const EXIT_RACE_BUDGET_MS = 4_000;
 /** The race's deadline as the sandbox records it: a grant waits for the winner until then. */
@@ -66,9 +73,26 @@ export const EXIT_RACE_HOLD_MS = 4_500;
 const MAX_HEAD = 8192;
 const MAX_ANSWER = 16384;
 
-export type ExitTarget = { host: string; port: number; path?: string };
-/** What one exit answered: the time from the dial to the whole answer, its IP and country. */
-export type ExitAnswer = { ms: number; ip: string; country: string | null };
+/** `format`: how the answer's body names the exit: Cloudflare's trace lines (the default), or a lookup's JSON. */
+export type ExitTarget = { host: string; port: number; path?: string; format?: 'trace' | 'json' };
+/** What one exit answered: the time from the dial to the whole answer, its IP and country, and from
+ *  a JSON lookup also its zone, city, region and AS number when the lookup named them. */
+export type ExitAnswer = { ms: number; ip: string; country: string | null; timezone?: string | null; city?: string; region?: string; asn?: number };
+/** Why an exit in the asked country is still not the browser's (residentialTargeting.ts exitTargetRefusal). */
+export type ExitMiss = { code: 'proxy_exit_asn_mismatch' | 'proxy_exit_outside_target'; message: string };
+
+/** The exit an answer's body names (`format`), or null when it names no IP. */
+function exitOf(body: string, format: ExitTarget['format']): Omit<ExitAnswer, 'ms'> | null {
+  if (format !== 'json') return parseTrace(body);
+  let j: unknown;
+  try { j = JSON.parse(body); } catch { return null; }
+  const l = parseLookup(j);
+  if (!l.ip) return null;
+  return {
+    ip: l.ip, country: l.country, timezone: l.timezone,
+    ...(l.city ? { city: l.city } : {}), ...(l.region ? { region: l.region } : {}), ...(l.asn != null ? { asn: l.asn } : {}),
+  };
+}
 
 /**
  * Opens a CONNECT tunnel through the HTTP proxy at `proxyUrl` (http://user:pass@host:port, the
@@ -145,7 +169,7 @@ export function probeExit(
         const st = /^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1];
         if (!st) { done(new Error(answer.length ? 'the answer is not HTTP' : 'closed with no answer')); return; }
         if (st !== '200') { done(new Error(`${target.host} answered ${st}`)); return; }
-        const at = parseTrace(text.slice(text.indexOf('\r\n\r\n') + 4));
+        const at = exitOf(text.slice(text.indexOf('\r\n\r\n') + 4), target.format);
         if (!at) { done(new Error(`${target.host} answered no exit IP`)); return; }
         done(null, { ms: Math.round(performance.now() - t0), ...at });
       });
@@ -154,16 +178,16 @@ export function probeExit(
   });
 }
 
-export type ExitRaceWin = {
+export type ExitRaceWin = Omit<ExitAnswer, 'ms'> & {
   key: string; index: number;
   /** From the race's start to this exit's whole answer. */
   ms: number;
-  ip: string; country: string | null;
   /** No exit from the asked country answered in time: this one is from another. */
   wrongCountry: boolean;
 };
-/** A race's end: the winner (or none), how many sessions it tried, and what each one did. */
-export type ExitRaceOutcome = { win: ExitRaceWin | null; tried: number; seen: string[]; ms: number };
+/** A race's end: the winner (or none), how many sessions it tried, what each one did, and the exits
+ *  in the asked country passed over for being outside the rest of the target (`accept`). */
+export type ExitRaceOutcome = { win: ExitRaceWin | null; tried: number; seen: string[]; ms: number; missed?: ExitMiss[] };
 type Probe = (url: string, target: ExitTarget, timeoutMs: number, signal: AbortSignal) => Promise<ExitAnswer>;
 
 /**
@@ -174,25 +198,32 @@ type Probe = (url: string, target: ExitTarget, timeoutMs: number, signal: AbortS
  */
 export function raceExits(
   candidates: Array<{ key: string; url: string }>,
-  opts: { target?: ExitTarget; budgetMs?: number; hedgeMs?: number; firstWave?: number; country?: string | null; probe?: Probe } = {},
+  opts: {
+    target?: ExitTarget; budgetMs?: number; hedgeMs?: number; firstWave?: number; country?: string | null; probe?: Probe;
+    /** An answer from the asked country that is still not the browser's exit (a targeted ASN, or with
+     *  strict_target a state or city, the answer placed it outside): why, else null. Such an exit is
+     *  passed over like one from another country, inside the same budget, and never kept. */
+    accept?: (a: ExitAnswer) => ExitMiss | null;
+  } = {},
 ): Promise<ExitRaceOutcome> {
   const target = opts.target ?? EXIT_RACE_TARGET, budgetMs = opts.budgetMs ?? EXIT_RACE_BUDGET_MS, probe = opts.probe ?? probeExit;
   const hedgeMs = opts.hedgeMs ?? EXIT_RACE_HEDGE_MS, firstWave = Math.max(1, opts.firstWave ?? EXIT_RACE_FIRST_WAVE);
   const want = opts.country ? opts.country.toUpperCase() : null;
-  if (!candidates.length) return Promise.resolve({ win: null, tried: 0, seen: [], ms: 0 });
+  if (!candidates.length) return Promise.resolve({ win: null, tried: 0, seen: [], ms: 0, missed: [] });
   const ac = new AbortController();
   const t0 = performance.now();
   return new Promise((resolve) => {
     let started = 0, failed = 0, answered = 0, over = false;
     let fallback: ExitRaceWin | null = null;
     const seen: string[] = [];
+    const missed: ExitMiss[] = [];
     const elapsed = () => Math.round(performance.now() - t0);
     const finish = (win: ExitRaceWin | null) => {
       if (over) return;
       over = true;
       clearTimeout(budget); clearTimeout(hedge);
       ac.abort();
-      resolve({ win, tried: started, seen, ms: elapsed() });
+      resolve({ win, tried: started, seen, ms: elapsed(), missed });
     };
     const settledAll = () => failed + answered === started;
     const next = () => {
@@ -207,10 +238,13 @@ export function raceExits(
         if (over) return;
         answered++;
         const right = !want || a.country === want;
-        seen[index] = `${a.ip} ${a.country ?? '??'} in ${elapsed()} ms`;
-        const w = { key: c.key, index, ms: elapsed(), ip: a.ip, country: a.country, wrongCountry: !right };
-        if (right) return finish(w);
-        if (!fallback) fallback = w;
+        const { ms: _ms, ...exit } = a;
+        const w = { ...exit, key: c.key, index, ms: elapsed(), wrongCountry: !right };
+        const miss = right && opts.accept ? opts.accept(a) : null;
+        seen[index] = `${a.ip} ${a.country ?? '??'}${a.asn != null ? ` AS${a.asn}` : ''}${miss ? ` (${miss.code})` : ''} in ${elapsed()} ms`;
+        if (right && !miss) return finish(w);
+        if (miss) missed.push(miss);
+        else if (!fallback) fallback = w;
         next();
       }, (e: Error) => {
         if (over) return;
@@ -247,6 +281,9 @@ export type ExitRaceSettled = {
   seen: string[];
   /** The managed proxy's country, upper case, or null for any. */
   country: string | null;
+  /** Exits in the country passed over for the rest of the target (its ASN, or with strict_target its
+   *  state or city): with no winner, the create fails with the first one's code, as the guest's check would. */
+  missed: ExitMiss[];
 };
 
 export type ExitRace = {
@@ -263,11 +300,17 @@ export const exitRaceSeams: { candidates?: typeof exitRaceCandidates; allowed?: 
 
 /**
  * Starts a browser's exit race, or null when it does not apply: the org does not have it, the
- * browser has a profile or no managed proxy, or no provider would grant a new session.
- * `country` is the managed proxy's (null = any).
+ * browser has a profile or no managed proxy, or no provider would grant a new session (for a
+ * targeted proxy: none that serves its targeting). `managed.country` is the managed proxy's (null =
+ * any); `managed.target` its state, city, ASN, mobile pool and strict_target (proxy.ts ResolvedProxy).
+ * A targeted race asks every candidate for its session WITH the targeting (the grant's own URL), looks
+ * each exit up in full (EXIT_RACE_LOOKUP_TARGET) and passes over one outside the target as the exit
+ * check would (residentialTargeting.ts exitTargetRefusal): the same requests, inside the same budget.
  */
 export function startExitRace(
-  orgId: string, browserId: string, managed: { country: string | null } | null, profileId: string | null | undefined,
+  orgId: string, browserId: string,
+  managed: { country: string | null; target?: { state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true } } | null,
+  profileId: string | null | undefined,
   deps: {
     enabled?: (orgId: string) => boolean; allowed?: (orgId: string) => Promise<boolean>; candidates?: typeof exitRaceCandidates;
     race?: typeof raceExits; record?: typeof recordExitRace; now?: () => number;
@@ -275,14 +318,19 @@ export function startExitRace(
 ): ExitRace | null {
   if (!managed || profileId || !(deps.enabled ?? browserExitRaceEnabled)(orgId)) return null;
   const country = managed.country ? managed.country.toLowerCase() : null;
+  const target: ResidentialTarget = targetOf({ country, ...managed.target });
+  const targeted = hasTargeting(target);
   const keys = Array.from({ length: EXIT_RACE_CANDIDATES }, (_, i) => exitRaceSessionKey(browserId, i));
-  const plan = (deps.candidates ?? exitRaceSeams.candidates ?? exitRaceCandidates)(orgId, country, keys);
+  const plan = (deps.candidates ?? exitRaceSeams.candidates ?? exitRaceCandidates)(orgId, targeted ? target : country, keys);
   if (!plan) return null;
   const t0 = (deps.now ?? Date.now)();
   const race = deps.race ?? exitRaceSeams.race ?? raceExits;
-  const none = { win: null, tried: 0, seen: [], ms: 0 };
+  const none = { win: null, tried: 0, seen: [], ms: 0, missed: [] };
+  const raceOpts = targeted
+    ? { country, target: EXIT_RACE_LOOKUP_TARGET, accept: (a: ExitAnswer) => exitTargetRefusal(target, { city: a.city ?? null, region: a.region ?? null, asn: a.asn ?? null }) }
+    : { country };
   const result = (deps.allowed ?? exitRaceSeams.allowed ?? raceAllowed)(orgId)
-    .then((ok) => (ok ? race(plan.candidates, { country }) : none))
+    .then((ok) => (ok ? race(plan.candidates, raceOpts) : none))
     .then((o) => ({ ...o, provider: plan.provider }), (e) => ({ ...none, seen: [`the race failed: ${String((e as Error)?.message ?? e).slice(0, 80)}`], provider: plan.provider }));
   const record = deps.record ?? recordExitRace;
   const cc = country ? country.toUpperCase() : null;
@@ -302,7 +350,7 @@ export function startExitRace(
         : o.tried
           ? `[exit-race] ${browserId} ${sandboxId}: no exit${cc ? ` in ${cc}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${o.tried} tried) [${tries}]`
           : `[exit-race] ${browserId} ${sandboxId}: not raced${o.seen.length ? ` (${o.seen[0]})` : ' (the residential gates refused it)'}`);
-      return { win: w, kept: !!w && kept, tried: o.tried, seen: o.seen, country: cc };
+      return { win: w, kept: !!w && kept, tried: o.tried, seen: o.seen, country: cc, missed: o.missed ?? [] };
     },
   };
 }
