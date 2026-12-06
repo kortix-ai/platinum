@@ -1087,6 +1087,9 @@ func main() {
 	netMeterReconcile()
 	// The runner cache relay for each recovered VM (runner_cache_relay.go).
 	rcRelayReconcile()
+	// 1.526. Flood guard: per-sandbox packet-rate limits, off unless a
+	// PT_VM_FLOOD_* flag is set (floodguard.go).
+	floodGuardStart()
 	go func() { defer guard("netMeterReport"); netMeterReportLoop() }()
 	go func() { defer guard("cellState"); cellStateLoop() }()
 	go func() { defer guard("claimedIPs"); claimedIPsLoop() }()
@@ -1250,6 +1253,8 @@ func main() {
 			// Egress meter self-heal: table, rules, and a counter per VM.
 			netMeterReconcile()
 			rcRelayReconcile()
+			// Flood guard self-heal and over-limit log (a no-op while off).
+			floodGuardReconcile()
 		}
 	}()
 	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
@@ -1885,6 +1890,9 @@ func heartbeatLoop(ctx context.Context) {
 		body["peering"] = peerStatsSnapshot()
 		body["guestIPv6"] = guestIP6Snapshot()
 		body["guestInput"] = guestInputSnapshot()
+		// Flood guard: on or off, and whether drop mode really drops (only for
+		// sources anti-spoof pins) or is log-only, and why (floodguard.go).
+		body["floodGuard"] = floodStatusSnapshot()
 		// Aggregate counters only: no endpoint, token path, certificate path,
 		// object key, tenant, or hash is ever placed in heartbeat metadata.
 		// Field absence means the optional cache is disabled.
