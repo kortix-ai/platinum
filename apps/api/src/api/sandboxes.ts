@@ -4377,6 +4377,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
     // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
     const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
+    // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
+    const billingHeld = serviceMeta?.browserBillingHeld === true;
+    if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
@@ -6233,8 +6236,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const orderedSecretWrites = !!earlyLockedSecrets;
       const mountedSandboxWrite = orderedMountedWrites || orderedSecretWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
       const watermarkWrite = orderedMountedWrites || orderedSecretWrites
-        ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
-        : ensureWatermark(sbxId, new Date(), tx);
+        ? inOrder(tx, [ensureWatermarkStatement(sbxId, new Date(), { held: billingHeld })])[0]!
+        : ensureWatermark(sbxId, new Date(), tx, { held: billingHeld });
       mountedSandboxWrite?.catch(() => {});
       watermarkWrite.catch(() => {});
       // The in-flight admission ends in the SAME commit that makes this row

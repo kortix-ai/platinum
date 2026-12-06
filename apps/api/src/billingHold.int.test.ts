@@ -9,7 +9,7 @@ import { makeOrg, makeTemplate, makeSandbox, makeHost, cleanupOrg } from './test
 import { sampleUptime } from './billing';
 import { finalizeInterval } from './billingFinalize';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
-import { BILLING_HELD_KEY, forfeitUnbilled, startBilling } from './billingHold';
+import { forfeitUnbilled, startBilling } from './billingHold';
 
 const ACTOR = 'billingHold.int';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -62,18 +62,16 @@ async function seed(sinceSecs: number, held: boolean): Promise<string> {
   const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL }, { state: 'running' });
   SBX.push(id);
   await pg!`UPDATE sandboxes SET cpu = 1, ram_mb = 1024, disk_gb = 10, billable_since = NULL,
-                                 started_at = now() - (${sinceSecs} || ' seconds')::interval,
-                                 metadata = ${pg!.json(held ? { browser_id: 'brw_x', [BILLING_HELD_KEY]: true } : { browser_id: 'brw_x' })}
-             WHERE id = ${id}`;
+                                 started_at = now() - (${sinceSecs} || ' seconds')::interval WHERE id = ${id}`;
   await pg!`UPDATE sandbox_billing_watermark
                SET billed_through = now() - (${sinceSecs} || ' seconds')::interval,
-                   storage_billed_through = now() - (${sinceSecs} || ' seconds')::interval
+                   storage_billed_through = now() - (${sinceSecs} || ' seconds')::interval, held = ${held ? true : null}
              WHERE sandbox_id = ${id}`;
   return id;
 }
 const cpuSecs = async (id: string) => Number((await pg!`SELECT COALESCE(SUM(quantity), 0)::float8 AS q FROM billing_events
   WHERE sandbox_id = ${id} AND event_type = 'sandbox.uptime' AND size_class = 'cpu'`)[0].q);
-const heldNow = async (id: string) => !!(await pg!`SELECT 1 FROM sandboxes WHERE id = ${id} AND metadata ? ${BILLING_HELD_KEY}`).length;
+const heldNow = async (id: string) => !!(await pg!`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${id} AND held IS TRUE`).length;
 const terminalFlush = (id: string) => finalizeInterval({
   spec: { sandboxId: id, orgId: ORG, userId: null, cpu: 1, ramMb: 1024, diskGb: 10 },
   endAt: new Date(), computeUntil: true, terminal: true,

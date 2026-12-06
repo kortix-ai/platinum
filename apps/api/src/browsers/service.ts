@@ -2333,8 +2333,8 @@ async function billFromHandOut(id: string, sandboxId: string | null, at: Date): 
  */
 export async function startHeldBilling(): Promise<string[]> {
   const rows = await db.execute(sql`
-    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
-     WHERE b.ready_at IS NOT NULL AND s.deleted_at IS NULL AND s.metadata ? 'browserBillingHeld'
+    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id
+     WHERE b.ready_at IS NOT NULL AND w.held IS TRUE AND w.finalized_at IS NULL
      LIMIT 100`) as unknown as { id: string; sandbox_id: string; ready_at: Date | string }[];
   const started: string[] = [];
   for (const r of rows) {

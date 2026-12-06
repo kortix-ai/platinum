@@ -84,12 +84,15 @@ mock.module('../compat/core/dispatch', () => ({
     }
     if (method === 'POST' && path === '/') {
       const { browser_id: _callerTag, browser_profile_id: _callerProfile, ...callerMeta } = body.metadata ?? {};
-      const metadata = { ...callerMeta, ...(service ?? {}) };
+      // As the real create: the service's billing hold goes on the watermark, not the metadata (billingHold.ts).
+      const { browserBillingHeld: held, ...serviceMeta } = service ?? {};
+      const metadata = { ...callerMeta, ...serviceMeta };
       if (duringCreate) { const f = duringCreate; duringCreate = null; await f(metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
       await pg`UPDATE sandboxes SET exposed_ports = ${unexposed ? pg.json([]) : pg.json([3000])},
                  metadata = ${pg.json(unexposed ? metadata : { ...metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${id}`;
+      if (held === true) await pg`UPDATE sandbox_billing_watermark SET held = true WHERE sandbox_id = ${id}`;
       lastSandbox = id;
       // A create whose hold saw the box running exposes the port and says so.
       return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
@@ -2175,9 +2178,9 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     // Not billed while it starts, billed from its hand-out (billingHold.ts): created held, the hold
     // lifted at its ready mark and the billing watermark moved to exactly that instant.
     expect(create.service.browserBillingHeld).toBe(true);
-    const [bill] = await pg`SELECT w.billed_through, b.ready_at, (s.metadata ? 'browserBillingHeld') AS held FROM browsers b
-      JOIN sandboxes s ON s.id = b.sandbox_id JOIN sandbox_billing_watermark w ON w.sandbox_id = s.id WHERE b.id = ${r.body.id}`;
-    expect(bill.held).toBe(false);
+    const [bill] = await pg`SELECT w.billed_through, b.ready_at, w.held FROM browsers b
+      JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id WHERE b.id = ${r.body.id}`;
+    expect(bill.held).toBeNull();
     expect(new Date(bill.billed_through).getTime()).toBe(new Date(bill.ready_at).getTime());
     const [sbx] = await pg`SELECT metadata FROM sandboxes WHERE id = ${r.body.sandbox_id}`;
     expect(sbx.metadata.residentialExitKey).toMatch(/^[0-9a-f]{16}$/);

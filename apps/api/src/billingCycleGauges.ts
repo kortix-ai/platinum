@@ -73,7 +73,7 @@ export async function readBillingCycleGauges(ex: Executor, nowMs: number = Date.
           -- Root-volume sandboxes stay in: the sampler settles their storage
           -- at zero (billing.ts rootVolumeSbx), so their watermark moves too.
           AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
-          AND NOT (s.metadata ? 'browserBillingHeld')) AS storage_age_raw_s
+          AND w.held IS NOT TRUE) AS storage_age_raw_s
   `)) as any[];
   const r = rows?.[0] ?? {};
   const raw = r.storage_age_raw_s;
