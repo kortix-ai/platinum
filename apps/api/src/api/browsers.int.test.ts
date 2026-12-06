@@ -2176,6 +2176,22 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     expect(sbx.metadata.residentialExitKey).toMatch(/^[0-9a-f]{16}$/);
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 
+    // An untargeted race's answer (Cloudflare's trace) names no zone: the winner's own session is looked up
+    // once, and the page runs that zone (Dev 2026-12-06: with the race the zone matched the exit 4 of 11
+    // times). America/Phoenix is no zone the US draw makes, so only the exit's lookup can have put it there.
+    guestCalls.length = 0; calls.length = 0;
+    const zoneAsked: string[] = [];
+    exitRaceSeams.race = async (c) => ({ win: { key: c[0]!.key, index: 0, ms: 410, ip: '198.51.100.62', country: 'US', wrongCountry: false }, tried: 2, seen: ['a', 'b'], ms: 410 });
+    exitRaceSeams.zone = async (url) => { zoneAsked.push(url); return { ms: 80, ip: '198.51.100.62', country: 'US', timezone: 'America/Phoenix', city: 'Phoenix', region: 'Arizona' }; };
+    const us = await call(orgA, 'POST', '/v1/browsers', { name: 'raced-us', proxy: { type: 'managed', country: 'US' } });
+    expect(us.status).toBe(201);
+    expect(zoneAsked).toHaveLength(1);
+    expect(us.body.proxy.exit_ip).toBe('198.51.100.62');
+    expect(us.body.proxy.timezone).toBe('America/Phoenix');
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !String(g.path).includes('/dns-query'))).toEqual([]);
+    exitRaceSeams.zone = undefined;
+    await call(orgA, 'DELETE', `/v1/browsers/${us.body.id}`);
+
     guestCalls.length = 0; calls.length = 0;
     exitRaceSeams.race = async () => ({ win: null, tried: 4, seen: ['no answer within 4000 ms after 4000 ms', 'the proxy answered 502 after 900 ms'], ms: EXIT_RACE_BUDGET_MS });
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'no-exit', proxy: { type: 'managed', country: 'ME' } });
@@ -2199,7 +2215,7 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     await call(orgA, 'DELETE', `/v1/browsers/${pr.body.id}`);
     await call(orgA, 'DELETE', `/v1/browsers/profiles/${p.body.id}`);
   } finally {
-    delete exitRaceSeams.race; delete exitRaceSeams.allowed; delete exitRaceSeams.candidates;
+    delete exitRaceSeams.race; delete exitRaceSeams.allowed; delete exitRaceSeams.candidates; delete exitRaceSeams.zone;
     await setConfig(K.ORG_OVERRIDES, before, 'browsers.int.test');
     await loadConfig();
   }
