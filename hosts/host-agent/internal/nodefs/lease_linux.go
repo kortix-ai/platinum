@@ -573,8 +573,8 @@ func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
 	var key *subKey
 	t.mu.Lock()
 	if pl := t.byPath[parentOf(g.path)]; pl != nil && pl.s == s && pl.key != nil &&
-		time.Until(pl.key.until) > nodefswire.LeaseTerm+2*leaseMargin {
-		key = pl.key
+		t.keys[pl.key.name] == pl.key && time.Until(pl.key.until) > nodefswire.LeaseTerm+2*leaseMargin {
+		key = pl.key // still live: one taken off is being recalled (asked below instead)
 	}
 	t.mu.Unlock()
 	if h := testGrantKeyHook.Load(); h != nil && key != nil {
@@ -1182,8 +1182,8 @@ func (s *Session) grantDir(unique, nodeID uint64, n *node) {
 	taken := t.byPath[p] != nil
 	var key *subKey
 	if pl := t.byPath[parentOf(p)]; pl != nil && pl.s == s && pl.key != nil &&
-		time.Until(pl.key.until) > nodefswire.LeaseTerm+2*leaseMargin {
-		key = pl.key
+		t.keys[pl.key.name] == pl.key && time.Until(pl.key.until) > nodefswire.LeaseTerm+2*leaseMargin {
+		key = pl.key // still live: one taken off is being recalled (asked below instead)
 	}
 	t.mu.Unlock()
 	if full || have || taken {
