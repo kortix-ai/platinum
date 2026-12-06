@@ -281,8 +281,15 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
-    # The unit run takes about 8 minutes on the 4-vCPU runner; the managed-policy e2e about one more.
+    # Three shards: one runner took 711 s for the ~885 files (2026-12-06, #4126), the longest job of
+    # every API pull request's CI by ~5 min. scripts/test-files.sh deals the files longest first over
+    # the shards' slots (scripts/test-durations.txt), so every file runs in exactly one shard, as
+    # api-int's two shards do. The managed-policy and network e2e steps run in shard 1 only.
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -310,8 +317,10 @@ jobs:
           # the api-coverage job below into the PR's coverage comment (quality.yml
           # used to run these same files a second time for it).
           [ "$GITHUB_EVENT_NAME" != pull_request ] || export TEST_COVERAGE_DIR="$RUNNER_TEMP/cov"
-          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh "$RUNNER_TEMP/api-unit" "$jobs" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
+          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | \
+            TEST_SHARD="${{ matrix.shard }}/3" bash scripts/test-files.sh "$RUNNER_TEMP/api-unit" "$jobs" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
       - name: restricted CDP managed-policy e2e (real Chromium, a private mount namespace)
+        if: matrix.shard == 1
         working-directory: apps/api
         # restricted-policy.e2e.test.ts writes Chromium's managed policy, whose directory only root
         # may make (Chrome for Testing reads /etc/opt/chrome_for_testing/policies/managed). In the
@@ -326,6 +335,7 @@ jobs:
             echo "::error::restricted-policy.e2e did not run: no Chromium, or no user namespace on this runner"; exit 1
           fi
       - name: restricted CDP network-layer e2e (real Chromium, a private network namespace)
+        if: matrix.shard == 1
         working-directory: apps/api
         # restricted-net.e2e.test.ts runs the production iptables rules (image.ts restrictedNetScript)
         # against a real Chromium, so a client cannot read a loopback service of the guest by
@@ -342,21 +352,21 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: api-unit-logs
+          name: api-unit-logs-${{ matrix.shard }}
           path: ${{ runner.temp }}/api-unit.log
           retention-days: 14
       - name: merge this job's lcov
         if: always() && github.event_name == 'pull_request'
         continue-on-error: true # coverage is informational; it never reds the suite
         working-directory: apps/api
-        run: mkdir -p "$RUNNER_TEMP/cov-part" && bun ../../scripts/merge-lcov.ts --out "$RUNNER_TEMP/cov-part/api-unit.info" "$RUNNER_TEMP"/cov/*/lcov.info
+        run: mkdir -p "$RUNNER_TEMP/cov-part" && bun ../../scripts/merge-lcov.ts --out "$RUNNER_TEMP/cov-part/api-unit-${{ matrix.shard }}.info" "$RUNNER_TEMP"/cov/*/lcov.info
       - name: upload this job's lcov
         if: always() && github.event_name == 'pull_request'
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: api-coverage-part-unit
-          path: ${{ runner.temp }}/cov-part/api-unit.info
+          name: api-coverage-part-unit-${{ matrix.shard }}
+          path: ${{ runner.temp }}/cov-part/api-unit-${{ matrix.shard }}.info
           if-no-files-found: ignore
           retention-days: 3
 
