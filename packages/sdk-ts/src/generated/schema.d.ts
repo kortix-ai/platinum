@@ -8628,6 +8628,8 @@ export interface operations {
                     dirs?: string[];
                     /** @description Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan's base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned. */
                     removes?: string[];
+                    /** @description A commit id: plan only while it is the volume's head, and bind the upload to it. Another commit of the volume, or a merge queued or running on it (merge_pending: true), answers 409 head_moved, a value that names no commit of the volume (a tag or "head" included) answers 404 commit_not_found, and nothing is planned. The answer echoes base_id. The plan binds its commit: it lands with that commit as its parent, on the head, or answers 409 head_moved, also when the commit call leaves base_id out; it is never merged with another write. Without base_id the plan is not checked and a commit on a head that moved since is merged, as before. */
+                    base_id?: string;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
@@ -8652,6 +8654,8 @@ export interface operations {
                         codecs?: string[];
                         /** @description How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them. */
                         removes?: number;
+                        /** @description The base_id the request named, echoed only then: the plan was checked against it. An API that does not check base_id leaves it out: a client that sent base_id and reads none must cancel the plan. */
+                        base_id?: string;
                     };
                 };
             };
@@ -8673,6 +8677,15 @@ export interface operations {
             };
             /** @description OK */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10884,6 +10897,8 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
+                    /** @description A commit id: land only with that commit as the parent, on the head, never merged (outcome fast or noop). The head moved, or a merge is pending (merge_pending: true): 409 head_moved, nothing changed, and the upload is released (upload_released), so plan again; every later call of the upload answers head_moved. An upload planned with base_id is bound to it also when this call leaves base_id out. It must be the commit the upload was planned on (the plan's base_id), or 400 base_mismatch and the upload is kept. Without base_id the commit merges with what moved the head, as before. */
+                    base_id?: string;
                     /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
@@ -10905,6 +10920,15 @@ export interface operations {
                         /** @description Paired with on_behalf_of: read from the same commit. */
                         message?: string | null;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */

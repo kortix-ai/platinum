@@ -14159,6 +14159,10 @@
                     },
                     "description": "Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan's base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned."
                   },
+                  "base_id": {
+                    "type": "string",
+                    "description": "A commit id: plan only while it is the volume's head, and bind the upload to it. Another commit of the volume, or a merge queued or running on it (merge_pending: true), answers 409 head_moved, a value that names no commit of the volume (a tag or \"head\" included) answers 404 commit_not_found, and nothing is planned. The answer echoes base_id. The plan binds its commit: it lands with that commit as its parent, on the head, or answers 409 head_moved, also when the commit call leaves base_id out; it is never merged with another write. Without base_id the plan is not checked and a commit on a head that moved since is merged, as before."
+                  },
                   "on_behalf_of": {
                     "oneOf": [
                       {
@@ -14223,6 +14227,10 @@
                     "removes": {
                       "type": "integer",
                       "description": "How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them."
+                    },
+                    "base_id": {
+                      "type": "string",
+                      "description": "The base_id the request named, echoed only then: the plan was checked against it. An API that does not check base_id leaves it out: a client that sent base_id and reads none must cancel the plan."
                     }
                   },
                   "required": [
@@ -14258,13 +14266,24 @@
               }
             }
           },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "commit_not_found: base_id names no commit of this volume (a malformed id, a tag or \"head\" included; ref names it), as GET /v1/volumes/{v}/commits/{ref} answers. Nothing was planned."
+                }
+              }
+            }
+          },
           "409": {
             "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume's gateway cannot apply them. Nothing was planned."
+                  "description": "head_moved: base_id is a commit of this volume but not its head (head_commit_id names the head), or a merge is queued or running on the volume (merge_pending: true). path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume's gateway cannot apply them. Nothing was planned."
                 }
               }
             }
@@ -17921,6 +17940,10 @@
                 "type": "object",
                 "description": "Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. Two commit calls of one upload, at the same time or one after the other, make at most one commit. A call of an upload that another call committed records nothing new: it answers that commit, with the pair that commit was recorded with, and the outcome as it stands: fast after fast, merged after merged, queued while the merge has not landed, noop after noop. The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
+                  "base_id": {
+                    "type": "string",
+                    "description": "A commit id: land only with that commit as the parent, on the head, never merged (outcome fast or noop). The head moved, or a merge is pending (merge_pending: true): 409 head_moved, nothing changed, and the upload is released (upload_released), so plan again; every later call of the upload answers head_moved. An upload planned with base_id is bound to it also when this call leaves base_id out. It must be the commit the upload was planned on (the plan's base_id), or 400 base_mismatch and the upload is kept. Without base_id the commit merges with what moved the head, as before."
+                  },
                   "on_behalf_of": {
                     "oneOf": [
                       {
@@ -17992,6 +18015,17 @@
               }
             }
           },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "base_mismatch: base_id is not the commit the upload was planned on (base_id and plan_base_id name both); nothing changed and the upload is kept. bad_request: the body or base_id is not valid."
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
           },
@@ -18011,7 +18045,7 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes."
+                  "description": "head_moved: the upload is bound to a base (the plan's or this call's base_id) and the volume's head is not that commit (head_commit_id names the head), or a merge is pending (merge_pending: true); nothing changed, upload_released is true, and every later call of the upload answers head_moved. path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes."
                 }
               }
             }

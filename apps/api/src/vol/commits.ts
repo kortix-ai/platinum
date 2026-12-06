@@ -126,6 +126,17 @@ export async function beginIntentGuarded(args: {
   return null;
 }
 
+/**
+ * True while a merge is queued or running on the volume: submitCommit's
+ * requireHead refuses every commit then (busy), so a write bound to a base
+ * cannot land until the merge has moved the head.
+ */
+export async function mergePending(volumeId: string, ex: Tx = db): Promise<boolean> {
+  const [busy] = await ex.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
+    .where(and(eq(volumeMergeJobs.volumeId, volumeId), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1);
+  return !!busy;
+}
+
 export async function finishIntent(intentId: string, state: 'done' | 'released', ex: Tx = db): Promise<void> {
   await finishIntentQuery(ex, intentId, state);
 }
