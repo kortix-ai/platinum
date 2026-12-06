@@ -1742,10 +1742,22 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		shas = make([]string, n)
 		var fresh []int
 		var freshBytes int64
+		// under a lease whose batches may name chunks in flight
+		// (ChunkWait), a write-behind PUT still under way is named in the
+		// batch (wbOpen) instead of waited for here
+		var wbOpen []*preChunk
+		wbNamed := c.k.chunkWait.Load() && c.leaseFor(c.parentOf(fd.ino)) != nil
 		for i := 0; i < n; i++ {
 			if !fd.dirty[i] && !fd.baseInline && i < len(fd.shas) {
 				shas[i] = fd.shas[i]
 				continue
+			}
+			if wbNamed && int64(i+1)*cs <= fd.size {
+				if p := fd.wbOpen(i); p != nil {
+					shas[i] = p.sha
+					wbOpen = append(wbOpen, p)
+					continue
+				}
 			}
 			if sha, ok := fd.wbTake(i); ok && int64(i+1)*cs <= fd.size {
 				shas[i] = sha // already stored by the write-behind
@@ -1778,7 +1790,43 @@ func (fd *fileData) publishOnce() syscall.Errno {
 					needs = []string{s}
 				}
 			}
-		} else if len(fresh) > 0 {
+		}
+		if len(wbOpen) > 0 {
+			if snap == nil { // no batch to name them in: stored first, as before
+				for _, p := range wbOpen {
+					if err := c.wbFinish(p); err != nil {
+						return syscall.EIO
+					}
+				}
+			} else {
+				// the batch waits for them with the upload; it names them
+				// only if it names every chunk the upload PUTs (one, or none)
+				named := len(fresh) == 0 || len(needs) > 0
+				up, out := upload, make(chan error, 1)
+				upload = out
+				go func() {
+					var err error
+					if up != nil {
+						err = <-up
+					}
+					for _, p := range wbOpen {
+						if e := c.wbFinish(p); e != nil && err == nil {
+							err = e
+						}
+					}
+					out <- err
+				}()
+				if named {
+					for _, p := range wbOpen {
+						needs = append(needs, p.sha)
+					}
+					c.stats.wbNamed.Add(int64(len(wbOpen)))
+				} else {
+					needs = nil
+				}
+			}
+		}
+		if len(fresh) > 0 && snap == nil {
 			if err := fd.upload(shas, fresh); err != nil {
 				c.logf("publish ino=%d upload: %v", fd.ino, err)
 				if errors.Is(err, errNoSpace) {

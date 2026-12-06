@@ -280,7 +280,7 @@ func (c *Client) Stats() map[string]any {
 		"connected": c.k.connected(), "stamp": c.k.stamp.Load(),
 		"req_rtt_us_p50": r50, "req_rtt_us_p99": r99, "reqs": rn,
 		"publish_us_p50": p50, "publish_us_p99": p99, "publishes": pn, "create_data": c.stats.createData.Load(),
-		"delta_puts": c.stats.deltaPuts.Load(), "need_batches": c.stats.needBatches.Load(), "dlock_ops": c.stats.dlockOps.Load(), "dlock_files": c.stats.dlockFiles.Load(), "dlock_refused": c.stats.dlockRefused.Load(), "delta_refused": c.st.deltaRefused.Load(),
+		"delta_puts": c.stats.deltaPuts.Load(), "need_batches": c.stats.needBatches.Load(), "wb_named": c.stats.wbNamed.Load(), "dlock_ops": c.stats.dlockOps.Load(), "dlock_files": c.stats.dlockFiles.Load(), "dlock_refused": c.stats.dlockRefused.Load(), "delta_refused": c.st.deltaRefused.Load(),
 		"patches": c.stats.patches.Load(), "patch_stale": c.stats.patchStale.Load(), "merges": c.stats.merges.Load(), "fills": c.stats.fills.Load(), "leaves_reused": c.stats.leavesReused.Load(), "leaves_fetched": c.stats.leavesFetched.Load(),
 		"append_rounds": c.stats.appendRounds.Load(), "append_fallback": c.stats.appendFallback.Load(), "shed_retries": c.stats.shedRetries.Load(),
 		"apply_lag_us_p50": l50, "apply_lag_us_p99": l99, "events_remote": ln,

@@ -113,3 +113,76 @@ func batchWaitsForChunks(t *testing.T) {
 	}
 	g.Close()
 }
+
+// A write-behind PUT still in flight when the fsync publishes is named in
+// the lease batch (wbOpen) rather than waited for before the batch goes;
+// the batch still commits only once that PUT is stored.
+func TestBatchNamesWriteBehindPuts(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	d := sharedMkdir(t, b, 1, "d")
+	b.requestLease(d, "test")
+	waitLease(t, b, d)
+	f, _, errno := b.Create(d, "big", 0o644, false, true)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := f.WriteAt([]byte("x"), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := f.Fsync(); errno != 0 {
+		t.Fatal(errno)
+	}
+	ver := func() uint64 {
+		r, errno := a.call(wire2.Req{Op: wire2.OGetattr, Ino: f.fd.ino})
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		return r.Inode.Ver
+	}
+	v0 := ver()
+
+	gate := make(chan struct{})
+	held := make(chan string, 8)
+	metad.SetTestPutHold(func(sha string) {
+		select {
+		case held <- sha:
+		default:
+		}
+		<-gate
+	})
+	defer metad.SetTestPutHold(nil)
+	want := make([]byte, cs+4096)
+	rand.Read(want)
+	if errno := f.WriteAt(want, 0); errno != 0 { // completes chunk 0: its write-behind starts
+		t.Fatal(errno)
+	}
+	<-held // chunk 0's write-behind PUT is at metad, held
+	nb := b.stats.needBatches.Load()
+	done := make(chan syscall.Errno, 1)
+	go func() { done <- f.Fsync() }()
+	waitFor(t, func() bool { return b.stats.wbNamed.Load() > 0 && b.stats.needBatches.Load() > nb })
+	time.Sleep(300 * time.Millisecond) // the batch is at metad, both PUTs held
+	select {
+	case e := <-done:
+		t.Fatalf("fsync returned (%v) while a write-behind PUT it names was held", e)
+	default:
+	}
+	if v := ver(); v != v0 {
+		t.Fatalf("metad committed the publish (ver %d -> %d) before its chunks were stored", v0, v)
+	}
+	close(gate)
+	if e := <-done; e != 0 {
+		t.Fatal(e)
+	}
+	f.Close()
+	g, errno := a.OpenIno(f.fd.ino, false)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	got := make([]byte, len(want)+10)
+	n, errno := g.ReadAt(got, 0)
+	if errno != 0 || !bytes.Equal(got[:n], want) {
+		t.Fatalf("read back %d bytes, errno %v, equal %v", n, errno, bytes.Equal(got[:n], want))
+	}
+	g.Close()
+}

@@ -314,6 +314,7 @@ type stats struct {
 	patches        atomic.Int64 // publishes sent as a patch on the base list
 	deltaPuts      atomic.Int64 // chunks PUT as a delta on their base chunk (wire2/delta.go)
 	needBatches    atomic.Int64 // lease batches sent naming chunks still being PUT (ReqL.Needs)
+	wbNamed        atomic.Int64 // write-behind PUTs named in a batch instead of waited for (wbOpen)
 	dlockOps       atomic.Int64 // lock ops served under a directory lease (dlocks.go)
 	dlockFiles     atomic.Int64 // files whose locks started being served under a lease
 	dlockRefused   atomic.Int64 // of the starts asked of metad, refused
