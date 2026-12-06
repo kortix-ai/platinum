@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+- `runners.create({ size, image?, caches?, ttl_seconds? })` creates a CI runner VM and returns its id, deadline, cache
+  forks and a sandbox handle to run commands with; `{ idempotencyKey }` makes a retried create return the first runner
+  (`replayed: true`). `runners.finish(id, { success })` keeps or drops its cache writes, deletes it and returns each
+  cache's `outcome`; a finish whose only failure was the delete returns `deleted: false` instead of throwing.
+  `runners.delete(id)`; `runners.caches.list()` / `runners.caches.delete(tag)`. Cache tags, cache counts, `size_gb` and
+  `ttl_seconds` are checked against the API's own limits (`CACHE_TAG_PATTERN`, `MAX_CACHES_PER_RUNNER`,
+  `CACHE_SIZE_GB_MAX`, `TTL_MIN_SECONDS`/`TTL_MAX_SECONDS`) before a request is sent.
+- `auth.oidcExchange(jwt, { org_id? })` trades a CI job's OIDC token for a short-lived key (sent without the client's
+  key), and `Platinum.fromOidc(jwt, { org_id? })` returns a client holding it. `org_id` picks the organization when the
+  token matches trusts of more than one.
+- `SandboxState.expires_at`: the deadline of a sandbox with a hard lifetime.
+- `sandboxes.create({ ttl_seconds })` and `sandboxes.update(id, { ttl_seconds })`: a hard lifetime, after which the
+  sandbox is deleted.
+
 ## 0.12.0
 
 The client for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.11.0 lacked everything below: it drops `start_url`, `captcha` and the `saveProfile` options without a word.

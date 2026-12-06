@@ -35,6 +35,15 @@ pt sandbox list
 
 Create a key with fewer scopes for automation, for example `pt key create --name ci --scope sandboxes:read --expires-in 30`. See [API keys](api-keys.md).
 
+A CI job can log in with its own OIDC token instead of a stored key. `pt auth oidc exchange` trades the token for a short-lived key and stores it for the profile.
+
+| Command | What it does |
+| --- | --- |
+| `pt auth oidc exchange --token <jwt\|@file\|$ENV\|->` | Trades a GitHub Actions, GitLab or Buildkite job token for a short-lived key. `--print-key` prints the key instead of storing it |
+| `pt auth oidc exchange --github [--audience aud]` | Does the same in GitHub Actions, and fetches the job's token itself. The job needs `permissions: id-token: write` |
+| `pt auth oidc exchange … --org-id org` | Picks the organization when the token matches trusts of more than one. Without it, the API answers 409 `ambiguous_org` |
+| `pt auth oidc trusts create --issuer url --audience aud --subject glob --scope s [--claim k=glob] [--ttl 15m] [--name label]` / `ls` / `rm <id>` | For organization admins. Sets which tokens the organization accepts, and the scopes and lifetime of the keys they get. `rm` revokes every key the trust minted and prints how many |
+
 ## Set flags, environment and profiles
 
 Every command takes these flags.
@@ -77,11 +86,12 @@ See [Sandboxes](sandboxes.md).
 
 | Command | What it does |
 | --- | --- |
-| `pt sandbox create [-t template] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization |
+| `pt sandbox create [-t template] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--ttl 1h] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization. `--ttl` is a hard lifetime, 60 s to 24 h: the sandbox is deleted, not stopped, at its end |
 | `pt sandbox list [--state s] [--parent id] [--roots] [--limit n]` | Lists sandboxes (default 50) |
 | `pt sandbox get <id\|name>` | Shows one sandbox |
 | `pt sandbox children <id>` | Lists the sandboxes created with this one as their parent |
 | `pt sandbox rename <id> <name>` | Renames a sandbox. `--clear` removes the name |
+| `pt sandbox ttl <id> <lifetime>` | Sets a hard lifetime counted from now (`90s`, `30m`, `2h`, `1d`; 60 s to 24 h). The sandbox or runner is deleted at its end. It extends or shortens the current one |
 | `pt sandbox wait <id> [--state s] [--timeout s]` | Waits for a state (default `running`, 120 s) |
 | `pt sandbox stop\|start\|pause\|resume <id> [--no-wait] [--timeout s]` | Changes the state and waits (default 120 s) |
 | `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resizes a stopped sandbox, or grows the disk of a running one |
@@ -225,6 +235,24 @@ pt vol log data                              # history, newest first
 | `pt browser profile upload <id> <file.json>` / `download <id> [file]` | Replaces a profile with a Playwright `storageState` file / writes its state to a file (mode 0600) or stdout. The state holds live session cookies |
 | `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Creates a [Web Bot Auth signing key](browsers-identity.md#create-a-signing-key), generated or uploaded (`-` reads stdin). Never prints the private key |
 | `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | Lists, shows, rotates or deletes signing keys |
+
+## Run CI work on runner VMs
+
+`pt runner` creates CI runner VMs. A runner is an Ubuntu sandbox sized and placed for build and test work, and it is deleted at its TTL. Named caches are volumes, one per tag in your organization, and each runner mounts its own fork. `finish --success` keeps the runner's cache writes as the next version of each cache, and `--failure` drops them. Both delete the runner.
+
+| Command | What it does |
+| --- | --- |
+| `pt runner create --size 2vcpu\|4vcpu\|8vcpu\|16vcpu\|32vcpu [--image ubuntu-2404\|ubuntu-2204] [--cache tag:/path[:size_gb]] [--ttl 1h] [--ssh-key key\|@file] [--env K=V] [--idempotency-key k] [--json]` | Creates a runner, waits until it runs and prints its id. `--cache` repeats, up to 8. A tag is 1 to 63 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit, and `size_gb` is 1 to 1000. `--ttl` takes seconds or `30m`, `1h`, `1d` (default 1h, max 24h), and `pt sandbox ttl` moves it later. With `--idempotency-key` (8 to 255 characters), a retried create with the same key and flags gets the first runner back instead of a second VM |
+| `pt runner run <id> -- <cmd…> [--cwd dir] [--env K=V] [--timeout 30m]` | Runs a command as a managed process, streams its output and exits with its status. The first Ctrl-C goes to the command |
+| `pt runner ssh <id>` | Opens a shell in a runner. A GitHub Actions job id or job URL opens the VM running that job |
+| `pt runner finish <id> --success\|--failure` | Keeps or drops the runner's cache writes, then deletes it. Prints each cache's outcome. A cache that did not stop cleanly is discarded even with `--success`, and the reason is shown. Exits non-zero if the runner could not be deleted. The verdict on its caches stands, and its TTL deletes it |
+| `pt runner rm <id>` | Deletes a runner without a finish. Its cache writes are dropped |
+| `pt runner caches ls` / `rm <tag>` | Lists your organization's caches / deletes one and every version of it |
+
+```bash
+id=$(pt runner create --size 4vcpu --cache npm:/root/.npm)
+if pt runner run "$id" -- 'cd /src && npm ci && npm test'; then pt runner finish "$id" --success; else pt runner finish "$id" --failure; fi
+```
 
 ## Manage secrets
 

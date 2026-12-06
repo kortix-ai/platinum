@@ -67,6 +67,17 @@ async with AsyncPlatinum() as client:
 
 Close a standalone async client with `await client.aclose()`.
 
+### Log in from CI with OIDC
+
+A CI job can trade its own OIDC token (GitHub Actions, GitLab, Buildkite) for a short-lived API key. An organization admin first creates a trust with `pt auth oidc trusts create`. The trust names the issuer, the audience, a glob on the token's `sub`, and the scopes the key gets. The exchange sends no API key.
+
+```python
+client = Platinum.from_oidc(os.environ["CI_JOB_JWT_V2"])
+# or, with a client in hand: client.auth.oidc_exchange(jwt) -> {api_key, key_id, expires_at, org_id, scopes, trust_id}
+```
+
+A token that matches trusts of more than one organization needs `org_id`: `Platinum.from_oidc(jwt, org_id=...)` or `client.auth.oidc_exchange(jwt, org_id=...)`. Without it, the API answers 409 `ambiguous_org`. `AsyncPlatinum.from_oidc` works the same way.
+
 ## Manage sandboxes
 
 Create a sandbox by template name. `wait_for_running=True` returns when the sandbox is `running`.
@@ -80,7 +91,9 @@ page = client.sandboxes.list(state="running", limit=20)
 # {"rows": [...], "total": ..., "offset": 0, "limit": 20, "has_more": ...}
 ```
 
-`create(**kwargs)` returns a `Sandbox` handle. Pass `template` or `image` (a [`Template`](#build-templates) builder), not both. The other keyword arguments are `name`, `region`, `runtime`, `pool`, `pool_fallback`, `cpu`, `ram_mb`, `disk_gb`, `env`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `auto_resume`, `parent_id`, `metadata`, `expose`, `network`, `secrets` and `volumes`. See [Sandboxes](../sandboxes.md) for what each one does.
+`create(**kwargs)` returns a `Sandbox` handle. Pass `template` or `image` (a [`Template`](#build-templates) builder), not both. The other keyword arguments are `name`, `region`, `runtime`, `pool`, `pool_fallback`, `cpu`, `ram_mb`, `disk_gb`, `env`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `auto_resume`, `parent_id`, `metadata`, `expose`, `network`, `secrets`, `volumes` and `ttl_seconds`. See [Sandboxes](../sandboxes.md) for what each one does.
+
+`ttl_seconds` (60 to 86400) is a hard lifetime. The sandbox is deleted, not stopped, at `expires_at`. `update(sandbox_id, ttl_seconds=)` sets a new one, counted from then.
 
 `wait_for_running` and `wait_timeout_ms` control the wait. A wait that expires raises `PlatinumTimeoutError`.
 
@@ -93,7 +106,7 @@ page = client.sandboxes.list(state="running", limit=20)
 | `iter(state=None, page_size=100)` | A generator over every sandbox |
 | `children(sandbox_id)` | The sandboxes created with `parent_id=sandbox_id` |
 | `rename(sandbox_id, name)` | The sandbox state. `None` clears the name |
-| `update(sandbox_id, name=None, auto_resume=None)` | The sandbox state |
+| `update(sandbox_id, name=None, auto_resume=None, ttl_seconds=None)` | The sandbox state. `ttl_seconds` sets a new hard lifetime, counted from now |
 | `delete(sandbox_id)` | `None` |
 
 ### Control a sandbox
@@ -311,6 +324,43 @@ client.browsers.delete(browser["id"])
 | `signing_keys.create(name=None, signature_agent=None, private_key=None)` / `signing_keys.list()` / `signing_keys.get(key_id)` / `signing_keys.rotate(key_id, overlap_seconds=None, private_key=None)` / `signing_keys.delete(key_id)` | Your organization's [Web Bot Auth keys](../browsers-identity.md#create-a-signing-key). Never the private key |
 
 `create` and `resume` wait until CDP is ready. Their deadline is 260 seconds, or `timeout` when it is longer. `create` takes no `max_duration_minutes` or `on_expire`. Send those with `client.request`. See [Browsers](../browsers.md).
+
+## Run CI work on runners
+
+`client.runners` creates CI runner VMs. A runner is an Ubuntu sandbox that the API sizes, images and places for build and test work. It has a hard lifetime (`ttl_seconds`, default 3600, max 86400) and is deleted at `expires_at`.
+
+Named caches are volumes, one per tag in your organization. Each runner mounts its own fork of a cache at `path`. `finish(id, success=True)` keeps the runner's cache writes as the next version, and the last writer wins. `success=False` drops them. Both delete the runner. A runner that expires, or is deleted without a finish, drops its cache writes.
+
+```python
+runner = client.runners.create(
+    size="4vcpu", caches=[{"tag": "npm", "path": "/root/.npm"}], ttl_seconds=1800,
+    wait_for_running=True,
+)
+p = runner.sandbox.process.start("npm ci && npm test", cwd="/src")
+for chunk in p.stream():
+    if chunk.type == "stdout":
+        print(chunk.data, end="")
+done = p.wait()
+client.runners.finish(runner.id, success=done.exit_code == 0)
+```
+
+| `client.runners` | Returns |
+| --- | --- |
+| `create(size=, image=, caches=, ttl_seconds=, name=, region=, env=, ssh_keys=, metadata=, wait_for_running=, wait_timeout_ms=, idempotency_key=)` | A `Runner` with `id`, `state`, `expires_at`, `runner`, `replayed` and `sandbox`, the handle to run commands with. `runner` is a dict with `size`, `image`, `expires_at` and each cache's `volume_id` (`None` on first use) and `fork_volume_id` |
+| `finish(runner_id, success=)` | `{id, success, deleted, caches}`. It keeps (`True`) or drops (`False`) the cache writes, then deletes the runner |
+| `delete(runner_id)` | `None`. The runner's cache writes are dropped |
+| `caches.list()` / `caches.delete(tag)` | Your organization's caches (`tag`, `size`, `last_used`, `versions`) / deletes one and every version of it |
+
+| `create` argument | Values |
+| --- | --- |
+| `size` | `2vcpu`, `4vcpu`, `8vcpu`, `16vcpu` or `32vcpu` |
+| `image` | `ubuntu-2404` (default) or `ubuntu-2204` |
+| `caches` | Up to 8 of `{"tag", "path", "size_gb"?}`. A tag is 1 to 63 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. `size_gb` is 1 to 1000 |
+| `idempotency_key` | 8 to 255 characters. A retried create returns the first runner, with `replayed` set to `True`, instead of a second VM |
+
+In a `finish` result, each cache's `outcome` is `promoting` or `discarding`, with a `reason`. A cache that did not stop cleanly is discarded even with `success=True`. When only the delete failed, `finish` returns `deleted` set to `False` and `code` set to `delete_failed` instead of raising. The runner's TTL still deletes it.
+
+The async client has the same methods.
 
 ## Build templates
 
