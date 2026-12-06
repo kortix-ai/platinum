@@ -26,7 +26,6 @@
     "terminal",
     "---Templates & builds---",
     "templates",
-    "build-from-steps",
     "---Volumes---",
     "volumes",
     "volumes-files",
