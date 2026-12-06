@@ -1,0 +1,93 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-put-admission",
+  "pr": 4151,
+  "commit": "dee36c42cbdc",
+  "claim": "With -durability s3 and 100 ms S3 PUTs, metad acks 1 MiB chunk PUTs at 1497 MB/s with 256 in flight (was 963), holding at most 1 GiB of PUT bodies.",
+  "metrics": [
+    {
+      "name": "durable (-durability s3) 1 MiB chunk PUT throughput, 100 ms S3 PUTs, 256 in flight",
+      "unit": "MB/s",
+      "before": 963,
+      "after": 1497,
+      "n": 3,
+      "where": "bench",
+      "source": "allen-metal under the rig lock: SFS_TPUT=1 SFS_WIDTH=256 SFS_S3_LAT=100ms metad.test -test.run TestS3DurablePutThroughput -test.v (medians of 3; before = #4140 head with the same fake S3)"
+    },
+    {
+      "name": "durable 1 MiB chunk PUT throughput, 100 ms S3 PUTs, 128 in flight",
+      "unit": "MB/s",
+      "before": 597,
+      "after": 977,
+      "n": 3,
+      "where": "bench",
+      "source": "allen-metal under the rig lock: SFS_TPUT=1 SFS_WIDTH=128 SFS_S3_LAT=100ms metad.test -test.run TestS3DurablePutThroughput -test.v (medians of 3)"
+    },
+    {
+      "name": "durable 1 MiB chunk PUT throughput, 30 ms S3 PUTs, 256 in flight",
+      "unit": "MB/s",
+      "before": 1616,
+      "after": 1701,
+      "n": 3,
+      "where": "bench",
+      "source": "allen-metal under the rig lock: SFS_TPUT=1 SFS_WIDTH=256 SFS_S3_LAT=30ms metad.test -test.run TestS3DurablePutThroughput -test.v (medians of 3)"
+    },
+    {
+      "name": "rig seq write 1 GiB + fsync, 4 streams (jang disk-bound)",
+      "unit": "MiB/s",
+      "before": 190,
+      "after": 208,
+      "n": 3,
+      "where": "bench",
+      "source": "verify/sfs-perf run.sh --only seqwrite,seqread,rand,fsync,small --runs 3 against a metad on jang :7760 (track tput), client allen-metal"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/admitput_test.go: TestChunkPutAdmission",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestChunkPutAdmission -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the admission removed from the PUT handler: admitput_test.go:119: no PUT waited: the bound was never reached (map[max:8388608 peak:0 used:0 waiting:0 waits:0])"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/admitput_test.go: TestByteSemBoundsAndOrder",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race -count=10 ./internal/metad -run TestByteSem",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/sfs-perf/drill.py",
+      "kind": "integration",
+      "command": "verify/sfs-perf drill.py against this PR's metad and client (kill -9 of the client, metad restart, read back on both hosts)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "dee36c42cbdc",
+      "detail": "TestS3DurablePutThroughput 30/100 ms, widths 128/256, 3 reps each; rig run.sh 3 reps; drill 5,775 acked fsyncs, 0 lost or torn",
+      "source": "allen-metal + em-trusting-jang rig",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: the giga check volume.shared.throughput on the lane with this change",
+      "why": "the lane's hosts have no PT_SHAREDFS_METAD (the check skips there); it runs where shared volumes are served"
+    },
+    {
+      "what": "pre-prod gate on the PR head",
+      "why": "to be run when the PR is queued"
+    },
+    {
+      "what": "end-to-end write gain on the rig",
+      "why": "the rig's metad box writes every chunk twice (local copy + MinIO) to a shared RAID1 that is 98-99% busy at 300-400 MB/s, so rig writes are disk-bound at ~190-280 MiB/s before and after"
+    }
+  ],
+  "rollback": "Revert the PR: 8 upload workers, 32 MiB batches, recipes 16 at a time, no admission bound, putWidth 128."
+}
