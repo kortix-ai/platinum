@@ -32,8 +32,11 @@ type Config struct {
 	// quarter of it is backpressure's usable floor when that is more than
 	// 64 MiB/s (backpressure.go bpUsable).
 	GuestDiskBps int64
-	L1Dir        string // /var/platinum/data/vol-blocks
-	L1MaxBytes   int64
+	// GuestDiskBpsFor, when set, is one sandbox's guest disk rate in place of
+	// GuestDiskBps (an org with its own disk limits): 0 is unknown.
+	GuestDiskBpsFor func(sandboxID string) int64
+	L1Dir           string // /var/platinum/data/vol-blocks
+	L1MaxBytes      int64
 	// L1MaxFn, when set, derives the L1 limit instead of L1MaxBytes: it is
 	// asked every 30 s, once the start scan has run, with the cache's current
 	// size (first: this is the first answer). Until then the cache is unbounded.

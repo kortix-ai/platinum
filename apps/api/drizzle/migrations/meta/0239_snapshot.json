@@ -1,6 +1,6 @@
 {
-  "id": "fb9fffe5-b4a2-4f6a-a276-6f4b87fd0a0b",
-  "prevId": "b94b697d-aace-4b60-8062-9743bad6746c",
+  "id": "e47198f5-0bc7-4234-ad1e-098b5e6faeee",
+  "prevId": "6786fa78-78ae-435c-8adc-7e3eae74ac59",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -22401,6 +22401,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "durable": {
+          "name": "durable",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "host_id": {
+          "name": "host_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -27747,12 +27760,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -29148,12 +29155,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'async'"
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_by": {
           "name": "created_by",
