@@ -188,6 +188,36 @@ class WebCmQrLink(unittest.TestCase):
                 res = e
         return res, cmds, notes, pathlib.Path(d) / "cache"
 
+    def test_a_build_cut_short_is_built_again_not_reused(self):
+        # 2026-12-06: a gate stopped mid-build left .next/BUILD_ID but no .next/server/preview-props.json; the next
+        # gate on the same web inputs reused it and every web.* check failed (next start: ENOENT on each request).
+        import os
+        res, cmds, _, cache = self.build_in_cache([None])
+        top = res.parents[1]
+        self.assertTrue((top / c.BUILT_MARK).exists())
+        (top / c.BUILT_MARK).unlink()                       # as a build cut short leaves it: BUILD_ID, no mark
+        self.assertTrue((res / ".next/BUILD_ID").exists())
+        repo = top.parents[2] / "repo"
+        again = []
+        def fake_run(cmd, cwd=None, **kw):
+            again.append(cmd[-1])
+            if cmd[-1] == "build":
+                (pathlib.Path(cwd) / ".next").mkdir(exist_ok=True); (pathlib.Path(cwd) / ".next/BUILD_ID").write_text("x")
+            return Mock(returncode=0, stdout="", stderr="")
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache.parent / "cache")}), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            res2 = c._built(repo)
+        self.assertEqual(again, ["--frozen-lockfile", "build"])   # rebuilt from a fresh copy, not reused
+        self.assertTrue((res2.parents[1] / c.BUILT_MARK).exists())
+        # A finished build is reused with no command run.
+        again.clear()
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache.parent / "cache")}), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            c._built(repo)
+        self.assertEqual(again, [])
+
     def test_a_build_that_fails_once_is_built_again_and_said(self):
         res, cmds, notes, cache = self.build_in_cache([self.TURBO_FAIL, None])
         self.assertTrue((res / ".next/BUILD_ID").exists())

@@ -194,6 +194,11 @@ def _install_and_build(web: pathlib.Path, env: dict):
 # and spent ~200 s building inside the light tier, its floor. A build is ~1.4 GB (node_modules ~1.1 GB); the bench
 # disk was grown to 90 GB the same day.
 WEB_BUILDS_KEPT = 4
+# Written into a build's top dir only once install and build have both finished. A build's .next/BUILD_ID is not
+# proof: 2026-12-06 a gate stopped by SIGINT mid-build left BUILD_ID without .next/server/preview-props.json, and
+# the next gate (d41fa8081, same web inputs) reused it, so `next start` threw ENOENT on every request and all 14
+# web.* checks failed with "the local web app never answered".
+BUILT_MARK = ".giga-built"
 
 
 def _prune_builds(root: pathlib.Path, top: pathlib.Path):
@@ -212,7 +217,7 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "giga-web"
     top = root / _web_key(repo)
     web = top / "apps" / "web"
-    if (web / ".next" / "BUILD_ID").exists():
+    if (top / BUILT_MARK).exists():
         os.utime(top)                                # used now: the last to be dropped
         return web
     root.mkdir(parents=True, exist_ok=True)
@@ -222,7 +227,7 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     # "FileExistsError: ... giga-web/<key>/apps/web". The lock sits outside root, whose entries are pruned below.
     with open(root.parent / "giga-web.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if (web / ".next" / "BUILD_ID").exists():   # built by the check that held the lock first
+        if (top / BUILT_MARK).exists():   # built by the check that held the lock first
             os.utime(top)
             return web
         first = None
@@ -248,6 +253,7 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
         if first:
             note(f"local web build failed once, then built from a fresh copy: {first} (whole output: {log})")
         shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
+        (top / BUILT_MARK).write_text(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()) + "\n")
         return web
 
 
