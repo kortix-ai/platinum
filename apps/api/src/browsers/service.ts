@@ -34,7 +34,7 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -72,7 +72,7 @@ import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
 import { claimPooled, kickWarmPool, poolAdmits, poolBucketOf, poolClass, type PoolBucket } from './warmPool';
 
-type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
 type Row = typeof browsers.$inferSelect;
 type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null;
   cpu?: number | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
@@ -133,7 +133,12 @@ const stillStarting = (b: Row, now: number) =>
  *  also marked deleted once it is cleaned up (failAndClean), and still reads `failed`, with why. */
 function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { status: BrowserStatus; lastError: string | null } {
   if (b.failedAt) return { status: 'failed', lastError: b.lastError };
-  if (b.deletedAt) return { status: 'deleted', lastError: b.lastError };
+  if (b.deletedAt) {
+    // Instant release (deleteBrowser): deleted, and its sandbox not gone yet. Only for an org that has
+    // it: every other org reads `deleted` as before.
+    const going = !!sbx && !sbx.deletedAt && sbx.state !== 'deleted' && browserInstantReleaseEnabled(b.orgId);
+    return { status: going ? 'deleting' : 'deleted', lastError: b.lastError };
+  }
   if (!b.readyAt) {
     return now - b.createdAt.getTime() > STARTING_STALE_MS
       ? { status: 'failed', lastError: b.lastError ?? INTERRUPTED }
@@ -2318,8 +2323,26 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   return mintCdp(auth, sid, ttlS);
 }
 
-/** `saveBudgetMs`: how long a persist browser's save may hold the delete (a sweep's delete gives it longer). */
-export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: number): Promise<{ id: string; status: 'deleted' }> {
+/** `saveBudgetMs`: how long a persist browser's save may hold the delete (a sweep's delete gives it longer).
+ *  `instant`: the caller's own DELETE /v1/browsers/:id, which may answer before the sandbox goes
+ *  (instant release, browserInstantReleaseEnabled). */
+export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: number, opts: { instant?: boolean } = {}): Promise<{ id: string; status: 'deleted' | 'deleting' }> {
+  // Instant release: one statement marks the caller's own browser deleted and reads it, and the
+  // answer goes now; the sandbox goes right after, in the background (releaseInBackground). Not a
+  // browser whose guest has work to finish first (a persist save, a recording), a failed one (its
+  // cleanup is retried by this DELETE, below), nor one already deleted (a repeated DELETE sweeps,
+  // below): those match nothing here and wait, as before.
+  if (opts.instant && auth.orgId && browserInstantReleaseEnabled(auth.orgId)) {
+    const now = new Date();
+    const [marked] = await db.update(browsers).set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(browsers.id, id), eq(browsers.orgId, auth.orgId), orgScope(auth, browsers), isNull(browsers.poolKey),
+        isNull(browsers.deletedAt), isNull(browsers.failedAt), eq(browsers.persist, false), eq(browsers.record, false)))
+      .returning();
+    if (marked) {
+      releaseInBackground(auth, marked);
+      return { id, status: 'deleting' };
+    }
+  }
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.poolKey))).limit(1);
   if (!row) throw notFound();
   // A running recorded browser's last recording is finished and read out before its guest goes.
@@ -2353,6 +2376,67 @@ export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: nu
   // Its recordings stay (until their retention); one still open ended with it.
   if (row.record) await settleOpen(id).catch((e) => console.warn(`[browsers] recordings of ${id}: ${(e as Error).message}`));
   return { id, status: 'deleted' };
+}
+
+/**
+ * The rest of an instant release, after its answer: the sandbox through DELETE /v1/sandboxes/:id,
+ * started at once, so its billing ends where the synchronous delete's did; then browser.deleted,
+ * then the profile it held. One that does not land is retried by retryLostReleases.
+ */
+function releaseInBackground(auth: AuthCtx, row: Row): void {
+  void (async () => {
+    await deleteSandboxes(auth, row);
+    await recordBrowserEvent(row.id, 'browser.deleted', 'deleted');
+    await releaseProfile(row, auth.role === 'admin');
+  })().catch((e) => console.warn(`[browsers] ${row.id}: release left for the sweep (retryLostReleases): ${(e as Error).message}`));
+}
+
+/** How long an instant release's own teardown has before retryLostReleases takes it over. */
+export const LOST_RELEASE_GRACE_MS = 60_000;
+/** Browsers read per pass; the next pass takes the rest. */
+const LOST_RELEASE_BATCH = 50;
+
+/**
+ * A deleted browser whose own sandbox is still live past LOST_RELEASE_GRACE_MS: an instant release
+ * whose teardown did not land (the process stopped before it, or the sandbox delete was refused),
+ * or a DELETE that landed during a create that then died. Each pass deletes those sandboxes through
+ * DELETE /v1/sandboxes/:id, records browser.deleted once and lets the profile go, as the release
+ * would have. Never a failed browser (retryStrandedCleanups owns those), a pooled one, one deleted
+ * more than a day ago, or one never ready while its create could still be running (that create
+ * owns its cleanup: cleanIfDeleted). A refused delete is tried again on the next pass.
+ */
+export async function retryLostReleases(now = new Date()): Promise<{ released: string[]; failed: string[] }> {
+  const out = { released: [] as string[], failed: [] as string[] };
+  const at = (ms: number) => new Date(now.getTime() - ms).toISOString();
+  const rows = await db.select({ row: browsers }).from(browsers)
+    .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(isNull(sandboxes.deletedAt), ne(sandboxes.state, 'deleted'),
+      isNotNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.poolKey),
+      sql`${browsers.deletedAt} < ${at(LOST_RELEASE_GRACE_MS)}::timestamptz`,
+      sql`${browsers.deletedAt} > ${at(24 * 3600_000)}::timestamptz`,
+      or(isNotNull(browsers.readyAt), sql`${browsers.createdAt} < ${at(STARTING_STALE_MS)}::timestamptz`)))
+    .orderBy(asc(browsers.deletedAt))
+    .limit(LOST_RELEASE_BATCH);
+  for (const { row: b } of rows) {
+    try {
+      // DESTROY(browser-lost-release): the sandbox of a browser already deleted, past the grace.
+      await deleteSandboxes(ownerOf(b.orgId), b);
+    } catch (e) {
+      out.failed.push(b.id);
+      console.warn('[browsers] lost release', b.id, (e as Error).message);
+      continue;
+    }
+    const [had] = await db.execute(sql`SELECT 1 AS one FROM browser_events WHERE browser_id = ${b.id} AND type = 'browser.deleted' LIMIT 1`) as unknown as Record<string, unknown>[];
+    if (!had) await recordBrowserEvent(b.id, 'browser.deleted', 'deleted');
+    await releaseProfile(b);
+    out.released.push(b.id);
+    void auditRaw({
+      orgId: b.orgId, action: 'browser.delete', resourceType: 'browser', resourceId: b.id, actorType: 'system',
+      status: 'ok', metadata: { release_retry: true, sandbox_id: b.sandboxId },
+    });
+  }
+  if (out.released.length || out.failed.length) console.log(`[browsers] lost releases: ${out.released.length} sandbox(es) deleted, ${out.failed.length} refused`);
+  return out;
 }
 
 // ── orphans ─────────────────────────────────────────────────────────────────
@@ -2681,6 +2765,7 @@ export function startBrowserOrphanReaper(isLeader: () => boolean): void {
   setInterval(() => {
     if (!isLeader()) return;
     reapOrphanedBrowsers().catch((e: any) => console.warn(`[browsers] orphan reaper failed: ${e?.message ?? e}`));
+    retryLostReleases().catch((e: any) => console.warn(`[browsers] lost-release retries failed: ${e?.message ?? e}`));
     reapStrandedStarts()
       .catch((e: any) => console.warn(`[browsers] stranded-start reaper failed: ${e?.message ?? e}`))
       .then(() => retryStrandedCleanups())

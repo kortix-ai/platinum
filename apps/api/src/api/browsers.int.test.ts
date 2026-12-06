@@ -60,6 +60,8 @@ const filesOf = (sid: string): ExitFiles => { let f = guestFiles.get(sid); if (!
 let releaseFailures = 0;
 // How many sandbox DELETEs to refuse (500) before one lands.
 let deleteFailures = 0;
+// While set, every sandbox DELETE waits for it: an instant release's sandbox still going.
+let deleteGate: Promise<void> | null = null;
 // Guests whose exit-state query does not answer, and a hook run when one is asked (a race to stage).
 const silentGuests = new Set<string>();
 let onExitState: ((sid: string) => Promise<void>) | null = null;
@@ -104,6 +106,7 @@ mock.module('../compat/core/dispatch', () => ({
       return { status: 200, body: { state: resumeState } };
     }
     if (method === 'DELETE' && !path.includes('/expose/')) {
+      if (deleteGate) await deleteGate;
       if (deleteFailures > 0) { deleteFailures--; return { status: 500, body: { error: 'host unreachable', code: 'internal_error' } }; }
       if (sandboxDeleteRefused) return { status: 500, body: { error: 'the host did not answer', code: 'internal_error' } };
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
@@ -239,7 +242,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
-const { EARLY_CHECK, STRANDED, drainBrowserFinishes, reapStrandedStarts, resetStrandedLeft, retryStrandedCleanups } = await import('../browsers/service');
+const { EARLY_CHECK, LOST_RELEASE_GRACE_MS, STRANDED, drainBrowserFinishes, reapStrandedStarts, resetStrandedLeft, retryLostReleases, retryStrandedCleanups } = await import('../browsers/service');
 const { flushAudit } = await import('../audit');
 const { GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL, DOH_PROBE_URLS } = await import('../browsers/proxy');
 const { writeDohPolicyCmd } = await import('../browsers/image');
@@ -3087,4 +3090,98 @@ dbTest('the CAPTCHA report of a deleted browser is still read, as its GET is (th
   expect(rep.body.totals).toMatchObject({ solved: 0, failed: 0, spend_usd: 0 });
   expect((await call(orgB, 'GET', `/v1/browsers/${r.body.id}/captcha`)).status).toBe(404);
   expect((await call(orgA, 'POST', `/v1/browsers/${r.body.id}/captcha/solve`, {})).status).toBe(404);
+});
+
+// Instant release (flags.browser_instant_release, limits.org_overrides[org].browserInstantRelease).
+const deletedEvents = async (id: string) =>
+  Number((await pg`SELECT count(*)::int AS n FROM browser_events WHERE browser_id = ${id} AND type = 'browser.deleted'`)[0].n);
+const sandboxGone = async (sid: string) => !!(await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sid}`)[0]?.deleted_at;
+async function until(what: string, ok: () => Promise<boolean>, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!(await ok())) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+dbTest('instant release: DELETE answers deleting before the sandbox goes, a read shows deleting then deleted, browser.deleted once it is gone; an org without it waits', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  let open: () => void = () => {};
+  try {
+    await overrides({ [orgA]: { browserInstantRelease: true } }); await loadConfig();
+    const b = await call(orgA, 'POST', '/v1/browsers', { name: 'instant' });
+    expect(b.status).toBe(201);
+    const { id, sandbox_id: sid } = b.body;
+    deleteGate = new Promise<void>((r) => { open = r; });
+    // Answered while the sandbox delete is held: the answer never waited for it.
+    const del = await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    expect(del.status).toBe(200);
+    expect(del.body).toEqual({ id, status: 'deleting' });
+    expect(await sandboxGone(sid)).toBe(false);
+    expect((await call(orgA, 'GET', `/v1/browsers/${id}`)).body.status).toBe('deleting');
+    expect((await call(orgA, 'GET', '/v1/browsers')).body.rows.map((r: any) => r.id)).not.toContain(id);
+    expect(await deletedEvents(id)).toBe(0);
+    // A second DELETE meanwhile sweeps itself and answers once the sandbox is gone.
+    const again = call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    open(); deleteGate = null;
+    expect((await again).body).toEqual({ id, status: 'deleted' });
+    await until('the background release', async () => (await sandboxGone(sid)) && (await deletedEvents(id)) === 1);
+    expect((await call(orgA, 'GET', `/v1/browsers/${id}`)).body.status).toBe('deleted');
+    expect(await deletedEvents(id)).toBe(1);
+
+    // Org B has no grant: its DELETE waits for the sandbox and answers deleted, as before.
+    const c = await call(orgB, 'POST', '/v1/browsers', { name: 'sync' });
+    expect(c.status).toBe(201);
+    const d = await call(orgB, 'DELETE', `/v1/browsers/${c.body.id}`);
+    expect(d.body).toEqual({ id: c.body.id, status: 'deleted' });
+    expect(await sandboxGone(c.body.sandbox_id)).toBe(true);
+    expect(await deletedEvents(c.body.id)).toBe(1);
+
+    // Under the flag, an org switched off waits too.
+    await setConfig(K.BROWSER_INSTANT_RELEASE, true, 'browsers.int.test');
+    await overrides({ [orgA]: { browserInstantRelease: false } }); await loadConfig();
+    const e = await call(orgA, 'POST', '/v1/browsers', { name: 'switched-off' });
+    expect((await call(orgA, 'DELETE', `/v1/browsers/${e.body.id}`)).body.status).toBe('deleted');
+    expect(await sandboxGone(e.body.sandbox_id)).toBe(true);
+  } finally {
+    open(); deleteGate = null;
+    await setConfig(K.BROWSER_INSTANT_RELEASE, false, 'browsers.int.test');
+    await overrides({}); await loadConfig();
+  }
+});
+
+dbTest('instant release: a teardown that did not land is retried by retryLostReleases past the grace, once', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  try {
+    await overrides({ [orgA]: { browserInstantRelease: true } }); await loadConfig();
+    const b = await call(orgA, 'POST', '/v1/browsers', { name: 'lost' });
+    const { id, sandbox_id: sid } = b.body;
+    sandboxDeleteRefused = true;
+    const del = await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    expect(del.body).toEqual({ id, status: 'deleting' });
+    // The background sandbox delete was refused: the browser stays deleted, its sandbox live.
+    await until('the refused background delete', async () => calls.some((x) => x.method === 'DELETE' && x.path === `/${sid}`));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await sandboxGone(sid)).toBe(false);
+    expect((await call(orgA, 'GET', `/v1/browsers/${id}`)).body.status).toBe('deleting');
+    sandboxDeleteRefused = false;
+    // Inside the grace the sweep leaves it to the release.
+    expect((await retryLostReleases()).released).not.toContain(id);
+    expect(await sandboxGone(sid)).toBe(false);
+    // Past it, the sweep deletes the sandbox and records browser.deleted, once.
+    const later = new Date(Date.now() + LOST_RELEASE_GRACE_MS + 1000);
+    expect((await retryLostReleases(later)).released).toContain(id);
+    expect(await sandboxGone(sid)).toBe(true);
+    expect(await deletedEvents(id)).toBe(1);
+    expect((await call(orgA, 'GET', `/v1/browsers/${id}`)).body.status).toBe('deleted');
+    expect((await retryLostReleases(later)).released).not.toContain(id);
+    expect(await deletedEvents(id)).toBe(1);
+  } finally {
+    sandboxDeleteRefused = false;
+    await overrides({}); await loadConfig();
+  }
 });

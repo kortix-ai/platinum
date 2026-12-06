@@ -46,6 +46,8 @@ test('the screen: every browser status and live state has one phase; an action t
   // Deleted, or a 404 on read.
   assert.equal(phaseOf({ status: 'running' }, live('live'), null, true), 'gone');
   assert.equal(phaseOf({ status: 'deleted' }, live('idle')), 'gone');
+  // An instant release reads `deleting` until its sandbox is gone: already gone to the view.
+  assert.equal(phaseOf({ status: 'deleting' }, live('live')), 'gone');
   assert.deepEqual(['live', 'empty', 'paused', 'connecting'].map((p) => isInteractive(p as any)), [true, false, false, false]);
   assert.deepEqual(['starting', 'resuming', 'pausing', 'deleting', 'unresponsive', 'paused', 'live'].map((p) => isTransitional(p as any)),
     [true, true, true, true, true, false, false]);
@@ -369,7 +371,7 @@ test('a status read that says Chromium did not answer (or is not up yet) never c
   // Kept, not opened: unread (a socket would resume a paused browser), starting (its mint is refused); a socket
   // that is up stays up.
   for (const s of [undefined, null, 'unresponsive', 'starting', 'resuming', 'warming']) assert.equal(liveWanted(s), 'keep', String(s));
-  for (const s of ['paused', 'pausing', 'deleted', 'failed', 'stopped']) assert.equal(liveWanted(s), false, s);
+  for (const s of ['paused', 'pausing', 'deleting', 'deleted', 'failed', 'stopped']) assert.equal(liveWanted(s), false, s);
   const hook = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/use-live.ts'), 'utf8');
   assert.match(hook, /if \(opts\.active === false\) \{ stop\(\);/);
   assert.match(hook, /if \(opts\.active === true && \(!sessionRef\.current \|\| stateRef\.current === 'closed'\)\) void start\(\);/);

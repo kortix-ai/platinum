@@ -173,7 +173,7 @@ class BrowserHandoff(BaseModel):
 
 class Status(Enum):
     """
-    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
+    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.
     """
     starting = 'starting'
     running = 'running'
@@ -182,6 +182,7 @@ class Status(Enum):
     paused = 'paused'
     resuming = 'resuming'
     failed = 'failed'
+    deleting = 'deleting'
     deleted = 'deleted'
 
 
@@ -2155,7 +2156,7 @@ class BrowserPoolResource(BaseModel):
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
-    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.')
+    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.')
     sandbox_id: str | None
     headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
     max_duration_minutes: conint(ge=1, le=10080) | None = Field(None, description='The longest the browser runs in one go, as created; null = no limit.')

@@ -472,9 +472,10 @@
               "paused",
               "resuming",
               "failed",
+              "deleting",
               "deleted"
             ],
-            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`."
+            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release."
           },
           "sandbox_id": {
             "type": [
@@ -7371,8 +7372,10 @@
                     "status": {
                       "type": "string",
                       "enum": [
-                        "deleted"
-                      ]
+                        "deleted",
+                        "deleting"
+                      ],
+                      "description": "`deleting`: an organization with instant release is answered before the sandbox goes; a get reads `deleting`, then `deleted`."
                     }
                   },
                   "required": [
