@@ -2,17 +2,6 @@
 
 ## Unreleased
 
-### Fixed
-- `sbx.files.write()` writes a file of any size. A body over 64 MiB (`FILE_WRITE_PART_BYTES`) failed on the hosted API
-  with an HTML 413 from the edge, which refuses a request over 100 MB, and a body over a control plane's own per-write
-  limit failed with a JSON 413. Such a body now goes up in parts, up to four at a time, to hidden siblings of the path,
-  and one exec joins them: in place for a plain write (the file keeps its inode and mode), or into a temp file that is
-  flushed and renamed for `atomic: true`. The parts are removed on failure.
-- `sandbox.resume()` returns once the sandbox is `running` (default wait 30 s, `{ waitTimeoutMs }` to change it), as
-  `pause()` returns once it is `stopped`. It used to return as soon as the API accepted the resume, so a command sent
-  right after it got `409 sandbox_not_running`. Restoring an archived sandbox can take longer than 30 s: pass a
-  larger `{ waitTimeoutMs }`.
-
 ### Added
 - `browsers.create({ profile_id, persist: true })` makes the browser save itself into the profile at every stop (pause,
   delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. A browser carries `profile_id`, `persist`,
@@ -41,6 +30,17 @@
   `browsers.create({ viewport: { width, height } })` sets a headless browser's page viewport.
 - `browsers.extensions.upload|list|get|delete` manage your organization's Chrome extensions (a CRX or a zip, manifest_version 3,
   at most 10 MiB), and `browsers.create({ extensions: [id] })` loads up to 5 into a browser. A browser carries `extensions`.
+
+### Fixed
+- `sbx.files.write()` writes a file of any size. A body over 64 MiB (`FILE_WRITE_PART_BYTES`) failed on the hosted API
+  with an HTML 413 from the edge, which refuses a request over 100 MB, and a body over a control plane's own per-write
+  limit failed with a JSON 413. Such a body now goes up in parts, up to four at a time, to hidden files next to the path,
+  and one exec joins them: in place for a plain write (the file keeps its inode and mode), or into a temp file that is
+  flushed and renamed for `atomic: true`. The parts are removed on failure.
+- `sandbox.resume()` returns once the sandbox is `running` (default wait 30 s, `{ waitTimeoutMs }` to change it), as
+  `pause()` returns once it is `stopped`. It used to return as soon as the API accepted the resume, so a command sent
+  right after it got `409 sandbox_not_running`. Restoring an archived sandbox can take longer than 30 s: pass a
+  larger `{ waitTimeoutMs }`.
 
 ## 0.11.0
 
