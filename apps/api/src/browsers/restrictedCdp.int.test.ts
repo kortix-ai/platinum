@@ -568,7 +568,25 @@ dbTest('a warm-pool fill finishes, a full one and a restricted one: pooled, read
     expect(steps.some((s) => s.op === 'expose')).toBe(false);
     if (bucket.restricted) expect(steps.map((s) => s.op)).toContain('proof');
     expect((await call('GET', `/v1/browsers/${id}`)).status).toBe(404);
+    // Its events and recordings answer as for any id the org has no browser of (re-check G2).
+    expect(await (await import('./events')).browserVisible({ orgId: org, apiKeyId: null, role: 'org' } as any, id)).toBe(false);
+    expect((await call('GET', `/v1/browsers/${id}/recordings`)).status).toBe(404);
   }
+});
+
+// Re-check G1: a fill's create path never marks Chromium answered. Only fillPoolBrowser does, once that
+// path has returned, so the claim (which takes only an answered fill) never gets one still being made.
+dbTest('a warm-pool fill is claimable only once its create path has returned', async () => {
+  const { createBrowser } = await import('./service');
+  reset();
+  via = 'cold-boot';
+  const out = await createBrowser({ orgId: org, apiKeyId: null, role: 'org', orgRole: 'owner' } as any,
+    { headful: false, idle_timeout_minutes: 0, pool: { kind: 'headless' } } as any, null);
+  const [row] = await pg`SELECT pool_key, ready_at, chromium_answered_at FROM browsers WHERE id = ${String(out.body.id)}`;
+  expect(row.pool_key).toBeTruthy();
+  expect(row.ready_at).toBeTruthy();
+  expect(row.chromium_answered_at).toBeNull();
+  await pg`UPDATE browsers SET deleted_at = now() WHERE id = ${String(out.body.id)}`;
 });
 
 // The lane check's own path: the org's pool on, a fill made as the keeper makes it, then a plain create

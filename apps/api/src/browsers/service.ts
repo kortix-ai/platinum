@@ -1602,7 +1602,9 @@ async function initializeSteps(
     // restored one's mark is a read's probe's (checkedView), never overwritten here.
     if (!answerEarly) {
       const now = new Date();
-      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored ? {} : { chromiumAnsweredAt: now }) })
+      // A warm-pool fill's answer mark is fillPoolBrowser's, once its create path has returned: the claim
+      // takes only an answered fill, so none is claimed while this create can still fail or pause it.
+      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored || input.pool ? {} : { chromiumAnsweredAt: now }) })
         .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
       if (readied.length) await recordBrowserEvent(id, 'browser.ready', 'running');
     }
