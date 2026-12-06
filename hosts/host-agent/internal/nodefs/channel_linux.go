@@ -721,16 +721,49 @@ func (c *channel) pump() {
 			delete(c.inflight, unique)
 			c.qcond.Broadcast()
 		}
+		var freed []queuedReq
 		if _, ok := c.behind[unique]; ok {
 			delete(c.behind, unique)
 			if e := int32(binary.LittleEndian.Uint32(msg[4:])); e != 0 {
 				c.behindErr.Add(1)
 				c.s.opts.Logger.Printf("nodefs: session %x: a FLUSH the relay answered failed here: errno %d", c.s.id, -e)
 			}
+			// What waited for it goes to go-fuse from here, without a
+			// hand-off to the dispatcher: it is what the guest waits on.
+			freed = c.takeReady()
 		}
 		c.qmu.Unlock()
+		for _, q := range freed {
+			c.toFuse(q.msg)
+			putBuf(q.msg)
+		}
 		c.s.emit(msg)
 	}
+}
+
+// takeReady takes the queued requests that may go to go-fuse now, within
+// the in-flight bound. qmu held.
+func (c *channel) takeReady() []queuedReq {
+	var out []queuedReq
+	for len(c.inflight) < c.s.hub.cfg.MaxInFlight {
+		i := c.next()
+		if i < 0 {
+			break
+		}
+		q := c.queue[i]
+		c.queue = append(c.queue[:i], c.queue[i+1:]...)
+		delete(c.queued, q.unique)
+		c.queuedBytes -= len(q.msg)
+		c.inflight[q.unique] = true
+		if len(c.inflight) > c.peak {
+			c.peak = len(c.inflight)
+		}
+		out = append(out, q)
+	}
+	if len(out) > 0 {
+		c.qcond.Broadcast()
+	}
+	return out
 }
 
 // emit numbers a reply, keeps it until the guest acknowledges it and sends
