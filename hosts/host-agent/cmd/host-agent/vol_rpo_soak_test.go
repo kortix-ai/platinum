@@ -234,9 +234,11 @@ func soakDaemon(t *testing.T, dataDir string, cp *soakCP, g vold.Guest) (*vold.D
 		CP:           cp, Guest: g, Backend: "ublk",
 		Parallelism: parseEnvInt("PT_VOL_PARALLELISM", 64),
 		Helper:      volHelperPath,
-		Alert:       func(err error, tags map[string]string) { log.Printf("[soak] ALERT %s: %v %v", tags["where"], err, tags) },
-		Warn:        func(err error, tags map[string]string) { log.Printf("[soak] WARN %s: %v", tags["where"], err) },
-		Lane:        volimg.WithLane, Format: volimg.WithFormat, Seed: volimg.WithSeed, Progress: volimg.WithProgress,
+		Alert: func(err error, tags map[string]string) {
+			log.Printf("[soak] ALERT %s: %v %v", tags["where"], err, tags)
+		},
+		Warn: func(err error, tags map[string]string) { log.Printf("[soak] WARN %s: %v", tags["where"], err) },
+		Lane: volimg.WithLane, Format: volimg.WithFormat, Seed: volimg.WithSeed, Progress: volimg.WithProgress,
 		Hold: func(ctx context.Context, r vold.HoldReq) (context.Context, func() int64, error) {
 			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
 		},
@@ -333,7 +335,9 @@ func (c *soakCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait t
 	return vold.HeadResp{Head: *c.head.Load()}, nil
 }
 
-func (c *soakCP) ReportMount(ctx context.Context, mountID string, r vold.MountReport) error { return nil }
+func (c *soakCP) ReportMount(ctx context.Context, mountID string, r vold.MountReport) error {
+	return nil
+}
 
 func (c *soakCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error { return nil }
 
