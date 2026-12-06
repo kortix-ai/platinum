@@ -299,3 +299,140 @@ func TestFlushBehindRenameAfterCloseKeepsOrder(t *testing.T) {
 	}
 	<-renamed
 }
+
+// A FLUSH the relay answered that then fails at the host (host a's client
+// runs with the pubfault experiment: every publish fails EIO while
+// <cache>/pubfault exists). The close already returned 0, so, as with a
+// failed writeback on a local file system: the bytes stay dirty in host
+// a's client, the session's later closes wait for the host and report
+// the error, an fsync of the file publishes again and reports it, and
+// once the fault clears an fsync publishes them and host b reads them.
+func TestFlushBehindFailedCloseStaysDirtyAndFsyncReports(t *testing.T) {
+	start := sharedfsRig(t)
+	os.Setenv("SFS_EXP", "pubfault")
+	a := start("a")
+	os.Unsetenv("SFS_EXP")
+	b := start("b")
+	fault := filepath.Join(filepath.Dir(a.mnt), "cache", "pubfault")
+	g := mountGuest(t, newTestHub(), Options{Root: a.mnt})
+	d := leasedDir(t, g, "p")
+	rel, _ := filepath.Rel(g.mnt, d)
+	f := filepath.Join(d, "f")
+	fd, err := openFd(f, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAllFd(fd, []byte("old"))
+	if err := unix.Fsync(fd); err != nil {
+		t.Fatal(err)
+	}
+	unix.Close(fd)
+	if err := writeFile(fault, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(fault) })
+
+	behind := g.relay.Leases().FlushBehinds
+	rewrite(t, f, []byte("new data")) // answered: returns 0
+	behindOnce(t, g, behind)
+	waitFor(t, "the failed FLUSH", 10*time.Second, func() bool { return g.sess.Leases().BehindErrs > 0 })
+	for end := time.Now().Add(2 * time.Second); g.relay.Leases().Held > 0 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond) // the recall of the guest's leases
+	}
+	// The next close waits for the host and gets the error.
+	fd, err = openFd(f, unix.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unix.Pwrite(fd, []byte("new data"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Close(fd); err != unix.EIO {
+		t.Errorf("a close after an answered close failed: %v, want EIO (relay %+v)", err, g.relay.Leases())
+	}
+	// fsync publishes again and reports the fault.
+	fd, err = openFd(f, unix.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Fsync(fd); err != unix.EIO {
+		t.Errorf("fsync while publishes fail: %v, want EIO", err)
+	}
+	os.Remove(fault)
+	if err := unix.Fsync(fd); err != nil {
+		t.Errorf("fsync once the fault cleared: %v", err)
+	}
+	got, err := readFile(filepath.Join(b.mnt, rel, "f"))
+	t.Logf("session %+v; host b reads %q (%v)", g.sess.Leases(), got, err)
+	if err != nil || string(got) != "new data" {
+		t.Errorf("host b read %q (%v) after the fsync", got, err)
+	}
+}
+
+// The relay gives a lease up by itself (a reply that does not fit its
+// list) while a FLUSH it answered from it is not sent yet: a recall of
+// that lease still waits for the FLUSH, so host b, which opens the file
+// after the guest's close returned, reads the new bytes.
+func TestFlushBehindDroppedLeaseStillWaitsForTheFlush(t *testing.T) {
+	start := sharedfsRig(t)
+	a, b := start("a"), start("b")
+	taken, release := make(chan struct{}), make(chan struct{})
+	var armed atomic.Bool
+	hook := func() {
+		if armed.CompareAndSwap(true, false) {
+			close(taken)
+			<-release
+		}
+	}
+	g := mountGuestWith(t, newTestHub(), Options{Root: a.mnt}, nodefsrelay.Options{FlushBehindHook: hook})
+	d := leasedDir(t, g, "p")
+	rel, _ := filepath.Rel(g.mnt, d)
+	fd, err := openFd(filepath.Join(d, "f"), unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAllFd(fd, []byte("old"))
+	if err := unix.Fsync(fd); err != nil {
+		t.Fatal(err)
+	}
+	unix.Close(fd)
+	t.Cleanup(func() { testBehindDelay.Store(0) })
+	testBehindDelay.Store(int64(300 * time.Millisecond))
+	if fd, err = openFd(filepath.Join(d, "f"), unix.O_WRONLY|unix.O_TRUNC, 0); err != nil {
+		t.Fatal(err)
+	}
+	writeAllFd(fd, []byte("new data"))
+	armed.Store(true)
+	closed := make(chan error, 1)
+	go func() { closed <- unix.Close(fd) }()
+	<-taken
+	// A name made behind nodefs' back (on host a's own mount): the guest's
+	// exclusive create of it fails EEXIST, which the relay's list says
+	// cannot be, so it gives the lease up.
+	if err := writeFile(filepath.Join(a.mnt, rel, "x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drops := g.relay.Leases().Drops
+	if xfd, err := openFd(filepath.Join(d, "x"), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o644); err != unix.EEXIST {
+		unix.Close(xfd)
+		t.Fatalf("exclusive create of x: %v, want EEXIST", err)
+	}
+	if g.relay.Leases().Drops == drops {
+		t.Fatalf("the relay kept its lease (relay %+v)", g.relay.Leases())
+	}
+	// Host b's open recalls host a's client lease, and with it the guest's.
+	opened := make(chan struct{})
+	go func() { readFile(filepath.Join(b.mnt, rel, "f")); close(opened) }()
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	<-opened
+	got, err := readFile(filepath.Join(b.mnt, rel, "f"))
+	t.Logf("relay %+v; session %+v", g.relay.Leases(), g.sess.Leases())
+	if err != nil || string(got) != "new data" {
+		t.Errorf("host b read %q (%v) after the guest's close returned", got, err)
+	}
+}

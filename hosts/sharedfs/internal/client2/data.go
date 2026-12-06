@@ -1697,6 +1697,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		}
 		return 0
 	}
+	if fd.c.pubFault() {
+		return syscall.EIO // as a publish that failed before it sent anything: data stays dirty
+	}
 	defer track("c:publish").done()
 	c := fd.c
 	t0 := time.Now()

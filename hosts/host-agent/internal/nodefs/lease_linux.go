@@ -105,6 +105,10 @@ const (
 	// behindSlack: the publishing is over this long before the host
 	// client's term ends.
 	behindSlack = 500 * time.Millisecond
+	// behindOff: after a FLUSH the relay answered fails here, the session
+	// gets no lease for this long, so its closes wait for the host and
+	// report what fails.
+	behindOff = 30 * time.Second
 	// subleaseXattr is client2.SubleaseXattr.
 	subleaseXattr = "trusted.ptsfs.sublease"
 )
@@ -379,6 +383,26 @@ func (s *Session) settleBehind(ok bool, mark uint64, by time.Time) {
 	s.publishWriters()
 }
 
+// behindFailed: a FLUSH s's relay answered itself failed here. The guest
+// was told the close succeeded; the host client keeps the bytes dirty, and
+// an fsync of the file publishes them again and reports the error, as a
+// local file system reports a failed writeback. From now on, for
+// behindOff, its closes wait for the host again: every lease of s is
+// recalled and none is granted.
+func (s *Session) behindFailed() {
+	s.noGrant.Store(time.Now().Add(behindOff).UnixNano())
+	s.leaseMu.Lock()
+	ls := make([]*dirLease, 0, len(s.leases))
+	for _, l := range s.leases {
+		ls = append(ls, l)
+	}
+	s.leaseMu.Unlock()
+	s.leaseTab().recallAll(ls)
+}
+
+// grantsOff: s takes no lease now (behindFailed).
+func (s *Session) grantsOff() bool { return time.Now().UnixNano() < s.noGrant.Load() }
+
 // testBehindDelay, when set (tests), holds each FLUSH the relay answered
 // itself back this long (ns) before it is served.
 var testBehindDelay atomic.Int64
@@ -521,7 +545,7 @@ func (s *Session) noteMkdir(ctx context.Context, p string, ch *fs.Inode) {
 // its relay, ahead of the MKDIR's reply, if the root's host client holds
 // a lease on it and nothing else is going on there.
 func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
-	if s.moving.Load() != nil || nodeID == 0 {
+	if s.moving.Load() != nil || nodeID == 0 || s.grantsOff() {
 		return
 	}
 	s.leaseMu.Lock()
@@ -1009,7 +1033,7 @@ func (s *Session) noteMiss(ctx context.Context, n *node) {
 // a change of s that starts later has its reply sent after the grant, and
 // the relay applies it to the list.
 func (s *Session) grantDir(unique, nodeID uint64, n *node) {
-	if s.moving.Load() != nil || nodeID == 0 || n.IsRoot() {
+	if s.moving.Load() != nil || nodeID == 0 || n.IsRoot() || s.grantsOff() {
 		return
 	}
 	retry := func(d time.Duration) { n.grantAt.Store(time.Now().Add(d).UnixNano()) }

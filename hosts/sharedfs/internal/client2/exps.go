@@ -34,8 +34,12 @@ package client2
 //	spin       the FUSE reader spins 20 µs on a non-blocking fd before
 //	           blocking (go-fuse patch SpinRead): no vCPU halt + IPI per request
 //	trackfast  per-op counters without a map lookup or allocation
+//	pubfault   fault injection for tests: while <cache>/pubfault exists,
+//	           every publish fails EIO before it sends anything
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -90,3 +94,12 @@ const (
 	capHandleKillprivV2 = 1 << 28
 	capNoOpendirSupport = 1 << 24
 )
+
+// pubFault: the pubfault experiment is on and its file exists.
+func (c *Client) pubFault() bool {
+	if !c.exp("pubfault") {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(c.cfg.Cache, "pubfault"))
+	return err == nil
+}

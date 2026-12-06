@@ -138,6 +138,9 @@ type leaseState struct {
 	// the server).
 	behindU map[uint64]struct{}
 	locked  map[uint64]struct{}
+	// draining: leases ended (dropped, revoked) while FLUSHes answered
+	// from them are not sent yet, by id: a NoteRevoke of one waits too.
+	draining map[uint64]*rlease
 }
 
 // maxLocked bounds locked; past it no FLUSH is answered here.
@@ -146,7 +149,7 @@ const maxLocked = 1 << 16
 func (r *Relay) leaseInit() {
 	r.ls = leaseState{leases: map[uint64]*rlease{}, byID: map[uint64]*rlease{}, kidOf: map[uint64]*rlease{},
 		pend: map[uint64]pendOp{}, renewAt: map[uint64]time.Time{},
-		behindU: map[uint64]struct{}{}, locked: map[uint64]struct{}{}}
+		behindU: map[uint64]struct{}{}, locked: map[uint64]struct{}{}, draining: map[uint64]*rlease{}}
 	r.noteOut = make(chan nodefswire.NoteMsg, 256)
 }
 
@@ -506,6 +509,7 @@ func (r *Relay) dropLease(l *rlease) {
 	r.endLease(l)
 	if l.behind > 0 {
 		l.dropAfter = true
+		r.ls.draining[l.id] = l
 	} else {
 		r.ls.dropped = append(r.ls.dropped, l.id)
 	}
@@ -579,13 +583,17 @@ func (r *Relay) onNote(p []byte) {
 		}
 	case nodefswire.NoteRevoke:
 		ans := nodefswire.NoteMsg{Kind: nodefswire.NoteRevoked, Lease: m.Lease, Ref: m.Ref}
-		if l := r.ls.byID[m.Lease]; l != nil {
+		l := r.ls.byID[m.Lease]
+		if l != nil {
 			r.endLease(l) // the kernel's copies are gone before the answer
-			if l.behind > 0 {
-				// After the FLUSHes answered from it are sent.
-				l.revoked = append(l.revoked, ans)
-				return
-			}
+		} else {
+			l = r.ls.draining[m.Lease] // given up by itself, FLUSHes still out
+		}
+		if l != nil && l.behind > 0 {
+			// After the FLUSHes answered from it are sent.
+			l.revoked = append(l.revoked, ans)
+			r.ls.draining[l.id] = l
+			return
 		}
 		r.queueNote(ans)
 	case nodefswire.NoteRenewed:
@@ -645,6 +653,7 @@ func (r *Relay) flushBehind(msg []byte) bool {
 	binary.LittleEndian.PutUint64(out[8:], unique)
 	r.lmu.Lock()
 	if l.behind--; l.behind == 0 {
+		delete(r.ls.draining, l.id)
 		for _, m := range l.revoked {
 			r.queueNote(m)
 		}

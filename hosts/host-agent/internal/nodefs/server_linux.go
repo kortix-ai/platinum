@@ -286,6 +286,7 @@ type Session struct {
 	leaseTimeouts   atomic.Uint64
 	leaseListed     atomic.Uint64
 	behindPublishes atomic.Uint64
+	noGrant         atomic.Int64 // no lease before then (unix ns): an answered close failed (behindFailed)
 
 	torn     sync.Once
 	done     chan struct{}

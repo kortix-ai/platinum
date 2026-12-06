@@ -726,7 +726,8 @@ func (c *channel) pump() {
 			delete(c.behind, unique)
 			if e := int32(binary.LittleEndian.Uint32(msg[4:])); e != 0 {
 				c.behindErr.Add(1)
-				c.s.opts.Logger.Printf("nodefs: session %x: a FLUSH the relay answered failed here: errno %d", c.s.id, -e)
+				c.s.opts.Logger.Printf("nodefs: session %x: a FLUSH the relay answered failed here: errno %d; closes wait for the host for %v", c.s.id, -e, behindOff)
+				go c.s.behindFailed()
 			}
 			// What waited for it goes to go-fuse from here, without a
 			// hand-off to the dispatcher: it is what the guest waits on.
