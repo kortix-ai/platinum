@@ -142,6 +142,10 @@ type lease struct {
 	negs        map[negKey]struct{} // negative entries given to the kernel with a lease-long TTL (fastpaths.go)
 	subUntil    time.Time           // a guest relies on the lease until then (sublease.go)
 	subSeq      uint64              // terms given (sublease.go)
+	// readEarned: granted for reads alone (noteRead), never a change in its
+	// subtree. firstLen: entries in its dir's first listing (loadDir1).
+	readEarned bool
+	firstLen   int
 	// tree delete (rmtree.go): dir ino → absolute queue positions of queued
 	// ops naming it as a parent; queued ops that are removals; the trash dir
 	byParent   map[uint64][]int
@@ -214,6 +218,7 @@ type deleg struct {
 
 type opCount struct {
 	n     int
+	w     int // of n, the namespace changes (noteOp); the rest are reads (noteRead)
 	since time.Time
 }
 
@@ -397,13 +402,18 @@ func (c *Client) inoLoaded(ino uint64) bool {
 // whose last request was not refused (an ancestor of dirs another mount
 // leases answers EBUSY; the dir itself can still be had, e.g. by rm -rf
 // once its op recalled that mount's lease).
-func (c *Client) noteOp(dir uint64) {
+func (c *Client) noteOp(dir uint64) { c.noteOps(dir, true) }
+
+// noteOps counts one op in dir and its ancestors; write: a namespace change
+// (noteOp), else a read (noteRead).
+func (c *Client) noteOps(dir uint64, write bool) {
 	if c.cfg.NoLeases {
 		return
 	}
 	d := c.dl
 	now := time.Now()
 	var want uint64
+	readOnly := false
 	d.lmu.Lock()
 	cur := dir
 	for i := 0; i <= autoLeaseUp && cur != 0 && cur != wire2.RootIno; i++ {
@@ -413,8 +423,12 @@ func (c *Client) noteOp(dir uint64) {
 			d.counts[cur] = oc
 		}
 		oc.n++
+		if write {
+			oc.w++
+		}
 		if oc.n >= autoLeaseOps && !now.Before(d.backoff[cur]) {
 			want = cur // keep going: prefer the highest qualifying ancestor
+			readOnly = oc.w == 0
 		}
 		cur = d.parent[cur]
 	}
@@ -423,8 +437,27 @@ func (c *Client) noteOp(dir uint64) {
 	}
 	d.lmu.Unlock()
 	if want != 0 {
-		c.requestLease(want, "busy")
+		why := "busy"
+		if readOnly {
+			why = whyBusyRead
+		}
+		c.requestLease(want, why)
 	}
+}
+
+// whyBusyRead: a lease asked for because this mount reads a subtree busily
+// and changes nothing in it (noteRead).
+const whyBusyRead = "busy-read"
+
+// readLeaseFitsL: a lease earned by reads alone pins its loaded dirs' records
+// against the cache budget (keepInodeL), as any lease does. Only the writes
+// of a lease need those pins; reads are served as well from a cache that
+// keeps its budget. So a read-earned lease is kept, and a dir loaded under
+// it, only while the listing takes at most a quarter of the inode budget:
+// a busy reader of a larger dir reads through the cache instead.
+func (c *Client) readLeaseFitsL(n int) bool { // c.mu held
+	max := c.bud.maxInodes
+	return max <= 0 || n <= max/4
 }
 
 // noteRead counts a read this mount had to send to metad for an entry of
@@ -438,7 +471,7 @@ func (c *Client) noteOp(dir uint64) {
 // is hot here (no new request for 30 s).
 func (c *Client) noteRead(dir uint64) {
 	if dir != 0 {
-		c.noteOp(dir)
+		c.noteOps(dir, false)
 	}
 }
 
@@ -472,6 +505,18 @@ func (c *Client) readLoad(dir uint64) bool {
 	d.lmu.RUnlock()
 	if !busy {
 		return false
+	}
+	l.mu.Lock()
+	readEarned := l.readEarned
+	l.mu.Unlock()
+	if readEarned {
+		c.mu.Lock()
+		dc := c.dirs[dir]
+		large := dc != nil && dc.complete && !c.readLeaseFitsL(len(dc.ents))
+		c.mu.Unlock()
+		if large {
+			return false
+		}
 	}
 	c.stats.readLoads.Add(1)
 	return c.loadDir(l, dir) == 0
@@ -575,6 +620,24 @@ func (c *Client) grant(dir uint64, why string) {
 	l.j = j
 	if ok {
 		ok = c.loadDir(l, dir) == 0
+	}
+	if ok && why == whyBusyRead {
+		l.mu.Lock()
+		l.readEarned = true
+		n := l.firstLen
+		l.mu.Unlock()
+		c.mu.Lock()
+		fits := c.readLeaseFitsL(n)
+		c.mu.Unlock()
+		if !fits {
+			// too large to pin for reads (readLeaseFitsL): give it back,
+			// and read through the cache for a while
+			ok = false
+			d.lmu.Lock()
+			d.backoff[dir] = time.Now().Add(30 * time.Second)
+			d.lmu.Unlock()
+			c.vlogf("lease dir=%d (%s): %d entries, over a read lease's share of the cache budget; given back", dir, why, n)
+		}
 	}
 	if ok {
 		if h := testGrantHook.Load(); h != nil {
@@ -738,6 +801,9 @@ func (c *Client) loadDir1(l *lease, dir uint64) syscall.Errno {
 		return 0 // loaded by a concurrent load: keep its (newer) state
 	}
 	l.loaded[dir] = true
+	if dir == l.dir {
+		l.firstLen = len(all)
+	}
 	c.mu.Lock()
 	if old := c.inodes[dir]; old == nil || old.Ver <= din.Ver {
 		cp := *din
