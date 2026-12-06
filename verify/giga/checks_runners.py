@@ -302,11 +302,13 @@ def _templates(ctx, query=""):
     return [t for t in rows if isinstance(t, dict)]
 
 
-def _runner_template(ctx):
-    """The newest ready 24.04 runner template this target has, built here from the recipe if none."""
+def _runner_template(ctx, from_spec=False):
+    """The newest ready 24.04 runner template this target has, built here from the recipe if none.
+    from_spec: the template of this release's own recipe (runner_image_2404.json), built if missing,
+    for a check of what the recipe changed rather than of whatever image the target runs."""
     built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
                    key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
-    if built:
+    if built and not from_spec:
         return built[-1]["name"]
     with open(RUNNER_SPEC) as f:
         spec = json.load(f)
@@ -409,6 +411,88 @@ def runners_image_wiring(ctx):
         raise Fail(f"loopback-rcvbuf did not attach or check out: {out[-300:]!r}")
     ctx.metric("runner_image_wiring", True)
     ctx.metric("runner_flavor", flavor)
+
+
+# run-job.sticky.sh's ci_sticky_never_kept, alone, as root in the VM, on a job file per case as the
+# JOB_STARTED hook writes it: what it prints is why the job's disk copy is skipped (empty: committed).
+STICKY_NEVER_KEPT = r"""d="$(mktemp -d)"; mkdir -p "$d/var/lib/ci/sticky"
+c() { printf '%s\n' "$@" > "$d/var/lib/ci/sticky/job"; printf '%s=' "$1"; RUN_JOB_ROOT="$d" bash -c '. /opt/ci/run-job.sticky.sh; ci_sticky_never_kept'; echo; }
+c pr event=pull_request repo=o/r repo_id=1 head_repo=o/r head_repo_id=1 ref=refs/pull/7/merge default_branch=main
+c branch event=push repo=o/r repo_id=1 ref=refs/heads/feature default_branch=main
+c main event=push repo=o/r repo_id=1 ref=refs/heads/main default_branch=main
+c fork event=pull_request repo=o/r repo_id=1 head_repo=x/r head_repo_id=2 ref=refs/pull/7/merge default_branch=main
+rm -rf "$d"
+"""
+
+
+@check("runners.sticky_skip_unkept", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_sticky_skip_unkept(ctx):
+    """A runner VM on a sticky disk skips the BuildKit trim, the Docker stop and the disk commit for
+    a job whose copy the sweep never promotes (runners/sticky.ts refusal): a pull request of the
+    repository's own branches and a push to another branch, as well as a fork's pull request. A push
+    to the default branch is still committed. Runs run-job.sticky.sh's ci_sticky_never_kept from this
+    release's runner image on one job file per case. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, STICKY_NEVER_KEPT, timeout_ms=30000)
+    got = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    want = {
+        "pr": "a job of event pull_request, which never writes the disk",
+        "branch": "a job on feature, not the default branch main",
+        "main": "",
+        "fork": "a pull request from a fork (x/r)",
+    }
+    bad = {k: got.get(k) for k, v in want.items() if got.get(k, "?").strip() != v}
+    if bad:
+        expected = {k: want[k] for k in bad}
+        raise Fail(f"{name}: ci_sticky_never_kept answered {bad!r}, expected {expected!r}")
+    ctx.metric("sticky_skip_cases", len(want))
+
+
+GIT_MIRROR_PROBE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runner_git_mirror_probe.sh")
+
+
+def _spec_file(path):
+    """A file of the runner image's bundle as this release's recipe builds it (runner_image_2404.json)."""
+    import base64, io, tarfile
+    with open(RUNNER_SPEC) as f:
+        spec = json.load(f)
+    for step in spec.get("steps", []):
+        if step.get("op") == "copy" and step.get("dst") == "/tmp/ci-image-files.tar.gz":
+            with tarfile.open(fileobj=io.BytesIO(base64.b64decode(step["content_b64"]))) as t:
+                return t.extractfile(path).read()
+    raise Fail(f"{RUNNER_SPEC} has no image bundle with {path}")
+
+
+@check("runners.git_mirror_checkout", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_git_mirror_checkout(ctx):
+    """The git warm cache in a runner VM (run-job.git.sh, CI_GIT_MIRROR=job, which organization
+    runners get): nothing is downloaded at boot, a fetch of another repository asks the runner
+    cache nothing, and the job's own checkout (git init with the runner's template, its token as
+    an extraheader, a depth-1 fetch) asks for its repository id's mirror with that token, borrows
+    it, and ends self-contained at the fetched commit. The runner cache is a stand-in on the VM's
+    loopback, so nothing reaches GitHub or the host. The image's run-job.git.sh is used when it
+    is this version (it names core.alternateRefsCommand), else the one this release's recipe
+    bundles (runner_image_2404.json)."""
+    import base64
+    name = _runner_template(ctx)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    _, rc, _ = ctx.exec(sid, "grep -q alternateRefsCommand /opt/ci/run-job.git.sh", check_rc=False)
+    script = "/opt/ci/run-job.git.sh"
+    if rc != 0:
+        body = base64.b64encode(_spec_file("opt/ci/run-job.git.sh")).decode()
+        ctx.exec(sid, "base64 -d > /tmp/run-job.git.sh <<'B64'\n" + body + "\nB64")
+        script = "/tmp/run-job.git.sh"
+        ctx.note(f"{name} carries an older run-job.git.sh: ran the release's own copy in it")
+    with open(GIT_MIRROR_PROBE, "rb") as f:
+        probe = base64.b64encode(f.read()).decode()
+    out, rc, _ = ctx.exec(sid, "base64 -d > /tmp/git-mirror-probe.sh <<'B64'\n" + probe + "\nB64\n"
+                               f"bash /tmp/git-mirror-probe.sh {script} 2>&1", timeout_ms=120000, check_rc=False)
+    if rc != 0 or not out.rstrip().endswith("ok"):
+        raise Fail(f"{name}: the git warm cache checkout exited {rc}: {out[-400:]!r}")
+    m = re.search(r"checkout_ms=(\d+)", out)
+    ctx.metric("git_mirror_checkout_ms", int(m.group(1)) if m else None)
+    ctx.metric("git_mirror_image_script", script == "/opt/ci/run-job.git.sh")
 
 
 # The image's baked action archives (recipe.ts ACTION_ARCHIVES, bake-actions.sh): how many, and the
