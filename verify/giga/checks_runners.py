@@ -421,7 +421,7 @@ def runners_image_wiring(ctx):
 CACHE_VSOCK_PROBE = (
     "rj=\"${RJ:-/opt/ci/run-job.sh}\"; command -v socat >/dev/null || { echo 'no socat'; exit 0; }; "
     "test -e /dev/vsock || { echo 'no /dev/vsock'; exit 0; }; "
-    "f=\"$(sed -n '/^ci_cache_healthy() {/,/^}$/p; /^ci_cache_vsock() {/,/^}$/p' \"$rj\")\"; "
+    "f=\"$(sed -n '/^ci_cache_healthy() {/,/^} # ci_cache_healthy$/p; /^ci_cache_vsock() {/,/^} # ci_cache_vsock$/p' \"$rj\")\"; "
     "gw=\"$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == \"via\") { print $(i + 1); exit } }')\"; "
     "cd \"$(mktemp -d)\" && t0=$(date +%s%N); "
     "bash -c \"$f\"'\nci_cache_vsock \"$0\" 7470; echo \"rc=$?\"; kill $! 2>/dev/null' \"$gw\" 2>&1; "

@@ -83,6 +83,7 @@ cd "$ROOT/home/runner/actions-runner"
 # job's connections there from this VM's own address on the same port, an
 # address the job's containers reach as well. Only when that answers
 # /healthz; otherwise the bridge, as before. CI_RUNNER_CACHE_VSOCK=0: bridge only.
+# Helpers end in a tagged brace: a cut up to the first bare one gets ci_runner_cache too.
 CI_CACHE_URL=
 ci_cache_healthy() { # url: 0 when it is the runner cache; prints its answer otherwise
   # The runner starts only after this answer, so a missing cache must cost
@@ -99,7 +100,7 @@ ci_cache_healthy() { # url: 0 when it is the runner cache; prints its answer oth
   done
   printf '%s' "$body"
   return 1
-}
+} # ci_cache_healthy
 ci_cache_vsock() { # gw port: prints the relayed URL once it answers
   [ "${CI_RUNNER_CACHE_VSOCK:-1}" != 0 ] && [ -e "$ROOT/dev/vsock" ] || return 1
   command -v socat >/dev/null 2>&1 || return 1
@@ -116,7 +117,7 @@ ci_cache_vsock() { # gw port: prints the relayed URL once it answers
   kill "$pid" 2>/dev/null || true
   echo "run-job: no runner cache over vsock; trying the bridge" >&2
   return 1
-}
+} # ci_cache_vsock
 ci_runner_cache() {
   [ "${CI_RUNNER_CACHE:-1}" != 0 ] || { echo "run-job: CI_RUNNER_CACHE=0: no runner cache probe; actions/cache goes to GitHub" >&2; return 0; }
   command -v curl >/dev/null 2>&1 || return 0

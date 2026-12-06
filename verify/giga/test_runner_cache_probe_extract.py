@@ -52,6 +52,20 @@ class CacheCodeExtract(unittest.TestCase):
         self.assertIn("no runner cache at http://127.0.0.1:1/", out)
         self.assertRegex(out, r"ms=\d+")
 
+    @unittest.skipUnless(shutil.which("curl"), "run-job.sh skips the probe without curl")
+    def test_the_older_cut_still_works(self):
+        # The cut the checks used before CACHE_CODE_SED, from `CI_CACHE_URL=` to the first bare `}`:
+        # a check still holding it (on a branch, or a lane running another tree's verify) must still
+        # get ci_runner_cache with its helpers, and a refused port must still answer at once.
+        code = subprocess.run(["sed", "-n", "/^CI_CACHE_URL=$/,/^}$/p", RUN_JOB_SH],
+                              capture_output=True, text=True, check=True).stdout
+        r = subprocess.run(["bash", "-c", code + "\nCI_RUNNER_CACHE_URL=http://127.0.0.1:1/ ci_runner_cache"],
+                           capture_output=True, text=True, timeout=60)
+        out = r.stdout + r.stderr
+        self.assertNotIn("command not found", out)
+        self.assertIn("no runner cache at http://127.0.0.1:1/", out)
+
+
 
 if __name__ == "__main__":
     unittest.main()

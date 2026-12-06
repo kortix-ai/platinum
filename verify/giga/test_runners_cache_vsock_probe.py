@@ -25,7 +25,7 @@ while :; do sleep 0.1; done
 FAKE_RUN_JOB = """#!/bin/bash
 ci_cache_healthy() {
   return 0
-}
+} # ci_cache_healthy
 ci_cache_vsock() {
   local pid
   setsid socat "TCP-LISTEN:$2,bind=10.0.0.2,reuseaddr,fork" "VSOCK-CONNECT:2:18060" </dev/null >/dev/null 2>&1 &
@@ -38,7 +38,7 @@ ci_cache_vsock() {
   kill "$pid" 2>/dev/null || true
   echo "run-job: no runner cache over vsock; trying the bridge" >&2
   return 1
-}
+} # ci_cache_vsock
 """
 
 
