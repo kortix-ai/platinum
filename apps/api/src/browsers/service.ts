@@ -1700,13 +1700,15 @@ async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
 ): Promise<{ status: 200 | 201; body: any } | null> {
-  let got: { id: string; sandboxId: string } | null;
+  let got: { id: string; sandboxId: string; captchaToken?: string } | null;
   try {
     got = await claimPooled(auth.orgId, key, {
       name: input.name ?? null, metadata: input.metadata ?? null, idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
       idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
       // Its run-time limit counts from the claim (limits.ts CLOCK): the claim is this browser's start.
       sandboxMetadata: lifetimeCreateBody(input).metadata ?? {}, createdAt: new Date(t0),
+      // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
+      ...(input.captcha ? { captcha: { settings: input.captcha, mint: mintCaptchaToken } } : {}),
     });
   } catch (e: any) {
     // A concurrent create with the same key won: as on the regular path.
@@ -1724,6 +1726,16 @@ async function claimFromPool(
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
   invalidateSbx(sandboxId);
   await recordBrowserEvent(id, 'browser.created', 'starting');
+  // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
+  // a pooled browser): proven to run before the browser is handed out; one that cannot start fails the
+  // create with its own code, as a cold create's would.
+  if (got.captchaToken && input.captcha) {
+    try { await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null); }
+    catch (e) {
+      await failAndClean(auth, id, (e as Error).message);
+      throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
+    }
+  }
   await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
     const { row, sbx } = await load(auth, id);

@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CAMO_ENV, CAPTCHA_CONFIG, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -617,5 +617,48 @@ dbTest('a plain create claims the browser a real fill pooled', async () => {
     expect(cold.body.id).not.toBe(id);
   } finally {
     for (const k of [K.BROWSERS_WARM_POOL_SIZE, K.BROWSERS_WARM_POOL_BUCKETS, K.ORG_OVERRIDES, K.BILLING_ENFORCED]) __setConfigValueForTest(k, undefined);
+  }
+});
+
+// Dev 2026-12-06: every create with CAPTCHA settings or a fingerprint missed the pool. A create asking for
+// the built-in CAPTCHA solving and the pool's own platform now claims a pooled browser; the claim writes the
+// solving with the claim and installs its agent before the hand-out, as a cold create does.
+dbTest('a create with captcha settings and the pool\'s platform claims a pooled browser, its CAPTCHA agent installed at the claim', async () => {
+  const { fillPoolBrowser } = await import('./service');
+  const { __setConfigValueForTest } = await import('../config');
+  const env = { key: process.env.PT_CAPTCHA_SOLVER_KEY, url: process.env.PT_CAPTCHA_SOLVER_URL };
+  process.env.PT_CAPTCHA_SOLVER_KEY = 'test-key-not-real';
+  process.env.PT_CAPTCHA_SOLVER_URL = 'https://solver.invalid';
+  __setConfigValueForTest(K.BROWSERS_WARM_POOL_SIZE, 1);
+  __setConfigValueForTest(K.BROWSERS_WARM_POOL_BUCKETS, 'headless');
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserWarmPool: true, captchaSolving: true } });
+  __setConfigValueForTest(K.CAPTCHA_SOLVING_ENABLED, true);
+  __setConfigValueForTest(K.BILLING_ENFORCED, false);
+  try {
+    // The tests above leave the org's sandboxes running: the claim checks the org's resource pool, so
+    // start from an org that holds none.
+    await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
+    await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+    reset();
+    via = 'restore';
+    const id = await fillPoolBrowser(org, { kind: 'headless', country: null });
+    const [{ sandbox_id: pooledSbx }] = await pg`SELECT sandbox_id FROM browsers WHERE id = ${id}`;
+    steps.length = 0;
+    const r = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' }, fingerprint: { platform: 'linux' } });
+    expect(r.status).toBe(201);
+    expect([r.body.id, r.body.sandbox_id]).toEqual([id, pooledSbx]);
+    const [row] = await pg`SELECT pool_key, captcha, captcha_token_hash FROM browsers WHERE id = ${id}`;
+    expect(row.pool_key).toBeNull();
+    expect(row.captcha).toMatchObject({ solve: 'auto' });
+    expect(row.captcha_token_hash).toMatch(/^[0-9a-f]{64}$/);
+    // The agent's config went into the guest at the claim, with a token that names this browser.
+    const config = steps.find((x) => x.op === 'state-write' && x.path === CAPTCHA_CONFIG);
+    expect(config).toBeTruthy();
+    expect(JSON.parse(config!.body!).token).toMatch(new RegExp(`^ptc_${id}_`));
+    expect(JSON.parse(config!.body!).mode).toBe('auto');
+  } finally {
+    for (const k of [K.BROWSERS_WARM_POOL_SIZE, K.BROWSERS_WARM_POOL_BUCKETS, K.ORG_OVERRIDES, K.CAPTCHA_SOLVING_ENABLED, K.BILLING_ENFORCED]) __setConfigValueForTest(k, undefined);
+    if (env.key === undefined) delete process.env.PT_CAPTCHA_SOLVER_KEY; else process.env.PT_CAPTCHA_SOLVER_KEY = env.key;
+    if (env.url === undefined) delete process.env.PT_CAPTCHA_SOLVER_URL; else process.env.PT_CAPTCHA_SOLVER_URL = env.url;
   }
 });
