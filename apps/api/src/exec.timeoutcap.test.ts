@@ -70,9 +70,11 @@ function hostAgentVsockDeadlineMs(): number {
 function apiAdvertisedMaxMs(): number {
   const src = read('apps/api/src/api/sandboxes.ts');
   const body = src.slice(src.indexOf('const ExecBody = z.object('));
-  const m = body.match(/timeout_ms:\s*z\.number\(\)\.int\(\)\.min\(\d+\)\.max\((\d+)\)/);
-  expect(m, 'ExecBody must still declare a timeout_ms max').toBeTruthy();
-  return Number(m![1]);
+  expect(body, 'ExecBody must bound timeout_ms by EXEC_TIMEOUT_FIELD_MAX_MS')
+    .toMatch(/timeout_ms:\s*z\.number\(\)\.int\(\)\.min\(\d+\)\.max\(EXEC_TIMEOUT_FIELD_MAX_MS\)/);
+  const m = src.match(/export const EXEC_TIMEOUT_FIELD_MAX_MS = ([\d_]+);/);
+  expect(m, 'EXEC_TIMEOUT_FIELD_MAX_MS must be a literal').toBeTruthy();
+  return Number(m![1].replace(/_/g, ''));
 }
 
 /** What the public docs promise: the ceiling one call can actually wait for,
@@ -127,15 +129,18 @@ describe('#336 the advertised exec timeout must be one the transport can honour'
     console.log(`[#336] ExecBody max          = ${apiAdvertisedMaxMs()} ms  (api/sandboxes.ts)`);
     console.log(`[#336] docs/exec.md max      = ${docsAdvertisedMaxMs()} ms  (docs/exec.md)`);
     console.log(`[#336] host-agent vsock cap  = ${hostAgentVsockDeadlineMs()} ms  (vsockrpc.go)`);
-    expect(apiAdvertisedMaxMs()).toBe(300000);
+    expect(apiAdvertisedMaxMs()).toBe(3_600_000);
     // The docs state the field limit AND the clamp it is lowered to.
     expect(docsAdvertisedFieldMaxMs()).toBe(apiAdvertisedMaxMs());
     expect(docsAdvertisedMaxMs()).toBe(MAX_EXEC_TIMEOUT_MS);
   });
 
-  test('the transport must be able to wait as long as the API admits', () => {
-    // THE REGRESSION GUARD. Was 300 000 admitted vs 60 000 enforceable.
-    expect(hostAgentVsockDeadlineMs()).toBeGreaterThanOrEqual(apiAdvertisedMaxMs());
+  test('the transport must be able to wait as long as the API applies', () => {
+    // THE REGRESSION GUARD. Was 300 000 admitted vs 60 000 enforceable, when an
+    // admitted timeout reached the host as asked. Every exec path now clamps to
+    // MAX_EXEC_TIMEOUT_MS before the deadline leaves the CP, so that, not the
+    // field's own bound, is what the host must be able to wait for.
+    expect(hostAgentVsockDeadlineMs()).toBeGreaterThanOrEqual(MAX_EXEC_TIMEOUT_MS);
   });
 
   test('the transport must be able to honour what the docs promise', () => {
@@ -281,9 +286,14 @@ describe('#336 the advertised exec timeout must be one the transport can honour'
     // It is a backstop against a wedged guest, not the per-request deadline —
     // the CP owns that (it aborts at the caller's timeout_ms + 2 s). So it must
     // sit ABOVE the API cap, but must not be removed altogether.
+    // The cap a deadline can reach the host with is the applied one: every exec
+    // path clamps to MAX_EXEC_TIMEOUT_MS before the RPC leaves the CP (the field
+    // itself admits up to an hour). The upper bound is the 360 s this backstop
+    // was always held to when the field max was 300 s: other JSON vsock RPCs
+    // share execVsockDeadline, so lowering it is a host change of its own.
     const backstop = hostAgentVsockDeadlineMs();
-    expect(backstop).toBeGreaterThan(apiAdvertisedMaxMs());
-    expect(backstop).toBeLessThanOrEqual(apiAdvertisedMaxMs() + 60_000);
+    expect(backstop).toBeGreaterThan(MAX_EXEC_TIMEOUT_MS);
+    expect(backstop).toBeLessThanOrEqual(300_000 + 60_000);
   });
 });
 
@@ -425,13 +435,27 @@ const postRunCode = async (timeout_ms: number) => {
 };
 
 describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusing it', () => {
-  test('timeout_ms over the zod max is a clean 400', async () => {
+  test('timeout_ms over the field max is a clean 400', async () => {
     execError = null;
-    const res = await postExec(300_001);
+    const res = await postExec(3_600_001);
     const body = await res.json() as any;
-    console.log(`[#336] timeout_ms=300001 -> ${res.status} ${JSON.stringify(body).slice(0, 120)}`);
+    console.log(`[#336] timeout_ms=3600001 -> ${res.status} ${JSON.stringify(body).slice(0, 120)}`);
     expect(res.status).toBe(400);
     expect(body.code).toBe('bad_request');
+  });
+
+  // A benchmark client's cpu, fs-io and dax benchmarks pass 600000 as a safety margin
+  // for commands that finish in seconds. The old field max (300000) answered
+  // every such call with a 400 (Dev 2026-12-04); it is a generous timeout, so it
+  // is admitted and clamped like 240000.
+  test('a benchmark harness timeout of 600000 is admitted and clamped, not refused', async () => {
+    execError = null;
+    execTimeoutSeen = null;
+    const res = await postExec(600_000);
+    const body = await res.json() as any;
+    expect(res.status).toBe(200);
+    expectClampedToBudget(timeoutHandedToGuest());
+    expect(body.timeout_ms_clamped).toBe(true);
   });
 
   // Measured against the hosted API: `sleep 30` returned in 30.2s, `sleep 110`

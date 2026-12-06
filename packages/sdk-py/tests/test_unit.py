@@ -9,6 +9,7 @@ import base64
 import inspect
 import json
 import os
+import re
 import time
 
 import httpx
@@ -359,6 +360,56 @@ def test_in_budget_exec_is_unchanged_and_reports_no_clamp():
     assert r.timeout_ms_clamped is None
     Sandbox(dn, "sbx_1").exec("true")
     assert bodies[1]["timeout_ms"] == 30_000
+
+
+# Since 2026-12-05 the API answers an exec whose timeout_ms is over
+# MAX_EXEC_TIMEOUT_MS as a stream: 200 at once, a space every 15 s while the
+# command runs, then the JSON body (header x-pt-exec-streamed: 1). JSON allows
+# leading whitespace, so the SDK reads it like any other answer; pinned here so
+# a stricter parser cannot creep in.
+_STREAMED_HEADERS = {"content-type": "application/json", "x-pt-exec-streamed": "1"}
+_STREAMED_BODY = json.dumps({"result": {"ok": True, "stdout": "done\n", "exit_code": 0}}).encode()
+
+
+def test_streamed_exec_answer_parses_as_the_result():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", b" ", b" ", _STREAMED_BODY]))
+
+    r = Sandbox(make_client(handler), "sbx_1").sh("sleep 100; echo done", timeout_ms=150_000)
+    assert bodies[0]["timeout_ms"] == 150_000
+    assert r.stdout == "done\n"
+    assert r.exit_code == 0
+    assert r.timeout_ms_clamped is None
+
+
+def test_streamed_exec_error_body_raises_with_the_body():
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", json.dumps(
+            {"error": "the command ran, but its output is larger", "code": "output_too_large", "max_bytes": 16777216}).encode()]))
+
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "yes"], timeout_ms=150_000)
+    assert ei.value.code == "exec_failed"
+    assert ei.value.body["code"] == "output_too_large"
+
+
+def test_async_streamed_exec_answer_parses_as_the_result():
+    async def chunks():
+        for c in (b" ", b" ", _STREAMED_BODY):
+            yield c
+
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=chunks())
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            r = await AsyncSandbox(dn, "sbx_1").exec(["sh", "-c", "sleep 100; echo done"], timeout_ms=150_000)
+            assert r.stdout == "done\n"
+            assert r.exit_code == 0
+    run(go())
 
 
 # ── waits ──────────────────────────────────────────────────────────────────
@@ -2922,3 +2973,316 @@ def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
 
     run(scenario())
     assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2
+
+
+def _from_snapshot_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "sbx_new", "snapshot_id": "snap_1", "snapshot_of": "sbx_gone", "state": "resuming"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_new", "state": "resuming" if gets < 2 else "running"})
+    return handler
+
+
+def test_from_snapshot_posts_the_id_waits_and_polls_until_running():
+    seen = []
+    sbx = make_client(_from_snapshot_handler(seen)).sandboxes.from_snapshot("snap_1", wait_for_running=True, wait_timeout_ms=5_000)
+    assert sbx.id == "sbx_new"
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/from-snapshot"
+    assert json.loads(post.content) == {"snapshot_id": "snap_1"}
+    assert post.url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_from_snapshot_and_snapshots_by_id():
+    seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/from-snapshot"):
+            return _from_snapshot_handler(seen)(request)
+        seen.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"id": "snap_1", "deleted": True})
+        if "/snapshots/" in request.url.path:
+            return httpx.Response(200, json={"id": "snap_1", "durable": True, "sandbox_deleted": True})
+        return _from_snapshot_handler(seen)(request)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            sbx = await adn.sandboxes.from_snapshot("snap_1", wait_for_running=True, wait_timeout_ms=5_000)
+            got = await adn.snapshots.get("snap_1")
+            gone = await adn.snapshots.delete("snap_1")
+            return sbx.id, got["durable"], gone["deleted"]
+    assert run(go()) == ("sbx_new", True, True)
+    paths = [f"{r.method} {r.url.path}" for r in seen if "/snapshots/" in r.url.path]
+    assert paths == ["GET /v1/sandboxes/snapshots/snap_1", "DELETE /v1/sandboxes/snapshots/snap_1"]
+
+
+def test_snapshots_by_id_refuse_a_path_in_the_id():
+    seen = []
+    dn = make_client(lambda r: seen.append(r) or httpx.Response(200, json={}))
+    with pytest.raises(ValidationError):
+        dn.snapshots.delete("../sbx_x")
+    with pytest.raises(ValidationError):
+        dn.snapshots.get("a/b")
+    assert seen == []
+
+
+def _resume_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "sbx_1", "state": "starting"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_1", "state": "starting" if gets < 2 else "running"})
+    return handler
+
+
+def test_resume_waits_for_running_like_pause_waits_for_stopped():
+    # resume() used to return on the POST's `starting`, so a command sent right
+    # after it got 409 sandbox_not_running.
+    seen = []
+    dn = make_client(_resume_handler(seen))
+    platinum.Sandbox(dn, "sbx_1").resume()
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/sbx_1/resume"
+    assert post.url.params["wait_for_state"] == "running"
+    assert post.url.params["wait_timeout_ms"] == "30000"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_resume_waits_for_running():
+    seen = []
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_resume_handler(seen))) as adn:
+            await AsyncSandbox(adn, "sbx_1").resume()
+    run(go())
+    assert seen[0].url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2
+
+# files.write of any size: the edge refuses a request body over 100 MB before it
+# reaches the API, and a control plane may state a lower per-write limit.
+def _parts_fake(put=None, exit_code=0):
+    seen = []
+
+    def handler(req):
+        body = req.read()
+        seen.append((req.method, req.url.params.get("path"), body))
+        if req.method == "PUT":
+            r = put(req) if put else None
+            return r or httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"result": {"stdout": "", "stderr": "cat: write error" if exit_code else "",
+                                                   "exit_code": exit_code}})
+    return seen, handler
+
+
+def _part_puts(seen):
+    return sorted((p, b) for m, p, b in seen if m == "PUT" and ".pt-part-" in p)
+
+
+def _execs(seen):
+    return [json.loads(b)["cmd"] for m, _, b in seen if m == "POST"]
+
+
+def test_files_write_413_with_max_bytes_resends_in_parts_joined_in_place():
+    def put(req):
+        if req.url.params.get("path") == "/w/out.txt":
+            return httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+        return None
+    seen, handler = _parts_fake(put)
+    Sandbox(make_client(handler), "sbx_1").files.write("/w/out.txt", "abcdefghij")
+    parts = _part_puts(seen)
+    assert [b for _, b in parts] == [b"abcd", b"efgh", b"ij"]
+    for i, (p, _) in enumerate(parts):
+        assert re.fullmatch(rf"/w/\.pt-part-[0-9a-f]{{12}}-{i}", p)
+    [join] = _execs(seen)
+    assert join[:2] == ["sh", "-c"] and 'cat -- "$@" > "$d"' in join[2]
+    assert join[3:] == ["sh", "/w/out.txt", *[p for p, _ in parts]]
+
+
+def test_files_write_over_one_part_skips_the_single_request_and_atomic_renames():
+    seen, handler = _parts_fake()
+    Sandbox(make_client(handler), "sbx_1").files.write("/big.bin", bytes(platinum.FILE_WRITE_PART_BYTES + 5), atomic=True)
+    assert not any(p == "/big.bin" for m, p, _ in seen if m == "PUT")
+    assert sorted(len(b) for _, b in _part_puts(seen)) == [5, platinum.FILE_WRITE_PART_BYTES]
+    [join] = _execs(seen)
+    assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/big.bin"
+    assert re.fullmatch(r"/\.pt-part-[0-9a-f]{12}-all", join[5])
+    assert join[6:] == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_failed_part_removes_the_parts_and_raises():
+    seen, handler = _parts_fake(lambda req: httpx.Response(500, json={"error": "boom"})
+                                if req.url.params.get("path", "").endswith("-1") else None)
+    with pytest.raises(PlatinumError):
+        Sandbox(make_client(handler), "sbx_1").files.write("rel.bin", bytes(platinum.FILE_WRITE_PART_BYTES * 2 + 1))
+    [rm] = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    # Every part is removed, whether or not its upload started (the first failure stops the rest).
+    assert sorted(int(p.rsplit("-", 1)[1]) for p in rm[3:] if not p.endswith("-all")) == [0, 1, 2]
+    assert {p for m, p, _ in seen if m == "PUT"} <= set(rm[3:])
+    assert all(re.fullmatch(r"\.pt-part-[0-9a-f]{12}-([0-2]|all)", p) for p in rm[3:])
+
+
+def test_files_write_join_failure_raises_file_write_join_failed():
+    seen, handler = _parts_fake(exit_code=1)
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(platinum.FILE_WRITE_PART_BYTES + 1))
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert join[0] == "sh" and rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_over_the_part_cap_is_refused_before_more_requests():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 1024}))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(1024 * 257))
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_join_failure_removes_the_parts():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+                                if req.url.params.get("path") == "/x" else None, exit_code=1)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/x", b"abcdefghij")
+    with pytest.raises(PlatinumError) as e:
+        run(go())
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_edge_html_413_is_raised_as_before():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, text="<html>413 Payload Too Large</html>"))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", b"hi")
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_resends_in_parts_after_a_413_with_max_bytes():
+    def put(req):
+        if req.url.params.get("path") == "/w/out.txt":
+            return httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+        return None
+    seen, handler = _parts_fake(put)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/w/out.txt", b"abcdefghij", atomic=True)
+    run(go())
+    assert [b for _, b in _part_puts(seen)] == [b"abcd", b"efgh", b"ij"]
+    [join] = _execs(seen)
+    assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/w/out.txt"
+
+
+# ── exec_reply_cut: the command ran, so it is never sent again ─────────────
+# The API answers 500 exec_reply_cut when the command ran and its reply was cut
+# on the way back. Sending the call again runs the command again, so
+# ``command_ran: True`` wins over any other retry signal (_retry.should_retry).
+
+_REPLY_CUT = {
+    "error": "the command ran in the sandbox, but its reply was cut off on the way back",
+    "code": "exec_reply_cut", "retryable": False, "command_ran": True,
+}
+
+
+def test_exec_reply_cut_is_raised_after_one_request():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json=_REPLY_CUT)
+    with pytest.raises(ServerError) as ei:
+        Sandbox(make_client(handler), "sbx_1").sh("echo run >> /tmp/runs")
+    assert len(calls) == 1
+    assert ei.value.code == "exec_reply_cut"
+    assert ei.value.body["command_ran"] is True
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (503, {"code": "exec_reply_cut", "command_ran": True}, {}),
+    (500, _REPLY_CUT, {"should-retry": "true"}),
+    (500, {**_REPLY_CUT, "retryable": True}, {}),
+])
+def test_command_ran_is_not_retried_where_status_or_header_alone_would_be(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError):
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as c:
+            await AsyncSandbox(c, "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    calls.clear()
+    with pytest.raises(PlatinumError):
+        run(go())
+    assert len(calls) == 1
+
+
+_TRANSPORT_LOST = {
+    "error": "exec lost its connection to the sandbox after the command was sent",
+    "code": "exec_transport", "retryable": False, "command_ran": None,
+}
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (500, _TRANSPORT_LOST, {}),
+    (503, {"code": "exec_transport", "command_ran": None}, {}),
+    (500, _TRANSPORT_LOST, {"should-retry": "true"}),
+])
+def test_exec_transport_command_ran_null_is_sent_once(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+    assert ei.value.code == "exec_transport"
+
+
+def test_a_500_on_post_exec_is_never_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json={"error": "internal error", "code": "internal"})
+    with pytest.raises(ServerError):
+        Sandbox(make_client(handler), "sbx_1").exec("true")
+    assert len(calls) == 1
+
+
+def test_command_ran_true_on_an_idempotent_502_is_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(502, json=_REPLY_CUT)
+    with pytest.raises(ServerError):
+        make_client(handler).request("GET", "/v1/sandboxes/sbx_1")
+    assert len(calls) == 1
+
+
+def test_command_ran_false_keeps_its_retry():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"code": "exec_output_budget_exhausted", "retryable": True, "command_ran": False},
+                                  headers={"retry-after": "0"})
+        return httpx.Response(200, json={"result": {"ok": True, "stdout": "once\n", "exit_code": 0}})
+    assert Sandbox(make_client(handler), "sbx_1").exec("true").stdout == "once\n"
+    assert len(calls) == 2

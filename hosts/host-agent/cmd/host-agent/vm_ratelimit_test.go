@@ -296,7 +296,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(rlSnapConfig), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := rewriteSnapConfigForRestore(cfg); err != nil {
+	if err := rewriteSnapConfigForRestore(cfg, vmRateLimitsFromEnv()); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(cfg)
@@ -310,7 +310,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 
 	// Taken WITH limits (the file just written), restored on an unlimited host.
 	setVMRateEnv(t, "", "", "")
-	if err := rewriteSnapConfigForRestore(cfg); err != nil {
+	if err := rewriteSnapConfigForRestore(cfg, vmRateLimitsFromEnv()); err != nil {
 		t.Fatal(err)
 	}
 	b, _ = os.ReadFile(cfg)
@@ -321,7 +321,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 	// Warm-pool clone of a template: the template's own limiter (if any) is
 	// replaced by this host's, alongside the tap/mac/disk/vsock rewrite.
 	setVMRateEnv(t, "", "100", "1000")
-	out, err := patchSnapshotConfig([]byte(rlSnapConfig), "02:42:00:00:00:01", "02:42:00:00:09:09", "pt-tap-9", "/x/clone.ext4", "/x/vsock.sock")
+	out, err := patchSnapshotConfig([]byte(rlSnapConfig), "02:42:00:00:00:01", "02:42:00:00:09:09", "pt-tap-9", "/x/clone.ext4", "/x/vsock.sock", vmRateLimitsFromEnv())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 
 	// Flags off: a clone of a limiter-free template is what it was before.
 	setVMRateEnv(t, "", "", "")
-	out, err = patchSnapshotConfig([]byte(rlSnapConfig), "02:42:00:00:00:01", "02:42:00:00:09:09", "pt-tap-9", "/x/clone.ext4", "/x/vsock.sock")
+	out, err = patchSnapshotConfig([]byte(rlSnapConfig), "02:42:00:00:00:01", "02:42:00:00:09:09", "pt-tap-9", "/x/clone.ext4", "/x/vsock.sock", vmRateLimitsFromEnv())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 // --net or --disk argv that would skip them.
 func TestEveryFreshBootArgvCarriesTheRateLimits(t *testing.T) {
 	body := funcBody(t, srcOf(t, "main.go"), "func startVMAt(")
-	read := strings.Index(body, "rateLimits := vmRateLimitsFromEnv()")
+	read := strings.Index(body, "rateLimits := vmRateLimitsFor(sandboxID)")
 	disks := strings.Index(body, "diskArgs = withDiskRateLimits(diskArgs, rateLimits)")
 	scratch := strings.Index(body, "scratchDiskSpec(sandboxID, blkQueues)")
 	kmod := strings.Index(body, "guestKmodDiskSpec()")
@@ -405,7 +405,7 @@ func TestEveryFreshBootArgvCarriesTheRateLimits(t *testing.T) {
 		}
 	}
 	// Hot-plugged volume disks get the same per-disk opts as a cold boot.
-	if !strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volAddDisk("), "vmRateLimitsFromEnv()") ||
+	if !strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volAddDisk("), "vmRateLimitsFor(sandboxID)") ||
 		!strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volDiskConfig("), "diskRateLimiterJSON()") {
 		t.Error("volAddDisk hot-plugs a volume without the disk rate limit")
 	}

@@ -14,6 +14,21 @@
   write that landed first raises a `ConflictError` (`head_moved`) and nothing changes. It is never merged. An API that does
   not echo `base_id` in its plan answer is refused with `base_id_unsupported` and the plan is cancelled. It needs an
   upload of one plan (10,000 files). The async client takes it too.
+- `client.sandboxes.from_snapshot(snapshot_id, wait_for_running=True)`: a new sandbox from one of your organization's
+  snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
+  snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a
+  snapshot by its id alone, in `platinum` and `platinum.aio`. Needs an API with these routes.
+
+### Fixed
+- `sbx.files.write()` writes a file of any size, in `platinum` and `platinum.aio`. A body over 64 MiB
+  (`FILE_WRITE_PART_BYTES`) failed on the hosted API with an HTML 413 from the edge, which refuses a request over 100 MB,
+  and a body over a control plane's own per-write limit failed with a JSON 413. Such a body now goes up in parts, up to
+  four at a time, to hidden files next to the path, and one exec joins them: in place for a plain write (the file keeps its
+  inode and mode), or into a temp file that is flushed and renamed for `atomic=True`. The parts are removed on failure.
+- `sandbox.resume()` returns once the sandbox is `running` (default wait 30 s, `wait_timeout_ms=` to change it), as
+  `pause()` returns once it is `stopped`, in `platinum` and `platinum.aio`. It used to return as soon as the API accepted
+  the resume, so a command sent right after it got `409 sandbox_not_running`. Restoring an archived sandbox can take
+  longer than 30 s: pass a larger `wait_timeout_ms`.
 
 ## 0.10.0
 

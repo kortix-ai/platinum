@@ -1,4 +1,4 @@
-// A volume's own history retention (volumes.retention, 0239): what the
+// A volume's own history retention (volumes.retention, 0240): what the
 // retention pass (vol/gc.ts computeRetained, retainVolume) keeps of one
 // volume, in place of the default policy (vol/policy.ts historyPolicy).
 //

@@ -1637,7 +1637,7 @@ export const volumes = pgTable('volumes', {
   // The volume's own history retention (vol/retention.ts parseRetention), set
   // at create or by PATCH: {"mode":"never_expire"[,"max_stored_bytes":N]} or
   // {"mode":"window","days":D,"keep_last":K}. NULL: the default policy
-  // (vol/policy.ts historyPolicy), every volume before 0239.
+  // (vol/policy.ts historyPolicy), every volume before 0240.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
@@ -1721,7 +1721,7 @@ export const volumeDirectory = pgTable('volume_directory', {
 // nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
 // and org-usage triggers, and this row is written on every read. retention:
 // the setting (volumes.retention) the visit that wrote the row applied; NULL
-// also for a row written before 0239. A never_expire value means none of the
+// also for a row written before 0240. A never_expire value means none of the
 // volume's commits is expired: a visit then reads no commit (retainVolume).
 export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   volumeId: text('volume_id').primaryKey(),
@@ -2260,7 +2260,7 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // plan named base_id and its commit lands only on that commit, on the head;
   // 'head_moved', it was released because the head was not its base, and
   // every later commit call answers 409 head_moved. NULL: no base_id, and
-  // every intent before 0238.
+  // every intent before 0239.
   baseCheck: text('base_check').$type<'bound' | 'head_moved'>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),
@@ -2422,6 +2422,16 @@ export const snapshots = pgTable('snapshots', {
   // Snapshot storage is settled up to here. NULL = nothing settled yet, so the
   // next settlement starts at created_at.
   billedThrough: timestamp('billed_through', { withTimezone: true }),
+  // A user snapshot that outlives its sandbox (an org's durableSnapshots,
+  // snapshotsDurable.ts): deleting the sandbox keeps its dir on the host and
+  // its storage billed until the snapshot itself is deleted, and new sandboxes
+  // can be created from it (POST /v1/sandboxes/from-snapshot). False for every
+  // row before the column and for every org without the setting.
+  durable: boolean('durable').notNull().default(false),
+  // The host whose disk holds the snapshot (snapshots/<sandbox>/<id>). The
+  // sandbox's own host_id moves when it resumes elsewhere; the snapshot does
+  // not. NULL for rows before the column: their sandbox's host is the guess.
+  hostId: text('host_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   sbxIdx: index('snapshots_sandbox_idx').on(t.sandboxId, t.createdAt),
