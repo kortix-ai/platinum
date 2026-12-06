@@ -14,7 +14,7 @@
 #
 # Environment (all optional; the controller sets none):
 #   CI_RUNNER_CACHE_URL    the cache to use instead of http://<gateway>:7470/
-#   CI_RUNNER_CACHE=0      no cache for this job
+#   CI_RUNNER_CACHE=0      no cache for this job (or on stdin: the host has none)
 #   CI_ARCHIVE_STEER=0     no package archive steering (run-job.archive.sh)
 # The caches beside actions/cache, each off unless turned on (in the
 # environment, or by the controller after the JIT config on stdin), and each
@@ -48,7 +48,7 @@ agent_env=
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     PT_TESTS_URL=*|PT_TESTS_TOKEN=*) agent_env="$agent_env$line"$'\n' ;;
-    CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*)
+    CI_RUNNER_CACHE=*|CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*)
       if [[ "$line" =~ ^([A-Z_]+)=([A-Za-z0-9:/._-]{0,200})$ ]]; then export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"; fi ;;
   esac
 done
@@ -76,7 +76,7 @@ cd "$ROOT/home/runner/actions-runner"
 # Once it answers, CI_CACHE_URL is its URL, for the caches sourced below.
 CI_CACHE_URL=
 ci_runner_cache() {
-  [ "${CI_RUNNER_CACHE:-1}" != 0 ] || return 0
+  [ "${CI_RUNNER_CACHE:-1}" != 0 ] || { echo "run-job: CI_RUNNER_CACHE=0: no runner cache probe; actions/cache goes to GitHub" >&2; return 0; }
   command -v curl >/dev/null 2>&1 || return 0
   local url="${CI_RUNNER_CACHE_URL:-}" gw ok=0
   if [ -z "$url" ]; then

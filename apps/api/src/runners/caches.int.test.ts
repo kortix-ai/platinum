@@ -138,6 +138,28 @@ describe('cacheSwitches: what run-job.sh is sent', () => {
     expect(await cacheSwitches(repoVm())).toEqual({});
   });
 
+  dbTest('CI_RUNNER_CACHE from the VM\'s host: 1 when its guests may reach :7470, 0 when it drops them, nothing when unknown', async () => {
+    const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });
+    sbxIds.push(id);
+    const report = async (gi: unknown) => {
+      await pg!`UPDATE hosts SET metadata = ${pg!.json({ guestInput: gi, guestInputAt: new Date().toISOString() } as any)} WHERE id = ${HOST}`;
+    };
+    await report({ mode: 'enforce', tag: 't', extraTcp: ['5000'] });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({ CI_RUNNER_CACHE: '0' });
+    await report({ mode: 'enforce', tag: 't', extraTcp: ['5000', '7470'] });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({ CI_RUNNER_CACHE: '1' });
+    await report({ mode: 'audit', tag: 't' });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({});
+    // With the other switches, and with no sandbox given or a host not known.
+    await report({ mode: 'enforce', tag: 't' });
+    await caches({ actions: { on: true } });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({ CI_ACTION_CACHE: '1', CI_RUNNER_CACHE: '0' });
+    expect(await cacheSwitches(repoVm())).toEqual({ CI_ACTION_CACHE: '1' });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: 'sbx_not_there' })).toEqual({ CI_ACTION_CACHE: '1' });
+    await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({ CI_ACTION_CACHE: '1' });
+  });
+
   dbTest('git: every repository with no list; the listed ids and owners with one; an organization runner at job start', async () => {
     await caches({ git: { on: true } });
     expect(await cacheSwitches(repoVm())).toEqual({ CI_GIT_MIRROR: '1' });

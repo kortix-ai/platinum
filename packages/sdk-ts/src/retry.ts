@@ -68,6 +68,11 @@ export function shouldRetry(e: unknown, method: string): boolean {
   }
   if (e instanceof PlatinumTimeoutError) return idempotent;
   if (e.status === 0) return false;
+  // The server says the command ran (exec_reply_cut, true) or may have run
+  // (exec_transport, null): sending it again may run it again, whatever else
+  // the answer carries. Only an absent field or false leaves the rules below.
+  const ran = field(e.body, 'command_ran');
+  if (ran === true || ran === null) return false;
   const told = hints.get(e)?.shouldRetry ?? field(e.body, 'retryable');
   if (told === true || told === false) return told;
   if (e.status === 429 || e.status === 503) return true;
