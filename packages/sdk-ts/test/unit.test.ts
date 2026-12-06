@@ -1351,6 +1351,21 @@ test('full browser profiles: create full, save full, upload and download the arc
   await expect(dn.browsers.profiles.downloadArchive('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 
+test('persist and load-profile: create with persist sends it beside profile_id; loadProfile posts the profile id; both wait like a create', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'brw_1', status: 'running', cdp_url: 'wss://x', chromium_restarted: false }));
+  await dn.browsers.create({ profile_id: 'bpf_1', persist: true });
+  const loaded = await dn.browsers.loadProfile('brw_1', 'bpf_2');
+  await dn.browsers.delete('brw_1');
+  await dn.browsers.profiles.releaseLease('bpf_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'POST /v1/browsers/brw_1/load-profile', 'DELETE /v1/browsers/brw_1', 'DELETE /v1/browsers/profiles/bpf_1/lease',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ profile_id: 'bpf_1', persist: true });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ profile_id: 'bpf_2' });
+  expect(loaded.chromium_restarted).toBe(false);
+  await expect(dn.browsers.loadProfile('../x', 'bpf_1')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
 test('browser files: downloads listed, read as bytes and deleted; uploads put in raw, listed and deleted; names checked first', async () => {
   const pdf = new Uint8Array([37, 80, 68, 70, 0, 255]);
   const { dn, calls } = client((req) => (req.method === 'GET' && /\/downloads\/[^/]+$/.test(new URL(req.url).pathname)

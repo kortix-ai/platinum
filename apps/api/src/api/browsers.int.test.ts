@@ -241,6 +241,7 @@ const { flushAudit } = await import('../audit');
 const { GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL, DOH_PROBE_URLS } = await import('../browsers/proxy');
 const { writeDohPolicyCmd } = await import('../browsers/image');
 const { profileExitStateKey } = await import('../browsers/exitSession');
+const { targetOf } = await import('../residentialTargeting');
 const { K, loadConfig, resetConfig, setConfig } = await import('../config');
 
 function appAs(orgId: string, scopes?: string[], role = 'org') {
@@ -352,6 +353,39 @@ dbTest('browsers that read like a person\'s: PT_BROWSER_HUMAN only for an org gr
     expect(await humanOf('human-flag')).toBe('1');
   } finally {
     await setConfig(K.BROWSER_HUMAN_LIKE, false, 'browsers.int.test');
+    await overrides({}); await loadConfig();
+  }
+});
+
+dbTest('browser action speed: PT_BROWSER_ACTION_SPEED only for an org granted it (override, else flags.browser_action_speed), in the sum', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  const speedOf = async (name: string, body: Record<string, unknown> = {}) => {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', { name, ...body });
+    expect(r.status).toBe(201);
+    const env = calls[0].body.envVars;
+    const { PT_BROWSER_SUM: _sum, ...rest } = env;
+    expect(withEnvSum(rest).PT_BROWSER_SUM).toBe(env.PT_BROWSER_SUM);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    return env.PT_BROWSER_ACTION_SPEED;
+  };
+  try {
+    // Default: off.
+    expect(await speedOf('speed-default')).toBeUndefined();
+    // The org's grant, a restricted browser's too (its filter reads the same env through the proxy).
+    await overrides({ [orgA]: { browserActionSpeed: true } }); await loadConfig();
+    expect(await speedOf('speed-granted')).toBe('1');
+    expect(await speedOf('speed-granted-restricted', { cdp_access: 'restricted' })).toBe('1');
+    // The global flag, and an org switched off under it.
+    await setConfig(K.BROWSER_ACTION_SPEED, true, 'browsers.int.test');
+    await overrides({ [orgA]: { browserActionSpeed: false } }); await loadConfig();
+    expect(await speedOf('speed-refused')).toBeUndefined();
+    await overrides({}); await loadConfig();
+    expect(await speedOf('speed-flag')).toBe('1');
+  } finally {
+    await setConfig(K.BROWSER_ACTION_SPEED, false, 'browsers.int.test');
     await overrides({}); await loadConfig();
   }
 });
@@ -2850,10 +2884,10 @@ dbTest('a template still being copied to the region: 409 with its state and Retr
 }, 30_000);
 
 const profileRecord = async (profileId: string, country: string) =>
-  ((await pg`SELECT value->'n' AS n FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.n ?? null) as number | null;
+  ((await pg`SELECT value->'n' AS n FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, targetOf({ country: country.toLowerCase() }))}`)[0]?.n ?? null) as number | null;
 /** The profile's record as { n, u } (u: unplaced refusals in a row on n), or null. */
 const profileState = async (profileId: string, country: string) => {
-  const v = (await pg`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.value;
+  const v = (await pg`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, targetOf({ country: country.toLowerCase() }))}`)[0]?.value;
   return v ? { n: v.n ?? null, u: v.u ?? 0 } : null;
 };
 const UNPLACED_LOOKUP = '{"ok":true,"status":429,"body":null}';

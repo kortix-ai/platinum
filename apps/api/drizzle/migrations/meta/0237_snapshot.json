@@ -1,6 +1,6 @@
 {
-  "id": "59c39d49-bc1e-48e3-ba45-82a4409c66a8",
-  "prevId": "8e73053e-0779-4356-878f-74997821f1b1",
+  "id": "7b09b575-fd6a-4a7d-a2e6-c65ddf9c9c5d",
+  "prevId": "1c41937a-613b-4462-81fb-553788285f10",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -5579,6 +5579,91 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.browser_site_routes": {
+      "name": "browser_site_routes",
+      "schema": "",
+      "columns": {
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "host": {
+          "name": "host",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "egress": {
+          "name": "egress",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "country": {
+          "name": "country",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "signal": {
+          "name": "signal",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ok_count": {
+          "name": "ok_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "browser_site_routes_org_id_bauth_organization_id_fk": {
+          "name": "browser_site_routes_org_id_bauth_organization_id_fk",
+          "tableFrom": "browser_site_routes",
+          "tableTo": "bauth_organization",
+          "columnsFrom": [
+            "org_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "browser_site_routes_org_id_host_pk": {
+          "name": "browser_site_routes_org_id_host_pk",
+          "columns": [
+            "org_id",
+            "host"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.browsers": {
       "name": "browsers",
       "schema": "",
@@ -5749,6 +5834,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "auto": {
+          "name": "auto",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "solve_captchas": {
           "name": "solve_captchas",
           "type": "boolean",
@@ -5813,6 +5904,49 @@
         },
         "sandbox_touched_at": {
           "name": "sandbox_touched_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "profile_id": {
+          "name": "profile_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "persist": {
+          "name": "persist",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "last_persist_at": {
+          "name": "last_persist_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_persist_error": {
+          "name": "last_persist_error",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "persist_claim": {
+          "name": "persist_claim",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "persist_claim_at": {
+          "name": "persist_claim_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pristine_at": {
+          "name": "pristine_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -25362,12 +25496,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "base_check": {
-          "name": "base_check",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -25623,200 +25751,6 @@
         "volume_commit_meta_kind_ck": {
           "name": "volume_commit_meta_kind_ck",
           "value": "\"volume_commit_meta\".\"kind\" in ('image','index','maps','idx')"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.volume_commit_redactions": {
-      "name": "volume_commit_redactions",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "volume_id": {
-          "name": "volume_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'running'"
-        },
-        "dry_run": {
-          "name": "dry_run",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "commits": {
-          "name": "commits",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "reason": {
-          "name": "reason",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "api_key_id": {
-          "name": "api_key_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "command_id": {
-          "name": "command_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "host_id": {
-          "name": "host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "plan": {
-          "name": "plan",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "removed_paths": {
-          "name": "removed_paths",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "pending": {
-          "name": "pending",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "error": {
-          "name": "error",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "finished_at": {
-          "name": "finished_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "volume_commit_redactions_volume_idx": {
-          "name": "volume_commit_redactions_volume_idx",
-          "columns": [
-            {
-              "expression": "volume_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "volume_commit_redactions_one_open_uq": {
-          "name": "volume_commit_redactions_one_open_uq",
-          "columns": [
-            {
-              "expression": "volume_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"volume_commit_redactions\".\"state\" in ('running','cleaning')",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "volume_commit_redactions_cleaning_idx": {
-          "name": "volume_commit_redactions_cleaning_idx",
-          "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"volume_commit_redactions\".\"state\" = 'cleaning'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "volume_commit_redactions_volume_id_volumes_id_fk": {
-          "name": "volume_commit_redactions_volume_id_volumes_id_fk",
-          "tableFrom": "volume_commit_redactions",
-          "tableTo": "volumes",
-          "columnsFrom": [
-            "volume_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "volume_commit_redactions_state_ck": {
-          "name": "volume_commit_redactions_state_ck",
-          "value": "\"volume_commit_redactions\".\"state\" in ('running','cleaning','done','failed')"
         }
       },
       "isRLSEnabled": false
@@ -26084,12 +26018,6 @@
         },
         "purged_at": {
           "name": "purged_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "redacted_at": {
-          "name": "redacted_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -27813,12 +27741,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -29214,12 +29136,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'async'"
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_by": {
           "name": "created_by",

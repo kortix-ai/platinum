@@ -1580,22 +1580,43 @@
     {
       "idx": 235,
       "version": "7",
-      "when": 1796508663164,
-      "tag": "0235_upload_base_check",
+      "when": 1796496538462,
+      "tag": "0235_browser_profile_persist",
       "breakpoints": true
     },
     {
       "idx": 236,
       "version": "7",
-      "when": 1796508763953,
-      "tag": "0236_volume_retention",
+      "when": 1796496538463,
+      "tag": "0236_browser_pristine",
       "breakpoints": true
     },
     {
       "idx": 237,
       "version": "7",
-      "when": 1796508881249,
-      "tag": "0237_volume_commit_redactions",
+      "when": 1796500054620,
+      "tag": "0237_browser_auto_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1796559501896,
+      "tag": "0238_upload_base_check",
+      "breakpoints": true
+    },
+    {
+      "idx": 239,
+      "version": "7",
+      "when": 1796559667470,
+      "tag": "0239_volume_retention",
+      "breakpoints": true
+    },
+    {
+      "idx": 240,
+      "version": "7",
+      "when": 1796559787085,
+      "tag": "0240_volume_commit_redactions",
       "breakpoints": true
     }
   ]

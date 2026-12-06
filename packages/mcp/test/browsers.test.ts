@@ -28,13 +28,34 @@ async function server(routes: Route[], opts: { permissions?: any; confinedSandbo
 }
 
 describe('browser lifecycle tools', () => {
+  it('browser_live_url: a link for a person, limited to origins when asked; the browser\'s CDP URL never in it', async () => {
+    const LINK = 'https://platinum.dev/live#wss://9222-sbx-abc.preview.example/?t=lv1.link-token';
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers/brw_1/live-url', respond: ({ body }) => ({ status: 200, json: {
+        id: 'lvl_1', mode: (body as any).mode ?? 'view', url: LINK, cdp_url: 'wss://9222-sbx-abc.preview.example/?t=lv1.link-token', expires_at: '2099-01-01T00:00:00Z',
+        ...((body as any).allowed_origins ? { allowed_origins: (body as any).allowed_origins, allow_subdomains: !!(body as any).allow_subdomains, origin_rules: ['https://*.linkedin.com'] } : {}),
+      } }) },
+    ]);
+    const r = await call('browser_live_url', { browser_id: 'brw_1', mode: 'drive', allowed_origins: ['https://www.linkedin.com'], allow_subdomains: true });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body).toEqual({ mode: 'drive', allowed_origins: ['https://www.linkedin.com'], allow_subdomains: true });
+    expect(r.structuredContent).toEqual({ browser_id: 'brw_1', link_id: 'lvl_1', mode: 'drive', url: LINK, expires_at: '2099-01-01T00:00:00Z', origin_rules: ['https://*.linkedin.com'] });
+    expect(r.text).toContain('limited to https://*.linkedin.com');
+    expect(r.text).toContain('credential');
+    const plain = await call('browser_live_url', { browser_id: 'brw_1' });
+    expect(m.calls[1].body).toEqual({});
+    expect(plain.structuredContent.origin_rules).toBeNull();
+    expect((await call('browser_live_url', { browser_id: 'brw_1', allowed_origins: [] })).isError).toBe(true);
+    await c.close();
+  });
+
   it('browser_create: no CDP URL in the result, an idempotency key, idle timeout 15 by default, billing said', async () => {
     const { m, c, call } = await server([
       { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
     ]);
     const r = await call('browser_create', { name: 'b' });
     expect(r.isError).toBeFalsy();
-    expect(r.structuredContent).toEqual({ id: 'brw_1', name: 'b', status: 'running', region: 'fr-par', headful: false, idle_timeout_minutes: 15, last_error: null, created_at: '2026-11-18T00:00:00Z', proxy: null });
+    expect(r.structuredContent).toEqual({ id: 'brw_1', name: 'b', status: 'running', region: 'fr-par', headful: false, idle_timeout_minutes: 15, last_error: null, created_at: '2026-11-18T00:00:00Z', profile_id: null, persist: false, proxy: null });
     expect(r.text).toMatch(/bills while running/);
     const post = m.calls[0];
     expect(post.headers['idempotency-key']).toMatch(/^mcp-[0-9a-f-]{36}$/);
@@ -71,6 +92,57 @@ describe('browser lifecycle tools', () => {
     expect(JSON.stringify(r)).not.toContain('PROXY-PASS');
     const bad = await call('browser_create', { proxy: { type: 'managed', country: 'USA' } });
     expect(bad.isError).toBe(true);
+    await c.close();
+  });
+
+  it('browser_create with profile_id and persist passes both through and says where the browser saves; a sealed profile is refused', async () => {
+    const { m, c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/profiles/bpf_1', respond: () => ({ status: 200, json: { id: 'bpf_1', exportable: true } }) },
+      { method: 'GET', path: '/v1/browsers/profiles/bpf_sealed', respond: () => ({ status: 200, json: { id: 'bpf_sealed', exportable: false } }) },
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), profile_id: 'bpf_1', persist: true, cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const r = await call('browser_create', { profile_id: 'bpf_1', persist: true });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls.map((x: any) => `${x.method} ${x.path}`)).toEqual(['GET /v1/browsers/profiles/bpf_1', 'POST /v1/browsers']);
+    expect(m.calls[1].body).toEqual({ idle_timeout_minutes: 15, profile_id: 'bpf_1', persist: true });
+    const sealed = await call('browser_create', { profile_id: 'bpf_sealed' });
+    expect(sealed.isError).toBe(true);
+    expect(sealed.text).toContain('is sealed');
+    expect(m.calls.filter((x: any) => x.method === 'POST').length).toBe(1);
+    expect(r.structuredContent).toMatchObject({ profile_id: 'bpf_1', persist: true });
+    expect((await call('browser_create', { profile_id: '../x' })).isError).toBe(true);
+    await c.close();
+  });
+
+  it('browser_load_profile loads a profile, says when Chromium restarted, refuses a sealed profile, and a refusal reads as the API code', async () => {
+    let full = false;
+    const { m, c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/profiles/bpf_1', respond: () => ({ status: 200, json: { id: 'bpf_1', exportable: true } }) },
+      { method: 'GET', path: '/v1/browsers/profiles/bpf_sealed', respond: () => ({ status: 200, json: { id: 'bpf_sealed', exportable: false } }) },
+      { method: 'POST', path: '/v1/browsers/brw_1/load-profile', respond: () => ({ status: 200, json: full
+        ? { id: 'bpf_1', format: 'full', cookie_count: 0, origins: [], archive: { version: 3 }, chromium_restarted: true }
+        : { id: 'bpf_1', format: 'state', cookie_count: 2, origins: ['https://a.example'], archive: null, chromium_restarted: true } }) },
+      { method: 'POST', path: '/v1/browsers/brw_2/load-profile', respond: () => ({ status: 409, json: { error: 'this browser persists into profile bpf_9 (persist: true); it loads only that profile', code: 'persist_profile_mismatch' } }) },
+    ]);
+    const r = await call('browser_load_profile', { browser_id: 'brw_1', profile_id: 'bpf_1' });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls.map((x: any) => `${x.method} ${x.path}`)).toEqual(['GET /v1/browsers/profiles/bpf_1', 'POST /v1/browsers/brw_1/load-profile']);
+    expect(m.calls[1].body).toEqual({ profile_id: 'bpf_1' });
+    expect(r.structuredContent).toEqual({ browser_id: 'brw_1', profile_id: 'bpf_1', format: 'state', chromium_restarted: true, cookie_count: 2, origins: ['https://a.example'], archive_version: null });
+    expect(r.text).toContain('loaded profile bpf_1 into browser brw_1: 2 cookies, 1 origins');
+    full = true;
+    const f = await call('browser_load_profile', { browser_id: 'brw_1', profile_id: 'bpf_1' });
+    expect(f.structuredContent).toMatchObject({ format: 'full', chromium_restarted: true, archive_version: 3 });
+    expect(f.text).toContain('Chromium restarted');
+    const refused = await call('browser_load_profile', { browser_id: 'brw_2', profile_id: 'bpf_1' });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('persists into profile bpf_9');
+    // A sealed profile is refused before anything is loaded.
+    const before = m.calls.filter((x: any) => x.method === 'POST').length;
+    const sealed = await call('browser_load_profile', { browser_id: 'brw_1', profile_id: 'bpf_sealed' });
+    expect(sealed.isError).toBe(true);
+    expect(sealed.text).toContain('is sealed');
+    expect(m.calls.filter((x: any) => x.method === 'POST').length).toBe(before);
     await c.close();
   });
 

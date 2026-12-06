@@ -162,6 +162,26 @@
 //    0.5: a press and a drag read 0.5, and with no button held Chromium still reads 0, as a mouse
 //    does. A force the client sent, a pen's or a touch's event go on as sent. A browser created with
 //    console_events is relayed as it was before part 4, byte for byte, so its clients' events too.
+// 8. A live link limited to origins (origin-guard.cjs). The control plane opens such a link's
+//    connection with `?pt_origins=<rules>`. Before it reaches Chromium, a session of the guard's
+//    own pauses every document request in the browser, and a top-level one the rules do not allow
+//    is aborted (the tab stays where it was) and the connection is told; the connection's own
+//    navigation to such a URL is answered with an error. It hears its rules first, after the
+//    handshake, and the control plane waits for exactly them; a guard that cannot start refuses
+//    the connection (503), and one that stops closes it. Other connections' navigations leave
+//    tickets, so the agent is not limited; a new tab's is bound to the tab its Target.createTarget
+//    answer names, which the proxy hands the guard. The pause ends with the last limited connection.
+// 9. Action speed, for a browser created with it (flags.browser_action_speed, its org's
+//    browserActionSpeed: image.ts ACTION_SPEED_ENV in the env). A client's Page.captureScreenshot
+//    that asks for PNG (or names no format) and does not name optimizeForSpeed gets it: Chromium
+//    then encodes the PNG with its fast zlib setting. The pixels are the same, the file is larger,
+//    and the capture takes about 40% less time (Dev, 2026-12-05, Chromium alone in the guest: a
+//    Wikipedia viewport 251 -> 150 ms, a full page 1380 -> 857 ms). A client that names either keeps
+//    what it asked for. Nothing a page can see changes. A console_events browser's own captures
+//    are left as asked (it is relayed byte for byte, part 4). A restricted browser's filter passes
+//    a data-only answer (a screenshot's: one base64 string) on without parsing it
+//    (cdp-filter.cjs answerPassesAsIs); every other message is read as before. A live image's
+//    proxy runs with the builder's env, so it reads the create's setting at the release (liveOpts).
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -543,13 +563,16 @@ function unpause() {
   injector.call('Fetch.disable');
 }
 
-/** A window a saved login's page opens: a page with an opener, in a browser context the login
- *  component named private (cdp-filter.cjs header). Only a restricted browser has such contexts
- *  (the component runs only beside the filter), so the filter says which are. */
+/** A window a saved login's page opens: a page with an opener, in a private context. */
 function loginWindow({ type, openerId, browserContextId }) {
-  if (type !== 'page' || !openerId) return false;
+  return type === 'page' && !!openerId && privateContext(browserContextId);
+}
+/** A browser context the login component named private (cdp-filter.cjs header). Only a restricted
+ *  browser has such contexts (the component runs only beside the filter), so the filter says which
+ *  are: for the injector (loginWindow) and the origin guard (origin-guard.cjs), which leave them alone. */
+function privateContext(id) {
   const f = cdpFilter();
-  return !!(f && f.privateContext && f.privateContext(browserContextId));
+  return !!(f && f.privateContext && f.privateContext(id));
 }
 
 function startInjector() {
@@ -953,6 +976,17 @@ const FIRST_ID = 2e9, LAST_ID = 2 ** 31 - 1;
  *  MAX_CLIENT_MESSAGE); from Chromium, what the edge relays to a client (128 MiB), so a message the
  *  edge would refuse is not held in full first. PT_PROXY_MAX_MESSAGE_DOWN: tests set it lower. */
 const MAX_MESSAGE = 256 * 1024 * 1024;
+/** Part 9, read at each client: the create's env (a guest restored from the template's image exports
+ *  it before this starts: image.ts CAPTURE_HOLD), or for a live image, whose proxy runs with the
+ *  builder's env, the create's options the supervisor wrote at the release (liveOpts). */
+const actionSpeed = () => process.env.PT_BROWSER_ACTION_SPEED === '1' || (LIVE && liveOpts().PT_BROWSER_ACTION_SPEED === '1');
+/** Part 9: a PNG capture that names no optimizeForSpeed gets it; null when nothing is to change. */
+function fastShot(m) {
+  if (!m || m.method !== 'Page.captureScreenshot') return null;
+  const q = m.params && typeof m.params === 'object' ? m.params : {};
+  if (q.optimizeForSpeed !== undefined || (q.format !== undefined && q.format !== 'png')) return null;
+  return { ...m, params: { ...q, optimizeForSpeed: true } };
+}
 const MAX_MESSAGE_DOWN = Number(process.env.PT_PROXY_MAX_MESSAGE_DOWN) || 128 * 1024 * 1024;
 const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
 /** The force a mouse button press carries (part 6): what Chromium gives a mouse that reports none. */
@@ -1064,7 +1098,8 @@ const NEEDS_FRONT = /"method"\s*:\s*"(Input\.(dispatch(Mouse|Key|Touch|Drag)Even
 /** Relays one client connection (c, the client's side; u, Chromium's socket with the upgrade
  *  request written) and answers the client's Runtime.enable on pages, frames and workers itself
  *  (part 4). Chromium's handshake answer goes on as it is; any error closes both. */
-function hide(c, u, first) {
+function hide(c, u, first, guarded) {
+  const speed = actionSpeed();
   const sessions = new Map(), mine = new Map(), worlds = new Map();
   let next = FIRST_ID, gen = 0;
   const close = (e) => { if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG); c.destroy(); u.destroy(); };
@@ -1085,6 +1120,10 @@ function hide(c, u, first) {
   // document requests; `creating`, by the command's id, ends that pause once the page is prepared.
   let gates = 0, gated = [];
   const creating = new Map();
+  // The origin guard's interest in a client command's answer, by its id (part 8: the tab an agent's
+  // Target.createTarget made, which that command's ticket is then bound to).
+  const answers = new Map();
+  const awaitAnswer = (id, sessionId, f) => answers.set(id, { sessionId, f });
   const up = (...bufs) => (gates ? void gated.push(bufs) : write(u, c, ...bufs));
   const gate = (p) => {
     gates++;
@@ -1183,6 +1222,7 @@ function hide(c, u, first) {
   const fromClient = frames(true, (p, raw, op) => {
     if (!p) return up(raw);
     const text = p.toString();
+    if (originGuard && originGuard.command(text, guarded, sessions, toClient, awaitAnswer)) return;
     if (AGENT_COMPAT) {
       front(text);
       if (text.includes('"DOM.setFileInputFiles"')) {
@@ -1197,7 +1237,7 @@ function hide(c, u, first) {
     }
     let m = null;
     if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument)|Target\.createTarget)"/.test(text)
-      || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"'))) {
+      || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"')) || (speed && text.includes('"Page.captureScreenshot"'))) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
     }
     // A mouse's pressure (part 6): a press with no force of the client's own goes on with a mouse's.
@@ -1205,6 +1245,8 @@ function hide(c, u, first) {
       m.params.force = MOUSE_FORCE;
       p = Buffer.from(JSON.stringify(m));
     }
+    const shot = speed && fastShot(m);
+    if (shot) { const b = Buffer.from(JSON.stringify(shot)); return up(frameHead(op, b.length, true), b); }
     const s = m && sessions.get(m.sessionId), q = (m && m.params) || {};
     if (m && m.method === 'Target.createTarget' && typeof q.url === 'string' && !/^(about:blank)?$/.test(q.url)) {
       const h = holdDocuments();
@@ -1249,8 +1291,10 @@ function hide(c, u, first) {
     if (!p) return write(c, u, raw);
     const h = /^\{"(?:id":(\d+)|method":"(Target\.attachedToTarget|Target\.detachedFromTarget|Page\.frameNavigated|Page\.frameDetached)")/.exec(p.toString('latin1', 0, 64));
     const id = h && Number(h[1]);
-    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id) && !creating.has(id))) return pass();
+    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id) && !creating.has(id) && !answers.has(id))) return pass();
     const m = JSON.parse(p.toString()), q = m.params || {}, s = sessions.get(m.sessionId);
+    const said = h[1] && answers.get(id);
+    if (said && said.sessionId === m.sessionId) { answers.delete(id); said.f(m.result || null); }
     const made = h[1] && creating.get(id);
     if (made && made.sessionId === m.sessionId) {
       creating.delete(id);
@@ -1300,6 +1344,8 @@ function hide(c, u, first) {
         answer = null;
         // A refusal (no WebSocket) goes on as it came.
         if (!ok) { u.removeAllListeners('data'); u.on('data', (x) => write(c, u, x)); return write(c, u, rest); }
+        // A limited live link's connection hears its rules before anything of Chromium's (part 8).
+        if (guarded) guarded.attach(toClient);
         d = rest;
       }
       if (d.length) fromChromium(d);
@@ -1326,6 +1372,14 @@ function cdpFilter() {
 }
 
 const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+
+// A live link limited to origins (part 8, origin-guard.cjs), beside this file as stealth.cjs is. A
+// proxy without it serves every other connection and refuses a limited one (503).
+let guardJs = null, originGuard = null;
+try {
+  guardJs = require(path.join(path.dirname(process.argv[1]), 'origin-guard.cjs'));
+  originGuard = guardJs.createGuard({ browserPath, port: CHROMIUM_PORT, log, privateContext });
+} catch (e) { log('origin guard: not loaded, limited live links are refused:', e.message); }
 /** Clients connected now (part 6: the downloads behavior is set again only once none is left). */
 let clients = 0;
 /** A refusal that names why: the code as a header and as the body. */
@@ -1336,6 +1390,10 @@ srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
   if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
+  // A limited live link's rules (part 8): none asked, or a list that is not one is refused.
+  if (!guardJs && /pt_origins/i.test(q.url || '')) return refuse(c, '503 Service Unavailable');
+  const rules = guardJs ? guardJs.rulesOf(q.url || '/') : undefined;
+  if (rules === null) return refuse(c, '400 Bad Request');
   for (const end = Date.now() + EXIT_HOLD_WAIT_MS; fs.existsSync(EXIT_HOLD_FILE) && !exitRefused() && Date.now() < end && !c.destroyed;) await sleep(EXIT_HOLD_POLL_MS);
   const refused = exitRefused();
   if (refused) return refuseWith(c, '502 Bad Gateway', refused);
@@ -1365,10 +1423,19 @@ srv.on('upgrade', async (q, c, head) => {
   // browser's yet.
   const f = builderWatch ? null : cdpFilter(), events = builderWatch ? false : consoleEvents();
   if (f === false) return refuse(c, '503 Service Unavailable');
+  // Its pause is on before the connection reaches Chromium; a guard that cannot start refuses it.
+  let guarded;
+  if (rules) {
+    const held = await originGuard.open(rules, { kill: () => c.destroy() });
+    if (!held) return refuse(c, '503 Service Unavailable');
+    if (c.destroyed) return held.close();
+    c.on('close', held.close);
+    guarded = { rules, attach: held.attach };
+  }
   let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:' + CHROMIUM_PORT + '\r\n';
   for (let i = 0; i < q.rawHeaders.length; i += 2) {
     const h = q.rawHeaders[i].toLowerCase();
-    if (keep.has(h) && !(h === 'sec-websocket-extensions' && (f || !events))) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
+    if (keep.has(h) && !(h === 'sec-websocket-extensions' && (f || !events || guarded))) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
   }
   const u = net.connect(CHROMIUM_PORT, '127.0.0.1');
   let gone = 0;
@@ -1383,15 +1450,15 @@ srv.on('upgrade', async (q, c, head) => {
   u.on('connect', () => {
     u.setNoDelay(true); c.setNoDelay(true);
     u.write(req + '\r\n');
-    if (events) {
-      if (f) return f.relay(c, u, head, log);
+    if (events && !guarded) {
+      if (f) return f.relay(c, u, head, log, { fastAnswers: actionSpeed() });
       if (head && head.length) u.write(head);
       return void (u.pipe(c), c.pipe(u));
     }
-    if (!f) return hide(c, u, head);
+    if (!f) return hide(c, u, head, guarded);
     const [a, b] = require('stream').duplexPair();
-    f.relay(c, a, head, log);
-    hide(b, u);
+    f.relay(c, a, head, log, { fastAnswers: actionSpeed() });
+    hide(b, u, undefined, guarded);
   });
 });
 srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0');

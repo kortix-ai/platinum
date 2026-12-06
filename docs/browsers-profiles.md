@@ -74,6 +74,70 @@ The state is loaded once, at start. Later changes that sites make stay in that b
 
 Every browser started from one profile presents the same [fingerprint](browsers-identity.md), so sites see the same machine each time.
 
+### Keep a profile up to date
+
+Pass `persist: true` with `profile_id`. Every stop the API makes saves the browser into the profile first, in the profile's format, then stops it: `pause`, `delete`, the idle timeout, and `max_duration_minutes`. The next browser started from the profile picks up where this one stopped.
+
+```ts
+const browser = await client.browsers.create({ profile_id: profile.id, persist: true });
+```
+```python
+browser = client.browsers.create(profile_id=profile["id"], persist=True)
+```
+```bash
+pt browser create --browser-profile bpf_01... --persist
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'", "persist": true}'
+```
+
+`persist` without `profile_id` fails with `400`. The browser holds the profile until it is deleted, paused or not, the same hold as [`exclusive: true`](#run-one-profile-per-user-account) but without its grant. Any other create from the profile, a `load-profile` of it into another browser, or a `save-profile` into it from another browser fails with `409 profile_in_use`, and the body's `browser_id` names the holder. Reads of the profile show the holder in `exclusive_browser_id`. Uploads and rollbacks still work; the holder's next stop replaces them. Deleting the holder saves it first, then lets the profile go, so the next browser starts from that save.
+
+A persist browser presents the machine the profile is [pinned to](#keep-a-profile-on-one-machine), read after it takes the profile, and its first save pins an unpinned profile.
+
+To take a profile back from its holder, for example one lost with its region, release it. The holder keeps running and saves nothing more into the profile.
+
+```bash
+curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/lease" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The SDKs call it `profiles.releaseLease` and `profiles.release_lease`, and the CLI `pt browser profile release`.
+
+A browser saves once per stop. A second `pause` or `delete` while a save runs waits for it, then stops the browser without saving again; if it is still running after 45 s, the stop goes on and `last_persist_error` says `save_in_progress`. A `pause` or `delete` gives the save 45 s, and the idle timeout and `max_duration_minutes` give it 240 s.
+
+The stop always happens. A save that fails or runs out of time leaves the profile as it was. Reads show why in `last_persist_error` (`code`, `message`, `at`), and `last_persist_at` is the last save that succeeded. A crash, a lost host, or a stop the browsers API did not make (through the sandbox API, or at a spending limit) saves nothing: the profile keeps its last good save.
+
+A save adds to the stop. On Dev, through the managed proxy, it added about 1.7 s for a state of 32 cookies across 5 sites, and about 0.7 s to copy and move a 290 KB full profile before it is stored. Saving a full profile restarts Chromium, so a `persist` browser with a full profile comes back from a pause without its open tabs.
+
+With a [sealed profile](#seal-a-profile), a persist browser can carry only [extensions](browsers-extensions.md) a sealed browser allows. A create that names others fails with `400 extension_not_allowed`, also when the profile is sealed between the check and the lease. A browser that already carries one is refused at the stop's save, and its `last_persist_error` says `extension_not_allowed`.
+
+### Load a profile into a running browser
+
+`load-profile` is the mirror of `save-profile`: it replaces everything a running browser stores with the profile's content.
+
+```ts
+const loaded = await client.browsers.loadProfile(browser.id, profile.id);
+console.log(loaded.cookie_count, loaded.chromium_restarted);
+```
+```python
+loaded = client.browsers.load_profile(browser["id"], profile["id"])
+```
+```bash
+pt browser load-profile brw_01... bpf_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/load-profile" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
+```
+
+- A full profile replaces the browser's whole profile directory.
+- A state profile goes into an empty profile directory, as a create loads it. A profile with nothing saved leaves the browser empty.
+
+Either way Chromium restarts. Open tabs close, CDP connections drop, and the response says `chromium_restarted: true`; reconnect with the same CDP URL. Nothing of what the browser held is left: no tab can write its old cookies back, and its IndexedDB, caches and service workers are gone.
+
+The browser keeps its fingerprint and proxy exit, and `profile_id` still names the profile it was created from. A `persist` browser loads only its own profile (`409 persist_profile_mismatch`) and keeps saving into it. A sealed profile marks the browser: from then on it saves only into sealed profiles. A sealed profile loads only into a browser whose sandbox the sandbox API never reached: after an exec, a file call, a terminal or an exposure, it fails with `409 profile_sealed`, because what those left behind could read the profile. Create a browser from the sealed profile instead. A browser created before this check existed is refused the same way. A sealed profile also loads only into a browser whose [extensions](browsers-extensions.md) a sealed browser allows (`409 extension_not_allowed`). The response is the profile, as `save-profile` returns it.
+
 ## Keep a profile on one machine
 
 Sites tie a login to the device it was made on, so a saved profile is pinned to one machine.
@@ -307,7 +371,7 @@ A platform that signs in to sites for its users can keep each user's account as 
 1. **Create the account's profile.** `create` with `external_id` and `exportable: false`.
 2. **Let the person sign in.** Create a browser from the profile with `cdp_access: "restricted"` and the [managed proxy](browsers-identity.md#use-the-managed-residential-proxy). Mint a `drive` [live link](browsers-manage.md#share-a-live-view) and embed its page. Open the site's sign-in page with `Page.navigate` or `Target.createTarget` on the link's `cdp_url`. When the person is done, `save-profile`, then delete the browser.
 3. **Run an agent as the account.** Create a browser from the profile, with the same proxy `country`. Hand the agent its CDP URL. Save the profile before you delete the browser.
-4. **Keep one browser per account.** Create each browser from the profile with `exclusive: true`. Until that browser is deleted, paused or not, any other create from the profile answers 409 `profile_in_use` with the holder's `browser_id`. The profile shows the holder as `exclusive_browser_id`.
+4. **Keep one browser per account.** Create each browser from the profile with `exclusive: true`. Until that browser is deleted, paused or not, any other create from the profile answers 409 `profile_in_use` with the holder's `browser_id`. The profile shows the holder as `exclusive_browser_id`. A [`persist`](#keep-a-profile-up-to-date) browser holds its profile the same way.
 5. **Bill the account.** Tag each browser with the account id in `metadata`. After the delete, poll `GET /v1/browsers/{id}` until `usage.final` is `true`, then bill its `running_seconds` and `residential_bytes`. Or read the charges themselves from `GET /v1/billing/events?include=browser`: each charge of a browser's sandbox carries `browser` with its `id`, `metadata` and `profile_id`.
 6. **Show what the account used.** `GET /v1/browsers/profiles/{id}/usage` adds up the bytes of every browser started from the profile, deleted ones included (see below).
 
@@ -442,7 +506,7 @@ A saved login and a [profile](#save-a-login-to-a-profile) work together. Call `l
 - **Restricted CDP only.** A browser with logins is created with `cdp_access: "restricted"`. With `cdp_access: "full"`, a client can attach to any tab, read a filled field or the request that sends it, and read the cookie jar.
 - **Exact origins.** The browser types only on a secure https page on one of the login's origins. It types only in the top frame, or in a frame of that same origin. A lookalike host, a subdomain, an `http://` page, a redirect to another site and a cross-origin iframe get nothing.
 - **Every response checked.** Every response in the login's tab, of every frame, script and worker, must come over a secure https connection. This is checked again before each value and each submit. One that does not stops the login before anything more is typed. CDP clients cannot turn certificate checks off.
-- **Nothing sent elsewhere.** The login's tab refuses requests other than `GET` and `HEAD` to origins the login does not name, and any request to them whose URL, headers or body carries a typed value as typed or URL-encoded. This covers the requests the browser's request interception sees. It does not cover WebSocket connections, values in another encoding such as base64, or DNS lookups. A form gets nothing when its submit would go to another origin or another window, including through a hidden button or one outside the form. A window the page opens is closed before its first request. Name every origin your login form posts to.
+- **Nothing sent elsewhere.** The login's tab refuses requests other than `GET` and `HEAD` to origins the login does not name, and any request to them whose URL, headers or body carries a typed value as typed or URL-encoded. This covers the requests the browser's request interception sees. It does not cover WebSocket connections, values in another encoding such as base64, or DNS lookups. A form gets nothing when its submit would go to another origin or another window, including through a hidden button or one outside the form. A window the page opens is closed before its first request, and a shared worker it starts is closed before it runs. Name every origin your login form posts to.
 - **Each value once, in order.** The username, then the password, then a code right after the password. A code field must say it is one, and a zip, postal, promo or coupon code field never gets one.
 - **A clean start.** The login's context starts with no cookies, so nothing an agent set in the browser can steer where the login lands.
 - **The TOTP secret never enters the browser.** Platinum computes the codes for the minutes around the login and sends only those.
@@ -478,15 +542,17 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `forbidden` | 403 | Downloading the state needs `browsers:write`. |
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state, or read it through the sandbox of a browser that holds it. |
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
-| `browser_not_running` | 409 | `save-profile` needs a `running` browser. |
+| `browser_not_running` | 409 | `save-profile` and `load-profile` need a `running` browser. |
 | `browser_accounts_not_enabled` | 403 | `external_id`, `exclusive`, `include=browser` or a profile's `usage` is not enabled for your organization. |
 | `profile_save_refused` | 409 | A [guarded save](#guard-a-save) found too few cookies for `require_origins` or `min_cookies`. The profile is unchanged. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. With `external_id` enabled, `profile_id` names it. |
 | `external_id_taken` | 409 | Another profile has that `external_id`. `profile_id` names it. |
-| `profile_in_use` | 409 | Another browser holds the profile (`exclusive: true`). `browser_id` names it. |
+| `profile_in_use` | 409 | Another browser holds the profile (`persist: true` or `exclusive: true`). `browser_id` names it. No other browser starts from, loads or saves into the profile until that browser is deleted, or the profile is released. |
+| `persist_profile_mismatch` | 409 | A `persist` browser loads only its own profile. |
+| `extension_not_allowed` | 409 | The browser carries an extension a sealed browser does not allow, so it cannot save into or load a sealed profile. A create fails with 400 instead. |
 | `profile_format_mismatch` | 409 | The call needs the other format. A state profile has no archive, and a full profile has no state. |
 | `profile_chromium_newer` | 409 | A newer Chromium wrote the full profile than the browser runs. It never loads into an older one. |
-| `profile_sealed` | 409 | A sealed profile cannot be made exportable again, and a browser that holds a sealed profile's state cannot save into an exportable one. |
+| `profile_sealed` | 409 | A sealed profile cannot be made exportable again, a browser that holds a sealed profile's state cannot save into an exportable one, and `load-profile` refuses a sealed profile for a browser the sandbox API already reached. |
 | `payload_too_large` | 413 | The state is over 4 MiB, or a full profile's archive is over its limit. |
 | `profile_archive_busy` | 429 | Your organization already runs 2 archive uploads or full saves on this API node. Retry after `Retry-After` seconds. |
 | `browser_profile_load_failed` | 500 | The state could not be loaded into the new browser. No browser is left behind. |

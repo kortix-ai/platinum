@@ -64,6 +64,11 @@ def every_ready(ctx):
                 bad.append(f"{t['name']}: exec {out!r}")
             ctx.delete(sid)
         except Fail as e:
+            # A template only Platinum Browsers may create from (a live browser image, browsers/
+            # liveImage.ts): the sandbox create's 403 template_reserved is the design, not a boot failure.
+            if "template_reserved" in str(e):
+                ctx.note(f"{t['name']} is reserved for Platinum Browsers (403 template_reserved): skipped")
+                continue
             bad.append(f"{t['name']}: {e}")
     if bad:
         raise Fail("; ".join(bad)[:600])

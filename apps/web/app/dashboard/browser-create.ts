@@ -50,6 +50,33 @@ export const PROXY_COUNTRIES = [
 
 /** apps/api/src/browsers/startUrl.ts START_URL_MAX_LENGTH: the longest start_url a create takes. */
 export const START_URL_MAX = 4096;
+/** apps/api/src/residentialTargeting.ts US, CA and AU: the states a managed proxy's `state` is
+ *  checked against in full, as [ISO 3166-2 code, English name], in the API's order. Other
+ *  countries' states are checked by format only, so the panel offers states for these three. */
+export const PROXY_STATES: Readonly<Record<string, ReadonlyArray<readonly [string, string]>>> = {
+  US: [
+    ['US-AL', 'Alabama'], ['US-AK', 'Alaska'], ['US-AZ', 'Arizona'], ['US-AR', 'Arkansas'], ['US-CA', 'California'],
+    ['US-CO', 'Colorado'], ['US-CT', 'Connecticut'], ['US-DE', 'Delaware'], ['US-DC', 'District of Columbia'],
+    ['US-FL', 'Florida'], ['US-GA', 'Georgia'], ['US-HI', 'Hawaii'], ['US-ID', 'Idaho'], ['US-IL', 'Illinois'],
+    ['US-IN', 'Indiana'], ['US-IA', 'Iowa'], ['US-KS', 'Kansas'], ['US-KY', 'Kentucky'], ['US-LA', 'Louisiana'],
+    ['US-ME', 'Maine'], ['US-MD', 'Maryland'], ['US-MA', 'Massachusetts'], ['US-MI', 'Michigan'], ['US-MN', 'Minnesota'],
+    ['US-MS', 'Mississippi'], ['US-MO', 'Missouri'], ['US-MT', 'Montana'], ['US-NE', 'Nebraska'], ['US-NV', 'Nevada'],
+    ['US-NH', 'New Hampshire'], ['US-NJ', 'New Jersey'], ['US-NM', 'New Mexico'], ['US-NY', 'New York'],
+    ['US-NC', 'North Carolina'], ['US-ND', 'North Dakota'], ['US-OH', 'Ohio'], ['US-OK', 'Oklahoma'], ['US-OR', 'Oregon'],
+    ['US-PA', 'Pennsylvania'], ['US-RI', 'Rhode Island'], ['US-SC', 'South Carolina'], ['US-SD', 'South Dakota'],
+    ['US-TN', 'Tennessee'], ['US-TX', 'Texas'], ['US-UT', 'Utah'], ['US-VT', 'Vermont'], ['US-VA', 'Virginia'],
+    ['US-WA', 'Washington'], ['US-WV', 'West Virginia'], ['US-WI', 'Wisconsin'], ['US-WY', 'Wyoming'],
+  ],
+  CA: [
+    ['CA-AB', 'Alberta'], ['CA-BC', 'British Columbia'], ['CA-MB', 'Manitoba'], ['CA-NB', 'New Brunswick'],
+    ['CA-NL', 'Newfoundland and Labrador'], ['CA-NS', 'Nova Scotia'], ['CA-NT', 'Northwest Territories'], ['CA-NU', 'Nunavut'],
+    ['CA-ON', 'Ontario'], ['CA-PE', 'Prince Edward Island'], ['CA-QC', 'Quebec'], ['CA-SK', 'Saskatchewan'], ['CA-YT', 'Yukon'],
+  ],
+  AU: [
+    ['AU-ACT', 'Australian Capital Territory'], ['AU-NSW', 'New South Wales'], ['AU-NT', 'Northern Territory'],
+    ['AU-QLD', 'Queensland'], ['AU-SA', 'South Australia'], ['AU-TAS', 'Tasmania'], ['AU-VIC', 'Victoria'], ['AU-WA', 'Western Australia'],
+  ],
+};
 /** apps/api/src/browsers/fingerprint.ts VIEWPORT_LIMITS: the CSS-pixel viewport a headless browser
  *  may be given. A headful browser's window fills its display, so it takes none. */
 export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;
@@ -82,7 +109,7 @@ const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
-  'record', 'viewport', 'extensions', 'credentials', 'exclusive', 'start_url', 'captcha',
+  'record', 'viewport', 'extensions', 'credentials', 'exclusive', 'start_url', 'captcha', 'persist', 'mode',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 /**
@@ -90,13 +117,17 @@ export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]
  * field that is in neither the panel nor this list.
  *  - exclusive: browser profile accounts (#4104), behind a per-org grant for platforms that run one
  *    profile per user account; any other org's create with it answers 403.
+ *  - mode: auto mode (#4119), behind a per-org grant (403 auto_mode_not_enabled for any other org)
+ *    and refused with a profile; an API client's choice to hand the browser its own network.
  */
-export const API_ONLY_CREATE_FIELDS = ['exclusive'] as const;
+export const API_ONLY_CREATE_FIELDS = ['exclusive', 'mode'] as const;
 
 export type Display = 'headless' | 'headful';
 export type Network = 'direct' | 'managed' | 'custom';
 export type Identity = 'auto' | 'custom' | 'off';
 export type Idle = 'never' | (typeof IDLE_PRESETS)[number] | 'custom';
+/** The managed proxy's exit pool (proxy.ts Managed network). */
+export type ExitPool = 'residential' | 'mobile';
 export type Timeout = (typeof TIMEOUT_PRESETS)[number] | 'custom';
 export type OnExpire = 'pause' | 'delete';
 /** One owner tag as typed: a row with both sides blank is no tag. */
@@ -118,6 +149,15 @@ export type CreateForm = {
   network: Network;
   /** The managed proxy's exit country, one of PROXY_COUNTRIES; '' lets the provider choose. */
   managedCountry: string;
+  /** The exit's state, an ISO 3166-2 code of PROXY_STATES[managedCountry]; '' for any. */
+  managedState: string;
+  /** The exit's city, as commonly spelled in English; '' for any. */
+  managedCity: string;
+  /** The exit network's autonomous system number, 7922 or AS7922; '' for any. */
+  managedAsn: string;
+  managedNetwork: ExitPool;
+  /** Refuse an exit a lookup places outside the state or city (strict_target). */
+  managedStrict: boolean;
   /** Your own proxy: scheme://host:port. */
   proxyServer: string;
   proxyUsername: string;
@@ -169,6 +209,11 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   viewportHeight: '',
   network: 'direct',
   managedCountry: '',
+  managedState: '',
+  managedCity: '',
+  managedAsn: '',
+  managedNetwork: 'residential',
+  managedStrict: false,
   proxyServer: '',
   proxyUsername: '',
   proxyPassword: '',
@@ -197,7 +242,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
 
 export type FingerprintBody = false | { country?: string; timezone?: string; locale?: string; platform?: Platform };
 export type ProxyBody =
-  | { type: 'managed'; country?: string }
+  | { type: 'managed'; country?: string; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true }
   | { type: 'custom'; server: string; username?: string; password?: string; country?: string };
 
 /** The POST /v1/browsers body (apps/api/src/api/browsers.ts CreateBody). */
@@ -233,6 +278,9 @@ export type BuildResult =
 
 // proxy.ts Country: any ISO 3166-1 alpha-2 code.
 const COUNTRY = /^[A-Za-z]{2}$/;
+// residentialTargeting.ts normalizeCity's charset (one script is the API's to check), and its ASN range.
+const CITY = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} '.-]*$/u;
+const ASN_MAX = 4_294_967_295;
 // The panel asks for scheme://host:port only: credentials go in their own fields, so they never sit
 // in a plain text box. The API also takes socks5h://, socks://, a bare host and a default port.
 const SERVER = /^(https?|socks5):\/\/(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):(\d{1,5})\/?$/;
@@ -263,9 +311,14 @@ export function timeoutMinutes(form: Partial<Pick<CreateForm, 'timeout' | 'timeo
   return /^\d+$/.test(raw) && n >= 1 && n <= MAX_DURATION_MAX ? n : null;
 }
 
-/** The form as a POST /v1/browsers body, or the first thing the API would refuse. */
-export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
+/**
+ * The form as a POST /v1/browsers body, or the first thing the API would refuse. opts.targeting:
+ * the org may target a managed exit beyond its country (me.features.residentialTargetingEnabled);
+ * without it the state, city, ASN, pool and strict fields are not sent, as the panel does not show them.
+ */
+export function buildCreateBody(form: Partial<CreateForm>, opts: { targeting?: boolean } = {}): BuildResult {
   const f: CreateForm = { ...DEFAULT_FORM, ...form };
+  if (!opts.targeting) Object.assign(f, { managedState: '', managedCity: '', managedAsn: '', managedNetwork: 'residential', managedStrict: false });
   const body: CreateBody = {};
 
   const name = f.name.trim();
@@ -309,7 +362,27 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
     if (country && !(PROXY_COUNTRIES as readonly string[]).includes(country.toUpperCase())) {
       return fail('managedCountry', `Exit country: ${country.toUpperCase()} is not one of the ${PROXY_COUNTRIES.length} countries the API accepts.`);
     }
-    body.proxy = { type: 'managed', ...(country ? { country: country.toUpperCase() } : {}) };
+    const cc = country.toUpperCase();
+    // Beyond the country (residentialTargeting.ts): a state of the country, a city, an ASN, the mobile pool.
+    const state = f.managedState.trim().toUpperCase();
+    if (state && !cc) return fail('managedState', 'State: pick the exit country first.');
+    if (state && !(PROXY_STATES[cc] ?? []).some(([code]) => code === state)) {
+      return fail('managedState', `State: ${state} is not a state of ${cc} the panel offers.`);
+    }
+    const city = f.managedCity.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    if (city && !cc) return fail('managedCity', 'City: pick the exit country first.');
+    if (city && (city.length > 64 || !CITY.test(city))) return fail('managedCity', 'City: its name in letters, spaces and \' - . only, at most 64 characters, such as New York.');
+    const asnRaw = f.managedAsn.trim().replace(/^AS/i, '');
+    const asn = Number(asnRaw);
+    if (asnRaw && (!/^\d{1,10}$/.test(asnRaw) || asn < 1 || asn > ASN_MAX)) return fail('managedAsn', 'ASN: an autonomous system number, such as 7922 or AS7922.');
+    if (f.managedNetwork !== 'residential' && f.managedNetwork !== 'mobile') return fail('managedNetwork', 'Exit pool: residential or mobile.');
+    if (f.managedStrict && !state && !city) return fail('managedStrict', 'Strict: needs a state or a city to hold the exit to.');
+    body.proxy = {
+      type: 'managed', ...(country ? { country: cc } : {}),
+      ...(state ? { state } : {}), ...(city ? { city } : {}), ...(asnRaw ? { asn } : {}),
+      ...(f.managedNetwork === 'mobile' ? { network: 'mobile' as const } : {}),
+      ...(f.managedStrict ? { strict_target: true as const } : {}),
+    };
   } else if (f.network === 'custom') {
     const server = f.proxyServer.trim();
     if (!server) return fail('proxyServer', 'Proxy server: enter scheme://host:port, such as socks5://proxy.example.com:1080.');

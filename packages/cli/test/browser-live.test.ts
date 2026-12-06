@@ -67,6 +67,15 @@ test('revoke-live-url and the handoff: start, status, complete', async () => {
   expect((await pt(['browser', 'handoff', 'start', BRW, '--block', 'some'])).err).toContain('--block must be input or all');
 });
 
+test('live-url limited to origins sends allowed_origins and allow_subdomains', async () => {
+  seen.length = 0;
+  const r = await pt(['browser', 'live-url', BRW, '--mode', 'drive', '--allowed-origins', 'https://www.linkedin.com, https://accounts.google.com', '--allow-subdomains']);
+  expect(r.code).toBe(0);
+  expect(seen).toEqual([
+    ['POST', `/v1/browsers/${BRW}/live-url`, { mode: 'drive', allowed_origins: ['https://www.linkedin.com', 'https://accounts.google.com'], allow_subdomains: true }],
+  ]);
+});
+
 test('live-url --screen prints a headful browser\'s display stream; a headless one has none, said plainly', async () => {
   seen.length = 0;
   const h = await pt(['browser', 'live-url', HEADFUL, '--mode', 'control', '--screen']);

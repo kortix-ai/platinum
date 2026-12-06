@@ -225,7 +225,7 @@ describe('the guest at the restore (image.ts LIVE_SH)', () => {
     expect(at('printf \'%s\\n\' "$PT_BROWSER_FP" >$L/fp.new')).toBeLessThan(released);
     expect(at('echo $m >$R/live-mode')).toBeLessThan(released);
     // The create's options for the live proxy, whose own env is the builder's.
-    expect(at("grep -E '^(PT_BROWSER_CDP_ACCESS|PT_BROWSER_CONSOLE_EVENTS)=' $R/env >$R/live-opts.new")).toBeLessThan(released);
+    expect(at("grep -E '^(PT_BROWSER_CDP_ACCESS|PT_BROWSER_CONSOLE_EVENTS|PT_BROWSER_ACTION_SPEED)=' $R/env >$R/live-opts.new")).toBeLessThan(released);
     // The clock first: the decision counts the age to the control plane's time.
     expect(live.indexOf(LIVE_CLOCK)).toBeGreaterThan(at('pt_env_ok "$pt_env" && whole=1'));
     expect(live.indexOf(LIVE_CLOCK)).toBeLessThan(decide);

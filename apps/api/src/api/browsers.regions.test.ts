@@ -57,7 +57,7 @@ class BrowserError extends Error {
 }
 const listCalls: Array<[number, number]> = [];
 mock.module('../browsers/service', () => ({
-  BrowserError, DEFAULT_CDP_TTL_S: 3600,
+  BrowserError, DEFAULT_CDP_TTL_S: 3600, STARTING_STALE_MS: 15 * 60_000,
   listBrowsers: async (_auth: unknown, limit: number, offset: number) => {
     listCalls.push([limit, offset]);
     const rows = EU.slice(offset, offset + limit);

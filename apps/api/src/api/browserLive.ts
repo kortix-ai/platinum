@@ -14,10 +14,14 @@ import {
   LIVE_TTL_DEFAULT_S, LIVE_TTL_MAX_S, LIVE_TTL_MIN_S,
 } from '../browsers/live';
 import { HANDOFF_BLOCKS, LIVE_MODES, type HandoffBlock, type LiveMode } from '../browsers/liveScope';
+import { ALLOWED_ORIGINS_MAX, originLimit, type OriginLimit } from '../browsers/liveOrigins';
 
 const LiveBody = z.object({
   mode: z.enum(LIVE_MODES as unknown as [LiveMode, ...LiveMode[]]).default('view'),
   ttl_seconds: z.number().int().min(LIVE_TTL_MIN_S).max(LIVE_TTL_MAX_S).default(LIVE_TTL_DEFAULT_S),
+  // A control or drive link limited to these origins (browsers/liveOrigins.ts): opt-in, off when absent.
+  allowed_origins: z.array(z.string().max(300)).min(1).max(ALLOWED_ORIGINS_MAX).optional(),
+  allow_subdomains: z.boolean().optional(),
 }).strict();
 
 const HandoffBody = z.object({
@@ -32,6 +36,15 @@ const CompleteBody = z.object({
   // End only this handoff (hnd_…): 409 no_active_handoff when another one, or none, is active.
   handoff_id: z.string().regex(/^hnd_[0-9A-HJKMNP-TV-Z]{26}$/).optional(),
 }).strict();
+
+/** allowed_origins limits where a person sends the browser: a control or drive link's, never a view
+ *  link's (it sends nothing). allow_subdomains only widens a list it is given. */
+function liveLimit(mode: LiveMode, origins?: string[], subdomains?: boolean): OriginLimit | undefined {
+  if (subdomains !== undefined && !origins) throw new BrowserError(400, 'bad_request', 'allow_subdomains: needs allowed_origins');
+  if (!origins) return undefined;
+  if (mode === 'view') throw new BrowserError(400, 'bad_request', 'allowed_origins: a view link cannot navigate; use mode "control" or "drive"');
+  return originLimit(origins, subdomains === true);
+}
 
 const bad = (c: any, e: z.ZodError) =>
   c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
@@ -52,9 +65,14 @@ export const browserLiveRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const parsed = LiveBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const { mode, ttl_seconds } = parsed.data;
-    const { res, body } = await run(c, () => createLiveUrl(c.get('auth'), id, mode, ttl_seconds));
-    await audit(c, 'browser.live_url', on(id, !!body, body ? { link_id: body.id, mode, ttl_seconds } : { mode }));
+    const { mode, ttl_seconds, allowed_origins, allow_subdomains } = parsed.data;
+    const { res, body } = await run(c, async () => {
+      const limit = liveLimit(mode, allowed_origins, allow_subdomains);
+      const link = await createLiveUrl(c.get('auth'), id, mode, ttl_seconds, undefined, limit);
+      return limit ? { ...link, ...limit } : link;
+    });
+    const limited = body?.origin_rules ? { allowed_origins: body.allowed_origins, allow_subdomains: body.allow_subdomains, origin_rules: body.origin_rules } : {};
+    await audit(c, 'browser.live_url', on(id, !!body, body ? { link_id: body.id, mode, ttl_seconds, ...limited } : { mode }));
     return res;
   })
 

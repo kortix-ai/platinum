@@ -129,6 +129,11 @@ export const CDP_ACCESS_ENV = 'PT_BROWSER_CDP_ACCESS';
  *  pages can tell a client is attached (guest/cdp-proxy.cjs part 4). A PT_BROWSER_ name, so a
  *  guest restored from the template's image exports it before the proxy starts (CAPTURE_HOLD). */
 export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
+/** Browser action speed (config.ts browserActionSpeedEnabled): '1' in a create's env turns on the CDP
+ *  proxy's part 9 (guest/cdp-proxy.cjs), read at each client: from the proxy's env (a guest restored
+ *  from the template's image exports it before the proxy starts, CAPTURE_HOLD), or for a live image,
+ *  whose proxy keeps the builder's env, from the live-opts the release writes (LIVE_SH). */
+export const ACTION_SPEED_ENV = 'PT_BROWSER_ACTION_SPEED';
 /** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
  *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
  *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
@@ -302,6 +307,8 @@ const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
 const STEALTH_JS = guestFile('stealth.cjs');
 /** A live image's profile tool (LIVE_SH): closes the builder's tabs, audits and scrubs the profile. */
 const LIVE_PROFILE_JS = guestFile('live-profile.cjs');
+/** A live link limited to origins: the proxy's guard (guest/origin-guard.cjs), loaded from beside it. */
+const ORIGIN_GUARD_JS = guestFile('origin-guard.cjs');
 /** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). A
  *  global template's entrypoint is capped at 65536 characters (templateSpecSteps.ts
  *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL); with this file in it (61344 as base64) it would be over. */
@@ -498,7 +505,69 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
   // the cookies in it (Chrome for Testing 159, a self-signed site: 6 of 6 tries got past, 0 of 6 with it).
   SSLErrorOverrideAllowed: false,
 });
+/**
+ * Restricted CDP's network layer: what Chromium may open on the guest itself. The policy and the
+ * CDP filter judge names and URLs, and a name decides nothing: a public name that resolves to
+ * 127.0.0.1 (DNS rebinding), or a public page that redirects to http://127.0.0.1:L/, put a guest
+ * service in a page a client reads with Runtime.evaluate (the filter only learns of a move from
+ * frameNavigated, after a pipelined batch is forwarded: 4800 of 4800 reads landed). So the
+ * connections are refused where they are made. Chromium, its renderers and the CDP proxy run as
+ * the browser user; for that user's OUTPUT, one new TCP connection (SYN) or UDP packet to an
+ * address of the guest itself (127.0.0.0/8, ::1 and the guest's own address: iptables addrtype
+ * LOCAL) or to link-local (169.254.0.0/16, fe80::/10) is rejected, except to the three loopback
+ * ports Chromium legitimately uses: its own DevTools port (the CDP proxy is the same user and
+ * dials it), the proxy forwarder's, and the TLS server of the filter's own policy proof
+ * (RESTRICTED_PROOF_PORT). The DevTools port stays reachable to page script too: the policy's
+ * URLBlocklist stops only navigations and frames to it, so a page's fetch, img or WebSocket gets
+ * there (a no-cors fetch of /json/version from about:blank: 200, measured on Dev). What keeps page
+ * script from using it is DevTools' own checks and Chromium's: a WebSocket to a DevTools endpoint
+ * is refused for a page's Origin (DevTools' Origin check), a CORS read of /json/version and the
+ * preflight of PUT /json/new fail (CORS), and Local Network Access keeps a public page off loopback.
+ * Replies of a server the browser user owns (the CDP proxy answering the watch on loopback) are not
+ * new connections and pass. Public and private addresses elsewhere are the host's egress policy's.
+ *
+ * One iptables-restore --noflush per family, so each family's rules change in one commit: the
+ * chain is declared (made, or emptied when it is there) and refilled, and the OUTPUT jump added
+ * when it is missing, all in one table replace (legacy) or one transaction (nft). A reinstall on a
+ * guest that has the rules never leaves the chain empty under a live jump (flushed and refilled
+ * one command at a time, a page's connection got through in 19 of 20 reinstalls on Dev).
+ * Idempotent. Exits non-zero when the rules did not go in, which ends the supervisor (after
+ * RESTRICTED_NET_TRIES), or fails the create or the upgrade.
+ */
+export const RESTRICTED_NET_CHAIN = 'PT_RESTRICTED';
+export const RESTRICTED_NET_USER = 'kernel';
+/** The loopback port of the policy proof's TLS server (guest/cdp-filter.cjs PROOF_PORT). */
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+export const RESTRICTED_PROOF_PORT: number = (require('./guest/cdp-filter.cjs') as { PROOF_PORT: number }).PROOF_PORT;
+const LOOPBACK_PORT_EXEMPT = [CHROMIUM_CDP_PORT, PROXY_FORWARDER_PORT, RESTRICTED_PROOF_PORT];
+export function restrictedNetScript(user: string = RESTRICTED_NET_USER, exempt: readonly number[] = LOOPBACK_PORT_EXEMPT): string {
+  const c = RESTRICTED_NET_CHAIN;
+  const jump = `-m owner --uid-owner ${user} -j ${c}`;
+  const rules = (t: string, loop: string, linkLocal: string, ports: readonly number[]) => {
+    const commit = ['*filter', `:${c} -`,
+      ...ports.map((p) => `-A ${c} -p tcp --syn -d ${loop} --dport ${p} -j RETURN`),
+      `-A ${c} -p tcp --syn -m addrtype --dst-type LOCAL -j REJECT --reject-with tcp-reset`,
+      `-A ${c} -p udp -m addrtype --dst-type LOCAL -j REJECT`,
+      `-A ${c} -p tcp --syn -d ${linkLocal} -j REJECT --reject-with tcp-reset`,
+      `-A ${c} -p udp -d ${linkLocal} -j REJECT`];
+    return `j=; ${t} -w -C OUTPUT ${jump} 2>/dev/null || j='-I OUTPUT 1 ${jump}'
+printf '%s\\n' ${commit.map((l) => `'${l}'`).join(' ')} \${j:+"$j"} COMMIT | ${t}-restore -w --noflush || exit 1`;
+  };
+  return `${rules('iptables', '127.0.0.0/8', '169.254.0.0/16', exempt)}\n${rules('ip6tables', '::1/128', 'fe80::/10', [])}\n`;
+}
+/** Succeeds when the rules are in this guest (a reboot from an older template empties them). */
+export const RESTRICTED_NET_CHECK = `iptables -w -C OUTPUT -m owner --uid-owner ${RESTRICTED_NET_USER} -j ${RESTRICTED_NET_CHAIN} 2>/dev/null && ip6tables -w -C OUTPUT -m owner --uid-owner ${RESTRICTED_NET_USER} -j ${RESTRICTED_NET_CHAIN} 2>/dev/null`;
+/** The create's own install, as root, for a guest restored without the create's env (as the policy's). */
+export const restrictedNetCmd = (): string[] => ['sh', '-c', restrictedNetScript(), 'restricted-net'];
+const RESTRICTED_NET_FILE = 'restricted-net.sh';
+/** How many times, half a second apart, the supervisor tries the rules before it gives up. At a cold
+ *  boot their kernel modules (owner, addrtype) load from the pt-kmod disk, which pt-init waits at
+ *  most 3 s for; a slower one would otherwise end the supervisor for good. 15 s, then it ends,
+ *  saying so: no Chromium starts without the rules. */
+export const RESTRICTED_NET_TRIES = 30;
+
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
+[ -z "$${CDP_ACCESS_ENV}" ] || { t=0; until sh $R/${RESTRICTED_NET_FILE}; do t=$((t + 1)); [ $t -lt ${RESTRICTED_NET_TRIES} ] || { echo "[pt-browser] the restricted network rules did not go in after $t tries; Chromium is not started"; exit 1; }; sleep 0.5; done; }
 `;
 
 /**
@@ -701,12 +770,14 @@ const guestBundle = (flags: readonly string[], camoFlags: readonly string[], ext
   'chromium-camo3.flags': camoFlags.join(' '),
   'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
   'stealth.cjs': strictStealth(minifier.transformSync(STEALTH_JS)),
+  'origin-guard.cjs': shrinker.transformSync(ORIGIN_GUARD_JS),
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
   'watch.sh': WATCH_SH,
   'env-wait.sh': ENV_COMPLETE_WAIT,
   // The image's managed policy, edited before any Chromium starts (UNBLOCK_PERMISSIONS); a file, so
   // the entrypoint stays under its cap.
   'policy.sh': UNBLOCK_PERMISSIONS,
+  [RESTRICTED_NET_FILE]: restrictedNetScript(),
   'wba-signer.js': shrinker.transformSync(WBA_SIGNER_SCRIPT),
   // A Windows fingerprint's fonts (fontPersona.ts), one fontconfig file per set: Chromium starts
   // with the one its create env names (FONTS_ENV).
@@ -728,7 +799,7 @@ export function expandedSupervisor(supervisorText: string): string {
   return supervisorText.replace(/^(?:\.|sh) \$R\/([\w-]+\.sh)(\n|$)/gm, (m, name: string) => (f[name] ? `${f[name].replace(/\n?$/, '\n')}` : m));
 }
 // The minifier gives a module that names __dirname or __filename an empty one of its own.
-for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS]) {
+for (const src of [CDP_PROXY_JS, STEALTH_JS, ORIGIN_GUARD_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS]) {
   if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
 }
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
@@ -1067,7 +1138,7 @@ if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart
 else m=live; ${KILL_RESEEDED}
 fi
 printf '%s\\n' "$PT_BROWSER_FP" >$L/fp.new && mv -f $L/fp.new $L/fp
-grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
+grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV}|${ACTION_SPEED_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
 echo $m >$R/live-mode
 ${AS_BROWSER} touch ${LIVE_MARK}
 : >$R/released
@@ -1495,13 +1566,15 @@ const GUEST_GENERATION = 'g=$(cat "$1" 2>/dev/null); case "$g" in ""|*[!0-9]*) g
 /** Where this guest's restricted CDP stands; prints its generation. 0 current: this generation
  *  with this policy file, or a higher generation (a newer control plane's, left as it is); 10 an
  *  older generation, or none; 11 this generation but another policy file (an older template's
- *  supervisor writes its own at a cold boot; a shell's $(cat) drops the newline its echo adds). */
+ *  supervisor writes its own at a cold boot; a shell's $(cat) drops the newline its echo adds), or the
+ *  network rules (restrictedNetScript) are not in this guest. */
 export function restrictedStateCmd(): string[] {
   return ['sh', '-c', `${GUEST_GENERATION}; echo "$g"
 [ "$g" -gt "$2" ] && exit 0
 [ "$g" -lt "$2" ] && exit 10
 [ "$(cat "$3" 2>/dev/null)" = "$4" ] || exit 11
-exit 0`, 'restricted-state', RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON];
+sh -c "$5" || exit 11
+exit 0`, 'restricted-state', RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, RESTRICTED_NET_CHECK];
 }
 /** Records RESTRICTED_GENERATION as proven in this guest (a create, once its proof passed). */
 export function restrictedMarkCmd(): string[] {
@@ -1510,13 +1583,16 @@ export function restrictedMarkCmd(): string[] {
 
 /** The operator's sweep (service.ts revokeStaleRestricted) on a running stale guest: its CDP
  *  proxy killed (the supervisor starts it again in half a second), and the connections open
- *  through it with it. Unless an upgrade holds the guest's lock (exit 75): that upgrade restarts the
+ *  through it with it, and Chromium too (a second later it starts again), so a page that lives in
+ *  a context a client made before this generation's filter cannot keep running. Unless an upgrade holds the guest's lock (exit 75): that upgrade restarts the
  *  proxy itself, and killing it under the upgrade's proof would fail the upgrade. Exits 1 when no
  *  proxy ran. */
 export const RESTRICTED_SWEEP_HELD = 75;
 export function restrictedSweepRestartCmd(): string[] {
   return ['sh', '-c', `exec 9>"$1" && flock -n 9 || exit ${RESTRICTED_SWEEP_HELD}
-${KILL_PROXY}`, 'restricted-sweep-restart', RESTRICTED_LOCK];
+${KILL_PROXY}; r=$?
+${KILL_CHROMIUM}
+exit $r`, 'restricted-sweep-restart', RESTRICTED_LOCK];
 }
 
 /** Takes every stored certificate decision out of a Chromium profile's Preferences (argv[1]),
@@ -1544,20 +1620,26 @@ export const RESTRICTED_LOCK_WAIT_S = 120;
 export const RESTRICTED_UPGRADE_EXIT: Record<number, string> = {
   20: 'another upgrade held the guest too long', 21: 'the filter was not moved into place', 22: 'the policy was not written',
   23: 'the stored certificate decisions were not cleared', 24: 'Chromium kept coming back while it was being cleared', 25: 'the generation was not recorded',
+  26: 'the network rules were not installed',
 };
 
 /**
  * The upgrade in place, one exec under the guest's lock (RESTRICTED_LOCK, flock: released however
  * the exec ends). The filter is already in the guest as `tmpFilter`, a name of this upgrade's own.
- * Under the lock the guest's state is asked again: one another control plane brought up to date
- * meanwhile (this generation or a higher one) is left as it is, and the exec prints "current <g>".
+ * Under the lock the guest's state is asked again, as restrictedStateCmd asks it: one another
+ * control plane brought up to date meanwhile (a higher generation, or this one with this policy
+ * and the network rules in) is left as it is, and the exec prints "current <g>". A guest at this
+ * generation and policy whose rules are gone (a cold boot from a template whose supervisor does
+ * not install them) is stale here too, so the rules go back in (adversarial review of #4115: it
+ * printed "current", was recorded current, and never got them back).
  * Otherwise, always the whole path, whatever was stale: the mark goes first (an upgrade that stops
  * halfway stays stale), then the filter and the policy, the CDP proxy restarted (it loads the
  * filter once), Chromium killed and its stored certificate decisions cleared while it is down
  * (as the browser user; the supervisor waits a second before it starts Chromium again, and the
  * clear is done again should a Chromium be running once it ends), the proof (restrictedCdpProbeCmd:
- * the policy in force, the cookies refused, and this generation answering), once more after a
- * Chromium restart should the policy not be in force yet, and the mark. Prints "upgraded <g>".
+ * the policy in force, the network rules too, the cookies refused, and this generation answering),
+ * once more after a Chromium restart should the policy not be in force yet, and the mark. Prints
+ * "upgraded <g>".
  * Exits RESTRICTED_UPGRADE_EXIT's codes, or 30 + the proof's exit. Once the mark is off, every way
  * out but the recorded generation restarts the CDP proxy too (an EXIT trap): a failure before the
  * proxy's own restart (the filter or the policy not written) leaves no connection open through the
@@ -1565,17 +1647,18 @@ export const RESTRICTED_UPGRADE_EXIT: Record<number, string> = {
  */
 export function restrictedUpgradeCmd(tmpFilter: string, proveWaitS: number): string[] {
   const chromium = (act: string) => `for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) ${act};; esac; done`;
-  return ['sh', '-c', `mark=$1 want=$2 pol=$3 polJson=$4 tmp=$5 lock=$6 filter=$7 clear=$8 prefs=$9; shift 9; prove=$1
+  return ['sh', '-c', `mark=$1 want=$2 pol=$3 polJson=$4 tmp=$5 lock=$6 filter=$7 clear=$8 prefs=$9; shift 9; prove=$1 net=$2 netCheck=$3
 trap 'rm -f "$tmp"' EXIT
 exec 9>"$lock" && flock -w ${RESTRICTED_LOCK_WAIT_S} 9 || exit 20
 g=$(cat "$mark" 2>/dev/null); case "$g" in ""|*[!0-9]*) g=0;; esac
-if [ "$g" -gt "$want" ] || { [ "$g" -eq "$want" ] && [ "$(cat "$pol" 2>/dev/null)" = "$polJson" ]; }; then echo "current $g"; exit 0; fi
+if [ "$g" -gt "$want" ] || { [ "$g" -eq "$want" ] && [ "$(cat "$pol" 2>/dev/null)" = "$polJson" ] && sh -c "$netCheck"; }; then echo "current $g"; exit 0; fi
 rm -f "$mark"
 upgraded=
 restart_proxy() { ${KILL_PROXY}; }
 trap 'rm -f "$tmp"; [ -n "$upgraded" ] || restart_proxy' EXIT
 chown root:root "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$filter" || exit 21
 mkdir -p "$(dirname "$pol")" && printf %s "$polJson" >"$pol.new" && chown root:root "$pol.new" && chmod 644 "$pol.new" && mv -f "$pol.new" "$pol" || exit 22
+sh -c "$net" || exit 26
 ${KILL_PROXY}
 i=0
 while :; do
@@ -1593,22 +1676,23 @@ printf %s "$want" >"$mark.new" && chmod 644 "$mark.new" && mv -f "$mark.new" "$m
 upgraded=1
 echo "upgraded $want"`, 'restricted-upgrade',
   RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, tmpFilter, RESTRICTED_LOCK, CDP_FILTER_FILE,
-  CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(proveWaitS)[4]];
+  CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(proveWaitS)[4], restrictedNetScript(), RESTRICTED_NET_CHECK];
 }
 
 /** For a create with cdp_access "restricted", once the filter and the policy are written: the
  *  browser's proof, from inside the guest. First Chromium itself, on its own DevTools port: a hidden
  *  tab sent to that port and to file:// must be blocked by policy (exits 4 at once when either
- *  loads: the policy is not in force). Then a client of the proxy asks Storage.getCookies beside
+ *  loads: the policy is not in force). Then a loopback server of its own, which the page's connection must
+ *  not reach (exits 6 at once: the network rules are not in force; `net` false skips it, for a test guest with none). Then a client of the proxy asks Storage.getCookies beside
  *  Browser.getVersion and must get the filter's refusal and the version (exits 3 at once when the
  *  cookies come back; the proxy answers no client before it has proven the policy itself), and the
  *  filter answering must be RESTRICTED_GENERATION (exits 5 when, by the end, an older filter is
  *  still the one loaded). Exits 0 when all hold, 1 when no connection is made in `waitS`. Never
  *  prints what it was sent. The ports are the script's first statement, so a test can point it
  *  elsewhere. */
-export function restrictedCdpProbeCmd(waitS: number): string[] {
+export function restrictedCdpProbeCmd(waitS: number, net = true): string[] {
   const s = Math.max(1, Math.ceil(waitS));
-  const js = `const P=${BROWSER_PORT},C=${CHROMIUM_CDP_PORT};const G=${RESTRICTED_GENERATION};const end=Date.now()+${s * 1000};`
+  const js = `const P=${BROWSER_PORT},C=${CHROMIUM_CDP_PORT};const G=${RESTRICTED_GENERATION};const N=${net ? 1 : 0};const end=Date.now()+${s * 1000};`
     + 'const sleep=(ms)=>new Promise((r)=>setTimeout(r,ms));'
     // 1. The policy, on Chromium's own port.
     + 'const policy=(url)=>new Promise((res)=>{const w=new WebSocket(url);let id=0,t=null;const pend=new Map();'
@@ -1622,7 +1706,14 @@ export function restrictedCdpProbeCmd(waitS: number): string[] {
     + 'const a=t?await call("Target.attachToTarget",{targetId:t,flatten:true}):null;const s=a&&a.result&&a.result.sessionId;if(!s){clearTimeout(k);return done(null)}'
     + 'call("Runtime.runIfWaitingForDebugger",{},s);let ok=true;'
     + 'for(const u of["http://127.0.0.1:"+C+"/json/version","file:///"]){const n=await call("Page.navigate",{url:u},s);'
-    + 'if(!n.result||n.result.errorText!=="net::ERR_BLOCKED_BY_ADMINISTRATOR")ok=false}clearTimeout(k);done(ok)}});'
+    + 'if(!n.result||n.result.errorText!=="net::ERR_BLOCKED_BY_ADMINISTRATOR")ok=false}'
+    // 1b. The network layer (restrictedNetScript): a loopback service of the guest, by address,
+    //     takes no connection from the browser user: this server, run as root (not the rule's
+    //     user), never sees the page's.
+    + 'if(ok&&N){let hit=0;const srv=require("net").createServer((c)=>{hit=1;c.destroy()});'
+    + 'await new Promise((r)=>srv.listen(0,"127.0.0.1",r));'
+    + 'await call("Page.navigate",{url:"http://127.0.0.1:"+srv.address().port+"/"},s);srv.close();if(hit)ok=6}'
+    + 'clearTimeout(k);done(ok)}});'
     // 2. A client of the proxy: the cookies refused, the version answered, and the filter that
     //    answers is this generation (an older one, still loaded, refuses the question: 5).
     + 'const proxy=()=>new Promise((res)=>{let done=0;const w=new WebSocket("ws://127.0.0.1:"+P+"/");'
@@ -1636,7 +1727,7 @@ export function restrictedCdpProbeCmd(waitS: number): string[] {
     + 'fin(refused&&got[2].result&&got[2].result.product?(ours?0:5):refused?1:3)};'
     + 'w.onerror=w.onclose=()=>fin(1)});'
     + '(async()=>{for(;;){let v=null;try{v=await(await fetch("http://127.0.0.1:"+C+"/json/version")).json()}catch{}'
-    + 'const ok=v&&v.webSocketDebuggerUrl?await policy(v.webSocketDebuggerUrl):null;if(ok===false)process.exit(4);if(ok)break;'
+    + 'const ok=v&&v.webSocketDebuggerUrl?await policy(v.webSocketDebuggerUrl):null;if(ok===false)process.exit(4);if(ok===6)process.exit(6);if(ok)break;'
     + `if(Date.now()>end)process.exit(1);await sleep(${CDP_PROBE_POLL_MS})}`
     + `for(;;){const c=await proxy();if(c===0||c===3)process.exit(c);if(Date.now()>end)process.exit(c===5?5:1);await sleep(${CDP_PROBE_POLL_MS})}})()`;
   return ['sh', '-c', 'exec node -e "$1"', 'restricted-cdp-probe', js];
