@@ -22,14 +22,16 @@ import core
 from core import Fail, Skip
 
 
-def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absolute=False, retry_429=True):
+def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absolute=False, retry_429=True,
+        response_headers=None):
     """(status, body bytes) for any request: raw bodies, no JSON coercion. Like core's client,
     a 429 (the org write limit, never the contract under test) is retried with its back-off
     excluded from timings and counted in rate_limited; pass retry_429=False to see the 429
-    (a prod journey check failed on a co-tenant's 429 through this helper, 2026-10-17)."""
+    (a prod journey check failed on a co-tenant's 429 through this helper, 2026-10-17).
+    response_headers: a dict the answer's headers are written into, names lower-cased."""
     for attempt in range(6):
         t0 = time.perf_counter()
-        code, body = _raw_once(ctx, method, path, data, headers, timeout, auth, absolute)
+        code, body = _raw_once(ctx, method, path, data, headers, timeout, auth, absolute, response_headers)
         if code != 429 or not retry_429 or attempt == 5:
             return code, body
         pause = min(10.0, 1.5 * (attempt + 1))
@@ -42,18 +44,25 @@ def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absol
     return code, body
 
 
-def _raw_once(ctx, method, path, data, headers, timeout, auth, absolute):
+def _raw_once(ctx, method, path, data, headers, timeout, auth, absolute, response_headers=None):
     url = path if absolute else ctx.t.api + path
     h = {"User-Agent": "giga-eval/1", **(headers or {})}
     if auth:
         h["Authorization"] = f"Bearer {ctx.t.key}"
     req = urllib.request.Request(url, data=data, method=method, headers=h)
     timeout = core.request_timeout(ctx, method, timeout)
+
+    def keep_headers(msg):
+        if response_headers is not None:
+            response_headers.clear()
+            response_headers.update({k.lower(): v for k, v in (msg.items() if msg else [])})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
+            keep_headers(r.headers)
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         with e:
+            keep_headers(e.headers)
             return e.code, e.read()
     except Exception as e:  # noqa: BLE001
         if data and reset_while_sending(e):

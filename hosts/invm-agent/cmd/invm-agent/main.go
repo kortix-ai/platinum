@@ -140,6 +140,10 @@ type req struct {
 	RunEnvSet bool   `json:"run_env_set,omitempty"`
 	CACert    string `json:"ca_cert,omitempty"`
 	ClearCA   bool   `json:"clear_ca,omitempty"`
+	// exec: the most the reply may hold (execcap.go). Absent: no cap here, as
+	// always (the host holds the frame to 16 MiB). Sent only for an org allowed
+	// more than 16 MiB.
+	MaxOutputBytes int64 `json:"max_output_bytes,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -253,6 +257,12 @@ type resp struct {
 	Reseed *reseedResult `json:"reseed,omitempty"`
 	// run_env: the keys refused because they are not POSIX names.
 	Rejected []string `json:"rejected,omitempty"`
+
+	// exec with max_output_bytes only (execcap.go): the output was over the cap
+	// and is not in this reply; OutputBytes is how much there was (at least).
+	// omitempty: absent from every other reply.
+	OutputTooLarge bool  `json:"output_too_large,omitempty"`
+	OutputBytes    int64 `json:"output_bytes,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -576,6 +586,15 @@ func handle(c net.Conn) {
 			}
 			continue
 		}
+		// exec with a reply cap writes its own frame, streamed from the capture
+		// (execcap.go). Without one, exec answers below as it always has.
+		if r.Op == "exec" && r.MaxOutputBytes > 0 {
+			if err := handleExecCapped(c, r); err != nil {
+				log.Printf("[invm-agent] write: %v", err)
+				return
+			}
+			continue
+		}
 		var out resp
 		switch r.Op {
 		case "ping":
@@ -762,12 +781,20 @@ type execOut struct {
 	mu     sync.Mutex
 	buf    bytes.Buffer
 	sealed bool
+	// capture, when set, holds the bytes in chunks instead and counts them
+	// against a cap shared by both streams (execcap.go). nil: buf, as always.
+	capture *execCapture
+	chunks  [][]byte
 }
 
 func (o *execOut) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	if !o.sealed {
-		o.buf.Write(p)
+		if o.capture != nil {
+			o.writeCapped(p)
+		} else {
+			o.buf.Write(p)
+		}
 	}
 	o.mu.Unlock()
 	return len(p), nil
@@ -782,8 +809,44 @@ func (o *execOut) seal() string {
 }
 
 func doExec(args []string, timeoutMs int) resp {
+	d := runExec(args, timeoutMs, nil)
+	if d.early != nil {
+		return *d.early
+	}
+	return d.reply(d.so.seal(), d.se.seal())
+}
+
+// execDone is a finished exec: its exit and both captures, not yet sealed.
+// early is the whole answer when the command never ran.
+type execDone struct {
+	early    *resp
+	exit     int
+	timedOut bool
+	so, se   *execOut
+}
+
+// reply is exec's answer for this run with these outputs.
+func (d execDone) reply(stdout, stderr string) resp {
+	out := resp{OK: !d.timedOut, ExitCode: d.exit, Stdout: stdout, Stderr: stderr}
+	if d.timedOut {
+		// Set ONLY when true. exec has never emitted a `timed_out` key on a
+		// command that finished, and this reply is parsed by host agents and
+		// CP builds older than this binary — a guest is upgraded independently
+		// of everything that talks to it. exit_code also stays -1 here rather
+		// than becoming 128+SIGKILL: on this verb -1 is the long-standing
+		// "we killed it, there is no status" value and callers key off it.
+		out.TimedOut = boolPtr(true)
+		out.Error = "timeout"
+	}
+	return out
+}
+
+// runExec runs one command to completion (see doExec). capture, when set,
+// bounds what both streams keep (execcap.go); nil keeps everything, as always.
+func runExec(args []string, timeoutMs int, capture *execCapture) execDone {
+	early := func(r resp) execDone { return execDone{early: &r} }
 	if len(args) == 0 {
-		return resp{OK: false, Error: "empty cmd"}
+		return early(resp{OK: false, Error: "empty cmd"})
 	}
 	if timeoutMs == 0 {
 		timeoutMs = 30000
@@ -803,7 +866,7 @@ func doExec(args []string, timeoutMs int) resp {
 			errR.Close()
 			errW.Close()
 		}
-		return resp{OK: false, Error: "pipe alloc failed", ExitCode: -1}
+		return early(resp{OK: false, Error: "pipe alloc failed", ExitCode: -1})
 	}
 	cmd.Stdout, cmd.Stderr = outW, errW
 
@@ -815,7 +878,7 @@ func doExec(args []string, timeoutMs int) resp {
 		outW.Close()
 		errR.Close()
 		errW.Close()
-		return resp{OK: false, Error: err.Error(), ExitCode: 127}
+		return early(resp{OK: false, Error: err.Error(), ExitCode: 127})
 	}
 	toWorkCgroup(cmd.Process.Pid) // control.go
 	// Parent drops its write ends; only the child tree holds them now, so the
@@ -825,11 +888,11 @@ func doExec(args []string, timeoutMs int) resp {
 
 	// Each copy owns its read end and closes it at EOF, which can be long after
 	// the reply when a detached process holds the write end (see finish()).
-	var so, se execOut
+	so, se := &execOut{capture: capture}, &execOut{capture: capture}
 	var cw sync.WaitGroup
 	cw.Add(2)
-	go func() { defer cw.Done(); _, _ = io.Copy(&so, outR); outR.Close() }()
-	go func() { defer cw.Done(); _, _ = io.Copy(&se, errR); errR.Close() }()
+	go func() { defer cw.Done(); _, _ = io.Copy(so, outR); outR.Close() }()
+	go func() { defer cw.Done(); _, _ = io.Copy(se, errR); errR.Close() }()
 
 	pgid := cmd.Process.Pid // == new pgid (Setpgid with Pgid 0)
 	killGroup := func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) }
@@ -837,7 +900,7 @@ func doExec(args []string, timeoutMs int) resp {
 	done := make(chan *os.ProcessState, 1)
 	go func() { st, _ := cmd.Process.Wait(); done <- st }()
 
-	finish := func(st *os.ProcessState, timedOut bool) resp {
+	finish := func(st *os.ProcessState, timedOut bool) execDone {
 		// A command that ended normally may have just forked the documented
 		// detach, `setsid nohup cmd … &`: its child is still in our group until
 		// it has exec'd setsid and called setsid(2), a millisecond or two after
@@ -888,18 +951,8 @@ func doExec(args []string, timeoutMs int) resp {
 		} else if st != nil {
 			exit = st.ExitCode()
 		}
-		out := resp{OK: !timedOut, ExitCode: exit, Stdout: so.seal(), Stderr: se.seal()}
-		if timedOut {
-			// Set ONLY when true. exec has never emitted a `timed_out` key on a
-			// command that finished, and this reply is parsed by host agents and
-			// CP builds older than this binary — a guest is upgraded independently
-			// of everything that talks to it. exit_code also stays -1 here rather
-			// than becoming 128+SIGKILL: on this verb -1 is the long-standing
-			// "we killed it, there is no status" value and callers key off it.
-			out.TimedOut = boolPtr(true)
-			out.Error = "timeout"
-		}
-		return out
+		// The caller seals both captures at once, before anything else runs.
+		return execDone{exit: exit, timedOut: timedOut, so: so, se: se}
 	}
 
 	select {

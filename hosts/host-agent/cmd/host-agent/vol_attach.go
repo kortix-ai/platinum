@@ -1495,7 +1495,7 @@ func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
 		return err
 	}
 	// The same per-disk speed limit a cold boot gives this volume (vm_ratelimit.go).
-	body, err := json.Marshal(volDiskConfig(d, volHotplugQueues(sandboxID), vmRateLimitsFromEnv()))
+	body, err := json.Marshal(volDiskConfig(d, volHotplugQueues(sandboxID), vmRateLimitsFor(sandboxID)))
 	if err != nil {
 		return err
 	}

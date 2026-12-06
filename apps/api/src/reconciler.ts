@@ -1063,6 +1063,12 @@ const PAST_PURGE_DAYS = sql`(
   deleted_at IS NOT NULL
   AND deleted_at < NOW() - make_interval(days => ${PURGE_DAYS}))`;
 
+/** A deleted sandbox that still anchors a durable snapshot (snapshotsDurable.ts)
+ *  is never purged: snapshots.sandbox_id cascades, so the purge would delete the
+ *  snapshot's row, and then the orphan sweep (hosts.ts reapSnapshots) its disk.
+ *  The row goes once the last durable snapshot is deleted. */
+const HOLDS_DURABLE_SNAPSHOT = sql`EXISTS (SELECT 1 FROM snapshots ds WHERE ds.sandbox_id = sandboxes.id AND ds.durable)`;
+
 /** Past retention: past 30 days, and past 90 when the exemption covers the row.
  *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
  *  half-written snap ref, and the old CASE sent a NULL to its ELSE
@@ -1070,7 +1076,8 @@ const PAST_PURGE_DAYS = sql`(
 const PURGE_ELIGIBLE = sql`(
   ${PAST_PURGE_DAYS}
   AND (deleted_at < NOW() - make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
-       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE))`;
+       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE)
+  AND NOT ${HOLDS_DURABLE_SNAPSHOT})`;
 
 /** The legacy JuiceFS records that hold a sandbox row through ON DELETE
  *  RESTRICT, directly or through the volume_attachments rows its delete
@@ -1149,6 +1156,7 @@ export async function purgeSoftDeletedSandboxes(
     DELETE FROM ${sandboxes}
      WHERE id IN (${ids})
        AND ${PAST_PURGE_DAYS}
+       AND NOT ${HOLDS_DURABLE_SNAPSHOT}
      RETURNING id,
                archive_s3_key, archive_s3_bucket,
                backup_s3_key, backup_s3_bucket,
@@ -2398,6 +2406,7 @@ async function cycle(): Promise<void> {
        WHERE state = 'failed-start'
          AND ${NEVER_HELD_DATA_SQL}
          AND COALESCE(deleted_at, stopped_at, created_at) < NOW() - (${failedStartTTL} || ' hours')::INTERVAL
+         AND NOT ${HOLDS_DURABLE_SNAPSHOT}
        RETURNING id
     `);
     if ((reapedFailedStart as any[]).length > 0) {
@@ -2424,6 +2433,7 @@ async function cycle(): Promise<void> {
                     ORDER BY COALESCE(deleted_at, stopped_at, created_at) DESC
                     LIMIT ${FAILED_START_KEEP_MAX}))
        )
+         AND NOT ${HOLDS_DURABLE_SNAPSHOT}
        RETURNING id, org_id, backup_s3_key, archive_s3_key, snap_refs_rootfs_key
     `) as any[];
     for (const r of reapedWithData) {
