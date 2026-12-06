@@ -24,6 +24,10 @@
 // IOCTL gets ENOTTY (the server refuses all of them; isatty(3), which
 // stdio and Python run on every file they open, is one).
 //
+// It also answers a GETATTR of a directory it holds a lease on, and a
+// LOOKUP of a name such a directory does not have (ENOENT), from what the
+// lease tells it (lease_linux.go, nodefswire.FeatureDirLease).
+//
 // Notifications are written to the kernel from a goroutine of their own,
 // except one that only invalidates an inode's attributes and a store of a
 // file's bytes, which are written in line, before any reply after them
@@ -119,6 +123,14 @@ type Relay struct {
 	notesQ, notesW atomic.Uint64
 	lockReqs       sync.Map
 
+	// Directory leases (lease_linux.go).
+	lmu          sync.Mutex
+	ls           leaseState
+	noteOut      chan nodefswire.NoteMsg
+	leaseGrants  atomic.Uint64
+	leaseDrops   atomic.Uint64
+	localAnswers atomic.Uint64
+
 	wg       sync.WaitGroup
 	failOnce sync.Once
 	err      error
@@ -171,6 +183,7 @@ func Mount(opts Options) (*Relay, error) {
 		notes:   make(chan []byte, 1024),
 		ackKick: make(chan struct{}, 1),
 	}
+	r.leaseInit()
 	conn, w, err := r.connect()
 	if err != nil {
 		return nil, err
@@ -205,7 +218,8 @@ func Mount(opts Options) (*Relay, error) {
 	r.connID = connIDOf(r.target)
 	r.conn = conn
 
-	r.wg.Add(3)
+	r.wg.Add(4)
+	go r.leaser()
 	go r.notifications()
 	go r.acker()
 	go r.supervise(conn)
@@ -228,7 +242,7 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
 	hello := nodefswire.HelloMsg{Session: r.session, Token: r.token, Recv: r.recvSeq.Load(), Attachment: r.opts.Attachment,
-		Features: nodefswire.FeatureOrderedAttrInval | nodefswire.FeatureOrderedStore}
+		Features: nodefswire.FeatureOrderedAttrInval | nodefswire.FeatureOrderedStore | nodefswire.FeatureDirLease}
 	if _, err := conn.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, hello.Encode())); err != nil {
 		conn.Close()
 		return nil, nodefswire.WelcomeMsg{}, fmt.Errorf("nodefsrelay: hello: %w", err)
@@ -268,6 +282,9 @@ func (r *Relay) supervise(conn net.Conn) {
 	for {
 		err := r.readLoop(conn)
 		r.dropConn(conn)
+		// Nothing the server sends from here on reaches us: a revoke may
+		// be lost, so no lease is used again (lease_linux.go).
+		r.dropAllLeases()
 		var rej *RejectedError
 		if errors.As(err, &rej) || r.stopped() {
 			r.fail(err)
@@ -463,10 +480,11 @@ func (r *Relay) toServer() {
 				r.lockReqs.Store(binary.LittleEndian.Uint64(msg[8:]), struct{}{})
 			}
 		}
-		if r.answerLocally(msg) {
+		if r.leaseAnswer(msg) || r.answerLocally(msg) {
 			bufPool.Put(bp)
 			continue
 		}
+		r.leaseTrack(msg)
 		r.send(msg)
 	}
 }
@@ -549,6 +567,9 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		case nodefswire.Reply:
 		case nodefswire.Ack:
 			continue
+		case nodefswire.Note:
+			r.onNote(p) // in line: ahead of the replies after it
+			continue
 		case nodefswire.End:
 			code, msg := nodefswire.DecodeReject(p)
 			return &RejectedError{Code: code, Msg: msg}
@@ -588,6 +609,7 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		if _, ok := r.lockReqs.LoadAndDelete(binary.LittleEndian.Uint64(p[8:])); ok {
 			r.lockReply()
 		}
+		r.leaseReply(p)
 		err = writeDev(r.dev, p)
 		switch err {
 		case nil, unix.ENOENT:

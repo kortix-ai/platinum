@@ -402,6 +402,9 @@ func (c *channel) reader(conn net.Conn, gen uint64, done chan struct{}) {
 			c.kickAck()
 		case nodefswire.Ack:
 			putBuf(buf)
+		case nodefswire.Note:
+			c.s.onNote(p)
+			putBuf(buf)
 		case nodefswire.Bye:
 			putBuf(buf)
 			c.s.end(nodefswire.RejectClosed, "bye")

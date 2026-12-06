@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 )
 
 // Version is the frame format. A peer that sees another version closes the
@@ -58,6 +59,10 @@ const (
 	Bye uint8 = 7
 	// End says the server ended the session (server to relay). Final.
 	End uint8 = 8
+	// Note carries a directory lease message (FeatureDirLease, NoteMsg),
+	// either way. Seq 0, never kept or resent: a lost connection ends every
+	// lease the relay holds.
+	Note uint8 = 9
 )
 
 // RejectCode says why a Hello was refused or a session ended.
@@ -120,7 +125,7 @@ func ParseHeader(b []byte) (Header, error) {
 		Seq:  binary.LittleEndian.Uint64(b[8:]),
 		Ack:  binary.LittleEndian.Uint64(b[16:]),
 	}
-	if b[4] != Version || b[6] != 0 || b[7] != 0 || h.Len > MaxPayload || h.Type < Hello || h.Type > End {
+	if b[4] != Version || b[6] != 0 || b[7] != 0 || h.Len > MaxPayload || h.Type < Hello || h.Type > Note {
 		return Header{}, ErrMalformed
 	}
 	return h, nil
@@ -193,6 +198,110 @@ const FeatureOrderedAttrInval uint32 = 1
 // only for a file the guest has no handle open on, so no such request can
 // be waiting behind it.
 const FeatureOrderedStore uint32 = 2
+
+// FeatureDirLease: the relay takes directory leases (NoteMsg). While it
+// holds the lease on a directory, nothing but this guest changes the
+// directory's names or attributes, or the attributes of the files in it:
+// the server recalls the lease first, and the recall waits for the relay's
+// NoteRevoked (or for the lease to run out, LeaseTerm after the relay last
+// asked for it). So the relay answers, without asking the server, a
+// GETATTR of the directory (with the attributes the server pushed last,
+// NoteGrant and NoteAttr) and a LOOKUP of a name the directory does not
+// have (ENOENT): it knows every name, because a lease is granted only on a
+// directory that is empty (a MKDIR's), and it follows every request that
+// changes them. It lets the guest cache the entries and attributes of the
+// files in the directory until the lease would run out, and drops those
+// attributes when the lease ends early.
+const FeatureDirLease uint32 = 4
+
+// LeaseTerm is how long a lease lasts on the relay's clock from the moment
+// it sent the request it rests on: the MKDIR a NoteGrant answers, or the
+// NoteRenew a NoteRenewed answers. The server counts it from when it
+// received that request, which is later, so the server's end of a lease is
+// never before the relay's.
+const LeaseTerm = time.Second
+
+// Lease message kinds (NoteMsg.Kind).
+const (
+	// NoteGrant (server to relay, ahead of the MKDIR reply it rides on): the
+	// new directory Node is leased as Lease; Ref is the MKDIR's unique; Attr
+	// its attributes.
+	NoteGrant uint32 = 1
+	// NoteAttr (server to relay, ahead of the reply of the request that
+	// changed them): the leased directory's attributes are now Attr.
+	NoteAttr uint32 = 2
+	// NoteRevoke (server to relay): stop using Lease; answer NoteRevoked
+	// with the same Ref once nothing the guest kernel holds rests on it.
+	NoteRevoke uint32 = 3
+	// NoteRenewed (server to relay): every lease the relay holds that the
+	// server has not revoked before this note lasts LeaseTerm from when the
+	// relay sent NoteRenew Ref.
+	NoteRenewed uint32 = 4
+	// NoteRevoked (relay to server): the answer to NoteRevoke Ref.
+	NoteRevoked uint32 = 5
+	// NoteRenew (relay to server): renew my leases (answered NoteRenewed
+	// Ref); IDs are leases I gave up by myself since the last one.
+	NoteRenew uint32 = 6
+)
+
+// AttrLen is the size of struct fuse_attr.
+const AttrLen = 88
+
+// MaxNoteIDs bounds the IDs of one NoteMsg.
+const MaxNoteIDs = 4096
+
+// NoteMsg is the payload of a Note frame.
+type NoteMsg struct {
+	Kind  uint32
+	Lease uint64
+	Node  uint64
+	Ref   uint64
+	Attr  []byte   // NoteGrant, NoteAttr: AttrLen bytes
+	IDs   []uint64 // NoteRenew
+}
+
+// Encode returns the payload of a Note frame:
+//
+//	u32 kind | u32 0 | u64 lease | u64 node | u64 ref | u32 attr len | u32 ids | attr | ids
+func (m NoteMsg) Encode() []byte {
+	b := make([]byte, 0, 40+len(m.Attr)+8*len(m.IDs))
+	b = binary.LittleEndian.AppendUint32(b, m.Kind)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint64(b, m.Lease)
+	b = binary.LittleEndian.AppendUint64(b, m.Node)
+	b = binary.LittleEndian.AppendUint64(b, m.Ref)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.Attr)))
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.IDs)))
+	b = append(b, m.Attr...)
+	for _, id := range m.IDs {
+		b = binary.LittleEndian.AppendUint64(b, id)
+	}
+	return b
+}
+
+// DecodeNote parses a Note payload.
+func DecodeNote(p []byte) (NoteMsg, error) {
+	if len(p) < 40 {
+		return NoteMsg{}, ErrMalformed
+	}
+	var m NoteMsg
+	m.Kind = binary.LittleEndian.Uint32(p)
+	m.Lease = binary.LittleEndian.Uint64(p[8:])
+	m.Node = binary.LittleEndian.Uint64(p[16:])
+	m.Ref = binary.LittleEndian.Uint64(p[24:])
+	na := int(binary.LittleEndian.Uint32(p[32:]))
+	ni := int(binary.LittleEndian.Uint32(p[36:]))
+	if (na != 0 && na != AttrLen) || ni > MaxNoteIDs || len(p) != 40+na+8*ni {
+		return NoteMsg{}, ErrMalformed
+	}
+	if na > 0 {
+		m.Attr = append([]byte(nil), p[40:40+na]...)
+	}
+	for i := 0; i < ni; i++ {
+		m.IDs = append(m.IDs, binary.LittleEndian.Uint64(p[40+na+8*i:]))
+	}
+	return m, nil
+}
 
 // MaxAttachment bounds an attachment id.
 const MaxAttachment = 1024

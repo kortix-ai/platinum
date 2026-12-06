@@ -140,6 +140,7 @@ type lease struct {
 	renewedAt   time.Time
 	loaded      map[uint64]bool     // dirs authoritative in the local cache
 	negs        map[negKey]struct{} // negative entries given to the kernel with a lease-long TTL (fastpaths.go)
+	subUntil    time.Time           // a guest relies on the lease until then (sublease.go)
 	// tree delete (rmtree.go): dir ino → absolute queue positions of queued
 	// ops naming it as a parent; queued ops that are removals; the trash dir
 	byParent   map[uint64][]int
@@ -1711,6 +1712,13 @@ func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno
 
 func (c *Client) finishRelease(l *lease, why string) {
 	l.mu.Lock()
+	if l.finished || l.lost {
+		l.mu.Unlock()
+		return
+	}
+	// A guest's relay may still answer lookups from the lease (sublease.go):
+	// metad must not hand the subtree on before it has stopped.
+	l.subleaseWait()
 	if l.finished || l.lost {
 		l.mu.Unlock()
 		return

@@ -331,6 +331,7 @@ type stats struct {
 	leases         atomic.Int64
 	releases       atomic.Int64
 	recalls        atomic.Int64
+	subleases      atomic.Int64 // sublease terms given (sublease.go)
 	localOps       atomic.Int64
 	batches        atomic.Int64
 	batchFails     atomic.Int64

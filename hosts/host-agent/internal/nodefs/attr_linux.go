@@ -46,6 +46,7 @@ func (s *Session) setFeatures(f uint32) {
 	}
 	s.fileAttr.Store(int64(t))
 	s.storeOK.Store(f&nodefswire.FeatureOrderedStore != 0)
+	s.leaseOK.Store(f&nodefswire.FeatureDirLease != 0)
 }
 
 // attrTimeout is how long the guest may cache the attributes of an object

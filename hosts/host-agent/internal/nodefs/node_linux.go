@@ -307,6 +307,8 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 	if n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
+	p := n.volPath()
+	defer n.s.touch(true, parentOf(p), p)()
 	if fh, ok := f.(*file); ok && fh != nil {
 		return fh.Setattr(ctx, in, out)
 	}
@@ -372,6 +374,9 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	if n.s.opts.ReadOnly && (flags&syscall.O_ACCMODE != syscall.O_RDONLY || flags&syscall.O_TRUNC != 0) {
 		return nil, 0, syscall.EROFS
+	}
+	if writable(flags) {
+		defer n.s.touchKid(n)()
 	}
 	// The root stays referenced until the handle is in the session's table,
 	// so a Reroot that waits for the old root's ops finds it there.
@@ -719,6 +724,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if n.s.handlesFull() {
 		return nil, nil, 0, syscall.EMFILE // before the file is made, as a local open would
 	}
+	defer n.s.touch(true, n.volPath())()
 	var ch *fs.Inode
 	var fh *file
 	r := n.s.rootGet() // until the handle is in the table (Open)
@@ -784,6 +790,7 @@ func (n *node) makeEntry(ctx context.Context, name string, out *fuse.EntryOut, m
 	if !validName(name) {
 		return nil, syscall.EINVAL
 	}
+	defer n.s.touch(true, n.volPath())()
 	var ch *fs.Inode
 	errno := n.withDir(func(dfd int) syscall.Errno {
 		if err := mk(dfd); err != nil {
@@ -805,9 +812,13 @@ func (n *node) makeEntry(ctx context.Context, name string, out *fuse.EntryOut, m
 }
 
 func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	return n.makeEntry(ctx, name, out, func(dfd int) error {
+	ch, errno := n.makeEntry(ctx, name, out, func(dfd int) error {
 		return unix.Mkdirat(dfd, name, mode&07777)
 	})
+	if errno == 0 {
+		n.s.noteMkdir(ctx, path.Join(n.volPath(), name), ch)
+	}
+	return ch, errno
 }
 
 func (n *node) Mknod(ctx context.Context, name string, mode, dev uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
@@ -842,6 +853,7 @@ func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 	if !validName(name) {
 		return nil, syscall.EINVAL
 	}
+	defer n.s.touch(true, n.volPath(), parentOf(t.volPath()))()
 	var ch *fs.Inode
 	r := n.s.rootGet()
 	defer r.put()
@@ -874,6 +886,11 @@ func (n *node) remove(name string, flags int) syscall.Errno {
 	if !validName(name) {
 		return syscall.EINVAL
 	}
+	dir := n.volPath()
+	if flags&unix.AT_REMOVEDIR != 0 {
+		defer n.s.touchTree(path.Join(dir, name))()
+	}
+	defer n.s.touch(true, dir)()
 	errno := n.withDir(func(dfd int) syscall.Errno {
 		return fs.ToErrno(unix.Unlinkat(dfd, name, flags))
 	})
@@ -900,6 +917,10 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if !validName(name) || !validName(newName) || flags&unix.RENAME_WHITEOUT != 0 {
 		return syscall.EINVAL
 	}
+	od, nd := n.volPath(), np.volPath()
+	defer n.s.touchTree(path.Join(od, name))()
+	defer n.s.touchTree(path.Join(nd, newName))()
+	defer n.s.touch(true, od, nd)()
 	r := n.s.rootGet()
 	defer r.put()
 	errno := n.withDirAt(r, func(odfd int) syscall.Errno {
@@ -1026,6 +1047,8 @@ func (n *node) Setxattr(ctx context.Context, attr string, data []byte, flags uin
 	if n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
+	vp := n.volPath()
+	defer n.s.touch(true, parentOf(vp), vp)()
 	errno := n.withXattrFd(func(p string) syscall.Errno {
 		return fs.ToErrno(unix.Setxattr(p, attr, data, int(flags)))
 	})
@@ -1042,6 +1065,8 @@ func (n *node) Removexattr(ctx context.Context, attr string) syscall.Errno {
 	if n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
+	vp := n.volPath()
+	defer n.s.touch(true, parentOf(vp), vp)()
 	errno := n.withXattrFd(func(p string) syscall.Errno {
 		return fs.ToErrno(unix.Removexattr(p, attr))
 	})

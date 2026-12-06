@@ -339,6 +339,12 @@ func (h *Hub) Reroot(from, to string, wait time.Duration) (RerootStats, error) {
 		gate.release()
 	})
 	defer stuck.Stop()
+	// Guest directory leases rest on the old client's lease (lease_linux.go):
+	// end them before any op is served from the new one.
+	lt := h.leasesOf(key)
+	lt.frozen.Add(1)
+	defer lt.frozen.Add(-1)
+	h.endLeases(key, nil)
 	var olds []*rootRef
 	for _, w := range swaps {
 		s := w.s

@@ -64,4 +64,10 @@
 // guest sharing the root when a path changes, asynchronously, so readers
 // that keep a file open and cached directory attributes catch up within
 // one transport hop.
+//
+// A guest may hold a lease on a directory it made (lease_linux.go): its
+// relay then answers the directory's GETATTR and the LOOKUPs of names it
+// does not have, and its kernel caches the files in it for longer. Any
+// other change there, from another guest or another host, waits for the
+// lease to end first.
 package nodefs

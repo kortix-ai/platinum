@@ -139,6 +139,13 @@ type Hub struct {
 	// handles: peer -> *atomic.Int64, the files and directory streams its
 	// sessions hold (Config.MaxHandlesPerPeer)
 	handles sync.Map
+
+	// Directory leases (lease_linux.go): the table of each root, lease
+	// ids, and the keeper that watches the host client's leases.
+	lmu        sync.Mutex
+	leaseTabs  map[string]*leaseTable
+	leaseIDs   atomic.Uint64
+	keeperOnce sync.Once
 }
 
 // peerHandles is the open-handle count of peer's sessions.
@@ -260,6 +267,20 @@ type Session struct {
 	openID    sync.Map
 	attrSkips atomic.Uint64
 	attrStale atomic.Uint64
+
+	// Directory leases (lease_linux.go): whether the relay takes them, the
+	// root's table, this session's leases by id and by FUSE node id, the
+	// directories its MKDIRs made (by cancel channel, for the grant), and
+	// counts.
+	leaseOK       atomic.Bool
+	lt            atomic.Pointer[leaseTable]
+	leaseMu       sync.Mutex
+	leases        map[uint64]*dirLease
+	leaseByNode   map[uint64]*dirLease
+	mkdirs        sync.Map
+	leaseGrants   atomic.Uint64
+	leaseRevokes  atomic.Uint64
+	leaseTimeouts atomic.Uint64
 
 	torn     sync.Once
 	done     chan struct{}
@@ -462,6 +483,9 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		done:     make(chan struct{}),
 		served:   make(chan struct{}),
 		teardown: make(chan struct{}),
+
+		leases:      map[uint64]*dirLease{},
+		leaseByNode: map[uint64]*dirLease{},
 	}
 	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
@@ -604,7 +628,12 @@ func (r *rawFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out
 
 func (r *rawFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out *fuse.EntryOut) fuse.Status {
 	start := r.s.attrStart()
-	return r.entry(start, r.RawFileSystem.Mkdir(cancel, in, name, out), out)
+	st := r.entry(start, r.RawFileSystem.Mkdir(cancel, in, name, out), out)
+	if g, ok := r.s.mkdirs.LoadAndDelete(cancel); ok && st == fuse.OK {
+		// The grant goes out ahead of this reply (lease_linux.go).
+		r.s.grant(in.Unique, out.NodeId, g.(mkdirGrant))
+	}
+	return st
 }
 
 func (r *rawFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *fuse.EntryOut) fuse.Status {
@@ -642,6 +671,7 @@ func (r *rawFS) ReadDirPlus(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.D
 
 func (r *rawFS) Forget(nodeid, nlookup uint64) {
 	r.s.forgetAttrs(nodeid)
+	r.s.leaseForget(nodeid)
 	r.RawFileSystem.Forget(nodeid, nlookup)
 }
 
@@ -763,6 +793,7 @@ func (s *Session) tearDown() {
 	s.torn.Do(func() {
 		s.hub.leave(s)
 		close(s.teardown)
+		s.endLeases()
 		s.filesMu.Lock()
 		files, dirs := s.files, s.dirs
 		s.files, s.dirs = nil, nil

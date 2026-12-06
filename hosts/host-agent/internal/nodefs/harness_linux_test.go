@@ -288,6 +288,7 @@ func pair(t testing.TB, opts Options) (root string, a, b *guest) {
 func TestGuestRelayCopyIsCurrent(t *testing.T) {
 	for _, c := range []struct{ ours, theirs string }{
 		{"internal/nodefsrelay/relay_linux.go", "../../../invm-agent/internal/nodefsrelay/relay_linux.go"},
+		{"internal/nodefsrelay/lease_linux.go", "../../../invm-agent/internal/nodefsrelay/lease_linux.go"},
 		{"nodefswire/wire.go", "../../../invm-agent/internal/nodefswire/wire.go"},
 	} {
 		ours, err := os.ReadFile(c.ours)
