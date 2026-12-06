@@ -49,7 +49,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
-func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clearSSHKeys bool) (any, error) {
+func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clearSSHKeys, durable bool) (any, error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -172,7 +172,11 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	go guestSyncClock(sandboxID)
 	// Restore needs cpu/ram for the cold boot (no config.json to read them
 	// from) — persist alongside.
-	snapMetaB, _ := json.Marshal(map[string]any{"diskOnly": true, "cpu": v.cpu, "ramMb": v.ramMb})
+	snapMeta := map[string]any{"diskOnly": true, "cpu": v.cpu, "ramMb": v.ramMb}
+	if durable {
+		snapMeta["durable"] = true // outlives the sandbox (snapshot_durable.go)
+	}
+	snapMetaB, _ := json.Marshal(snapMeta)
 	if err := os.WriteFile(filepath.Join(snapDir, "snap-meta.json"), snapMetaB, 0644); err != nil {
 		return nil, fmt.Errorf("write snap-meta: %w", err)
 	}

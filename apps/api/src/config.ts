@@ -253,9 +253,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // Per-org booleans; each field's resolver (execWaitComingUpEnabled, templateDensifyEnabled,
 // restoreFastNetEnabled, execLongStreamEnabled,
 // schedBurstSpreadEnabled, spawnFewerRoundTripsEnabled, ...) says what it turns on.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips']);
-
-
+// durableSnapshots: one org's user snapshots outlive their sandbox (durableSnapshotsEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -332,6 +331,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // One org's create burst waits for spawn slots with burst room: orgSpawnBurstQueue().
   'spawnBurstQueue',
+  // User snapshots that outlive their sandbox, for one org: flags.durable_snapshots, durableSnapshotsEnabled().
+  'durableSnapshots',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
@@ -1231,6 +1232,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.live_image_max_age_hours': { type: 'number', default: 24, min: 1, max: 168, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of hours, got ${j(v)}`), category: 'limits', description: 'Browsers: the oldest a live template may be and still serve creates (browsers.live_image), from its bake: a running Chromium resumed from it sees a wall clock that jumped by this much at most, and the identifiers its profile made at the bake (browsers/liveImage.ts) are shared by its clones for at most this long. The home region bakes the next one an hour before the current one reaches it. A create finding none younger takes the regular template.' },
   'browsers.answer_at_restore': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: a POST /v1/browsers with a managed proxy whose browser was restored from the template image answers once its sandbox runs and its CDP proxy listens, as a create with no proxy already does, instead of after the exit check (browsers/service.ts; Dev 2026-12-04: the exit check is 1.2-1.5 s of the create). The CDP proxy holds every client connection until the check has passed (and Chromium answers), at most 30 s, so no client reaches a browser whose exit is unchecked. The answer then reads status "starting" and no exit_ip; GET shows running and the exit once the check is done. A dead or out-of-country exit is no longer the create\'s error: held connections are refused (the edge answers 502), the browser becomes failed with the reason in last_error, and its sandbox is deleted. Off by default. Per-org: limits.org_overrides[orgId].browserAnswerAtRestore = true turns one org on while this is off, false turns one org off.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
+  'flags.durable_snapshots': { type: 'boolean', default: false, category: 'flags', description: 'User snapshots outlive their sandbox: deleting a sandbox keeps its snapshots (still billed as snapshot storage) until each is deleted, and POST /v1/sandboxes/from-snapshot creates sandboxes from them. Off by default; an org\'s own durableSnapshots wins either way (durableSnapshotsEnabled).' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
@@ -1789,6 +1791,7 @@ export const K = {
   BROWSERS_CAMO_WAVE3: 'browsers.camo_wave3',
   BROWSERS_CAMO_WAVE4: 'browsers.camo_wave4',
   INFERENCE_ENABLED: 'flags.inference_enabled',
+  DURABLE_SNAPSHOTS: 'flags.durable_snapshots',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
   VOL_EXCLUSIVE_MOUNTS: 'flags.vol_exclusive_mounts_enabled',
@@ -2928,6 +2931,21 @@ export function inferenceEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.INFERENCE_ENABLED);
+}
+
+/**
+ * Durable snapshots for one org (snapshotsDurable.ts): its user snapshots outlive
+ * their sandbox. The org's own `durableSnapshots` wins either way, else
+ * flags.durable_snapshots (off). Decided when a snapshot is taken, and stored on
+ * its row, so turning the setting off later never deletes a kept snapshot.
+ */
+export function durableSnapshotsEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { durableSnapshots?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.durableSnapshots; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.DURABLE_SNAPSHOTS);
 }
 
 /**

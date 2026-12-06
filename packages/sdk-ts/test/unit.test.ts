@@ -7,7 +7,7 @@ import {
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError,
   AtomicReplaceUnsupportedError,
-  MAX_EXEC_TIMEOUT_MS,
+  MAX_EXEC_TIMEOUT_MS, FILE_WRITE_PART_BYTES,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -1528,6 +1528,194 @@ test('browsers: create sends max_duration_minutes and on_expire, and limits() re
   expect(`${calls[1].method} ${calls[1].url.pathname}`).toBe('GET /v1/browsers/limits');
   expect(l).toMatchObject({ running: 2, max_running: 4, available: 2 });
   expect(l.prices).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
+});
+
+// Durable snapshots: a new sandbox from a snapshot id, and snapshots by id alone.
+test('sandboxes.fromSnapshot posts the snapshot id, asks the server to wait, and polls until running', async () => {
+  let gets = 0;
+  const { dn, calls } = client((call) => {
+    if (call.method === 'POST') return json(201, { id: 'sbx_new', snapshot_id: 'snap_1', snapshot_of: 'sbx_gone', state: 'resuming' });
+    gets++;
+    return json(200, { id: 'sbx_new', state: gets < 2 ? 'resuming' : 'running' });
+  });
+  const sbx = await dn.sandboxes.fromSnapshot('snap_1', { waitForRunning: true, waitTimeoutMs: 5_000 });
+  expect(sbx.id).toBe('sbx_new');
+  expect(calls[0].method).toBe('POST');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/from-snapshot');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ snapshot_id: 'snap_1' });
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBe('running');
+  expect(gets).toBe(2);
+});
+
+test('sandboxes.fromSnapshot without waiting makes one request', async () => {
+  const { dn, calls } = client(() => json(201, { id: 'sbx_new', state: 'resuming' }));
+  await dn.sandboxes.fromSnapshot('snap_1');
+  expect(calls.length).toBe(1);
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBeNull();
+});
+
+test('snapshots.get and snapshots.delete address a snapshot by its id alone, and refuse a path in it', async () => {
+  const { dn, calls } = client((call) => json(200, call.method === 'GET'
+    ? { id: 'snap_1', sandboxId: 'sbx_gone', durable: true, sandbox_deleted: true }
+    : { id: 'snap_1', deleted: true }));
+  expect((await dn.snapshots.get('snap_1')).durable).toBe(true);
+  expect((await dn.snapshots.delete('snap_1')).deleted).toBe(true);
+  expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
+    'GET /v1/sandboxes/snapshots/snap_1', 'DELETE /v1/sandboxes/snapshots/snap_1',
+  ]);
+  await expect(dn.snapshots.delete('../sbx_x')).rejects.toThrow();
+  expect(calls.length).toBe(2);
+});
+
+// resume() used to return as soon as POST /resume was accepted (state
+// `starting`), so a command sent right after it got 409 sandbox_not_running.
+// It now waits for `running`, the way pause() waits for `stopped`.
+test('resume() asks the server to wait for running and returns only once running', async () => {
+  let gets = 0;
+  const { dn, calls } = client((call) => {
+    if (call.method === 'POST') return json(202, { id: 'sbx_1', state: 'starting' });
+    gets++;
+    return json(200, { id: 'sbx_1', state: gets < 2 ? 'starting' : 'running' });
+  });
+  await new Sandbox(dn, 'sbx_1').resume({ waitTimeoutMs: 5_000 });
+  expect(calls[0].method).toBe('POST');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/resume');
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBe('running');
+  expect(calls[0].url.searchParams.get('wait_timeout_ms')).toBe('5000');
+  expect(gets).toBe(2);
+});
+
+test('resume() makes one request when the server already answers running', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'sbx_1', state: 'running' }));
+  await new Sandbox(dn, 'sbx_1').resume();
+  expect(calls.length).toBe(1);
+  expect(calls[0].url.searchParams.get('wait_timeout_ms')).toBe('30000');
+});
+
+test('resume() spends one budget across the server hold and its polls, and a failed resume throws', async () => {
+  const stuck = client((call) => json(call.method === 'POST' ? 202 : 200, { id: 'sbx_1', state: 'starting' }));
+  const t0 = Date.now();
+  await expect(new Sandbox(stuck.dn, 'sbx_1').resume({ waitTimeoutMs: 200 })).rejects.toBeInstanceOf(PlatinumTimeoutError);
+  expect(Date.now() - t0).toBeLessThan(1_500);
+  const failed = client((call) => json(call.method === 'POST' ? 202 : 200, { id: 'sbx_1', state: call.method === 'POST' ? 'starting' : 'failed-start' }));
+  await expect(new Sandbox(failed.dn, 'sbx_1').resume({ waitTimeoutMs: 5_000 })).rejects.toThrow();
+});
+
+// files.write of any size: the edge refuses a request body over 100 MB before it
+// reaches the API, and a control plane may state a lower per-write limit.
+describe('files.write in parts', () => {
+  const bodyText = async (b: unknown) => new TextDecoder().decode(b instanceof Blob ? new Uint8Array(await b.arrayBuffer()) : b as Uint8Array);
+  const filesFake = (opts: { put?: (call: Call) => Response | undefined; exitCode?: number } = {}) => client((call) => {
+    if (call.method === 'PUT') return opts.put?.(call) ?? json(200, { ok: true });
+    return json(200, { result: { stdout: '', stderr: opts.exitCode ? 'cat: write error' : '', exit_code: opts.exitCode ?? 0 } });
+  });
+  const putPaths = (calls: Call[]) => calls.filter((c) => c.method === 'PUT').map((c) => c.url.searchParams.get('path')!).sort();
+  const execArgv = (calls: Call[]) => calls.filter((c) => c.method === 'POST').map((c) => JSON.parse(c.body as string).cmd as string[]);
+
+  test('a 413 that states max_bytes resends the body in parts of that size, joined in place by one exec', async () => {
+    const { dn, calls } = filesFake({
+      put: (c) => c.url.searchParams.get('path') === '/w/out.txt'
+        ? json(413, { error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: 4 })
+        : undefined,
+    });
+    await new Sandbox(dn, 'sbx_1').files.write('/w/out.txt', 'abcdefghij');
+    const parts = putPaths(calls).filter((p) => p !== '/w/out.txt');
+    expect(parts.length).toBe(3);
+    for (const [i, p] of parts.entries()) expect(p).toMatch(new RegExp(`^/w/\\.pt-part-[0-9a-f]{12}-${i}$`));
+    const bodies = await Promise.all(calls.filter((c) => parts.includes(c.url.searchParams.get('path')!))
+      .sort((a, b) => a.url.searchParams.get('path')!.localeCompare(b.url.searchParams.get('path')!)).map((c) => bodyText(c.body)));
+    expect(bodies).toEqual(['abcd', 'efgh', 'ij']);
+    const [join] = execArgv(calls);
+    expect(join.slice(0, 2)).toEqual(['sh', '-c']);
+    expect(join[2]).toContain('cat -- "$@" > "$d"');
+    expect(join.slice(3)).toEqual(['sh', '/w/out.txt', ...parts]);
+  });
+
+  test('a body over one part never tries a single request; an atomic write joins into a temp file and renames it', async () => {
+    const { dn, calls } = filesFake();
+    await new Sandbox(dn, 'sbx_1').files.write('/big.bin', new Uint8Array(FILE_WRITE_PART_BYTES + 5), { atomic: true });
+    const puts = calls.filter((c) => c.method === 'PUT');
+    expect(puts.every((c) => c.url.pathname === '/v1/sandboxes/sbx_1/files')).toBe(true);
+    expect(putPaths(calls).some((p) => p === '/big.bin')).toBe(false);
+    const sizes = puts.map((c) => (c.body as Uint8Array).byteLength).sort((a, b) => a - b);
+    expect(sizes).toEqual([5, FILE_WRITE_PART_BYTES]);
+    const [join] = execArgv(calls);
+    expect(join[2]).toContain('mv -f -- "$t" "$d"');
+    expect(join[4]).toBe('/big.bin');
+    expect(join[5]).toMatch(/^\/\.pt-part-[0-9a-f]{12}-all$/);
+    expect(join.slice(6)).toEqual(putPaths(calls));
+  });
+
+  test('a failed part removes the parts and throws; nothing is joined', async () => {
+    const { dn, calls } = filesFake({ put: (c) => c.url.searchParams.get('path')!.endsWith('-1') ? json(500, { error: 'boom' }) : undefined });
+    await expect(new Sandbox(dn, 'sbx_1').files.write('rel.bin', new Uint8Array(FILE_WRITE_PART_BYTES * 2 + 1))).rejects.toBeInstanceOf(PlatinumError);
+    const argv = execArgv(calls);
+    expect(argv.length).toBe(1);
+    expect(argv[0].slice(0, 3)).toEqual(['rm', '-f', '--']);
+    expect(argv[0].slice(3).filter((p) => !p.endsWith('-all')).sort()).toEqual(putPaths(calls));
+    expect(argv[0].slice(3).every((p) => /^\.pt-part-[0-9a-f]{12}-([0-2]|all)$/.test(p))).toBe(true);
+  });
+
+  test('a join that exits non-zero throws file_write_join_failed and removes the parts', async () => {
+    const { dn, calls } = filesFake({ exitCode: 1 });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', new Uint8Array(FILE_WRITE_PART_BYTES + 1)).catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.code).toBe('file_write_join_failed');
+    const [join, rm] = execArgv(calls);
+    expect(join[0]).toBe('sh');
+    expect(rm.slice(0, 3)).toEqual(['rm', '-f', '--']);
+    expect(rm.slice(3, 5).sort()).toEqual(putPaths(calls));
+  });
+
+  test('the first failed part stops the rest, and the parts are removed only once nothing is uploading', async () => {
+    let inFlight = 0;
+    let inFlightAtRemove = -1;
+    const { dn, calls } = client(async (call) => {
+      if (call.method === 'PUT') {
+        const i = Number(call.url.searchParams.get('path')!.split('-').pop());
+        if (i === 0) return json(500, { error: 'boom' });
+        inFlight++;
+        await new Promise((r) => setTimeout(r, 30));
+        inFlight--;
+        return json(200, { ok: true });
+      }
+      inFlightAtRemove = inFlight;
+      return json(200, { result: { stdout: '', stderr: '', exit_code: 0 } });
+    });
+    // 4 MiB parts (a 413 states the limit) of a 40 MiB body: 10 parts, 4 in flight.
+    let first = true;
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const body = new Uint8Array(40 * 1024 * 1024);
+    const orig = dn.request.bind(dn);
+    (dn as any).request = async (...a: any[]) => {
+      if (first && a[0] === 'PUT') { first = false; throw new PlatinumError(413, { code: 'payload_too_large', max_bytes: 4 * 1024 * 1024 }, 'too large', 'payload_too_large'); }
+      return orig(...a);
+    };
+    await expect(sbx.files.write('/x', body)).rejects.toBeInstanceOf(PlatinumError);
+    const puts = calls.filter((c) => c.method === 'PUT').length;
+    expect(puts).toBeLessThanOrEqual(4);
+    expect(inFlightAtRemove).toBe(0);
+    const [rm] = execArgv(calls);
+    expect(rm.slice(0, 3)).toEqual(['rm', '-f', '--']);
+  });
+
+  test('a body that would take more than 256 parts is refused before any request', async () => {
+    const { dn, calls } = filesFake({
+      put: () => json(413, { code: 'payload_too_large', max_bytes: 1024 }),
+    });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', new Uint8Array(1024 * 257)).catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.status).toBe(413);
+    expect(calls.length).toBe(1);
+  });
+
+  test('the edge\'s HTML 413 (no max_bytes) on a small write is thrown as it was', async () => {
+    const { dn, calls } = filesFake({ put: () => new Response('<html>413 Payload Too Large</html>', { status: 413 }) });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', 'hi').catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.status).toBe(413);
+    expect(calls.length).toBe(1);
+  });
 });
 
 // The API answers 500 exec_reply_cut when the command ran and its reply was cut

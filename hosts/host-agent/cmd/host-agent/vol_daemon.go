@@ -1282,6 +1282,9 @@ func volBeatFields(body map[string]any) {
 	// (the orphan sweep's, the secrets beat at start) as an agent that predates it and drops it.
 	// The giga check reads it to tell an old host from a fork stop that degraded.
 	body["forkKeepMemoryV"] = forkKeepMemoryWireVersion
+	// sandbox.delete keeps durable snapshots (snapshot_durable.go). The same rule: on every beat
+	// that carries volV, so the CP marks a snapshot durable only on a host that will keep it.
+	body["durableSnapshotsV"] = durableSnapshotsWireVersion
 	if volCapable.Load() {
 		body["volPrewarmV"] = volPrewarmV
 		body["volChunkV"] = vold.VolChunkV

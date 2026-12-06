@@ -3342,6 +3342,9 @@ func handle(ctx context.Context, c hostCommand) {
 			ScrubEnv     []string `json:"scrubEnv,omitempty"`
 			ClearTmp     bool     `json:"clearTmp,omitempty"`
 			ClearSSHKeys bool     `json:"clearSshKeys,omitempty"`
+			// A durable snapshot (CP snapshotsDurable.ts) outlives its sandbox:
+			// recorded in its snap-meta.json, so sandbox.delete keeps its dir.
+			Durable bool `json:"durable,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -3352,7 +3355,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// — a single VM can only be paused by one caller at a time.
 		mu, release := snapTemplateLock("snap:" + p.SandboxID)
 		mu.Lock()
-		res, err := snapshotVM(p.SandboxID, p.SnapshotID, p.ScrubEnv, p.ClearTmp, p.ClearSSHKeys)
+		res, err := snapshotVM(p.SandboxID, p.SnapshotID, p.ScrubEnv, p.ClearTmp, p.ClearSSHKeys, p.Durable)
 		release() // unlock + reap the per-sandbox map entry
 		if err != nil {
 			errMsg = err.Error()
@@ -7687,11 +7690,14 @@ func removeSandboxLocalArtifacts(sandboxID string) error {
 	//
 	// The jaildir is going, so the address it was holding must go with it.
 	releaseStoppedIPHold(sandboxID)
-	for _, dir := range []string{"vms", "snapshots", "snap-upload"} {
+	for _, dir := range []string{"vms", "snap-upload"} {
 		if err := os.RemoveAll(filepath.Join(dataRoot, dir, sandboxID)); err != nil {
 			log.Printf("[host-agent] sandbox.delete %s: remove %s/ failed: %v", sandboxID, dir, err)
 		}
 	}
+	// snapshots/<id>: every snapshot but the durable ones, which outlive the
+	// sandbox until each is deleted itself (snapshot_durable.go).
+	removeSnapshotsKeepingDurable(sandboxID)
 	for _, tarDir := range []string{"archive", "backups"} {
 		p := filepath.Join(dataRoot, tarDir, sandboxID+".tar.zst")
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {

@@ -11,7 +11,7 @@ import { hostname } from 'node:os';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { moveInvitation } from '../inviteState';
-import { hostCommands, hosts, sandboxes, templates } from '../db/schema';
+import { hostCommands, hosts, sandboxes, snapshots, templates } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -2517,6 +2517,34 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // (b2) durable snapshots (snapshotsDurable.ts) outlive their sandbox, so the
+    //     deletes above keep them on the host. Reclaiming the org's storage takes
+    //     them too: each one's bill settled and its row removed in one
+    //     transaction, then its host told to remove the dir.
+    const durableRows = await db.execute(sql`
+      SELECT s.id, s.sandbox_id, COALESCE(s.host_id, sb.host_id) AS holder
+        FROM snapshots s JOIN sandboxes sb ON sb.id = s.sandbox_id
+       WHERE sb.org_id = ${orgId} AND s.durable`) as any[];
+    let durableDeleted = 0;
+    if (durableRows.length) {
+      const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
+      const { shipKeys } = await import('../billingSettlementShip');
+      const meterCtx = await snapshotSettleCtx([orgId]);
+      for (const d of durableRows) {
+        const keys = await db.transaction(async (tx) => {
+          const owed = meterCtx ? await settleSnapshotTx(tx, d.id, Date.now(), meterCtx) : [];
+          await tx.delete(snapshots).where(eq(snapshots.id, d.id));
+          return owed;
+        });
+        if (keys.length) await shipKeys(keys);
+        if (d.holder) {
+          await enqueueHostCommand({ hostId: d.holder, sandboxId: d.sandbox_id, op: 'snapshot.delete', payload: { sandboxId: d.sandbox_id, snapshotId: d.id } });
+          commandsEnqueued++;
+        }
+        durableDeleted++;
+      }
+    }
+
     // (c) trailing cas.gc on every host we touched — reclaims the chunks the
     //     now-removed rootfs files uniquely referenced. Enqueued LAST so the
     //     evict/delete RemoveAll's land first (host processes its queue in order).
@@ -2533,6 +2561,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       dry_run: false,
       executed: {
         templates_deprecated: purgeTpls.length,
+        durable_snapshots_deleted: durableDeleted,
         sandboxes_deleted: sbxRows.length,
         host_commands_enqueued: commandsEnqueued,
         cas_gc_hosts: [...touchedHosts],
