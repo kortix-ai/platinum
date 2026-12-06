@@ -90,3 +90,16 @@ test('under a tight spawn room no pool starves another (2026-12-06: 59 2-vCPU jo
   expect(plan.find((p) => p.pool === 'o/2vcpu')?.n ?? 0).toBeGreaterThan(0);
   expect(plan[0]!.pool).toBe('o/4vcpu');   // the longest-waiting pool still goes first
 });
+
+test('a -priority pool is served first and in full, however new its jobs (2026-12-06: a prod deploy waited 5 min, its host roll 15, behind 90-odd CI jobs)', () => {
+  const ci = d('o/ci', 94, 0, 100, 'platinum-4vcpu-ubuntu-2404');
+  const rel = { ...d('o/rel', 2, 0, 900, 'platinum-4vcpu-ubuntu-2404-priority'), priority: true };
+  expect(planSpawns([ci, rel], 40, 5, 70)).toEqual([
+    { pool: 'o/rel', label: 'platinum-4vcpu-ubuntu-2404-priority', n: 2 },
+    { pool: 'o/ci', label: 'platinum-4vcpu-ubuntu-2404', n: 3 },
+  ]);
+  // Room for one: the priority job gets it.
+  expect(planSpawns([ci, rel], 40, 1, 70)).toEqual([{ pool: 'o/rel', label: 'platinum-4vcpu-ubuntu-2404-priority', n: 1 }]);
+  // Covered priority demand takes nothing.
+  expect(planSpawns([ci, { ...rel, unbound: 2 }], 40, 5, 70)).toEqual([{ pool: 'o/ci', label: 'platinum-4vcpu-ubuntu-2404', n: 5 }]);
+});
