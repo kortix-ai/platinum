@@ -151,6 +151,9 @@ func (l *link) dial(ctx context.Context) (net.Conn, error) {
 	l.srv, l.cli, l.dialed = sfd, cfd, true
 	l.dials.Add(1) // after the fds: a kill that saw this dial cuts this connection
 	l.mu.Unlock()
+	if dialWrap != nil {
+		cli = dialWrap(cli)
+	}
 	go func() {
 		s, err := l.hub.ServeConn(context.Background(), srv, l.peer)
 		if err == nil {
