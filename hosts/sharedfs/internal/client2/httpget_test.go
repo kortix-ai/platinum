@@ -38,6 +38,7 @@ func TestGetBodyOneBuffer(t *testing.T) {
 	}
 	runtime.ReadMemStats(&m1)
 	per := float64(m1.TotalAlloc-m0.TotalAlloc) / n
+	t.Logf("%.0f bytes allocated per 1 MiB GET", per)
 	if per > 1.5*float64(len(body)) {
 		t.Fatalf("%.0f bytes allocated per 1 MiB GET, want about one body (%d)", per, len(body))
 	}
