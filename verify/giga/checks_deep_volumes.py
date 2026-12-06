@@ -1509,8 +1509,11 @@ def folder_cap_limits_the_file_api(ctx):
 def _folder_cap(ctx, v, cap):
     must_put(ctx, v, "/held/readme.txt", b"held")
     a, _ = ctx.create(volumes={"/m": {"volume": v, "subdir": "/held"}})
-    n = cap + (1 << 30)
-    blocks = [hashlib.sha256(b"x").hexdigest()] * ((n + (1 << 20) - 1) // (1 << 20))
+    # Whole 1 MiB blocks that each really hash to their name. The org's store is shared by every
+    # check, and a sha it holds must be planned at its stored length: a made-up name such as
+    # sha256(b"x") is refused 400 once any check has stored the 1-byte file "x".
+    n = (cap >> 20) * MIB + (1 << 30) + MIB
+    blocks = [hashlib.sha256(b"\x01" * MIB).hexdigest()] * (n // MIB)
     plan = lambda p: ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"overwrite": True, "files": [{"path": p, "size": n, "blocks": blocks}]}, timeout=60)
     code, b, _ = plan("/held/huge.bin")
     if code != 422 or not isinstance(b, dict) or b.get("code") != "sub_path_too_large" or int(b.get("max", -1)) != cap or b.get("path") != "/held":
