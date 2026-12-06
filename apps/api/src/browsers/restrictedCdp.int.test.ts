@@ -804,7 +804,8 @@ dbTest('a viewport the claimed browser cannot take: that browser goes, unbilled,
     expect(claimed.deleted_at).not.toBeNull();
     expect(claimed.idempotency_key).toBeNull();
     expect((await pg`SELECT held FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`)[0].held).toBe(true);
-    expect(await eventsOf(id)).toEqual(['browser.created', 'browser.failed']);
+    // Its caller never got its id: none of its events went out (an org's webhooks would see a browser nobody was given).
+    expect(await eventsOf(id)).toEqual([]);
     // The key now names the regular path's browser.
     const again = await call('POST', '/v1/browsers', { viewport: { width: 800, height: 400 } }, { 'idempotency-key': key });
     expect([again.status, again.body.id]).toEqual([200, r.body.id]);

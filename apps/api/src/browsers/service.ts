@@ -723,12 +723,14 @@ async function cleanIfDeleted(auth: AuthCtx, id: string): Promise<boolean> {
 // ready_at IS NULL: a create's ready write that commits first (the deadline firing as Chromium
 // answers) wins, and the browser is kept rather than failed and cleaned up after browser.ready
 // went out. False then, and nothing is deleted.
-async function failAndClean(auth: AuthCtx, id: string, why: string, afterReady = false): Promise<boolean> {
+// `silent`: no browser.failed, for a browser whose id its caller never got nor will (a warm-pool claim that
+// fell back to the regular path, claimFromPool).
+async function failAndClean(auth: AuthCtx, id: string, why: string, afterReady = false, silent = false): Promise<boolean> {
   const now = new Date();
   const failed = await db.update(browsers).set({ failedAt: now, lastError: why, updatedAt: now })
     .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt),
       afterReady ? undefined : isNull(browsers.readyAt))).returning({ id: browsers.id });
-  if (failed.length) await recordBrowserEvent(id, 'browser.failed', 'failed', why);
+  if (failed.length && !silent) await recordBrowserEvent(id, 'browser.failed', 'failed', why);
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
   if (!afterReady && row?.readyAt && !row.failedAt && !row.deletedAt) return false;
   if (!row) return true;
@@ -1741,16 +1743,12 @@ async function claimFromPool(
   const { id, sandboxId } = got;
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
   invalidateSbx(sandboxId);
-  await recordBrowserEvent(id, 'browser.created', 'starting');
-  // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
-  // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
-  // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
-  // in_progress, and an agent that cannot start fails the create with its own code and deletes the
-  // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
   // The viewport first: its windows sized, and its fingerprint and Chromium's switch rewritten, before
   // anything else runs in it (claimViewportCmd). One that cannot be applied is no browser for this
   // create: it goes, unbilled and never handed out, and the create takes the regular path. Its key is
-  // given up first, so that path can take it.
+  // given up first, so that path can take it. Its caller never learns its id, so none of its events go
+  // out either: browser.created only once the claim is this create's browser (below), and its cleanup
+  // records no browser.failed (an org's webhooks would see a browser nobody was given).
   if (input.viewport) {
     const t1 = Date.now();
     const nonce = id.slice(-12) + Date.now().toString(36);
@@ -1760,11 +1758,17 @@ async function claimFromPool(
       const why = `the warm pool's browser could not take the viewport (exit ${r?.exit_code ?? 'none'}): ${String((r as any)?.stderr ?? '').slice(0, 160)}`;
       console.warn(`[browsers] ${id}: ${why}; the regular path`);
       await db.update(browsers).set({ idempotencyKey: null, actorKey: null }).where(eq(browsers.id, id));
-      await failAndClean(auth, id, why);
+      await failAndClean(auth, id, why, false, true);
       return null;
     }
     console.log(`[browsers] ${id}: warm pool claim sized to the viewport ${input.viewport.width}x${input.viewport.height} in ${Date.now() - t1} ms`);
   }
+  await recordBrowserEvent(id, 'browser.created', 'starting');
+  // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
+  // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
+  // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
+  // in_progress, and an agent that cannot start fails the create with its own code and deletes the
+  // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
   let ready = true;
   if (input.captcha) {
     try {

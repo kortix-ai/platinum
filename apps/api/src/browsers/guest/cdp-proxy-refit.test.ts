@@ -21,6 +21,8 @@ type Bounds = { left: number; top: number; width: number; height: number };
 const windows = new Map<string, { windowId: number; bounds: Bounds }>();
 const sized: Array<{ windowId: number; bounds: Bounds }> = [];
 let browserWs: ServerWebSocket<undefined> | null = null;
+/** Listeners on every method the scripted Chromium is sent. */
+const windowAsks: Array<(method: string) => void> = [];
 const fake: Server<undefined> = Bun.serve({
   port: 0,
   hostname: '127.0.0.1',
@@ -35,6 +37,7 @@ const fake: Server<undefined> = Bun.serve({
   websocket: {
     message(ws: ServerWebSocket<undefined>, data) {
       const m = JSON.parse(String(data));
+      for (const f of windowAsks) f(m.method);
       if (m.method === 'Target.setAutoAttach' && !m.sessionId) browserWs = ws;
       let result: unknown = {};
       if (m.method === 'Browser.getVersion') result = { protocolVersion: '1.3', product: 'Chrome/155.0.8059.84' };
@@ -185,4 +188,40 @@ test('no CDP proxy: exit 4; a signal with no request leaves the proxy running', 
   // Still there and still the browser's proxy: Node's default for SIGUSR2 would have ended it.
   await Bun.sleep(200);
   expect(() => process.kill(proxy.pid, 0)).not.toThrow();
+}, 15_000);
+
+// Review of #4213: `refitted` lived in the proxy's memory only, so a proxy started again after the claim
+// (its watch, a crash) opened every new window at Chromium's start size, the pool's. The fingerprint it
+// reads then (the launch file the claim rewrote) names the claim's window: that is enough to size them.
+test('a proxy started again after a claim\'s viewport sizes a new window of its Chromium\'s start size', async () => {
+  const want = viewportWindow({ width: 1024, height: 600 });
+  const g = guestDir([`PT_BROWSER_FP=${fingerprintEnv(fp).PT_BROWSER_FP}`]);
+  // What the claim left: the launch file's fingerprint with its window; Chromium still at its start size.
+  writeFileSync(join(g.L, 'fp'), b64({ ...fp, window: want }) + '\n');
+  windows.set('page-1', { windowId: 1, bounds: { left: 0, top: fp.workArea.top, ...want } });
+  startProxy(g);
+  expect(await until(() => /injector attached/.test(logOf(g)))).toBe(true);
+  windows.set('page-2', { windowId: 2, bounds: { left: 0, top: fp.workArea.top, ...fp.window } });
+  browserWs!.send(JSON.stringify({ method: 'Target.attachedToTarget', sessionId: 'browser-session',
+    params: { sessionId: 's-2', targetInfo: { targetId: 'page-2', type: 'page', url: 'about:blank', attached: true }, waitingForDebugger: true } }));
+  expect(await until(() => sized.some((x) => x.windowId === 2))).toBe(true);
+  expect(sized.find((x) => x.windowId === 2)).toEqual({ windowId: 2, bounds: { left: 0, top: fp.workArea.top, ...want } });
+  // The open page, already at the claim's size, is left as it is.
+  expect(sized.some((x) => x.windowId === 1)).toBe(false);
+}, 15_000);
+
+test('a browser no claim sized never asks for a new window\'s bounds', async () => {
+  const g = guestDir([`PT_BROWSER_FP=${fingerprintEnv(fp).PT_BROWSER_FP}`]);
+  let asked = 0;
+  const seen = (m: string) => { if (m === 'Browser.getWindowForTarget') asked++; };
+  windowAsks.push(seen);
+  try {
+    startProxy(g);
+    expect(await until(() => /injector attached/.test(logOf(g)))).toBe(true);
+    windows.set('page-2', { windowId: 2, bounds: { left: 0, top: fp.workArea.top, ...fp.window } });
+    browserWs!.send(JSON.stringify({ method: 'Target.attachedToTarget', sessionId: 'browser-session',
+      params: { sessionId: 's-2', targetInfo: { targetId: 'page-2', type: 'page', url: 'about:blank', attached: true }, waitingForDebugger: true } }));
+    await Bun.sleep(400);
+    expect([asked, sized.length]).toEqual([0, 0]);
+  } finally { windowAsks.length = 0; }
 }, 15_000);
