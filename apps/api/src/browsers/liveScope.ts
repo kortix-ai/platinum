@@ -47,6 +47,14 @@
 // requests a paused one needs), and no screencast frame, console message, binding call,
 // exception, log entry, dialog text, DOM or accessibility event. Live links are never gated:
 // they are the person's (liveRelay.ts).
+//
+// Every refusal says why the agent is held (a handoff: its id) and when to retry, in a shape the
+// agent's client passes on as it is: the agent's script (Runtime.evaluate, Runtime.callFunctionOn)
+// is answered as the script throwing it, since Playwright turns any CDP error there into
+// "Execution context was destroyed" (thrownAnswer); under block "input" a refused action carries
+// to the lookup a Playwright locator action retries with (GateState); and a context a refused
+// Runtime.evaluate named is announced again (RefusedContext), so Playwright does not keep the
+// refusal past it.
 
 import type { Socket } from 'node:net';
 
@@ -120,6 +128,112 @@ export function liveTarget(t: Target | undefined): boolean {
   return webPage(u);
 }
 
+// ── a control link's keys ───────────────────────────────────────────────────
+// Input.dispatchKeyEvent reaches Chromium's own shortcuts, not only the page: a key the page does
+// not take goes on to the browser's accelerators, in a headless Chromium too (Chrome for Testing
+// 159: Ctrl+T over CDP opened a tab; the review of #4018 saw Ctrl+= zoom a headful one, and on
+// Chromium 131 the virtual keys 235 "New" and 236 "Close" open and close tabs, closing the last
+// one quits, and Shift+Escape opens the Task Manager). CDP carries the modifiers on every event,
+// so each event is judged by itself, against lists of keys a person types and edits a page with,
+// whatever Chromium version maps the rest:
+//   no modifier, or Shift   letters, digits, punctuation, Space, Enter, Tab, Escape (not with
+//                           Shift), the editing and navigation keys, the numpad, Shift, Ctrl,
+//                           CapsLock, NumLock, and the IME's and dead keys;
+//   Ctrl                    A C V X Y Z F (select all, copy, paste, cut, redo, undo, find) and
+//                           Backspace, Delete, Home, End and the arrows;
+//   Ctrl and Shift          Z and V, and those editing keys but Delete ("Clear browsing data");
+//   Alt or Meta             nothing.
+// PageUp and PageDown with Ctrl switch tabs: refused. A key is judged by every name it carries
+// (windowsVirtualKeyCode, nativeVirtualKeyCode, code, key) and refused when any of them is not
+// on the list, or is not known.
+
+const MOD = { alt: 1, ctrl: 2, meta: 4, shift: 8 } as const;
+/** A printable character named by `key` (a symbol, an accent, an IME's composition): typed text. */
+const CHAR = -2;
+const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+/** Windows virtual key codes (ui/events/keycodes) a person types with: Backspace, Tab, Clear,
+ *  Enter, Shift, Ctrl, CapsLock, Escape, Space, PageUp to Down, Insert, Delete, 0-9, A-Z, the
+ *  numpad (96-111), NumLock, the punctuation keys (186-192, 219-223, 226) and the IME's (229). */
+const PLAIN_VK = new Set([8, 9, 12, 13, 16, 17, 20, 27, 32, ...range(33, 40), 45, 46, ...range(48, 57), ...range(65, 90),
+  ...range(96, 111), 144, ...range(186, 192), ...range(219, 223), 226, 229]);
+/** With Ctrl held: A C V X Y Z F, Shift and Ctrl themselves, Backspace (8), End and Home (35, 36),
+ *  the arrows (37-40) and Delete (46). */
+const CTRL_VK = new Set([65, 67, 86, 88, 89, 90, 70, 16, 17, 8, 35, 36, 37, 38, 39, 40, 46]);
+/** With Ctrl and Shift held: Z and V, Shift and Ctrl, and the editing keys but Delete. */
+const CTRL_SHIFT_VK = new Set([90, 86, 16, 17, 8, 35, 36, 37, 38, 39, 40]);
+const ESCAPE = 27;
+const CODE_VK: Record<string, number> = {
+  Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, ShiftLeft: 16, ShiftRight: 16, ControlLeft: 17, ControlRight: 17,
+  CapsLock: 20, Escape: 27, Space: 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38,
+  ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46, NumpadMultiply: 106, NumpadAdd: 107, NumpadComma: 108,
+  NumpadSubtract: 109, NumpadDecimal: 110, NumpadDivide: 111, NumLock: 144, Semicolon: 186, Equal: 187, Comma: 188,
+  Minus: 189, Period: 190, Slash: 191, Backquote: 192, BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222,
+  IntlBackslash: 226, IntlYen: 220, IntlRo: 226,
+};
+const KEY_VK: Record<string, number> = {
+  Backspace: 8, Tab: 9, Clear: 12, Enter: 13, Shift: 16, Control: 17, CapsLock: 20, Escape: 27, ' ': 32, PageUp: 33,
+  PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46,
+  NumLock: 144, Process: 229, '=': 187, '+': 187, '-': 189, '_': 189,
+};
+/** Every key a dispatchKeyEvent names: a virtual key code, CHAR for typed text, -1 for a name this
+ *  does not know. */
+function namedKeys(p: any): number[] {
+  const out: number[] = [];
+  for (const v of [p.windowsVirtualKeyCode, p.nativeVirtualKeyCode]) {
+    if (v === undefined || v === 0) continue;
+    out.push(Number.isSafeInteger(v) && v > 0 && v < 256 ? v : -1);
+  }
+  const fromName = (n: unknown, table: Record<string, number>, kind: 'code' | 'key') => {
+    if (n === undefined || n === '') return;
+    if (typeof n !== 'string') { out.push(-1); return; }
+    if (kind === 'code') {
+      const m = /^Key([A-Z])$/.exec(n) ?? /^Digit([0-9])$/.exec(n) ?? /^Numpad([0-9])$/.exec(n);
+      if (m) { out.push(m[1]!.charCodeAt(0) + (n.startsWith('Numpad') ? 48 : 0)); return; }
+      out.push(table[n] ?? -1);
+      return;
+    }
+    if (table[n] !== undefined) { out.push(table[n]!); return; }
+    // One character: a letter or digit names its key; any other printable one is typed text.
+    if ([...n].length === 1) {
+      if (/^[a-z]$/i.test(n)) out.push(n.toUpperCase().charCodeAt(0));
+      else if (/^[0-9]$/.test(n)) out.push(n.charCodeAt(0));
+      else out.push(/^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}]$/u.test(n) ? CHAR : -1);
+      return;
+    }
+    // An accent waiting for its letter.
+    out.push(n === 'Dead' ? CHAR : -1);
+  };
+  fromName(p.code, CODE_VK, 'code');
+  fromName(p.key, KEY_VK, 'key');
+  return out;
+}
+/** Whether a control link's Input.dispatchKeyEvent may go on (the comment above). */
+export function controlKeyAllowed(p: any): boolean {
+  const mods = p.modifiers ?? 0;
+  if (!Number.isSafeInteger(mods) || mods < 0) return false;
+  if (mods & (MOD.alt | MOD.meta)) return false;
+  // Editing commands (selectAll, copy) run in the page's editor only; the key is judged below.
+  if (p.commands !== undefined && !(Array.isArray(p.commands) && p.commands.every((c: unknown) => typeof c === 'string'))) return false;
+  const keys = namedKeys(p);
+  if (keys.includes(-1)) return false;
+  if (!(mods & MOD.ctrl)) {
+    if (mods & MOD.shift && keys.includes(ESCAPE)) return false;
+    return keys.every((k) => k === CHAR || PLAIN_VK.has(k));
+  }
+  // With Ctrl held a key must name itself, by its key and not as typed text.
+  if (!keys.length || keys.includes(CHAR)) return false;
+  const allowed = mods & MOD.shift ? CTRL_SHIFT_VK : CTRL_VK;
+  return keys.every((k) => allowed.has(k));
+}
+/** Whether a control link's Input.dispatchMouseEvent may go on: no history buttons, and no wheel
+ *  with Ctrl held (that zooms the page, which moves devicePixelRatio and is kept per site). */
+export function controlMouseAllowed(p: any): boolean {
+  if (p.button === 'back' || p.button === 'forward') return false;
+  const mods = p.modifiers ?? 0;
+  if (!Number.isSafeInteger(mods) || mods < 0) return false;
+  return !(p.type === 'mouseWheel' && mods & MOD.ctrl);
+}
+
 /** What a drive link adds to control: a browser window's own buttons (see the top of this file). */
 export const DRIVE_METHODS = [...CONTROL_METHODS, ...names(`
   Target.createTarget Target.closeTarget Page.navigate Page.navigateToHistoryEntry Page.stopLoading`)];
@@ -164,23 +278,31 @@ const checks = (extra: [string, Check][]) => new Map<string, Check>([
 
 // A reload may carry a script to run in the page: a person's link sends none.
 const noScriptReload: [string, Check] = ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined];
-// The mouse's back and forward buttons step through the tab's history (Chromium 1255 navigates on
-// their release), into chrome://newtab too: never from a link, whatever it may do with Page.*.
-const noHistoryButtons: [string, Check] = ['Input.dispatchMouseEvent', (p) => p.button !== 'back' && p.button !== 'forward'];
 
 export const POLICIES: Record<LiveMode, Policy> = {
   view: { methods: new Set(VIEW_METHODS), checks: checks([]), refused: 'this live link is view only', webTarget: liveTarget },
   control: {
     methods: new Set(CONTROL_METHODS),
     webTarget: liveTarget,
-    checks: checks([noScriptReload, noHistoryButtons]),
+    checks: checks([
+      noScriptReload,
+      // No back or forward button (they step through the tab's history, into chrome://newtab too), and no
+      // wheel with Ctrl held, which zooms (controlMouseAllowed).
+      ['Input.dispatchMouseEvent', controlMouseAllowed],
+      // No browser shortcut: the keys a person edits a page with, nothing else (controlKeyAllowed).
+      ['Input.dispatchKeyEvent', controlKeyAllowed],
+    ]),
     refused: 'a control live link sends input and watches, nothing else',
   },
   drive: {
     methods: new Set(DRIVE_METHODS),
     webTarget: driveTarget,
     checks: checks([
-      noScriptReload, noHistoryButtons,
+      noScriptReload,
+      // A drive link's tabs and addresses go through the methods below, never through Chromium's
+      // own shortcuts: its keys and mouse are a control link's (controlKeyAllowed, controlMouseAllowed).
+      ['Input.dispatchMouseEvent', controlMouseAllowed],
+      ['Input.dispatchKeyEvent', controlKeyAllowed],
       // Where a page may go: the restricted filter's webUrl (public web, data:, about:blank).
       ['Page.navigate', (p) => filter.webUrl(p.url)],
       // Only url, newWindow and background: no other context, no hidden or begin-frame-controlled tab.
@@ -194,6 +316,67 @@ export const POLICIES: Record<LiveMode, Policy> = {
     refused: 'a drive live link watches, sends input and opens or moves web pages, nothing else',
   },
 };
+
+// ── a link limited to origins ───────────────────────────────────────────────
+// A control or drive link minted with allowed_origins (liveOrigins.ts) carries its rules in its token.
+// Its scope is its mode's, and on top of it, judged here on every command and every target:
+//   - Page.navigate and Target.createTarget only to an allowed origin, or a blank page (no data:,
+//     which would have no request for the guest to pause); a history step only to an entry, shown
+//     to this connection, on an allowed origin; a drop only of allowed URLs; no key with Alt or Meta
+//     (the browser's own history shortcuts);
+//   - a page tab is shown and driven only while its URL is blank or on an allowed origin, so a tab
+//     the agent took elsewhere, or one a page took there with no request the guest could pause (a
+//     service worker's answer, the back/forward cache), shows nothing and takes no input.
+// The guest enforces the same rules on every top-level navigation in the browser while the link is
+// connected, whoever starts it (guest/origin-guard.cjs); the relay lets none of the link's messages
+// through until the guest has said so (liveRelay.ts).
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const guard = require('./guest/origin-guard.cjs') as {
+  parseRules(list: unknown): unknown[] | null;
+  opens(rules: unknown[], url: unknown): boolean;
+  shows(rules: unknown[], url: unknown): boolean;
+};
+/** Alt and Meta in CDP's modifier bits. */
+const ALT_META = 1 | 4;
+
+/** A drop of URLs (what a drop navigates a tab to) only of allowed ones; anything else the scope's own check decides. */
+function dropsAllowed(rules: unknown[], p: any): boolean {
+  const items = Array.isArray(p?.data?.items) ? p.data.items : [];
+  return items.every((it: any) => !it || typeof it !== 'object' || !/uri-list|x-moz-url/i.test(String(it.mimeType || ''))
+    || String(it.data || '').split(/\r?\n/).every((l) => { const x = l.trim(); return !x || x.startsWith('#') || guard.opens(rules, x); }));
+}
+
+/**
+ * A link's scope: its mode's (POLICIES), or, for a link limited to origins, that scope with the
+ * rules above on top. Undefined (the link takes nothing) when its rules do not parse.
+ */
+export function policyFor(mode: LiveMode, origins?: readonly string[]): Policy | undefined {
+  const base = POLICIES[mode];
+  if (!base || origins === undefined) return base;
+  const rules = guard.parseRules(origins);
+  if (!rules) return undefined;
+  const checks = new Map(base.checks);
+  const also = (method: string, more: Check) => {
+    const first = base.checks.get(method);
+    checks.set(method, (p, m, st) => (!first || first(p, m, st)) && more(p, m, st));
+  };
+  also('Page.navigate', (p) => guard.opens(rules, p.url));
+  also('Target.createTarget', (p) => guard.opens(rules, p.url));
+  also('Page.navigateToHistoryEntry', (p, m, st) => {
+    const url = (st?.history as Map<string, Map<unknown, unknown>> | undefined)?.get(typeof m?.sessionId === 'string' ? m.sessionId : '')?.get(p.entryId);
+    return typeof url === 'string' && guard.opens(rules, url);
+  });
+  also('Input.dispatchDragEvent', (p) => dropsAllowed(rules, p));
+  also('Input.dispatchKeyEvent', (p) => Number.isSafeInteger(p.modifiers ?? 0) && !((p.modifiers ?? 0) & ALT_META));
+  const isWeb = base.webTarget ?? filter.webTarget;
+  return {
+    methods: base.methods,
+    checks,
+    webTarget: (t) => isWeb(t) && (t.type !== 'page' || guard.shows(rules, t.url)),
+    refused: `${base.refused}; this live link is limited to its allowed origins (${origins.join(', ')})`,
+  };
+}
 
 // ── handoff: the agent's connections while a person has control ─────────────
 
@@ -241,21 +424,131 @@ const gateError = (id: number, sessionId: unknown, code: number, message: string
   reply: JSON.stringify({ id, error: { code, message }, ...(typeof sessionId === 'string' ? { sessionId } : {}) }),
 });
 
+/** Why the agent is held, in every refusal the gate answers. */
+export const heldBy = (handoffId: string) => `a person has control of this browser (handoff ${handoffId}); retry once it ends`;
+
+/** The agent's script: Runtime.evaluate and Runtime.callFunctionOn. A refusal of one is answered as
+ *  the script throwing it (thrownAnswer), never as a CDP error: Playwright replaces every CDP error
+ *  from these two with "Execution context was destroyed, most likely because of a navigation."
+ *  (crExecutionContext.ts rewriteError, which passes only script exceptions and a closed session),
+ *  and its locator actions retry on that until their timeout. A script exception it reports as it
+ *  is, at once. Puppeteer and a plain CDP client read it as a script error with the same text. */
+const EVALUATIONS = new Set(['Runtime.evaluate', 'Runtime.callFunctionOn']);
+
+/** An evaluation's answer whose script threw `Error: <message>`, in Chromium's shape: the error
+ *  as the result (no object id: nothing in the page backs it) and as exceptionDetails.exception,
+ *  the message in exceptionDetails.text too, for a client that reads only that. */
+export function thrownAnswer(id: unknown, sessionId: unknown, message: string): string {
+  const exception = { type: 'object', subtype: 'error', className: 'Error', description: `Error: ${message}` };
+  return JSON.stringify({
+    id, result: { result: exception, exceptionDetails: { exceptionId: 1, text: message, lineNumber: 0, columnNumber: 0, exception } },
+    ...(typeof sessionId === 'string' ? { sessionId } : {}),
+  });
+}
+
+/** An answer (parsed) that is an evaluation's: a RemoteObject as its result (Runtime.evaluate,
+ *  callFunctionOn, awaitPromise, runScript). */
+export const evaluationAnswer = (m: any) => typeof m?.result?.result?.type === 'string';
+
+/** Actions block "input" refuses that Playwright retries, by reading the page again, until its
+ *  timeout: a locator's click, fill, press or setInputFiles (frames.ts retryWithProgressAndTimeouts
+ *  retries every error but a script exception or a closed session). */
+const RETRIED_ACTION = (method: string) => method.startsWith('Input.') || method === 'DOM.setFileInputFiles';
+
+/** block "input": the evaluation a refused action carries to. A Runtime.callFunctionOn that asks
+ *  for a handle (no returnByValue) is how a client looks its target up again to retry the action:
+ *  each attempt of a Playwright locator action starts with one (frames.ts callOnSelectorHandle).
+ *  One that returns a value goes on: a read, or Playwright's cleanup of the failed attempt (the
+ *  stop of the hit-target interceptor it set in the page, which must run, or the interceptor
+ *  would keep swallowing the person's clicks). */
+const RETRY_LOOKUP = (m: any) => m.method === 'Runtime.callFunctionOn' && m.params?.returnByValue !== true;
+
+/** How long a refused action waits for its retry's lookup. Playwright looks the element up again
+ *  20 ms after the refusal reaches it (frames.ts retryWithProgressAndBackoff); a lookup later than
+ *  this is not that retry, and goes on. */
+export const CARRY_MS = 1500;
+const CARRIED_MAX = 64;
+/** What the relay keeps of the agent's own strings: a session id (Chromium's are 32 characters),
+ *  a method name and a unique context id (Chromium's are under 50) no longer than these. A
+ *  message with a longer one is still judged and answered, but nothing of it is kept. */
+export const SESSION_ID_MAX = 64;
+export const METHOD_MAX = 64;
+export const UNIQUE_CONTEXT_ID_MAX = 128;
+
+/** What the gate keeps for one agent connection across its messages (liveRelay.ts holds one each). */
+export type GateState = {
+  /** block "input": the action last refused on each CDP session (RETRIED_ACTION; '' for none),
+   *  the handoff that refused it and when. The session's next RETRY_LOOKUP during that handoff,
+   *  within CARRY_MS, is answered with the same refusal, thrown, so a Playwright locator action
+   *  ends with it instead of retrying until its timeout. A lookup on another session (another
+   *  tab) goes on and leaves it be; the session's own lookup later than CARRY_MS, or in another
+   *  handoff, goes on and drops it. An action in an out-of-process iframe looks its element up
+   *  on the iframe's session, so it is not carried to: Playwright retries it until its timeout,
+   *  as without this. */
+  refusedAction: Map<string, { gate: string; message: string; at: number }>;
+};
+export const newGateState = (): GateState => ({ refusedAction: new Map() });
+const sessionOf = (m: any) => (typeof m.sessionId === 'string' ? m.sessionId : '');
+
+/** The execution context an evaluation (parsed) names, with its session: a Runtime.evaluate's
+ *  contextId or uniqueContextId, a Runtime.callFunctionOn's executionContextId (none when the
+ *  session id or unique context id is longer than Chromium's: SESSION_ID_MAX,
+ *  UNIQUE_CONTEXT_ID_MAX). Playwright sends a Runtime.evaluate naming one to set a context up
+ *  (its utility and injected scripts: ExecutionContext.utilityScript,
+ *  FrameExecutionContext.injectedScript), Puppeteer a callFunctionOn (its PuppeteerUtil), and
+ *  each keeps the outcome for the context's life: a
+ *  refusal kept there would answer every later evaluate, click or fill in that context, after
+ *  the handoff too, until the page navigates. The relay announces the context again right after
+ *  a refusal, or a withheld answer, of one (liveRelay.ts), so the client starts it afresh. A
+ *  callFunctionOn on an object names none: a client keeps no set-up on its outcome. */
+export type RefusedContext = { sessionId?: string; contextId?: number; uniqueContextId?: string };
+export function namedContext(m: any): RefusedContext | undefined {
+  if (typeof m?.sessionId === 'string' && m.sessionId.length > SESSION_ID_MAX) return undefined;
+  const p = m?.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};
+  const named = m?.method === 'Runtime.evaluate'
+    ? (Number.isSafeInteger(p.contextId) ? { contextId: p.contextId as number }
+      : typeof p.uniqueContextId === 'string' && p.uniqueContextId.length <= UNIQUE_CONTEXT_ID_MAX ? { uniqueContextId: p.uniqueContextId as string } : undefined)
+    : m?.method === 'Runtime.callFunctionOn' && p.objectId === undefined && Number.isSafeInteger(p.executionContextId)
+      ? { contextId: p.executionContextId as number } : undefined;
+  return named && { ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}), ...named };
+}
+
 /**
  * One agent message while a handoff is active: forward it re-serialized, so Chromium reads
- * exactly what was judged, or the CDP error the agent gets instead. A message this gate cannot
- * read as a command is refused, never passed on: Chromium's JSON reader accepts text that
- * JSON.parse refuses (a `\v` escape, a comment, a trailing comma), so "not JSON here" can still
- * be a command there.
+ * exactly what was judged, or the answer the agent gets instead: a CDP error, or for its script a
+ * thrown exception (thrownAnswer), with the execution context a refused Runtime.evaluate named
+ * (RefusedContext). A message this gate cannot read as a command is refused, never passed on:
+ * Chromium's JSON reader accepts text that JSON.parse refuses (a `\v` escape, a comment, a
+ * trailing comma), so "not JSON here" can still be a command there. `st`, the connection's own
+ * (liveRelay.ts), carries a refused action to the next handle lookup; without it each message is
+ * judged alone.
  */
-export function gateCommand(text: string, gate: Gate): { forward: string } | { reply: string } {
-  const held = gate.held ?? `a person has control of this browser (handoff ${gate.id}); retry once it ends`;
+export function gateCommand(text: string, gate: Gate, st?: GateState): { forward: string } | { reply: string; context?: RefusedContext } {
+  const held = gate.held ?? heldBy(gate.id);
   let m: any;
   try { m = JSON.parse(text); } catch { return gateError(0, undefined, -32700, `Message is not valid JSON, and ${held}`); }
   if (!m || typeof m !== 'object' || Array.isArray(m)) return gateError(0, undefined, -32600, `Message must be an object, and ${held}`);
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
   if (typeof m.method !== 'string') return gateError(id, m.sessionId, -32600, `Message must have a string 'method' property, and ${held}`);
-  if (handoffRefuses(gate.block, m.method)) return gateError(id, m.sessionId, -32000, `${m.method} is refused: ${held}`);
+  if (handoffRefuses(gate.block, m.method)) {
+    const message = `${m.method} is refused: ${held}`;
+    if (EVALUATIONS.has(m.method)) {
+      const context = namedContext(m);
+      return { reply: thrownAnswer(id, m.sessionId, message), ...(context ? { context } : {}) };
+    }
+    if (st && gate.block === 'input' && RETRIED_ACTION(m.method) && m.method.length <= METHOD_MAX && sessionOf(m).length <= SESSION_ID_MAX) {
+      const sid = sessionOf(m);
+      st.refusedAction.delete(sid);
+      if (st.refusedAction.size >= CARRIED_MAX) st.refusedAction.delete(st.refusedAction.keys().next().value!);
+      st.refusedAction.set(sid, { gate: gate.id, message, at: Date.now() });
+    }
+    return gateError(id, m.sessionId, -32000, message);
+  }
+  const carried = st && RETRY_LOOKUP(m) ? st.refusedAction.get(sessionOf(m)) : undefined;
+  if (carried) {
+    st!.refusedAction.delete(sessionOf(m));
+    if (carried.gate === gate.id && Date.now() - carried.at <= CARRY_MS) return { reply: thrownAnswer(id, m.sessionId, carried.message) };
+  }
   const release = gate.block === 'all' ? RELEASE_ONLY[m.method] : undefined;
   if (release) {
     const p = m.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};

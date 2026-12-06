@@ -45,10 +45,19 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',
+  // what an org's auto browsers learned per site: used by its browsers in every region.
+  // Through dbGlobal (browsers/auto.ts).
+  'browser_site_routes',
   // an org's own Web Bot Auth signing keys: used by its browsers in any region and
   // served in its public key directory from any region. Through dbGlobal
   // (browsers/signingKeys.ts).
   'browser_signing_keys',
+  // an org's Chrome extensions: attached to its browsers in any region. Through dbGlobal
+  // (browsers/extensions.ts).
+  'browser_extensions',
+  // an org's browser login credentials (sealed username, password, TOTP secret): used by its
+  // browsers in any region. Through dbGlobal (browsers/credentials.ts).
+  'browser_credentials',
   // OIDC trusts: which CI tokens may be exchanged for an org's short-lived
   // API key. Global beside the api_keys the exchange mints, through dbGlobal
   // (oidc/service.ts).
@@ -109,6 +118,12 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
+  // a browser's CAPTCHA solves: with the browser, and with the billing_events they charge
+  'browser_captcha_solves',
+  // a browser's lifecycle events: written with the browser row they number
+  'browser_events',
+  // a browser's recordings and their chunks: with the browser, in its region's bucket
+  'browser_recordings', 'browser_recording_chunks',
   // a runner VM is its sandbox plus a GitHub job: written where the sandbox is.
   // The org's GitHub link and repositories sit with them, so one transaction
   // covers a webhook delivery; runners run in the region that holds the link.

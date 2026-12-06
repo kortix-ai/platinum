@@ -21,7 +21,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { billingMode, cfgBool, cfgJson, cfgNumber } from '../config';
+import { billingMode, browserAccountsEnabled, cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor, orgIsPostpaid } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
@@ -1570,7 +1570,14 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const raw = c.req.query('cursor');
     const after = raw ? decodeEventCursor(raw) : null;
     if (raw && !after) return err(c, 400, 'invalid_cursor', 'cursor is not one this endpoint returned');
-    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after }));
+    // include=browser: each event names the browser its sandbox runs. Browser profile accounts
+    // (limits.org_overrides[org].browserAccounts); refused without the grant.
+    const include = c.req.query('include');
+    if (include !== undefined && include !== 'browser') return err(c, 400, 'bad_request', 'include takes browser');
+    if (include === 'browser' && !browserAccountsEnabled(auth.orgId, auth.role === 'admin')) {
+      return err(c, 403, 'browser_accounts_not_enabled', 'include=browser is not enabled for this organization');
+    }
+    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after, browser: include === 'browser' }));
   })
 
   // ── Automatic tier upgrades ─────────────────────────────────────────────

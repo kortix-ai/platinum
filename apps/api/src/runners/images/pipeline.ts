@@ -292,6 +292,7 @@ export function platinumBackend(): ImageBackend {
         // Which VM, and how far it got, for whoever reads the failed row.
         throw new Error(`${id} after ${Date.now() - t0} ms: ${String((e as Error)?.message ?? e)}`);
       } finally {
+        // DESTROY(runner-image-smoke-vm): the boot check's own VM, started above from the image.
         await call('DELETE', `/${id}`).catch(() => {});
       }
     },

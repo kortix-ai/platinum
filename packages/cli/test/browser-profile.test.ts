@@ -56,6 +56,21 @@ describe('pt browser profiles', () => {
     expect(seen[0].body).toEqual({ headful: true, profile_id: BPF });
   });
 
+  test('create --start-url sends start_url; a non-http one is refused before any request', async () => {
+    seen.length = 0;
+    await pt(['browser', 'create', '--browser-profile', BPF, '--start-url', 'https://example.com/login']);
+    expect(seen[0].body).toEqual({ start_url: 'https://example.com/login', profile_id: BPF });
+    seen.length = 0;
+    await expect(pt(['browser', 'create', '--start-url', 'file:///etc/passwd'])).rejects.toThrow('--start-url must be an http or https URL');
+    expect(seen).toEqual([]);
+  });
+
+  test('save-profile --require-origins --min-cookies sends the guard', async () => {
+    seen.length = 0;
+    await pt(['browser', 'save-profile', BRW, BPF, '--require-origins', 'https://example.com, https://accounts.example.com', '--min-cookies', '2']);
+    expect(seen[0].body).toEqual({ profile_id: BPF, require_origins: ['https://example.com', 'https://accounts.example.com'], min_cookies: 2 });
+  });
+
   test('upload PUTs the storageState file', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pt-bpf-'));
     const f = join(dir, 'state.json');

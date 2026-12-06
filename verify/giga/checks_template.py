@@ -33,10 +33,21 @@ def catalogue(ctx):
         raise Fail(f"template {ctx.t.template} state {mine[0].get('state')!r}")
 
 
+# Templates other checks create and then patch or delete while this one runs (template.patch*,
+# from_image_build_boots): booting one races its owner ("sandbox not running"), so they are skipped.
+_OTHER_CHECKS_TEMPLATES = ("giga-patch-", "giga-img-", "giga-drv-")
+
+
+def boot_candidates(rows):
+    """The ready, named templates this check boots (up to 6), without other checks' throwaway ones."""
+    return [t for t in rows if t.get("state") in (None, "ready") and t.get("name")
+            and not t["name"].startswith(_OTHER_CHECKS_TEMPLATES)][:6]
+
+
 @check("template.every_ready_template_boots", "template", cost="heavy", needs=("fleet",))
 def every_ready(ctx):
     """Each ready template in the catalogue (up to 6) creates a sandbox that runs a command."""
-    rows = [t for t in _templates(ctx) if t.get("state") in (None, "ready") and t.get("name")][:6]
+    rows = boot_candidates(_templates(ctx))
     if not rows:
         raise Skip("no ready templates")
     bad = []
@@ -53,6 +64,11 @@ def every_ready(ctx):
                 bad.append(f"{t['name']}: exec {out!r}")
             ctx.delete(sid)
         except Fail as e:
+            # A template only Platinum Browsers may create from (a live browser image, browsers/
+            # liveImage.ts): the sandbox create's 403 template_reserved is the design, not a boot failure.
+            if "template_reserved" in str(e):
+                ctx.note(f"{t['name']} is reserved for Platinum Browsers (403 template_reserved): skipped")
+                continue
             bad.append(f"{t['name']}: {e}")
     if bad:
         raise Fail("; ".join(bad)[:600])

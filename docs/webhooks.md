@@ -1,10 +1,10 @@
 ---
 icon: Webhook
 title: Webhooks
-description: "Signed HTTP events for sandbox, snapshot, template, spend, and balance changes."
+description: "Signed HTTP events for sandbox, browser, snapshot, template, spend, and balance changes."
 ---
 
-A webhook sends your organization's events to your endpoint as signed HTTP `POST` requests. Use webhooks to react to [sandbox](sandboxes.md) changes, [template](templates.md) builds, and [billing](billing.md) alerts without polling.
+A webhook sends your organization's events to your endpoint as signed HTTP `POST` requests. Use webhooks to react to [sandbox](sandboxes.md) and [browser](browsers-manage.md#follow-browser-events) changes, [template](templates.md) builds, and [billing](billing.md) alerts without polling.
 
 Manage webhooks in the **Webhooks** tab of the [dashboard](https://www.platinum.dev/dashboard#webhooks). Webhook routes are account routes: an API key needs the `*` scope, and only owners and admins can change a webhook.
 
@@ -65,8 +65,36 @@ A webhook gets every event (`["*"]`) unless you name events. Name them exactly: 
 | `billing.credits_low` | The balance drops below the low-balance threshold. Again only after it recovers. | `balance_micros, balance_usd, threshold_usd` |
 | `billing.credits_exhausted` | The balance goes below zero | `balance_micros, balance_usd, threshold_usd, negative_since, grace_minutes, grace_deadline, action` |
 | `billing.auto_topup_paused` | Auto top-up stops charging the saved card. Once per pause. | `cause, reason, balance_micros, balance_usd, resumes_automatically` |
+| `browser.created` | A browser create has made its sandbox | One [browser event](#order-browser-events) |
+| `browser.ready` | A browser's Chromium answers and its create returns | One browser event |
+| `browser.failed` | A browser create failed | One browser event, with `reason` |
+| `browser.paused` | `POST /v1/browsers/:id/pause` returned | One browser event |
+| `browser.resumed` | `POST /v1/browsers/:id/resume` returned and Chromium answers | One browser event |
+| `browser.deleted` | A browser is deleted | One browser event |
 
 The `ping` event comes only from `test`. Spend limits and alerts are set on [Billing](billing.md#set-spend-limits).
+
+A webhook on `["*"]` also gets event types added later. Ignore the types you do not handle.
+
+### Order browser events
+
+A `browser.*` delivery's `data` is one item of the [browser events](browsers-manage.md#follow-browser-events) list.
+
+```json
+{
+  "event":       "browser.ready",
+  "org_id":      "org_01K…",
+  "ts":          "2026-12-02T10:00:03.120Z",
+  "delivery_id": "whd_01K…",
+  "data": {
+    "id": "bev_01K…", "type": "browser.ready", "browser_id": "brw_01K…", "org_id": "org_01K…",
+    "status": "running", "sandbox_id": "sbx_01K…", "region": "eu-west", "seq": 2,
+    "occurred_at": "2026-12-02T10:00:03.105Z"
+  }
+}
+```
+
+Deliveries run in parallel and retry on their own schedule, so they can arrive out of order. Order a browser's events by `data.seq`, which counts 1, 2, 3 for each browser. A gap in `seq` means a missed or late delivery: read the browser's events from the list to catch up. Dedupe on `data.id`, which is the same in the delivery and in the list.
 
 ## Create a webhook
 

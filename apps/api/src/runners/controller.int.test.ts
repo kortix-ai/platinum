@@ -711,7 +711,7 @@ dbTest('a VM gets a test upload token after its JIT config when the org collects
   }
 }, 30_000);
 
-dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config; an organization\'s runner never gets the git mirror', async () => {
+dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config; an organization\'s runner gets the git mirror only at job start', async () => {
   await setConfig(K.RUNNERS_CACHES, {
     git: { on: true, repos: [11] }, actions: { on: true }, releases: { on: true, redirect: true },
     eslint: { on: true, repos: { 11: 'safe' } }, dockerMirror: 'https://mirror.example',
@@ -734,7 +734,7 @@ dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config
     expect(String(stdin.get(web.sandbox_id)).split('\n').slice(1).filter(Boolean).sort())
       .toEqual(['CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1']);
 
-    // An organization's repositories share runners: the same repository, no mirror.
+    // An organization's repositories share runners: no mirror at boot, the job's repository's at job start.
     await seedRepos('Organization');
     stdin.clear();
     await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
@@ -742,7 +742,7 @@ dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config
     await queue();
     await pass();
     const [orgVm] = await vms();
-    expect(String(stdin.get(orgVm.sandbox_id))).not.toContain('CI_GIT_MIRROR');
+    expect(String(stdin.get(orgVm.sandbox_id))).toContain('CI_GIT_MIRROR=job\n');
     expect(String(stdin.get(orgVm.sandbox_id))).toContain('CI_ESLINT_CACHE=safe\n');
   } finally {
     await setConfig(K.RUNNERS_CACHES, {}, 'controller.int.test');

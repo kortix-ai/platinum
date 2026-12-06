@@ -78,12 +78,12 @@ function apiAdvertisedMaxMs(): number {
 /** What the public docs promise: the ceiling one call can actually wait for,
  *  and the field limit `timeout_ms` accepts (clamped down to that ceiling). */
 function docsAdvertisedMaxMs(): number {
-  const m = read('docs/exec.md').match(/One call can wait about (\d+)\s*s at most/);
-  expect(m, 'docs/exec.md must still state the exec ceiling').toBeTruthy();
+  const m = read('docs/exec.md').match(/\| Longest run \| About (\d+)\s*s \|/);
+  expect(m, 'docs/exec.md must still give the exec ceiling in the "Longest run" row').toBeTruthy();
   return Number(m![1]) * 1000;
 }
 function docsAdvertisedFieldMaxMs(): number {
-  const m = read('docs/exec.md').match(/the field accepts up to (\d+)\)/);
+  const m = read('docs/exec.md').match(/accepts up to (\d+)/);
   expect(m, 'docs/exec.md must still state the timeout_ms field limit').toBeTruthy();
   return Number(m![1]);
 }

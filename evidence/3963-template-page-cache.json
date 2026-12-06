@@ -1,0 +1,231 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "template-page-cache",
+  "pr": 3963,
+  "commit": "13e107318a80556ab1332791f855dd862ba0e033",
+  "claim": "A browser template's image keeps the guest page cache with Chromium's files, so a restored browser stops reading ~196 MB from disk: before, 6.8 s p50 to first CDP with 10 creates on a host.",
+  "metrics": [
+    {
+      "name": "page-cache drops before a browser template snapshot (prep_snapshot runs)",
+      "unit": "count",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && go test ./cmd/host-agent -run TestPrepTemplateGuestKeepPageCacheSyncsAndNeverDrops -v on 13e107318a80: the prep seams record 'drop' on the old path (no keepPageCache, what snapshotTemplate always ran on 8629758883b5) and only 'sync' with keepPageCache=true."
+    },
+    {
+      "name": "first CDP answer after the create returned, 10 browser creates at once on one host, p50",
+      "unit": "ms",
+      "before": 6816,
+      "after": null,
+      "n_before": 20,
+      "where_before": "dev",
+      "source": "Scale run on Dev (5218c5646ad7), 2026-12-03 17:33-17:35 UTC: two bursts of 10 POST /v1/browsers on one host, then a CDP client on each cdp_url; p50 of first.first_answer_ms over the 20 restored creates (e2e scale burst.ts, agg.py)."
+    },
+    {
+      "name": "navigate and load of example.com right after the create, 10 creates at once, p50",
+      "unit": "ms",
+      "before": 5058,
+      "after": null,
+      "n_before": 20,
+      "where_before": "dev",
+      "source": "Same two bursts of 10 on Dev (5218c5646ad7), 2026-12-03: p50 of first.navigate_ms over the 20 creates (agg.py)."
+    },
+    {
+      "name": "Chromium answering on 9222 in the guest, timed from the create's return, 10 creates at once, p50",
+      "unit": "ms",
+      "before": 3631,
+      "after": null,
+      "n_before": 10,
+      "where_before": "dev",
+      "source": "Dev (5218c5646ad7) burst of 10 with GUEST=1, 2026-12-03 17:34 UTC: per create, an exec polls curl 127.0.0.1:9222/json/version every 50 ms and prints chromium_wait_ms; p50 of the 10 (2600-9581 ms)."
+    },
+    {
+      "name": "Chromium answering on 9222 in the guest, timed from the create's return, one create alone",
+      "unit": "ms",
+      "before": 1549,
+      "after": null,
+      "n_before": 1,
+      "where_before": "dev",
+      "source": "Dev (5218c5646ad7) single create with GUEST=1, 2026-12-03 17:34 UTC: chromium_wait_ms from the same in-guest poll."
+    },
+    {
+      "name": "guest CPU time in IO wait during 10 concurrent browser creates on one host, p50",
+      "unit": "percent",
+      "before": 59,
+      "after": null,
+      "n_before": 10,
+      "where_before": "dev",
+      "source": "Same Dev burst of 10 with GUEST=1: vmstat 1 6 in each guest right after Chromium answered, wa = 100 - us - sy - id - st averaged over the 6 lines; the 10 guests read 30-80 (p50 59, mean 61); one create alone read 7."
+    },
+    {
+      "name": "first CDP answer after the create returned, one create alone, p50",
+      "unit": "ms",
+      "before": 1978,
+      "after": null,
+      "n_before": 6,
+      "where_before": "dev",
+      "source": "Six single-create runs on Dev (5218c5646ad7), 2026-12-03 17:2x-17:34 UTC: p50 of first.first_answer_ms (agg.py)."
+    },
+    {
+      "name": "headless template entrypoint with the Chromium and node read",
+      "unit": "characters",
+      "before": 15800,
+      "after": 15868,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun -e \"const m=await import('./src/browsers/image.ts'); console.log(m.BROWSER_TEMPLATE_BUILD.entrypoint.length, m.BROWSER_TEMPLATE)\" on 8629758883b5 and 13e107318a80 (browser-3d8e0ae1-a0a26d48); the cap is TEMPLATE_CMD_MAX 16384."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_keep_page_cache_test.go::TestPrepTemplateGuestKeepPageCacheSyncsAndNeverDrops",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestPrepTemplateGuestKeepPageCacheSyncsAndNeverDrops -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With prepTemplateGuest taking the drop whatever the flag (the gh/main prep), the test failed: keepPageCache ran \"drop sbx_keep\", want only the sync."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_keep_page_cache_test.go::TestSnapshotTemplateTakesItsPrepFromThePayload",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestSnapshotTemplateTakesItsPrepFromThePayload -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With snapshotTemplate calling prepGuestForSnapshot(sandboxID) as on gh/main, the guard failed: snapshotTemplate no longer preps its guest through prepTemplateGuest(sandboxID, keepPageCache)."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_keep_page_cache_test.go::TestTemplateSnapshotPayloadCarriesKeepPageCache",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestTemplateSnapshotPayloadCarriesKeepPageCache -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/seedBaker.pagecache.test.ts::the global browser templates, current and earlier recipes, of both kinds, keep the page cache",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/seedBaker.pagecache.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With keepsPageCache returning false (the gh/main payload, no keepPageCache key), the test failed: expect(keepsPageCache(cfg)).toBe(true) received false."
+    },
+    {
+      "id": "apps/api/src/browsers/warmPageCache.test.ts::the builder reads Chromium in after its warm-up is dead and before it says it is ready",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/warmPageCache.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the READ_CHROMIUM line taken out of CAPTURE_HOLD (gh/main's hold), the test failed: the read's index in the supervisor was -1."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_keep_page_cache_test.go::TestScanSnapshotTemplatesReportsThePageCacheMark",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestScanSnapshotTemplatesReportsThePageCacheMark -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With scanSnapshotTemplates not reading the page-cache-kept file, the test failed: scan = map[stateful-dropped:false stateful-kept:false]. With the scan back to meta.json alone, it listed the four dirs that had each lost a file a restore opens."
+    },
+    {
+      "id": "apps/api/src/seedBaker.pagecache.int.test.ts::a re-bake this process never saw succeed still releases the snapshot once the host reports it marked",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/seedBaker.pagecache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the release on the host's marked report, the test failed: the other host stayed 'none' behind a claim only a bake this process saw succeed could release."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_keep_page_cache_test.go::TestEveryBeatAdvertisesTemplatePageCacheV",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestEveryBeatAdvertisesTemplatePageCacheV -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With volBeatFields not sending the field, the test failed: templatePageCacheV was absent from the beat body, want 1."
+    },
+    {
+      "id": "apps/api/src/hostTemplatePageCache.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/hostTemplatePageCache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With api/hosts.ts from 5a051da99 (before this change), all 3 tests failed: the schema stripped templatePageCacheV and pageCacheKept from the beat."
+    },
+    {
+      "id": "apps/api/src/seedBaker.pagecache.int.test.ts::one host at a time: out of the inventory first, dropped once its restores are done, then the next host",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/seedBaker.pagecache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the one-host-per-snapshot check removed from pageCacheRebakeStep, the test failed: both hosts of one tick started (skip, skip), so both stopped serving the image at once. Without the removal on each waiting tick, it failed too: a beat's re-added entry stayed in the inventory."
+    },
+    {
+      "id": "apps/api/src/seedBaker.pagecache.int.test.ts::earlier recipes, a marked image, a non-browser template, an org template and a host without the capability are left alone",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/seedBaker.pagecache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With needsPageCacheRebake matching every browser prefix (keepsPageCache) instead of the current recipes' templates, the test failed: an earlier recipe's snapshot was taken out of service for a re-bake."
+    },
+    {
+      "id": "apps/api/src/restoreColdFallback.test.ts::a restore whose snapshot template was dropped under it falls back to a cold boot, and only that",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/restoreColdFallback.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With restoreColdFallback.ts from 14275a9e8, the test failed: a restore that found its snapshot template gone (missing meta, memory-ranges, rootfs) did not qualify for the cold boot and would end in failed-start."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_keep_page_cache_test.go::TestRestoreCloneOfAMissingTemplateFailsBeforeAJail",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestRestoreCloneOfAMissingTemplateFailsBeforeAJail -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without checkSnapshotTemplateFiles, a template missing memory-ranges went on into restoreCloneFrom and failed later at the rootfs reflink, not with the missing-file message."
+    },
+    {
+      "id": "apps/api/src/browsers/image.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/image.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/api/browsers.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.lifecycle",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.lifecycle",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the latency after numbers: first CDP answer, Chromium start, page load and guest IO wait, single and burst",
+      "why": "Not yet measured: they need the host agent rolled and the browser template re-baked with keepPageCache. The lane's browsers.lifecycle run on this head (browser_create, cdp_first_answer, page_load_heavy_runs_ms) and the same Dev scale run after the host roll give them."
+    },
+    {
+      "what": "the memory image's data size with and without the kept cache",
+      "why": "Builders boot without the free-page-reporting balloon, so the dropped pages were in the image already; the install read adds at most 464 MB of file pages (Chromium 346, node 118). The template.snapshot result now carries memDataBytes and keptPageCache, which the first bake on a rolled host reports."
+    },
+    {
+      "what": "dynamic test of a burst of creates on one host",
+      "why": "No giga check creates 10 browsers on one host, and the load lane runs the browser checks serially; browsers.lifecycle carries the single-create timings."
+    }
+  ],
+  "rollback": "Revert the merge. The control plane then sends no keepPageCache, so hosts drop the cache as before; the headless recipe returns to its old name and is re-baked. Restored browsers keep running until deleted.",
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "5218c5646ad7",
+      "result": "pass",
+      "detail": "Before side on Dev: 6 single creates and 2 bursts of 10 on one host, all 26 restored from the template image (0 cold fallbacks); burst of 10: first CDP answer 6816 ms p50, navigate 5058 ms p50, guest IO wait 59% p50.",
+      "source": "e2e scale run against https://api-dev.platinum.dev, 2026-12-03 17:26-17:35 UTC (burst.ts with and without GUEST=1, aggregated with agg.py)."
+    }
+  ]
+}

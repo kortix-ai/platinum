@@ -58,8 +58,19 @@ export const WEBHOOK_EVENTS = [
   // Auto top-up stopped charging the saved card (decline, authentication, or the
   // daily limit). Sent once per pause, deduped in billing_notifications.
   'billing.auto_topup_paused',
+  // A browser's CAPTCHA agent (browsers/captcha.ts): one found on a page, passed (by waiting, free;
+  // or by a solve, billed), not passed (free), a solve/spend cap reached, or the browser moved to
+  // another exit (or kept its own) because a site kept challenging it.
+  'browser.captcha_detected', 'browser.captcha_solved', 'browser.captcha_failed', 'browser.captcha_limit_reached',
+  'browser.captcha_exit_moved',
+  // An auto browser (browsers/auto.ts) changed egress because a site blocked it: moved to the
+  // residential exit, or put one host back on the datacenter address.
+  'browser.egress_changed',
+  // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
+  // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
+  'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
 ] as const;
-type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
+export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 // One delivery's whole deadline: DNS, connect, request and the reply sample.

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.10.0
+
+The CLI for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.9.0 lacked everything below.
+
+### Added
+- `pt browser create --captcha auto|manual|off [--captcha-max-solves n] [--captcha-max-spend usd]` and
+  `pt browser captcha solve <id>`; `--solve-captchas` clicks Cloudflare Turnstile checkboxes.
+- `pt browser live-url <id> --mode drive` also opens, closes and moves tabs; `--allowed-origins o1,o2`
+  (`--allow-subdomains`) keeps the pages on those origins while the link is connected.
+- Full profiles: `pt browser profile create --full`, and `pt browser save-profile <id> <profile> --full` saves the whole
+  profile directory as a new version (`--service-worker-cache` keeps service workers' Cache API storage).
+- `pt browser create --browser-profile <id> --persist` makes the browser save itself into the profile at every stop,
+  holding the profile until it is deleted. `pt browser load-profile <id> <profile-id>` loads a profile into a running browser, replacing
+  what it stores.
+- `pt browser create --start-url <url>` opens the URL in the browser's start tab before it prints the CDP URL.
+- `pt browser save-profile <id> <profile> --require-origins o1,o2 [--min-cookies n]`: a guarded save, refused (and the
+  profile kept) when the browser holds too few cookies for those origins.
+
 ## 0.9.0
 
 The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.2 lacked everything below.
@@ -35,6 +53,10 @@ The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576
   rows that carry every pair. Repeat the flag for more pairs.
 - `pt browser profile create <name> --sealed` and `pt browser profile seal <id>` make a sealed profile: browsers still load
   it and save to it, and `download` is refused for every key. `pt browser profile list` shows a `sealed` column.
+- Full browser profiles: `pt browser profile create <name> --full` and `pt browser save-profile <id> <profile-id> --full`
+  keep a browser's whole Chromium profile directory (IndexedDB, service workers, saved passwords) as versions;
+  `pt browser profile upload|download <id> <file> --archive` move a tar.zst of it; `pt browser profile versions <id>` and
+  `pt browser profile rollback <id> <version>` list and restore versions.
 
 ## 0.8.2
 
