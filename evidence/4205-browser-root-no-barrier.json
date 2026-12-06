@@ -60,18 +60,18 @@
       "unit": "ms",
       "before": 3802,
       "after": 1909,
-      "n_before": 23,
-      "n_after": 23,
+      "n_before": 24,
+      "n_after": 24,
       "where": "dev",
       "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
     },
     {
       "name": "first navigation of a fresh managed-US browser: main content on screen, p50, control arm vs after",
       "unit": "ms",
-      "before": 4042,
-      "after": 3356,
-      "n_before": 23,
-      "n_after": 23,
+      "before": 3823,
+      "after": 3363,
+      "n_before": 24,
+      "n_after": 24,
       "where": "dev",
       "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
     },
@@ -129,7 +129,7 @@
       "kind": "live-dev",
       "commit": "bd473935006fbbea6b2a7b2cf4aa8cb853a4a0d0",
       "result": "pass",
-      "detail": "the change's remount applied by exec to fresh Dev browsers (direct 48, managed US 23) against control arms: no first navigation over 806 ms before its request (direct), against up to 8,230 ms without",
+      "detail": "the change's remount applied by exec to fresh Dev browsers (direct 48, managed US 24) against control arms: no first navigation over 806 ms before its request (direct), against up to 8,230 ms without",
       "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
     }
   ],
