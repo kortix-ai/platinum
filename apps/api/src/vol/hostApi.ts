@@ -15,7 +15,7 @@ import { wakeHost } from '../commandWake';
 import { beginIntent, beginIntentGuarded, commitById, completeMerge, dirtySeqOf, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
 import { isImageSize } from './format';
-import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage, volAckPolicy } from './mounts';
+import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, namedMountQuery, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage, volAckPolicy, type NamedMountRow } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
@@ -1502,12 +1502,33 @@ async function afterMountedByCompletion(mountId: string, got: typeof volumeMount
  * called for it. Null for every other completion.
  */
 export function mountLandedStatements(h: Pick<typeof db, 'update' | 'select'>, cmd: Cmd | undefined, body: Completion, finalized: SQL):
-  { queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void> } | null {
+  { queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void>; mount(answers: any[]): NamedMountRow | undefined } | null {
+  const writes = mountLandedWrites(h, cmd, body, finalized);
+  if (!writes) return null;
+  // The mount's response row, read behind the writes in the same batch (it
+  // sees them): the completion hands it to the attach waiting on this command
+  // (handLandedMount), which then answers without reading it back. Only a
+  // row left mounted is handed over: one a detach got to first is changed
+  // again by `after` (unmountIfUnwanted), and the attach reads that as before.
+  const n = writes.queries.length;
+  return {
+    queries: [...writes.queries, namedMountQuery(h as any, writes.mountId)],
+    after: (answers) => writes.after(answers.slice(0, n)),
+    mount(answers) {
+      const row = (answers[n] as NamedMountRow[] | undefined)?.[0];
+      return row && row.m.id === writes.mountId && row.m.state === 'mounted' && !row.m.unmountedAt ? row : undefined;
+    },
+  };
+}
+
+function mountLandedWrites(h: Pick<typeof db, 'update' | 'select'>, cmd: Cmd | undefined, body: Completion, finalized: SQL):
+  { mountId: string; queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void> } | null {
   if (!cmd || body.status !== 'done') return null;
   if (cmd.op === 'volume.mount') {
     const mountId = (cmd.payload as any)?.mount?.mountId;
     if (typeof mountId !== 'string' || !mountId) return null;
     return {
+      mountId,
       queries: [mountedByCompletion(h, cmd, body, finalized), unwantedAttachRead(h, mountId)],
       async after([mounted, unwanted]) {
         try {

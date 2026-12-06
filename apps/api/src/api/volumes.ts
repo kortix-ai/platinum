@@ -49,7 +49,7 @@ import {
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
 import {
-  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostServesSharedfs, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
+  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostServesSharedfs, hostVolFacts, landedMountOf, mountsWithNames, prepareMounts, prepareMountSet,
   mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
@@ -1729,7 +1729,10 @@ function attachCommandOf(row: Pick<MountRow, 'state' | 'commandId'>): string | n
 async function answerAttach(c: any, mountId: string, cmdId: string | null, replayed: boolean, clock?: PhaseClock) {
   const cmd = cmdId ? await waitForCommand(cmdId, MOUNT_WAIT_MS) : null;
   clock?.mark('host');
-  let [row] = await mountsWithNames(eq(volumeMounts.id, mountId));
+  // A done completion hands over the mount row it read in its own commit
+  // (vol/hostApi.ts mountLandedStatements): no read back.
+  const landed = cmd ? await landedMountOf(cmd, mountId) : undefined;
+  let [row] = landed ? [landed] : await mountsWithNames(eq(volumeMounts.id, mountId));
   // An optional mount the host could not attach is held (optionalMounts.ts
   // holdAfterHostFailure, run as the completion lands), not failed: 202 with it.
   if (cmd?.status === 'failed' && row && row.required === false) return c.json(row, 202);
@@ -2007,45 +2010,59 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // after the ownership release as before). A block mount is private
       // whatever `share` says, and counts toward the private cap.
       //
-      // The mount row goes out in the same batch, behind the checks: the
-      // server runs it after them, under the same locks, as when each was
-      // awaited, and the answers are judged first (send's `check`). A refusal
-      // throws and the transaction rolls the row back with everything else;
-      // the insert's own failure (its volume gone outright) never replaces
-      // the refusal the checks give. The row's values are all known here.
+      // The mount row, its host command, the command's id on the row and the
+      // COMMIT go out in the same batch, behind the checks: the server runs
+      // them after the checks, under the same locks, as when each was
+      // awaited. Each check refuses in SQL too (refuseInSql: its statement
+      // fails), so a refusal aborts the transaction and the COMMIT behind it
+      // rolls everything back; `check` judges the answers and that failure
+      // first, so the caller sees the refusal, never a later statement's own
+      // error (the insert's, its volume gone outright). The private cap is
+      // known before the batch (liveRows): a sandbox at it sends its checks
+      // alone, so a refusal they give still comes first, and is refused.
       const { attachBesideChecks, releaseOwnershipQuery } = await import('../vol/rootVolume');
-      const beside = attachBesideChecks(prepared!.vol);
+      const beside = attachBesideChecks(prepared!.vol, { refuseInSql: true });
       const release = prepared!.vol.deleteWithSandbox !== false ? [releaseOwnershipQuery(tx, prepared!.vol.id)] : [];
-      const writers = prepared!.sharedfs ? sharedfsWriterChecks(prepared!.vol.id, prepared!.readOnly) : null;
+      const writers = prepared!.sharedfs ? sharedfsWriterChecks(prepared!.vol.id, prepared!.readOnly, [], { refuseInSql: true }) : null;
       const shareCols = prepared!.sharedfs ? { ...SHAREDFS_SHARE_COLUMNS } : shareColumns(share);
-      const insertMount = tx.insert(volumeMounts).values({
+      const privateFull = runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate;
+      const values = {
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.sharedfs ? null : prepared!.baseCommitId,
-        mountedCommitId: prepared!.sharedfs ? null : prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
+        mountedCommitId: prepared!.sharedfs ? null : prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending' as const,
         ...(required ? {} : { required: false }),
         ...shareCols,
-      }).returning();
+      };
+      // The row as the insert writes it (its columns' defaults for the rest):
+      // what the host command's payload is built from.
+      const asInserted = { exclusive: false, required: true, rpoTargetOverrideS: null, ...values, subPath: values.subPath ?? '' } as any;
+      // A shared-volume attachment has no device: the host serves it from its client mount.
+      const enq = prepared!.sharedfs
+        ? await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: SHARE_ATTACH_OP, payload: sharedfsAttachPayload(asInserted) } as any, tx)
+        : await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: 'volume.mount', payload: { sandboxId: sbx.id, mount: volMountPayload(asInserted, prepared!.commit,
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) } } as any, tx);
+      const cmd = enq.id;
       const checks = [...beside.queries, ...release, ...(writers?.queries ?? [])];
-      const checked = await tx.send([...checks, insertMount], {
-        // Each check judges only answers it has all of: a check statement
-        // that failed itself (a lock timeout) rejects with its own error.
-        check: (answers: unknown[][]) => {
-          if (answers.length < beside.queries.length) return;
-          beside.check(answers.slice(0, beside.queries.length));
+      const nb = beside.queries.length;
+      const writes = privateFull ? [] : [
+        tx.insert(volumeMounts).values(values).returning(),
+        enq.insert,
+        tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, values.id)),
+      ];
+      const checked = await tx.send([...checks, ...writes], {
+        commit: !privateFull,
+        // Each check judges the answers it has and the failure that stopped
+        // them (a refusal in SQL); a check statement that failed for any
+        // other reason (a lock timeout) rejects with its own error.
+        check: (answers: unknown[][], failed?: unknown) => {
+          beside.check(answers.slice(0, nb), answers.length < nb ? failed : undefined);
+          if (answers.length < nb + release.length) return;
+          writers?.check(answers.slice(nb + release.length, checks.length), answers.length < checks.length ? failed : undefined);
           if (answers.length < checks.length) return;
-          writers?.check(answers.slice(beside.queries.length + release.length, checks.length));
-          if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) throw privateMountRefusal(maxPrivate);
+          if (privateFull) throw privateMountRefusal(maxPrivate);
         },
       });
       const [row] = checked[checks.length] as any[];
-      // A shared-volume attachment has no device: the host serves it from its client mount.
-      const enq = prepared!.sharedfs
-        ? await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: SHARE_ATTACH_OP, payload: sharedfsAttachPayload(row) } as any, tx)
-        : await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: 'volume.mount', payload: { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
-            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) } } as any, tx);
-      const cmd = enq.id;
-      // The command, its id on the row and the COMMIT: one round trip.
-      await tx.send([enq.insert, tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id))], { commit: true });
       hostId = locked.hostId;
       return { row, cmd: cmd as string | null, replayed: false };
     }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });

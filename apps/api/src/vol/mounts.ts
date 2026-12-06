@@ -15,7 +15,7 @@ import { rpoPolicy } from './policy';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathImageMaxBytes } from './limits';
-import { growOnDemand, resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
+import { growOnDemand, liveVolumeWhere, resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
 import { canMoveMount, guardedMountUpdate, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
@@ -871,7 +871,12 @@ export async function prepareOne(
   const mark = (phase: string) => clock.mark(phase);
   // The create read this volume a moment ago (mountsHomeElsewhere): its row
   // starts the chain, and the departing-writer re-read below refreshes it.
-  let vol = await (opts.resolved?.get(s.volume) ?? resolveVolume(orgId, s.volume));
+  // With no such read (an attach), a head mount resolves the volume by name
+  // or id in the same statement that reads its departing writers
+  // (departingAndVolume): one round trip where it was two. A pinned ref reads
+  // only the row, as before.
+  const fused = !opts.resolved && !s.ref ? await departingAndVolume(orgId, s.volume, s.subdir ?? '') : undefined;
+  let vol = fused !== undefined ? fused?.vol ?? null : await (opts.resolved?.get(s.volume) ?? resolveVolume(orgId, s.volume));
   mark('pm_resolve');
   if (!vol) {
     await throwIfElsewhere(orgId, s.volume);
@@ -904,7 +909,7 @@ export async function prepareOne(
   // later commit in); a writer already leaving is waited for below, with all
   // joined facts discarded. No map/snapshot is retained across requests.
   const opening = opts.resolved && openingSnapshots.get(opts.resolved)?.get(openingKey(orgId, s));
-  const seen = opening ? await opening : await departingAndVolume(orgId, vol.id, s.subdir ?? '');
+  const seen = opening ? await opening : fused ?? await departingAndVolume(orgId, vol.id, s.subdir ?? '');
   const waited = await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true, ...(seen ? { first: seen.departing } : {}) });
   vol = (!waited && seen ? seen.vol : await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
@@ -1319,7 +1324,7 @@ function departingOf(r: any): Departing {
 }
 
 /** departingWriterIds' three scalar subqueries, each an id array. */
-function departingColumns(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): { mounts: SQL; stuck: SQL; merges: SQL } {
+function departingColumns(volumeId: string | SQL, opts: { subdir?: string; among?: Departing } = {}): { mounts: SQL; stuck: SQL; merges: SQL } {
   const sub = opts.subdir ?? '';
   const overlaps = (col: ReturnType<typeof sql.raw>) => sql`(${sub}::text = '' OR ${col} = '' OR ${col} = ${sub}::text
     OR starts_with(${col}, ${sub}::text || '/') OR starts_with(${sub}::text, ${col} || '/'))`;
@@ -1395,12 +1400,16 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
  * again. prepareOne read the two one after the other, the row only so that it
  * came after the check: two round trips in every create with a mount (prod
  * 2026-11-03, pm_departing p50 51 ms on the CI runners', 53 ms on Kortix's).
- * The row is the live one of this org with this id (resolveVolume's filter);
- * null when there is none (deleted since): the caller then takes the old path.
+ * The row is the live one of this org with this id or name (resolveVolume's
+ * filter, liveVolumeWhere); null when there is none.
  */
-async function departingAndVolume(orgId: string, volumeId: string, subdir: string, affinityIds?: string[]): Promise<{
+async function departingAndVolume(orgId: string, volume: string, subdir: string, affinityIds?: string[]): Promise<{
   departing: Departing; vol: VolumeRecord; head: CommitRecord | null; subimage: CommitRef | null; live: LiveHolder[]; affinity: VolumeAffinity | null;
 } | null> {
+  // `volume` is an id or a name (resolveVolume's rule): the subqueries name
+  // the row this statement found, not a parameter, so a name resolves in the
+  // same round trip.
+  const volumeId = sql`${volumes.id}`;
   const c = departingColumns(volumeId, { subdir });
   const [r] = await db.select({
     ...getTableColumns(volumes),
@@ -1411,15 +1420,13 @@ async function departingAndVolume(orgId: string, volumeId: string, subdir: strin
     affinity$: affinityIds ? affinitySnapshot(orgId, affinityIds) : sql<VolumeAffinity | null>`NULL::jsonb`,
     head$: getTableColumns(volumeCommits),
     subimage$: getTableColumns(volumeSubimages),
-    live$: liveHoldersSql(sql`${volumeId}`),
+    live$: liveHoldersSql(volumeId),
   }).from(volumes)
     .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
     .leftJoin(volumeSubimages, and(
       eq(volumeSubimages.volumeId, volumes.id), eq(volumeSubimages.commitId, volumes.headCommitId),
       eq(volumeSubimages.subPath, subdir), sql`${subdir} <> ''`,
-    )).where(and(
-    eq(volumes.id, volumeId), eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
-  )).limit(1);
+    )).where(liveVolumeWhere(orgId, volume)).limit(1);
   if (!r) return null;
   const { departingMounts$, departingStuck$, departingMerges$, head$, subimage$, live$, affinity$, ...vol } = r;
   return {
@@ -2965,6 +2972,31 @@ export async function serializeNamedMountRows(rows: NamedMountRow[]): Promise<Ar
   const stale = await staleForRead(rows.filter(({ m, headCommitId }) => !headCommitId
     || (headCommitId !== m.mountedCommitId && headCommitId !== m.subCurrentCommitId)).map((r) => r.m));
   return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id), r));
+}
+
+/** One mount's mountsWithNames row, unserialized, for a caller's batch (vol/hostApi.ts mountLandedStatements). */
+export function namedMountQuery(ex: Tx, mountId: string) {
+  return mountsWithNamesQuery(ex, eq(volumeMounts.id, mountId));
+}
+
+export type { NamedMountRow };
+
+// The mount row a completion read in its own commit, keyed by the committed
+// command row it hands its waiters (notifyCommand): the attach waiting on
+// that command answers with it instead of reading it back. Weak: nothing is
+// kept once the waiters have the command row.
+const landedMounts = new WeakMap<object, NamedMountRow>();
+
+/** Hand `row`, read in the commit that finalized `cmdRow`, to the attach waiting on that command. */
+export function handLandedMount(cmdRow: object, row: NamedMountRow): void {
+  landedMounts.set(cmdRow, row);
+}
+
+/** The attach's response row for mount `mountId`, when the completion that delivered `cmdRow` handed it over. */
+export async function landedMountOf(cmdRow: object, mountId: string): Promise<ReturnType<typeof serializeMount> | undefined> {
+  const row = landedMounts.get(cmdRow);
+  if (!row || row.m.id !== mountId) return undefined;
+  return (await serializeNamedMountRows([row]))[0];
 }
 
 export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {

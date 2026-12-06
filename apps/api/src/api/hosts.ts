@@ -76,7 +76,7 @@ import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerRepl
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, mountLandedStatements, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
-import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
+import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
@@ -4556,8 +4556,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // conversion's completion flips the volume's format the same way: an
     // admin convert that waited on it read vol_format 1 before the flip.
     const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert' || !!landedAnswers;
-    if (landed && landedAnswers) await landed.after(landedAnswers);
-    else if (volFirst) await onVolCommandComplete(origCmd, body, null);
+    if (landed && landedAnswers) {
+      await landed.after(landedAnswers);
+      // The mount row this commit wrote goes to the attach with the command row.
+      const mount = landed.mount(landedAnswers);
+      if (mount && finalizedRow) handLandedMount(finalizedRow, mount);
+    } else if (volFirst) await onVolCommandComplete(origCmd, body, null);
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.

@@ -29,7 +29,7 @@
 
 import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
-import { inOrder } from '../db/pipeline';
+import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { volumeMounts } from '../db/schema';
 import { K, retiredNumber } from '../config';
 import { VolConflict } from './commits';
@@ -149,24 +149,35 @@ export async function admitSharedfsWriter(tx: Tx, volumeId: string, readOnly: bo
  * read-only mount), then `check` with their answers in the same order, which
  * throws what admitSharedfsWriter would. The count runs once the lock is held.
  */
-export function sharedfsWriterChecks(volumeId: string, readOnly: boolean, exclude: string[] = []): { queries: SQL[]; check(rows: unknown[][]): void } {
+export function sharedfsWriterChecks(volumeId: string, readOnly: boolean, exclude: string[] = [], opts: { refuseInSql?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
   if (readOnly) return { queries: [], check() {} };
   const cap = sharedfsWriterCap();
   const ex = exclude.length ? sql`AND id NOT IN (${sql.join(exclude.map((id) => sql`${id}`), sql`, `)})` : sql``;
-  return {
-    queries: [
-      sql`SELECT pg_advisory_xact_lock(hashtext(${'sharedfs:' + volumeId}))`,
-      sql`
+  const full = (n: number) => new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
+  const count = sql`
     SELECT count(*)::int AS n FROM volume_mounts
      WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND read_only = false
        AND state IN (${sql.join(SHAREDFS_LIVE_WRITER_STATES.map((st) => sql`${st}`), sql`, `)}) ${ex}
-  `,
+  `;
+  return {
+    queries: [
+      sql`SELECT pg_advisory_xact_lock(hashtext(${'sharedfs:' + volumeId}))`,
+      // refuseInSql: the count also fails its statement at the cap
+      // (db/pipeline.ts refuseWhen), with the count in its message, so the
+      // caller can send its writes and COMMIT behind it in the same batch.
+      opts.refuseInSql
+        ? sql`SELECT c.n, ${refuseWhen(sql`c.n >= ${cap}`, sql`c.n`)} AS refused FROM (${count}) c`
+        : count,
     ],
-    check([, rows]) {
-      const n = Number((rows as Array<{ n: number }> | undefined)?.[0]?.n ?? 0);
-      if (n >= cap) {
-        throw new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
+    check(rows, failed) {
+      if (rows.length < 2) {
+        // The count refused by failing (refuseInSql); any other failure is not judged.
+        const detail = rows.length === 1 ? refusalDetail(failed) : null;
+        if (detail !== null) throw full(Number(detail));
+        return;
       }
+      const n = Number((rows[1] as Array<{ n: number }> | undefined)?.[0]?.n ?? 0);
+      if (n >= cap) throw full(n);
     },
   };
 }
@@ -340,10 +351,11 @@ async function afterShareAttachMounted(mountId: string, got: typeof volumeMounts
 
 /** onShareCommandComplete's write for a done share attach, for the completion's finalize batch (vol/hostApi.ts mountLandedStatements). */
 export function shareAttachLandedStatements(h: Pick<typeof db, 'update'>, cmd: Cmd, finalized: SQL):
-  { queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void> } | null {
+  { mountId: string; queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void> } | null {
   const mountId = (cmd.payload as any)?.attachmentId;
   if (typeof mountId !== 'string' || !mountId) return null;
   return {
+    mountId,
     queries: [shareAttachMounted(h, mountId, finalized)],
     async after([mounted]) {
       try {
