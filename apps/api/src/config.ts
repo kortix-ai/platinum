@@ -3097,10 +3097,10 @@ function volOrgFlag(orgId: string, field: string, flag: () => boolean): boolean 
 /**
  * ptxp-v2 P1, the index off the save path (vol/mounts.ts policy.asyncIndex):
  * volumes for the org AND (the org's volAsyncIndex override, else
- * flags.vol_async_index_enabled).
+ * flags.vol_async_index_enabled, else `fallback`).
  */
-export function volAsyncIndexEnabled(orgId: string): boolean {
-  return volOrgFlag(orgId, 'volAsyncIndex', () => retiredBool(K.VOL_ASYNC_INDEX, false));
+export function volAsyncIndexEnabled(orgId: string, fallback = false): boolean {
+  return volOrgFlag(orgId, 'volAsyncIndex', () => retiredBool(K.VOL_ASYNC_INDEX, fallback));
 }
 
 /**

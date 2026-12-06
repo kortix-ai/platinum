@@ -2012,8 +2012,14 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // the index inline, but a build that fails or runs past a few seconds no
   // longer holds the save (the commit goes without it, cut plainly, and the
   // late index follows), which is all a format 1 single writer's guarantees.
+  // A format 2 single writer under the bounded RPO gets it unless the org or
+  // the flag says no: without it the inline index has no budget, and a commit
+  // whose index runs for minutes holds every newer write past the target
+  // (prod 2026-12-06: a 25M-file root disk, 4.8M changed paths, index 64-125 s,
+  // writes unsaved up to 2m31s with nothing failing).
   if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX) {
-    if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
+    const rpoNeedsIt = policy.format === VOL_FORMAT_CHUNKED && volRpoEnabled(orgId);
+    if (volAsyncIndexEnabled(orgId, rpoNeedsIt)) policy.asyncIndex = true;
   }
   // M0: every single-writer mount carries the bounded RPO, whatever its
   // format (the cut and the throttle are below the filesystem).
