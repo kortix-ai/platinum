@@ -4229,6 +4229,10 @@ export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
   // ever billed for this sandbox, so a racing sampler cycle cannot re-bill a
   // deleted box.
   finalizedAt:   timestamp('finalized_at', { withTimezone: true }),
+  // A starting browser's sandbox (billingHold.ts): the sampler skips it until the browser is
+  // handed out, when the hold is lifted and billed_through moves to that instant; a create that
+  // never hands it out moves billed_through to its deletion. Null for every other sandbox.
+  held:          boolean('held'),
   updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 
   // ── Accumulators ────────────────────────────────────────────────────────

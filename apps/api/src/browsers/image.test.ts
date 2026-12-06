@@ -7,11 +7,11 @@
 
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
-import { KILL_CHROMIUM } from './image';
+import { KILL_CHROMIUM, NO_DAD } from './image';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
@@ -57,6 +57,28 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_SUPERVISOR]).exitCode).toBe(0);
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_EXPANDED]).exitCode).toBe(0);
   expect(BROWSER_TEMPLATE).toMatch(/^browser-3d8e0ae1-[0-9a-f]{8}$/);
+});
+
+test('a restored browser does no IPv6 DAD whatever its host agent runs: the supervisor turns it off before the capture hold', () => {
+  // In the template's memory image before the capture, so the restore's link bounce re-adds the
+  // link-local address final, not tentative. After the supervisor's head (cdpWaitCmd knows it by it).
+  for (const [sup, exp] of [[BROWSER_SUPERVISOR, BROWSER_EXPANDED], [HEADFUL_SUPERVISOR, HEADFUL_EXPANDED]]) {
+    expect(sup.split('\n')[2]).toBe(NO_DAD);
+    expect(exp.indexOf(NO_DAD)).toBeLessThan(exp.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]; then'));
+    expect(exp.indexOf(NO_DAD)).toBeLessThan(exp.indexOf('/usr/bin/chromium'));
+  }
+  // What it does: every interface's accept_dad, `all` and `default` included, set to 0; with no
+  // IPv6 at all (no such directory) it changes nothing and the supervisor goes on.
+  const conf = mkdtempSync(join(tmpdir(), 'nodad-'));
+  for (const i of ['all', 'default', 'eth0', 'lo']) { mkdirSync(join(conf, i)); writeFileSync(join(conf, i, 'accept_dad'), '1\n'); }
+  const run = (root: string) => Bun.spawnSync(['sh', '-c', `${NO_DAD.replace('/proc/sys/net/ipv6/conf', root)}; echo next`]);
+  const ran = run(conf);
+  expect(ran.exitCode).toBe(0);
+  expect(ran.stdout.toString()).toBe('next\n');
+  for (const i of ['all', 'default', 'eth0', 'lo']) expect(readFileSync(join(conf, i, 'accept_dad'), 'utf8').trim()).toBe('0');
+  const none = run(join(conf, 'missing'));
+  expect([none.exitCode, none.stdout.toString(), none.stderr.toString()]).toEqual([0, 'next\n', '']);
+  rmSync(conf, { recursive: true, force: true });
 });
 
 test('every Chromium starts on about:blank, never its New Tab page, whatever the browser\'s CDP access', () => {
