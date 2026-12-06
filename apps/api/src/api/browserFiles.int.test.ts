@@ -60,6 +60,9 @@ const restricted = new Set<string>();
 // How long a write takes in the guest.
 let writeMs = 0;
 const staged = new Map<string, Uint8Array>();
+/** An upload's parts as written, and the part count of each join. */
+const partFiles = new Map<string, Uint8Array>();
+const joins: number[] = [];
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const answer = (o: object) => ({ ok: true, exit_code: (o as any).ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
 const realInvm = await import('../invmAgent');
@@ -83,6 +86,18 @@ mock.module('../invmAgent', () => ({
       }
       if (mode === 'remove') return answer(which.delete(rest[0]!) ? { ok: true } : { ok: false, code: 'not_found', error: 'no such file' });
     }
+    // An upload over one transport write: the parts directory, then the join (files.ts writeInParts).
+    if (cmd[0] === 'sh' && cmd[3] === 'mkdir') return answer({ ok: true });
+    if (cmd[0] === 'sh' && cmd[3] === 'join') {
+      const [dest, , ...names] = cmd.slice(4);
+      const bufs = names.map((n) => partFiles.get(n));
+      for (const n of names) partFiles.delete(n);
+      if (bufs.some((b) => !b)) return answer({ ok: false, code: 'join_failed', error: 'exit 1' });
+      joins.push(names.length);
+      disk(sandboxId).uploads.set(dest!.slice(dest!.lastIndexOf('/') + 1), Buffer.concat(bufs as Uint8Array[]));
+      return answer({ ok: true });
+    }
+    if (cmd[0] === 'rm') { for (const n of cmd.slice(3)) partFiles.delete(n); return { ok: true, exit_code: 0, stdout: '' }; }
     // Whether the guest holds the restricted CDP filter (files.ts refuseSealedFullAccess).
     if (cmd[0] === 'test' && cmd[2] === CDP_FILTER_FILE) return { ok: true, exit_code: restricted.has(sandboxId) ? 0 : 1, stdout: '' };
     // Every other exec is the CDP probe: Chromium answers.
@@ -96,6 +111,9 @@ mock.module('../invmAgent', () => ({
     const b = new Uint8Array(await new Response(body).arrayBuffer());
     await Bun.sleep(writeMs);
     expect(b.length).toBe(size);
+    // No single write is over what the host transport carries.
+    expect(size).toBeLessThanOrEqual(realInvm.maxWriteFilePayloadBytes());
+    if (path.startsWith('/var/lib/pt-browser-files/parts/')) { partFiles.set(path, b); return { ok: true, size }; }
     disk(sid).uploads.set(path.slice(path.lastIndexOf('/') + 1), b);
     return { ok: true, size };
   },
@@ -340,3 +358,33 @@ dbTest('two uploads at once cannot both pass the browser\'s total', async () => 
     expect(disk(b.sandbox_id).uploads.size).toBe(2);
   } finally { writeMs = 0; sizes.delete('filler.bin'); }
 });
+
+/** Bytes that are not all one value, so a misplaced or repeated range changes the hash. */
+const noise = (n: number) => { const b = new Uint8Array(n); let x = 2463534242; for (let i = 0; i < n; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; b[i] = x & 255; } return b; };
+
+dbTest('an upload over one transport write goes up in parts and lands whole, byte-exact, with no part left behind', async () => {
+  const b = await newBrowser({ name: 'files-big' });
+  const one = realInvm.maxWriteFilePayloadBytes();
+  const big = noise(one + 3 * 2 ** 20);
+  for (let i = 0; i < big.length; i += 65536) big.set(crypto.getRandomValues(new Uint8Array(Math.min(65536, big.length - i))), i);
+  const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=big.bin`, { body: big, headers: { 'content-length': String(big.length) } });
+  expect(res.status).toBe(201);
+  expect(await res.json()).toMatchObject({ name: 'big.bin', size: big.length, sha256: sha(big) });
+  expect(sha(disk(b.sandbox_id).uploads.get('big.bin')!)).toBe(sha(big));
+  expect(joins.at(-1)).toBe(2);
+  expect(partFiles.size).toBe(0);
+  // The listing reports the real cap: what one upload may be, not one transport write.
+  const l = await json(orgA, 'GET', `/v1/browsers/${b.id}/uploads`);
+  expect(l.body.max_file_bytes).toBe(100 * 2 ** 20);
+}, 60_000);
+
+dbTest('a multipart upload of a file over a few hundred KB completes (its byte range stops before the body ends)', async () => {
+  const b = await newBrowser({ name: 'files-multipart-2mb' });
+  const pdf = noise(2 * 2 ** 20);
+  const form = new FormData();
+  form.append('file', new File([pdf], 'scan 2026.pdf', { type: 'application/pdf' }));
+  const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads`, { body: form });
+  expect(res.status).toBe(201);
+  expect(await res.json()).toMatchObject({ name: 'scan 2026.pdf', size: pdf.length, sha256: sha(pdf) });
+  expect(sha(disk(b.sandbox_id).uploads.get('scan 2026.pdf')!)).toBe(sha(pdf));
+}, 30_000);

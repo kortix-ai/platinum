@@ -9,6 +9,8 @@
 //   POST   /:id/uploads            put one in: the bytes as the body with ?name=, or multipart/form-data with one file
 //   DELETE /:id/uploads/:name
 
+import { createReadStream } from 'node:fs';
+import { Readable } from 'node:stream';
 import { Hono } from 'hono';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
@@ -23,6 +25,14 @@ import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { BrowserError } from '../browsers/service';
 // One namespace: route tests mock this module with only what they use.
 import * as files from '../browsers/files';
+
+/** Bytes [start, end) of a file as a stream. Not Bun.file().slice().stream(): on Bun 1.3.14 a slice that stops
+ *  before the end of a file over a few hundred KB never finishes, which hung every multipart upload of such a
+ *  file and every part of a large one. */
+export function fileRange(path: string, start: number, end: number): ReadableStream<Uint8Array> {
+  if (end <= start) return new Blob([]).stream();
+  return Readable.toWeb(createReadStream(path, { start, end: end - 1 })) as unknown as ReadableStream<Uint8Array>;
+}
 
 /** Room for a multipart body's delimiters and part headers around the file. */
 const MULTIPART_ROOM = 64 * 1024;
@@ -152,9 +162,8 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (!files.fileName(name)) return fail(400, 'bad_name', 'the file part\'s filename is not a file name (one name of at most 255 bytes, without a slash, a leading dot or a control character): add ?name=<file name>');
       }
       const whole = spool;
-      const slice = () => Bun.file(whole.path).slice(start, end);
-      const sha256 = await sha256Of(slice().stream());
-      const out = await files.putUpload(auth, id, name!, end - start, sha256, async () => slice().stream(), c.req.raw.signal);
+      const sha256 = await sha256Of(fileRange(whole.path, start, end));
+      const out = await files.putUpload(auth, id, name!, end - start, sha256, async (a, b) => fileRange(whole.path, start + a, start + b), c.req.raw.signal);
       await audit(c, 'browser.upload', on(id, true, { name: out.name, bytes: out.size }));
       return c.json(out, 201);
     } catch (e) {
