@@ -547,3 +547,75 @@ dbTest('camouflage wave 4: an org grant puts PT_BROWSER_CAMO=4 in the create\'s 
     await loadConfig();
   }
 });
+
+// #4124's lane (2026-12-06): every real fill failed at its own last read ("browser not found": the
+// pooled row was left out like a caller's read), so no create was ever served from a pool. A fill
+// is made here through the whole create path, as the keeper makes it.
+dbTest('a warm-pool fill finishes, a full one and a restricted one: pooled, ready, never exposed, no caller sees it', async () => {
+  const { fillPoolBrowser } = await import('./service');
+  for (const bucket of [{ kind: 'headless' as const, country: null }, { kind: 'headless' as const, country: null, restricted: true }]) {
+    reset();
+    via = 'restore';
+    const id = await fillPoolBrowser(org, bucket);
+    const [row] = await pg`SELECT pool_key, deleted_at, failed_at, ready_at, chromium_answered_at, cdp_access FROM browsers WHERE id = ${id}`;
+    expect(row.pool_key).toBeTruthy();
+    expect([row.deleted_at, row.failed_at]).toEqual([null, null]);
+    expect(row.ready_at).toBeTruthy();
+    expect(row.chromium_answered_at).toBeTruthy();
+    expect(row.cdp_access).toBe(bucket.restricted ? 'restricted' : 'full');
+    // Never exposed: its claim exposes it and mints its first URL.
+    expect(creates[0].expose).toBeUndefined();
+    expect(steps.some((s) => s.op === 'expose')).toBe(false);
+    if (bucket.restricted) expect(steps.map((s) => s.op)).toContain('proof');
+    expect((await call('GET', `/v1/browsers/${id}`)).status).toBe(404);
+    // Its events and recordings answer as for any id the org has no browser of (re-check G2).
+    expect(await (await import('./events')).browserVisible({ orgId: org, apiKeyId: null, role: 'org' } as any, id)).toBe(false);
+    expect((await call('GET', `/v1/browsers/${id}/recordings`)).status).toBe(404);
+  }
+});
+
+// Re-check G1: a fill's create path never marks Chromium answered. Only fillPoolBrowser does, once that
+// path has returned, so the claim (which takes only an answered fill) never gets one still being made.
+dbTest('a warm-pool fill is claimable only once its create path has returned', async () => {
+  const { createBrowser } = await import('./service');
+  reset();
+  via = 'cold-boot';
+  const out = await createBrowser({ orgId: org, apiKeyId: null, role: 'org', orgRole: 'owner' } as any,
+    { headful: false, idle_timeout_minutes: 0, pool: { kind: 'headless' } } as any, null);
+  const [row] = await pg`SELECT pool_key, ready_at, chromium_answered_at FROM browsers WHERE id = ${String(out.body.id)}`;
+  expect(row.pool_key).toBeTruthy();
+  expect(row.ready_at).toBeTruthy();
+  expect(row.chromium_answered_at).toBeNull();
+  await pg`UPDATE browsers SET deleted_at = now() WHERE id = ${String(out.body.id)}`;
+});
+
+// The lane check's own path: the org's pool on, a fill made as the keeper makes it, then a plain create
+// of the org is served from it (the fill's sandbox, made before the create), and a second is not.
+dbTest('a plain create claims the browser a real fill pooled', async () => {
+  const { fillPoolBrowser } = await import('./service');
+  const { __setConfigValueForTest } = await import('../config');
+  __setConfigValueForTest(K.BROWSERS_WARM_POOL_SIZE, 1);
+  __setConfigValueForTest(K.BROWSERS_WARM_POOL_BUCKETS, 'headless');
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserWarmPool: true } });
+  __setConfigValueForTest(K.BILLING_ENFORCED, false);
+  try {
+    await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND pool_key IS NOT NULL`;
+    reset();
+    via = 'restore';
+    const id = await fillPoolBrowser(org, { kind: 'headless', country: null });
+    const [{ sandbox_id: pooledSbx }] = await pg`SELECT sandbox_id FROM browsers WHERE id = ${id}`;
+    const r = await call('POST', '/v1/browsers', {});
+    expect(r.status).toBe(201);
+    expect(r.body.id).toBe(id);
+    expect(r.body.sandbox_id).toBe(pooledSbx);
+    expect(r.body.cdp_url).toMatch(/^wss?:\/\//);
+    expect((await pg`SELECT pool_key FROM browsers WHERE id = ${id}`)[0].pool_key).toBeNull();
+    // The pool held one: the next create is a regular one.
+    reset();
+    const cold = await call('POST', '/v1/browsers', {});
+    expect(cold.status).toBe(201);
+    expect(cold.body.id).not.toBe(id);
+  } finally {
+    for (const k of [K.BROWSERS_WARM_POOL_SIZE, K.BROWSERS_WARM_POOL_BUCKETS, K.ORG_OVERRIDES, K.BILLING_ENFORCED]) __setConfigValueForTest(k, undefined);
+  }
+});

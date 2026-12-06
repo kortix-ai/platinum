@@ -17,7 +17,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { audit } from '../audit';
-import { browserSandboxSealed, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
+import { browserSandboxSealed, pooledBrowserSandbox, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled, oneSyncMode } from '../config';
@@ -51,14 +51,14 @@ import {
 import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostServesSharedfs, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
-  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, assertMountedImagesCurrent, mountedImages, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { envInt, rateCheck } from '../rateLimit';
 import {
-  assertNoSharedAttribution, assertNotLostFound, attributionFromBody, attributionFromQuery, boolField, cappedText, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue,
+  assertNoSharedAttribution, assertNotLostFound, attributionFromBody, attributionFromQuery, baseIdField, boolField, cappedText, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue,
   pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange, type Attribution,
 } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
@@ -69,6 +69,8 @@ import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
+import { finishRedaction, parseRedactBody, redactionById, serializeRedaction, startRedaction, type RedactionRow } from '../vol/redact';
+import { canonical, openMatches, parseRetention } from '../vol/retention';
 import { admitSharedfsWriter, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
@@ -309,6 +311,24 @@ function refField(v: unknown, name: string, dflt: string | undefined): string | 
   return v;
 }
 
+/** How long POST /redactions waits for the host before it answers 202. */
+const REDACT_WAIT_MS = 600_000;
+
+/** A redaction record as the answer: 202 while it runs, its refusal's status when it failed, else 200. */
+function redactionAnswer(c: any, rec: RedactionRow) {
+  const body = serializeRedaction(rec);
+  if (rec.state === 'running' || rec.state === 'cleaning') return c.json(body, 202);
+  const e = rec.error as { code?: string; status?: number; message?: string } | null;
+  if (rec.state === 'failed' && e) {
+    const { code, status, message, ...extra } = e;
+    // A host refusal carries no status: a filesystem feature it does not read
+    // and a scan past the host's cap are a 422, the rest a 502.
+    const refused = code === 'ext4_feature_unsupported' || code === 'redaction_too_large';
+    return err(c, status ?? (refused ? 422 : 502), code ?? 'redaction_failed', message ?? 'the redaction failed', { ...extra, redaction: body });
+  }
+  return c.json(body, 200);
+}
+
 /** Resolve a ref or answer 404 commit_not_found naming it and the volume. */
 async function resolveOr404(vol: VolumeRecord, ref: string | undefined): Promise<CommitRecord> {
   const found = await resolveRef(vol, ref);
@@ -418,6 +438,9 @@ export const volumesRoute = new Hono<Env>()
     const one = oneSyncMode(auth.orgId);
     const syncMode = one ? undefined : parseSyncMode(body?.sync_mode);
     if (!one && !syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    // The volume's own history retention (vol/retention.ts): a 400 names the
+    // rule. Naming it asks for a block volume, as sync_mode does.
+    const retention = parseRetention(body.retention) ?? null;
     // A region other than this control plane's: the create runs on that
     // region's control plane (as a sandbox create does), so the volume lives
     // where its hosts are. Absent: this region.
@@ -448,8 +471,8 @@ export const volumesRoute = new Hono<Env>()
       if (limited) return limited;
       await testSource(source);
     }
-    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth) });
-    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, ...(syncMode ? { sync_mode: syncMode } : {}), type: fsType, ...(source ? { source: sourceAudit(source) } : {}) } });
+    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth), retention });
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, ...(syncMode ? { sync_mode: syncMode } : {}), type: fsType, ...(retention ? { retention } : {}), ...(source ? { source: sourceAudit(source) } : {}) } });
     if (!source) return c.json(serializeVolume(vol), 201);
     const view = await connectSource(auth.orgId, vol.id, source, actorId(auth), { tested: true });
     await audit(c, 'volume.source.connect', { resourceType: 'volume', resourceId: vol.id, metadata: sourceAudit(source) });
@@ -552,9 +575,23 @@ export const volumesRoute = new Hono<Env>()
     const asked = one ? undefined : body.sync_mode ?? c.req.query('sync_mode');
     const syncMode = one ? undefined : parseSyncMode(asked);
     if (!one && !syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    // The volume's own history retention, for a create; null or absent opens
+    // whatever exists. One that names a retention gets a volume with that
+    // retention or a 409, as for sync_mode: an open never changes it. The
+    // compare is vol/retention.ts openMatches: the mode, a window's numbers,
+    // and max_stored_bytes only when the open names it.
+    const retention = parseRetention(body.retention) ?? null;
     // Otherwise an open that names a sync_mode gets a volume in that mode or
     // a 409, never silently the other one: the two modes sync very differently.
     const mismatch = (v: VolumeRecord) => {
+      // A shared volume takes no setting at all (create and PATCH answer the same).
+      if (retention && isSharedfs(v)) {
+        return new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+      }
+      if (retention && !openMatches(retention, v.retention)) {
+        return new VolConflict(409, 'retention_mismatch', `volume ${v.name} exists with retention ${JSON.stringify(canonical(v.retention))}, not ${JSON.stringify(canonical(retention))}; change it with PATCH, or open it without retention`,
+          { retention: canonical(v.retention), requested: canonical(retention), volume_id: v.id });
+      }
       if (one) return null;
       const have = (v.syncMode ?? 'git') as string;
       return asked !== undefined && asked !== null && asked !== '' && have !== syncMode
@@ -578,15 +615,15 @@ export const volumesRoute = new Hono<Env>()
     // that an open naming sync_mode "drive" (the default every open of a drive
     // sends) is an untyped open, so it gets a shared volume; only "git" asks
     // for a block volume.
-    const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}) }, () => sharedfsServed(db));
+    const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}), retention }, () => sharedfsServed(db));
     if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
     if (typeof fsType !== 'string') {
       return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
         { retryable: true, retry_after: 30 });
     }
     try {
-      const vol = await createVolume(auth.orgId, { name, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth) });
-      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', type: fsType, ...(syncMode ? { sync_mode: syncMode } : {}) } });
+      const vol = await createVolume(auth.orgId, { name, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth), retention });
+      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', type: fsType, ...(syncMode ? { sync_mode: syncMode } : {}), ...(retention ? { retention } : {}) } });
       return c.json(serializeVolume(vol), 201);
     } catch (e) {
       // Lost a create race to another open of the same name: that one is ours too.
@@ -656,10 +693,19 @@ export const volumesRoute = new Hono<Env>()
     // With one sync mode (config.ts oneSyncMode) sync_mode is accepted and
     // ignored (vol/service.ts updateVolume): a body of only sync_mode changes
     // nothing and answers 200.
-    if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined) return err(c, 400, 'bad_request', 'nothing to update: send name, sync_mode and/or durability');
-    // One validated update: a refused rename leaves the sync_mode and the
-    // durability of the same request unapplied.
-    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode, durability: body.durability });
+    if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined && body.retention === undefined) {
+      return err(c, 400, 'bad_request', 'nothing to update: send name, sync_mode, durability and/or retention');
+    }
+    // One validated update: a refused rename leaves the sync_mode, the
+    // durability and the retention of the same request unapplied.
+    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode, durability: body.durability, retention: body.retention });
+    if (r.retentionChanged) {
+      // From never_expire to a window: the next retention run expires what
+      // falls outside it. The entry keeps what the volume had.
+      // sync: written before the answer, as a change that can delete history must be.
+      // A failed write is logged (audit.ts) and does not undo the change.
+      await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { retention: { from: canonical(vol.retention), to: canonical(r.row.retention) } }, sync: true });
+    }
     if (r.durabilityChanged) {
       await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { durability: r.row.durability } });
     }
@@ -940,7 +986,10 @@ export const volumesRoute = new Hono<Env>()
   .get('/:v/commits/:ref', wrap(async (c) => {
     const vol = await loadVolume(c);
     if (isSharedfs(vol)) return c.json(await sfsCommitOf(vol, c.req.param('ref')));
-    const commit = await resolveOr404(vol, c.req.param('ref'));
+    // A redacted version reads as its tombstone (redacted_at set) here, and
+    // as a 410 version_redacted everywhere else.
+    const commit = await resolveRef(vol, c.req.param('ref'), db, { redacted: 'tombstone' });
+    if (!commit) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(c.req.param('ref'))}`, { ref: c.req.param('ref') });
     const tags = await tagsFor(vol.id, [commit.id]);
     return c.json(serializeCommit(commit, tags.get(commit.id) ?? [], true));
   }))
@@ -1029,6 +1078,32 @@ export const volumesRoute = new Hono<Env>()
     const fork = await forkVolume(vol, at, body.name, authorOf(auth));
     await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: at.id } });
     return c.json(serializeVolume(fork), 201);
+  }))
+
+  // ── redaction: remove versions' content for good (vol/redact.ts) ──
+  // The delete gate (volumes:write), plus confirm_data_loss and a reason. It
+  // waits up to REDACT_WAIT_MS for the host, then answers 202 with the record
+  // to poll; a refusal the host's answer leads to is its own status (409
+  // content_still_live, content_in_fork, redaction_blocked, volume_changed).
+  .post('/:v/redactions', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const input = parseRedactBody(await jsonObjectBody(cappedText(c.req.raw)));
+    // sync: a redaction deletes data for good; the request is on the record before anything runs.
+    await audit(c, 'volume.redact', { resourceType: 'volume', resourceId: vol.id, metadata: { commits: input.commits, reason: input.reason, dry_run: input.dryRun }, sync: true });
+    let rec = await startRedaction(vol, input, { apiKeyId: auth.apiKeyId ?? null, userId: auth.userId ?? null });
+    if (rec.state === 'running' && rec.commandId) {
+      await waitForCommand(rec.commandId, REDACT_WAIT_MS);
+      rec = (await finishRedaction(rec.id)) ?? rec;
+    }
+    return redactionAnswer(c, rec);
+  }))
+
+  .get('/:v/redactions/:id', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const rec = await redactionById(c.req.param('id'), vol.id);
+    if (!rec) return err(c, 404, 'redaction_not_found', `volume ${vol.name} has no redaction ${JSON.stringify(c.req.param('id'))}`);
+    return c.json(serializeRedaction(rec));
   }))
 
   // ── files (no sandbox) ──
@@ -1253,9 +1328,11 @@ export const volumesRoute = new Hono<Env>()
     const plan = normalizePlan(body);
     // Kept on the plan's intent until its commit lands.
     const said = attributionFromBody(body);
+    // The commit the upload must land on: checked now and again at the commit.
+    const baseId = baseIdField(body.base_id);
     // What the plan adds under each mounted folder (overwrites counted in full).
     const release = await assertPlanFits(vol, plan);
-    const r = await planUpload(vol, plan, { attribution: said }).catch((e) => { release(); throw e; });
+    const r = await planUpload(vol, plan, { attribution: said, ...(baseId ? { baseId } : {}) }).catch((e) => { release(); throw e; });
     holdPlan(vol.id, r.upload_id, release, r.expires_at);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
     return c.json(r);
@@ -1301,9 +1378,12 @@ export const volumesRoute = new Hono<Env>()
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     // An empty body is {}; anything else must be a JSON object. When it names
-    // on_behalf_of or message, its pair replaces the plan's whole.
-    const said = attributionFromBody(await jsonObjectBody(cappedText(c.req.raw)));
-    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth, said), c.req.param('uploadId'))).finally(() => releasePlan(vol.id, c.req.param('uploadId')));
+    // on_behalf_of or message, its pair replaces the plan's whole. base_id:
+    // land on that commit, on the head, or answer 409 head_moved.
+    const body = await jsonObjectBody(cappedText(c.req.raw));
+    const said = attributionFromBody(body);
+    const baseId = baseIdField(body.base_id);
+    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth, said), c.req.param('uploadId'), baseId ? { baseId } : {})).finally(() => releasePlan(vol.id, c.req.param('uploadId')));
     await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
     return c.json({ ...withoutExtra(r), files: r.files });
   }))
@@ -1850,6 +1930,8 @@ async function sealedVolumeGate(c: any, next: () => Promise<void>) {
   const auth = c.get('auth') as AuthCtx;
   const [sbx] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes)
     .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  // A warm-pool browser's sandbox is no caller's until claimed: not found, as on every other route.
+  if (sbx && pooledBrowserSandbox(sbx.metadata)) return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
   if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next(); // the route's own answer
   const refusal = sealedRefusal(what);
   await audit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
@@ -2003,6 +2085,10 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (prepared!.sharedfs) await admitSharedfsWriter(tx, prepared!.vol.id, prepared!.readOnly);
       const shareCols = prepared!.sharedfs ? { ...SHAREDFS_SHARE_COLUMNS } : shareColumns(share);
       if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) throw privateMountRefusal(maxPrivate);
+      // The image it was prepared with is still its version's (a redaction may
+      // have scrubbed it): read behind assertAttachBeside's ownership UPDATE
+      // of the volume row, never ahead of it (mounts.ts mountedImages).
+      await assertMountedImagesCurrent(tx, mountedImages([prepared!]));
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.sharedfs ? null : prepared!.baseCommitId,
@@ -2098,6 +2184,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
         } else {
           const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, path!) && m.mountPath !== '/');
           if (clash) throw new VolConflict(409, 'path_exists', `mount path ${path} is used by ${clash.mountPath}`, { path: clash.mountPath });
+          // The image it was prepared with is checked by assertSingleWriter
+          // below, behind the volume row lock it takes (mounts.ts mountedImages).
           const [row] = await tx.insert(volumeMounts).values({
             id: newMountId(), volumeId: prepared.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId ?? null, mountPath: path!,
             subPath: '', readOnly: false, generation: 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,

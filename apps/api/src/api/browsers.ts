@@ -348,7 +348,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // one manual pass of its agent over the open pages.
   .get('/:id/captcha', (c) => answer(c, async () => {
     const [{ captchaRow }, { captchaReport }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
-    const row = await captchaRow(c.get('auth'), c.req.param('id'));
+    const row = await captchaRow(c.get('auth'), c.req.param('id'), { deleted: true });
     return captchaReport(row, Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200));
   }))
   .post('/:id/captcha/solve', async (c) => {

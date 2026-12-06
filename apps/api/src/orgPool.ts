@@ -115,6 +115,9 @@ export function orgPoolUsageStatement(orgId: string, excludeId?: string) {
      WHERE org_id = ${orgId}
        AND deleted_at IS NULL
        AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+       -- A warm-pool browser (browsers/warmPool.ts) is platform inventory until a create claims it
+       -- (sandbox_spawn_check_pool, migration 0239, reads the same).
+       AND (metadata->>'pool') IS DISTINCT FROM 'true'
        AND id <> COALESCE(${excludeId ?? null}, '__none__')`;
 }
 

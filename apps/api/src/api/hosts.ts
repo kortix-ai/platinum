@@ -634,6 +634,9 @@ const HeartbeatBody = z.object({
   // volume.gateway.convert (vol/convert.ts): 1 once the host runs the format 1
   // to 2 converter. Heartbeat-owned like volPrewarmV.
   volConvertV: z.number().int().min(0).max(1_000_000).optional(),
+  // volume.gateway.redact (vol/redact.ts): 1 once the host computes and
+  // scrubs a redaction's units (host-agent volgw/redact.go). 0 or absent: no.
+  volRedactV: z.number().int().min(0).max(1_000_000).optional(),
   // Recipes above 4096 spans (vol/denseRecipes.ts): 1 once the host reads them.
   // Heartbeat-owned: the control plane lets mounts write them only while every host has it.
   volRecipeSpansV: z.number().int().min(0).max(1_000_000).optional(),
@@ -2053,7 +2056,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2082,6 +2085,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       else if (body.volV !== undefined) delete md.volChunkV;
       if (body.volConvertV !== undefined) md.volConvertV = body.volConvertV;
       else if (body.volV !== undefined) delete md.volConvertV;
+      if (body.volRedactV !== undefined) md.volRedactV = body.volRedactV;
+      else if (body.volV !== undefined) delete md.volRedactV;
       if (body.volRecipeSpansV !== undefined) md.volRecipeSpansV = body.volRecipeSpansV;
       else if (body.volV !== undefined) delete md.volRecipeSpansV;
       // Heartbeat-owned, and it must be able to go DOWN as well as up: a host
@@ -4527,6 +4532,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // A policy stored while the box was stopped (POST /:id/network,
             // applied_at: null) is settled once it is running: below, after COMMIT.
             pendingPolicy: sql<boolean>`coalesce(jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null', false)`,
+            // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's yet:
+            // its org hears nothing of it until a create claims it.
+            pooled: sql<boolean>`coalesce(${sandboxes.metadata}->>'pool' = 'true', false)`,
             // Carried host mount reports were applied before this transaction.
             // Reuse its snapshot and flight, never the preboot command payload.
             ...(origCmd?.op === 'sandbox.create' && Array.isArray((origCmd.payload as any)?.volMounts)
@@ -4545,7 +4553,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // needs only its org. One round trip less between "host says running"
         // and "state = running" — at 14 ms to Frankfurt that is the whole
         // budget of a warm exec, and the same row was just locked and written.
-        webhookSbxRow = { orgId: appliedState[0].orgId };
+        webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });
@@ -4557,7 +4565,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // command re-reads it, or the caller is answered a pending mount. A
     // conversion's completion flips the volume's format the same way: an
     // admin convert that waited on it read vol_format 1 before the flip.
-    const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert';
+    const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert' || origCmd?.op === 'volume.gateway.redact';
     if (volFirst) await onVolCommandComplete(origCmd, body, null);
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)

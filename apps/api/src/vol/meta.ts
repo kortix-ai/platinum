@@ -175,11 +175,16 @@ export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, c
 /**
  * S3 first, then Postgres, then S3 once more: a flush that lands between the
  * first two reads (PUT to S3, then delete the row) would otherwise look like
- * a missing object.
+ * a missing object. An image.json or index.bin in S3 that does not hash to
+ * `sha` is another version of the commit's file (a redaction holds the
+ * scrubbed image.json here until it is flushed: vol/redact.ts): the held
+ * body wins, and without one the S3 bytes are returned as before.
  */
 export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string, kind: MetaKind, sha: string, commitId?: string | null, ex: Pick<typeof db, 'select'> = db): Promise<Uint8Array | null> {
-  return await getObject(s3, key)
-    ?? await loadMetaBody(orgId, kind, sha, commitId, ex)
+  const first = await getObject(s3, key);
+  if (first && (kind === 'maps' || kind === 'idx' || sha256(first) === sha)) return first;
+  return await loadMetaBody(orgId, kind, sha, commitId, ex)
+    ?? first
     ?? await getObject(s3, key);
 }
 

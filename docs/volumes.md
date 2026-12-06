@@ -249,6 +249,7 @@ Some limits depend on your tier. `pt vol limits` shows your organization's value
 | Volumes per organization | Depends on your tier: `max_volumes` (`null` is no limit) |
 | Size of one volume | Depends on your tier: `max_bytes_per_volume` |
 | Stored data per organization, history included | Depends on your tier: `max_stored_bytes` |
+| Stored data of one volume, history included | 4 x its size. A `never_expire` volume: the larger of 400 GiB and 4 x its size, or its `max_stored_bytes` when that is smaller (see [Keep every version](volumes-history.md#keep-every-version)) |
 | Block volume mounts per sandbox | 8 |
 | Mounts per sandbox, any type | 64 |
 | Live read/write mounts of one shared volume | Fixed per volume |
@@ -262,6 +263,7 @@ A full volume behaves like a full disk inside the sandbox. The limits of the fil
 | `volume_not_found` | 404 | No volume has that name in this organization. |
 | `volume_exists` | 409 | The name is taken. |
 | `volume_busy` | 409 | The volume is mounted. Detach it first. |
+| `retention_mismatch` | 409 | An open named a `retention` other than the existing volume's. Change it with `PATCH`, or open without it. |
 | `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |
 | `sharedfs_writers_full` | 409 | The shared volume is at its limit of live read/write mounts. Mount it read-only, or retry when a mount ends. |
 | `template_lacks_shared_volume_support` | 409 | The template is too old to mount a shared volume. Build a new template from any image (see [Templates](templates.md)). |

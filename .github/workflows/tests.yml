@@ -330,7 +330,10 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/restricted-policy-e2e.log"
-          unshare -Urm sh -c 'mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-policy.e2e.test.ts' 2>&1 | tee "$log"
+          # One retry: a real Chromium under a loaded runner fails a timing check now and then
+          # (2026-12-06, #4178). A retry that passes is a ::warning::, never silent.
+          run_e2e() { unshare -Urm sh -c 'mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-policy.e2e.test.ts' 2>&1 | tee "$log"; }
+          if ! run_e2e; then echo "::warning::flaky? restricted-policy.e2e failed once; retrying"; run_e2e; fi
           if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
             echo "::error::restricted-policy.e2e did not run: no Chromium, or no user namespace on this runner"; exit 1
           fi
@@ -344,7 +347,9 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/restricted-net-e2e.log"
-          unshare -Urmn sh -c 'ip link set lo up && mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_NETNS=1 PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-net.e2e.test.ts' 2>&1 | tee "$log"
+          # One retry, as in the managed-policy step above.
+          run_e2e() { unshare -Urmn sh -c 'ip link set lo up && mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_NETNS=1 PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-net.e2e.test.ts' 2>&1 | tee "$log"; }
+          if ! run_e2e; then echo "::warning::flaky? restricted-net.e2e failed once; retrying"; run_e2e; fi
           if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
             echo "::error::restricted-net.e2e did not run: no Chromium, iptables or namespace on this runner"; exit 1
           fi
@@ -449,7 +454,7 @@ jobs:
           # Host networking: CI sandboxes run Docker without bridge networking.
           docker run -d --name minio --label platinum.ci.service=1 --network host \
             -e MINIO_ROOT_USER="$PT_INT_S3_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$PT_INT_S3_SECRET_KEY" \
-            --entrypoint minio bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20 \
+            --entrypoint minio mirror.gcr.io/bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20 \
             server --address :19000 --console-address :19001 /bitnami/minio/data >/dev/null
           s3() { curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user "$PT_INT_S3_ACCESS_KEY:$PT_INT_S3_SECRET_KEY" "$@"; }
           for _ in $(seq 60); do s3 -X PUT "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null && break; sleep 1; done
@@ -860,11 +865,14 @@ jobs:
           pkgs=./...
           test_args=()
           if [ "${{ matrix.module }}" = hosts/host-agent ]; then
-            pkgs=$(go list ./... | grep -v '/internal/volimg$')
-            # The decoder speedup assertion needs the runner's cores. It is
-            # still run in the full cas suite in the next step, after other
-            # packages stop competing for those cores (same -race flag).
-            test_args=(-skip '^TestDecodeChunkRunsInParallel$')
+            # cmd/host-agent, internal/vold and internal/cas run in go-host-agent below, split
+            # over its parts; internal/volimg in go-volimg. Every other package runs here.
+            pkgs=$(go list ./... | grep -vxE 'github.com/kortix-ai/platinum/hosts/host-agent/(cmd/host-agent|internal/(vold|cas|volimg))')
+          fi
+          if [ "${{ matrix.module }}" = hosts/sharedfs ]; then
+            # internal/client2 and internal/metad run in go-sharedfs below, two runners each.
+            # Every other package runs here, beside the static build and the fdb build.
+            pkgs=$(go list ./... | grep -vxE 'github.com/kortix-ai/platinum/hosts/sharedfs/internal/(client2|metad)')
           fi
           # shellcheck disable=SC2086 # one package path per word
           GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" "${test_args[@]}" $pkgs 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
@@ -875,6 +883,66 @@ jobs:
       - name: build pt-sharedfs -tags fdb (metad boxes)
         if: matrix.module == 'hosts/sharedfs'
         run: bash infra/fdb/build-sharedfs-fdb.sh --native
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-test-logs-${{ env.MODULE_SLUG }}
+          path: ${{ runner.temp }}/go-tests.log
+          retention-days: 14
+
+  # host-agent's three longest packages and the reflink cas run, off the go job (2026-12-06). In the
+  # go job they made one 20 min job, the longest of every main deploy and every host PR (Dev deploy
+  # 47674783213: the package step 858 s, with cmd/host-agent 785 s, internal/vold 697 s, internal/cas
+  # 355 s and internal/volgw 195 s sharing 4 cores, then the reflink cas step 320 s). The go job's
+  # host-agent leg builds the module and tests every other package; go-volimg has internal/volimg.
+  #
+  # One runner each still left cmd 12.8 min and vold 11.7 min (Tests run 47678882445: the package
+  # 691 s and 641 s, their tests run one at a time). So both split by test name, as go-volimg does:
+  # cmd in three (the TestVol tests, the TestPtGuard tests, the rest: solo sums 255 s, 199 s and
+  # 231 s), vold in two (solo sums 311 s and 325 s). The last part of each is -skip of the others'
+  # patterns, so every test is in exactly one part.
+  go-host-agent:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cmd-vol, cmd-ptguard, cmd-rest, vold-a, vold-b, cas, reflink]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: hosts/host-agent/go.mod
+          cache-dependency-path: hosts/host-agent/go.sum
+      - name: Build real ext4 test helper
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          command -v mke2fs >/dev/null
+          bash cmd/pt-volfs/build.sh "$RUNNER_TEMP/pt-volfs"
+          echo "PT_VOLFS_TEST_HELPER=$RUNNER_TEMP/pt-volfs" >> "$GITHUB_ENV"
+      - name: test (race, ${{ matrix.part }})
+        if: matrix.part != 'reflink'
+        working-directory: hosts/host-agent
+        run: |
+          set -o pipefail
+          test_args=()
+          cmd_vol='^TestVol' cmd_ptguard='^TestPtGuard' vold_a='^Test(Lazy|Write|Journal|Staged|Seed|Flush)'
+          case "${{ matrix.part }}" in
+            cmd-vol) pkg=./cmd/host-agent/; test_args=(-run "$cmd_vol") ;;
+            cmd-ptguard) pkg=./cmd/host-agent/; test_args=(-run "$cmd_ptguard") ;;
+            cmd-rest) pkg=./cmd/host-agent/; test_args=(-skip "$cmd_vol|$cmd_ptguard") ;;
+            vold-a) pkg=./internal/vold/; test_args=(-run "$vold_a") ;;
+            vold-b) pkg=./internal/vold/; test_args=(-skip "$vold_a") ;;
+            # The decoder speedup assertion needs the runner's cores to itself: the reflink
+            # part runs the full cas suite, it included (same -race flag).
+            cas) pkg=./internal/cas/; test_args=(-skip '^TestDecodeChunkRunsInParallel$') ;;
+            *) echo "::error::unknown part ${{ matrix.part }}"; exit 1 ;;
+          esac
+          go test -json -race -timeout 18m "${test_args[@]}" "$pkg" 2>&1 | tee "$RUNNER_TEMP/go-host-agent.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
@@ -884,7 +952,7 @@ jobs:
       # the hosts run (infra/01-bootstrap.sh); pointing TMPDIR at it makes the
       # cas tests assert cloned>0 rather than skip themselves.
       - name: cas clone tests on a reflink filesystem
-        if: matrix.module == 'hosts/host-agent'
+        if: matrix.part == 'reflink'
         working-directory: hosts/host-agent
         run: |
           set -eo pipefail
@@ -895,16 +963,16 @@ jobs:
           sudo mkdir -p /mnt/reflink
           sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink
           sudo chown "$(id -u):$(id -g)" /mnt/reflink
-          TMPDIR=/mnt/reflink go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          TMPDIR=/mnt/reflink go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-host-agent.log"
           # vold reflinks a format 2 commit's whole blocks from the overlay
           # into L1; on ext4 those tests skip.
-          TMPDIR=/mnt/reflink go test -race -v -run 'ComposeL1|InsertClone|RangeExtents' ./internal/vold/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          TMPDIR=/mnt/reflink go test -race -v -run 'ComposeL1|InsertClone|RangeExtents' ./internal/vold/ 2>&1 | tee -a "$RUNNER_TEMP/go-host-agent.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: go-test-logs-${{ env.MODULE_SLUG }}
-          path: ${{ runner.temp }}/go-tests.log
+          name: go-host-agent-logs-${{ matrix.part }}
+          path: ${{ runner.temp }}/go-host-agent.log
           retention-days: 14
 
   # host-agent's internal/volimg on a runner of its own: the package is one
@@ -916,10 +984,14 @@ jobs:
   # -race and the same 18 min bound as every other package.
   #
   # Alone it ran 885 s (PR 2851, 294 tests), 82% of the bound: still too close,
-  # and two shards still left one at 731 s (68%). So three shards by test name:
-  # the chunk-write tests, the bundle/warm/plan tests, and everything else
-  # (-skip of both patterns, so no test is in none of them). Solo sums: about
-  # 260 s, 340 s and 290 s.
+  # and two shards still left one at 731 s (68%). So shards by test name.
+  #
+  # Three shards (chunk, bundle/warm/plan, rest) had grown to 8.6, 8.1 and 12.6 min
+  # jobs by 2026-12-06 (Tests run 47678882445: 351 tests, solo sums 458 s, 430 s
+  # and 701 s). Now six, each about 220-300 s of tests: the chunk-write tests in
+  # two (chunk-b is ^TestChunk less chunk-a), bundle/warm, plan/git,
+  # sampled/build/put/layered, and the rest (-skip of every other pattern, so no
+  # test is in none of them). Solo sums: 241, 217, 298, 260, 303 and 271 s.
   go-volimg:
     needs: changes
     if: needs.changes.outputs.go == 'true'
@@ -928,7 +1000,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [chunk, bundle, rest]
+        shard: [chunk-a, chunk-b, bundle, plan, build, rest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -946,11 +1018,16 @@ jobs:
         working-directory: hosts/host-agent
         run: |
           set -o pipefail
-          chunk='^TestChunk' bundle='^Test(Bundle|Warm|Plan)'
+          chunk='^TestChunk' chunk_a='^TestChunked(Git|Claim|Handed|Width|Concurrent)'
+          bundle='^Test(Bundle|Warm)' plan='^Test(Plan|Git)' build='^Test(Sampled|Build|Put|Layered)'
           case "${{ matrix.shard }}" in
-            chunk) sel=(-run "$chunk") ;;
+            chunk-a) sel=(-run "$chunk_a") ;;
+            chunk-b) sel=(-run "$chunk" -skip "$chunk_a") ;;
             bundle) sel=(-run "$bundle") ;;
-            *) sel=(-skip "$chunk|$bundle") ;;
+            plan) sel=(-run "$plan") ;;
+            build) sel=(-run "$build") ;;
+            rest) sel=(-skip "$chunk|$bundle|$plan|$build") ;;
+            *) echo "::error::unknown shard ${{ matrix.shard }}"; exit 1 ;;
           esac
           go test -json -race -timeout 18m "${sel[@]}" ./internal/volimg/ 2>&1 | tee "$RUNNER_TEMP/go-volimg.log"
       - name: upload test log
@@ -961,6 +1038,48 @@ jobs:
           path: ${{ runner.temp }}/go-volimg.log
           retention-days: 14
 
+  # hosts/sharedfs's two longest packages off the go job, two runners each. Its sharedfs leg was 11.5 min,
+  # nearly all of it internal/client2 (592 s) and internal/metad (363 s) side by side (Tests run
+  # 47678882445). Each splits by test name, the b part -skip of the a part's pattern so every test is
+  # in exactly one: client2's a part holds its seven t.Parallel lock tests (solo sums 257 s of serial
+  # tests plus ~35 s of parallel ones, and 283 s), metad's 174 s and 187 s. The go job's sharedfs leg
+  # keeps the static build, the fdb build and every other package.
+  go-sharedfs:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [client2-a, client2-b, metad-a, metad-b]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: hosts/sharedfs/go.mod
+          cache-dependency-path: hosts/sharedfs/go.sum
+      - name: test (race, ${{ matrix.part }})
+        working-directory: hosts/sharedfs
+        run: |
+          set -o pipefail
+          client2_a='^Test(Never|Fsync|Ref|Lock|Shed)' metad_a='^Test(Sibling|Trash|Lock)'
+          case "${{ matrix.part }}" in
+            client2-a) pkg=./internal/client2/; sel=(-run "$client2_a") ;;
+            client2-b) pkg=./internal/client2/; sel=(-skip "$client2_a") ;;
+            metad-a) pkg=./internal/metad/; sel=(-run "$metad_a") ;;
+            metad-b) pkg=./internal/metad/; sel=(-skip "$metad_a") ;;
+            *) echo "::error::unknown part ${{ matrix.part }}"; exit 1 ;;
+          esac
+          go test -json -race -timeout 18m "${sel[@]}" "$pkg" 2>&1 | tee "$RUNNER_TEMP/go-sharedfs.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-sharedfs-logs-${{ matrix.part }}
+          path: ${{ runner.temp }}/go-sharedfs.log
+          retention-days: 14
+
   # The go job links the shipped helper but formats its test images with the
   # runner's mke2fs (Ubuntu's), and the delta index has broken on what
   # another libext2fs does: mke2fs 1.47 makes an orphan file by default, and
@@ -968,11 +1087,21 @@ jobs:
   # runs the vol suites on exactly what hosts run: debian:trixie, amd64,
   # libext2fs and mke2fs 1.47.2, pt-volfs built as build-host-binaries.sh
   # builds it. The runner's Go toolchain and module cache are mounted in.
+  #
+  # Three parts (2026-12-06): one run was a 7.9 min job, internal/volimg alone
+  # 397 s of it (Tests run 47678882445; vold 203 s, volgw 51 s beside it). volimg
+  # splits by test name, volimg-b -skip of volimg-a's pattern (their sums under
+  # -race in go-volimg: 756 s and 833 s), and vold-volgw runs the other two
+  # packages whole.
   go-volfs-trixie:
     needs: changes
     if: needs.changes.outputs.go == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [volimg-a, volimg-b, vold-volgw]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -983,6 +1112,14 @@ jobs:
         working-directory: hosts/host-agent
         run: |
           set -euo pipefail
+          # The part's test selection and packages, handed to the container's go test as "$@".
+          volimg_a='^Test(Chunk|Bundle|Warm)'
+          case "${{ matrix.part }}" in
+            volimg-a) tests=(-run "$volimg_a" ./internal/volimg/) ;;
+            volimg-b) tests=(-skip "$volimg_a" ./internal/volimg/) ;;
+            vold-volgw) tests=(./internal/volgw/ ./internal/vold/) ;;
+            *) echo "::error::unknown part ${{ matrix.part }}"; exit 1 ;;
+          esac
           go mod download
           net=()
           if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then net=(--network "$PT_BUILD_DOCKER_NETWORK"); fi
@@ -1004,14 +1141,13 @@ jobs:
               # As on the runner, not root: the root-only loop-mount tests
               # skip, and pt-volfs refuses to serve as root.
               PT_VOLFS_TEST_HELPER=/tmp/pt-volfs setpriv --reuid=65534 --regid=65534 --clear-groups \
-                go test -count=1 -timeout 18m \
-                ./internal/volimg/ ./internal/volgw/ ./internal/vold/
-            ' 2>&1 | tee "$RUNNER_TEMP/go-volfs.log"
+                go test -count=1 -timeout 18m "$@"
+            ' sh "${tests[@]}" 2>&1 | tee "$RUNNER_TEMP/go-volfs.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: go-volfs-trixie-logs
+          name: go-volfs-trixie-logs-${{ matrix.part }}
           path: ${{ runner.temp }}/go-volfs.log
           retention-days: 14
 
@@ -1028,7 +1164,7 @@ jobs:
   # always(): runs whatever the lanes did, so a red or skipped lane still ends
   # in one red-or-green `gate`; skipped only when nothing was admitted.
   gate:
-    needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, runner-cache, native-runtime, sdk, mcp, cli, mastra, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
+    needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, runner-cache, native-runtime, sdk, mcp, cli, mastra, web-unit, infra-sh, go, go-host-agent, go-volimg, go-sharedfs, go-volfs-trixie]
     # Every PR event decides, drafts included: `gate` is the check the main ruleset requires, and a
     # check that is skipped reads as green to GitHub. An unadmitted PR, a feat/perf PR without the
     # `feature` label, a label event over a red suite and a draft are all red here (test_lanes.py

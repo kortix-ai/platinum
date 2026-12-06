@@ -175,7 +175,7 @@ import { deriveErrorCode, err } from '../apiError';
 import { apiOnError } from '../apiOnError';
 import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
 import { discardUnreadBody, drainBeforeRefusal } from '../drainBody';
-import { browserSandboxSealed, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
+import { browserSandboxSealed, pooledBrowserSandbox, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
@@ -768,8 +768,10 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // (residentialGrants.ts residentialSessionOf), moved on by a managed browser whose exit was
 // outside its country; residentialExitKey is the session an exit race gave it (and
 // residentialExitRaceUntil makes its grants wait for that race): a caller's would pick the exit.
+// browserBillingHeld keeps a starting browser's sandbox out of the usage sampler until the browser
+// is handed out (billingHold.ts): a caller's would buy unbilled compute.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, ...rest } = m;
   return rest;
 }
 
@@ -784,12 +786,13 @@ const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
  * Bun server. Only browser_id, and with it the browser's browser_profile_id and
  * residentialSession (the exit its profile last kept, browsers/exitSession.ts), each in the
  * shape the browsers service mints, and an exit race's deadline (residentialExitRaceUntil,
- * epoch ms, at most 10 s ahead) for a browser without a profile.
+ * epoch ms, at most 10 s ahead) for a browser without a profile, and `pool` for a warm-pool
+ * browser without one.
  */
 export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): ServiceMetadata | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown } } | undefined)?.__serviceMetadata;
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until } = s;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
   const hasProfile = typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile);
   const race = !hasProfile && typeof until === 'number' && Number.isSafeInteger(until) && until > now && until <= now + EXIT_RACE_UNTIL_MAX_AHEAD_MS;
@@ -798,6 +801,11 @@ export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): Servi
     ...(hasProfile ? { browser_profile_id: profile as string } : {}),
     ...(typeof session === 'number' && Number.isSafeInteger(session) && session > 0 && session <= MAX_RESIDENTIAL_SESSION ? { residentialSession: session } : {}),
     ...(race ? { residentialExitRaceUntil: until as number } : {}),
+    // A warm-pool browser (browsers/warmPool.ts) has no profile: its sandbox is platform inventory
+    // (metadata.pool) until a create claims it.
+    ...(pool === true && !hasProfile ? { pool: true as const } : {}),
+    // A starting browser's sandbox, not billed until the browser is handed out (billingHold.ts).
+    ...(held === true ? { browserBillingHeld: true as const } : {}),
   };
 }
 
@@ -2582,7 +2590,7 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * which the reconciler deletes once its builder stops beating.
  */
 const UNCARRIED_METADATA = new Set([
-  'pool', 'maintenance', 'vmDisk', 'diskGrow', 'liveResize', 'liveResizeRange', 'res',
+  'pool', 'maintenance', 'vmDisk', 'diskGrow', 'liveResize', 'liveResizeRange', 'res', 'browserBillingHeld',
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
@@ -4864,9 +4872,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // admin key included, and recorded. The in-process dispatcher mounts this router, so the compat
   // planes meet it too. Same cached row as the gate above; a sandbox that is no browser's costs nothing.
   .use('/:id/*', async (c, next) => {
-    const what = sealedRouteFor(c.req.method, gatePathOf(c));
+    const what = sealedRouteFor(c.req.method, gatePathOf(c)) ?? (c.req.method === 'POST' && /^\/[^/]+\/expose$/.test(gatePathOf(c)) ? 'exposing a port' : null);
     if (!what) return next();
     const { sbx, id } = await loadSbxCached(c);
+    // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's until a create
+    // claims it: nothing reaches its guest, and nothing is exposed, before. The browsers service's own
+    // guest steps go to the guest agent directly, and the claim's expose comes after the mark is gone.
+    if (sbx && pooledBrowserSandbox(sbx.metadata)) {
+      await discardUnreadBody(c.req.raw);
+      return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
+    }
+    if (sealedRouteFor(c.req.method, gatePathOf(c)) === null) return next();
     if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next();
     const refusal = sealedRefusal(what);
     await discardUnreadBody(c.req.raw);
@@ -4961,6 +4977,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
     // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
     const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
+    // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
+    const billingHeld = serviceMeta?.browserBillingHeld === true;
+    if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
@@ -6885,8 +6904,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const orderedSecretWrites = !!earlyLockedSecrets;
       const mountedSandboxWrite = orderedMountedWrites || orderedSecretWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
       const watermarkWrite = orderedMountedWrites || orderedSecretWrites
-        ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
-        : ensureWatermark(sbxId, new Date(), tx);
+        ? inOrder(tx, [ensureWatermarkStatement(sbxId, new Date(), { held: billingHeld })])[0]!
+        : ensureWatermark(sbxId, new Date(), tx, { held: billingHeld });
       mountedSandboxWrite?.catch(() => {});
       watermarkWrite.catch(() => {});
       // The in-flight admission ends in the SAME commit that makes this row
@@ -7762,7 +7781,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The metering watermark is seeded INSIDE the create transaction above, not
     // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
     // net for the deploy window, where the old color still serves creates.
-    fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
+    // A warm-pool browser's sandbox (browsers/warmPool.ts) is no caller's until a create claims it:
+    // its org gets no webhook for it.
+    if (!serviceMeta?.pool) fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
@@ -7975,8 +7996,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       runtimeFilter ? eq(sandboxes.runtime, runtimeFilter) : sqlExpr`true`,
       workerFilter ? eq(sandboxes.worker, workerFilter) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
-      // them only when explicitly asking for cross-org.
+      // them only when explicitly asking for cross-org. So is an org's own
+      // warm-pool browser (metadata.pool, browsers/warmPool.ts) until a create
+      // claims it: it is no caller's yet.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
+      adminCrossOrg ? sqlExpr`true` : sqlExpr`(metadata->>'pool') IS DISTINCT FROM 'true'`,
     );
     const childPage = !adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null';
     let annotated = true;
@@ -13758,13 +13782,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
       }
       await audited;
-      import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
+      // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) was never its org's to see:
+      // its retirement tells the org nothing, as its create did not.
+      const pooled = (sbx.metadata as Record<string, unknown> | null)?.pool === true;
+      if (!pooled) import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
         sandbox_id: id, host_id: sbx.hostId,
       })).catch(() => {});
       // Its snapshots end with it (the host removes them; the meter stops at
       // deleted_at): snapshot.removed, reason sandbox_deleted, for each. Reads
       // them only when the org listens for it (snapshotWebhooks.ts).
-      import('../snapshotWebhooks').then(({ fireSandboxSnapshotsRemoved }) =>
+      if (!pooled) import('../snapshotWebhooks').then(({ fireSandboxSnapshotsRemoved }) =>
         fireSandboxSnapshotsRemoved(sbx.orgId, id)).catch(() => {});
       return c.json({ id, state: hostId ? 'stopping' : 'deleted' });
     } finally {

@@ -392,6 +392,81 @@ def test_remove_sends_removes_in_the_plan_of_one_commit():
     assert "removes" not in plain.plan
 
 
+class BaseIdGateway(FlakyGateway):
+    """Echoes base_id in the plan answer (`mode` "echo"), or not ("no-echo",
+    as an API that does not check it answers), or answers the commit 409
+    head_moved with the upload released ("head-moved")."""
+
+    def __init__(self, mode):
+        super().__init__()
+        self.plans = 1  # no refusal
+        self.mode = mode
+        self.commit = None
+        self.commits = 0
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        p = req.url.path
+        if p.endswith("/files/upload") and req.method == "POST":
+            self.plan = json.loads(req.content)
+            need = {s for f in self.plan["files"] for s in f["blocks"]} - set(self.store)
+            answer = {"upload_id": "vu_1", "missing": sorted(need)}
+            if self.mode != "no-echo" and "base_id" in self.plan:
+                answer["base_id"] = self.plan["base_id"]
+            return httpx.Response(200, json=answer)
+        if p.endswith("/commit"):
+            self.commits += 1
+            self.commit = json.loads(req.content)
+            if self.mode == "head-moved":
+                return httpx.Response(409, json={"code": "head_moved", "error": "the volume head moved",
+                                                 "head_commit_id": "vc_9", "upload_released": True})
+        return super().__call__(req)
+
+
+def test_base_id_rides_on_the_plan_and_the_commit():
+    """base_id goes on the plan and the commit; an API that does not echo it is
+    refused and its plan cancelled; head_moved is raised with no cancel."""
+    fill = lambda up: up.file(b"k" * 4, "/k.txt")  # noqa: E731
+    path = f"/v1/volumes/{VOL['id']}/files/upload/vu_1"
+
+    gw = BaseIdGateway("echo")
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(gw))
+    r = dn.volumes.get("data").files.upload(fill, overwrite=True, base_id="vc_1")
+    assert gw.plan["base_id"] == "vc_1" and gw.commit == {"base_id": "vc_1"}
+    assert r["commit_id"] == "vc_2" and not gw.cancelled
+
+    old = BaseIdGateway("no-echo")
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(old))
+    with pytest.raises(ConflictError) as e:
+        dn.volumes.get("data").files.upload(fill, overwrite=True, base_id="vc_1")
+    assert e.value.code == "base_id_unsupported"
+    assert old.commits == 0 and old.cancelled == [path]
+
+    moved = BaseIdGateway("head-moved")
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(moved))
+    with pytest.raises(ConflictError) as e:
+        with dn.volumes.get("data").files.upload(overwrite=True, base_id="vc_1") as up:
+            fill(up)
+    assert e.value.code == "head_moved" and moved.commits == 1 and not moved.cancelled
+
+    async def go(gw):
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(gw)) as adn:
+            return await (await adn.volumes.get("data")).files.upload(fill, overwrite=True, base_id="vc_1")
+
+    agw = BaseIdGateway("echo")
+    asyncio.run(go(agw))
+    assert agw.plan["base_id"] == "vc_1" and agw.commit == {"base_id": "vc_1"}
+    aold = BaseIdGateway("no-echo")
+    with pytest.raises(ConflictError):
+        asyncio.run(go(aold))
+    assert aold.commits == 0 and aold.cancelled == [path]
+
+    # Without base_id neither call carries one.
+    plain = BaseIdGateway("echo")
+    Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(plain)).volumes.get("data").files.upload(
+        lambda up: up.file(b"x", "/x"))
+    assert "base_id" not in plain.plan and plain.commit == {}
+
+
 class FakeFiles:
     """Answers files calls with a new head each time and pages listings."""
 
@@ -598,6 +673,85 @@ def test_create_type():
     assert dn.volumes.create("data", type="sharedfs").type == "sharedfs"
     assert dn.volumes.create("data", type="block", sync_mode="git").type == "block"
     assert bodies == [{"name": "data"}, {"name": "data", "type": "sharedfs"}, {"name": "data", "type": "block", "sync_mode": "git"}]
+
+
+def test_retention():
+    """retention goes on the wire for create and open only when given, set_retention PATCHes it (None too), and it reads back."""
+    seen = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content or b"{}")
+        seen.append((req.method, req.url.path, body))
+        return httpx.Response(201, json={**VOL, "retention": body.get("retention")})
+
+    forever = {"mode": "never_expire", "max_stored_bytes": 2 * 1024 ** 3}
+    window = {"mode": "window", "days": 30, "keep_last": 200}
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert dn.volumes.create("data", retention=forever).retention == forever
+    assert dn.volumes.create("data").retention is None
+    assert dn.volumes.open("cfg", retention=window).retention == window
+    dn.volumes.open("cfg")
+    assert dn.volumes.set_retention("cfg", None).retention is None
+    dn.volumes.set_retention("cfg", {"mode": "never_expire"})
+
+    async def run():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as an:
+            assert (await an.volumes.create("data", retention=window)).retention == window
+            await an.volumes.open("cfg", retention=forever)
+            assert (await an.volumes.set_retention("cfg", None)).retention is None
+    asyncio.run(run())
+    assert seen == [
+        ("POST", "/v1/volumes", {"name": "data", "retention": forever}),
+        ("POST", "/v1/volumes", {"name": "data"}),
+        ("PUT", "/v1/volumes/cfg", {"retention": window}),
+        ("PUT", "/v1/volumes/cfg", {}),
+        ("PATCH", "/v1/volumes/cfg", {"retention": None}),
+        ("PATCH", "/v1/volumes/cfg", {"retention": {"mode": "never_expire"}}),
+        ("POST", "/v1/volumes", {"name": "data", "retention": window}),
+        ("PUT", "/v1/volumes/cfg", {"retention": forever}),
+        ("PATCH", "/v1/volumes/cfg", {"retention": None}),
+    ]
+
+
+def test_redact():
+    """redact sends the commits, the reason and only the flags given; redaction reads one back; a refusal raises with its body."""
+    seen = []
+    rec = {"id": "vrd_1", "state": "done", "commits": ["vc_2"], "removed_paths": [{"commit_id": "vc_2", "paths": ["secret.env"]}]}
+
+    def h(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, body))
+        if req.url.path == "/v1/volumes/data":
+            return httpx.Response(200, json=VOL)
+        if body and body["commits"] == ["vc_live"]:
+            return httpx.Response(409, json={"code": "content_still_live", "error": "kept", "holders": [{"commit_id": "vc_3", "paths": ["secret.env"]}]})
+        return httpx.Response(200, json={**rec, "dry_run": bool(body and body.get("dry_run"))})
+
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    vol = dn.volumes.get("data")
+    assert vol.redact(["vc_2"], reason="r", dry_run=True)["dry_run"] is True
+    assert vol.redact(["vc_2"], reason="r", confirm_data_loss=True)["removed_paths"] == rec["removed_paths"]
+    assert vol.redaction("vrd_1")["id"] == "vrd_1"
+    with pytest.raises(ConflictError) as e:
+        vol.redact(["vc_live"], reason="r", confirm_data_loss=True)
+    assert e.value.code == "content_still_live"
+    assert e.value.body["holders"] == [{"commit_id": "vc_3", "paths": ["secret.env"]}]
+
+    async def run():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as an:
+            av = await an.volumes.get("data")
+            assert (await av.redact(["vc_2"], reason="r", confirm_data_loss=True))["state"] == "done"
+            assert (await av.redaction("vrd_1"))["id"] == "vrd_1"
+    asyncio.run(run())
+    calls = [s for s in seen if s[1] != "/v1/volumes/data"]
+    assert calls == [
+        ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_2"], "reason": "r", "dry_run": True}),
+        ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_2"], "reason": "r", "confirm_data_loss": True}),
+        ("GET", f"/v1/volumes/{VOL['id']}/redactions/vrd_1", None),
+        ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_live"], "reason": "r", "confirm_data_loss": True}),
+        ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_2"], "reason": "r", "confirm_data_loss": True}),
+        ("GET", f"/v1/volumes/{VOL['id']}/redactions/vrd_1", None),
+    ]
 
 
 def test_open_type():
