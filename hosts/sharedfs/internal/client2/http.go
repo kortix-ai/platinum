@@ -40,6 +40,7 @@ type store struct {
 	bytesSent     atomic.Int64
 	treesFetched  atomic.Int64
 	lastPut       atomic.Int64 // unix ns of the last chunk PUT that succeeded (progressCtx)
+	deltaRefused  atomic.Int64 // delta PUTs refused (sent whole instead)
 
 	// attempt bounds one missing-check or GET attempt (Config.ReqTimeout:
 	// a store that takes longer is stalled, not restarting). outage bounds
@@ -223,6 +224,34 @@ func (s *store) putChunk(ctx context.Context, sha string, raw []byte) error {
 		s.lastPut.Store(time.Now().UnixNano())
 		return nil
 	})
+}
+
+// putDelta stores the chunk raw as the ranges d.spans over chunk d.base
+// (wire2/delta.go), on the own metad only, once. false: not stored that
+// way (refused: the base is not there or the result does not hash to sha;
+// any failure): the caller PUTs it whole. old: the metad predates deltas
+// (it took the body for the chunk and answered 400).
+func (s *store) putDelta(ctx context.Context, sha string, d chunkDelta, raw []byte) (ok, old bool) {
+	body := wire2.EncodeDelta(raw, d.spans)
+	req, err := http.NewRequestWithContext(ctx, "PUT", s.base+"/chunk/"+sha+s.orgQ(), bytes.NewReader(body))
+	if err != nil {
+		return false, false
+	}
+	req.Header.Set(wire2.DeltaBaseHeader, d.base)
+	s.auth(req)
+	resp, err := s.hc.Do(req)
+	if err != nil {
+		return false, false
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		s.deltaRefused.Add(1)
+		return false, resp.StatusCode == http.StatusBadRequest
+	}
+	s.bytesSent.Add(int64(len(body)))
+	s.lastPut.Store(time.Now().UnixNano())
+	return true, false
 }
 
 // errUnavailable: a chunk request a metad did not take: it could not be

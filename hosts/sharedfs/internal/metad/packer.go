@@ -48,7 +48,13 @@ const (
 	// batch fills for at most this long: the most batching adds to a
 	// durable write's ack (beside the PUTs it then waits for)
 	batchFillAck = time.Millisecond
-	recipePutPar = 16
+	// batchArrivePoll: how often a lone chunk's batch (-durability s3)
+	// looks again whether a PUT is still on its way (one that fails never
+	// reaches the queue to wake it). Not a precise sleep: a timer this
+	// short fires on the runtime's next poll, often ~1 ms later, which
+	// is why a lone chunk with nothing arriving does not wait for one.
+	batchArrivePoll = 50 * time.Microsecond
+	recipePutPar    = 16
 )
 
 var cdc = volfmt.NewChunker(volfmt.FileCDC)
@@ -94,20 +100,32 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 		batch := []string{first}
 		bytes := s.storedSize(first)
 		wait := batchFill
-		if s.durability == "s3" {
+		ack := s.durability == "s3"
+		if ack {
 			// a client's ack waits on this batch: fill it only as long as
 			// a pack's worth keeps arriving (a writer streams 64 PUTs at
-			// once), at most batchFillAck
+			// once), at most batchFillAck. A lone chunk with no other PUT
+			// on its way (an fsync of a small write) goes at once: the
+			// window would only add to that fsync, and group nothing.
 			wait = batchFillAck
 		}
 		fill := time.NewTimer(wait)
 	collect:
 		for len(batch) < batchChunks && bytes < batchBytes {
+			var recheck <-chan time.Time
+			if ack && len(batch) == 1 {
+				if len(s.upq) == 0 && s.arriving.Load() == 0 {
+					break collect
+				}
+				recheck = time.After(batchArrivePoll)
+			}
 			select {
 			case sha := <-s.upq:
 				batch = append(batch, sha)
 				bytes += s.storedSize(sha)
+			case <-recheck:
 			case <-fill.C:
+				s.fillWaits.Add(1)
 				break collect
 			case <-quit:
 				fill.Stop()
@@ -582,6 +600,15 @@ func (s *ChunkStore) uploadFailed(sha string, err error) {
 // waitStored blocks until sha's upload succeeds, an attempt fails, or the
 // deadline passes (-durability s3).
 func (s *ChunkStore) waitStored(sha string, deadline time.Time) error {
+	return s.waitStoredQ(sha, deadline, nil)
+}
+
+// waitStoredQ: waitStored; queued (nil: none) is called once sha is in the
+// upload queue or stored (it may be called again: it must be idempotent).
+func (s *ChunkStore) waitStoredQ(sha string, deadline time.Time, queued func()) error {
+	if queued != nil {
+		defer queued()
+	}
 	for {
 		ch := make(chan error, 1)
 		s.mu.Lock()
@@ -592,6 +619,9 @@ func (s *ChunkStore) waitStored(sha string, deadline time.Time) error {
 		s.waiters[sha] = append(s.waiters[sha], ch)
 		s.mu.Unlock()
 		s.enqueue(sha)
+		if queued != nil {
+			queued()
+		}
 		t := time.NewTimer(time.Until(deadline))
 		select {
 		case err := <-ch:

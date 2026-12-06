@@ -550,23 +550,56 @@ func (s *Server) httpHandler() http.Handler {
 			}
 			defer putAdmit.release(n)
 		}
+		// counted from here, its body still arriving: an upload batch
+		// waits for it rather than leaving without it (packer.go)
+		arrived := func() {}
+		if !replica {
+			arrived = cs.arrival()
+		}
+		defer arrived()
 		b, err := readChunkBody(r)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
 		lift()
+		hdr := r.Header
+		delta := r.Header.Get(wire2.DeltaBaseHeader) != ""
+		if delta {
+			// ranges over a chunk this store holds (delta.go): 409 =
+			// send the whole chunk
+			raw, err := cs.applyDelta(r.Header.Get(wire2.DeltaBaseHeader), b)
+			if err != nil {
+				cs.deltaRefused.Add(1)
+				http.Error(w, "delta: "+err.Error(), http.StatusConflict)
+				return
+			}
+			b = dedupe.Encode(raw)
+			hdr = hdr.Clone()
+			hdr.Set("X-Sfs-Codec", "1") // b is its stored form
+		}
 		var fc *freshChunk
-		if b, fc, err = acceptChunk(sha, b, r.Header); err != nil {
+		if b, fc, err = acceptChunk(sha, b, hdr); err != nil {
+			if delta {
+				cs.deltaRefused.Add(1)
+				http.Error(w, "delta: "+err.Error(), http.StatusConflict)
+				return
+			}
 			http.Error(w, err.Error(), 400)
 			return
+		}
+		if delta {
+			cs.deltas.Add(1)
 		}
 		if replica {
 			err = cs.putLocalF(sha, b, false, false, fc)
 			w.Header().Set("X-Sfs-Durability", "node")
 		} else {
-			err = cs.putReplicatedF(sha, b, false, fc)
+			err = cs.putReplicatedA(sha, b, false, fc, arrived)
 			w.Header().Set("X-Sfs-Durability", cs.Durability())
+			if err == nil && fc != nil {
+				cs.noteRaw(sha, fc.raw) // the base of this file's next delta
+			}
 		}
 		if errors.Is(err, ErrDiskLow) {
 			http.Error(w, err.Error(), http.StatusInsufficientStorage)

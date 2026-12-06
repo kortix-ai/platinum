@@ -1769,7 +1769,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return syscall.EIO
 		}
 		if len(fresh) > 0 && snap != nil {
-			upload = c.uploadAsync(snap)
+			upload = c.uploadAsync(snap, fd.deltas(shas, fresh))
 		} else if len(fresh) > 0 {
 			if err := fd.upload(shas, fresh); err != nil {
 				c.logf("publish ino=%d upload: %v", fd.ino, err)
@@ -1978,6 +1978,55 @@ func (fd *fileData) hashChunks(shas []string, idx []int, snap map[string][]byte)
 
 // hashWidth: cores one publish hashes on.
 var hashWidth = min(runtime.GOMAXPROCS(0), 8)
+
+// deltaMax: a chunk is sent as a delta (wire2/delta.go) when this mount
+// wrote at most this share of it (in 1/8ths) since its base version.
+const deltaMax = 4
+
+// chunkDelta: a fresh chunk as ranges over its base version's chunk.
+type chunkDelta struct {
+	base  string
+	spans [][2]int64
+}
+
+// deltas: the fresh chunks (idx, named in shas) that go as a delta: the
+// base version has a stored chunk at that index and this mount wrote
+// little of it. Only a hint: metad refuses a delta whose result does not
+// hash to the chunk's name, and the whole chunk goes then. fd.mu held.
+func (fd *fileData) deltas(shas []string, idx []int) map[string]chunkDelta {
+	if fd.baseInline || !fd.shasKnown || fd.c.noDelta.Load() {
+		return nil
+	}
+	var out map[string]chunkDelta
+	for _, i := range idx {
+		if i >= len(fd.shas) || i >= fd.nbase || fd.shas[i] == "" || fd.shas[i] == shas[i] {
+			continue
+		}
+		ss := fd.spans[i]
+		if len(ss) == 0 {
+			continue
+		}
+		l := min(cs, fd.size-int64(i)*cs)
+		var n int64
+		sp := make([][2]int64, 0, len(ss))
+		for _, s := range ss {
+			a, b := s.a, min(s.b, l)
+			if a >= b {
+				continue
+			}
+			n += b - a
+			sp = append(sp, [2]int64{a, b})
+		}
+		if n*8 > l*deltaMax {
+			continue
+		}
+		if out == nil {
+			out = map[string]chunkDelta{}
+		}
+		out[shas[i]] = chunkDelta{base: fd.shas[i], spans: sp}
+	}
+	return out
+}
 
 // putMax bounds one chunk PUT inside a progress-bounded upload.
 func putMax(c *Client) time.Duration { return 4 * c.cfg.ReqTimeout }

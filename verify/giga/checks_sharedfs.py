@@ -606,4 +606,70 @@ def direct_io_parallel_reads_back(ctx):
         if not r.get("whole") or r.get("bad") or r.get("n") != 4000:
             raise Fail(f"direct I/O on a shared volume read back wrong bytes: {r}")
         ctx.metric("shared_direct_4k_16t_iops", float(r["iops"]))
+
+
+FSYNC_WRITE = """import hashlib, os, random, statistics, time
+p = "{m}/fsync/db.dat"
+os.makedirs(os.path.dirname(p), exist_ok=True)
+fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+rng = random.Random({seed})
+buf = bytearray()
+lat = []
+def put(off, b):
+    global buf
+    if off + len(b) > len(buf):
+        buf += bytes(off + len(b) - len(buf))
+    buf[off:off + len(b)] = b
+    t = time.perf_counter()
+    os.pwrite(fd, b, off)
+    os.fsync(fd)
+    lat.append((time.perf_counter() - t) * 1000)
+for i in range({appends}):                      # a log: each record appended, then fsync
+    put(i * 4096, rng.randbytes(4096))
+for i in range({pages}):                        # a database: pages rewritten in place, then fsync
+    put(rng.randrange(len(buf) // 4096) * 4096, rng.randbytes(4096))
+os.close(fd)
+print(round(statistics.median(lat), 3), len(buf), hashlib.sha256(bytes(buf)).hexdigest())"""
+
+FSYNC_READ = """import hashlib, sys, time
+p, size, want = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+t, got = time.time(), ""
+while time.time() - t < 10:
+    try:
+        b = open(p, "rb").read()
+        got = hashlib.sha256(b).hexdigest()
+        if len(b) == size and got == want:
+            print("ok"); sys.exit(0)
+    except OSError:
+        pass
+    time.sleep(0.05)
+print("bad", got)"""
+
+
+@check("volume.shared.small_fsyncs_read_back", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def small_fsyncs_read_back(ctx):
+    """A writer on one host appends 4 KiB records with an fsync after each, then rewrites 4 KiB
+    pages in place with an fsync after each (an fsync sends only the written ranges of a chunk,
+    rebuilt and hash-checked by metad: wire2/delta.go). A sandbox on another host must read the
+    exact bytes (sha256 over the whole file). Metric: shared_fsync_4k_p50_ms (the writer's
+    write + fsync, median)."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)[:2]
+        v = _volume(ctx, vols, "fsync")
+        got = _place(ctx, hosts, 1)
+        w, r = got[hosts[0]][0], got[hosts[1]][0]
+        _pmap(lambda s: _attach(ctx, s, v), [w, r])
+        out, _, _ = ctx.exec(w, _py(FSYNC_WRITE.format(m=MNT, seed=time.time_ns() % 1000003, appends=600, pages=200)),
+                             timeout_ms=300000)
+        try:
+            p50, size, sha = out.strip().split()[-3:]
+            p50, size = float(p50), int(size)
+        except ValueError:
+            raise Fail(f"writer on {hosts[0]}: {out[:200]!r}")
+        ctx.metric("shared_fsync_4k_p50_ms", p50)
+        ctx.exec(r, f"cat > /tmp/fsread.py <<'PYEOF'\n{FSYNC_READ}\nPYEOF")
+        res, _, _ = ctx.exec(r, f"python3 /tmp/fsread.py {MNT}/fsync/db.dat {size} {sha}", timeout_ms=60000)
+        if res.strip() != "ok":
+            raise Fail(f"the sandbox on {hosts[1]} read {res.strip()[:100]!r} for the {size}-byte file "
+                       f"{hosts[0]} fsynced (sha256 {sha[:16]})")
     _run(ctx, body)

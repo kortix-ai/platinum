@@ -92,6 +92,16 @@ type ChunkStore struct {
 	dedupeChunks, newPieceBytes, claims, refreshes, restored          atomic.Int64
 	rewrites, unconfirmed, legacyReads, adopted                       atomic.Int64
 
+	// arriving: durable (-durability s3) PUTs on their way to the upload
+	// queue (body arriving, local copy being stored): a filling batch
+	// waits for them, since they would share its pack (packer.go batcher)
+	arriving atomic.Int64
+	// fillWaits: upload batches sent because their fill time ran out
+	fillWaits atomic.Int64
+	// deltas: chunks stored from delta PUTs (delta.go); deltaHits: of
+	// those, bases found in memory; deltaRefused: deltas answered 409
+	deltas, deltaHits, deltaRefused atomic.Int64
+
 	// dirErr: chunk dirs whose fsync failed (mu). A failed fsync may drop
 	// the dir's unsynced entries and a later fsync returning 0 does not mean
 	// they were written, so every later put into that dir fails with the
@@ -651,6 +661,25 @@ func (s *ChunkStore) putReplicated(sha string, data []byte) error {
 }
 
 func (s *ChunkStore) putReplicatedF(sha string, data []byte, inReserve bool, fc *freshChunk) error {
+	arrived := s.arrival()
+	defer arrived()
+	return s.putReplicatedA(sha, data, inReserve, fc, arrived)
+}
+
+// arrival counts a durable PUT on its way to the upload queue (arriving)
+// until the func it returns is called (idempotent; a no-op unless
+// -durability s3).
+func (s *ChunkStore) arrival() func() {
+	if s.s3 == nil || s.durability != "s3" {
+		return func() {}
+	}
+	s.arriving.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { s.arriving.Add(-1) }) }
+}
+
+// putReplicatedA: putReplicatedF counted by arrived (arrival).
+func (s *ChunkStore) putReplicatedA(sha string, data []byte, inReserve bool, fc *freshChunk, arrived func()) error {
 	if err := s.putLocalF(sha, data, false, inReserve, fc); err != nil {
 		return err
 	}
@@ -676,7 +705,7 @@ func (s *ChunkStore) putReplicatedF(sha string, data []byte, inReserve bool, fc 
 		s.peerPuts.Add(1)
 	}
 	if s.s3 != nil && s.durability == "s3" {
-		if err := s.waitStored(sha, time.Now().Add(60*time.Second)); err != nil {
+		if err := s.waitStoredQ(sha, time.Now().Add(60*time.Second), arrived); err != nil {
 			return fmt.Errorf("s3 put: %w", err)
 		}
 	}
@@ -782,5 +811,6 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(), "f2_adopted_chunks": s.adopted.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
 		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
-		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load()}
+		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load(), "f2_fill_waits": s.fillWaits.Load(),
+		"delta_puts": s.deltas.Load(), "delta_base_hits": s.deltaHits.Load(), "delta_refused": s.deltaRefused.Load()}
 }

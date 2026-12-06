@@ -1166,11 +1166,13 @@ func (c *Client) flush(l *lease) syscall.Errno {
 		// with it the create the publish makes atomic): the journal keeps it
 		// for the next start, which reports what cannot be replayed.
 		var upErr error
+		tu := track("c:up_wait")
 		for _, ch := range ups {
 			if err := <-ch; err != nil && upErr == nil {
 				upErr = err
 			}
 		}
+		tu.done()
 		if upErr != nil {
 			return syscall.EIO
 		}

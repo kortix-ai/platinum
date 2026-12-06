@@ -432,7 +432,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	}
 	errno := func() syscall.Errno {
 		if len(snap) > 0 {
-			if err := c.uploadSnap(snap); err != nil {
+			if err := c.uploadSnap(snap, nil); err != nil {
 				return upErr(err)
 			}
 		}

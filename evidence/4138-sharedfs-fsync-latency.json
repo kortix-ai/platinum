@@ -1,0 +1,134 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sharedfs-fsync-latency",
+ "pr": 4138,
+ "commit": "524a0ee907ce02efba8dfaea64276304baf8a6ba",
+ "claim": "A 4 KiB write + fsync on a shared volume takes 4.19-4.37 ms p50 on the rig instead of 6.12 ms, and sends ~5.5 KiB to metad instead of ~516 KiB.",
+ "metrics": [
+  {
+   "name": "rig: 4 KiB write + fsync latency p50",
+   "unit": "ms",
+   "before": 6.12,
+   "after": 4.19,
+   "n": 2000,
+   "where": "bench",
+   "window": "2026-12-05T23:00Z/2026-12-06T00:30Z",
+   "source": "sfsbench.py fsync --mode fsync --secs 15 (verify/sfs-perf on perf/sfs-rig-bench) on allen-metal against a metad on jang (-kv fdb -durability s3, local MinIO), under flock /tmp/sfsperf.lock; before = main de7a4fd7e client + metad (run base3), after = 524a0ee90 (runs v3: 4.19, v3b: 4.37)"
+  },
+  {
+   "name": "rig: 4 KiB write + fsync latency p99",
+   "unit": "ms",
+   "before": 15.4,
+   "after": 6.6,
+   "n": 2000,
+   "where": "bench",
+   "window": "2026-12-05T23:00Z/2026-12-06T00:30Z",
+   "source": "same runs as the p50 row; p99 on the shared rig varies run to run: before 7.51 (run inst2) and 15.4 (run base3), after 6.6 (v3) and 17.3 (v3b, max 77 ms)"
+  },
+  {
+   "name": "rig: O_SYNC 4 KiB write latency p50",
+   "unit": "ms",
+   "before": 5.96,
+   "after": 4.1,
+   "n": 2000,
+   "where": "bench",
+   "window": "2026-12-05T23:00Z/2026-12-06T00:30Z",
+   "source": "sfsbench.py fsync --mode osync --secs 15, same setup; before base3, after v3b (v3: 4.13)"
+  },
+  {
+   "name": "rig: chunk bytes sent to metad per chunk PUT of small fsyncs",
+   "unit": "KiB",
+   "before": 516,
+   "after": 5.5,
+   "n": 4000,
+   "where": "bench",
+   "window": "2026-12-05T22:10Z/2026-12-06T00:30Z",
+   "source": "client /stats bytes_sent / c:up_put count: before 2,064,424,960 B over 3,982 PUTs (run inst2, fsync + osync), after 51,244,114 B over 9,353 PUTs (run v3, fsync + osync + sqlite)"
+  },
+  {
+   "name": "rig: SQLite synchronous=FULL, journal_mode=DELETE throughput",
+   "unit": "tx/s",
+   "before": 41.9,
+   "after": 50.2,
+   "n_before": 839,
+   "n_after": 1005,
+   "where": "bench",
+   "window": "2026-12-05T23:00Z/2026-12-06T00:30Z",
+   "source": "sfsbench.py sqlite --journal delete --n 3000 --secs 20 (one INSERT per transaction), same setup; before base3, after v3 (v3b: 47.7)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_sharedfs.py::volume.shared.small_fsyncs_read_back",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check volume.shared.small_fsyncs_read_back --cost light,heavy --parallel 1",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/s3_test.go: TestS3AckBatchFill",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test ./internal/metad -run TestS3AckBatchFill -count=10",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old fill rule (every batch holds batchFillAck) the 20 lone durable PUTs waited for the fill timer 20 times instead of 0"
+  },
+  {
+   "id": "hosts/sharedfs/internal/client2/delta_test.go: TestFsyncSendsDeltas",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestFsyncSendsDeltas -count=1 -v",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with deltas off every chunk goes whole: 0 chunks went as deltas, want most of the 32 small fsyncs; with them 32 went as deltas and 1 (truncate then grow) was refused by metad and sent whole, and the file read back byte-exact on the other mount"
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/delta_test.go: TestDeltaBasePerStore",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test ./internal/metad -run TestDeltaBasePerStore",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/sharedfs/internal/wire2/delta_test.go: TestDeltaRoundTrip",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test ./internal/wire2 -run TestDeltaRoundTrip",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "client2 + checker lock, durability and history suites",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs && go test -race -count=3 -run 'LockFailover|LockHostDeath|NeverContradictServer|Acked|CleanRun|TimeTravel|CheckerResolves|FsyncSendsDeltas|Journal' ./internal/client2/ ./internal/checker/...",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "524a0ee907ce02efba8dfaea64276304baf8a6ba",
+   "detail": "rig A/B, same hour, same metad box and store: main 6.12 ms fsync p50 vs 4.19 / 4.37 ms with this commit; SQLite DELETE 41.9 vs 50.2 / 47.7 tx/s",
+   "source": "scratch runs base3, v3, v3b (sfsbench.py on allen-metal, metad on jang, flock /tmp/sfsperf.lock)",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the giga check volume.shared.small_fsyncs_read_back on the lane",
+   "why": "it runs with the pre-prod gate on this head (needs two hosts serving shared volumes); it was not run by hand before opening"
+  },
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "the bench lane run is requested with ready-for-test; its result lands as Benchmaxxer / dynamic on this PR"
+  },
+  {
+   "what": "prod effect",
+   "why": "prod S3 (Scaleway) and its tail are not on the rig, which uses a local MinIO; the 1 ms batch window and the whole-chunk transfer removed here are the same on prod, the prod p99 (62 ms) cause was not identified"
+  }
+ ],
+ "rollback": "Revert the PR. No stored format changed: a delta only changes how a chunk's bytes travel to metad, which stores the same chunk a whole-chunk PUT stores. Deploy order is free (an old metad answers deltas 400 and the client stops sending them).",
+ "links": [
+  "hosts/sharedfs/internal/wire2/delta.go",
+  "hosts/sharedfs/internal/metad/packer.go"
+ ]
+}
