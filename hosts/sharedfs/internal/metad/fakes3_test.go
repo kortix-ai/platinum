@@ -79,6 +79,14 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 		if r.Method == http.MethodDelete && f.beforeDelete != nil {
 			f.beforeDelete(key)
 		}
+		// an object's body is read and checked before the lock, so PUTs
+		// in flight overlap as they do on a real store
+		var body []byte
+		var bodyOK bool
+		if r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") == "" {
+			body, _ = io.ReadAll(r.Body)
+			bodyOK = shaHex(body) == r.Header.Get("x-amz-content-sha256")
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		bucket := strings.Count(key, "/") == 1
@@ -109,8 +117,8 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 				fmt.Fprint(w, "<CopyObjectResult></CopyObjectResult>")
 				return
 			}
-			b, _ := io.ReadAll(r.Body)
-			if shaHex(b) != r.Header.Get("x-amz-content-sha256") {
+			b := body
+			if !bodyOK {
 				w.WriteHeader(400)
 				return
 			}

@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -491,7 +492,7 @@ func (s *Server) Stats() map[string]any {
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(), "group_halvings": groupHalvings.Load(),
 		"shared_groups": sharedGroups.Load(), "shared_group_ops": sharedGroupOps.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
-		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
+		"chunks": cs.Stats(), "put_admit": putAdmit.stats(), "fresh_full": freshFull.Load(), "fresh_bytes": freshTotal.Load(), "s3_put_slots_busy": len(s3PutSlot), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
 		"access":    s.stats.access.out(),
 		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
 		"store_refused": s.stats.storeRefused.Load(),
@@ -536,6 +537,19 @@ func (s *Server) httpHandler() http.Handler {
 		if !ok {
 			return
 		}
+		replica := r.Header.Get("X-Sfs-Replica") != ""
+		if !replica {
+			// room for its body before it is read (admitput.go)
+			n := r.ContentLength
+			if n < 0 || n > dedupe.MaxStored {
+				n = dedupe.MaxStored
+			}
+			if !putAdmit.acquire(r.Context(), n, putAdmitWait) {
+				http.Error(w, "chunk store busy: too many PUTs in flight", 503)
+				return
+			}
+			defer putAdmit.release(n)
+		}
 		b, err := readChunkBody(r)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
@@ -547,7 +561,7 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		if r.Header.Get("X-Sfs-Replica") != "" {
+		if replica {
 			err = cs.putLocalF(sha, b, false, false, fc)
 			w.Header().Set("X-Sfs-Durability", "node")
 		} else {
