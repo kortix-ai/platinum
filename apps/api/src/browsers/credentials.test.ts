@@ -130,7 +130,7 @@ test('a read shows the name, origins, login URL and has_totp: never a username, 
 
 test('the guest step stops itself, closing its tab, before the exec timeout would kill it', () => {
   // Killed, it would leave the tab to Chromium's dispose with the page's script on (credentialGuest.ts).
-  expect(LOGIN_DEADLINE_MS + 2 * CLOSE_WAIT_MS + 5_000).toBeLessThanOrEqual(LOGIN_TIMEOUT_MS);
+  expect(LOGIN_DEADLINE_MS + 3 * CLOSE_WAIT_MS + 5_000).toBeLessThanOrEqual(LOGIN_TIMEOUT_MS);
 });
 
 test('the guest step takes the login as a file: its argv carries a path, never a value', () => {
