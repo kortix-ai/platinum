@@ -301,38 +301,11 @@ def suite_of(jobs):
     return "failure" if any(j.get("conclusion") not in ("success", "skipped") for j in rest) else "success"
 
 
-# The status the PR runner posts on a feature PR's head once its dynamic tests ran on the load lane
-# (research_notes/autoeng-loop/preprod/pr-dynamic.py: lane rolled to that head, the light suite, then
-# every giga check its evidence names). The release gate ran them only after merge: a feature that
-# failed there had already landed on main.
-DYNAMIC_CONTEXT = "Benchmaxxer / dynamic"
-
-
-def dynamic_problem(state):
-    """What a PR's head lacks, from its `Benchmaxxer / dynamic` status ((state, description) or None): None
-    when it passed on the lane."""
-    if state is None:
-        return ("the lane run has not happened on this head: the bench rolls the PR head onto the load lane, runs "
-                "the light suite (and a feature's evidence giga checks) and posts `Benchmaxxer / dynamic`; a PR "
-                "idle over 48 h is submitted once it moves (push, or update the branch)")
-    st, desc = state
-    if st == "success":
-        return None
-    if st == "pending":
-        return f"the dynamic test is running on the lane: {desc}"
-    return f"the dynamic test did not pass on the lane: {desc or st}"
-
-
-def dynamic_status(repo, sha, token):
-    """The newest `Benchmaxxer / dynamic` status on this commit: (state, description) or None."""
-    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/commits/{urllib.parse.quote(sha)}/statuses?per_page=100", headers={
-        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        rows = [x for x in json.load(r) or [] if x.get("context") == DYNAMIC_CONTEXT]
-    if not rows:
-        return None
-    x = max(rows, key=lambda x: x.get("created_at") or "")
-    return x.get("state"), x.get("description") or ""
+# The load lane gates prod, not main (owner 2026-12-06: "benchmaxx is only to prod merge, not dev"). A PR
+# merges on its CI suite and its own rules; the pre-prod gate then runs the light suite and every feature's
+# named dynamic tests on the load lane against staging's head, all merged changes together, before
+# promote-prod (pr_dynamic_controller.release_gate_pass, require-release-proof.sh). Before, every PR waited
+# for its own lane run (~47 min each, one head at a time): 2026-12-06 #4066 sat 18 h behind 49 queued heads.
 
 
 def live_pr(repo, number, token):
@@ -361,23 +334,15 @@ def squash_subject(repo, number, token):
     return str(((commits[0] or {}).get("commit") or {}).get("message") or "").split("\n", 1)[0].strip()
 
 
-def pr_verdict(needs, title, labels, prior, dynamic=None, draft=False, subject=""):
+def pr_verdict(needs, title, labels, prior, draft=False, subject=""):
     """verdict() for a pull_request event: the suite, the PR's own rules, and on an event that did not
-    run the suite, the verdict of the run that did. prior: a callable returning that run's gate.
-    dynamic: a callable returning the head's `Benchmaxxer / dynamic` status; every PR merges only once its
-    lane run passed on this exact head (no callable: not proven). Owner, 2026-11-09: "enforced before
-    merge, all should pass": a feature's named dynamic tests, every PR's light suite (pr_dynamic_controller)."""
+    run the suite, the verdict of the run that did. prior: a callable returning that run's gate. No lane
+    run is asked of a PR: the load lane gates prod (see above), so a PR's `Benchmaxxer / dynamic` status,
+    if a bench still posts one, is not read here."""
     ok, problems, proven = verdict(needs)
     problems = list(problems) + pr_rules(title, labels, subject)
     if draft:   # a skipped gate reads as green to GitHub, so a draft's gate runs and is red
         problems.insert(0, "a draft: mark it ready for review to be judged (a draft's gate is never green)")
-    try:
-        state = dynamic() if dynamic else None
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        state = ("error", f"status unreadable ({e.__class__.__name__})")
-    p = dynamic_problem(state)
-    if p:
-        problems.append(p)
     if (needs.get("changes") or {}).get("result") == "skipped" and "ready-for-test" in set(labels or []):
         try:
             last = prior()
@@ -453,7 +418,7 @@ def main(argv=None):
             ok, problems, proven = pr_verdict(
                 needs, title, labels,
                 lambda: prior_suite(a.repo, os.environ.get("PR_HEAD_SHA", ""), token, os.environ.get("GITHUB_RUN_ID", "")),
-                lambda: dynamic_status(a.repo, os.environ.get("PR_HEAD_SHA", ""), token), draft, subject)
+                draft, subject)
         else:
             ok, problems, proven = verdict(needs)
         for p in problems:

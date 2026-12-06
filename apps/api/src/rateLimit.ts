@@ -144,20 +144,26 @@ export function rateRefund(key: string, burst: number): void {
  * IP-denied request is abusive traffic anyway.
  *
  * Either axis is independently disabled by passing a rate of 0.
- * Returns which bucket denied so the caller can label the 429 and the audit row.
+ * `ip` is the IP bucket's identity: a bare rateIpKey, shared by every org behind
+ * that address, or `<ip>@<org>` for an org with its own per-IP limits
+ * (orgSpawnLimits().ipOwnBucket).
+ * Returns which bucket denied, and its key, so the caller can label the 429 and
+ * sample the audit row on the bucket that actually refused.
  */
 export function spawnAdmit(
   orgId: string, ip: string,
   orgRate: number, orgBurst: number, ipRate: number, ipBurst: number,
   now: number = Date.now(),
-): { ok: true } | { ok: false; bucket: 'org' | 'ip'; retryAfterS: number; limitPerS: number; burst: number } {
+): { ok: true } | { ok: false; bucket: 'org' | 'ip'; key: string; retryAfterS: number; limitPerS: number; burst: number } {
   if (orgRate > 0) {
-    const r = rateCheck(`spawn-org:${orgId}`, orgRate, orgBurst, now);
-    if (!r.ok) return { ok: false, bucket: 'org', retryAfterS: r.retryAfterS, limitPerS: orgRate, burst: orgBurst };
+    const key = `spawn-org:${orgId}`;
+    const r = rateCheck(key, orgRate, orgBurst, now);
+    if (!r.ok) return { ok: false, bucket: 'org', key, retryAfterS: r.retryAfterS, limitPerS: orgRate, burst: orgBurst };
   }
   if (ipRate > 0) {
-    const r = rateCheck(`spawn:${ip}`, ipRate, ipBurst, now);
-    if (!r.ok) return { ok: false, bucket: 'ip', retryAfterS: r.retryAfterS, limitPerS: ipRate, burst: ipBurst };
+    const key = `spawn:${ip}`;
+    const r = rateCheck(key, ipRate, ipBurst, now);
+    if (!r.ok) return { ok: false, bucket: 'ip', key, retryAfterS: r.retryAfterS, limitPerS: ipRate, burst: ipBurst };
   }
   return { ok: true };
 }
