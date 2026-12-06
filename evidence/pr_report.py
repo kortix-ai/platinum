@@ -20,8 +20,9 @@ import check  # noqa: E402
 from gate_eval import gate_eval  # noqa: E402
 
 MARKER = "<!-- platinum-pr-report -->"
-# The PR runner's status: a feature PR's dynamic tests on the load lane, on its own head, before merge
-# (research_notes/autoeng-loop/preprod/pr-dynamic.py; infra/ci/test_lanes.py pr_verdict requires it).
+# The PR runner's status: a PR's own head on the load lane. Information only since 2026-12-06 (owner: the
+# load lane gates prod, not main; infra/ci/test_lanes.py): a PR merges on CI, and its dynamic tests run at
+# the pre-prod gate with everything else merged.
 DYNAMIC_CONTEXT = "Benchmaxxer / dynamic"
 PR_DYNAMIC_EMBED = re.compile(r"<!-- pr-dynamic:(\{.*?\}) -->", re.S)
 
@@ -694,7 +695,7 @@ def full_suite_part(pr_dyn):
 HEAVY_PART = re.compile(r"^heavy\s*[+/]\s*destructive\b", re.I)
 LANE_SHA = re.compile(r"^lane [0-9a-f]{7,40}$")
 PASS_COUNT = re.compile(r"^(light|heavy\S*) [\d,]+/[\d,]+$")
-LANE_NOT_RUN = "not run yet: the lane runner rolls this head and runs its dynamic tests before merge"
+LANE_NOT_RUN = "no result yet (not required: the load lane gates prod, at the pre-prod gate)"
 
 
 def lane_parts(desc):
@@ -745,19 +746,6 @@ def lane_cell(pdst, desc, pr_dyn):
         parts.insert(at, heavy)
     text = " · ".join(parts) or {"success": "passed", "failure": "failed", "error": "errored"}.get(pdst, "running")
     return f"{icon} {_cell(text, 240)}"
-
-
-def lane_reason(pdst, desc, pr_dyn):
-    """Why the lane run blocks, for the headline: the heavy tier's new failures, else the description's
-    first part that is not a pass count or the lane build."""
-    f = pr_dyn.get("full") if isinstance(pr_dyn, dict) else None
-    new = [str(c).rsplit(".", 1)[-1] for c in (f.get("new") or [])] if isinstance(f, dict) else []
-    if new:
-        return f"lane: heavy+destructive {len(new)} failing ({_more(new, 2)})"
-    what = next((p for p in lane_parts(desc) if not PASS_COUNT.match(p) and not LANE_SHA.match(p)), "")
-    if pdst == "error":
-        return "lane run errored" + (f" ({_cell(what, 80)})" if what else "")
-    return f"lane: {_cell(what, 80)}" if what else "lane run failed"
 
 
 def before_after_section(ba, baseline):
@@ -856,16 +844,10 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     problems = sum(len(probs) for _, _, probs in docs)
     dyn = dynamic_results(docs, gates)
     dyn_bad = [(c, st) for c, st, _ in dyn if st is not None and st != "pass"]
-    # This PR's own head on the lane (the PR runner): every PR merges only once it is green, feature or
-    # not (test_lanes.py pr_verdict, owner 2026-11-09). A fix PR with no status yet rendered ✅ while its
-    # gate was red (#3173, #3201 on 2026-11-09). A PR merged with no status at all merged before PR-level
-    # lane runs existed (#3093, 2026-11-08): nothing will ever run on its head, so it is not outstanding
-    # (#3082's report sat at "⏳ on the lane not run yet" after it shipped). A feature's dynamic tests ran
-    # at the release gate, the row below.
+    # This PR's own head on the lane: information only (owner 2026-12-06: the load lane gates prod, not
+    # main). A PR merges on CI and its rules (test_lanes.py pr_verdict); its dynamic tests run at the
+    # pre-prod gate, the row below. A status a bench still posts is shown, never waited for or blocking.
     pdst, pdesc = pr_dyn_status or (None, "")
-    merged_nostatus = bool(pr.get("merged_at")) and not pr_dyn_status
-    merged_unrun = feature and merged_nostatus
-    pr_dyn_needed = not merged_nostatus
     # The verdict: a known failure blocks even while CI still runs; cancelled jobs (a newer push
     # superseded the run) are no result; anything blocking not finished is waited for.
     blockers, waits, passed = [], [], []
@@ -883,13 +865,6 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
         blockers.append("evidence missing (`feature` label)")
     elif docs:
         passed.append("evidence")
-    if pr_dyn_needed:
-        if pdst == "success":
-            passed.append("lane")
-        elif pdst in ("failure", "error"):
-            blockers.append(lane_reason(pdst, pdesc, pr_dyn))
-        else:
-            waits.append("lane run not finished" if pdst == "pending" else "lane run not started yet")
     if dyn_bad:
         blockers.append(f"dynamic test{'s' if len(dyn_bad) > 1 else ''}: " + _more([f"{c} {st.upper()}" for c, st in dyn_bad], 2))
     elif dyn and all(st == "pass" for _, st, _ in dyn):
@@ -945,10 +920,8 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
                      + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
     # One table, one row per stage: the blocking stages in the order they run, then the information.
     L += ["| Stage | Result |", "|---|---|", f"| CI | {ci_cell} |"]
-    if merged_unrun:
-        L += ["| Lane (this PR) | — merged before PR-level lane runs; the release gate ran its dynamic tests |"]
-    if pr_dyn_needed:
-        L += [f"| Lane (this PR) | {lane_cell(pdst, pdesc, pr_dyn)} |"]
+    if pr_dyn_status:
+        L += [f"| Lane (this PR, not required) | {lane_cell(pdst, pdesc, pr_dyn)} |"]
         tc = tested_change_cell(pr_dyn)
         if tc:
             L += [f"| Tested your change | {tc} |"]

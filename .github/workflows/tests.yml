@@ -1021,8 +1021,8 @@ jobs:
     needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, runner-cache, native-runtime, sdk, mcp, cli, mastra, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
     # Every PR event decides, drafts included: `gate` is the check the main ruleset requires, and a
     # check that is skipped reads as green to GitHub. An unadmitted PR, a feat/perf PR without the
-    # `feature` label, a feature head without its lane run, a label event over a red suite and a
-    # draft are all red here (test_lanes.py pr_verdict). A draft's gate used to be skipped: #3084's
+    # `feature` label, a label event over a red suite and a draft are all red here (test_lanes.py
+    # pr_verdict; no lane run is asked of a PR since 2026-12-06). A draft's gate used to be skipped: #3084's
     # draft head a482d2ee1 read mergeable_state=clean with no `Benchmaxxer / dynamic` status, and
     # the skipped gate stayed the newest until a ready_for_review run's gate replaced it.
     if: ${{ always() }}
@@ -1035,7 +1035,7 @@ jobs:
       actions: read # the report reads this run's jobs and logs
       pull-requests: write # the report comment
       issues: write
-      statuses: read # a feature PR's head `Benchmaxxer / dynamic` status (test_lanes.py pr_verdict)
+      statuses: read # the report's information row: a PR head's `Benchmaxxer / dynamic` status, if posted
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
