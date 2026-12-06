@@ -676,6 +676,79 @@ def small_fsyncs_read_back(ctx):
     _run(ctx, body)
 
 
+BULK_WRITE = """import hashlib, json, os, sys, time
+m, big, med, n_med = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+os.makedirs(m + "/bulk/med", exist_ok=True)
+def write(path, mib, fsync):
+    h = hashlib.sha256()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    for _ in range(mib):
+        b = os.urandom(1 << 20)  # unique and incompressible: no dedupe, no zstd shortcut
+        h.update(b)
+        os.write(fd, b)
+    if fsync:
+        os.fsync(fd)
+    os.close(fd)
+    return h.hexdigest()
+t = time.time()
+shas = {"big.bin": write(m + "/bulk/big.bin", big, True)}
+big_s = time.time() - t
+t = time.time()
+for i in range(n_med):
+    shas["med/f%03d" % i] = write(m + "/bulk/med/f%03d" % i, med, False)
+med_s = time.time() - t
+print(json.dumps({"big_mibps": round(big / big_s, 1), "med_files_s": round(n_med / med_s, 1), "shas": shas}))"""
+
+BULK_READ = """import hashlib, json, sys
+m, want = sys.argv[1], json.load(open(sys.argv[2]))
+bad = []
+for name, sha in sorted(want.items()):
+    h = hashlib.sha256()
+    with open(m + "/bulk/" + name, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    if h.hexdigest() != sha:
+        bad.append(name)
+print(json.dumps({"bad": bad, "n": len(want)}))"""
+
+
+@check("volume.shared.bulk_writes_read_back", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def bulk_writes_read_back(ctx):
+    """A writer on one host writes a 512 MiB file (1 MiB writes of unique random bytes, one fsync)
+    and 64 files of 4 MiB (each published at close); a sandbox on another host must read every
+    byte back (sha256 per file). Each file is a run of whole chunks, PUT through the chunk path a
+    metad pair streams to its peer and uploads once (hosts/sharedfs/internal/metad/pair.go).
+    Metrics: shared_bulk_512m_write_mibps (write to the end of the fsync) and
+    shared_bulk_4m_files_per_s."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)[:2]
+        v = _volume(ctx, vols, "bulk")
+        got = _place(ctx, hosts, 1, shape=(2, 2048, 10))
+        w, r = got[hosts[0]][0], got[hosts[1]][0]
+        _pmap(lambda s: _attach(ctx, s, v), [w, r])
+        ctx.exec(w, f"cat > /tmp/bulkw.py <<'PYEOF'\n{BULK_WRITE}\nPYEOF")
+        out, _, _ = ctx.exec(w, f"python3 /tmp/bulkw.py {MNT} 512 4 64", timeout_ms=600000)
+        try:
+            res = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"writer on {hosts[0]}: {out[:200]!r}")
+        ctx.metric("shared_bulk_512m_write_mibps", res["big_mibps"])
+        ctx.metric("shared_bulk_4m_files_per_s", res["med_files_s"])
+        ctx.exec(r, f"cat > /tmp/bulkr.py <<'PYEOF'\n{BULK_READ}\nPYEOF\ncat > /tmp/bulk.json <<'JEOF'\n{json.dumps(res['shas'])}\nJEOF")
+        out, _, _ = ctx.exec(r, f"python3 /tmp/bulkr.py {MNT} /tmp/bulk.json", timeout_ms=600000)
+        try:
+            chk = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"reader on {hosts[1]}: {out[:200]!r}")
+        if chk["bad"] or chk["n"] != 65:
+            raise Fail(f"the sandbox on {hosts[1]} read wrong bytes in {chk['bad'][:5]} of the {chk['n']} files "
+                       f"{hosts[0]} wrote")
+    _run(ctx, body)
+
+
 SQLITE_WRITE = """import json, sqlite3, sys, time
 db, who, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
 c = sqlite3.connect(db, timeout=60, isolation_level=None)

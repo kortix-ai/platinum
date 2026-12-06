@@ -1,0 +1,497 @@
+package metad
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
+)
+
+// A peer pair: two metads started with -peer naming each other. Every chunk
+// a client PUTs to one (the primary) is also stored by the other (the
+// replica) before the PUT is answered, and both serve it.
+//
+// Streamed peer copy. The replica PUT starts when the client's PUT does,
+// and its body is the client's body as it arrives (a delta PUT's ranges
+// too, with their base): the replica receives, checks against the name and
+// stores the chunk while the primary does, instead of after. The PUT is
+// still answered only once both copies are durable (and with -durability
+// s3 once S3 has it). The primary never waits for the replica while it
+// reads its body (streamBuf), so a slow or dead peer only fails its own
+// request; when that streamed copy fails, the primary sends the stored
+// chunk again as before, and its result is the PUT's.
+//
+// One S3 upload per pair. Both nodes used to cut, pack and upload every
+// chunk: two packs of the same bytes, one of them named by no recipe
+// until the sweep took it. Now one node of the pair uploads a chunk: with
+// -durability s3 the primary (its ack waits on that upload), otherwise the
+// replica (each node's link then carries one copy out: the primary's to
+// the peer, the replica's to S3). The other keeps its copy unconfirmed and
+// asks the uploader (POST /chunks/uploaded) until the uploader has it in
+// S3, then marks its own copy confirmed with the uploader's time. Whenever
+// that cannot be settled (the uploader does not hold the chunk, is
+// deferring it too, has it stuck, cannot be reached for pairErrGrace, or
+// is a build without the endpoint) the node uploads the chunk itself,
+// claiming an existing copy first (claimChunk: the recipe and every pack
+// it names, as any dedupe hit), so S3 gets it either way and a copy the
+// other already stored is not stored twice. Recipes and packs are written
+// and claimed by the same rules as before; the sweep sees nothing new.
+
+const (
+	replicaStored = "1"      // X-Sfs-Replica: the body is the primary's stored form
+	replicaStream = "stream" // X-Sfs-Replica: the body is the client's (codec and delta headers as sent)
+)
+
+// ---- streamed peer copy ----
+
+// streamBuf is a chunk PUT's body as it arrives: the handler reads into b,
+// the replica PUT reads b[:n] as n grows.
+type streamBuf struct {
+	mu   sync.Mutex
+	cond sync.Cond
+	b    []byte
+	n    int
+	err  error // the read failed: the replica PUT is cut off
+	done bool
+}
+
+func newStreamBuf(n int) *streamBuf {
+	sb := &streamBuf{b: make([]byte, n)}
+	sb.cond.L = &sb.mu
+	return sb
+}
+
+// readFrom reads the whole body (exactly len(b) bytes) into b.
+func (sb *streamBuf) readFrom(body io.Reader) ([]byte, error) {
+	pos := 0
+	for pos < len(sb.b) {
+		k, err := body.Read(sb.b[pos:])
+		if k > 0 {
+			pos += k
+			sb.mu.Lock()
+			sb.n = pos
+			sb.cond.Broadcast()
+			sb.mu.Unlock()
+		}
+		if err != nil {
+			if err == io.EOF && pos == len(sb.b) {
+				break
+			}
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			sb.fail(err)
+			return nil, err
+		}
+	}
+	sb.mu.Lock()
+	sb.done = true
+	sb.cond.Broadcast()
+	sb.mu.Unlock()
+	return sb.b, nil
+}
+
+// fail cuts the replica PUT off (a no-op once the body is complete).
+func (sb *streamBuf) fail(err error) {
+	sb.mu.Lock()
+	if !sb.done && sb.err == nil {
+		sb.err = err
+	}
+	sb.cond.Broadcast()
+	sb.mu.Unlock()
+}
+
+type streamReader struct {
+	sb  *streamBuf
+	off int
+}
+
+func (r *streamReader) Read(p []byte) (int, error) {
+	sb := r.sb
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	for r.off == sb.n && !sb.done && sb.err == nil {
+		sb.cond.Wait()
+	}
+	if sb.err != nil {
+		return 0, sb.err
+	}
+	if r.off == sb.n {
+		return 0, io.EOF
+	}
+	k := copy(p, sb.b[r.off:sb.n])
+	r.off += k
+	return k, nil
+}
+
+var errPutEnded = errors.New("chunk PUT ended before its body was read")
+
+// peerStream: the replica PUT of a chunk whose body is still arriving.
+type peerStream struct {
+	sb     *streamBuf
+	res    chan error
+	cancel context.CancelFunc
+}
+
+// noPeerStream: tests only (the replica copy sent after the local store).
+var noPeerStream atomic.Bool
+
+// startPeerStream starts the replica PUT of the chunk r is PUTting, fed by
+// the body the handler reads through ps.sb (nil: no peer, or a body of no
+// known size; the copy then goes after the local store).
+func (s *ChunkStore) startPeerStream(sha string, r *http.Request) *peerStream {
+	n := r.ContentLength
+	if s.peer == "" || n <= 0 || n > dedupe.MaxStored || noPeerStream.Load() {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ps := &peerStream{sb: newStreamBuf(int(n)), res: make(chan error, 1), cancel: cancel}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.peerURL(sha, ""), &streamReader{sb: ps.sb})
+	if err != nil {
+		cancel()
+		return nil
+	}
+	req.ContentLength = n
+	req.Header.Set("X-Sfs-Replica", replicaStream)
+	for _, h := range []string{"X-Sfs-Codec", wire2.DeltaBaseHeader} {
+		if v := r.Header.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	s.setAuth(req)
+	go func() { ps.res <- s.peerDo(req) }()
+	return ps
+}
+
+// wait: the streamed copy's result (nil: the peer holds the chunk durably).
+func (ps *peerStream) wait() error {
+	err := <-ps.res
+	ps.cancel()
+	return err
+}
+
+// stop ends a stream the PUT did not wait for (it failed here first).
+func (ps *peerStream) stop() {
+	if ps != nil {
+		ps.sb.fail(errPutEnded)
+		ps.cancel()
+	}
+}
+
+// peerDo sends a replica PUT and maps its answer (507: ErrDiskLow).
+func (s *ChunkStore) peerDo(req *http.Request) error {
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("peer put: %w", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusInsufficientStorage {
+		return fmt.Errorf("peer put: %w", ErrDiskLow)
+	}
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("peer put: %s", resp.Status)
+	}
+	return nil
+}
+
+// peerPut stores the chunk's stored form on the peer, after the local copy.
+func (s *ChunkStore) peerPut(sha string, data []byte) error {
+	req, _ := http.NewRequest(http.MethodPut, s.peerURL(sha, ""), bytes.NewReader(data))
+	req.Header.Set("X-Sfs-Replica", replicaStored)
+	s.setAuth(req)
+	if err := s.peerDo(req); err != nil {
+		s.peerFails.Add(1)
+		return err
+	}
+	s.peerPuts.Add(1)
+	return nil
+}
+
+// peerCopy: the peer holds the chunk durably, by the streamed copy (ps,
+// nil: none) or else by a PUT of its stored form now.
+func (s *ChunkStore) peerCopy(sha string, data []byte, ps *peerStream) error {
+	if ps != nil {
+		err := ps.wait()
+		if err == nil {
+			s.peerPuts.Add(1)
+			s.pairStreamed.Add(1)
+			return nil
+		}
+		s.pairStreamFails.Add(1)
+		if errors.Is(err, ErrDiskLow) {
+			s.peerFails.Add(1)
+			return err
+		}
+	}
+	return s.peerPut(sha, data)
+}
+
+// ---- one S3 upload per pair ----
+
+var (
+	// pairFirstCheck: how long after storing a deferred chunk the node
+	// first asks the uploader (its write-behind batches within a second)
+	pairFirstCheck = 2 * time.Second
+	// pairErrGrace: how long the uploader may be unreachable (a restart)
+	// before the node uploads its deferred chunks itself
+	pairErrGrace = 30 * time.Second
+)
+
+const (
+	pairMaxBackoff = 30 * time.Second
+	pairDeferMax   = 1 << 18 // deferred chunks per store; past it, a chunk is uploaded here
+	pairCheckBatch = 4096    // chunks per question
+)
+
+// noPairDefer: tests only (every node uploads every chunk, as before).
+var noPairDefer atomic.Bool
+
+type pairWait struct {
+	since, next time.Time
+	tries       int
+}
+
+// pairDefers: this node leaves the upload of a chunk it stores as primary
+// (or as replica) to its peer.
+func (s *ChunkStore) pairDefers(primary bool) bool {
+	if s.s3 == nil || s.peer == "" || noPairDefer.Load() {
+		return false
+	}
+	return primary == (s.durability != "s3")
+}
+
+// deferUpload: sha (stored here, unconfirmed) waits for the peer's upload;
+// false when it is queued here already or too many wait (it is uploaded
+// here).
+func (s *ChunkStore) deferUpload(sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pairWaits[sha] != nil {
+		return true
+	}
+	if s.queued[sha] || len(s.pairWaits) >= pairDeferMax {
+		return false
+	}
+	if s.pairWaits == nil {
+		s.pairWaits = map[string]*pairWait{}
+	}
+	now := time.Now()
+	s.pairWaits[sha] = &pairWait{since: now, next: now.Add(pairFirstCheck)}
+	return true
+}
+
+// takeClaimFirst: sha's upload should first claim a copy already in S3
+// (once): it was deferred to the peer, or found unconfirmed at start.
+func (s *ChunkStore) takeClaimFirst(sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ok := s.claimFirst[sha]
+	delete(s.claimFirst, sha)
+	return ok
+}
+
+// undefer (s.mu held): sha no longer waits for the peer; its upload here
+// claims first.
+func (s *ChunkStore) undeferLocked(sha string) {
+	if s.pairWaits[sha] == nil {
+		return
+	}
+	delete(s.pairWaits, sha)
+	if s.claimFirst == nil {
+		s.claimFirst = map[string]bool{}
+	}
+	s.claimFirst[sha] = true
+}
+
+// s3ID names the S3 store a "stored" answer is about: the peer's must be
+// this one (same bucket and prefix) for its upload to count here.
+func (s *ChunkStore) s3ID() string {
+	if s.s3 == nil {
+		return ""
+	}
+	return s.s3.Bucket + "\x00" + s.s3.Prefix
+}
+
+type pairQuery struct {
+	Store string   `json:"store"`
+	Shas  []string `json:"shas"`
+}
+
+// pairState: of the chunks asked about, those this node has in S3 (with
+// the unix ns it confirmed them) and those it is still uploading. Any other
+// chunk the asker uploads itself.
+type pairState struct {
+	Stored  map[string]int64 `json:"stored"`
+	Pending []string         `json:"pending"`
+}
+
+// UploadState answers POST /chunks/uploaded for the peer.
+func (s *ChunkStore) UploadState(q pairQuery) pairState {
+	st := pairState{Stored: map[string]int64{}, Pending: []string{}}
+	if s.s3 == nil || q.Store != s.s3ID() {
+		return st
+	}
+	fresh := time.Now().Add(-knownTTL).UnixNano()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sha := range q.Shas {
+		e := s.ents[sha]
+		switch {
+		case e == nil || s.pairWaits[sha] != nil:
+		case e.confirmed:
+			// relied on as this node relies on its own (Missing): within
+			// knownTTL of being stored or claimed
+			if e.conf > fresh {
+				st.Stored[sha] = e.conf
+			}
+		case s.ups[sha] == nil || !s.ups[sha].stuck:
+			st.Pending = append(st.Pending, sha)
+		}
+	}
+	return st
+}
+
+// peerUploaded asks the peer about shas' uploads.
+func (s *ChunkStore) peerUploaded(shas []string) (*pairState, error) {
+	body, _ := json.Marshal(pairQuery{Store: s.s3ID(), Shas: shas})
+	req, err := http.NewRequest(http.MethodPost, s.peerAt("/chunks/uploaded", ""), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	s.setAuth(req)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		io.Copy(io.Discard, resp.Body)
+		return &pairState{}, nil // a build without the endpoint: it uploads everything itself
+	}
+	if resp.StatusCode != 200 {
+		io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("peer uploaded: %s", resp.Status)
+	}
+	var st pairState
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// pairChecker settles deferred chunks with the peer.
+func (s *ChunkStore) pairChecker(quit <-chan struct{}) {
+	t := time.NewTicker(pairFirstCheck / 4)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+		case <-quit:
+			return
+		}
+		for s.checkPair() {
+		}
+	}
+}
+
+// checkPair asks the peer about the deferred chunks due (one batch): those
+// it has in S3 are confirmed here, those it is uploading asked about again
+// later, the rest uploaded here. true: more may be due.
+func (s *ChunkStore) checkPair() bool {
+	now := time.Now()
+	var due []string
+	s.mu.Lock()
+	for sha, w := range s.pairWaits {
+		if !w.next.After(now) {
+			due = append(due, sha)
+			if len(due) == pairCheckBatch {
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	if len(due) == 0 {
+		return false
+	}
+	st, err := s.peerUploaded(due)
+	if err != nil {
+		s.pairErrs.Add(1)
+	}
+	type conf struct {
+		sha string
+		at  time.Time
+	}
+	var confirm []conf
+	var take []string
+	pending := map[string]bool{}
+	if st != nil {
+		for _, sha := range st.Pending {
+			pending[sha] = true
+		}
+	}
+	s.mu.Lock()
+	for _, sha := range due {
+		w := s.pairWaits[sha]
+		if w == nil {
+			continue // uploaded here meanwhile (enqueue)
+		}
+		if err != nil {
+			if now.Sub(w.since) < pairErrGrace {
+				w.tries++
+				w.next = now.Add(min(pairFirstCheck<<min(w.tries, 4), pairMaxBackoff))
+				continue
+			}
+		} else if at, ok := st.Stored[sha]; ok {
+			delete(s.pairWaits, sha)
+			confirm = append(confirm, conf{sha, time.Unix(0, at)})
+			continue
+		} else if pending[sha] {
+			w.tries++
+			w.next = now.Add(min(pairFirstCheck<<min(w.tries, 4), pairMaxBackoff))
+			continue
+		}
+		s.undeferLocked(sha)
+		take = append(take, sha)
+	}
+	s.mu.Unlock()
+	for _, c := range confirm {
+		if s.confirmAt(c.sha, c.at) {
+			s.pairConfirmed.Add(1)
+			s.wake(c.sha, nil)
+		}
+	}
+	for _, sha := range take {
+		s.pairTaken.Add(1)
+		s.enqueue(sha)
+	}
+	return len(due) == pairCheckBatch
+}
+
+// peerAt is path's URL on the peer, in this store's org (the peer's store
+// for the same org, not its base store).
+func (s *ChunkStore) peerAt(path, flag string) string {
+	q := url.Values{}
+	if s.org != "" {
+		q.Set("o", s.org)
+	}
+	if flag != "" {
+		q.Set(flag, "1")
+	}
+	u := s.peer + path
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	return u
+}

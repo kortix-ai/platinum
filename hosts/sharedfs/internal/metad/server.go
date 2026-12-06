@@ -539,6 +539,7 @@ func (s *Server) httpHandler() http.Handler {
 			return
 		}
 		replica := r.Header.Get("X-Sfs-Replica") != ""
+		var ps *peerStream
 		if !replica {
 			// room for its body before it is read (admitput.go)
 			n := r.ContentLength
@@ -550,6 +551,9 @@ func (s *Server) httpHandler() http.Handler {
 				return
 			}
 			defer putAdmit.release(n)
+			// the peer's copy streams beside this one (pair.go)
+			ps = cs.startPeerStream(sha, r)
+			defer ps.stop()
 		}
 		// counted from here, its body still arriving: an upload batch
 		// waits for it rather than leaving without it (packer.go)
@@ -558,7 +562,13 @@ func (s *Server) httpHandler() http.Handler {
 			arrived = cs.arrival()
 		}
 		defer arrived()
-		b, err := readChunkBody(r)
+		var b []byte
+		var err error
+		if ps != nil {
+			b, err = ps.sb.readFrom(r.Body)
+		} else {
+			b, err = readChunkBody(r)
+		}
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -599,10 +609,13 @@ func (s *Server) httpHandler() http.Handler {
 			(*h)(sha)
 		}
 		if replica {
-			err = cs.putLocalF(sha, b, false, false, fc)
+			err = cs.putLocalD(sha, b, false, false, fc, cs.pairDefers(false))
 			w.Header().Set("X-Sfs-Durability", "node")
+			if err == nil && fc != nil && r.Header.Get("X-Sfs-Replica") == replicaStream {
+				cs.noteRaw(sha, fc.raw) // the base of the next delta streamed here
+			}
 		} else {
-			err = cs.putReplicatedA(sha, b, false, fc, arrived)
+			err = cs.putReplicatedS(sha, b, false, fc, arrived, ps)
 			w.Header().Set("X-Sfs-Durability", cs.Durability())
 			if err == nil && fc != nil {
 				cs.noteRaw(sha, fc.raw) // the base of this file's next delta
@@ -693,6 +706,25 @@ func (s *Server) httpHandler() http.Handler {
 			return
 		}
 		writeJSON(w, missing)
+	})
+	// the peer's question: which of these chunks this node has in S3, or
+	// is still uploading (pair.go)
+	mux.HandleFunc("POST /chunks/uploaded", func(w http.ResponseWriter, r *http.Request) {
+		lift := bodyDeadline(w)
+		if !s.chunkAccess(w, r) {
+			return
+		}
+		var q pairQuery
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&q); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		lift()
+		cs, ok := s.orgStore(w, r)
+		if !ok {
+			return
+		}
+		writeJSON(w, cs.UploadState(q))
 	})
 	mux.HandleFunc("GET /chunks/s3status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.orgs.S3Status(1000))

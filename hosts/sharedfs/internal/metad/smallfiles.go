@@ -306,7 +306,9 @@ func acceptChunk(sha string, b []byte, h http.Header) ([]byte, *freshChunk, erro
 	if len(raw) > wire2.ChunkSize {
 		return nil, nil, errors.New("chunk too big")
 	}
-	if len(b) == len(raw) && h.Get("X-Sfs-Replica") == "" && h.Get("X-Sfs-Codec") == "" {
+	// a replica stores the primary's stored form as sent; a streamed
+	// replica copy is the client's body, encoded as the primary encodes it
+	if len(b) == len(raw) && h.Get("X-Sfs-Replica") != replicaStored && h.Get("X-Sfs-Codec") == "" {
 		b = dedupe.Encode(raw)
 	}
 	// stored as its raw bytes: whoever encoded it (the client, its peer,
