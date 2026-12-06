@@ -1284,8 +1284,23 @@ def _public_site(ctx, sid, port, wait_s=30):
                               " [ \"$c\" = 200 ] || [ $(date +%s) -ge $end ] && break; sleep 0.5; done; echo \"$c\"",
                          timeout_ms=(wait_s + 15) * 1000, check_rc=False)
     if out.split()[-1:] != ["200"]:
+        # A target whose network gives a guest no route back to its own public address (no hairpin: the
+        # bench's preprod gate, 2026-12-06) cannot run this from inside the guest. Told apart from a broken
+        # preview by asking the same URL from here: the runner gets 200 -> the target's limit, Skip.
+        if _runner_gets_200(f"{url}/"):
+            raise Skip(f"this target gives a guest no route to its own public preview ({url}); the runner reaches it")
         raise Fail(f"the guest's site on {port} did not answer 200 through its public preview {url} in {wait_s} s: {out.strip()[-80:]!r}")
     return url
+
+
+def _runner_gets_200(url, timeout=10):
+    """The giga runner's own GET of url answers 200 (a User-Agent, since the edge refuses Python's default)."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "giga-eval/1"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
 
 
 def _one_pid(ctx, sid, which, wait_s=30):
