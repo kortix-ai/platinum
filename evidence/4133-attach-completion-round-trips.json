@@ -1,0 +1,94 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "attach-completion-round-trips",
+  "pr": 4133,
+  "commit": "7d53e0a12ab8993d073584bc9ea56a6b50cdb2cf",
+  "claim": "Hot volume attach waits 9 DB round trips (was 11) and its completion 2 (was 4); attach end to end at +10 ms DB RTT: block 231 -> 165 ms p50, shared 199 -> 171 ms p50.",
+  "metrics": [
+    {
+      "name": "sequential DB round trips of a hot block-volume attach request (stand-in host paused)",
+      "unit": "round trips",
+      "before": 11,
+      "after": 9,
+      "n": 1,
+      "where": "local",
+      "source": "scratch zzMt2.int.test.ts (roundTrips around POST /v1/sandboxes/:id/volumes/:path) against PG16, #4130 head e8a9ff286 vs this branch"
+    },
+    {
+      "name": "sequential DB round trips of POST /internal/hosts/:id/commands/complete for a done volume.mount",
+      "unit": "round trips",
+      "before": 4,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRoundTrips.int.test.ts (third test), both builds"
+    },
+    {
+      "name": "hot block attach end to end, stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 231.4,
+      "after": 164.9,
+      "n": 40,
+      "where": "local",
+      "source": "scratch zzMtAttach-style bench MT_N=20 x2 runs per build, PG16 behind a TCP proxy adding 5 ms each way; runs 230.2/232.6 vs 167.0/162.7"
+    },
+    {
+      "name": "shared-volume attach end to end, stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 199.3,
+      "after": 170.5,
+      "n": 40,
+      "where": "local",
+      "source": "same bench with MT_SFS=1 (fs_type sharedfs volume, host sharedfsV 2); runs 195.8/202.8 vs 167.1/173.8"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumes.attachRaces.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRaces.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes on #4130's head too (no race regression). With the pipelined send's check removed 3 fail (201 instead of 404/409, 500 for the hard delete); with the completion's finalize guard removed the reaper-under-lock case fails (mount written mounted)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.attachRoundTrips.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRoundTrips.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on #4130's head the attach waited 12 (> 10) and the completion 4 (> 2)"
+    },
+    {
+      "id": "apps/api attach, share, exclusive, optional, root, delete-race, completion and pipeline integration suites (43 files) and api/hosts*.int (20 files)",
+      "kind": "integration",
+      "command": "cd apps/api && for f in ...; do DATABASE_URL=<migrated PG16> bun test $f; done",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "7d53e0a12ab8993d073584bc9ea56a6b50cdb2cf",
+      "result": "pass",
+      "detail": "local PG16 with a 10 ms RTT delay proxy; race, round-trip and 63 integration files pass",
+      "source": "bench files in the session scratchpad (zzMt2.int.test.ts, delayproxy.ts)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "not run from this session; the bench lane (Benchmaxxer / dynamic) runs on the PR"
+    },
+    {
+      "what": "dynamic test: the lane run of verify/giga/checks_deep_volumes.py::volume.deep.shared_mounts_beside_each_other on this head",
+      "why": "no live API with a fleet reachable from this session; the bench lane runs it on the PR head"
+    },
+    {
+      "what": "prod CP-to-database RTT",
+      "why": "not measured here; each round trip saved is one such RTT"
+    }
+  ],
+  "rollback": "git revert of the PR's commit; no schema or data change"
+}

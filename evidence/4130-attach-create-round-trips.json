@@ -1,0 +1,104 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "attach-create-round-trips",
+  "pr": 4130,
+  "commit": "81f6a868b14fa40b6eb5d2bdb9688ab4907187a4",
+  "claim": "Hot volume attach waits 11 DB round trips instead of 16 (its transaction 4, was 10); shared volume create 6 instead of 9 (114 -> 73 ms p50 at +10 ms DB RTT).",
+  "metrics": [
+    {
+      "name": "sequential DB round trips of a hot block-volume attach request",
+      "unit": "round trips",
+      "before": 16,
+      "after": 11,
+      "n": 1,
+      "where": "local",
+      "source": "DATABASE_URL=postgres://postgres@127.0.0.1:55871/mt bun test src/api/volumes.attachRoundTrips.int.test.ts (origin/main de7a4fd7e with the test copied in vs this branch)"
+    },
+    {
+      "name": "sequential DB round trips of a shared volume create (POST /v1/volumes type sharedfs)",
+      "unit": "round trips",
+      "before": 9,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "same run, second test"
+    },
+    {
+      "name": "attach transaction phase ([attach-timing] tx=) with +10 ms DB RTT",
+      "unit": "ms",
+      "before": 108,
+      "after": 46,
+      "n": 8,
+      "where": "local",
+      "source": "scratch bench zzMtAttach.int.test.ts (attachComplete harness, stand-in host) against PG16 behind a TCP proxy adding 5 ms each way; before range 102-114 ms"
+    },
+    {
+      "name": "hot attach end to end with stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 236.2,
+      "after": 189.6,
+      "n": 20,
+      "where": "local",
+      "source": "same bench, MT_N=20"
+    },
+    {
+      "name": "shared volume create, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 114.2,
+      "after": 73.1,
+      "n": 30,
+      "where": "local",
+      "source": "scratch bench zzMtBench.int.test.ts: Hono app with volumesRoute, POST /v1/volumes {type: sharedfs}, test metad, PG16 behind the delay proxy"
+    },
+    {
+      "name": "shared volume create, no added RTT, p50",
+      "unit": "ms",
+      "before": 7.6,
+      "after": 2.8,
+      "n": 30,
+      "where": "local",
+      "source": "same bench, direct PG16"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumes.attachRoundTrips.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRoundTrips.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on origin/main the attach waited 16 round trips (> 11) and the shared create 9 (> 6): both tests fail"
+    },
+    {
+      "id": "apps/api/src/api/volumes.*.int.test.ts and src/vol attach, share, exclusive, optional, root-volume and delete-race integration suites (26 files)",
+      "kind": "integration",
+      "command": "cd apps/api && for f in ...; do DATABASE_URL=<migrated PG16> bun test $f; done",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "81f6a868b14fa40b6eb5d2bdb9688ab4907187a4",
+      "result": "pass",
+      "detail": "local PG16 with and without a 10 ms RTT delay proxy; 199 integration tests of attach, share, exclusive, optional, root and delete paths pass",
+      "source": "bench files kept in the session scratchpad (zzMtAttach/zzMtBench), proxy delayproxy.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "not run from this session; the bench lane (Benchmaxxer / dynamic) runs on the PR"
+    },
+    {
+      "what": "dynamic test: the lane run of verify/giga/checks_deep_volumes.py::volume.deep.shared_mounts_beside_each_other on this head",
+      "why": "no live API with a fleet was reachable from this session; the bench lane runs it on the PR head, and its result belongs here once it has run"
+    },
+    {
+      "what": "prod CP-to-database RTT",
+      "why": "not measured here; each round trip saved is one such RTT"
+    }
+  ],
+  "rollback": "git revert of the PR's commit; no schema or data change"
+}

@@ -1,0 +1,93 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "attach-six-round-trips",
+  "pr": 4136,
+  "commit": "322b788424aa04aed3a2bc5b038ec8eb69ff4a72",
+  "claim": "Hot volume attach waits 6 DB round trips (was 9); attach end to end at +10 ms DB RTT: block 145.8 -> 108.9 ms p50, shared 157.2 -> 133.5 ms p50.",
+  "metrics": [
+    {
+      "name": "sequential DB round trips of a hot block-volume attach request (stand-in host paused)",
+      "unit": "round trips",
+      "before": 9,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRoundTrips.int.test.ts (third test) on this branch; scratch zzMt2.int.test.ts on #4133 head dbb45ba56"
+    },
+    {
+      "name": "hot block attach end to end, stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 145.8,
+      "after": 108.9,
+      "n": 40,
+      "where": "local",
+      "source": "scratch zzMt2.int.test.ts MT_N=20 x2 runs per build, PG16 behind a TCP proxy adding 5 ms each way; runs 145.9/145.7 vs 109.1/108.7"
+    },
+    {
+      "name": "shared-volume attach end to end, stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 157.2,
+      "after": 133.5,
+      "n": 40,
+      "where": "local",
+      "source": "same bench with MT_SFS=1; runs 157.4/157.0 vs 133.3/133.7"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumes.attachRaces.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRaces.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with refuseInSql turned off (writes and COMMIT still in the check batch) 3 of 6 fail: delete, exclusive and writer-cap races leave a committed mount row while the caller is refused"
+    },
+    {
+      "id": "apps/api/src/api/volumes.attachRoundTrips.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRoundTrips.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on #4133's head the paused-host attach waits 9 (> 6)"
+    },
+    {
+      "id": "apps/api/src/db/pipelinedTransaction.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/db/pipelinedTransaction.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "refuseWhen and refusalDetail do not exist before this change"
+    },
+    {
+      "id": "apps/api attach, share, exclusive, optional, root, delete-race, completion, pipeline and create-opening integration suites, and api/hosts*.int (20 files)",
+      "kind": "integration",
+      "command": "cd apps/api && for f in ...; do DATABASE_URL=<migrated PG16> bun test $f; done",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "322b788424aa04aed3a2bc5b038ec8eb69ff4a72",
+      "result": "pass",
+      "detail": "local PG16 with a 10 ms RTT delay proxy; race, round-trip and integration files pass",
+      "source": "bench files in the session scratchpad (zzMt2.int.test.ts, delayproxy.ts)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "not run from this session; the bench lane (Benchmaxxer / dynamic) runs on the PR"
+    },
+    {
+      "what": "dynamic test: the lane run of verify/giga/checks_deep_volumes.py::volume.deep.shared_mounts_beside_each_other on this head",
+      "why": "no live API with a fleet reachable from this session; the bench lane runs it on the PR head"
+    },
+    {
+      "what": "prod CP-to-database RTT",
+      "why": "not measured here; each round trip saved is one such RTT"
+    }
+  ],
+  "rollback": "git revert of the PR's commit; no schema or data change"
+}
