@@ -12,7 +12,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_IDLE, CAPTCHA_AGENT_JS, CAPTCHA_CONFIG, captchaAgentClaimCmd, captchaAgentIdleCmd, LAUNCH_DIR } from '../image';
+import { CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_IDLE, CAPTCHA_AGENT_IDLE_FILE, CAPTCHA_AGENT_JS, CAPTCHA_AGENT_STARTED_FILE, CAPTCHA_CONFIG, captchaAgentClaimCmd, captchaAgentIdleCmd, captchaAgentInstallCmd, LAUNCH_DIR } from '../image';
 
 const procs: { kill: (s?: number) => void }[] = [];
 const dirs: string[] = [];
@@ -77,7 +77,7 @@ test('the claim on a browser with no idle agent: exit 5, the config it was hande
   expect(r.code).toBe(5);
   expect(existsSync(join(g.L, 'captcha.json.new'))).toBe(false);
   expect(existsSync(join(g.L, 'captcha.json'))).toBe(false);
-  // An agent file with no idle line (a supervisor that never ran it): the same.
+  // An agent file with no idle agent running (a supervisor that never ran it): the same.
   writeFileSync(join(g.L, 'captcha-agent.cjs'), CAPTCHA_AGENT_JS);
   writeFileSync(join(g.L, 'captcha.json.new'), config('n-absent2'));
   expect((await sh(local(g, captchaAgentClaimCmd('n-absent2', 2000)))).code).toBe(5);
@@ -107,4 +107,58 @@ test('the guest paths the commands name are the ones the agent and the superviso
   expect(CAPTCHA_AGENT_FILE).toBe(`${LAUNCH_DIR}/captcha-agent.cjs`);
   expect(CAPTCHA_CONFIG).toBe(`${LAUNCH_DIR}/captcha.json`);
   expect(() => captchaAgentClaimCmd('bad nonce;rm', 1000)).toThrow();
+});
+
+// Review of #4234: the claim found the idle agent by its line in the last 64 KiB of the app log, which a
+// busy browser's log can push out of it; it then installed the agent the regular way, whose config was
+// written in place, where the idle agent could read it half-written. Now both are state files beside the
+// config, and every config is moved in whole.
+test('a claim finds the idle agent by its state file however much the log has grown since', async () => {
+  const g = guest();
+  supervisor(g);
+  writeFileSync(join(g.L, 'captcha-agent.cjs.new'), CAPTCHA_AGENT_JS);
+  expect((await sh(local(g, captchaAgentIdleCmd(8)))).code).toBe(0);
+  expect(readFileSync(join(g.L, 'captcha-agent.idle'), 'utf8').trim()).toMatch(/^\d+$/);
+  // 200 KiB of a browser's own logging after the idle line.
+  writeFileSync(g.log, logOf(g) + 'x'.repeat(200 * 1024) + '\n');
+  writeFileSync(join(g.L, 'captcha.json.new'), config('n-late1'));
+  const r = await sh(local(g, captchaAgentClaimCmd('n-late1', 5000)));
+  expect([r.code, r.err]).toEqual([0, '']);
+  expect(readFileSync(join(g.L, 'captcha-agent.started'), 'utf8').trim()).toBe('n-late1');
+  // The idle state is gone once it runs.
+  expect(existsSync(join(g.L, 'captcha-agent.idle'))).toBe(false);
+}, 20_000);
+
+test('a stale idle state file (its agent gone) is no idle agent: exit 5', async () => {
+  const g = guest();
+  writeFileSync(join(g.L, 'captcha-agent.cjs'), CAPTCHA_AGENT_JS);
+  writeFileSync(join(g.L, 'captcha-agent.idle'), '2147480000\n');
+  writeFileSync(join(g.L, 'captcha.json.new'), config('n-stale'));
+  expect((await sh(local(g, captchaAgentClaimCmd('n-stale', 2000)))).code).toBe(5);
+  expect(existsSync(join(g.L, 'captcha.json'))).toBe(false);
+}, 20_000);
+
+test('the regular install moves the config in whole, so an idle agent starts on it', async () => {
+  const g = guest();
+  supervisor(g);
+  writeFileSync(join(g.L, 'captcha-agent.cjs.new'), CAPTCHA_AGENT_JS);
+  expect((await sh(local(g, captchaAgentIdleCmd(8)))).code).toBe(0);
+  const pid = readFileSync(join(g.L, 'captcha-agent.idle'), 'utf8').trim();
+  // The install, as a create (or a claim that found no idle agent) runs it: config and agent beside their places.
+  writeFileSync(join(g.L, 'captcha.json.new'), config());
+  writeFileSync(join(g.L, 'captcha-agent.cjs.new'), CAPTCHA_AGENT_JS);
+  const r = await sh(local(g, captchaAgentInstallCmd(8)));
+  expect([r.code, r.err]).toEqual([0, '']);
+  expect(statSync(join(g.L, 'captcha.json')).mode & 0o777).toBe(0o600);
+  expect(existsSync(join(g.L, 'captcha.json.new'))).toBe(false);
+  // The idle agent took it: no crash, no restart (its pid is the one that started on it).
+  await Bun.sleep(300);
+  expect(logOf(g)).not.toMatch(/Unexpected|SyntaxError|JSON/);
+  expect(existsSync(join(g.L, 'captcha-agent.idle'))).toBe(false);
+  expect(() => process.kill(Number(pid), 0)).not.toThrow();
+}, 20_000);
+
+test('the state files the commands name are the ones beside the config', () => {
+  expect(CAPTCHA_AGENT_IDLE_FILE).toBe(`${LAUNCH_DIR}/captcha-agent.idle`);
+  expect(CAPTCHA_AGENT_STARTED_FILE).toBe(`${LAUNCH_DIR}/captcha-agent.started`);
 });

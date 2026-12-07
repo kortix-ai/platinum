@@ -13,7 +13,7 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { fingerprintFor, HEADLESS_FRAME_HEIGHT, viewportFitsScreen } from './fingerprint';
-import { BROWSER_TEMPLATE, CAMO_ENV, CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_IDLE, CAPTCHA_CONFIG, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CAMO_ENV, CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_IDLE_FILE, CAPTCHA_AGENT_STARTED_FILE, CAPTCHA_CONFIG, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -94,12 +94,12 @@ mock.module('../invmAgent', () => ({
       steps.push({ op: 'claim-viewport', body: cmd[2] });
       return { ok: true, exit_code: viewportExit, stdout: '' };
     }
-    if (cmd[0] === 'sh' && cmd[2]?.includes(CAPTCHA_AGENT_IDLE) && cmd[2]?.includes(`mv -f ${CAPTCHA_CONFIG}.new ${CAPTCHA_CONFIG}`)) {
+    if (cmd[0] === 'sh' && cmd[2]?.includes(CAPTCHA_AGENT_STARTED_FILE)) {
       steps.push({ op: 'captcha-claim', body: cmd[2] });
       if (captchaGate) await captchaGate;
       return { ok: true, exit_code: captchaClaimExit, stdout: '' };
     }
-    if (cmd[0] === 'sh' && cmd[2]?.includes(CAPTCHA_AGENT_IDLE)) {
+    if (cmd[0] === 'sh' && cmd[2]?.includes(CAPTCHA_AGENT_IDLE_FILE)) {
       steps.push({ op: 'captcha-idle' });
       return { ok: true, exit_code: captchaIdleExit, stdout: '' };
     }
@@ -707,7 +707,7 @@ dbTest('a create with captcha settings and the pool\'s platform claims a pooled 
     expect(JSON.parse(config!.body!).mode).toBe('auto');
     const nonce = JSON.parse(config!.body!).nonce;
     expect(nonce).toMatch(/^[\w-]{1,64}$/);
-    expect(steps.find((x) => x.op === 'captcha-claim')?.body).toContain(`(nonce ${nonce})`);
+    expect(steps.find((x) => x.op === 'captcha-claim')?.body).toContain(`= '${nonce}'`);
     expect(steps.some((x) => x.op === 'captcha-install' || x.path === `${CAPTCHA_AGENT_FILE}.new`)).toBe(false);
     // Ready and billed from the agent's proof on, as a cold create from its ready mark.
     const [w] = await pg`SELECT held, billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`;
@@ -841,8 +841,10 @@ dbTest('a claim with captcha settings on a pooled browser with no idle agent ins
     const r = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' } });
     expect([r.status, r.body.id]).toEqual([201, id]);
     expect(steps.map((x) => x.op).filter((o) => o.startsWith('captcha'))).toEqual(['captcha-claim', 'captcha-install']);
-    const config = steps.find((x) => x.op === 'state-write' && x.path === CAPTCHA_CONFIG);
+    // Written beside its place and moved in by the install (never half-written where an agent reads it).
+    const config = steps.find((x) => x.op === 'state-write' && x.path === `${CAPTCHA_CONFIG}.new`);
     expect(JSON.parse(config!.body!).token).toMatch(new RegExp(`^ptc_${id}_`));
+    expect(steps.some((x) => x.op === 'state-write' && x.path === CAPTCHA_CONFIG)).toBe(false);
     expect(await eventsOf(id)).toEqual(['browser.created', 'browser.ready']);
   });
 });

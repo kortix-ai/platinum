@@ -1613,6 +1613,13 @@ function resetChromiumSockets() {
  */
 /** What the agent logs while it waits for its config (image.ts CAPTCHA_AGENT_IDLE). */
 const IDLE_LINE = 'idle: no config yet';
+/** Beside its config, root's: while it idles, this agent's pid (image.ts CAPTCHA_AGENT_IDLE_FILE); once it
+ *  runs on a config with a nonce, that nonce (CAPTCHA_AGENT_STARTED_FILE). What the fill and a claim check,
+ *  never the log, whose tail a busy browser can push them out of. */
+const stateFiles = (config) => {
+  const dir = require('path').dirname(config);
+  return { idle: require('path').join(dir, 'captcha-agent.idle'), started: require('path').join(dir, 'captcha-agent.started') };
+};
 /** How often it looks for the config besides the directory watch (which can miss an event). */
 const IDLE_POLL_MS = 250;
 /** Resolves once `file` exists: a watch on its directory, and a slower look in case the watch misses. */
@@ -1643,7 +1650,13 @@ function startLine(cfg, egress) {
 async function main(argv) {
   const log = (...a) => console.log('[pt-captcha]', ...a);
   // Started before its browser has a config (a warm pool's, above): wait for it. A manual pass needs one.
-  if (argv[1] !== '--once' && !fs.existsSync(argv[0])) { log(IDLE_LINE); await configAppears(argv[0]); }
+  const state = stateFiles(argv[0]);
+  if (argv[1] !== '--once' && !fs.existsSync(argv[0])) {
+    try { fs.writeFileSync(state.idle, `${process.pid}\n`, { mode: 0o644 }); } catch (e) { log('idle: its state file:', e.message); }
+    log(IDLE_LINE);
+    await configAppears(argv[0]);
+    try { fs.unlinkSync(state.idle); } catch { /* gone */ }
+  }
   const cfg = JSON.parse(fs.readFileSync(argv[0], 'utf8'));
   if (!cfg || typeof cfg.endpoint !== 'string' || typeof cfg.token !== 'string') process.exit(3);
   const port = Number(cfg.port || process.env.PT_CHROMIUM_PORT || 9222);
@@ -1654,8 +1667,11 @@ async function main(argv) {
   if (egress) egress = (await cp.state().catch(() => null)) || egress;
   // First-page block recovery watches pages in either CAPTCHA mode (manual solves only when asked).
   const recover = !once && cfg.recover === true && !egress;
+  // The claim's nonce, for the claim that waits on it (image.ts captchaAgentClaimCmd): once this agent runs.
+  const started = () => { if (nonceOf(cfg)) { try { fs.writeFileSync(state.started, `${cfg.nonce}\n`, { mode: 0o644 }); } catch (e) { log('its started file:', e.message); } } };
   if (!once && cfg.mode !== 'auto' && !egress && !recover) {
     log(startLine(cfg, egress) + nonceOf(cfg));
+    started();
     setInterval(() => {}, 1 << 30);
     return;
   }
@@ -1678,6 +1694,7 @@ async function main(argv) {
     process.exit(0);
   }
   log(startLine(cfg, egress) + nonceOf(cfg));
+  started();
   if (agent.click) log(`clicking challenge pages with ${agent.display ? 'the display\'s pointer' : 'Chromium input'}`);
   await new Promise((r) => { const t = setInterval(() => { if (agent.closed) { clearInterval(t); r(); } }, 1000); });
   log('the CDP connection closed; exiting (the supervisor starts it again)');

@@ -326,12 +326,14 @@ const AGENT_START_LINES = ['watching for CAPTCHAs', 'manual mode', 'watching pag
 const AGENT_READY_ERE = `\\[pt-captcha\\] (${AGENT_START_LINES.join('|')})`;
 export const CAPTCHA_AGENT_READY = new RegExp(AGENT_READY_ERE);
 /**
- * Puts the agent the create wrote beside its file in place (root's, 0644), then proves the
+ * Puts the config and the agent the create wrote beside their places in place (root's; the config 0600,
+ * moved in first and whole, so an agent already running never reads it half-written), then proves the
  * supervisor runs it from the log. Exit 3: not moved; 4: not running within `waitS` seconds.
  */
 export function captchaAgentInstallCmd(waitS: number): string[] {
   const tmp = `${CAPTCHA_AGENT_FILE}.new`;
-  return ['sh', '-c', `chown root:root ${tmp} ${CAPTCHA_CONFIG} && chmod 644 ${tmp} && chmod 600 ${CAPTCHA_CONFIG} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
+  const cfgTmp = `${CAPTCHA_CONFIG}.new`;
+  return ['sh', '-c', `chown root:root ${tmp} ${cfgTmp} && chmod 644 ${tmp} && chmod 600 ${cfgTmp} && mv -f ${cfgTmp} ${CAPTCHA_CONFIG} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
 i=0; until grep -aqE '${AGENT_READY_ERE}' ${APP_LOG}; do
   i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
 done`];
@@ -339,6 +341,12 @@ done`];
 /** What the agent logs while it waits for a config (guest/captcha-agent.cjs IDLE_LINE): a warm pool's
  *  browser, whose agent the fill put in place before the browser had an owner. */
 export const CAPTCHA_AGENT_IDLE = '[pt-captcha] idle: no config yet';
+/** Beside the config, written by the agent (guest/captcha-agent.cjs stateFiles): its pid while it idles,
+ *  and the nonce of the config it runs on. The fill and a claim check these, never the log's tail. */
+export const CAPTCHA_AGENT_IDLE_FILE = `${LAUNCH_DIR}/captcha-agent.idle`;
+export const CAPTCHA_AGENT_STARTED_FILE = `${LAUNCH_DIR}/captcha-agent.started`;
+/** An agent idles now: its state file names a live process. */
+const AGENT_IDLE_NOW = `[ -s ${CAPTCHA_AGENT_IDLE_FILE} ] && kill -0 "$(cat ${CAPTCHA_AGENT_IDLE_FILE})" 2>/dev/null`;
 /**
  * A warm-pool fill's agent (browsers/captcha.ts preinstallCaptchaAgent): puts the agent the fill wrote
  * beside its file in place (root's, 0644) with no config, and proves the supervisor runs it idle.
@@ -348,7 +356,7 @@ export function captchaAgentIdleCmd(waitS: number): string[] {
   const tmp = `${CAPTCHA_AGENT_FILE}.new`;
   return ['sh', '-c', `[ -e ${CAPTCHA_CONFIG} ] && exit 6
 chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
-i=0; until tail -c 65536 ${APP_LOG} | grep -aqF '${CAPTCHA_AGENT_IDLE}'; do
+i=0; until ${AGENT_IDLE_NOW}; do
   i=$((i + 1)); [ $i -gt ${waitS * 20} ] && exit 4; sleep 0.05
 done`];
 }
@@ -361,10 +369,10 @@ done`];
 export function captchaAgentClaimCmd(nonce: string, waitMs: number): string[] {
   if (!/^[\w-]{1,64}$/.test(nonce)) throw new Error('captchaAgentClaimCmd: bad nonce');
   const tmp = `${CAPTCHA_CONFIG}.new`;
-  return ['sh', '-c', `[ -f ${CAPTCHA_AGENT_FILE} ] && [ ! -e ${CAPTCHA_CONFIG} ] && tail -c 65536 ${APP_LOG} | grep -aqF '${CAPTCHA_AGENT_IDLE}' || { rm -f ${tmp}; exit 5; }
+  return ['sh', '-c', `[ -f ${CAPTCHA_AGENT_FILE} ] && [ ! -e ${CAPTCHA_CONFIG} ] && ${AGENT_IDLE_NOW} || { rm -f ${tmp}; exit 5; }
 chown root:root ${tmp} && chmod 600 ${tmp} && mv -f ${tmp} ${CAPTCHA_CONFIG} || exit 3
 i=0; while :; do
-  tail -c 65536 ${APP_LOG} | grep -aqF '(nonce ${nonce})' && exit 0
+  [ "$(cat ${CAPTCHA_AGENT_STARTED_FILE} 2>/dev/null)" = '${nonce}' ] && exit 0
   i=$((i + 1)); [ $i -gt ${Math.ceil(waitMs / 10)} ] && exit 4; sleep 0.01
 done`];
 }

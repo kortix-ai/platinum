@@ -871,7 +871,8 @@ export async function installCaptchaAgent(sandboxId: string, token: string, s: C
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);
-    await writeFile(sandboxId, CAPTCHA_CONFIG, Buffer.from(config), 0o600, 30_000);
+    // Beside its place, moved in by the command (never half-written where an agent already running reads it).
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(config), 0o600, 30_000);
     const r = await execInvm(sandboxId, captchaAgentInstallCmd(AGENT_READY_WAIT_S), AGENT_READY_WAIT_S * 1000 + 15_000);
     ok = (r?.exit_code ?? 1) === 0;
   } catch { /* reported below */ }
