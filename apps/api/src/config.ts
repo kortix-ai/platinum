@@ -265,7 +265,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browserWarmPool gives one org's browsers a warm pool (browserWarmPoolEnabled, browsers/warmPool.ts):
 // off for every org that has not been granted it, and for every org while browsers.warm_pool_size is 0.
 // browserInstantRelease: one org's DELETE /v1/browsers/:id answers before its sandbox goes (browserInstantReleaseEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -322,6 +322,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browsers',
   // /exec waits for a sandbox on its way to running: execWaitComingUpEnabled().
   'execWaitComingUp',
+  // A sandbox that comes up primes /exec's per-sandbox reads: execRoutePrimeEnabled().
+  'execRoutePrime',
   // The org's stateful-template captures get a dense rootfs on each host: templateDensifyEnabled().
   'templateDensify',
   // The org's restores skip the shell MAC stamp for a native agent: restoreFastNetEnabled().
@@ -1245,6 +1247,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. The bounded RPO is on for everyone; per-org volRpo = false stays as the incident switch.', internal: true },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured providers (RESIDENTIAL_PROXY_PROVIDERS, an ordered list such as brightdata,iproyal; RESIDENTIAL_PROXY_PROVIDER is a list of one; default iproyal; each provider credential in its own env keys, OPS.md 6c), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off. limits.org_overrides[orgId].residentialProvider = "brightdata" puts the new residential sessions of one org on that provider while it is configured and healthy; a session keeps its provider afterwards.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
+  'flags.exec_route_prime': { type: 'boolean', default: false, category: 'flags', description: 'PERF: when a host reports a sandbox running, the state UPDATE that records it also returns the row (without env_vars) and its host\'s address, in the same statement, and this control plane stores them in the three per-sandbox caches POST /:id/exec reads before it dials the host: the row (1 s), the host address (5 s) and the host region (30 s). Each holds exactly what its own read would have returned at that commit, for the same TTL as that read, and a lifecycle write in between wins (invalidateSbx). A host report that moves the sandbox to any other state drops the row and the address. The first exec after a create, start or resume then waits for no database round trip before its RPC instead of three (region, row, address; 14 ms each on prod, longer when the pool is busy). Per org: limits.org_overrides[org].execRoutePrime (true/false) wins over this. OFF (default) = every one of these reads as before.' },
   'flags.exec_wait_coming_up': { type: 'boolean', default: false, category: 'flags', description: 'POST /:id/exec on a sandbox in provisioning, starting, resuming or restoring waits for it (up to 30 s, inside the request budget) instead of answering 409 sandbox_not_running. Per org: limits.org_overrides[org].execWaitComingUp (true/false) wins over this. OFF = 409 at once, as before.' },
   'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
@@ -1902,6 +1905,7 @@ export const K = {
   RESIDENTIAL_TARGETING_ENABLED: 'residential.targeting_enabled',
   PTXP:             'flags.ptxp_enabled',
   EXEC_WAIT_COMING_UP: 'flags.exec_wait_coming_up',
+  EXEC_ROUTE_PRIME: 'flags.exec_route_prime',
   TEMPLATE_DENSIFY: 'flags.template_densify',
   RESTORE_FAST_NET: 'flags.restore_fast_net',
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
@@ -3310,6 +3314,34 @@ export function execWaitComingUpEnabled(orgId: string | null | undefined): boole
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.EXEC_WAIT_COMING_UP);
+}
+
+/**
+ * Does a sandbox of this org that comes up prime the reads its first exec makes
+ * (api/sandboxes.ts armExecRoutePrime)? The org's own execRoutePrime (true/false),
+ * else flags.exec_route_prime (default off). Never throws.
+ */
+export function execRoutePrimeEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { execRoutePrime?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.execRoutePrime; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.EXEC_ROUTE_PRIME); } catch { return false; }
+}
+
+/**
+ * Could any org have execRoutePrime on (the flag, or one org's override)? Lets
+ * a host completion skip arming a prime at all while nobody has it. Never throws.
+ */
+export function execRoutePrimeAnyOrg(): boolean {
+  try { if (cfgBool(K.EXEC_ROUTE_PRIME)) return true; } catch { /* fall through to the overrides */ }
+  try {
+    const o = cfgJson<Record<string, { execRoutePrime?: unknown }>>(K.ORG_OVERRIDES) || {};
+    for (const v of Object.values(o)) if (v?.execRoutePrime === true) return true;
+  } catch { /* none */ }
+  return false;
 }
 
 /**

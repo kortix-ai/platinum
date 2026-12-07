@@ -18,6 +18,7 @@ type Proc = {
   done: Promise<void>;
   kill?: (sig: string) => void;
   signals: string[];
+  cmd?: string[];
 };
 
 export type MockOptions = {
@@ -37,6 +38,17 @@ export type MockOptions = {
   apiKey?: string;
   finishStatus?: number;
   apiUrlInResponse?: string;
+  /**
+   * What the first N keyed process starts get: a status (refused before any
+   * process started), 'lost' (the process starts, its answer is lost: 502),
+   * or 'unknown' (the process starts, the server never records its answer, so
+   * a retry with the key is 409 idempotency_in_progress).
+   */
+  startFailures?: Array<number | 'lost' | 'unknown'>;
+  /** An API that predates process start keys: the header is ignored. */
+  ignoreProcessKeys?: boolean;
+  /** The API runs every process under this argv prefix (as it does `env -u KEY` for unset sandbox env keys). */
+  argvPrefix?: string[];
 };
 
 export class MockApi {
@@ -46,6 +58,10 @@ export class MockApi {
   procs = new Map<string, Proc>();
   sandboxes = new Map<string, { id: string; state: string; body: any; gets: number; deleted: boolean; finished?: boolean }>();
   idem = new Map<string, string>();
+  procIdem = new Map<string, { body: string; handle: string | null }>();
+  /** The process list answers empty (tests the keyed retry without the list's help). */
+  procsHiddenFromList = false;
+  starts = 0;
   vmRoot = mkdtempSync(join(tmpdir(), 'pt-gitlab-vm-'));
   server: ReturnType<typeof Bun.serve>;
   private n = 0;
@@ -125,7 +141,25 @@ export class MockApi {
       return json({ ok: true });
     }
     if ((m = p.match(/^\/v1\/sandboxes\/([^/]+)\/processes$/)) && req.method === 'POST') {
-      return json(this.start(body.cmd as string[]), 201);
+      const key = this.opts.ignoreProcessKeys ? undefined : headers['idempotency-key'];
+      if (key) {
+        const prev = this.procIdem.get(key);
+        if (prev && prev.body !== JSON.stringify(body)) return json({ error: 'key reused', code: 'idempotency_key_reused' }, 422);
+        if (prev && prev.handle === null) return json({ error: 'in progress', code: 'idempotency_in_progress' }, 409);
+        if (prev) return json({ handle: prev.handle, pid: 1, pty: false, replayed: true, idempotency_key: key });
+      }
+      const f = (this.opts.startFailures ??= []).shift();
+      if (typeof f === 'number') return json({ error: 'busy' }, f);
+      this.starts++;
+      const r = this.start(body.cmd as string[]);
+      if (key) this.procIdem.set(key, { body: JSON.stringify(body), handle: f === 'unknown' ? null : r.handle });
+      if (f === 'lost' || f === 'unknown') return json({ error: 'bad gateway' }, 502);
+      return json({ ...r, ...(key ? { replayed: false, idempotency_key: key } : {}) }, 201);
+    }
+    if ((m = p.match(/^\/v1\/sandboxes\/([^/]+)\/processes$/)) && req.method === 'GET') {
+      if (this.procsHiddenFromList) return json({ procs: [] });
+      // Listed as the guest records them: under the API's own prefix when it sets one (env -u for unset keys).
+      return json({ procs: [...this.procs.values()].map((x) => ({ handle: x.handle, pid: 1, cmd: [...(this.opts.argvPrefix ?? []), ...(x.cmd ?? [])], running: x.running })) });
     }
     if ((m = p.match(/^\/v1\/sandboxes\/([^/]+)\/processes\/([^/]+)\/stream$/))) {
       const pr = this.procs.get(m[2]!);
@@ -162,7 +196,7 @@ export class MockApi {
   /** Runs the executor's wrapper with local bash; the uploaded script comes from `files`. */
   private start(cmd: string[]) {
     const handle = `p${++this.n}`;
-    const pr: Proc = { handle, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: null, running: true, done: Promise.resolve(), signals: [] };
+    const pr: Proc = { handle, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: null, running: true, done: Promise.resolve(), signals: [], cmd };
     this.procs.set(handle, pr);
     if (cmd[0] === 'bash' && cmd[1] === '-c') {
       const guestPath = cmd[4]!;

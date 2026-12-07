@@ -345,12 +345,65 @@ export async function runInVm(ctx: Ctx, api: PlatinumApi, id: string, script: Ui
   // job's variables (CI_JOB_TOKEN among them), so it is removed once run.
   const wrapper = 'set -a; [ -r /opt/ci/runner-base.env ] && . /opt/ci/runner-base.env; set +a; ' +
     'bash "$1"; rc=$?; rm -f "$1"; exit $rc';
-  let handle: string;
-  try {
-    const r = await withRetry(ctx, 'start', deadline, () => api.startProcess(id, { cmd: ['bash', '-c', wrapper, `platinum-${stage}`, path] }));
-    handle = r.handle;
-  } catch (e) { throw new SystemFailure(`could not start the ${stage} script: ${(e as Error).message}`); }
+  const handle = await startOnce(ctx, api, id, { cmd: ['bash', '-c', wrapper, `platinum-${stage}`, path] }, path, `gitlab-${stage}-${rand}`, stage, deadline);
   return await follow(ctx, api, id, handle);
+}
+
+/** How many times a start whose first answer has no record yet (409 in progress) is asked again. */
+const START_IN_PROGRESS_TRIES = 5;
+
+/**
+ * Starts the stage's process exactly once. The start carries a key fixed for
+ * this stage invocation, so the API answers a retry with the process it
+ * already started. After a start whose answer was lost (a transport error, a
+ * 5xx: the process may run):
+ * - the guest's process list is read first: a process whose argv holds this
+ *   invocation's script path (unique to it) is the one that started, and is followed;
+ * - else the start is asked again with the same key, and its answer is taken
+ *   only when the API confirms it honoured the key. An answer that does not
+ *   (an API that predates start keys) is killed and the stage is a system
+ *   failure: never a blind second start.
+ */
+async function startOnce(ctx: Ctx, api: PlatinumApi, id: string, body: { cmd: string[] }, scriptPath: string, key: string, stage: string, deadline: number): Promise<string> {
+  const fail = (why: string) => new SystemFailure(`could not start the ${stage} script: ${why}`);
+  let ambiguous = false;
+  let inProgress = 0;
+  const sleep = ctx.sleep ?? defaultSleep;
+  // By its script path, unique to this invocation: the API may run the argv
+  // under a prefix of its own (`env -u ...` for unset sandbox env keys).
+  const same = (cmd?: string[]) => !!cmd && cmd.includes(scriptPath);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (ambiguous) {
+        const listed = await api.listProcesses(id).catch(() => null);
+        const found = listed?.procs.find((p) => same(p.cmd));
+        if (found) { log(ctx, `start: the ${stage} script had started (${found.handle}); following it`); return found.handle; }
+      }
+      const r = await api.startProcess(id, body, key);
+      if (ambiguous && r.idempotency_key !== key) {
+        await api.killProcess(id, r.handle).catch(() => {});
+        throw fail('an earlier start may already be running and the API did not confirm it honours start keys, so the stage was not run again');
+      }
+      return r.handle;
+    } catch (e) {
+      if (e instanceof SystemFailure) throw e;
+      if (ctx.signal?.aborted) throw e;
+      // The first start may be running with no answer recorded yet: ask again a
+      // few times, then give up rather than guess.
+      if (e instanceof ApiError && e.status === 409 && e.code === 'idempotency_in_progress') {
+        if (++inProgress >= START_IN_PROGRESS_TRIES) throw fail('an earlier start with this key has no recorded outcome; not started again');
+      } else if (!isRetryable(e)) {
+        throw fail((e as Error).message);
+      } else if (e instanceof TransportError || (e instanceof ApiError && e.status >= 500)) {
+        ambiguous = true;    // the process may have started: only the key may retry it
+      }
+      const hinted = e instanceof ApiError ? e.retryAfterMs : null;
+      const wait = Math.min(hinted ?? Math.min(1000 * 2 ** attempt, 15_000), 30_000);
+      if (Date.now() + wait >= deadline) throw fail((e as Error).message);
+      if (attempt === 0 || attempt % 5 === 0) log(ctx, `start: ${(e as Error).message}; retrying with the same start key`);
+      await sleep(wait);
+    }
+  }
 }
 
 /** Streams a process to the end, resuming from the last offsets after any cut. */

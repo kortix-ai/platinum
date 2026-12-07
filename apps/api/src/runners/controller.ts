@@ -94,6 +94,7 @@ import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './stic
 import { stickyVolumes } from './stickyVolumes';
 import { held, holdUntil } from './debugShell';
 import { SAFETY_POLL_MS, resetSafetyPoll, safetyPoll } from './poll';
+import { liveApiRunners } from './apiRunners';
 import { grantSpawns, resetSpawnRate, returnSpawn, spawnRoom } from './abuseResponse';
 import { agentEnvFor } from './tests/service';
 import { cacheSwitches } from './caches';
@@ -823,12 +824,18 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   // per minute for a restricted org, and for the region), which count what starts.
   const room = Math.min(MAX_SPAWNING - spawning.size, spawnRoom(orgId));
   const cap = orgMaxRunners(orgId, ORG_MAX_RUNNERS);
-  const plan = planSpawns(demand, rows.length - gone, room, cap);
+  // The org's limit is one for both kinds of runner: its live API runner VMs
+  // (POST /v1/sandboxes { runner }) hold slots too, as an API create counts
+  // these VMs (apiRunners.ts regionRunnerCounts). An API create racing this
+  // pass sees the VMs it starts (their rows are written before the create) on
+  // its recheck after create (apiRunner.ts overCapAfterCreate).
+  const live = rows.length - gone + await liveApiRunners(orgId);
+  const plan = planSpawns(demand, live, room, cap);
   const planned = plan.reduce((n, p) => n + p.n, 0);
   // At its cap once this pass's spawns are counted, with jobs still unserved:
   // those jobs wait on the org's own limit. Counted after the spawns, so a pass
   // that refills a freed slot does not read as the cap lifting.
-  noteCap(orgId, rows.length - gone + planned, cap, demand.reduce((n, d) => n + Math.max(0, d.queued - d.unbound), 0) - planned);
+  noteCap(orgId, live + planned, cap, demand.reduce((n, d) => n + Math.max(0, d.queued - d.unbound), 0) - planned);
   grantSpawns(orgId, planned);
   const decidedAt = new Date(now);
   for (const p of plan) {
