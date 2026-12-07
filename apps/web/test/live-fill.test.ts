@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { bandsOf, edgeColor, edgeLines, fillStyle, mergeEdges, pageRect, sameEdges } from '../app/live/page-fill';
+import { afterRead, bandsOf, edgeColor, edgeLines, fillStyle, fittedShot, mergeEdges, pageRect, sameEdges } from '../app/live/page-fill';
 
 const read = (p: string) => readFileSync(join(import.meta.dirname, '..', p), 'utf8');
 
@@ -80,6 +80,26 @@ test('the edges are read from one small copy of the frame: its last row, or its 
   assert.deepEqual(mergeEdges({ below: 'rgb(1, 2, 3)' }, { below: null }), { below: null, left: undefined, right: undefined });
 });
 
+test('a read of nothing keeps the last colour once (between two tabs) and drops it on the next (a tab that draws nothing)', () => {
+  const last = { below: 'rgb(20, 20, 20)' };
+  const nothing = { below: undefined };
+  const one = afterRead(last, nothing, 0);
+  assert.deepEqual(one, { edges: last, empties: 1 });
+  // Chromium's New Tab page leaves the canvas blank: the last tab's dark footer must not fill the whole screen.
+  assert.deepEqual(afterRead(one.edges, nothing, one.empties), { edges: {}, empties: 2 });
+  assert.deepEqual(afterRead(last, {}, 5), { edges: {}, empties: 6 });
+  // Any colour read starts the count again; a busy edge (null) is a read too.
+  assert.deepEqual(afterRead(last, { below: 'rgb(1, 2, 3)' }, 1), { edges: { below: 'rgb(1, 2, 3)', left: undefined, right: undefined }, empties: 0 });
+  assert.deepEqual(afterRead(last, { below: null }, 1), { edges: { below: null, left: undefined, right: undefined }, empties: 0 });
+});
+
+test('two screencast asks are told apart by the frame they give, so a growing band or the first paint restarts nothing', () => {
+  // A 1920x961 page in the 1440x900 viewer's screen (1440x814): the frame is 1440 wide whatever the band's height.
+  assert.deepEqual(fittedShot({ maxWidth: 1440, maxHeight: 814 }, 1920, 961), { maxWidth: 1440, maxHeight: 720 });
+  assert.deepEqual(fittedShot({ maxWidth: 1440, maxHeight: 600 }, 1920, 961), { maxWidth: 1198, maxHeight: 600 });
+  assert.deepEqual(fittedShot({ maxWidth: 1440, maxHeight: 721 }, 1920, 961), fittedShot({ maxWidth: 1440, maxHeight: 814 }, 1920, 961));
+});
+
 test('the band takes the edge\'s colour, each side its own; an edge of many colours is a blank page\'s colour', () => {
   assert.deepEqual(fillStyle('below', { below: 'rgb(238, 238, 238)' }), { backgroundColor: 'rgb(238, 238, 238)' });
   assert.deepEqual(fillStyle('below', { below: null }), {});
@@ -91,7 +111,7 @@ test('the band takes the edge\'s colour, each side its own; an edge of many colo
   assert.ok(sameEdges({ below: 'a' }, { below: 'a' }) && !sameEdges({ below: 'a' }, { below: null }));
 });
 
-test('the live page places the canvas itself, asks frames at the picture\'s size, and never resizes the browser', () => {
+test('the live page places the canvas itself, asks frames at its screen\'s size, and never resizes the browser', () => {
   const page = read('app/live/live-page.tsx');
   const css = read('app/live/live.css');
   const has = (s: string) => assert.ok(page.includes(s), s);
@@ -105,10 +125,12 @@ test('the live page places the canvas itself, asks frames at the picture\'s size
   // The band's paint is the page's edge, read from one copy of the frame on a canvas of its own.
   has('style={fillStyle(bands, edges)}');
   has('edgeLines(ctx.getImageData(0, 0, w, h).data, w, h, bands)');
-  // Frames at the picture's size once live, restarted only on a real change, and not while the display stream shows.
-  has('const next = screencastSize(target, window.devicePixelRatio || 1);');
-  has('if (needsRescreen(shotRef.current, next)) { shotRef.current = next; live.screencast(next); }');
-  has('if (!target.width || !target.height || screenLive) return;');
+  // Frames at the screen's size, restarted only when the frame they give differs, and not while the display stream shows.
+  has('const next = screencastSize({ width: box.w, height: box.h }, window.devicePixelRatio || 1);');
+  has('needsRescreen(fittedShot(was, page.w, page.h), fittedShot(next, page.w, page.h))');
+  has('if (!box.w || !box.h || screenLive) return;');
+  // One read of nothing keeps the last colour, a second drops it.
+  has('const r = afterRead(o, read, empties);');
   // A wheel over the band scrolls the page while the person drives (it is painted as the page), never the embedder.
   has("el.addEventListener('wheel', onWheel, { passive: false });");
   // No link of any mode resizes the browser from here (liveScope.test.ts holds every method the viewer sends).

@@ -94,6 +94,24 @@ export const mergeEdges = (last: Edges, next: Edges): Edges => ({
   right: next.right === undefined ? last.right : next.right,
 });
 
+/**
+ * The edges after a read. A read of nothing at all (a cleared canvas) keeps the last colours once, as between two
+ * tabs, and drops them on the next one in a row: a tab that draws nothing (Chromium's New Tab page, which the
+ * screencast leaves blank) must not show the last tab's colour across the whole screen. `empties` counts such reads.
+ */
+export function afterRead(last: Edges, read: Edges, empties: number): { edges: Edges; empties: number } {
+  if (read.below !== undefined || read.left !== undefined || read.right !== undefined) return { edges: mergeEdges(last, read), empties: 0 };
+  return { edges: empties >= 1 ? {} : last, empties: empties + 1 };
+}
+
+/** The frame Chromium sends for a screencast asked at `shot`: the page fitted inside it. Two asks are compared by
+ *  this, not by what was asked, so a band that grows (the box) or the first paint (box, then picture) restarts
+ *  nothing when the frame would be the same. */
+export const fittedShot = (shot: { maxWidth: number; maxHeight: number }, pageW: number, pageH: number) => {
+  const r = pageRect(shot.maxWidth, shot.maxHeight, pageW, pageH);
+  return { maxWidth: r.width, maxHeight: r.height };
+};
+
 /** The screen's paint for its bands: the edge's colour under the picture, each side's beside it (a blank page's
  *  colour, the toolbar's, for a side of many colours), or nothing (the stylesheet's, the same blank page). */
 export function fillStyle(bands: Bands, e: Edges): { backgroundColor?: string; backgroundImage?: string } {

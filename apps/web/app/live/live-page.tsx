@@ -28,7 +28,7 @@ import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
 import { isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
 import type { Shot } from '../dashboard/live-session';
-import { bandsOf, edgeLines, fillStyle, mergeEdges, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
+import { afterRead, bandsOf, edgeLines, fillStyle, fittedShot, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
 
 /** Hosts a link's socket may be on: NEXT_PUBLIC_LIVE_WS_HOSTS (comma-separated suffixes), else platinum.dev. */
 const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',').map((s) => s.trim()).filter(Boolean);
@@ -198,34 +198,35 @@ function Viewer({ url }: { url: string }) {
   const rect = pageRect(box.w, box.h, page.w, page.h);
   const bands = bandsOf(box.w, box.h, rect);
 
-  // Frames as big as the picture is on this display (browser-view.ts screencastSize): the screen's box until a
-  // frame came (Chromium fits the page inside it), the picture's own rectangle after, so a band that grows or
-  // shrinks does not restart the screencast. Small frames in a narrow panel; on a high-DPI screen, sharp up to the
-  // page's own size (Chromium never sends a frame larger than the page, so a smaller page is scaled up to fill).
-  // Not while the display stream is shown: the screencast is off then.
+  // Frames as big as the screen is on this display (browser-view.ts screencastSize): Chromium fits the page inside,
+  // so a frame is the picture's own size. A new ask restarts the screencast only when the frame it gives differs
+  // (fittedShot), so a band that grows or shrinks restarts nothing. Small frames in a narrow panel; on a high-DPI
+  // screen, sharp up to the page's own size (Chromium never sends a frame larger than the page, so a smaller page
+  // is scaled up to fill). Not while the display stream is shown: the screencast is off then.
   const shotRef = useRef<Shot | null>(null);
-  const target = isLive && rect.width > 0 ? { width: rect.width, height: rect.height } : { width: box.w, height: box.h };
   useEffect(() => {
-    if (!target.width || !target.height || screenLive) return;
-    const next = screencastSize(target, window.devicePixelRatio || 1);
-    if (needsRescreen(shotRef.current, next)) { shotRef.current = next; live.screencast(next); }
-  }, [target.width, target.height, screenLive]);
+    if (!box.w || !box.h || screenLive) return;
+    const next = screencastSize({ width: box.w, height: box.h }, window.devicePixelRatio || 1);
+    const was = shotRef.current;
+    if (!was || needsRescreen(fittedShot(was, page.w, page.h), fittedShot(next, page.w, page.h))) { shotRef.current = next; live.screencast(next); }
+  }, [box.w, box.h, page.w, page.h, screenLive]);
 
   // The band's paint: the page's edge colour, read again every EDGE_MS while one shows (the page scrolls and
   // moves), only on a live picture of the screencast (a dimmed or absent one keeps the stylesheet's). Between
-  // two tabs the canvas is cleared: an edge that reads nothing keeps its last colour (mergeEdges).
+  // two tabs the canvas is cleared: one read of nothing keeps the last colour, a second drops it (afterRead).
   const switchingRef = useRef(false);
   switchingRef.current = live.switching;
   const [edges, setEdges] = useState<Edges>({});
   useEffect(() => {
     if (!isLive || screenLive || bands === 'none') { setEdges((o) => (sameEdges(o, {}) ? o : {})); return; }
     const probe = document.createElement('canvas');
+    let empties = 0;
     const tick = () => {
       const cv = cvRef.current;
       if (!cv || document.hidden || switchingRef.current) return;
       let read: Edges;
       try { read = readEdges(cv, bands, probe); } catch { return; /* a canvas that cannot be read keeps what it has */ }
-      setEdges((o) => { const next = mergeEdges(o, read); return sameEdges(o, next) ? o : next; });
+      setEdges((o) => { const r = afterRead(o, read, empties); empties = r.empties; return sameEdges(o, r.edges) ? o : r.edges; });
     };
     tick();
     const t = setInterval(tick, EDGE_MS);
@@ -342,12 +343,14 @@ function Viewer({ url }: { url: string }) {
           onMouseDown={mouse('mousePressed')} onMouseUp={mouse('mouseReleased')} onMouseMove={mouse('mouseMoved')}
           onContextMenu={(e) => { if (interactRef.current) e.preventDefault(); }}
           onKeyDown={key('keyDown')} onKeyUp={key('keyUp')} onPaste={paste} />
+        {/* The message is centred on the picture (the screen, before it has one), in whole pixels: no transform. */}
         {msg && (
-          <div className="lv-msg-over" style={rect.width > 0 && !screenLive
-            ? { left: rect.left + rect.width / 2, top: rect.top + rect.height / 2, transform: 'translate(-50%, -50%)', width: 'max-content', maxWidth: 'calc(100% - 24px)' }
-            : undefined}>
-            <span>{msg}</span>
-            {live.state === 'closed' && !ended && <button className="lv-btn" onClick={() => live.restart()}>Reconnect</button>}
+          <div className="lv-msg-at" style={rect.width > 0 && !screenLive
+            ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height, right: 'auto', bottom: 'auto' } : undefined}>
+            <div className="lv-msg-over">
+              <span>{msg}</span>
+              {live.state === 'closed' && !ended && <button className="lv-btn" onClick={() => live.restart()}>Reconnect</button>}
+            </div>
           </div>
         )}
       </div>
