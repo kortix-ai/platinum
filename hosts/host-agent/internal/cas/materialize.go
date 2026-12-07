@@ -590,7 +590,7 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 // Fresh reports whether rootfsPath already holds the current bytes behind
 // manifestS3Key: the case in which MaterializeFrom returns without moving a
 // byte. It changes nothing on disk and does not retry: one stat, one sidecar
-// read, one manifest HEAD.
+// read, one manifest HEAD, then the stat and sidecar read again (sameCachedFile).
 //
 // It lets a caller skip the host's heavy-op gate for a hot template. That gate's
 // two slots are held for seconds at a time by snapshot fetches, and on prod (one
@@ -2010,10 +2010,9 @@ func sweepStaleTmp(rootfsPath string, olderThan time.Duration) {
 // A HEAD performed outside the publication fence cannot certify a file that
 // eviction detached while the request was in flight. A writer registered for
 // the path since then is no reason to refuse: eviction never detaches under a
-// writer, and a publication replaces the inode, which SameFile sees.
+// writer, and a publication replaces the inode, which SameFile sees. No lock:
+// an eviction after this look is the caller's to survive with or without one.
 func (m *Materializer) sameCachedFile(path string, before os.FileInfo, sidecar []byte) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	after, err := os.Stat(path)
 	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return false

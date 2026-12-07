@@ -198,7 +198,10 @@ def _events(ctx, admin, host):
 def delete_while_materializing(ctx, tid, delay_s, evict_ids):
     """POST /materialize, then DELETE the template while that request still waits on the host. What the
     caller saw: {"materialize": (code, body), "materialize_ms", "delete": (code, body) or None, "evicts":
-    the template.evict ids the DELETE added (evict_ids() just before and just after it)}."""
+    the template.evict ids the DELETE added (evict_ids() before the materialization and after the DELETE)}."""
+    # Taken before the materialization starts, so the query's own latency is not added to delay_s. The POST
+    # queues no eviction and the check runs serially: the difference after the DELETE is the DELETE's.
+    before = evict_ids()
     for _ in range(12):
         box = {}
 
@@ -217,7 +220,6 @@ def delete_while_materializing(ctx, tid, delay_s, evict_ids):
     early = box.get("answer")
     if early and not (early[0] == 202 and (early[1] or {}).get("status") == "in_progress"):
         return {"materialize": early, "materialize_ms": box["ms"], "delete": None, "evicts": set()}
-    before = evict_ids()
     t = clock()
     dcode, db, _ = ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60, retry_503=False)
     ctx.time("delete_answer", (clock() - t) * 1000)
