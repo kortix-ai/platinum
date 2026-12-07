@@ -255,7 +255,6 @@ def cmd_run(a):
 # Gate 2026-12-06 02:32 (b1cc11a2c): these were 14.3 of the 19.0 serial minutes.
 # 2026-12-07: answer_at_restore and the two credentials checks joined, read the same way: each makes and reads only
 # its own browser or its own randomly named saved login, sets no flag or org override, and times nothing it asserts.
-# files_large_upload joined the same way: its own browser and uploads only, no flag, and its upload time is not asserted.
 # The other serial browser checks stay alone: each sets an org override or global config (action_speed, captcha_*,
 # exit_race*, instant_release, proxy_saver, proxy_targeting, warm_pool*, live_display, pause_keeps_tabs), reads the
 # org's totals (cost_*), asserts a time a neighbour skews (restart_on_request, memory_pressure), or needs two of its
@@ -274,7 +273,7 @@ SERIAL_POOL_SAFE = frozenset({
     "browsers.survive", "browsers.profiles", "browsers.tenancy", "browsers.profile_tenancy", "browsers.web_bot_auth",
     "browsers.web_bot_auth_own_key", "browsers.signing_keys", "browsers.camouflage_wave4", "browsers.camouflage_page",
     "browsers.restored_start", "browsers.root_no_barrier", "browsers.answer_at_restore", "browsers.credentials_contract",
-    "browsers.credentials_login", "browsers.files_large_upload",
+    "browsers.credentials_login",
 })
 
 
