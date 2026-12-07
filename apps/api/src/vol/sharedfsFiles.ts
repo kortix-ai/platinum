@@ -27,7 +27,16 @@ export type SfsEntry = {
   ino: number; ver: number; fp: string; symlink_target?: string;
 };
 export type SfsList = { stamp: string | null; entries: SfsEntry[]; next_cursor: string | null };
-export type PutOpts = {
+/**
+ * signal: the caller's stop. Aborting it aborts the attempt in flight and
+ * every later one, moves on to no other file API address and marks none
+ * down. metad can still apply an aborted call: a request it received in
+ * full; and an aborted streaming put without a declared `size`, which metad
+ * publishes with the bytes it received, possibly none (an empty or truncated
+ * file). With `size`, metad refuses the short body and publishes nothing.
+ */
+export type CallOpts = { signal?: AbortSignal };
+export type PutOpts = CallOpts & {
   /** 'absent' = only when nothing has the name; a fingerprint = only while the file still has it. */
   if?: string; mtimeMs?: number; mode?: number; mkdirs?: boolean; size?: number;
 };
@@ -40,11 +49,11 @@ export interface SfsFiles {
   read(vol: string, path: string, q?: { at?: string; off?: number; len?: number }): Promise<Response>;
   put(vol: string, path: string, body: ReadableStream<Uint8Array> | Uint8Array, o?: PutOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
   /** mkdir -p; `attrs` sets the last folder's mode and mtime (unix ms). */
-  mkdir(vol: string, path: string, attrs?: { mode?: number; mtimeMs?: number }): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  mkdir(vol: string, path: string, attrs?: { mode?: number; mtimeMs?: number }, o?: CallOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
   /** Make path a link to target (a link already there is replaced). */
-  symlink(vol: string, path: string, target: string, mtimeMs?: number): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  symlink(vol: string, path: string, target: string, mtimeMs?: number, o?: CallOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
   move(vol: string, src: string, dst: string, overwrite: boolean): Promise<{ entry: SfsEntry; stamp: string | null }>;
-  remove(vol: string, path: string, recursive: boolean): Promise<{ stamp: string | null }>;
+  remove(vol: string, path: string, recursive: boolean, o?: CallOpts): Promise<{ stamp: string | null }>;
 }
 
 export const STAMP_RE = /^[0-9a-f]{20}$/;
@@ -123,7 +132,7 @@ function connectFailed(e: unknown): boolean {
  * says whether this call's body can still be sent again (a stream that has
  * not been read). Throws the last error when no address answered.
  */
-async function withFailover(c: Conf, idempotent: boolean, canResend: () => boolean, go: (base: string) => Promise<Response>): Promise<Response> {
+async function withFailover(c: Conf, idempotent: boolean, canResend: () => boolean, go: (base: string) => Promise<Response>, stopped: () => boolean = () => false): Promise<Response> {
   const many = c.urls.length > 1;
   const order = sfsTryOrder(c.urls);
   let last: unknown = new Error('no address');
@@ -142,7 +151,8 @@ async function withFailover(c: Conf, idempotent: boolean, canResend: () => boole
       return res;
     } catch (e) {
       last = e;
-      if (!many) throw e;
+      // The caller stopped it: not this address's fault, and no other address is tried.
+      if (!many || stopped()) throw e;
       downUntil.set(base, Date.now() + SFS_DOWN_MS);
       if (final || !canResend() || !(connectFailed(e) || idempotent)) throw e;
       console.warn(`[sharedfs-files] ${base} failed (${(e as Error)?.message ?? e}); trying the next file API address`);
@@ -214,6 +224,8 @@ type CallInit = {
    * socket's idle timeout (server.ts idleTimeout), which cancels this fetch.
    */
   streamAnswer?: boolean;
+  /** The caller's stop (CallOpts.signal). */
+  signal?: AbortSignal;
 };
 
 /** A timer that aborts `ctl` after `ms` without a touch(). stop() ends it. */
@@ -243,6 +255,9 @@ export async function call(method: string, vol: string, op: string, q: Record<st
       const ctl = new AbortController();
       const attempt = progressDeadline(ctl, init.timeoutMs ?? 60_000);
       cur.d = attempt;
+      const stop = () => ctl.abort();
+      if (init.signal?.aborted) stop();
+      init.signal?.addEventListener('abort', stop, { once: true });
       const body = stream ? stream.stream(attempt) : init.body as Uint8Array | undefined;
       return fetch(`${base}/v1/volumes/${encodeURIComponent(vol)}/${op}?${qs}`, {
         method, body,
@@ -256,11 +271,13 @@ export async function call(method: string, vol: string, op: string, q: Record<st
         ...(stream ? { keepalive: false } : {}),
         // a streamed request body
         ...(stream ? { duplex: 'half' } : {}),
-      } as RequestInit).catch((e) => { attempt.stop(); throw e; });
-    });
+      } as RequestInit).catch((e) => { attempt.stop(); throw e; })
+        .finally(() => init.signal?.removeEventListener('abort', stop));
+    }, () => init.signal?.aborted === true);
   } catch {
     cur.d?.stop();
     stream?.release();
+    if (init.signal?.aborted) throw new VolConflict(503, 'unavailable', 'the call was stopped by its caller');
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
   }
   // A JSON answer is read under the same timer, started again at its headers.
@@ -299,18 +316,18 @@ export const sfsFiles: SfsFiles = {
   read(vol, path, q = {}) { return call('GET', vol, 'read', { path, at: q.at, off: q.off, len: q.len }, { timeoutMs: 600_000, streamAnswer: true }); },
   put(vol, path, body, o = {}) {
     return json(call('PUT', vol, 'file', { path, if: o.if, mtime_ms: o.mtimeMs && o.mtimeMs > 0 ? Math.floor(o.mtimeMs) : undefined, mode: o.mode !== undefined ? o.mode.toString(8) : undefined, mkdirs: o.mkdirs }, {
-      body, timeoutMs: 600_000,
+      body, timeoutMs: 600_000, signal: o.signal,
       headers: { 'content-type': 'application/octet-stream', ...(o.size !== undefined ? { 'content-length': String(o.size) } : {}) },
     }));
   },
-  mkdir(vol, path, a = {}) {
-    return json(call('POST', vol, 'mkdir', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }));
+  mkdir(vol, path, a = {}, o = {}) {
+    return json(call('POST', vol, 'mkdir', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }, { signal: o.signal }));
   },
-  symlink(vol, path, target, mtimeMs) {
-    return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }));
+  symlink(vol, path, target, mtimeMs, o = {}) {
+    return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }, { signal: o.signal }));
   },
   move(vol, src, dst, overwrite) { return json(call('POST', vol, 'move', { src, dst, overwrite })); },
-  remove(vol, path, recursive) { return json(call('DELETE', vol, 'file', { path, recursive })); },
+  remove(vol, path, recursive, o = {}) { return json(call('DELETE', vol, 'file', { path, recursive }, { signal: o.signal })); },
 };
 
 /**

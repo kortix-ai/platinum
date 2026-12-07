@@ -50,12 +50,20 @@ const CONNECT_CODES = new Set([
 ]);
 
 /** A transport failure before the request left: nothing reached the server. */
-function failedToConnect(e: PlatinumConnectionError): boolean {
+export function failedToConnect(e: PlatinumConnectionError): boolean {
   for (let c: unknown = (e as { cause?: unknown }).cause, i = 0; c && i < 4; c = (c as { cause?: unknown }).cause, i++) {
     const code = (c as { code?: unknown }).code;
     if (typeof code === 'string' && CONNECT_CODES.has(code)) return true;
   }
   return false;
+}
+
+/** What the server said about sending the request again: its `Should-Retry`
+ *  header, else `retryable` in the body; undefined when it said neither. */
+export function toldToRetry(e: unknown): boolean | undefined {
+  if (!e || typeof e !== 'object') return undefined;
+  const told = hints.get(e)?.shouldRetry ?? field((e as PlatinumError).body, 'retryable');
+  return told === true || told === false ? told : undefined;
 }
 
 /** Whether a request that failed with e may be sent again. */
@@ -68,6 +76,11 @@ export function shouldRetry(e: unknown, method: string): boolean {
   }
   if (e instanceof PlatinumTimeoutError) return idempotent;
   if (e.status === 0) return false;
+  // The server says the command ran (exec_reply_cut, true) or may have run
+  // (exec_transport, null): sending it again may run it again, whatever else
+  // the answer carries. Only an absent field or false leaves the rules below.
+  const ran = field(e.body, 'command_ran');
+  if (ran === true || ran === null) return false;
   const told = hints.get(e)?.shouldRetry ?? field(e.body, 'retryable');
   if (told === true || told === false) return told;
   if (e.status === 429 || e.status === 503) return true;

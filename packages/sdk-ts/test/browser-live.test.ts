@@ -29,3 +29,20 @@ test('live links and the handoff: each call sends its method, path and only the 
   // An id that is not one path segment never reaches the wire.
   await expect(dn.browsers.revokeLiveUrl('brw_1', '../x')).rejects.toThrow();
 });
+
+test('a live link limited to origins sends allowed_origins and allow_subdomains, and reads its rules back', async () => {
+  const sent: unknown[] = [];
+  const fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sent.push(init?.body ? JSON.parse(String(init.body)) : undefined);
+    return new Response(JSON.stringify({ id: 'lvl_1', mode: 'drive', url: 'u', cdp_url: 'wss://x', expires_at: 'z',
+      allowed_origins: ['https://www.linkedin.com'], allow_subdomains: true, origin_rules: ['https://*.linkedin.com'] }), { status: 200 });
+  }) as typeof globalThis.fetch;
+  const dn = new Platinum({ token: 'tok', apiUrl: 'http://t', fetch });
+  const link = await dn.browsers.liveUrl('brw_1', { mode: 'drive', allowedOrigins: ['https://www.linkedin.com'], allowSubdomains: true });
+  await dn.browsers.liveUrl('brw_1', { mode: 'control', allowedOrigins: ['https://accounts.example.com'] });
+  expect(sent).toEqual([
+    { mode: 'drive', allowed_origins: ['https://www.linkedin.com'], allow_subdomains: true },
+    { mode: 'control', allowed_origins: ['https://accounts.example.com'] },
+  ]);
+  expect(link.origin_rules).toEqual(['https://*.linkedin.com']);
+});

@@ -3,11 +3,11 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX } from './poolSize';
-import { laneRouted, withStatementDeadline } from './lane';
+import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX } from './poolSize';
+import { laneRouted, setBackgroundLane, withStatementDeadline } from './lane';
 import { withAcquireDeadline } from './acquireDeadline';
 import { withReadOnlyRetry } from './readOnlyRetry';
-import { withBackgroundWatch } from './backgroundStatements';
+import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
 import { lostBackendOption } from './lostBackends';
 
@@ -156,7 +156,7 @@ const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
 // (browsers/liveRelay.ts pollDb)
 // without changing the configured capacity of other
 // control loops.
-const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + CATALOG_DB_MAX + USAGE_READ_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX + LIVE_POLL_DB_MAX;
+const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + CATALOG_DB_MAX + USAGE_READ_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX + LIVE_POLL_DB_MAX + BACKGROUND_DB_MAX;
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -348,6 +348,20 @@ export const sql = laneRouted(withReadOnlyRetry(withBackgroundWatch(withPrepared
   } as any,
 })), baseOpts.connect_timeout * 1000), dbPrepare))));
 export const db = drizzle(sql, { schema });
+
+// The default background lane (db/lane.ts): with db.background_pool on, what a
+// timer, sweeper or leader loop sends from outside any request goes to this
+// pool instead of the request pool. Created on the first switch-on, kept after
+// (a switch-off only stops routing to it). config.ts loadConfig calls this on
+// every refresh, so the flag takes effect within one refresh, no restart.
+let backgroundClient: object | null = null;
+export function syncBackgroundPool(on: boolean): void {
+  if (on && !backgroundClient) {
+    backgroundClient = makeClient(url, BACKGROUND_DB_MAX, `platinum-cp-bg-${process.pid}`).sql;
+    console.log(`[db] background lane ON: statements from outside any request go to platinum-cp-bg-${process.pid} (${BACKGROUND_DB_MAX})`);
+  }
+  setBackgroundLane(on ? backgroundClient : null, inRequestScope);
+}
 
 // POOL FLOOR. postgres.js opens connections lazily and closes them after
 // idle_timeout (30 s), so a quiet control plane meets every burst with cold

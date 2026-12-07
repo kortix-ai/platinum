@@ -10,7 +10,8 @@
 #
 # With PT_REGISTRY_MIRROR=1 an install also sets up the Docker Hub mirror for
 # the same VMs (install-registry-mirror.sh, 10.42.0.1:5000); a refresh
-# refreshes it wherever it is enabled.
+# refreshes it wherever it is enabled. With PT_APT_PROXY=1 an install also
+# sets up the apt proxy (install-apt-proxy.sh, 10.42.0.1:3142).
 #
 # Install needs, in the environment or already in /etc/platinum/runner-cache.env:
 #   PT_RUNNER_CACHE_JWKS_URL (+ _JWT_ISSUER, _JWT_AUDIENCE)  how a runtime token is verified
@@ -124,6 +125,15 @@ registry_mirror() {
   esac
 }
 
+# The apt proxy beside the cache (install-apt-proxy.sh): opt-in with
+# PT_APT_PROXY=1 at install. apt-cacher-ng is a distribution package, so a
+# refresh has nothing to roll.
+apt_proxy() {
+  [ "${PT_APT_PROXY:-0}" = 1 ] || return 0
+  log "PT_APT_PROXY=1: installing the apt proxy"
+  bash "$REPO_DIR/infra/scripts/install-apt-proxy.sh"
+}
+
 case "$MODE" in
   --firewall) firewall ;;
   --refresh)
@@ -137,6 +147,7 @@ case "$MODE" in
     "$SYSTEMCTL" enable platinum-runner-cache
     "$SYSTEMCTL" restart platinum-runner-cache
     log "installed; health: curl -s http://10.42.0.1:$PORT/healthz"
-    registry_mirror install ;;
+    registry_mirror install
+    apt_proxy ;;
   *) echo "usage: install-runner-cache.sh [--refresh|--firewall]" >&2; exit 2 ;;
 esac

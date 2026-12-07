@@ -1,0 +1,141 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "volume-upload-base-id",
+ "pr": 4027,
+ "commit": "870532c32592816c833a078e3b5a756081900632",
+ "claim": "An upload plan and commit that name base_id land only on that commit: of two uploads planned on one head, 1 lands and 1 answers 409 head_moved, where 2 landed (one merged) before.",
+ "metrics": [
+  {
+   "name": "uploads planned on one head with base_id whose commit lands",
+   "unit": "uploads",
+   "before": 2,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test src/vol/uploadBaseId.int.test.ts (Postgres 16, stand-in TLS gateway), test 'two plans from one head both name it'. before = the commit route of eb71ea92a244 without base_id (mutation M2, the route of 62873d66d): B's commit went to a merge and did not answer within 5000 ms; after = eb71ea92a244: A answers 200 fast, B answers 409 head_moved with upload_released, GET /commits shows A alone on top and no merge job"
+  },
+  {
+   "name": "plan answers that echo the base_id the request named",
+   "unit": "plans",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test src/vol/uploadBaseId.int.test.ts, test 'the plan answer echoes base_id'. before = files.ts, validate.ts and api/volumes.ts of 62873d66d: base_id undefined in the answer; after = eb71ea92a244: base_id equals the head the plan named"
+  },
+  {
+   "name": "plans on a stale base_id that reach the gateway",
+   "unit": "plans",
+   "before": 1,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test src/vol/uploadBaseId.int.test.ts, test 'a plan whose base_id is not the head'. before = mutation M1 (the plan route drops base_id): the plan answered 200 and the stand-in gateway counted a plan; after = eb71ea92a244: 409 head_moved and the gateway plan count is unchanged"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/vol/uploadBaseId.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/uploadBaseId.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH): 13 pass, 0 fail, 3 runs",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On 62873d66d6f4: 0 pass, 8 fail. On 9d51658fcf: 9 pass, 4 fail (pending merge 200; waiting call 404; bound commit 15000 ms; failed release 5000 ms). Mutations M1-M5 kill 1-8 each; D1a no release reason 3 fail, D1b pending merge ignored 1, D3 (B2) 1, D4 binding ignored 2, D5 DELETE rethrown 1"
+  },
+  {
+   "id": "apps/api/src/vol/uploadRemoves.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts: 14 pass, 0 fail, 3 runs",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/vol/uploads.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/uploads.int.test.ts: 4 pass, 0 fail, 3 runs",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/vol/commitAttribution.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/commitAttribution.int.test.ts: 17 pass, 0 fail, 3 runs",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/vol/commits.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/commits.int.test.ts: 26 pass, 0 fail, 3 runs",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/vol/validate.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/vol/validate.test.ts: 80 pass, 0 fail, 3 runs",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/sdk-ts/test/volumes.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/volumes.test.ts: 34 pass, 0 fail, 3 runs",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with src/volumes.ts of 62873d66d: 33 pass, 1 fail: the plan body had no base_id (Expected 'vc_1', Received undefined)"
+  },
+  {
+   "id": "packages/sdk-py/tests/test_volumes.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest -q tests/test_volumes.py: 36 passed, 3 runs",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with platinum/_volumes.py of 62873d66d: 1 failed, 35 passed: test_base_id_rides_on_the_plan_and_the_commit (TypeError: upload() got an unexpected keyword argument base_id)"
+  },
+  {
+   "id": "verify/giga/checks_volume_upload_base_id.py::volume.upload.base_id_lands_once",
+   "kind": "giga",
+   "command": "Run by Benchmaxxer / dynamic on the isolated load lane. Not run when this file was committed: no environment was called from the developer machine. The merge waits for that check to pass on this exact head. python3 -c 'import giga; giga.load_checks()' in verify/giga registers it",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "62873d66d6f4e8c79f5989d8e02886d0afe4afdb",
+   "result": "pass",
+   "detail": "OpenAPI codegen run 47286563310, SDK CI run 47286563405 and Quality run 47286563332 on 62873d66d6f4, the head of the removes branch this branch is cut from: all success. This head regenerates OpenAPI, sdk-ts and sdk-py locally with no drift; emit-openapi --check: up to date; tsc --noEmit of apps/api and sdk-ts: exit 0; migration index lint: clean; mypy of platinum/__init__.py and platinum/aio.py: no issues",
+   "source": "gh run list --repo kortix-ai/platinum --commit 62873d66d6f4e8c79f5989d8e02886d0afe4afdb --json databaseId,name,conclusion"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
+   "why": "not run when this file was committed; the Tests gate refuses the merge until it passes"
+  },
+  {
+   "what": "CI runs on this head",
+   "why": "this file ships in the same push as the change, so no run of this head existed when it was written"
+  },
+  {
+   "what": "an older gateway behind this control plane on a real host",
+   "why": "no handshake is needed: the gateway builds an upload's commit on the plan's own base (upload.go uploadCommit: base := st.base, the same on prod), and only the control plane records the parent, under submitCommit's requireHead check. The test's stand-in gateway knows nothing of base_id"
+  },
+  {
+   "what": "a commit call that reaches an older control plane replica during a rollout",
+   "why": "an older control plane ignores base_id on the commit and can answer merged; the client sees outcome merged and can refuse it (the plan echo already proved the plan was checked). Not testable in one process"
+  },
+  {
+   "what": "migration 0240 against the sibling volume branches",
+   "why": "the retention and purge branches (#3919, #4026) are stacked on this one and add 0241/0242 after it; a branch that merges first takes the next number, and the others renumber their migration and journal entry"
+  }
+ ],
+ "rollback": "git revert of this PR. Migration 0240 only adds the nullable column volume_commit_intents.base_check, which a reverted API ignores. A client that sends base_id to the reverted API gets no echo, and both SDKs cancel that plan (base_id_unsupported).",
+ "links": [
+  "docs/volumes.md",
+  "apps/api/src/vol/uploadBaseId.int.test.ts",
+  "verify/giga/checks_volume_upload_base_id.py"
+ ]
+}

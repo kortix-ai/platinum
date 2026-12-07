@@ -5,8 +5,8 @@
 // commit made; without one, nothing changes. A disk too full to build in
 // starts the job empty, and one still too full after pruning is reset (kept
 // only if that frees it).
-// A job that never used Docker, or whose copy can never be promoted (a fork's
-// pull request), skips all of that and commits nothing. Only a clean finish
+// A job that never used Docker, or whose copy can never be promoted (a pull
+// request, a job off the default branch), skips all of that and commits nothing. Only a clean finish
 // leaves /mnt/sticky/.clean-stop, the marker a promotion needs.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -40,7 +40,7 @@ function stickyVm(o: { mounted: boolean; commitFails?: boolean; usedPct?: number
   exe('bin/mountpoint', '[ -f "$2/.mounted" ]');
   // Up until TERM; gives up on its own once the root is gone.
   exe('bin/dockerd', [
-    `printf "%s\\n" "$@" > ${R}/dockerd.args; echo $$ > ${R}/dockerd.pid; touch ${R}/dockerd.up`,
+    `printf "%s\\n" "$@" > ${R}/dockerd.args; echo $$ > ${R}/dockerd.pid; touch ${R}/dockerd.up; echo 'msg="API listen on /var/run/docker.sock"'`,
     `trap 'rm -f ${R}/dockerd.up; touch ${R}/dockerd.stopped; exit 0' TERM`,
     `while [ -d ${R} ]; do sleep 0.1; done`,
   ].join('\n'));
@@ -354,9 +354,45 @@ describe('run-job.sh: a job whose copy can never be promoted', () => {
     expect(read(root, 'hook.out')).toBe('');
   }, 20_000);
 
-  test('a pull request from a branch of the repository itself commits as before (names compare without case)', async () => {
+  test('a pull request from a branch of the repository itself is not a fork (names compare without case), and still never kept: not committed', async () => {
     const root = stickyVm({ mounted: true });
-    runner(root, { env: { GITHUB_EVENT_NAME: 'pull_request', GITHUB_REPOSITORY: 'acme/app', GITHUB_HEAD_REF: 'patch-1' }, event: PR('Acme/App') });
+    runner(root, { env: { GITHUB_EVENT_NAME: 'pull_request', GITHUB_REPOSITORY: 'acme/app', GITHUB_REF: 'refs/pull/7/merge', GITHUB_HEAD_REF: 'patch-1' }, event: PR('Acme/App') });
+    const r = await runJob(root, '');
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain('from a fork');
+    expect(r.stderr).toContain('sticky disk not committed: a job of event pull_request, which never writes the disk');
+    expect(read(root, 'docker.log')).not.toContain('prune');
+    expect(existsSync(join(root, 'dockerd.stopped'))).toBe(false);
+    expect(read(root, 'pt-vol.args')).toBe('');
+    expect(JSON.parse(read(root, 'mnt/sticky/.ci/sticky.json'))).toMatchObject({ clean: false, skipped: 'policy' });
+  }, 20_000);
+
+  // What the sweep promotes (sticky.ts refusal): a trusted event on the default branch.
+  const branchEvent = { repository: { full_name: 'acme/app', default_branch: 'main' } };
+  test('a push to the default branch, or a schedule on it, is committed', async () => {
+    for (const ev of ['push', 'schedule']) {
+      const root = stickyVm({ mounted: true });
+      runner(root, { env: { GITHUB_EVENT_NAME: ev, GITHUB_REPOSITORY: 'acme/app', GITHUB_REF: 'refs/heads/main' }, event: branchEvent });
+      const r = await runJob(root, '');
+      expect(r.stderr).not.toContain('not committed');
+      expect(r.stderr).toContain('sticky disk committed');
+    }
+  }, 40_000);
+
+  test('a push to another branch, or a tag, is not committed', async () => {
+    for (const [ref, name] of [['refs/heads/feature/x', 'feature/x'], ['refs/tags/v1.2.3', 'refs/tags/v1.2.3']] as const) {
+      const root = stickyVm({ mounted: true });
+      runner(root, { env: { GITHUB_EVENT_NAME: 'push', GITHUB_REPOSITORY: 'acme/app', GITHUB_REF: ref }, event: branchEvent });
+      const r = await runJob(root, '');
+      expect(r.code).toBe(0);
+      expect(r.stderr).toContain(`sticky disk not committed: a job on ${name}, not the default branch main`);
+      expect(read(root, 'pt-vol.args')).toBe('');
+    }
+  }, 40_000);
+
+  test('a default branch the payload does not name: committed (unknown is never a skip)', async () => {
+    const root = stickyVm({ mounted: true });
+    runner(root, { env: { GITHUB_EVENT_NAME: 'push', GITHUB_REPOSITORY: 'acme/app', GITHUB_REF: 'refs/heads/feature/x' }, event: {} });
     const r = await runJob(root, '');
     expect(r.stderr).not.toContain('not committed');
     expect(r.stderr).toContain('sticky disk committed');
@@ -381,8 +417,8 @@ describe('run-job.sh: a job whose copy can never be promoted', () => {
     const root = stickyVm({ mounted: true });
     runner(root, { env: prEnv, event: PRids('acme/old-name', 1001, 1001) });
     const r = await runJob(root, '');
-    expect(r.stderr).not.toContain('not committed');
-    expect(r.stderr).toContain('sticky disk committed');
+    expect(r.stderr).not.toContain('from a fork');
+    expect(r.stderr).toContain('sticky disk not committed: a job of event pull_request');
   }, 20_000);
 
   test('the repository id from GITHUB_REPOSITORY_ID when the payload has none', async () => {
@@ -509,7 +545,7 @@ describe('run-job.sh: the runner does not wait for dockerd', () => {
     exe('bin/dockerd', [
       `printf "%s\\n" "$@" > ${R}/dockerd.args; echo $$ > ${R}/dockerd.pid`,
       `trap 'rm -f ${R}/dockerd.up; touch ${R}/dockerd.stopped; exit 0' TERM`,
-      `sleep ${upAfter}; date +%s%N > ${R}/dockerd.upat; touch ${R}/dockerd.up`,
+      `sleep ${upAfter}; date +%s%N > ${R}/dockerd.upat; touch ${R}/dockerd.up; echo 'msg="API listen on /var/run/docker.sock"'`,
       `while [ -d ${R} ]; do sleep 0.1; done`,
     ].join('\n'));
   }

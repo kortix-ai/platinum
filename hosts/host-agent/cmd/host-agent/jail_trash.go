@@ -14,6 +14,7 @@ package main
 // readers iterate every directory in vms/ without an sbx_ filter. One background
 // worker deletes tombstones sequentially; the trash directory itself is the queue,
 // so a crash mid-delete is finished by the boot sweep.
+// Serialized template eviction uses this same queue with tpl_ random tombstones.
 
 import (
 	"context"
@@ -32,9 +33,10 @@ import (
 const jailTrashDirName = "vms-trash"
 
 var (
-	jailTrashKick      = make(chan struct{}, 1)
-	jailTrashMountInfo = "/proc/self/mountinfo" // test-injectable
-	jailTombstoneRe    = regexp.MustCompile(`^sbx_[A-Z0-9]+\.[0-9]+$`)
+	jailTrashKick       = make(chan struct{}, 1)
+	jailTrashMountInfo  = "/proc/self/mountinfo" // test-injectable
+	templateTombstoneRe = regexp.MustCompile(`^tpl_[A-Z2-7]{26}$`)
+	jailTombstoneRe     = regexp.MustCompile(`^sbx_[A-Z0-9]+\.[0-9]+$`)
 )
 
 // trashJailDir moves dataRoot/vms/<sid> into dataRoot/vms-trash and wakes the
@@ -179,7 +181,7 @@ func sweepJailTrash() (deleted int) {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !jailTombstoneRe.MatchString(name) {
+		if !jailTombstoneRe.MatchString(name) && !templateTombstoneRe.MatchString(name) {
 			log.Printf("[jail-trash] leaving unexpected entry %s", name)
 			continue
 		}

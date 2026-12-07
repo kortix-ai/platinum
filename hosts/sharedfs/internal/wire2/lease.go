@@ -56,6 +56,10 @@ type ReqL struct {
 	AtTime int64 `json:"att,omitempty"`
 	// OReaddir: also return each entry's Inode (RespL.Inodes, parallel to Dirents).
 	Plus bool `json:"plus,omitempty"`
+	// PlusRaw (OReaddir with Plus): the sender takes the entries' inline
+	// file bytes in the frame payload (RespL.InlineLens) instead of inside
+	// the JSON. A metad that predates it sends them in the JSON as before.
+	PlusRaw bool `json:"plr,omitempty"`
 	// OLand (land.go)
 	LandMode   string `json:"lm,omitempty"`
 	OnConflict string `json:"oc,omitempty"`
@@ -68,10 +72,23 @@ type ReqL struct {
 	LockWait   bool   `json:"lkw,omitempty"`
 	LockWaitMs int64  `json:"lkms,omitempty"` // blocking wait cap (default 30 s)
 	LockTest   bool   `json:"lkx,omitempty"`  // F_GETLK: report a conflicting lock, take nothing
+	// LockDeleg (with LockTest, Lease, Gen): may this client serve the
+	// file's locks itself under its lease Lease (generation Gen)? Yes when
+	// that lease is the sender's, live, and covers the file, and no lock
+	// entry of anyone is live on it (else EBUSY). A yes marks the file:
+	// a metad that says LockDeleg in its hello recalls the lease before
+	// any other client's lock or lock test on a marked file (client2
+	// dlocks.go).
+	LockDeleg bool `json:"lkd,omitempty"`
 	// LockReport (ORenew): report the lock lease the renew extended
 	// (RespL.LockRep, LockGen, LockNone, LockTTL). A metad that predates
 	// it ignores the field and answers without them.
 	LockReport bool `json:"lkrep,omitempty"`
+	// Needs (OBatch, to a metad whose hello said ChunkWait): chunks whose
+	// PUTs this client may still have in flight. metad commits the batch
+	// only once each is stored as durably as its PUT's answer says (it
+	// waits for those PUTs), so the batch need not wait for them first.
+	Needs []string `json:"nd,omitempty"`
 }
 
 // Create semantics (additive):
@@ -107,6 +124,12 @@ type RespL struct {
 	Retained    *RetainResult `json:"retd,omitempty"`  // ORetain
 	Versions    []Version     `json:"vers,omitempty"`  // OVersions
 	Inodes      []Inode       `json:"ins,omitempty"`   // OReaddir with Plus
+	// InlineLens (OReaddir with Plus and PlusRaw; parallel to Inodes): the
+	// length of each inode's Inline bytes, which travel concatenated in
+	// order in Data (the frame payload) and are absent from the JSON.
+	// Absent: every Inline is in the JSON. Base64 inside JSON cost more
+	// than the store read: ~45 ms per 1000-entry page of 8 KiB files.
+	InlineLens []int `json:"inl,omitempty"`
 	// HasXattrs (OReaddir with Plus, parallel to Dirents): whether the
 	// entry's inode has xattrs at this read; false = none, so the client
 	// answers listxattr without a getxattrs call. Absent from an older metad.

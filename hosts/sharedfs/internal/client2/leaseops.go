@@ -393,7 +393,7 @@ func (c *Client) leasedSetattr(req wire2.Req) (*wire2.Inode, bool, syscall.Errno
 
 // uploadAsync PUTs the chunks metad lacks from an in-memory snapshot; the
 // returned channel yields the result once.
-func (c *Client) uploadAsync(snap map[string][]byte) chan error {
+func (c *Client) uploadAsync(snap map[string][]byte, deltas map[string]chunkDelta) chan error {
 	ch := make(chan error, 1)
 	go func() {
 		if c.testNoUpload.Load() {
@@ -404,7 +404,8 @@ func (c *Client) uploadAsync(snap map[string][]byte) chan error {
 		// retried until it succeeds: the batch carrying the publish waits
 		// for it, and the bytes exist nowhere else
 		for try := 0; ; try++ {
-			err := c.uploadSnap(snap)
+			err := c.uploadSnap(snap, deltas)
+			deltas = nil // a retry sends whole chunks
 			if err == nil {
 				ch <- nil
 				return
@@ -421,7 +422,7 @@ func (c *Client) uploadAsync(snap map[string][]byte) chan error {
 	return ch
 }
 
-func (c *Client) uploadSnap(snap map[string][]byte) error {
+func (c *Client) uploadSnap(snap map[string][]byte, deltas map[string]chunkDelta) error {
 	{
 		ctx, cancel := context.WithTimeout(context.Background(), putMax(c))
 		defer cancel()
@@ -429,7 +430,17 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 		for s := range snap {
 			list = append(list, s)
 		}
-		miss, err := c.st.missing(ctx, list)
+		// One chunk (an fsync of a small write): PUT it without asking
+		// first. A chunk just written is almost never stored already, and
+		// a PUT of one that is costs its bytes, not correctness (metad
+		// claims the stored copy as /chunks/missing would); the question
+		// is a round trip on every fsync.
+		miss, err := list, error(nil)
+		if len(list) > 1 {
+			tm := track("c:up_missing")
+			miss, err = c.st.missing(ctx, list)
+			tm.done()
+		}
 		pctx, stop := c.progressCtx()
 		defer stop()
 		if err == nil {
@@ -442,7 +453,12 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 				go func(s string) {
 					defer func() { <-sem; wg.Done() }()
 					cctx, cancel := context.WithTimeout(pctx, putMax(c))
-					e := c.st.putChunk(cctx, s, snap[s])
+					tp := track("c:up_put")
+					var e error
+					if !c.putDeltaOr(cctx, s, deltas, snap[s]) {
+						e = c.st.putChunk(cctx, s, snap[s])
+					}
+					tp.done()
 					cancel()
 					if e != nil {
 						emu.Lock()
@@ -457,11 +473,29 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 	}
 }
 
+// putDeltaOr PUTs chunk sha (raw) as its delta when deltas has one;
+// false: not stored that way, the caller PUTs the whole chunk.
+func (c *Client) putDeltaOr(ctx context.Context, sha string, deltas map[string]chunkDelta, raw []byte) bool {
+	d, ok := deltas[sha]
+	if !ok || c.noDelta.Load() {
+		return false
+	}
+	sent, old := c.st.putDelta(ctx, sha, d, raw)
+	if sent {
+		c.stats.deltaPuts.Add(1)
+	} else if old {
+		c.noDelta.Store(true) // the metad predates deltas: whole chunks from now on
+	}
+	return sent
+}
+
 // leasedPublish queues a data publish and returns the predicted inode. With
 // upload != nil the chunks are still uploading and the batch carrying the
-// publish waits for the upload first. A file with several names is never
-// published under a lease (multiLinked): not handled.
-func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, bool, syscall.Errno) {
+// publish waits for the upload first, or (needs: every chunk the upload
+// PUTs, to a metad that waits for them) names them in its Needs and goes
+// at once. A file with several names is never published under a lease
+// (multiLinked): not handled.
+func (c *Client) leasedPublish(req wire2.Req, upload chan error, needs []string) (*wire2.Inode, bool, syscall.Errno) {
 	p := c.parentOf(req.Ino)
 	if p == 0 {
 		return nil, false, 0
@@ -490,6 +524,9 @@ func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, 
 		}
 		if upload != nil {
 			l.waitUp[len(l.ops)-1+l.base] = upload
+			if needs != nil {
+				l.waitNeeds[len(l.ops)-1+l.base] = needs
+			}
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -499,7 +536,14 @@ func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, 
 			c.putInodeL(req.Ino, in)
 		}
 		in.Ver++
-		in.Size, in.Mtime, in.Ctime = req.Size, req.Mtime, nowNs()
+		in.Size, in.Mtime = req.Size, req.Mtime
+		// the write's time (localAttr showed it while the file was dirty),
+		// as metad keeps it (writeTime): the publish changes no attribute
+		if req.Mtime > in.Ctime {
+			in.Ctime = req.Mtime
+		} else if req.Mtime == 0 {
+			in.Ctime = nowNs()
+		}
 		in.NChunks = len(req.Chunks)
 		if req.BaseRoot != "" {
 			in.NChunks = nchunks(req.Size, cs)

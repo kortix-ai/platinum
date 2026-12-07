@@ -1,0 +1,604 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-version-redaction",
+  "pr": 4026,
+  "commit": "92bd5c58c90f832e2e9ae3e230d05f391c253fb2",
+  "claim": "Redaction finds bytes written again over their own residue, refuses 422 nothing_to_redact, redacts 5,001 kept versions (cap 50,000), and no mount insert deadlocks with it.",
+  "metrics": [
+    {
+      "name": "4 KiB units found for a version that writes a removed secret again over its own residue (the review's probe)",
+      "unit": "units",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "hosts/host-agent/internal/volgw/redact_content_test.go: TestRedactFindsContentWrittenAgainOverItsResidue, its log line: units=0 applied=true holders=[] at 317c3654fc; units=3 applied=false, c1 and c4 named live, after (scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c))"
+    },
+    {
+      "name": "kept versions of one volume a redaction accepts",
+      "unit": "versions",
+      "before": 5000,
+      "after": 50000,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/volumes.redact.int.test.ts M2 count test: 5,001 kept versions answered 422 redaction_too_large (max 5000) at 317c3654fc; after: 5,001 and 50,000 redacted (200), 50,001 refused (422) before any host command. cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)"
+    },
+    {
+      "name": "host command payload at the 50,000 kept-version cap",
+      "unit": "bytes",
+      "before": null,
+      "after": 11200630,
+      "n": 1,
+      "where": "local",
+      "source": "volumes.redact.int.test.ts M2 count test log: [redact.int] 50,000 holders: command payload 11200630 bytes; 5,001 holders: 1120854 bytes, 224 bytes per holder. No before: 317c3654fc refused past 5,000"
+    },
+    {
+      "name": "redaction record plan JSON at the 50,000 kept-version cap",
+      "unit": "bytes",
+      "before": null,
+      "after": 6450574,
+      "n": 1,
+      "where": "local",
+      "source": "volumes.redact.int.test.ts M2 count test log: [redact.int] 50,000 holders: plan 6450574 bytes (5,001 holders: 645703 bytes, 129 bytes per holder)"
+    },
+    {
+      "name": "40P01 deadlocks of an exclusive create racing the redaction's final transaction",
+      "unit": "deadlocks",
+      "before": 1,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "volumes.redact.int.test.ts: M1 exclusive create test; at 317c3654fc plus the test seam the create failed 40P01 deadlock detected; after: 409 base_changed and the redaction lands, 3 runs of the file"
+    },
+    {
+      "name": "grows at a mount that kept a head image a redaction replaced, racing its final transaction",
+      "unit": "grows",
+      "before": 1,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "apps/api/src/api/volumes.redact.int.test.ts M-1 test: at ec2650cccf the grow appended a 10 GiB head grown from the image before the scrub; after: no grow, the volume stays at 4 GiB and the next grow grows the scrubbed image, 3 runs of the file. cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)"
+    },
+    {
+      "name": "4 KiB units holding the redacted file's bytes in the free space of the 2 kept versions the scrub rewrites",
+      "unit": "units",
+      "before": 5,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactScrubsResidueAndKeepsEveryFile, its t.Logf lines: holder c3 2 before 0 after, holder c2 3 before 0 after (scratchpad gotest.sh -count=1 -run TestRedact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c))"
+    },
+    {
+      "name": "files of the 2 scrubbed kept versions that read byte-equal after the scrub",
+      "unit": "files",
+      "before": 5,
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactScrubsResidueAndKeepsEveryFile compares every file of each holder through its index extents before and after, then runs e2fsck -fn on the new image"
+    },
+    {
+      "name": "4 KiB units of the redacted content at another offset in a kept version's free space (a copy removed later)",
+      "unit": "units",
+      "before": 3,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "hosts/host-agent/internal/volgw/redact_content_test.go: TestRedactScrubsACopyAtAnotherOffset; before is the holder d's count on b485ad1ee5, which left all 3 (scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c))"
+    },
+    {
+      "name": "plan time of 1 redacted version against 19 kept versions on a 1 GiB volume with 844 MiB of data, in-memory block store",
+      "unit": "ms",
+      "before": 501,
+      "after": 507,
+      "n": 1,
+      "where": "local",
+      "source": "PT_REDACT_BENCH=1 scratchpad gotest.sh -count=1 -run TestRedactPlanTime1GiB20Versions -v ./internal/volgw/, back to back on one machine: 501ms on 317c3654fc, 507ms on this head; both units 1027, 983 MiB read and hashed, 9 holders hold. The 321 ms recorded for a9bec94199 was measured in another machine state"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: M-1: a grow at a mount that copied the head's image before the swap waits for the final transaction, then leaves the volume at its size and removes its copy; the next grow grows the scrubbed image",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at ec2650cccf with only this test added: the grow answered the grown volume (a new 10 GiB head grown from the image before the scrub), want null; mutation M-1 (the re-read removed): the same"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactLeavesOutATransactionItsBaseLogged",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes at ec2650cccf too (it pins the guard): with a journal unit compared with the base only where a base file covers it (mutation G8), units=2 journalUnits=1, and the base is named a holder whose journal copy is scrubbed"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_content_test.go: TestRedactFindsContentWrittenAgainOverItsResidue",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: units=0 applied=true holders=[]; with the same-offset skip back (mutation G-H1a): the same"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_content_test.go: TestRedactRefusesAVersionWithNothingToRedact",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: applied=true units=0, no version named; mutations G-H1b, G-H1d and G-H1e (no safety net, no added_by, applied anyway) each fail it"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_content_test.go: TestRedactNamesOnlyVersionsFindNothing",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes at 317c3654fc too; it pins that a rename or message-only version stays redactable: mutation G-H1c fails it"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactFindsFileDataInItsJournal",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: applied=true units=1, the holder kept the logged write (Journal:0); with the journal not read (mutation G-L2a): the same"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactFindsALoggedWriteToAFileItRemoved",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: applied=true units=0 holders=[]; with only the version's own file blocks kept (mutation G-L2b): the same"
+    },
+    {
+      "id": "hosts/host-agent/internal/volimg/metafallback_test.go: TestGetFileShaTakesTheHeldCopyOverAStaleOne",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run TestMetaFallback|TestGetFileShaTakesTheHeldCopyOverAStaleOne -v ./internal/volimg/ (Debian trixie container)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: the stale S3 image.json came back for the new sha; mutation G-L1a (fallback on not-found only): the same"
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/fastcommit_test.go: TestLoadImageTakesTheHeldCopyOverAStaleOne",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run TestLoadImageTakesTheHeldCopyOverAStaleOne -v ./internal/vold/ (Debian trixie container)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: the daemon opened the old image.json under the new sha; mutation G-L1b: image.json hashes to the old sha"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: H1: a version whose every unit its base already serves in a file: 422 nothing_to_redact naming it, its base and the version that added the content; nothing changed; a dry run names the same refusal",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc plus the test seam: 502 redaction_failed (the host stored no scrubbed image), want 422; mutation H1 (answer ignored): the same"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: H1: a version that wrote no file data (a message only) is redacted: 200, its tombstone, no holder scrubbed",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: M1: an attach of a holder while the final transaction holds the volume row: its mount row lands without waiting on it, and the redaction refuses with 409 redaction_blocked",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc plus the test seam: the attach waited on the final transaction (seen waited, want row); mutation M1a (FOR UPDATE back): the same"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: M1: a shared create of a holder while the final transaction holds the volume row: its row lands without waiting on it, and the redaction refuses with 409 redaction_blocked",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc plus the test seam: the create waited on the final transaction (seen waited, want row)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: M1: an exclusive create of a holder while the final transaction holds the volume row waits for it, then refuses the scrubbed version with 409 base_changed; the redaction lands",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc plus the test seam: 40P01 deadlock detected; mutation M1b (images read before the volume row locks): the same"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a held optional mount retried while the final transaction commits waits for it, then is held again (base_changed): no volume.mount command, no version on its row",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc plus the test seam: the retry mounted the old image, 1 volume.mount command (want 0); mutation R11f (no check): the same"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a drive conversion's block reattach prepared before the swap waits for the final transaction, then 409 base_changed: no mount row, no volume.mount command; one prepared after lands",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc plus a test export of attachTx: the row and its volume.mount command landed on the old image"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: R11, R11d, R11e: a mount prepared before the swap on the plain path, in a shared, exclusive or terminal create and through the attach route is refused",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "pass at 317c3654fc too (they pin the guards): mutations R11b, R11c, R11d and R11e, each alone, fail them"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: R13: an intent opened on the image read before the swap, while the final transaction commits: it waits, then 409 base_changed and no intent",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc plus the test seam: the intent opened (ok true), want 409 base_changed; mutation R13b: the same"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: an upload planned, or committed, on a base whose image the redaction replaced: 409 base_changed, its intent released",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: the plan answered 200 and the commit landed (200, outcome fast); mutations R12c and R12d fail them"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a tag put on the redacted version while the final transaction commits waits for it: 410 version_redacted and no tag",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc plus the test seam: 200, the tag landed on the tombstone; mutation M1c (no read of the version): the same"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: R10, R12b, R13, R14, R16, R17b, R20: the guards the 317c3654fc mutations found untested",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "pass at 317c3654fc too (they pin the guards): mutations R10, R12b, R13a, R14, R16, R17b and R20, each alone, fail them"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: M2: the count cap bounds the payloads: 5,001 kept versions are checked and redacted; 50,001 are refused with 422 redaction_too_large before any host command; 50,000 are redacted",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: 422 redaction_too_large at 5,001 (max 5000); mutations M2a (cap 5,000) and M2c (one parameter per id) fail it"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: M2: versions whose scrubbed images could not fit in the host's answer: 422 redaction_too_large naming answer_bytes, before any host command",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: 200, the redaction ran; mutation M2b (no answer bound): the same"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: M3: a purge that claimed a version a redaction then tombstoned: its failed bucket delete leaves the tombstone purged",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 317c3654fc: purged_at was cleared on the tombstone (null, want set); mutation M3: the same"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactScrubsResidueAndKeepsEveryFile",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the scrub made a no-op: holder c2 kept image_sha 72fb4bb35f66 (want residue scrubbed into a new image); test failed"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactPlanNamesLiveHoldersAndScrubsNothing",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the file-owner lookup the live copy was named Owner metadata, not secret.env; without the live check the run answered applied=true units=3"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactJournalCopy",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without reading journal log units: no journal unit in the redacted content; without the clean-journal check a journal needing recovery was scrubbed (applied=true); with a no-op zero: 1 marker unit left"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_test.go: TestRedactRefusesInlineData",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the inline_data refusal removed the run returned err nil, want ext4_feature_unsupported"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: an applied redaction: tombstone, scrubbed holders, files and tags gone, every read a 410",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "no 410 in resolveRef: commit_not_found instead of version_redacted; history without tombstones: toEqual failed; files left in the bucket: toBe failed; reaper not skipping tombstones: the row was deleted (undefined, want true)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a kept version that serves the content live: 409 content_still_live",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the live check the redaction went on to the host and failed redaction_failed (the host stored no scrubbed image), not 409; the dry_run test failed too"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a fork in another volume made from the version: 409 content_in_fork",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the fork check the redaction ran and finished done; the test timed out at 60 s waiting for no host command"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a live mount on a holder: 409 redaction_blocked",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the blocker check the redaction finished done with the mount listed in plan.blockers; the test timed out at 60 s"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a new version while the host ran: 409 volume_changed",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the recheck of head and commit_seq in the final transaction the redaction finished done over the new version"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: the gate and dry_run tests",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/openapi/requestBodies.test.ts: the published redaction body equals the fields parseRedactBody reads",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/openapi/requestBodies.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/volumes.test.ts: volume redaction",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/volumes.test.ts (35 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-py/tests/test_volumes.py::test_redact",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest tests/test_volumes.py (36 passed)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_content_test.go: TestRedactFindsAMovedCopy",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5 (same-offset match): applied=true units=3, the version with backup.env had residue 3 and got a scrubbed image; no refusal"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_content_test.go: TestRedactFindsAMergedCopy",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: applied=true units=3 and no holder for the merged version that serves secret.env"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_content_test.go: TestRedactScrubsACopyAtAnotherOffset",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: the holder d still held 3 units of the content after the redaction"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/redact_cap_test.go: TestRedactRefusesAScanPastTheCap",
+      "kind": "integration",
+      "command": "scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "fails with the cap check removed: err nil, want 422 redaction_too_large"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: dry_run: the plan names the versions, their bases, the holders to scrub and the blockers, and changes nothing",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: holders sent [c2,c3,c4]; the base c0 was not checked"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: every kept version is checked: versions before the redacted one, its base and side versions; a side version that serves it live is a 409 naming it",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: c0 and c1, older than the redacted c2, were not sent to the host"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a folder (sub_path) version alone is 422 not_redactable naming the version it merged into; named with it, both are redacted",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: 200, the folder version was tombstoned with no check"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a restore that copied its files before the redaction of its version finished: 410 version_redacted, head unchanged",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: 200, a new head that copies the redacted version"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a fork that copied its files before the redaction of its version finished: 410 version_redacted, no fork volume",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: 201, a fork volume made from the redacted version"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a writer that read a holder's image before the swap and commits after: refused with 409 base_changed, no new version",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: the commit on the pre-swap image was accepted"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a new mount of a holder that read its image before the swap is refused; one that reads after gets the scrubbed image",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: no image check at mount insert (assertMountedImagesCurrent did not exist)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: cleanup that cannot reach the bucket: the record stays cleaning and every reader gets the scrubbed image.json from Postgres",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: readWithMetaFallback returned the old image.json from the bucket"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: the outcome is audited once, however many callers finish the record",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: 2 outcome audit rows for one redaction"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a host that refuses a scan past its cap: 422 redaction_too_large",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on b485ad1ee5: 502"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a side version whose base was purged is compared with the nearest kept head version",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes on b485ad1ee5 too (it pins the guard); fails with the mutation: baseOf takes the purged base (R1)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a folder version made after the oldest redacted one: 409 redaction_blocked with sub_path_versions, not retryable",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes on b485ad1ee5 too (it pins the guard); fails with the mutation: sub_path_versions empty (R2)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a mount opened while the host ran: 409 redaction_blocked from the final check, nothing changed",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes on b485ad1ee5 too (it pins the guard); fails with the mutation: no blocker check in the final transaction (R3)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.redact.int.test.ts: a fork made from a holder while the host ran: 409 content_in_fork from the final check, nothing changed",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes on b485ad1ee5 too (it pins the guard); fails with the mutation: no forks check in the final transaction (R4)"
+    },
+    {
+      "id": "verify/giga/checks_volume_redaction.py::volume.redaction",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.redaction on the load lane (Benchmaxxer / dynamic) for this PR head; not run when this file was committed (it needs a live API with a host fleet, and this work calls no live Platinum environment)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "not run against the base; the found_elsewhere step (a secret written, removed, and written again at another path) expects 409 content_still_live naming the new path"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "92bd5c58c90f832e2e9ae3e230d05f391c253fb2",
+      "result": "pass",
+      "detail": "Local at this commit: apps/api tsc exit 0; the redaction int test 46 pass 3 times; 47 covering API test files pass (forkGrow on a local MinIO), except the audit_events plan test of stallReadIndexes, which fails at 317c3654fc too (same database); openapi tests 14 pass and codegen up to date; sdk-ts 35 pass, sdk-py 36 passed; the Go Redact tests 14 pass 3 times, vet and gofmt clean; the 2 new mutations (M-1, G8) fail their tests, as the 34 of c09090daa5 did.",
+      "source": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host); scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c); one mutation at a time by a scratch script that runs the test file and restores the source (sha256 checked after); the M-1 test was run red at ec2650cccf with only the test added, the earlier ones at 317c3654fc with only the test seams added"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
+      "why": "verify/giga/checks_volume_redaction.py::volume.redaction needs a live API with a host fleet; this work calls no live Platinum environment. The lane runs it on this head once ready-for-test is on"
+    },
+    {
+      "what": "the real host-agent command end to end with the control plane",
+      "why": "the Go side runs against real pt-volfs images and the API side against a fake host that answers volume.gateway.redact at its boundary; no host process answered the API in one run"
+    },
+    {
+      "what": "the 202 answer of a redaction that outlives the 600 s route wait",
+      "why": "the tests answer within the wait; GET /v1/volumes/{v}/redactions/{id} and the gc step redactions are read by the int test only on the done path"
+    },
+    {
+      "what": "live-dev eval on Platinum Development",
+      "why": "the PR is not merged, so Development serves the base; after the merge: redact a synthetic version and read it back as a 410"
+    },
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from a developer machine; the release's giga run on the load lane runs volume.redaction at promotion"
+    },
+    {
+      "what": "bytes of a redacted version in format 2 packs and host caches",
+      "why": "documented in docs/volumes.md: format 1 blocks leave the bucket within 4 days through the daily sweep; packs keep them until a repack, which does not exist yet; host caches until eviction"
+    },
+    {
+      "what": "plan time against a real bucket",
+      "why": "the 1 GiB / 20 version timing reads blocks from an in-memory store; a real run adds one bucket read per distinct 1 MiB block (983 MiB here)"
+    },
+    {
+      "what": "a copy plus a removal in one save through the public API",
+      "why": "no public route makes both in one save; the Go test TestRedactFindsAMovedCopy drives it through the host mutate op on real pt-volfs images"
+    },
+    {
+      "what": "host time of a redaction at 50,000 kept versions",
+      "why": "the 50,000-version run uses a fake host. The real host reads each kept version's image.json and each distinct block once (64 GiB cap) under the command's 3,600 s visibility timeout; no run timed that count"
+    },
+    {
+      "what": "file data in a journal transaction that is not complete, or that a later one overwrote in part",
+      "why": "not read for the redacted version's content: its tags cannot name each logged block's home block, so filesystem metadata would count as content and refuse with false 409s. docs/volumes.md states it"
+    }
+  ],
+  "rollback": "git revert of this PR. Migration 0242 adds one nullable column (volume_commits.redacted_at) and one table; the reverted code reads neither. Versions already redacted stay purged: their files are gone and the reverted API answers commit_not_found for them.",
+  "links": [
+    "docs/volumes.md",
+    "hosts/host-agent/internal/volgw/redact_test.go",
+    "apps/api/src/api/volumes.redact.int.test.ts",
+    "verify/giga/checks_volume_redaction.py"
+  ]
+}

@@ -33,11 +33,18 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
     const p = pending.replace(/…$/, '');
     if (p === 'pausing' || p === 'resuming' || p === 'deleting') return p;
   }
-  if (!b || !b.status) return 'loading';
+  // Not read yet: the view connects while the browser is read (BrowserView.tsx), and a live link that
+  // shows a page is a running browser's.
+  if (!b || !b.status) return live.state === 'live' ? 'live' : live.state === 'empty' ? 'empty' : 'loading';
+  // A socket that shows the page outranks a read that says the browser is not up yet or did not answer
+  // (liveWanted): one slow probe of Chromium in the guest reads `unresponsive` (Dev, 12-05).
+  // A status this view does not know is never shown as live.
+  if ((b.status === 'unresponsive' || b.status === 'starting' || b.status === 'resuming') && (live.state === 'live' || live.state === 'empty')) return live.state;
   switch (b.status) {
     case 'starting': case 'resuming': case 'pausing': case 'unresponsive': case 'paused': case 'failed':
       return b.status;
-    case 'deleted': return 'gone';
+    // `deleting`: an instant release, deleted with its sandbox still going: gone, to this view.
+    case 'deleted': case 'deleting': return 'gone';
     case 'running':
       if (live.state === 'live') return 'live';
       if (live.state === 'empty') return 'empty';
@@ -47,6 +54,28 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
       return 'starting';
   }
 }
+
+/**
+ * What the live view does with its socket for a browser read with this status (use-live.ts `active`):
+ *   true    connect: running
+ *   false   close it: Chromium is gone (paused, deleted, failed, stopped) or going (pausing, deleting)
+ *   'keep'  neither: not read yet, or any other read (unresponsive, starting, resuming, one this view does not know) opens no
+ *           socket and closes none. A read is one look: a single slow probe of Chromium inside the guest reads
+ *           `unresponsive`, and that closed a working socket (Dev, 12-05: closed 26.9 s, open again 29.2 s, "+"
+ *           disabled between). A socket that does not work closes by itself, and the view reconnects.
+ */
+export function liveWanted(status: string | null | undefined): boolean | 'keep' {
+  // Not read yet: nothing opens. A live link's socket resumes a paused browser (and bills it): the socket
+  // waits for a read that says running, while the link itself is minted beside that read (live-prime.ts).
+  if (status === 'running') return true;
+  if (!status) return 'keep';
+  return ['paused', 'pausing', 'deleting', 'deleted', 'failed', 'stopped'].includes(status) ? false : 'keep';
+}
+
+/** A read said Chromium did not answer, while the live socket still shows the page: a hint, not a stop. */
+export const slowHint = (status: string | null | undefined, liveState: string): string =>
+  status === 'unresponsive' && (liveState === 'live' || liveState === 'empty')
+    ? 'Chromium was slow to answer a status check; the live view is still connected.' : '';
 
 /** The phases in which the page is on screen and can take a person's input. */
 export const isInteractive = (p: Phase) => p === 'live';
@@ -142,6 +171,24 @@ export function fitRect(boxW: number, boxH: number, pageW: number, pageH: number
   if (height > boxH) { height = boxH; width = boxH * ar; }
   width = Math.max(1, Math.floor(width)); height = Math.max(1, Math.floor(height));
   return { width, height, left: Math.floor((boxW - width) / 2), top: Math.floor((boxH - height) / 2) };
+}
+
+/** How long the area a person drives in must keep its size before the browser's window is fitted to it:
+ *  a drag of the window or the drawer's slide asks once, at its end. */
+export const FIT_DEBOUNCE_MS = 150;
+/**
+ * What a person in control asks the browser's window to be (Platinum.fitWindow, apps/api liveRelay.ts), or
+ * null. Only while they drive under a handoff of their own (`driving`), on a link that says fitting is on
+ * (`on`: Platinum.getLiveInfo's fit_window, and the page is the screencast, not a headful display stream),
+ * with a tab shown and an area of some size: the area in whole CSS pixels, which the relay and the browser
+ * clamp. Watching, following the agent and a view-only link never ask: the page is scaled to fit then. A
+ * drive link names its handoff (`handoff`); a handoff's own link needs not.
+ */
+export function fitAsk(o: { on: boolean; driving: boolean; targetId: string | null | undefined; box: { w: number; h: number }; handoff?: string | null }):
+  { targetId: string; width: number; height: number; handoff?: string } | null {
+  const width = Math.floor(o.box.w), height = Math.floor(o.box.h);
+  if (!o.on || !o.driving || !o.targetId || !(width >= 1 && height >= 1)) return null;
+  return { targetId: o.targetId, width, height, ...(o.handoff ? { handoff: o.handoff } : {}) };
 }
 
 /** Screencast frames as big as the box on this screen (device pixels), capped, so text is sharp on a
@@ -261,12 +308,75 @@ export function hiddenText(h: NonNullable<Hidden>): { title: string; body: strin
 
 // ── connection ─────────────────────────────────────────────────────────────
 
-/** How long to wait before reconnect attempt `n` (0-based): 1 s, 2 s, 4 s, 8 s, then every 10 s. */
+/** How long to wait before reconnect attempt `n` (0-based): at once (a drop is most often one socket, a
+ *  control plane's deploy say), then 1 s, 2 s, 4 s, 8 s, then every 10 s. */
 export function reconnectDelay(n: number): number {
-  return Math.min(10_000, 1000 * 2 ** Math.max(0, Math.min(n, 4)));
+  if (n <= 0) return 0;
+  return Math.min(10_000, 1000 * 2 ** Math.min(n - 1, 4));
 }
 
+// ── what is wrong with the picture ─────────────────────────────────────────
+
+export type ScreenNote = { kind: 'crashed' | 'taking' | 'stalled' | 'background'; title: string; sub: string; status: string } | null;
+
+/** How long after a person takes control their waiting input reads as the handoff opening it, not as a page that
+ *  does not respond: the handoff holds it until every control plane holds the agent (apps/api live.ts
+ *  HANDOFF_SETTLE_MS, 8.5 s at most from the write, plus a process's own 5 s of slack). Dev, 12-05: 5.0 s. */
+export const TAKING_MS = 15_000;
+
+/**
+ * What the live page's picture needs said, or null when it is simply the page (live-session.ts Screen and
+ * InputState). Only while live: every other phase has its own card.
+ *   crashed     the tab's page crashed (or draws nothing): reload it
+ *   taking      the person's input waits for their handoff to open it: until `settlingUntil` (this page's clock,
+ *               TAKING_MS from taking control), the agent's connections are held first, on every control plane.
+ *               `inputAt` (the handoff's input_at, the API's clock) gives the time left when it is ahead
+ *   stalled     the page has not taken input for live-session.ts STALL_MS: a script that does not end
+ *   background  the tab is behind another in Chromium's window, which draws only its front tab: the
+ *               picture is a still from `stillAt`, taken again when the tab moves
+ */
+export function screenNote(o: { phase: Phase; screen: string; input: string; settlingUntil: number | null; inputAt?: number | null; stillAt: number | null; now: number }): ScreenNote {
+  if (o.phase !== 'live') return null;
+  if (o.screen === 'crashed') return { kind: 'crashed', title: 'This tab crashed', sub: 'Its page stopped and draws nothing. Reload it to start it again.', status: 'Crashed' };
+  if (o.input !== 'ok' && o.settlingUntil !== null && o.now < o.settlingUntil) {
+    const left = o.inputAt ? Math.ceil((o.inputAt - o.now) / 1000) : 0;
+    const when = left > 0 ? `within ${left} s` : 'in a moment';
+    return { kind: 'taking', title: 'Taking control…', sub: `The agent's input is held first, so you never act at once. Yours goes through ${when}.`, status: 'Taking control' };
+  }
+  if (o.input === 'stalled') return { kind: 'stalled', title: 'The page is not responding', sub: 'It has not taken your input for a few seconds: a script on it may be busy.', status: 'Not responding' };
+  if (o.screen === 'background') {
+    const age = o.stillAt === null ? '' : o.now - o.stillAt < 5000 ? ' taken just now' : ` taken ${uptime(o.stillAt, o.now)} ago`;
+    return { kind: 'background', title: 'Background tab', sub: `Chromium draws only the front tab of its window: this picture is a still${age}, and a new one is taken when the tab moves.`, status: 'Live · background tab' };
+  }
+  return null;
+}
+
+/** Whether "+" and the address bar take a press: while the page is up, and while the view (re)connects to a
+ *  running browser (the action waits for the session: use-live.ts, live-session.ts actionQueue). */
+export const canQueue = (p: Phase) => p === 'live' || p === 'empty' || p === 'connecting' || p === 'lost';
+
 // ── facts ──────────────────────────────────────────────────────────────────
+
+/**
+ * The run limit's row (max_duration_minutes): `expires_at` is when a running browser is paused (or deleted, with
+ * on_expire "delete"), whatever it is doing; a paused browser has none (docs/browsers-manage.md). Ahead, it is
+ * said as what comes: "Pauses at 01:07" / "Deletes at 01:07", never "Paused at" (12-05: a running browser read
+ * "Paused at 01:07 AM"). Past it and still running, the pause is under way (it comes within a minute); the past
+ * tense only once it happened (the read says paused or deleted). The day is named when it is not today.
+ */
+export function expiryFact(b: { expires_at?: string | null; on_expire?: string | null; status?: string | null }, now = Date.now(),
+  time: (d: Date) => string = (d) => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  day: (d: Date) => string = (d) => d.toLocaleDateString([], { month: 'short', day: 'numeric' })): { label: string; value: string; title: string } | null {
+  if (!b.expires_at) return null;
+  const at = new Date(b.expires_at);
+  if (!Number.isFinite(at.getTime())) return null;
+  const del = b.on_expire === 'delete';
+  const when = (at.toDateString() === new Date(now).toDateString() ? '' : day(at) + ', ') + time(at);
+  const title = `Its run limit (max_duration_minutes): it is ${del ? 'deleted' : 'paused'} at ${when}, whatever it is doing. Resuming starts the clock again.`;
+  if (at.getTime() > now) return { label: del ? 'Deletes at' : 'Pauses at', value: when, title };
+  if (b.status === (del ? 'deleted' : 'paused')) return { label: del ? 'Deleted at' : 'Paused at', value: when, title };
+  return { label: del ? 'Deleting' : 'Pausing', value: `now (its limit was ${when})`, title };
+}
 
 /** "45 s", "12 m", "3 h 5 m", "2 d 4 h" since `from`. */
 export function uptime(from: string | number | null | undefined, now = Date.now()): string {
@@ -314,7 +424,7 @@ export function timeLeft(until: string | null | undefined, now = Date.now()): st
 // ── the view's address in the dashboard ────────────────────────────────────
 
 const VIEW_PARAM = 'browser';
-const BROWSER_ID = /^brw_[0-9A-Za-z]{10,40}$/;
+export const BROWSER_ID = /^brw_[0-9A-Za-z]{10,40}$/;
 
 /** `/dashboard?browser=<id>#browsers` opens the full-size view of that browser: a link to it can be
  *  bookmarked or shared within the org, and Back closes it. Anything that is not a browser id is no view. */
@@ -341,4 +451,73 @@ export function searchWithView(search: string, id: string | null): string {
   if (id) q.set(VIEW_PARAM, id); else q.delete(VIEW_PARAM);
   const out = q.toString();
   return out ? `?${out}` : '';
+}
+
+// ── the CAPTCHA chip in the address bar (BrowserView.tsx Omnibox) ─────────────
+// What the browser's newest CAPTCHA solve says (GET /v1/browsers/:id/captcha?limit=1, the report the API keeps
+// for a browser created with `captcha`, apps/api browsers/captcha.ts captchaReport): a solve under way is
+// "Solving CAPTCHA…", one that worked "CAPTCHA solved" for a moment, one that failed "CAPTCHA needs you" (a
+// press takes control). Shown for the tab the solve was on (its host), as Chrome shows a chip for the page.
+// A browser without solving has no agent watching its pages and no report: no chip. The words never name
+// a CAPTCHA vendor or the solver.
+
+/** The newest solve, as the report lists it (`solves[0]`). */
+export type CaptchaSolve = {
+  id: string; status: string; host?: string | null; code?: string | null;
+  created_at?: string | null; settled_at?: string | null;
+};
+export type CaptchaChipKind = 'solving' | 'solved' | 'needs';
+/** The words of each state; `needs` is also the button's name. */
+export const CAPTCHA_CHIP_TEXT: Record<CaptchaChipKind, string> = {
+  solving: 'Solving CAPTCHA…', solved: 'CAPTCHA solved', needs: 'CAPTCHA needs you',
+};
+/** "CAPTCHA solved" shows this long after the view first saw it. */
+export const CAPTCHA_SOLVED_MS = 3000;
+/** A solve settled longer ago than this is not news when the view first reads it (it opened later). */
+export const CAPTCHA_FRESH_MS = 30_000;
+/** A failed solve asks for the person this long (the CAPTCHA stays on its page until someone solves it). */
+export const CAPTCHA_NEEDS_MS = 120_000;
+/** A solve pending longer than the API keeps one (captcha.ts PENDING_MAX_MS) is not under way any more. */
+export const CAPTCHA_PENDING_MAX_MS = 6 * 60_000;
+/** While a solve is pending its report is read again this often: the view's own pace while a browser changes
+ *  state (BrowserView reads the browser every 2 s then), never faster. */
+export const CAPTCHA_PENDING_READ_MS = 2000;
+/** After the browser's tabs move (a page loads, a title changes), reads this long after: the agent waits up to
+ *  10 s for a free pass before it asks for a solve (none for reCAPTCHA v2, none for Turnstile unless the click is on, docs/browsers-captcha.md),
+ *  so a solve it asked for is listed by one of them. Never closer than the view's 2 s pace; a new move starts over. */
+export const CAPTCHA_AFTER_MOVE_MS = [2500, 5000, 8000, 11_000] as const;
+
+/** Whether a browser has a CAPTCHA report to read: one created with solving, auto or manual. */
+export const captchaReadable = (b: { captcha?: { solve?: string } | null } | null | undefined) =>
+  !!b && (b.captcha?.solve === 'auto' || b.captcha?.solve === 'manual');
+
+/** A host as a person reads it: lowercase, no port, no `www.`. */
+const siteOf = (h: string | null | undefined) => String(h || '').toLowerCase().replace(/:\d+$/, '').replace(/^www\./, '');
+
+/**
+ * The chip for the shown tab, or none. `host` is the shown tab's (browser-tabs.ts hostOf), `seenAt` when this
+ * view first saw the solve in its current status (its own clock: a solve's "solved" moment is the view's, so a
+ * clock that differs from the API's does not cut it short), `driving` whether the person is in control.
+ */
+export function captchaChip(last: CaptchaSolve | null | undefined, o: { now: number; host: string; seenAt: number; driving: boolean }): CaptchaChipKind | null {
+  if (!last) return null;
+  // On another site than the shown tab: that tab's chip, not this one's.
+  if (last.host && o.host && siteOf(last.host) !== siteOf(o.host)) return null;
+  const created = Date.parse(last.created_at || '');
+  if (last.status === 'pending') return Number.isNaN(created) || o.now - created < CAPTCHA_PENDING_MAX_MS ? 'solving' : null;
+  const settled = Date.parse(last.settled_at || last.created_at || '');
+  const age = Number.isNaN(settled) ? Infinity : o.now - settled;
+  if (last.status === 'solved' || last.status === 'passed') {
+    return age < CAPTCHA_FRESH_MS && o.now - o.seenAt < CAPTCHA_SOLVED_MS ? 'solved' : null;
+  }
+  // Failed: the person is asked, unless they are already driving.
+  if (last.status === 'failed') return !o.driving && age < CAPTCHA_NEEDS_MS ? 'needs' : null;
+  return null;
+}
+
+/** The newest solve of a report (GET /v1/browsers/:id/captcha), or null for a report without one. */
+export function newestSolve(report: unknown): CaptchaSolve | null {
+  const s = (report as { solves?: unknown } | null)?.solves;
+  const first = Array.isArray(s) ? s[0] : null;
+  return first && typeof first.id === 'string' && typeof first.status === 'string' ? first as CaptchaSolve : null;
 }

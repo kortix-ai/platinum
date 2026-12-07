@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 // setVMRateEnv sets the three PT_VM_* flags for one test ("" unsets).
@@ -15,6 +17,7 @@ func setVMRateEnv(t *testing.T, netMbps, diskMBps, diskIOPS string) {
 	t.Setenv(envVMNetMbps, netMbps)
 	t.Setenv(envVMDiskMBps, diskMBps)
 	t.Setenv(envVMDiskIOPS, diskIOPS)
+	t.Setenv(envVMDiskBurstS, "")
 }
 
 const (
@@ -296,7 +299,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(rlSnapConfig), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := rewriteSnapConfigForRestore(cfg); err != nil {
+	if err := rewriteSnapConfigForRestore(cfg, vmRateLimitsFromEnv()); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(cfg)
@@ -310,7 +313,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 
 	// Taken WITH limits (the file just written), restored on an unlimited host.
 	setVMRateEnv(t, "", "", "")
-	if err := rewriteSnapConfigForRestore(cfg); err != nil {
+	if err := rewriteSnapConfigForRestore(cfg, vmRateLimitsFromEnv()); err != nil {
 		t.Fatal(err)
 	}
 	b, _ = os.ReadFile(cfg)
@@ -321,7 +324,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 	// Warm-pool clone of a template: the template's own limiter (if any) is
 	// replaced by this host's, alongside the tap/mac/disk/vsock rewrite.
 	setVMRateEnv(t, "", "100", "1000")
-	out, err := patchSnapshotConfig([]byte(rlSnapConfig), "02:42:00:00:00:01", "02:42:00:00:09:09", "pt-tap-9", "/x/clone.ext4", "/x/vsock.sock")
+	out, err := patchSnapshotConfig([]byte(rlSnapConfig), "02:42:00:00:00:01", "02:42:00:00:09:09", "pt-tap-9", "/x/clone.ext4", "/x/vsock.sock", vmRateLimitsFromEnv())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +344,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 
 	// Flags off: a clone of a limiter-free template is what it was before.
 	setVMRateEnv(t, "", "", "")
-	out, err = patchSnapshotConfig([]byte(rlSnapConfig), "02:42:00:00:00:01", "02:42:00:00:09:09", "pt-tap-9", "/x/clone.ext4", "/x/vsock.sock")
+	out, err = patchSnapshotConfig([]byte(rlSnapConfig), "02:42:00:00:00:01", "02:42:00:00:09:09", "pt-tap-9", "/x/clone.ext4", "/x/vsock.sock", vmRateLimitsFromEnv())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +363,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 // --net or --disk argv that would skip them.
 func TestEveryFreshBootArgvCarriesTheRateLimits(t *testing.T) {
 	body := funcBody(t, srcOf(t, "main.go"), "func startVMAt(")
-	read := strings.Index(body, "rateLimits := vmRateLimitsFromEnv()")
+	read := strings.Index(body, "rateLimits := vmRateLimitsFor(sandboxID)")
 	disks := strings.Index(body, "diskArgs = withDiskRateLimits(diskArgs, rateLimits)")
 	scratch := strings.Index(body, "scratchDiskSpec(sandboxID, blkQueues)")
 	kmod := strings.Index(body, "guestKmodDiskSpec()")
@@ -405,8 +408,100 @@ func TestEveryFreshBootArgvCarriesTheRateLimits(t *testing.T) {
 		}
 	}
 	// Hot-plugged volume disks get the same per-disk opts as a cold boot.
-	if !strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volAddDisk("), "vmRateLimitsFromEnv()") ||
+	if !strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volAddDisk("), "vmRateLimitsFor(sandboxID)") ||
 		!strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volDiskConfig("), "diskRateLimiterJSON()") {
 		t.Error("volAddDisk hot-plugs a volume without the disk rate limit")
+	}
+}
+
+// Burst unset, 0, 1 or unusable: the disk buckets are today's one-second ones,
+// byte for byte, on the CH argv and in a restore's config.
+func TestDiskBurstOffKeepsOneSecondBuckets(t *testing.T) {
+	const want = ",bw_size=200000000,bw_refill_time=1000,ops_size=10000,ops_refill_time=1000"
+	for _, b := range []string{"", "0", "1", " 1 ", "fast", "-5", "2.5", "3601"} {
+		setVMRateEnv(t, "500", "200", "10000")
+		t.Setenv(envVMDiskBurstS, b)
+		lim := vmRateLimitsFromEnv()
+		if lim != (vmRateLimits{NetMbps: 500, DiskMBps: 200, DiskIOPS: 10000}) {
+			t.Errorf("burst=%q: limits %+v", b, lim)
+		}
+		if got := lim.diskOpts(); got != want {
+			t.Errorf("burst=%q: diskOpts %q, want %q", b, got, want)
+		}
+		c := decodeRL(t, []byte(rlSnapConfig))
+		applyVMRateLimitsToSnapConfig(c, lim)
+		if got, w := rlOf(t, c["disks"].([]any)[0]), `{"bandwidth":{"one_time_burst":0,"refill_time":1000,"size":200000000},"ops":{"one_time_burst":0,"refill_time":1000,"size":10000}}`; got != w {
+			t.Errorf("burst=%q: restore limiter %s, want %s", b, got, w)
+		}
+	}
+}
+
+// Burst N: each disk bucket holds N seconds of its rate and refills over N
+// seconds, so the refill rate, the sustained cap, is exactly the flag's. The
+// NIC bucket is not touched.
+func TestDiskBurstDeepensOnlyTheDiskBuckets(t *testing.T) {
+	setVMRateEnv(t, "500", "200", "10000")
+	t.Setenv(envVMDiskBurstS, "30")
+	lim := vmRateLimitsFromEnv()
+	if lim.DiskBurstS != 30 {
+		t.Fatalf("DiskBurstS = %d, want 30", lim.DiskBurstS)
+	}
+	const want = ",bw_size=6000000000,bw_refill_time=30000,ops_size=300000,ops_refill_time=30000"
+	if got := lim.diskOpts(); got != want {
+		t.Errorf("diskOpts %q\n   want %q", got, want)
+	}
+	if got := withDiskRateLimits([]string{rlRoot}, lim); got[0] != rlRoot+want {
+		t.Errorf("--disk %q", got[0])
+	}
+	if got, w := chNetSpec(rlTap, rlMac, lim), "tap="+rlTap+",mac="+rlMac+",bw_size=62500000,bw_refill_time=1000"; got != w {
+		t.Errorf("--net %q, want %q (burst is disk only)", got, w)
+	}
+	// Sustained rate = size / refill_time, unchanged.
+	if r := lim.diskBucketBytes() * 1000 / lim.diskRefillMs(); r != 200_000_000 {
+		t.Errorf("sustained bandwidth %d B/s, want 200000000", r)
+	}
+	if r := lim.diskBucketOps() * 1000 / lim.diskRefillMs(); r != 10_000 {
+		t.Errorf("sustained ops %d/s, want 10000", r)
+	}
+	c := decodeRL(t, []byte(rlSnapConfig))
+	applyVMRateLimitsToSnapConfig(c, lim)
+	const wantDisk = `{"bandwidth":{"one_time_burst":0,"refill_time":30000,"size":6000000000},"ops":{"one_time_burst":0,"refill_time":30000,"size":300000}}`
+	for i := 0; i < 3; i++ {
+		if got := rlOf(t, c["disks"].([]any)[i]); got != wantDisk {
+			t.Errorf("restore disk %d limiter %s\n                  want %s", i, got, wantDisk)
+		}
+	}
+	if got := rlOf(t, c["net"].([]any)[0]); got != `{"bandwidth":{"one_time_burst":0,"refill_time":1000,"size":62500000},"ops":null}` {
+		t.Errorf("restore NIC limiter %s", got)
+	}
+	// What sizes itself to the disk rate keeps the sustained one.
+	base := lim
+	base.DiskBurstS = 0
+	if guestWritebackFor(lim) != guestWritebackFor(base) {
+		t.Error("burst changed the guest writeback limits")
+	}
+	if guestGuardInstall(lim) != guestGuardInstall(base) {
+		t.Error("burst changed pt-guard's disk rate")
+	}
+	// Hot-plugged volumes get the same buckets.
+	if got := rlOf(t, volDiskConfig(vold.Device{NodePath: "/dev/x", CHID: "v", Serial: "s"}, 2, lim)); got != wantDisk {
+		t.Errorf("hot-plug limiter %s", got)
+	}
+}
+
+// A burst with no disk rate deepens nothing; the largest allowed burst over
+// the largest rate still fits CH's u64 byte count.
+func TestDiskBurstNeedsARateAndCannotOverflow(t *testing.T) {
+	setVMRateEnv(t, "500", "", "")
+	t.Setenv(envVMDiskBurstS, "30")
+	lim := vmRateLimitsFromEnv()
+	if lim.DiskBurstS != 0 || lim.diskOpts() != "" {
+		t.Errorf("burst without a disk rate: %+v %q", lim, lim.diskOpts())
+	}
+	setVMRateEnv(t, "", "1000000", "100000000")
+	t.Setenv(envVMDiskBurstS, "3600")
+	lim = vmRateLimitsFromEnv()
+	if lim.diskBucketBytes() != 3_600_000_000_000_000 || lim.diskBucketOps() != 360_000_000_000 {
+		t.Errorf("max buckets %d bytes %d ops", lim.diskBucketBytes(), lim.diskBucketOps())
 	}
 }

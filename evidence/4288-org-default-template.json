@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "org-default-template",
+  "pr": 4288,
+  "commit": "066e19177c922030d785c62878e4e99043c71c5e",
+  "claim": "An org's own defaultTemplate setting makes a create naming no template boot that template (own or global, never another org's) instead of the environment default.",
+  "metrics": [
+    {
+      "name": "default_creates_on_named_template",
+      "unit": "creates",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/sandboxes.org-default-template.int.test.ts 'an org with defaultTemplate naming a global template boots it': template_id of one create naming no template, for an org whose setting names a global template. Before (api/sandboxes.ts at gh/main): the environment default; after: the named template."
+    },
+    {
+      "name": "prod_global_default_node_exit",
+      "unit": "exit code",
+      "before": 127,
+      "after": null,
+      "n": 1,
+      "where": "prod",
+      "source": "Prod 2026-12-07 15:44 UTC, one create on the global pt-base (tpl_01M677DYTMFF8WZ5S9W1931QX9) through the published adapter, first command `node -v`: exit 127 (python 3.12, 1 vCPU, 512 MB). After: set per org once enabled (not_measured)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.org-default-template.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<fresh local PG16, db:migrate + hand migrations> /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/api/sandboxes.org-default-template.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With api/sandboxes.ts at gh/main (config.ts and defaultTemplate.ts kept so the file loads): 2 pass, 5 fail, among them 'an org with defaultTemplate naming a global template boots it; another org keeps its default'."
+    },
+    {
+      "id": "apps/api/src/defaultTemplate.orgDefault.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/defaultTemplate.orgDefault.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At gh/main the file does not load (Export named 'orgDefaultTemplate' not found): 0 pass, 1 fail."
+    },
+    {
+      "id": "verify/giga/checks_org_default_template.py::sandbox.org_default_template",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check sandbox.org_default_template (light, serial; runs in the pre-prod gate)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Not run against a live API yet: on gh/main the PATCH refuses the unknown field defaultTemplate (not in ORG_OVERRIDE_PATCH_FIELDS), so the check fails at its first step. Registered (giga.py list) and the check-definition tests pass (84)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "066e19177c922030d785c62878e4e99043c71c5e",
+      "result": "pass",
+      "detail": "Local CI-equivalent run on this commit: both new test files pass (8 + 7), giga check-definition tests 84 pass, tsc --noEmit -p apps/api exit 0.",
+      "source": "cd apps/api && bun test src/defaultTemplate.orgDefault.test.ts src/api/sandboxes.org-default-template.int.test.ts && bunx tsc --noEmit -p . && cd ../../verify/giga && python3 -m pytest -q test_serial_pool.py"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the change reaches Dev on merge, and the gate runs sandbox.org_default_template on the release candidate."
+    },
+    {
+      "what": "prod effect for an org",
+      "why": "Off until an operator sets the org's defaultTemplate; then a default create's first `node -v` on a node template exits 0."
+    }
+  ],
+  "rollback": "Unset the org's defaultTemplate (PATCH {\"unset\":[\"defaultTemplate\"]}), or revert the PR; with no setting every create resolves exactly as before.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4288"
+  ]
+}

@@ -54,9 +54,10 @@ import { forkRefusal, recordRefusal, runViaCache, stopRefusedJobRunner } from '.
 import { ensureRun } from './runs';
 import { observeJobDelivery } from './ops/metrics';
 import { jobCompleted } from './tests/service';
+import { span, traceIdOf } from './trace';
 
-/** bodySha256: the hex SHA-256 of the signed body, the receipt's key when given. */
-export type Delivery = { id: string | null; event: string; payload: any; bodySha256?: string | null };
+/** bodySha256: the hex SHA-256 of the signed body, the receipt's key when given. receivedAt: when the request arrived (ms), for the start trace. */
+export type Delivery = { id: string | null; event: string; payload: any; bodySha256?: string | null; receivedAt?: number };
 export type Outcome =
   | { ok: true; duplicate: true }
   | { ok: true; ignored: string }
@@ -130,6 +131,7 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       if (change === DUPLICATE) return { ok: true, duplicate: true };
       if (!change) return ignored('not a runner job');
       if (wakesController(change)) wakeRunners({ orgId: repo.orgId, repo: repo.fullName, label: change.label, jobId: change.id, status: change.status });
+      traceDelivery(repo.orgId, j, change.status, d.receivedAt);
       observeJobDelivery(action, j, change);
       // A run whose workflow_run delivery has not come (or never will): read it from GitHub once, in the background.
       void ensureRun((id) => runViaCache(inst.installationId, repo.fullName, id) as Promise<GhRun>, repo, j.run_id).catch(() => {});
@@ -155,6 +157,30 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
     }
   }
   return ignored(d.event);
+}
+
+/**
+ * The job's start trace (runners/trace.ts): its delivery's arrival and
+ * GitHub's own times, by the status it moved to. Buffered: no round trip.
+ */
+function traceDelivery(orgId: string, j: GhJob, status: string, receivedAt = Date.now()): void {
+  const t = traceIdOf(j.id), o = { orgId };
+  const gh = { orgId, source: 'github' as const };
+  if (status === 'queued') {
+    span(t, 'webhook.received', receivedAt, o);
+    span(t, 'job.recorded', Date.now(), o);
+    span(t, 'github.queued', j.created_at, gh);
+  } else if (status === 'in_progress') {
+    span(t, 'webhook.in_progress.received', receivedAt, { ...o, attrs: { runner: j.runner_name ?? null } });
+    span(t, 'github.started', j.started_at, gh);
+  } else if (status === 'completed') {
+    // GitHub's first step is its own "Set up job"; the job's first is the one after it.
+    const steps = ((j as { steps?: Array<{ name?: string; number?: number; started_at?: string | null }> }).steps ?? [])
+      .filter((x) => x?.started_at).sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
+    span(t, 'github.setup', steps[0]?.started_at, gh);
+    span(t, 'github.first_step', steps.find((x) => x.name !== 'Set up job' && x !== steps[0])?.started_at, gh);
+    span(t, 'github.completed', j.completed_at, gh);
+  }
 }
 
 const validJob = (j: any): j is GhJob =>

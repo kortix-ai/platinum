@@ -2,7 +2,7 @@
 // docker, sudo and the runner stubbed: how the runner is started and with
 // what, the host cache's results URL, /tmp, and a warm template's images.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IMAGES_DIR, makeVmRoot, runJob } from './testVm';
 
@@ -61,7 +61,7 @@ describe('run-job.sh: the runner', () => {
   test('the docker wait hook replaces the image\'s job-started hook and chains to it', async () => {
     const v = vm();
     v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
-    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; sleep 5`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'level=info msg="API listen on /var/run/docker.sock"'; sleep 5`);
     writeFileSync(join(v.root, 'opt/ci/runner-base.env'), 'ImageOS=ubuntu24\nACTIONS_RUNNER_HOOK_JOB_STARTED=/base/hook.sh\n');
     const r = await runJob(v.root, null);
     expect(r.code).toBe(0);
@@ -70,6 +70,88 @@ describe('run-job.sh: the runner', () => {
     expect(r.runnerEnv).not.toContain('/base/hook.sh');
     expect(readFileSync(hook, 'utf8')).toContain("prev='/base/hook.sh'");
   });
+
+  test('dockerd is waited for by its own "API listen on" line, not by asking it on a timer', async () => {
+    const v = vm();
+    v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
+    // Answers 0.3 s in, and says so; the backstop look would come only after 1 s.
+    v.exe('bin/dockerd', `sleep 0.3; touch "${v.root}/dockerd-up"; echo 'level=info msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    const t = r.trace!;
+    expect(t.dockerd_ready! - t.dockerd_spawned!).toBeGreaterThan(0.25);
+    expect(t.dockerd_ready! - t.dockerd_spawned!).toBeLessThan(0.9);
+    // Its whole output still lands in its log.
+    expect(read(v.root, 'var/log/dockerd.log')).toContain('API listen on /var/run/docker.sock');
+  }, 20_000);
+
+  test('no daemon socket: dockerd is started without asking docker first', async () => {
+    const v = vm();
+    v.exe('bin/docker', `echo "$@" >> "${v.root}/docker.calls"; [ -e "${v.root}/dockerd-up" ]`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    // One look once it says it listens, none before it was started.
+    expect(read(v.root, 'docker.calls')).toBe('info\n');
+  }, 20_000);
+
+  test('a daemon that exits before it listens stops the runner at once, not after 60 s', async () => {
+    const v = vm();
+    v.exe('bin/docker', 'exit 1');
+    v.exe('bin/dockerd', 'echo "failed to start daemon" >&2; exit 1');
+    v.exe('bin/sudo', 'sleep 120');
+    const t0 = Date.now();
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(3);
+    expect(r.stderr).toContain('dockerd did not come up');
+    expect(r.stderr).toContain('failed to start daemon');
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  }, 30_000);
+
+  test('the job-started hook is woken through ready.fifo, not by looking for ready on a timer', async () => {
+    const v = vm();
+    v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    expect((await runJob(v.root, '')).code).toBe(0);
+    const dir = join(v.root, 'run/ci-docker');
+    expect(statSync(join(dir, 'ready.fifo')).isFIFO()).toBe(true);
+    // As if the job came before the daemon: no ready yet, then a wake alone
+    // (no ready written) lets the hook go on at once, where a 60 s look would not.
+    rmSync(join(dir, 'ready'));
+    const t0 = Date.now();
+    const hook = Bun.spawn(['bash', join(dir, 'job-started.sh')], { stdout: 'pipe' });
+    await Bun.sleep(300);
+    Bun.spawnSync(['bash', '-c', `printf 'ready\\n' 3<>"$1" >&3`, '_', join(dir, 'ready.fifo')]);
+    const out = await new Response(hook.stdout).text();
+    expect(await hook.exited).toBe(0);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(out).toContain('the daemon is not answering yet');
+  }, 30_000);
+
+  test('without ready.fifo the job-started hook still waits for ready, looking for it, never letting the first step go early', async () => {
+    const v = vm();
+    v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    expect((await runJob(v.root, '')).code).toBe(0);
+    const dir = join(v.root, 'run/ci-docker');
+    // As if the fifo could not be made: no ready yet, no fifo.
+    rmSync(join(dir, 'ready'));
+    rmSync(join(dir, 'ready.fifo'));
+    const t0 = Date.now();
+    const hook = Bun.spawn(['bash', join(dir, 'job-started.sh')], { stdout: 'pipe' });
+    await Bun.sleep(500);
+    expect(hook.exitCode).toBeNull();
+    writeFileSync(join(dir, 'ready'), '');
+    const out = await new Response(hook.stdout).text();
+    expect(await hook.exited).toBe(0);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(500);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(out).not.toContain('the daemon is not answering yet');
+  }, 30_000);
 
   test('a daemon that never answers stops the runner and exits 3', async () => {
     const v = vm();
@@ -82,6 +164,42 @@ describe('run-job.sh: the runner', () => {
     expect(r.stderr).toContain('dockerd did not come up');
     expect(Date.now() - t0).toBeLessThan(90_000);
   }, 100_000);
+});
+
+describe('run-job.sh: the start trace', () => {
+  test('each phase is a line in /run/ci-trace on the guest clock, in order; the runner\'s output passes through and marks it listening and taking its job', async () => {
+    const v = vm();
+    v.exe('bin/sudo', 'echo "Current runner version: \'2.338.2\'"; echo "2026-12-04 10:00:00Z: Listening for Jobs"; echo "2026-12-04 10:00:01Z: Running job: build"; exit 0');
+    const t0 = Date.now() / 1000;
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('Listening for Jobs\n');
+    expect(r.stdout).toContain('Running job: build\n');
+    const lines = read(v.root, 'run/ci-trace').trim().split('\n').map((l) => l.split(' '));
+    const names = lines.map((l) => l[0]);
+    for (const n of ['runjob.start', 'runjob.jit', 'runjob.stdin', 'cache_probe', 'hooks', 'tmp', 'sysctl', 'bbr', 'rcvbuf', 'remount',
+      'docker_config', 'sticky', 'dockerd_spawned', 'env', 'runner_exec', 'dockerd_ready', 'ready', 'runner_exit', 'runner.listening', 'runner.job']) {
+      expect(names).toContain(n);
+    }
+    // The script's own phases in the order it runs them.
+    const own = names.filter((n) => !n!.startsWith('runner.'));
+    expect(own.slice(0, 3)).toEqual(['runjob.start', 'runjob.jit', 'runjob.stdin']);
+    expect(own.at(-1)).toBe('runner_exit');
+    expect(names.indexOf('runner.listening')).toBeLessThan(names.indexOf('runner.job'));
+    // Wall-clock seconds with a fraction, never going back.
+    const ts = lines.map((l) => Number(l[1]));
+    for (const t of ts) { expect(t).toBeGreaterThan(t0 - 5); expect(t).toBeLessThan(t0 + 120); }
+    const ownTs = lines.filter((l) => !l[0]!.startsWith('runner.')).map((l) => Number(l[1]));
+    for (let i = 1; i < ownTs.length; i++) expect(ownTs[i]!).toBeGreaterThanOrEqual(ownTs[i - 1]!);
+  });
+
+  test('a trace that cannot be written is no failure and no noise', async () => {
+    const v = vm();
+    rmSync(join(v.root, 'run'), { recursive: true, force: true });
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain('ci-trace');
+  });
 });
 
 describe('run-job.sh: the host runner cache', () => {
@@ -111,6 +229,78 @@ describe('run-job.sh: the host runner cache', () => {
       const r = await runJob(root, '', { env });
       expect(r.code).toBe(0);
       expect(r.runnerEnv).not.toContain('RESULTS_URL');
+    }
+  }, 30_000);
+
+  // The vsock relay: socat (stubbed) from the VM's own address on the cache
+  // port to vsock 18060. The fake cache stands in for socat + the host relay.
+  const vsockVm = (src: string) => {
+    const v = vm();
+    mkdirSync(join(v.root, 'dev'), { recursive: true });
+    writeFileSync(join(v.root, 'dev/vsock'), '');
+    v.exe('bin/ip', [
+      'case "$*" in',
+      '  "-4 route show default") echo "default via 127.0.0.1 dev eth0 proto static" ;;',
+      `  "-4 route get 127.0.0.1") echo "local 127.0.0.1 dev lo src ${src} uid 0" ;;`,
+      'esac',
+      'exit 0',
+    ].join('\n'));
+    v.exe('bin/socat', 'printf "%s\\n" "$@" > "$RUN_JOB_ROOT/socat.args"');
+    return v;
+  };
+
+  test('with a vsock device and socat, the cache is reached over vsock from the VM\'s own address', async () => {
+    const c = fakeCache();
+    const v = vsockVm('127.0.0.1');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE_PORT: String(c.port) } });
+    expect(r.code).toBe(0);
+    expect(read(v.root, 'socat.args')).toBe(`TCP-LISTEN:${c.port},bind=127.0.0.1,reuseaddr,fork,backlog=256\nVSOCK-CONNECT:2:18060\n`);
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=http://127.0.0.1:${c.port}/\n`);
+    expect(r.stderr).not.toContain('over vsock; trying the bridge');
+  });
+
+  test('no answer over vsock: the bridge gateway, as before', async () => {
+    const c = fakeCache();
+    // Nothing listens on 127.0.0.2: the relayed probe fails.
+    const v = vsockVm('127.0.0.2');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE_PORT: String(c.port) } });
+    expect(r.code).toBe(0);
+    expect(read(v.root, 'socat.args')).toContain('bind=127.0.0.2');
+    expect(r.stderr).toContain('no runner cache over vsock; trying the bridge');
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=http://127.0.0.1:${c.port}/\n`);
+  }, 30_000);
+
+  test('CI_RUNNER_CACHE_VSOCK=0, no vsock device, or a URL given: socat never starts', async () => {
+    const c = fakeCache();
+    const off = vsockVm('127.0.0.1');
+    await runJob(off.root, '', { env: { CI_RUNNER_CACHE_PORT: String(c.port), CI_RUNNER_CACHE_VSOCK: '0' } });
+    expect(existsSync(join(off.root, 'socat.args'))).toBe(false);
+    const nodev = vsockVm('127.0.0.1');
+    rmSync(join(nodev.root, 'dev/vsock'));
+    const r = await runJob(nodev.root, '', { env: { CI_RUNNER_CACHE_PORT: String(c.port) } });
+    expect(existsSync(join(nodev.root, 'socat.args'))).toBe(false);
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=http://127.0.0.1:${c.port}/\n`);
+    const given = vsockVm('127.0.0.1');
+    await runJob(given.root, '', { env: { CI_RUNNER_CACHE_URL: `http://127.0.0.1:${c.port}/` } });
+    expect(existsSync(join(given.root, 'socat.args'))).toBe(false);
+  });
+
+  test('CI_RUNNER_CACHE from the controller on stdin: 0 skips the probe with one line, 1 and unset probe as before', async () => {
+    const c = fakeCache();
+    const url = `http://127.0.0.1:${c.port}/`;
+    for (const [sent, used] of [['CI_RUNNER_CACHE=0', false], ['CI_RUNNER_CACHE=1', true], ['', true]] as const) {
+      const { root } = vm();
+      const r = await runJob(root, '', { jit: `ENCODED-JIT\n${sent}`, env: { CI_RUNNER_CACHE_URL: url } });
+      expect(r.code).toBe(0);
+      expect(r.jit).toBe('ENCODED-JIT');
+      if (used) {
+        expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=${url}\n`);
+        expect(r.stderr).not.toContain('no runner cache probe');
+      } else {
+        expect(r.runnerEnv).not.toContain('RESULTS_URL');
+        expect(r.stderr.match(/CI_RUNNER_CACHE=0: no runner cache probe/g)?.length).toBe(1);
+        expect(r.stderr).not.toContain('runner cache at');
+      }
     }
   }, 30_000);
 
@@ -145,6 +335,50 @@ describe('run-job.sh: the host runner cache', () => {
     expect(r.code).toBe(0);
     expect(r.runnerEnv).not.toContain('RESULTS_URL');
     expect(r.stderr).toContain('is not the runner cache');
+  });
+
+  // Each healthz the cache saw, to tell a skipped probe from a failed one.
+  function countingCache() {
+    let hits = 0;
+    const s = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => { hits++; return new Response('platinum-runner-cache ok\n'); } });
+    cleanups.push(() => s.stop(true));
+    return { url: `http://127.0.0.1:${s.port}/`, hits: () => hits };
+  }
+
+  test('a port whose SYN is dropped costs one short connect (0.3 s), never the healthz tries', async () => {
+    const c = countingCache();
+    const v = vm();
+    // The connect as a host firewall that drops the SYN answers it: timed out.
+    v.exe('bin/timeout', 'printf "%s\\n" "$@" > "$RUN_JOB_ROOT/timeout.args"; exit 124');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE_URL: c.url } });
+    expect(r.code).toBe(0);
+    expect(r.runnerEnv).not.toContain('RESULTS_URL');
+    expect(r.stderr).toContain(`no runner cache at ${c.url} (no connect in 0.3 s)`);
+    expect(c.hits()).toBe(0);
+    expect(read(v.root, 'timeout.args').split('\n')[0]).toBe('0.3');
+  });
+
+  test('told there is a cache (CI_RUNNER_CACHE=1): the connect gets 2 s, so a slow first SYN-ACK does not cost the job its cache', async () => {
+    const c = countingCache();
+    const v = vm();
+    v.exe('bin/timeout', 'printf "%s\\n" "$@" > "$RUN_JOB_ROOT/timeout.args"; shift; exec "$@"');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE: '1', CI_RUNNER_CACHE_URL: c.url } });
+    expect(r.code).toBe(0);
+    expect(read(v.root, 'timeout.args').split('\n')[0]).toBe('2');
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=${c.url}\n`);
+  });
+
+  test('nothing listening: refused at once, no healthz tries', async () => {
+    const closed = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('') });
+    const port = closed.port;
+    closed.stop(true);
+    const { root } = vm();
+    const t0 = Date.now();
+    const r = await runJob(root, '', { env: { CI_RUNNER_CACHE_URL: `http://127.0.0.1:${port}/` } });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('no connect in');
+    expect(r.trace?.cache_probe! - r.trace?.['runjob.stdin']!).toBeLessThan(0.25);
+    expect(Date.now() - t0).toBeLessThan(3_000);
   });
 });
 
@@ -280,5 +514,99 @@ describe('run-job.sh: the caches beside actions/cache', () => {
     expect((await runJob(on.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=https://other.example.com/' })).code).toBe(0);
     expect(JSON.parse(read(on.root, 'etc/docker/daemon.json'))['registry-mirrors']).toEqual(['https://other.example.com']);
     expect(read(on.root, 'home/runner/.docker/buildx/buildkitd.default.toml')).toBe(toml);
+  });
+
+  test.skipIf(!Bun.which('jq'))('a template built without a mirror gets the controller\'s: daemon.json written, a plain http one listed as insecure', async () => {
+    const v = vm();
+    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000/\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
+    expect(JSON.parse(read(v.root, 'etc/docker/daemon.json'))).toEqual({ 'registry-mirrors': ['http://10.42.0.1:5000'], 'insecure-registries': ['10.42.0.1:5000'] });
+    // A second start changes nothing; an https mirror is never insecure.
+    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
+    expect(JSON.parse(read(v.root, 'etc/docker/daemon.json'))['insecure-registries']).toEqual(['10.42.0.1:5000']);
+    const s = vm();
+    expect((await runJob(s.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=https://mirror.example.com\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
+    expect(JSON.parse(read(s.root, 'etc/docker/daemon.json'))).toEqual({ 'registry-mirrors': ['https://mirror.example.com'] });
+    // Without the switch, nothing is written.
+    const off = vm();
+    expect((await runJob(off.root, '')).code).toBe(0);
+    expect(existsSync(join(off.root, 'etc/docker/daemon.json'))).toBe(false);
+    // A mirror alone, as before CI_DOCKER_MIRROR_ALL existed: a template without a daemon.json keeps none.
+    const old = vm();
+    expect((await runJob(old.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000' })).code).toBe(0);
+    expect(existsSync(join(old.root, 'etc/docker/daemon.json'))).toBe(false);
+  });
+
+  const APT_CONF = 'etc/apt/apt.conf.d/00platinum-apt-proxy';
+  const aptVm = () => { const v = vm(); mkdirSync(join(v.root, 'etc/apt/apt.conf.d'), { recursive: true }); return v; };
+
+  test('CI_APT_PROXY: apt asks the detect script for http:// archives; https:// sources stay direct; nothing reaches the runner', async () => {
+    const v = aptVm();
+    const r = await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_APT_PROXY=http://10.42.0.1:3142/' });
+    expect(r.code).toBe(0);
+    expect(read(v.root, APT_CONF)).toBe('Acquire::http::Proxy-Auto-Detect "/opt/ci/bin/apt-proxy-detect";\nAcquire::https::Proxy "DIRECT";\n');
+    expect(statSync(join(v.root, 'opt/ci/bin/apt-proxy-detect')).mode & 0o777).toBe(0o755);
+    expect(r.environ).not.toContain('CI_APT_PROXY');
+    expect(r.runnerEnv).not.toContain('3142');
+  });
+
+  test('the detect script names the proxy only while it answers its health page with HTTP 200', async () => {
+    const v = aptVm();
+    let status = 200;
+    const paths: string[] = [];
+    const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) { paths.push(new URL(req.url).pathname); return new Response('ok', { status }); } });
+    const port = s.port;
+    expect((await runJob(v.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${port}` })).code).toBe(0);
+    const detect = join(v.root, 'opt/ci/bin/apt-proxy-detect');
+    const ask = async () => {
+      const p = Bun.spawn(['bash', detect, 'http://archive.ubuntu.com/ubuntu'], { stdout: 'pipe' });
+      return new Response(p.stdout).text();
+    };
+    expect(await ask()).toBe(`http://127.0.0.1:${port}/\n`);
+    expect(paths).toEqual(['/acng-report.html']);
+    // Listening but failing (a full cache volume, a broken config): HTTP errors are not health.
+    for (const code of [503, 500, 403, 404]) {
+      status = code;
+      expect(await ask()).toBe('DIRECT\n');
+    }
+    s.stop(true);
+    // Accepts the connection but never answers: DIRECT within the 1 s budget.
+    const mute = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+    const m = aptVm();
+    expect((await runJob(m.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${mute.port}` })).code).toBe(0);
+    const t0 = Date.now();
+    const p = Bun.spawn(['bash', join(m.root, 'opt/ci/bin/apt-proxy-detect'), 'http://archive.ubuntu.com/ubuntu'], { stdout: 'pipe' });
+    expect(await new Response(p.stdout).text()).toBe('DIRECT\n');
+    expect(Date.now() - t0).toBeLessThan(2500);
+    mute.stop(true);
+  });
+
+  test('the detect script names the proxy only for the archives it maps, DIRECT once it is gone', async () => {
+    const v = aptVm();
+    const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() { return new Response('ok'); } });
+    const port = s.port;
+    expect((await runJob(v.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${port}` })).code).toBe(0);
+    const detect = join(v.root, 'opt/ci/bin/apt-proxy-detect');
+    // Asynchronously: the proxy answers from this process's event loop.
+    const ask = async (u = 'http://archive.ubuntu.com/ubuntu') => new Response(Bun.spawn(['bash', detect, u], { stdout: 'pipe' }).stdout).text();
+    expect(await ask()).toBe(`http://127.0.0.1:${port}/\n`);
+    // Only the archives the proxy maps: under ForceManaged it answers 403 for any other host.
+    for (const u of ['http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease', 'http://de.archive.ubuntu.com/ubuntu', 'http://deb.debian.org/debian-security']) {
+      expect(await ask(u)).toBe(`http://127.0.0.1:${port}/\n`);
+    }
+    for (const u of ['http://apt.llvm.org/noble/dists/x/InRelease', 'http://ports.ubuntu.com/ubuntu-ports', 'http://azure.archive.ubuntu.com/ubuntu', 'http://archive.ubuntu.com.evil.example/ubuntu', '']) {
+      expect(await ask(u)).toBe('DIRECT\n');
+    }
+    s.stop(true);
+    expect(await ask()).toBe('DIRECT\n');
+  });
+
+  test('CI_APT_PROXY that is not http://host:port, or none at all: no apt configuration (a stale one is removed)', async () => {
+    for (const jit of ['ENCODED-JIT\nCI_APT_PROXY=https://10.42.0.1:3142', 'ENCODED-JIT\nCI_APT_PROXY=http://10.42.0.1', 'ENCODED-JIT']) {
+      const v = aptVm();
+      writeFileSync(join(v.root, APT_CONF), 'stale\n');
+      expect((await runJob(v.root, '', { jit })).code).toBe(0);
+      expect(existsSync(join(v.root, APT_CONF))).toBe(false);
+      expect(existsSync(join(v.root, 'opt/ci/bin/apt-proxy-detect'))).toBe(false);
+    }
   });
 });

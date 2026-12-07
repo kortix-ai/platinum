@@ -11,7 +11,7 @@ import { hostname } from 'node:os';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { moveInvitation } from '../inviteState';
-import { hostCommands, hosts, sandboxes, templates } from '../db/schema';
+import { hostCommands, hosts, sandboxes, snapshots, templates } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -48,6 +48,7 @@ import { rollupCoverage } from '../adminRollups';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
+import { forgetCreditGate } from '../creditGateCache';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { adminReadDb } from '../adminReadDb';
@@ -62,6 +63,7 @@ import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { adminUserAgentsRoute } from './adminUserAgents';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
+import { adminBrowsersRoute } from './adminBrowsers';
 import { sandboxEventRows } from '../sandboxTimeline';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
@@ -463,6 +465,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .route('/', adminUserAgentsRoute)
   .route('/', adminGrowthRoute)
   .route('/', adminRunnersRoute)
+  .route('/', adminBrowsersRoute)
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
@@ -2184,6 +2187,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
     const row = (r as any[])[0];
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
+    // The credit gate's admit cache reads postpaid too (creditGateCache.ts).
+    forgetCreditGate(id);
     await auditRaw({
       orgId: id, apiKeyId: auth?.apiKeyId ?? null,
       action: 'org.postpaid_set', resourceType: 'org', resourceId: id,
@@ -2512,6 +2517,34 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // (b2) durable snapshots (snapshotsDurable.ts) outlive their sandbox, so the
+    //     deletes above keep them on the host. Reclaiming the org's storage takes
+    //     them too: each one's bill settled and its row removed in one
+    //     transaction, then its host told to remove the dir.
+    const durableRows = await db.execute(sql`
+      SELECT s.id, s.sandbox_id, COALESCE(s.host_id, sb.host_id) AS holder
+        FROM snapshots s JOIN sandboxes sb ON sb.id = s.sandbox_id
+       WHERE sb.org_id = ${orgId} AND s.durable`) as any[];
+    let durableDeleted = 0;
+    if (durableRows.length) {
+      const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
+      const { shipKeys } = await import('../billingSettlementShip');
+      const meterCtx = await snapshotSettleCtx([orgId]);
+      for (const d of durableRows) {
+        const keys = await db.transaction(async (tx) => {
+          const owed = meterCtx ? await settleSnapshotTx(tx, d.id, Date.now(), meterCtx) : [];
+          await tx.delete(snapshots).where(eq(snapshots.id, d.id));
+          return owed;
+        });
+        if (keys.length) await shipKeys(keys);
+        if (d.holder) {
+          await enqueueHostCommand({ hostId: d.holder, sandboxId: d.sandbox_id, op: 'snapshot.delete', payload: { sandboxId: d.sandbox_id, snapshotId: d.id } });
+          commandsEnqueued++;
+        }
+        durableDeleted++;
+      }
+    }
+
     // (c) trailing cas.gc on every host we touched — reclaims the chunks the
     //     now-removed rootfs files uniquely referenced. Enqueued LAST so the
     //     evict/delete RemoveAll's land first (host processes its queue in order).
@@ -2528,6 +2561,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       dry_run: false,
       executed: {
         templates_deprecated: purgeTpls.length,
+        durable_snapshots_deleted: durableDeleted,
         sandboxes_deleted: sbxRows.length,
         host_commands_enqueued: commandsEnqueued,
         cas_gc_hosts: [...touchedHosts],
@@ -2804,7 +2838,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // docs/internal/drive-to-shared.md). A run in this process: `volumes` (ids)
   // or `org_ids` (in that order, smallest drive first), at most `max`,
   // `parallel` volumes at once. `rollback` moves converted ones back.
-  // `dry_run` lists what a run would take. GET …/:id reads a run; POST
+  // `dry_run` lists what a run would take; a volume named in `volumes` that
+  // has its own retention is listed with blocked "own_retention" (a run
+  // stops it at the check). GET …/:id reads a run; POST
   // …/:id/stop stops it after the volumes in flight.
   .post('/vol/drive-to-shared', async (c) => {
     const body = z.object({

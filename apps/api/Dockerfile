@@ -128,7 +128,6 @@ RUN cd apps/api && bun install --frozen-lockfile --production --ignore-scripts
 
 # ── 4. Runtime ───────────────────────────────────────────────────────────────
 FROM oven/bun:${BUN_VERSION}-slim AS runtime
-ARG VERSION=git:000000000000
 # postgresql-client: hand-written migration lane (psql).
 # iproute2: the server falls back to `ip route get` to learn its own address.
 RUN apt-get update \
@@ -152,6 +151,10 @@ COPY --from=guest-kernel --chown=root:root /out/ /app/dist/
 RUN chmod 0755 /app/dist/host-agent /app/dist/invm-agent /app/dist/pt-ka /app/dist/pt-volfs /app/infra/scripts/migrate-all.sh \
  && install -d -o bun -g bun -m 0750 /var/lib/platinum
 
+# Declared here, after the last RUN, not at the top of the stage: a build arg
+# is part of every later RUN's cache key, and VERSION changes every commit, so
+# declared earlier it re-ran the apt-get above and everything after it.
+ARG VERSION=git:000000000000
 ENV NODE_ENV=production \
     PORT=3000 \
     PT_SOURCE_VERSION=${VERSION} \

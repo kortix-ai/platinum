@@ -11,8 +11,8 @@ package client2
 // publish fails today).
 
 import (
-	"context"
 	"sync"
+	"time"
 )
 
 // wbWorkers keeps putWidth PUTs in flight: with the chunk store acking only
@@ -27,6 +27,13 @@ type preChunk struct {
 	sha  string
 	done chan struct{}
 	err  error
+	// decided is closed once the store answered whether it has the chunk
+	// (sha is set then); putting: it had not, and the PUT is under way
+	// (wbOpen). buf: the bytes, kept until done (a failed PUT is redone
+	// by the publish that named it).
+	decided chan struct{}
+	putting bool
+	buf     []byte
 }
 
 var (
@@ -92,7 +99,7 @@ func (fd *fileData) wbQueue(i int) {
 		wbMu.Unlock()
 		return
 	}
-	p := &preChunk{done: make(chan struct{})}
+	p := &preChunk{done: make(chan struct{}), decided: make(chan struct{}), buf: buf}
 	if fd.pre == nil {
 		fd.pre = map[int]*preChunk{}
 	}
@@ -100,10 +107,14 @@ func (fd *fileData) wbQueue(i int) {
 	c := fd.c
 	wbStart()
 	work := func() {
+		decided := false
 		defer func() {
 			wbMu.Lock()
 			wbBytes -= cs
 			wbMu.Unlock()
+			if !decided {
+				close(p.decided)
+			}
 			close(p.done)
 		}()
 		defer track("c:wbehind").done()
@@ -112,6 +123,8 @@ func (fd *fileData) wbQueue(i int) {
 		defer cancel()
 		miss, err := c.st.missing(ctx, []string{p.sha})
 		if err == nil && len(miss) > 0 {
+			p.putting, decided = true, true
+			close(p.decided)
 			err = c.st.putChunk(ctx, p.sha, buf)
 		}
 		p.err = err
@@ -139,4 +152,45 @@ func (fd *fileData) wbTake(i int) (string, bool) {
 	return p.sha, p.err == nil
 }
 
-var _ = context.Background
+// wbOpen: chunk i's write-behind PUT of exactly its current bytes is under
+// way (the store did not have the chunk): it is taken from fd.pre and its
+// sha is i's, and the publish names it among the chunks its lease batch
+// waits for (ReqL.Needs) instead of waiting for the PUT before the batch
+// goes. nil: as wbTake (a finished or skipped upload, or none). fd.mu held.
+func (fd *fileData) wbOpen(i int) *preChunk {
+	p := fd.pre[i]
+	if p == nil {
+		return nil
+	}
+	<-p.decided
+	select {
+	case <-p.done:
+		return nil
+	default:
+	}
+	if !p.putting {
+		return nil
+	}
+	delete(fd.pre, i)
+	return p
+}
+
+// wbFinish waits for an open write-behind PUT (wbOpen); a failed one is
+// PUT again from its bytes until it is stored or the client stops (the
+// lease batch naming it waits for this, as for uploadAsync).
+func (c *Client) wbFinish(p *preChunk) error {
+	<-p.done
+	err := p.err
+	for try := 0; err != nil; try++ {
+		c.logf("write-behind chunk %s: %v; uploading it again", p.sha, err)
+		select {
+		case <-c.stop:
+			return err
+		case <-time.After(time.Duration(1<<min(try, 4)) * 100 * time.Millisecond):
+		}
+		ctx, cancel := c.reqCtx()
+		err = c.st.putChunk(ctx, p.sha, p.buf)
+		cancel()
+	}
+	return nil
+}

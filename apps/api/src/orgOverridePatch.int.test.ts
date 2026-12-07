@@ -144,3 +144,28 @@ dbTest('every writer returns with this node\'s cache holding its write and every
   }
   await patchOrgOverride(ORG, { unset: ['maxTotalRamMb'] }, 'reload-order-cleanup');
 });
+
+// A 4 vCPU browser (config.ts browserVcpuFor) is a 4 vCPU, 4 GiB sandbox: the org's per-sandbox caps must
+// take it, or every browser create of the org is refused at the sandbox create. Caps: the org's own, else
+// its tier's (free 2 vCPU/2048 MB, pro 8/16384, enterprise 16/32768), else the platform's.
+dbTest('browserVcpu 4 is taken only with per-sandbox caps that fit it, and the caps then never drop below it', async () => {
+  const FREE = `org_override_free_${process.pid}`;
+  await patchOrgOverride(FREE, { set: { tier: 'free' } }, 'test');
+  await expect(patchOrgOverride(FREE, { set: { browserVcpu: 4 } }, 'test'))
+    .rejects.toThrow('browserVcpu 4 needs the org\'s per-sandbox caps at 4 vCPU and 4096 MB or more (they are 2 vCPU, 2048 MB)');
+  // An enterprise org whose own maxCpu (3) is below it: its own cap wins over its tier's (16).
+  await patchOrgOverride(ORG, { set: { maxCpu: 3 } }, 'test');
+  await expect(patchOrgOverride(ORG, { set: { browserVcpu: 4 } }, 'test')).rejects.toThrow('they are 3 vCPU');
+  expect(current()[FREE].browserVcpu).toBeUndefined();
+  await patchOrgOverride(FREE, { set: { browserVcpu: 4, maxCpu: 4, maxRamMb: 4096 } }, 'test');
+  expect([current()[FREE].browserVcpu, current()[FREE].maxCpu, current()[FREE].maxRamMb]).toEqual([4, 4, 4096]);
+  await expect(patchOrgOverride(FREE, { set: { maxRamMb: 2048 } }, 'test')).rejects.toThrow('needs the org\'s per-sandbox caps');
+  await expect(patchOrgOverride(FREE, { unset: ['maxCpu'] }, 'test')).rejects.toThrow('they are 2 vCPU');
+  // A pro org's tier takes it as it is.
+  await patchOrgOverride(OTHER, { set: { browserVcpu: 4 } }, 'test');
+  expect(current()[OTHER].browserVcpu).toBe(4);
+  // Back to 2: the caps are the org's own business again.
+  await patchOrgOverride(FREE, { unset: ['browserVcpu', 'maxCpu', 'maxRamMb'] }, 'test');
+  await patchOrgOverride(OTHER, { unset: ['browserVcpu'] }, 'test');
+  expect([current()[FREE].browserVcpu, current()[OTHER].browserVcpu, current()[ORG].futureField]).toEqual([undefined, undefined, 'must-survive']);
+});

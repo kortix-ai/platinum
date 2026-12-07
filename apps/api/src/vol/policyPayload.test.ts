@@ -23,16 +23,18 @@ afterAll(async () => { await seed(); });
 
 const RPO = '"reportSave":true,"rpoTargetS":60,"rpoAlertS":60,"backpressureS":900,"backpressureBytes":4294967296';
 const ROOT_TAIL = '"syncBudgetMs":2000,"maxDeferMs":30000';
+// A format 2 single writer under the RPO indexes softly (vold softIndexOK).
+const SOFT_INDEX = '"asyncIndex":true';
 const pinned = (l2: boolean) => {
   const head = `"l2":${l2},"fastAck":${l2},"zstdBody":true,"inlineMeta":true`;
   return [
     // A root disk on a current host.
     [[16, true, 1, true, false], `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":true,"flushDebounceMs":1000,${ROOT_TAIL},${RPO}}`],
     // A format-2 single-writer (work) mount.
-    [[16, false, 2, true, false], `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":false,"flushDebounceMs":1000,"format":2,${ROOT_TAIL},${RPO}}`],
+    [[16, false, 2, true, false], `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":false,"flushDebounceMs":1000,"format":2,${ROOT_TAIL},${SOFT_INDEX},${RPO}}`],
     // The same with explicit commits: whole blocks unless the fast ack is on.
     [[16, false, 2, true, true], l2
-      ? `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":false,"flushDebounceMs":1000,"format":2,${ROOT_TAIL},${RPO}}`
+      ? `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":false,"flushDebounceMs":1000,"format":2,${ROOT_TAIL},${SOFT_INDEX},${RPO}}`
       : `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":true,"flushDebounceMs":1000,${ROOT_TAIL},${RPO}}`],
     // A shared format-2 mount.
     [[16, false, 2, false, false], `{"backgroundMs":5000,"minIntervalMs":2000,${head},"writeBehind":false,"flushDebounceMs":25,"format":2}`],

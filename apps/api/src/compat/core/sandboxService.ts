@@ -194,6 +194,7 @@ export async function listSandboxesPage(
 
 export async function deleteSandbox(auth: AuthCtx, id: string): Promise<void> {
   const full = await resolveFullId(auth, id);
+  // DESTROY(compat-delete-sandbox): the caller's own delete, forwarded to the sandbox route.
   unwrap<any>(await internalRequest(auth, 'DELETE', '/' + full));
 }
 

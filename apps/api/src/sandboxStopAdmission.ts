@@ -5,6 +5,7 @@ import { ulid } from 'ulid';
 import { wakeHost } from './commandWake';
 import { forgetPreviewRoute } from './previewRouteCache';
 import { forkStopKeepsMemory } from './config';
+import { CDP_PORT, STOP_CLOSE, browserSandboxSql } from './browsers/cdpClose';
 
 type StopState = 'running' | 'starting';
 
@@ -58,34 +59,55 @@ export async function claimAndEnqueueSandboxStop(
   if (args.extraWhere) conditions.push(args.extraWhere);
   const policy = policyFor('sandbox.stop');
   const commandId = `cmd_${ulid()}`;
+  // `browser`: the claimed sandbox is a browser's. Its stop may keep the fork's
+  // memory (keepForkMemory, above), and this process closes its open CDP
+  // sockets once the claim committed (browsers/cdpClose.ts), memory kept or not.
   const rows = await database.execute(sql`
     WITH claimed AS (
       UPDATE ${sandboxes}
          SET state = 'stopping'
        WHERE ${and(...conditions)!}
-      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb,
-                (${sandboxes.metadata} ->> 'browser_id') IS NOT NULL AS browser
+      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb, ${browserSandboxSql()} AS browser
+    ), command AS (
+      INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+      SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
+             jsonb_build_object('sandboxId', c.id)
+               || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
+               || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
+               || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`}
+               || ${askKeepForkMemory ? sql`CASE WHEN c.browser THEN jsonb_build_object('keepForkMemory', true) ELSE '{}'::jsonb END` : sql`'{}'::jsonb`},
+             'pending',
+             ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
+             ${policy.maxAttempts}
+        FROM claimed c
+      RETURNING id
     )
-    INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
-    SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
-           jsonb_build_object('sandboxId', c.id)
-             || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
-             || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
-             || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`}
-             || ${askKeepForkMemory ? sql`CASE WHEN c.browser THEN jsonb_build_object('keepForkMemory', true) ELSE '{}'::jsonb END` : sql`'{}'::jsonb`},
-           'pending',
-           ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
-           ${policy.maxAttempts}
-      FROM claimed c
-    RETURNING id
-  `) as Array<{ id: string }>;
+    SELECT command.id AS id, claimed.browser AS browser FROM command, claimed
+  `) as Array<{ id: string; browser?: boolean }>;
   const inserted = rows[0]?.id ?? null;
   if (inserted) {
     // The row says `stopping` from here on, so this process stops signing
     // `running` route hints for it at once, not up to a second later
     // (previewRouteCache.ts). Every stop path claims here.
     forgetPreviewRoute(args.sandboxId);
+    if (rows[0]?.browser === true) closeCdpSockets(args.sandboxId);
     wakeHost(args.hostId);
   }
   return inserted;
+}
+
+/**
+ * A stopping browser's CDP sockets would hang into its frozen guest: this
+ * process closes them now, open or still in their handshake (sandboxProxy.ts
+ * closePreviewSockets). Their URLs stay valid. Also when the stop keeps the
+ * browser's memory (keepForkMemory): Chromium and its tabs come back at the
+ * resume, but the socket would hang just the same while the browser is
+ * paused; a client reconnects with the same URL, which wakes the browser, and
+ * finds the same tabs. Loaded on first use: the stop claim is imported by the
+ * reconciler and its tests, which have no preview proxy.
+ */
+function closeCdpSockets(sandboxId: string): void {
+  import('./sandboxProxy')
+    .then((m) => m.closePreviewSockets(sandboxId, CDP_PORT, STOP_CLOSE.code, STOP_CLOSE.reason))
+    .catch((e: any) => console.warn(`[stop] ${sandboxId}: open CDP sockets not closed: ${e?.message ?? e}`));
 }

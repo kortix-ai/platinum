@@ -83,13 +83,34 @@ curl -X POST "$PT_API_URL/v1/volumes/data/files/upload" -H "Authorization: Beare
 # {"upload_id": "vu_…", "missing": ["3e23…"], "removes": 1, …}: send the missing blocks, then commit the upload.
 ```
 
-- **Order.** The commit removes the paths in `removes` first, then makes the folders in `dirs`, then writes `files`. So removing `/a.txt` and writing `/b.txt` is a rename, and removing `/cfg` and writing `/cfg/new.yaml` replaces the folder.
-- **Folders.** A folder in `removes` goes with everything in it. A path inside it may be named too: `["/cfg", "/cfg.bak", "/cfg/x.yaml"]` removes all three in one commit.
-- **Paths.** A path in `removes` is absolute, not the root, not `/lost+found`, and named once. It must not also be in `files` or `dirs` (`400 bad_request`). A plan may hold only removes, at most 10,000.
-- **All or nothing.** Every path in `removes`, also one inside a removed folder, must exist in the commit the upload was planned on. One that does not refuses the whole commit with `409 path_not_found`, and `path` names it. Nothing changes and the upload is released (`upload_released: true`): plan it again.
-- **Size.** A plan without `overwrite` is refused with `403 quota_exceeded` when what the volume holds, less what its removes free, plus what it writes is over the volume's size. What the volume holds and what a remove frees are counted in filesystem blocks. A removed file frees the blocks it holds, at most its size: a sparse file's holes free nothing, a hardlinked file frees nothing (its other links keep the data), and space reserved but never written (`fallocate`) is not counted. The count reads at most 100,000 paths and 262,144 extents of the removes; past that, the refusal says the upload frees "at least" the bytes counted.
-- **Cancel.** Cancelling an upload whose commit changed nothing (`noop`) answers `200`. Cancelling one that made a commit answers `409 conflict`.
-- **Older servers.** The plan's answer carries `removes`, the number of removes it holds. A server whose volume gateway cannot apply removes refuses the plan with `409 removes_unsupported` and plans nothing. An older API answers without `removes`: the SDKs then cancel the plan and raise `removes_unsupported`.
+The commit removes paths first, then writes files, so removing `/a.txt` and writing `/b.txt` is a rename. A removed folder takes everything in it. If any removed path does not exist, nothing changes and the commit fails with `409 path_not_found`.
+
+### Save only on the version you read
+
+Pass `base_id`, the commit you read, to save only if nobody wrote since.
+
+```ts
+const vol = await client.volumes.get("data");
+const base = vol.headCommitId; // the version you read
+await vol.files.upload((up) => { up.file(new TextEncoder().encode("v2"), "/config.yaml"); },
+  { overwrite: true, base_id: base }); // ConflictError head_moved when another write landed first
+```
+```python
+vol = client.volumes.get("data")
+base = vol.head_commit_id  # the version you read
+vol.files.upload(lambda up: up.file(b"v2", "/config.yaml"), overwrite=True, base_id=base)
+```
+```bash
+# The CLI does not take base_id. Use the SDK or the API (cURL tab).
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/data/files/upload" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"overwrite": true, "base_id": "vc_…", "files": […]}'
+curl -X POST "$PT_API_URL/v1/volumes/data/files/upload/vu_…/commit" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"base_id": "vc_…"}'
+```
+
+If another write landed first, the upload fails with `409 head_moved` and nothing changes. Read the head and upload again. Without `base_id`, a later upload is merged with the other write.
 
 ## Use any S3 client
 
@@ -157,8 +178,8 @@ A sync copies changes. It does not mirror deletes.
 
 | `code` | Status | Meaning |
 | --- | --- | --- |
-| `path_not_found` | 404, 409 | 404: no file at that path, or at that `at`. 409: an upload's commit removes a path its base does not hold, and nothing changed. |
-| `removes_unsupported` | 409 | The volume's gateway cannot apply an upload's removes yet. Nothing was planned. |
+| `path_not_found` | 404, 409 | No file at that path. On an upload (409), a removed path does not exist; nothing changed. |
+| `head_moved` | 409 | Another write landed after the `base_id` you read. Nothing changed. Read the head and upload again. |
 | `payload_too_large` | 413 | A single write was over 64 MiB. Use `files.upload` on a block volume. |
 | `file_too_large` | 413 | The file is larger than the volume. |
 | `sharedfs_unsupported` | 422 | `upload` and `copy` work on block volumes only. |

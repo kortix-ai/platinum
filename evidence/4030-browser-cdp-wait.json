@@ -1,0 +1,93 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-cdp-wait",
+  "pr": 4030,
+  "commit": "f75b051169c6c04e07d73f3c66637eb05e9aa0ea",
+  "claim": "A create whose guest CDP proxy holds every client after its Chromium restart answers in 5252 ms (p50, Dev) instead of failing with a 502 after 94 s (lane: 11 of 103 custom-proxy creates).",
+  "metrics": [
+    {
+      "name": "create's wait for Chromium after a restart that left the guest CDP proxy holding every client",
+      "unit": "ms",
+      "before": 61054,
+      "after": 5252,
+      "n_before": 7,
+      "n_after": 21,
+      "where": "dev",
+      "source": "~/.cache/proxy-create-hang/control.ts (main's waitCdp verbatim, 60 s deadline) and eval3.ts (this commit's waitForCdp), each against a restored Dev browser through POST /v1/sandboxes/:id/exec after kill-at-answer2.js (Chromium killed 0-15 ms after the next one first answers on 9222), 2026-12-04. before: 7 of 8 failed 'Chromium did not answer on its CDP endpoint in time' at 60975-61175 ms, Chromium's own port answering each time (control-run1.log); after: 5117-5518 ms, held reported at 4295-4725 ms, proxy restarted, client through 734-804 ms later (eval-run3.log)."
+    },
+    {
+      "name": "browsers.proxy custom-proxy creates that answered 502 browser_init_failed after 94 s",
+      "unit": "count",
+      "before": 11,
+      "n_before": 103,
+      "where": "lane",
+      "source": "lane CP journal (platinum-lane-cp on 78.232.61.154) 2026-11-29..12-04, ~/.cache/proxy-create-hang/seq.py over cp-browsers.log: every create after the wrong-password 400; 11 answered 502 at 93893-94121 ms, the other 92 answered 201 in 3397-4005 ms."
+    },
+    {
+      "name": "restarts the new wait went through with no proxy restart (proxy not stuck)",
+      "unit": "count",
+      "after": 48,
+      "n_after": 49,
+      "where": "dev",
+      "source": "eval-run1.log, eval-run2.log, eval-run3.log (~/.cache/proxy-create-hang): 48 rounds through on the first probe in 322-2750 ms with 0 proxy restarts; the other round had no Chromium process for over 2 min after one kill and failed with 'no Chromium process runs'."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/cdpWait.test.ts: a guest CDP proxy whose fingerprint session lost its handshake lets the create through within seconds, session on",
+      "kind": "e2e",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/cdpWait.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same fixture (the guest's cdp-proxy.js with a fingerprint, a stand-in Chromium refusing the injector's first handshake) driven by gh/main's waitCdp loop: 'Chromium did not answer on its CDP endpoint in time' at its 25 s deadline, Chromium's own port answering, an 8 s client through at 5025 ms; with the change: through in 4292 ms, 1 proxy restart."
+    },
+    {
+      "id": "apps/api/src/browsers/cdpWait.test.ts: held again after the restart fails at once; a restricted browser is not restarted; a crash loop and a restored guest fail early with what they showed",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/cdpWait.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "gh/main has no such wait: every one of these waits out CDP_READY_TIMEOUT_MS (90 s) and fails with 'Chromium did not answer on its CDP endpoint in time', no reason given."
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts and the other browser suites",
+      "kind": "integration",
+      "command": "mise exec bun@1.4.2 -- bun test, one file per process, private Postgres 18: browsers.int 30 pass, restrictedCdp.int 6, browsers.tenancy.int 7, limits.int 13, browserLive.int 7, browserSigningKeys.int 5, orphans.int 4, templates.int 16, image 18, proxy 19; 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browser_proxy.py::browsers.proxy",
+      "kind": "giga",
+      "command": "the lane runs it on every PR (verify/giga, heavy, serial); its custom-proxy create restarts Chromium through proxy.ts applyLaunch",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "11 of 103 lane runs 2026-11-30..12-04 failed it: 'create with proxy -> 502: browser failed to start: Chromium did not answer on its CDP endpoint in time' (e.g. #3947 79f8bf7ad, 97.0 s)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "f75b051169c6c04e07d73f3c66637eb05e9aa0ea",
+      "detail": "This commit's waitForCdp and in-guest probe, run against restored Dev browsers through the public exec API: 21 of 21 restarts that left the proxy holding got through in 5117-5518 ms; 48 ordinary restarts through with no proxy restart.",
+      "source": "~/.cache/proxy-create-hang/eval3.ts, eval2.ts, eval.ts and their eval-run*.log, Dev, 2026-12-04 11:10-11:40 UTC",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not run from this session; the lane runs browsers.proxy on this PR when it is tested."
+    },
+    {
+      "what": "the create's own wall time with this commit on Dev",
+      "why": "unmerged API code does not run on Dev's control plane; the wait was driven from the workstation through the same exec path into real Dev guests (eval)."
+    }
+  ],
+  "rollback": "Revert the commit. The browser template recipe is unchanged, so no template rebuilds; no data or migration involved.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4030",
+    "https://github.com/kortix-ai/platinum/pull/4000",
+    "https://github.com/kortix-ai/platinum/pull/3947"
+  ]
+}

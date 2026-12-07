@@ -23,6 +23,7 @@ import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from './image';
 import { forwardSandboxProxyMessage } from '../sandboxProxy';
 import { prepareGuestWebSocket } from '../../../edge/src/guestWebSocket';
 import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
+import { _test as fitExec } from './fitWindow';
 import { DB_TIME, expireHandoffs, HANDOFF_POLL_MS, handoffKey, insertHandoff, openHandoffInput, pollHandoffs, type HandoffRecord, type LiveClaims } from './live';
 
 function findChrome(): string | null {
@@ -124,6 +125,9 @@ afterAll(async () => {
 });
 
 type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
+/** Why an agent's command was refused: a CDP error, or for its script (Runtime.evaluate, callFunctionOn)
+ *  the exception it is answered as throwing (liveScope.ts thrownAnswer, #4029). */
+const refusal = (r: Msg): string | undefined => r.error?.message ?? r.result?.exceptionDetails?.text;
 async function cdp(url: string, onEvent: (m: Msg) => void = () => {}) {
   const w = new WebSocket(url);
   await new Promise((r, j) => { w.onopen = r; w.onerror = () => j(new Error('no connection')); });
@@ -297,10 +301,14 @@ test.skipIf(!hasDb)('the ack verdict on real rows: a read that began at or after
     await put(_test.ackKey, { read_at: t.old, idle: false });
     expect(await allow()).toBe(true);
     // The row's own times come back with the verdict.
-    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: true, writtenAt: t.w, inputAt: t.later });
+    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: true, writtenAt: t.w, inputAt: t.later, due: false, waitingOn: [] });
     // Another process whose last read began a microsecond before the write: held; at the write: open.
     await put(`${ACK}xp.a`, { read_at: t.before, idle: false });
     expect(await allow()).toBe(false);
+    // The rows the check waits on are named, with their read and their age, for the hold's log line.
+    const named = (await _test.acksAllow(sbx, hid)).waitingOn ?? [];
+    expect(named).toHaveLength(1);
+    expect(named[0]).toMatch(new RegExp(`^xp\\.a read ${t.before.replace(/[.+]/g, '\\$&')}, written \\d+ ms ago$`));
     await put(`${ACK}xp.a`, { read_at: t.w, idle: false });
     expect(await allow()).toBe(true);
     // A row written just now whose read is a minute old (written before a read, after a pause): held.
@@ -344,24 +352,34 @@ test.skipIf(!hasDb)('a read counts on the database\'s clock: it must begin withi
   expect((await pollHandoffs(db, { after: null, gapMs: _test.ACK_GAP_MS })).counts).toBe(false);
 });
 
-test.skipIf(!hasDb)('expiry is one statement for any number of handoffs, and ends only the ones past their timeout', async () => {
+test.skipIf(!hasDb)('expiry is two statements for any number of handoffs (the fitted ones read, then one UPDATE), puts a fitted window back between them, and ends only the ones past their timeout', async () => {
   const at = Date.now();
+  // The first past its timeout had a person's window fitted (live.ts markHandoffFitted); so had the last, not past it.
   const recs = Array.from({ length: 4 }, (_, i) => ({
     id: `hnd_XPEXP${at}${i}`, browser_id: 'brw_XP', org_id: 'org_xp', sandbox_id: `sbx_01KXPEXP${at}${i}`, status: 'active', block: 'all',
     instructions: null, link_id: 'lvl_XP', started_at: new Date(at - 120_000).toISOString(), ended_at: null, note: null,
-    expires_at: new Date(i < 3 ? at - 1000 : at + 60_000).toISOString(),
+    expires_at: new Date(i < 3 ? at - 1000 : at + 60_000).toISOString(), ...(i === 0 || i === 3 ? { fitted: true } : {}),
   })) as HandoffRecord[];
   const statements: string[] = [];
   const counted = { execute: (q: any) => { statements.push('x'); return db.execute(q); } };
+  // The guest stood in for at its exec (fitWindow.ts): each restore it is asked for, in order with the statements.
+  fitExec.setExec(async (_sbx, cmd) => {
+    const [nonce, request] = cmd.slice(-2) as [string, string];
+    const r = JSON.parse(request);
+    statements.push(`${r.op} ${r.handoff}`);
+    return { exit_code: 0, stdout: `fit ${nonce}: restored 1 window(s) of ${r.handoff} (pt-window-fit/v1)\n` };
+  });
   try {
     for (const r of recs) await db.execute(sql`INSERT INTO region_state (key, value, updated_by) VALUES (${handoffKey(r.sandbox_id)}, ${JSON.stringify(r)}::jsonb, 'test')`);
     const ended = await expireHandoffs(recs.map((r) => r.sandbox_id), counted);
-    expect(statements.length).toBe(1);
+    // Read, the window back, then the UPDATE that lets the agent act; the fitted one not past its end untouched.
+    expect(statements).toEqual(['x', `restore ${recs[0]!.id}`, 'x']);
     expect(ended.map((r) => r.id).sort()).toEqual(recs.slice(0, 3).map((r) => r.id).sort());
     expect(ended.every((r) => r.status === 'timeout')).toBe(true);
     const rows = rowsOf(await db.execute(sql`SELECT value->>'status' AS status FROM region_state WHERE key = ${handoffKey(recs[3]!.sandbox_id)}`));
     expect(rows[0].status).toBe('active');
   } finally {
+    fitExec.setExec(null);
     for (const r of recs) await db.execute(sql`DELETE FROM region_state WHERE key = ${handoffKey(r.sandbox_id)}`);
   }
 });
@@ -483,7 +501,7 @@ test.skipIf(!run)('a process that went idle (its last CDP connection closed) hol
     // Its next agent connection waits for a read (its row written first), as at a cold start: held for the handoff.
     const again = await cdp(`ws://127.0.0.1:${b.port}/?sbx=${sbx}`);
     const a2 = (await again.call('Target.attachToTarget', { targetId, flatten: true })).result.sessionId as string;
-    expect((await again.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a2)).error?.message).toContain(`a person has control of this browser (handoff ${hid})`);
+    expect(refusal(await again.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a2))).toContain(`a person has control of this browser (handoff ${hid})`);
     again.close(); person.close();
   } finally {
     await cleanUp(sbx, rec);
@@ -533,9 +551,11 @@ test.skipIf(!run)('a process that starts cold during a stall opens the agent hel
     const person = await cdp(`ws://127.0.0.1:${cp.port}/?sbx=${sbx}&h=${hid}`);
     const s = (await person.call('Target.attachToTarget', { targetId, flatten: true })).result.sessionId as string;
     expect((await person.call('Input.insertText', { text: secret }, s)).error).toBeUndefined();
-    // The stall, and a process that has never read starting in it.
+    // The stall, and a process that has never read starting in it. Its agent's commands wait 300 ms
+    // each for a first read (liveRelay AGENT_WAIT_MS is 5 s), so all of them meet the stall itself
+    // and are refused as fenced, not held by a read that landed after it.
     const lock = await lockRegionState(6000);
-    const b = await otherProcess();
+    const b = await otherProcess({ AGENT_WAIT_MS: '300' });
     const t0 = Date.now();
     const agent = await cdp(`ws://127.0.0.1:${b.port}/?sbx=${sbx}`);
     const openedMs = Date.now() - t0;
@@ -551,11 +571,11 @@ test.skipIf(!run)('a process that starts cold during a stall opens the agent hel
     for (let i = 0; i < 50 && !b.lines.some((l) => l.startsWith(`GATE ${sbx} ${hid} `)); i++) await Bun.sleep(100);
     const after = await tries();
     console.log(`[live xp] cold during a stall: agent connected in ${openedMs} ms (fenced at ${b.at('FENCED ') - t0} ms), attach ${a ? 'kept' : 'refused'}; `
-      + `during the stall ${stalled.filter((r) => r.error).length}/3 refused (${String(stalled[0]?.error?.message).slice(0, 120)}...); `
-      + `read the handoff ${b.at(`GATE ${sbx} ${hid} `) - releasedAt} ms after the lock went; then ${after.filter((r) => r.error).length}/3 refused`);
+      + `during the stall ${stalled.filter((r) => refusal(r)).length}/3 refused (${String(refusal(stalled[0])).slice(0, 120)}...); `
+      + `read the handoff ${b.at(`GATE ${sbx} ${hid} `) - releasedAt} ms after the lock went; then ${after.filter((r) => refusal(r)).length}/3 refused`);
     expect(a).toBeDefined();
-    expect(stalled.every((r) => r.error?.message?.includes('cannot rule out that a person has control of this browser'))).toBe(true);
-    expect(after.every((r) => r.error?.message?.includes(`a person has control of this browser (handoff ${hid})`))).toBe(true);
+    expect(stalled.every((r) => refusal(r)?.includes('cannot rule out that a person has control of this browser'))).toBe(true);
+    expect(after.every((r) => refusal(r)?.includes(`a person has control of this browser (handoff ${hid})`))).toBe(true);
     expect(JSON.stringify([...stalled, ...after])).not.toContain(secret);
     agent.close(); person.close(); await b.stop();
   } finally {

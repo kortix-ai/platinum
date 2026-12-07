@@ -129,6 +129,26 @@ s3Test('a fork of a 10 GiB volume is made at the org\'s 100 GiB, sharing every b
   expect(await getObject(s3, `${commitDir(s3.cfg, orgId, src.vol.id, src.at.id)}image.json`)).toEqual(src.image);
 });
 
+s3Test('a fork asked for a size class (a runner cache\'s size_gb) grows past the eager size, within the org\'s limit', async () => {
+  const { forkVolume } = await import('./service');
+  const { patchOrgOverride } = await import('../config');
+  await patchOrgOverride(orgId, { set: { volMaxGiB: 250 } }, 'forkGrow.int.test');
+  try {
+    const src = await source();
+    const big = await forkVolume(src.vol, src.at, `asked-${Date.now()}`, author, { sizeGiB: 250 });
+    vols.push(big.id);
+    expect(Number(big.maxBytes)).toBe(250 * GIB);
+    const [head] = await pg`SELECT * FROM volume_commits WHERE id = ${big.headCommitId}`;
+    expect(Number(head!.size_bytes)).toBe(250 * GIB);
+    // Never past the org's limit, whatever was asked.
+    const capped = await forkVolume(src.vol, src.at, `asked-cap-${Date.now()}`, author, { sizeGiB: 500 });
+    vols.push(capped.id);
+    expect(Number(capped.maxBytes)).toBe(250 * GIB);
+  } finally {
+    await patchOrgOverride(orgId, { set: { volMaxGiB: 100 } }, 'forkGrow.int.test');
+  }
+});
+
 s3Test('a root-volume fork, a source at the limit and the flag off all keep the source\'s size', async () => {
   const { forkVolume } = await import('./service');
   const { setConfig, K } = await import('../config');
