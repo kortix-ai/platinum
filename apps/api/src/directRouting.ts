@@ -37,7 +37,7 @@ import { ROUTE_CACHE_TTL_MS } from './previewRouteCache';
 import { bumpRequests } from './requestMeter';
 import { touchActivity } from './sandboxProxy';
 import { BROWSER_PORT } from './browsers/image';
-import { HANDOFF_KEY_PREFIX } from './browsers/live';
+import { HANDOFF_KEY_PREFIX } from './browsers/handoffKey';
 import { isCurrent, RESTRICTED_ENV_SQL } from './browsers/restrictedGate';
 import { sandboxesEndingOnIdle } from './compat/browsers/heldActivity';
 import { markDirectHost } from './directClose';
