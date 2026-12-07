@@ -42,7 +42,7 @@ import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { platformSweepIO } from './platformSweep';
-import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
+import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, verifyHeldMeta, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
@@ -2594,6 +2594,20 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     await flushPendingMeta().catch((e) => console.warn(`[vol] metadata flush: ${e?.message ?? e}`));
     await reconcileFastAck().catch((e) => console.warn(`[vol] fast-ack reconcile: ${e?.message ?? e}`));
     await healStalePending().catch((e) => console.warn(`[vol] fast-ack heal: ${e?.message ?? e}`));
+  });
+  // Flushed inline metadata read back from the bucket and rehashed about 1 h
+  // and 24 h after its flush, written back when it is gone or wrong, and
+  // dropped at 48 h (vol/meta.ts verifyHeldMeta). 400 rows a tick at most:
+  // about 2.3M a day, against about 0.9M checks a day due on prod (2026-12-07).
+  every(15_000, 'held-meta', async () => {
+    const r = await verifyHeldMeta();
+    if (r.lost || r.retried) console.log(`[vol] held metadata: checked=${r.checked} passed=${r.passed} lost=${r.lost} healed=${r.healed} dropped=${r.dropped} pruned=${r.pruned} retried=${r.retried}`);
+  });
+  // The scrub (vol/scrub.ts): recent commits and every head checked against
+  // the bucket, about 20 requests a second, so a lost object pages in minutes.
+  every(60_000, 'scrub', async () => {
+    const r = await (await import('./scrub')).runScrub();
+    if (r.missing || r.wrapped) console.log(`[vol-scrub] commits=${r.commits} heads=${r.heads} objects=${r.objects} requests=${r.requests} missing=${r.missing} healed=${r.healed}${r.wrapped ? ' (pass done)' : ''}`);
   });
   // Optional mounts the control plane holds (vol/optionalMounts.ts): retried
   // with backoff and attached once they can be. A short tick: a held mount is

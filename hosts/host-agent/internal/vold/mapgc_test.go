@@ -161,3 +161,107 @@ func TestGCMapsBoundedPerPass(t *testing.T) {
 		t.Fatalf("removed %d, want the limit 4", n)
 	}
 }
+
+// 2026-12-03: object storage lost map segments it had acknowledged, and this
+// pass then deleted the last host copies, among them segments a cached head
+// image on node-7 still named. A cached image's segments stay as long as the
+// image does, mounted or not.
+func TestGCMapsKeepsSegmentsOfCachedImages(t *testing.T) {
+	r := newGCRig(t)
+	seg := gcSha(20)
+	r.writeImage(5*time.Hour, seg) // a closed mount's head, cached, no state file left
+	p := r.writeMap(seg, 5*time.Hour)
+	if n := r.d.gcMaps(r.now, time.Hour, 100); n != 0 || !r.exists(p) {
+		t.Fatalf("removed %d, segment kept=%v: a cached image's segment must stay", n, r.exists(p))
+	}
+}
+
+// An image is kept imageKeepAge after it was last written or opened, and
+// every segment it names with it: on a host that committed it, that is a
+// second copy of the segments for as long as the control plane holds its own
+// (vol/meta.ts META_HOLD_MS). Past that, an image nothing names goes, and its
+// segments after it.
+func TestGCMapsImagesOutliveTheHoldThenGo(t *testing.T) {
+	r := newGCRig(t)
+	within, stale, liveSeg := gcSha(21), gcSha(22), gcSha(23)
+	keptImg := r.writeImage(imageKeepAge-time.Hour, within) // written by this host's commit 47 h ago
+	staleImg := r.writeImage(imageKeepAge+time.Hour, stale)
+	liveImg := r.writeImage(imageKeepAge+time.Hour, liveSeg)
+	r.openMount("m1", mountState{BaseRef: CommitRef{ImageSha: liveImg}})
+	pWithin := r.writeMap(within, imageKeepAge-time.Hour)
+	pStale := r.writeMap(stale, imageKeepAge+time.Hour)
+	pLive := r.writeMap(liveSeg, imageKeepAge+time.Hour)
+
+	if n := r.d.gcMaps(r.now, time.Hour, 100); n != 2 {
+		t.Fatalf("removed %d, want 2 (the stale image and its segment)", n)
+	}
+	img := func(sha string) string { return filepath.Join(r.dir, "images", sha) }
+	if r.exists(img(staleImg)) || r.exists(pStale) {
+		t.Error("an image past the hold that nothing names, or its segment, was kept")
+	}
+	for name, p := range map[string]string{"image within the hold": img(keptImg), "its segment": pWithin, "live image past the hold": img(liveImg), "its segment ": pLive} {
+		if !r.exists(p) {
+			t.Errorf("%s was removed", name)
+		}
+	}
+}
+
+// A queued job names the image it will walk: an index build, a chunk write
+// behind the ack, a metadata flush not done yet (which names its segments
+// itself). Old or not, those stay.
+func TestGCMapsKeepsWhatPendingJobsName(t *testing.T) {
+	r := newGCRig(t)
+	old := imageKeepAge + time.Hour
+	idxSeg, behindSeg, flushSeg := gcSha(24), gcSha(25), gcSha(26)
+	idxImg := r.writeImage(old, idxSeg)
+	behindImg := r.writeImage(old, behindSeg)
+	pIdx, pBehind, pFlush := r.writeMap(idxSeg, old), r.writeMap(behindSeg, old), r.writeMap(flushSeg, old)
+	write := func(dir, name string, v any) {
+		if err := os.MkdirAll(filepath.Join(r.dir, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(v)
+		if err := os.WriteFile(filepath.Join(r.dir, dir, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("index-jobs", "vc_1.json", indexJob{Ref: CommitRef{CommitID: "vc_1", ImageSha: idxImg}})
+	write("behind", "vc_2.json", behindJob{Ref: CommitRef{CommitID: "vc_2", ImageSha: behindImg}})
+	write("behind", "vc_2.files", []string{"not a job"})
+	write("metapending", "vc_3.json", metaPending{CommitID: "vc_3", Meta: []MetaObject{{Kind: MetaMaps, Sha: flushSeg}}})
+
+	if n := r.d.gcMaps(r.now, time.Hour, 100); n != 0 {
+		t.Fatalf("removed %d, want 0", n)
+	}
+	for name, p := range map[string]string{"index job's segment": pIdx, "behind job's segment": pBehind, "pending flush's segment": pFlush,
+		"index job's image": filepath.Join(r.dir, "images", idxImg), "behind job's image": filepath.Join(r.dir, "images", behindImg)} {
+		if !r.exists(p) {
+			t.Errorf("%s was removed", name)
+		}
+	}
+
+	// A job file that does not parse: nothing is removed at all.
+	write("index-jobs", "vc_4.json", "{")
+	stale := r.writeImage(old, gcSha(27))
+	if n := r.d.gcMaps(r.now, time.Hour, 100); n != 0 || !r.exists(filepath.Join(r.dir, "images", stale)) {
+		t.Fatalf("removed %d with a torn job file: want nothing", n)
+	}
+}
+
+// Opening an image from the cache counts as a use: a volume opened every
+// day keeps its cached image and segments however old the commit is.
+func TestTouchCachedImageRefreshesOldFilesOnly(t *testing.T) {
+	r := newGCRig(t)
+	old := r.writeImage(imageKeepAge+time.Hour, gcSha(28))
+	young := r.writeImage(10*time.Minute, gcSha(29))
+	p, q := filepath.Join(r.dir, "images", old), filepath.Join(r.dir, "images", young)
+	qBefore, _ := os.Stat(q)
+	touchCached(p, r.now)
+	touchCached(q, r.now)
+	if st, _ := os.Stat(p); r.now.Sub(st.ModTime()) > time.Minute {
+		t.Errorf("an old cached image was not refreshed: %s", st.ModTime())
+	}
+	if st, _ := os.Stat(q); !st.ModTime().Equal(qBefore.ModTime()) {
+		t.Error("a young image was written again on every open")
+	}
+}
