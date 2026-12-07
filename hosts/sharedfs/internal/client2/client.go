@@ -67,6 +67,9 @@ type Config struct {
 	FuseDebug bool
 	Verbose   bool
 	NoLeases  bool // P3 delegations off (pure shared mode)
+	// NoLockDeleg: every lock op goes to metad, none is served under a
+	// directory lease (dlocks.go). A/B and tests.
+	NoLockDeleg bool
 	// AppendPublish: O_APPEND data is published as before the hot-file
 	// change (conditional publish of the whole file, rebase on ESTALE,
 	// one publish per close under the file lock). A/B only.
@@ -252,6 +255,8 @@ type Client struct {
 	noAppendOp      atomic.Bool                       // metad answered OAppend "unknown op": publish O_APPEND data instead
 	noChunkAppend   atomic.Bool                       // metad places appends only in inline files: publish O_APPEND data to a file with chunks
 	noMerge         atomic.Bool                       // metad refused a merge publish (EINVAL): classic publishes only (merge.go)
+	noChunkWait     atomic.Bool                       // tests: never name in-flight chunks in a batch (wait for uploads first)
+	noDelta         atomic.Bool                       // metad answered a delta PUT 400 (it predates them): whole chunks only
 	noCreateData    atomic.Bool                       // metad took no content on a create: create, then publish (ops.go createEntryWith)
 	testDropPublish atomic.Bool                       // tests: the next publish commits but its response is dropped
 	testAfterBatch  atomic.Pointer[func([]wire2.Req)] // tests: called by the flusher after a lease batch committed
@@ -273,6 +278,7 @@ type Client struct {
 	names   nameMap      // last seen names (notify.go)
 	lockTTL atomic.Int64 // metad's lock lease (ns): RespL.LockTTL, else measured from Expires
 	locks   lockTable    // advisory locks held through metad (locks.go)
+	dlocks  dlockTable   // locks served under a directory lease (dlocks.go)
 	exps    expSet       // fastfuse experiments (exps.go)
 
 	reclaimOnce sync.Once
@@ -286,6 +292,7 @@ type Client struct {
 	stats  stats
 	q      quota // quota.go
 	stop   chan struct{}
+	sw     subWake // recalls of subleased leases (sublease.go)
 	gmu    sync.Mutex
 	gone   goneState // the volume was deleted (gone.go)
 
@@ -306,6 +313,12 @@ type stats struct {
 	publishes      atomic.Int64
 	createData     atomic.Int64 // shared creates that carried the file's content (one transaction, no publish)
 	patches        atomic.Int64 // publishes sent as a patch on the base list
+	deltaPuts      atomic.Int64 // chunks PUT as a delta on their base chunk (wire2/delta.go)
+	needBatches    atomic.Int64 // lease batches sent naming chunks still being PUT (ReqL.Needs)
+	wbNamed        atomic.Int64 // write-behind PUTs named in a batch instead of waited for (wbOpen)
+	dlockOps       atomic.Int64 // lock ops served under a directory lease (dlocks.go)
+	dlockFiles     atomic.Int64 // files whose locks started being served under a lease
+	dlockRefused   atomic.Int64 // of the starts asked of metad, refused
 	patchStale     atomic.Int64 // patches refused (another writer's version): rebased and resent
 	merges         atomic.Int64 // merge publishes (merge.go)
 	fills          atomic.Int64 // unfilled chunks completed from their base (merge.go)
@@ -331,6 +344,7 @@ type stats struct {
 	leases         atomic.Int64
 	releases       atomic.Int64
 	recalls        atomic.Int64
+	subleases      atomic.Int64 // sublease terms given (sublease.go)
 	localOps       atomic.Int64
 	batches        atomic.Int64
 	batchFails     atomic.Int64
@@ -368,6 +382,7 @@ type stats struct {
 	rd             [rdN]atomic.Int64 // where lookups / getattrs were answered (rd* below)
 	frameWait      samples           // event frame received -> taken by the applier
 	readBarriers   atomic.Int64      // server reads that waited for this client's own unacked lease ops
+	readLoads      atomic.Int64      // dirs loaded under our lease because this mount read them busily (readLoad)
 }
 
 // read-path sources (Stats "reads"): cache hits and why a read went to metad.
@@ -833,6 +848,9 @@ func (c *Client) getattr(ino uint64, force bool) (*wire2.Inode, syscall.Errno) {
 // getattrAt: getattr; cto marks an open's check (Req.CTO: metad first
 // recalls another client's lease over the file).
 func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.Errno) {
+	if cto && !c.inoLoaded(ino) && !c.isLoaded(ino) {
+		c.readLoad(c.parentOf(ino)) // an open in a dir we read busily under our lease
+	}
 	if c.inoLoaded(ino) || c.isLoaded(ino) { // authoritative under our lease
 		if in := c.cachedInode(ino); in != nil {
 			c.stats.rd[rdAttrLeased].Add(1)
@@ -876,6 +894,9 @@ func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.E
 	c.pinRead(0, "", ino, r.At)
 	if fd := c.fileIf(ino); fd != nil {
 		fd.observe(r.Inode)
+	}
+	if cto {
+		c.noteRead(c.parentOf(ino))
 	}
 	return r.Inode, 0
 }
@@ -925,6 +946,9 @@ func (c *Client) lookupSrc(parent uint64, name string, server bool) (*wire2.Inod
 }
 
 func (c *Client) lookupSrc1(parent uint64, name string, server bool) (*wire2.Inode, bool, syscall.Errno) {
+	if !server && !c.isLoaded(parent) {
+		c.readLoad(parent) // a lookup in a dir we read busily under our lease
+	}
 	if c.isLoaded(parent) {
 		c.mu.Lock()
 		e, in, ok := c.dirent(parent, name)
@@ -1004,6 +1028,7 @@ func (c *Client) lookupSrc1(parent uint64, name string, server bool) (*wire2.Ino
 	if fd := c.fileIf(r.Inode.Ino); fd != nil {
 		fd.observe(r.Inode)
 	}
+	c.noteRead(parent)
 	return r.Inode, true, 0
 }
 
@@ -1089,8 +1114,11 @@ func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, 
 func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inode, noXa []uint64, _ syscall.Errno) {
 	cursor := ""
 	for {
-		r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: ino, Cursor: cursor, Limit: 1000}, Plus: true})
+		r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: ino, Cursor: cursor, Limit: 1000}, Plus: true, PlusRaw: true})
 		if errno != 0 {
+			return nil, nil, nil, errno
+		}
+		if errno := takeInline(r); errno != 0 {
 			return nil, nil, nil, errno
 		}
 		all = append(all, r.Dirents...)
@@ -1113,6 +1141,33 @@ func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inod
 		cursor = r.Cursor
 	}
 	return all, plus, noXa, 0
+}
+
+// takeInline puts the inline bytes a readdirplus answer carried in its
+// payload (RespL.InlineLens) back into its inodes. An answer whose lengths
+// do not match its payload is refused (EIO): an inode left without the
+// bytes it names would read as zeros.
+func takeInline(r *wire2.RespL) syscall.Errno {
+	if r.InlineLens == nil {
+		return 0
+	}
+	if len(r.InlineLens) != len(r.Inodes) {
+		return syscall.EIO
+	}
+	off := 0
+	for i, n := range r.InlineLens {
+		if n < 0 || n > wire2.InlineMax || off+n > len(r.Data) {
+			return syscall.EIO
+		}
+		if n > 0 {
+			r.Inodes[i].Inline = r.Data[off : off+n : off+n]
+		}
+		off += n
+	}
+	if off != len(r.Data) {
+		return syscall.EIO
+	}
+	return 0
 }
 
 func (c *Client) prefetchAttrs(inos []uint64) {

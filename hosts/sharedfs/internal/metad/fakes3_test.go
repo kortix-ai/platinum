@@ -33,7 +33,10 @@ type fakeS3 struct {
 	// beforeDelete, when set, runs (unlocked) before a DELETE is applied
 	beforeDelete func(key string)
 	now          time.Time // mtime of new objects (zero: the real clock)
-	url          string
+	// putDelay: each object PUT takes this long first (a remote store's
+	// latency), outside the lock so PUTs overlap
+	putDelay time.Duration
+	url      string
 }
 
 func (f *fakeS3) setNow(t time.Time) {
@@ -70,8 +73,19 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 			return
 		}
 		key := r.URL.Path
+		if r.Method == http.MethodPut && f.putDelay > 0 && strings.Count(key, "/") > 1 {
+			time.Sleep(f.putDelay)
+		}
 		if r.Method == http.MethodDelete && f.beforeDelete != nil {
 			f.beforeDelete(key)
+		}
+		// an object's body is read and checked before the lock, so PUTs
+		// in flight overlap as they do on a real store
+		var body []byte
+		var bodyOK bool
+		if r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") == "" {
+			body, _ = io.ReadAll(r.Body)
+			bodyOK = shaHex(body) == r.Header.Get("x-amz-content-sha256")
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -103,8 +117,8 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 				fmt.Fprint(w, "<CopyObjectResult></CopyObjectResult>")
 				return
 			}
-			b, _ := io.ReadAll(r.Body)
-			if shaHex(b) != r.Header.Get("x-amz-content-sha256") {
+			b := body
+			if !bodyOK {
 				w.WriteHeader(400)
 				return
 			}

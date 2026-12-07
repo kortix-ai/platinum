@@ -746,13 +746,15 @@ create). An exit in another AS than asked is refused with 502
 `proxy_exit_asn_mismatch`; with `strict_target`, one placed outside the state or
 city with 502 `proxy_exit_outside_target`; otherwise a city or state is
 reported (`exit_in_target`, `residential_exit`), not enforced.
-Unverified: IPRoyal's city names of more than one word. Its docs give
-single-word examples only (`_city-berlin`), and the panel and API send the
-name with spaces and punctuation removed (`_city-newyork`); the giga check's
-IPRoyal city case uses a one-word city. Until a multi-word city is seen to land
-there (`exit_in_target: true` for, say, New York through IPRoyal alone), treat
-IPRoyal multi-word cities as unverified; Bright Data and Massive document
-multi-word names.
+IPRoyal's city names of more than one word: its docs give single-word examples
+only (`_city-berlin`); a multi-word name is sent with spaces and punctuation
+removed, and lands (Dev 2026-12-06, IPRoyal alone: "Los Angeles" as
+`_city-losangeles`, exit_in_target true). Its list names some cities otherwise
+than people do: New York is "New York City", and `_city-newyork` is refused
+with 503 on every session (0/10 creates), so "New York" is sent as
+`_city-newyorkcity` (`residentialTargeting.ts` IPROYAL_CITY_CODES). A city
+whose every race try the provider refuses at once is reported as such in the
+create's error. Bright Data and Massive document multi-word names.
 
 Bright Data residential is for KYC-verified companies only. Port 44445 goes
 with Bright Data's current certificate; 22225 and 33335 went with the

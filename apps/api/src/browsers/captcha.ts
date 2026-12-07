@@ -404,8 +404,12 @@ export type SolveOutcome =
 let HOLD_MS = 25_000;
 /** Test-only: how long a call holds the agent open. */
 export function __setCaptchaHoldForTests(ms: number | null): void { HOLD_MS = ms ?? 25_000; }
-const POLL_FIRST_MS = 1000;
-const POLL_MS = 2000;
+/**
+ * How long to wait before asking the solver about a task again, by the task's age: every second while it is young
+ * (most solves end within 30 s, and each second of polling lag is a second the page waits), then every 3 s. The
+ * solver answers at most 120 asks per task and keeps a result 5 minutes: 30 asks, then 90 more over the rest.
+ */
+export const pollDelayMs = (ageMs: number): number => (ageMs < 30_000 ? 1000 : 3000);
 /** The solver keeps a result for 5 minutes: a pending row older than this has none to fetch. */
 const PENDING_MAX_MS = 6 * 60_000;
 
@@ -495,7 +499,7 @@ export async function settleSolved(id: string, solution: Solution, now: Date = n
 async function follow(row: SolveRow, untilMs: number): Promise<SolveOutcome> {
   const type = row.type as CaptchaType;
   for (let i = 0; Date.now() < untilMs; i++) {
-    await sleep(i < 3 ? POLL_FIRST_MS : POLL_MS);
+    await sleep(pollDelayMs(Date.now() - new Date(row.createdAt).getTime()));
     let st;
     try { st = await taskResult(type, row.taskId!); }
     catch (e) {

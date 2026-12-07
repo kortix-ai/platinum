@@ -2,8 +2,9 @@
 // what the keeper retires and fills. The claim itself is warmPool.int.test.ts (a real Postgres).
 import { describe, expect, test } from 'bun:test';
 import {
-  bucketName, bucketOfKey, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
+  bucketName, bucketOfKey, fillLimits, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
 } from './warmPool';
+import { __setConfigValueForTest } from '../config';
 
 const ALL: PoolBucket[] = parseBuckets('headless,headless:US,headful,headful:US');
 
@@ -33,7 +34,7 @@ describe('which creates a pool serves', () => {
     const refused: Record<string, unknown>[] = [
       { profileId: 'bpf_x' }, { fingerprint: { country: 'DE' } }, { fingerprint: false }, { viewport: { width: 800, height: 600 } },
       { start_url: 'https://example.com' }, { extensions: [{ id: 'ext' }] }, { credentialIds: ['crd_1'] }, { web_bot_auth: true },
-      { solve_captchas: true }, { captcha: { mode: 'solve' } }, { mode: 'auto' }, { record: true }, { cdp_access: 'restricted' },
+      { solve_captchas: true }, { captcha: { solve: 'auto' }, solve_captchas: true }, { mode: 'auto' }, { record: true }, { cdp_access: 'restricted' },
       { console_events: true }, { persist: true }, { exclusive: true }, { prepare: () => {} }, { loadProfile: () => {} },
       { proxy: { type: 'custom', server: 'http://p:1' } }, { proxy: { type: 'managed' } }, { proxy: { type: 'managed', country: 'US', state: 'CA' } },
       { proxy: { type: 'managed', country: 'US', network: 'mobile' } }, { proxy: { type: 'managed', country: 'DE' } },
@@ -41,6 +42,33 @@ describe('which creates a pool serves', () => {
       { some_new_field: 1 },
     ];
     for (const input of refused) expect([input, poolBucketOf(input, ALL)]).toEqual([input, null]);
+  });
+
+  // Dev 2026-12-06: every create with captcha settings or a fingerprint went cold. What a pooled browser
+  // already is, or what the claim puts in before the hand-out, is served now.
+  test('the built-in CAPTCHA solving (installed at the claim) and a fingerprint the pooled browser already has are served', () => {
+    expect(poolBucketOf({ captcha: { solve: 'auto' } }, ALL)).toEqual({ kind: 'headless', country: null });
+    expect(poolBucketOf({ captcha: { solve: 'auto', max_solves: 3 }, proxy: { type: 'managed', country: 'US' } }, ALL)).toEqual({ kind: 'headless', country: 'US' });
+    // Its platform is the pool's (browsers.default_platform); a country only with that managed proxy's exit.
+    expect(poolBucketOf({ fingerprint: { platform: 'linux' } }, ALL, 'linux')).toEqual({ kind: 'headless', country: null });
+    expect(poolBucketOf({ fingerprint: { platform: 'windows' } }, ALL, 'windows')).toEqual({ kind: 'headless', country: null });
+    expect(poolBucketOf({ fingerprint: { country: 'us', platform: 'linux' }, proxy: { type: 'managed', country: 'US' } }, ALL, 'linux')).toEqual({ kind: 'headless', country: 'US' });
+    expect(poolBucketOf({ fingerprint: {} }, ALL)).toEqual({ kind: 'headless', country: null });
+  });
+
+  test('a fingerprint the pooled browser does not have, or CAPTCHA solving it cannot take, is the regular path', () => {
+    const refused: Array<[Record<string, unknown>, string]> = [
+      [{ fingerprint: { platform: 'mac' } }, 'linux'],
+      [{ fingerprint: { country: 'US' } }, 'linux'],
+      [{ fingerprint: { country: 'DE' }, proxy: { type: 'managed', country: 'US' } }, 'linux'],
+      [{ fingerprint: { timezone: 'Europe/Berlin' } }, 'linux'],
+      [{ fingerprint: { locale: 'de-DE' }, proxy: { type: 'managed', country: 'US' } }, 'linux'],
+      [{ fingerprint: false }, 'linux'],
+      [{ fingerprint: 'linux' }, 'linux'],
+      [{ captcha: 'auto' }, 'linux'],
+      [{ captcha: { solve: 'auto' }, auto: { mode: 'auto' } }, 'linux'],
+    ];
+    for (const [input, platform] of refused) expect([input, poolBucketOf(input, ALL, platform)]).toEqual([input, null]);
   });
 
   test('only the configured buckets are served', () => {
@@ -124,5 +152,18 @@ describe('the keeper', () => {
       { orgId: 'org_a', key: 'headless/aaaa', bucket: 'headless', n: 1 },
       { orgId: 'org_a', key: 'headless:US/dddd', bucket: 'headless:US', n: 2 },
     ]);
+  });
+  test('fills at once: 2 per org and 6 in all unless browsers.warm_pool_fills says more', () => {
+    __setConfigValueForTest('browsers.warm_pool_fills', undefined);
+    try {
+      expect(fillLimits()).toEqual({ perOrg: 2, all: 6 });
+      __setConfigValueForTest('browsers.warm_pool_fills', 4);
+      expect(fillLimits()).toEqual({ perOrg: 4, all: 6 });
+      // One org's fills never wait on the all-orgs cap below its own.
+      __setConfigValueForTest('browsers.warm_pool_fills', 8);
+      expect(fillLimits()).toEqual({ perOrg: 8, all: 8 });
+      // The registry refuses what the admin route refuses: 0, fractions, past 8.
+      for (const bad of [0, 2.5, 9]) expect(() => __setConfigValueForTest('browsers.warm_pool_fills', bad)).toThrow();
+    } finally { __setConfigValueForTest('browsers.warm_pool_fills', undefined); }
   });
 });
