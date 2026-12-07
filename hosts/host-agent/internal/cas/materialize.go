@@ -622,7 +622,10 @@ func (m *Materializer) Fresh(ctx context.Context, bucket, manifestS3Key, rootfsP
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	info, err := m.statManifest(hctx, bucket, manifestS3Key)
 	cancel()
-	return err == nil && info.ETag != "" && info.ETag == cachedEtag
+	if err != nil || info.ETag == "" || info.ETag != cachedEtag {
+		return false
+	}
+	return m.sameCachedFile(rootfsPath, fi, cached)
 }
 
 func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func())) error {
@@ -688,7 +691,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 			// costs one more round-trip instead of a whole re-materialize.
 			curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key)
 			switch {
-			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && pinnedFresh:
+			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && pinnedFresh && m.sameCachedFile(rootfsPath, fi, cached):
 				if stats != nil {
 					*stats = MaterializeStats{Outcome: materializeOutcomeFresh}
 				}
@@ -1998,4 +2001,17 @@ func sweepStaleTmp(rootfsPath string, olderThan time.Duration) {
 		}
 		_ = os.Remove(filepath.Join(dir, e.Name()))
 	}
+}
+
+// A HEAD performed outside the publication fence cannot certify a file that
+// eviction detached while the request was in flight.
+func (m *Materializer) sameCachedFile(path string, before os.FileInfo, sidecar []byte) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || m.inflight[path] != nil {
+		return false
+	}
+	current, err := os.ReadFile(path + ".manifest-etag")
+	return err == nil && string(current) == string(sidecar)
 }

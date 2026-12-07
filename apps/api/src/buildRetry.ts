@@ -573,8 +573,9 @@ export function isVanishedJailResume(op?: string | null, errorMessage?: string |
 }
 
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
-  return op === 'sandbox.delete'
-    && /deferred: another command is still executing/i.test(errorMessage ?? '');
+  return (op === 'sandbox.delete'
+    && /deferred: another command is still executing/i.test(errorMessage ?? ''))
+    || (op === 'template.evict' && (errorMessage ?? '').startsWith('template.evict deferred: materialize in flight:'));
 }
 
 /**

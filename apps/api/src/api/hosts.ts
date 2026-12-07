@@ -71,7 +71,7 @@ import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNod
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
-import { cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled } from '../config';
+import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled } from '../config';
 import type { ExecRoutePrime } from './sandboxes';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
@@ -2992,6 +2992,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
+      serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED),
       // Sandbox ids whose scratch file this host should delete; absent when it
       // did not report or the reconcile failed (absent = no opinion).
       ...(scratchDrop === undefined ? {} : { scratchDrop }),

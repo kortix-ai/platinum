@@ -48,6 +48,8 @@ var tenantInputUnusable = regexp.MustCompile(
 // head is requeued by the control plane (commits.ts) and runs again.
 func isDeferredNotFailed(op, errMsg string) bool {
 	switch op {
+	case "template.evict":
+		return strings.HasPrefix(errMsg, "template.evict deferred: materialize in flight:")
 	case "sandbox.delete":
 		return strings.Contains(errMsg, "deferred: another command is still executing")
 	case "volume.gateway.merge":

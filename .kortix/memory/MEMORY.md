@@ -146,3 +146,10 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
 - **Commit each tested fix on its own,** with a message that says what broke.
 - **Ask "what changed, and when"** on any incident — dated `git log` and row
   timestamps, not just symptoms.
+
+- Template cache reclamation must not recursively unlink a directory while CAS
+  publishes into it (KRTX-4556): a held chunk GET reproduced rename ENOENT.
+  Serialize detachment with CAS publication and let the existing trash worker
+  unlink off-heartbeat. Revalidate cached inode/etag after freshness HEAD.
+  Enforced by internal/cas TestEvictDirDefersDuringMaterializePublication and
+  TestEvictDuringFreshnessHEAD; rollout defaults off.

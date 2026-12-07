@@ -884,7 +884,7 @@ import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import type { DestroyReason } from './destruction';
-import { anyOrgDiskLimits, orgDiskLimits } from './config';
+import { anyOrgDiskLimits, orgDiskLimits, cfgBool, K } from './config';
 
 /**
  * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
@@ -1547,6 +1547,9 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     : null;
   scratchEarly?.catch(() => {}); // a refusal below wins; the transaction is rolled back either way
   let payload = replay.payload;
+  if (args.op === 'template.evict' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    payload = { ...payload, serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED) };
+  }
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
   let volRw: boolean | undefined;
