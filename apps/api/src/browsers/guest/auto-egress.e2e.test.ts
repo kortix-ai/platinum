@@ -21,6 +21,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CAPTCHA_AGENT_READY, CHROMIUM_FLAGS } from '../image';
+import { devtoolsOf, ownDevtoolsPort } from './testChromium';
 import { autoStart, cleanLoadsToReturn, decideEgress, directOf, nextState, type AutoState } from '../auto';
 const { VERDICT } = require('./captcha-agent.cjs') as { VERDICT: string };
 
@@ -161,11 +162,12 @@ async function cdp(url: string) {
 
 /** Chromium with the guest's switches and, given an egress, the agent with an auto browser's config. */
 async function launch(egress: 'direct' | 'residential' | null) {
-  const port = 30800 + Math.floor(Math.random() * 1500);
   const profile = mkdtempSync(join(tmpdir(), 'pt-auto-test-')); dirs.push(profile);
-  const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP www.google.com 127.0.0.1, MAP www.amazon.test 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
-    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+  const flags = ownDevtoolsPort([...CHROMIUM_FLAGS, `--host-resolver-rules=MAP www.google.com 127.0.0.1, MAP www.amazon.test 127.0.0.1`]
+    .map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f)).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags}`], { stdout: 'ignore', stderr: 'ignore' }));
+  // This test's own Chromium (testChromium.ts), then its agent on that port.
+  const { port, ws } = await devtoolsOf(profile);
   if (egress) {
     // As installCaptchaAgent writes it, less reset_sockets: that ends every web connection of the
     // machine it runs on, which is the guest's own and never a test runner's.
@@ -175,10 +177,6 @@ async function launch(egress: 'direct' | 'residential' | null) {
     procs.push(agent);
     // What the agent logs: its start line is what the create waits for (image.ts CAPTCHA_AGENT_READY).
     (async () => { for await (const chunk of agent.stdout) agentOut.push(...new TextDecoder().decode(chunk).split('\n').filter(Boolean)); })().catch(() => {});
-  }
-  let ws = '';
-  for (let i = 0; i < 100 && !ws; i++) {
-    try { ws = ((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
   }
   const c = await cdp(ws);
   await Bun.sleep(1200); // the agent attaches to Chromium

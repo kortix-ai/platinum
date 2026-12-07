@@ -20,6 +20,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS } from '../image';
+import { devtoolsOf, ownDevtoolsPort } from './testChromium';
 
 const { Agent, DETECT, VERDICT } = require('./captcha-agent.cjs');
 
@@ -97,16 +98,13 @@ async function cdp(url: string): Promise<{ send: Send; close: () => void }> {
 
 /** Chromium with the guest's switches (headless), or headful on an X display; its browser WebSocket URL. */
 async function launch(display?: string): Promise<string> {
-  const port = 30200 + Math.floor(Math.random() * 1500);
   const profile = mkdtempSync(join(tmpdir(), 'pt-click-test-')); dirs.push(profile);
-  const flags = display
-    ? ['--no-first-run', '--no-default-browser-check', '--no-sandbox', '--ozone-platform=x11', '--window-position=40,60', '--window-size=1280,860', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, 'about:blank']
-    : CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}` : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f);
+  // DevTools on a port Chromium picks, read from this profile (testChromium.ts): only ever this test's Chromium.
+  const flags = ownDevtoolsPort(display
+    ? ['--no-first-run', '--no-default-browser-check', '--no-sandbox', '--ozone-platform=x11', '--window-position=40,60', '--window-size=1280,860', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank']
+    : CHROMIUM_FLAGS.map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f));
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags.map((f) => `'${f}'`).join(' ')}`], { env: { ...process.env, ...(display ? { DISPLAY: display } : {}) }, stdout: 'ignore', stderr: 'ignore' }));
-  for (let i = 0; i < 100; i++) {
-    try { return ((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
-  }
-  throw new Error('Chromium did not start');
+  return (await devtoolsOf(profile)).ws;
 }
 
 /** The agent as main() builds it (auto, solving), with a solver that answers as for a managed exit. */
@@ -147,6 +145,19 @@ async function visit(c: { send: Send }, path: string, want: string, ms: number) 
   }
   return { title, ms: Date.now() - t0, sessionId };
 }
+
+// A test's Chromium is its own: two launches that draw the same DevTools port (as two tests can by chance) must not
+// reach one browser. When they did, the second test's client and agent worked the first test's tabs too: the flaky
+// "checkbox comes after its wait" case saw a second solve ask and a click on another test's widget (2026-12-07).
+test.skipIf(!chrome)('two launches never share a Chromium, even when they draw the same port', async () => {
+  const random = Math.random;
+  Math.random = () => 0.5; // every launch draws the same number
+  try {
+    const a = await launch();
+    const b = await launch();
+    expect(b).not.toBe(a);
+  } finally { Math.random = random; }
+}, 60_000);
 
 const suite = chrome ? describe : describe.skip;
 suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with zero client clicks', () => {

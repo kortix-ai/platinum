@@ -11,6 +11,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS } from '../image';
+import { devtoolsOf, ownDevtoolsPort } from './testChromium';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -108,20 +109,16 @@ async function cdp(url: string) {
 
 /** Chromium with the guest's switches and the agent with recovery, as the supervisor runs them. */
 async function launch() {
-  const port = 30800 + Math.floor(Math.random() * 1500);
   const profile = mkdtempSync(join(tmpdir(), 'pt-recover-test-')); dirs.push(profile);
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
-    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+  const flags = ownDevtoolsPort(CHROMIUM_FLAGS.map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f)).map((f) => `'${f}'`).join(' ');
   const browser = Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags}`], { stdout: 'ignore', stderr: 'ignore' });
   procs.push(browser);
+  // This test's own Chromium (testChromium.ts), then its agent on that port.
+  const { port, ws } = await devtoolsOf(profile);
   const cfg = join(profile, 'captcha.json');
   writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', recover: true, port, wait: { recaptcha_v2: 500 } }));
   const agentProc = Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'ignore', stderr: 'inherit' });
   procs.push(agentProc);
-  let ws = '';
-  for (let i = 0; i < 100 && !ws; i++) {
-    try { ws = ((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
-  }
   const c = await cdp(ws);
   await Bun.sleep(1200); // the agent attaches to Chromium
   // Each test ends its own agent and Chromium: a report sent late never lands in the next test's control plane.
