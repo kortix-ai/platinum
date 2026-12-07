@@ -21,7 +21,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
@@ -4726,6 +4726,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId, sandboxId: restored.sandboxId, kind: 'start_ram_not_restored', severity: 'warn',
         message: `started by cold-booting the kept disk (restore=${restored.info.restore}): files are intact, processes and memory from before the stop are gone`,
         context: { commandId: body.commandId, restore: restored.info.restore },
+      });
+    }
+
+    // A serialized template eviction that waited for a CAS writer before it
+    // removed the dir (KRTX-4556). info: the fence working, never a page. The
+    // giga check template.delete_during_materialize reads it as its proof that
+    // the eviction met a writer.
+    const evictDeferral = origCmd && body.status === 'done' ? templateEvictDeferral(origCmd.op, body.result) : null;
+    if (origCmd && evictDeferral) {
+      const { recordHostEvent } = await import('../hostEvents');
+      recordHostEvent({
+        hostId, sandboxId: null, kind: 'template_evict_deferred', severity: 'info',
+        message: `template.evict ${evictDeferral.name || '(unnamed)'}: waited ${evictDeferral.deferredMs} ms for a materialization writing it, then removed it`,
+        context: { commandId: origCmd.id, op: origCmd.op, deferredMs: evictDeferral.deferredMs, name: evictDeferral.name },
       });
     }
 

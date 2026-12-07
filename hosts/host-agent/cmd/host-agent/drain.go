@@ -38,12 +38,14 @@ const inflightDrainTimeout = 45 * time.Second
 // host taking new commands: prod .125 2026-10-30 16:37:39-16:38:24, 45 s of
 // "still waiting for 1: sandbox.backup (8m35s)" while starts queued behind it
 // for 18-46 s. Lifecycle commands (create, start, stop, ...) finish in seconds
-// and keep the wait.
+// and keep the wait. template.evict can wait up to 100 s for a materialization
+// that is itself not waited for here, so waiting for the eviction only held the
+// shutdown; the next agent's orphan pass fails it and the control plane retries.
 var drainSkipOps = map[string]bool{
 	"sandbox.backup": true, "sandbox.archive": true, "cas.gc": true,
 	"template.build_from_context": true, "template.build_from_git": true,
 	"template.build_from_image": true, "template.build_from_spec": true,
-	"template.patch": true, "template.materialize": true,
+	"template.patch": true, "template.materialize": true, "template.evict": true,
 	"volume.gateway.mkrootfs": true, "volume.gateway.subimage": true,
 	"volume.gateway.merge": true, "volume.gateway.mkempty": true, "volume.prewarm": true,
 	"volume.gateway.convert": true, "volume.gateway.redact": true,

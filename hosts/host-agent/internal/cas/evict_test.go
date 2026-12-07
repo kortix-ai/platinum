@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -51,6 +52,37 @@ func TestEvictDirDefersDuringMaterializePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.assertRootfs(generation(0x51, genSize), "rematerialized after eviction")
+}
+
+func TestEvictDirAcrossFilesystemsUnlinksBesideItself(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "templates", "org__template")
+	trash := filepath.Join(root, "trash")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rootfs.ext4"), []byte("synthetic"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	defer func(old func(string, string) error) { rename = old }(rename)
+	rename = func(from, to string) error {
+		if strings.HasPrefix(to, trash+string(filepath.Separator)) {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EXDEV}
+		}
+		return os.Rename(from, to)
+	}
+	m := NewMaterializer(nil, "", "")
+	removed, err := m.EvictDir(dir, trash)
+	if err != nil || !removed {
+		t.Fatalf("removed=%v err=%v", removed, err)
+	}
+	left, err := os.ReadDir(filepath.Dir(dir))
+	if err != nil || len(left) != 0 {
+		t.Fatalf("templates/ still holds %v (%v)", left, err)
+	}
+	if removed, err := m.EvictDir(dir, trash); err != nil || !removed {
+		t.Fatalf("missing dir: removed=%v err=%v", removed, err)
+	}
 }
 
 func TestEvictDirContainsOnlyItsOwnWriters(t *testing.T) {

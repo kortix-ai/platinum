@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 )
@@ -52,7 +53,7 @@ func TestTemplateEvictCancelledCommandLeavesCache(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := evictTemplateCommand(ctx, dir, false); err == nil {
+	if _, err := evictTemplateCommand(ctx, dir, false); err == nil {
 		t.Fatal("cancelled command succeeded")
 	}
 	if _, err := os.Stat(dir); err != nil {
@@ -89,5 +90,31 @@ func TestTemplateEvictTrashRecoveredAfterRestart(t *testing.T) {
 	}
 	if b, err := os.ReadFile(rootfs); err != nil || string(b) != "new" {
 		t.Fatalf("new publication changed: %q %v", b, err)
+	}
+}
+
+func TestTemplateEvictCommandReportsItsWaitForAWriter(t *testing.T) {
+	defer func(old func(string, bool) (bool, error)) { evictTemplateDirFn = old }(evictTemplateDirFn)
+	busy := 3
+	evictTemplateDirFn = func(string, bool) (bool, error) {
+		if busy > 0 {
+			busy--
+			return false, nil
+		}
+		return true, nil
+	}
+	waited, err := evictTemplateCommand(context.Background(), "/synthetic/templates/org__template", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if waited < 200*time.Millisecond || deferredMs(waited) < 200 {
+		t.Fatalf("waited %s (deferredMs %d) behind 3 busy looks at a 100 ms tick", waited, deferredMs(waited))
+	}
+	evictTemplateDirFn = func(string, bool) (bool, error) { return true, nil }
+	if waited, err := evictTemplateCommand(context.Background(), "/synthetic/templates/org__template", true); err != nil || waited != 0 || deferredMs(waited) != 0 {
+		t.Fatalf("an idle dir reported a wait: %s %v", waited, err)
+	}
+	if deferredMs(time.Microsecond) != 1 {
+		t.Fatal("a wait under 1 ms reads as none")
 	}
 }

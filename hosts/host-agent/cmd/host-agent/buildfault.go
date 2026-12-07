@@ -49,7 +49,7 @@ var tenantInputUnusable = regexp.MustCompile(
 func isDeferredNotFailed(op, errMsg string) bool {
 	switch op {
 	case "template.evict":
-		return strings.HasPrefix(errMsg, "template.evict deferred: materialize in flight:")
+		return strings.Contains(errMsg, "template.evict deferred: materialize in flight")
 	case "sandbox.delete":
 		return strings.Contains(errMsg, "deferred: another command is still executing")
 	case "volume.gateway.merge":

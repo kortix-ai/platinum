@@ -5470,8 +5470,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// needed here (chunks stay in cas-chunks and re-materialize on any future
 		// spawn; the follow-up cas.gc op reclaims the now-orphaned ones). Removes
 		// the whole templates/<dir> (rootfs.ext4 + .manifest-etag sidecar), same
-		// as the heartbeat reapTemplates path. Idempotent: RemoveAll on a missing
-		// dir is a no-op, so at-least-once redelivery is safe.
+		// as the heartbeat reapTemplates path. Idempotent: a missing dir is a
+		// no-op, so at-least-once redelivery is safe. With
+		// serializeTemplateEviction (flags.template_eviction_serialized) it waits
+		// up to 100 s for a CAS materialization writing the dir, then moves the
+		// dir to vms-trash (template_evict.go); the result's deferredMs says how
+		// long it waited.
 		var p struct {
 			Name                      string `json:"name"`
 			SerializeTemplateEviction bool   `json:"serializeTemplateEviction"`
@@ -5481,11 +5485,15 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "template.evict: invalid template dir name"
 		} else {
 			dir := filepath.Join(dataRoot, "templates", p.Name)
-			if err := evictTemplateCommand(ctx, dir, p.SerializeTemplateEviction); err != nil {
+			if waited, err := evictTemplateCommand(ctx, dir, p.SerializeTemplateEviction); err != nil {
 				errMsg = err.Error()
 			} else {
-				log.Printf("[host-agent] template.evict %s → rootfs dir removed (chunks kept; cas.gc reclaims orphans)", p.Name)
-				result = map[string]any{"evicted": p.Name}
+				log.Printf("[host-agent] template.evict %s → rootfs dir removed after %s waiting for a writer (chunks kept; cas.gc reclaims orphans)", p.Name, waited)
+				res := map[string]any{"evicted": p.Name}
+				if ms := deferredMs(waited); ms > 0 {
+					res["deferredMs"] = ms
+				}
+				result = res
 			}
 		}
 

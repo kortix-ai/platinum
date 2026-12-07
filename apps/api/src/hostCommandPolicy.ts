@@ -139,8 +139,10 @@ const POLICIES: Record<string, OpPolicy> = {
   'template.build_cancel':        { visibilityTimeoutS: 60,   maxAttempts: 3 },
 
   // ── admin storage-purge ─────────────────────────────────────────
-  // template.evict is a fast RemoveAll (targeted rootfs dir); retry a couple
-  // times since it's idempotent and disk-reclaim is the whole point. cas.gc
+  // template.evict removes one template rootfs dir; retry a couple times since
+  // it's idempotent and disk-reclaim is the whole point. With
+  // flags.template_eviction_serialized it first waits, up to 100 s, for a CAS
+  // materialization writing that dir (under this 120 s visibility). cas.gc
   // walks the full cas-chunks store + fetches every live manifest from S3 —
   // multi-minute on a big host; one attempt (the daily sweep is the backstop).
   'template.evict':               { visibilityTimeoutS: 120,  maxAttempts: 2 },
