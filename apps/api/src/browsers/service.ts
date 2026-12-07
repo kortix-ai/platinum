@@ -1714,13 +1714,15 @@ async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
 ): Promise<{ status: 200 | 201; body: any } | null> {
-  let got: { id: string; sandboxId: string } | null;
+  let got: { id: string; sandboxId: string; captchaToken?: string } | null;
   try {
     got = await claimPooled(auth.orgId, key, {
       name: input.name ?? null, metadata: input.metadata ?? null, idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
       idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
       // Its run-time limit counts from the claim (limits.ts CLOCK): the claim is this browser's start.
       sandboxMetadata: lifetimeCreateBody(input).metadata ?? {}, createdAt: new Date(t0),
+      // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
+      ...(input.captcha ? { captcha: { settings: input.captcha, mint: mintCaptchaToken } } : {}),
     });
   } catch (e: any) {
     // A concurrent create with the same key won: as on the regular path.
@@ -1738,7 +1740,27 @@ async function claimFromPool(
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
   invalidateSbx(sandboxId);
   await recordBrowserEvent(id, 'browser.created', 'starting');
-  await recordBrowserEvent(id, 'browser.ready', 'running');
+  // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
+  // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
+  // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
+  // in_progress, and an agent that cannot start fails the create with its own code and deletes the
+  // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
+  let ready = true;
+  if (input.captcha) {
+    try {
+      if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null);
+    } catch (e) {
+      await failAndClean(auth, id, (e as Error).message);
+      throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
+    }
+    const now = new Date();
+    const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
+      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+    ready = readied.length > 0;
+    if (ready) await billFromHandOut(id, sandboxId, now);
+  }
+  if (ready) await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);
