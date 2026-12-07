@@ -38,4 +38,17 @@ describe('the CAPTCHA agent at create', () => {
     expect((await config({ solve: 'auto' })).click).toBeUndefined();
     expect((await config({ solve: 'manual', click: true })).click).toBeUndefined();
   });
+  test('the slide rung reaches the agent only for an auto browser the create turned it on for (captcha.slide)', async () => {
+    guest.exit = 0;
+    const config = async (settings: Record<string, unknown>) => {
+      guest.files.clear();
+      await installCaptchaAgent('sbx_test', 'ptc_test', settings as never, null);
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
+    };
+    expect((await config({ solve: 'auto', slide: true })).slide).toBe(true);
+    expect((await config({ solve: 'auto' })).slide).toBeUndefined();
+    expect((await config({ solve: 'manual', slide: true })).slide).toBeUndefined();
+    // Independent of the click rung.
+    expect(await config({ solve: 'auto', slide: true, click: true })).toMatchObject({ slide: true, click: true });
+  });
 });

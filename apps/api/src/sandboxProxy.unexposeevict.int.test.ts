@@ -93,11 +93,13 @@ async function box(): Promise<string> {
   await pg!`UPDATE sandboxes SET internal_ip = '10.42.9.9' WHERE id = ${id}`;
   return id;
 }
-async function expose(id: string, port: number, isPublic: boolean): Promise<string | null> {
+/** `asBrowser`: the browsers service's own call for that browser (service metadata, as its in-process
+ *  dispatch sends it): the only expose a browser's sandbox takes. */
+async function expose(id: string, port: number, isPublic: boolean, asBrowser?: string): Promise<string | null> {
   const r = await app.request(`/v1/sandboxes/${id}/expose`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ port, public: isPublic, ...(isPublic ? {} : { ttl_seconds: 600 }) }),
-  });
+  }, asBrowser ? { __serviceMetadata: { browser_id: asBrowser } } : undefined);
   expect(r.status).toBe(200);
   return ((await r.json()) as any).token ?? null;
 }
@@ -367,7 +369,7 @@ dbTest('the max_duration expiry pause closes the browser\'s open CDP socket too,
               jsonb_build_object('max_duration_minutes', 1, 'on_expire', 'pause', 'started_ms', ${Date.now() - 5 * 60_000}::bigint))
             WHERE id = ${id}`;
   await pg!`INSERT INTO browsers (id, org_id, sandbox_id, name, ready_at) VALUES (${browserId}, ${ORG}, ${id}, 'expiring', now())`;
-  const token = await expose(id, 3000, false);
+  const token = await expose(id, 3000, false, browserId);
   const cdp = await openWs(id, 3000, token);
   expect(await cdp.echo('x')).toBe('x');
   const t0 = Date.now();

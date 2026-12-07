@@ -4,7 +4,10 @@
 // a full key and an admin key alike, and is audited (browsers/sealedSandbox.ts). The same requests on
 // an unsealed browser's sandbox reach the route's own answer. What the browsers service itself sends
 // (expose of the browser's own CDP port, rotate, pause, resume, delete, reads) still passes. A browser
-// whose profile was sealed after it started is refused, and marked, the first time it is asked.
+// whose profile was sealed after it started is refused, and marked, the first time it is asked, also
+// once that profile is deleted. Any browser's sandbox, sealed or not, refuses every expose but the
+// browsers service's own (403 browser_sandbox_expose_refused), and no sandbox starts from a snapshot of
+// a sealed browser's sandbox.
 //
 // Installs a module mock: run in its own process (scripts/test-isolated.sh does).
 import { afterAll, beforeAll, expect, mock } from 'bun:test';
@@ -81,9 +84,6 @@ const REFUSED: [string, string, unknown?, string?][] = [
   ['POST', '/clone', {}],
   ['POST', '/backup', {}],
   ['POST', '/restore-from-backup', {}],
-  ['POST', '/expose', { port: 9222 }],
-  ['POST', '/expose', { port: 3000, public: true }],
-  ['POST', '/expose', { port: 3000, protocol: 'tcp' }],
   ['POST', '/volumes/data', { volume: 'vol_x' }],
   ['DELETE', '/volumes/data'],
   ['POST', '/volumes/data/commit', {}],
@@ -91,10 +91,16 @@ const REFUSED: [string, string, unknown?, string?][] = [
   ['POST', '/agent/upgrade', { path: '/tmp/agent', sha256: 'a'.repeat(64) }],
   ['GET', '/logs'],
 ];
+// Every expose a caller sends to a browser's sandbox, sealed or not: refused before the seal is asked.
+const EXPOSES: unknown[] = [{ port: 9222 }, { port: 3000, public: true }, { port: 3000, protocol: 'tcp' }, { port: 3000, public: false }, { port: 3000 }, { port: 8080 }];
+const exposeRefused = (r: { status: number; body: any }) => r.status === 403 && r.body?.code === 'browser_sandbox_expose_refused';
+/** The browsers service's own call for browser `n` (service.ts sbxCall with service metadata). */
+const serviceCall = (n: number, method: string, path: string, body?: unknown) => internalRequest<any>(authOf('full'), method, path, body, undefined, { browser_id: BRW(n) });
+
 // What the browsers service sends through the sandbox route for a browser (service.ts sbxCall), and reads.
+// The expose of its CDP port goes as its own call (serviceCall), below.
 const SERVICE: [string, string, unknown?][] = [
   ['GET', ''],
-  ['POST', '/expose', { port: 3000, public: false }],
   ['DELETE', '/expose/3000'],
   ['POST', '/pause', {}],
   ['POST', '/resume', {}],
@@ -155,10 +161,19 @@ dbTest('every disk, copy and code route answers 403 profile_sealed on a sealed b
       else expect(r.body.error).toContain('/v1/browsers');
     }
   }
+  // Exposes: no caller's expose reaches a browser's sandbox.
+  for (const who of ['full', 'admin'] as const) {
+    for (const b of EXPOSES) {
+      const r = await req(who, 'POST', `/v1/sandboxes/${SEALED}/expose`, b);
+      if (!exposeRefused(r)) missed.push(`${who} expose ${JSON.stringify(b)} -> ${r.status} ${r.body?.code ?? r.text.slice(0, 60)}`);
+    }
+  }
   expect(missed).toEqual([]);
   await flushAudit();
   const audits = await pg!`SELECT status, metadata FROM audit_events WHERE action = 'sandbox.sealed_refused' AND resource_id = ${SEALED}`;
   expect(audits.length).toBe(2 * REFUSED.length);
+  const exposeAudits = await pg!`SELECT status, metadata FROM audit_events WHERE action = 'sandbox.browser_expose_refused' AND resource_id = ${SEALED}`;
+  expect(exposeAudits.length).toBe(2 * EXPOSES.length);
   for (const a of audits) expect(a).toMatchObject({ status: 'denied', metadata: { code: 'profile_sealed' } });
   // The WebSocket terminal's preflight says the same.
   const pre = terminalPreflight(SEALED, { orgId: ORG, state: 'running', runtime: null, deletedAt: null, sealed: true }, { role: 'admin', orgId: ORG }, 'websocket');
@@ -229,16 +244,17 @@ dbTest('a call the gate lets reach an unsealed browser\'s guest records it as to
   await pg!`INSERT INTO browser_profiles (id, org_id, name) VALUES (${own}, ${ORG}, 'sealed-browser-touch')`;
   const fresh = await browserSandbox(5, false, own);
   const touchedAt = async () => (await pg!`SELECT sandbox_touched_at FROM browsers WHERE id = ${BRW(5)}`)[0].sandbox_touched_at;
-  for (const [method, path, b] of [['GET', ''], ['POST', '/expose', { port: 3000, public: false }], ['DELETE', '/expose/3000'], ['POST', '/pause', {}], ['GET', '/metrics']] as [string, string, unknown?][]) {
+  for (const [method, path, b] of [['GET', ''], ['DELETE', '/expose/3000'], ['POST', '/pause', {}], ['GET', '/metrics']] as [string, string, unknown?][]) {
     await req('full', method, `/v1/sandboxes/${fresh}${path}`, b);
   }
+  await serviceCall(5, 'POST', `/${fresh}/expose`, { port: 3000, public: false });
   expect(await touchedAt()).toBeNull();
   await req('full', 'POST', `/v1/sandboxes/${fresh}/exec`, { cmd: ['true'] });
   expect(await touchedAt()).not.toBeNull();
-  // An exposure of another port touches too (it would reach Chromium's own DevTools port).
+  // An exposure of another port is refused outright now, before it could reach the guest: no touch.
   const other = await browserSandbox(6, false, own);
-  await req('full', 'POST', `/v1/sandboxes/${other}/expose`, { port: 9222 });
-  expect((await pg!`SELECT sandbox_touched_at FROM browsers WHERE id = ${BRW(6)}`)[0].sandbox_touched_at).not.toBeNull();
+  expect(exposeRefused(await req('full', 'POST', `/v1/sandboxes/${other}/expose`, { port: 9222 }))).toBe(true);
+  expect((await pg!`SELECT sandbox_touched_at FROM browsers WHERE id = ${BRW(6)}`)[0].sandbox_touched_at).toBeNull();
 }, 60_000);
 
 dbTest('what the browsers service sends, and the reads, still pass on a sealed browser\'s sandbox; delete last', async () => {
@@ -247,6 +263,10 @@ dbTest('what the browsers service sends, and the reads, still pass on a sealed b
     const r = await req('full', method, `/v1/sandboxes/${SEALED}${path}`, b);
     if (sealedAnswer(r) || r.status === 403) refused.push(`${method} ${path} -> ${r.status} ${r.body?.code}`);
   }
+  // The browser's own expose of its CDP port, as the service sends it (it needs a running box: the
+  // route's own 409, not a refusal).
+  const own = await serviceCall(1, 'POST', `/${SEALED}/expose`, { port: 3000, public: false });
+  if (own.status === 403) refused.push(`service expose -> ${own.status} ${own.body?.code}`);
   expect(refused).toEqual([]);
   expect(sealedAnswer(await req('full', 'GET', `/v1/sandboxes/${SEALED}/volumes`))).toBe(false);
   const del = await internalRequest<any>(authOf('full'), 'DELETE', `/${SEALED}`);
@@ -270,6 +290,113 @@ dbTest('a warm-pool browser\'s sandbox (metadata.pool): every route that reaches
   await pg!`UPDATE sandboxes SET metadata = metadata - 'pool' WHERE id = ${id}`;
   const { invalidateSbx } = await import('./sandboxes');
   invalidateSbx(id);
-  const r = await req('full', 'POST', `/v1/sandboxes/${id}/expose`, { port: 3000, public: false });
-  expect(r.status).not.toBe(404);
+  const r = await serviceCall(9, 'POST', `/${id}/expose`, { port: 3000, public: false });
+  expect([r.status, r.body?.code]).not.toEqual([404, 'not_found']);
+  expect(r.status).not.toBe(403);
 });
+
+// ── any browser's sandbox: its ports are the browsers service's ─────────────────────────────────
+
+dbTest('no caller exposes a port of a browser\'s sandbox, sealed or not, through any plane; the browsers service\'s own call does', async () => {
+  const { invalidateSbx } = await import('./sandboxes');
+  const own = `bpf_${ulid()}`;
+  await pg!`INSERT INTO browser_profiles (id, org_id, name) VALUES (${own}, ${ORG}, 'expose-gate')`;
+  const sid = await browserSandbox(10, false, own);
+  await pg!`UPDATE sandboxes SET state = 'running', internal_ip = '10.200.0.11' WHERE id = ${sid}`;
+  invalidateSbx(sid);
+  const exposed = async () => (await pg!`SELECT exposed_ports FROM sandboxes WHERE id = ${sid}`)[0].exposed_ports ?? [];
+  // A key, an admin's, and a compat plane's in-process call (no service metadata): all refused,
+  // the browser's CDP port included; nothing is written, nothing touched.
+  const missed: string[] = [];
+  for (const who of ['full', 'admin'] as const) {
+    for (const b of EXPOSES) {
+      const r = await req(who, 'POST', `/v1/sandboxes/${sid}/expose`, b);
+      if (!exposeRefused(r)) missed.push(`${who} ${JSON.stringify(b)} -> ${r.status} ${r.body?.code}`);
+    }
+  }
+  const plane = await internalRequest<any>(authOf('full'), 'POST', `/${sid}/expose`, { port: 3000, public: false });
+  if (!exposeRefused(plane)) missed.push(`compat plane -> ${plane.status} ${plane.body?.code}`);
+  // Another browser's service call is not this browser's own.
+  const other = await serviceCall(11, 'POST', `/${sid}/expose`, { port: 3000, public: false });
+  if (!exposeRefused(other)) missed.push(`another browser's call -> ${other.status} ${other.body?.code}`);
+  expect(missed).toEqual([]);
+  expect(await exposed()).toEqual([]);
+  expect((await pg!`SELECT sandbox_touched_at FROM browsers WHERE id = ${BRW(10)}`)[0].sandbox_touched_at).toBeNull();
+  // The browsers service's own call for this browser exposes its CDP port and gets a working URL.
+  const ownCall = await serviceCall(10, 'POST', `/${sid}/expose`, { port: 3000, public: false });
+  expect(ownCall.status).toBe(200);
+  expect(ownCall.body).toMatchObject({ port: 3000, public: false });
+  expect(typeof ownCall.body.token).toBe('string');
+  expect(await exposed()).toEqual([3000]);
+  // Once exposed, a caller's re-expose (which would mint a new token) is still refused.
+  expect(exposeRefused(await req('full', 'POST', `/v1/sandboxes/${sid}/expose`, { port: 3000, public: false }))).toBe(true);
+
+  // A sandbox that is no browser's exposes as before; so does one a caller tagged browser_id before the
+  // key was reserved, with no browser of that id in its org.
+  for (const tag of [null, `brw_${ulid()}`]) {
+    const made = await internalRequest<any>(authOf('full'), 'POST', '/', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 });
+    expect(made.status).toBe(201);
+    const plain = made.body.id as string;
+    await pg!`UPDATE sandboxes SET state = 'running', internal_ip = '10.200.0.12' ${tag ? pg!`, metadata = coalesce(metadata, '{}'::jsonb) || ${pg!.json({ browser_id: tag })}` : pg!``} WHERE id = ${plain}`;
+    invalidateSbx(plain);
+    const r = await req('full', 'POST', `/v1/sandboxes/${plain}/expose`, { port: 8080 });
+    expect([tag, r.status]).toEqual([tag, 200]);
+    await pg!`UPDATE sandboxes SET state = 'stopped', internal_ip = NULL WHERE id = ${plain}`;
+  }
+  await pg!`UPDATE sandboxes SET state = 'stopped', internal_ip = NULL WHERE id = ${sid}`;
+}, 60_000);
+
+// ── the seal outlives its profile ───────────────────────────────────────────────────────────────
+
+dbTest('a profile sealed elsewhere and then deleted leaves its browsers sealed: the sandbox refuses, and marks, the first time it is asked', async () => {
+  const { deleteProfile } = await import('../browsers/profiles');
+  const auth = { orgId: ORG, role: 'org', apiKeyId: null, userId: null, scopes: ['*'] } as any;
+  const sealedThenGone = `bpf_${ulid()}`;
+  const openThenGone = `bpf_${ulid()}`;
+  await pg!`INSERT INTO browser_profiles (id, org_id, name) VALUES (${sealedThenGone}, ${ORG}, 'sealed-then-deleted'), (${openThenGone}, ${ORG}, 'open-then-deleted')`;
+  const a = await browserSandbox(12, false, sealedThenGone);
+  const b = await browserSandbox(13, false, openThenGone);
+  // Sealed in another region: this region's browsers are not marked at the seal.
+  await pg!`UPDATE browser_profiles SET exportable = false WHERE id = ${sealedThenGone}`;
+  expect((await pg!`SELECT sealed_at FROM browsers WHERE id = ${BRW(12)}`)[0].sealed_at).toBeNull();
+  for (const pid of [sealedThenGone, openThenGone]) expect(await deleteProfile(auth, pid)).toEqual({ id: pid, deleted: true });
+  // The sealed one leaves its id; the exportable one leaves nothing.
+  const tombs = await pg!`SELECT profile_id, org_id FROM sealed_profile_tombstones WHERE profile_id IN ${pg!([sealedThenGone, openThenGone])}`;
+  expect(tombs.map((t) => [t.profile_id, t.org_id])).toEqual([[sealedThenGone, ORG]]);
+  expect(sealedAnswer(await req('full', 'POST', `/v1/sandboxes/${a}/exec`, { cmd: ['cat', COOKIES] }))).toBe(true);
+  expect((await pg!`SELECT sealed_at FROM browsers WHERE id = ${BRW(12)}`)[0].sealed_at).not.toBeNull();
+  expect(sealedAnswer(await req('full', 'POST', `/v1/sandboxes/${b}/exec`, { cmd: ['true'] }))).toBe(false);
+}, 60_000);
+
+// ── no sandbox from a sealed browser's snapshot ─────────────────────────────────────────────────
+
+dbTest('no sandbox starts from a snapshot of a sealed browser\'s sandbox, taken before or after the mark, for any key', async () => {
+  const later = `bpf_${ulid()}`;
+  await pg!`INSERT INTO browser_profiles (id, org_id, name) VALUES (${later}, ${ORG}, 'snapshot-then-sealed')`;
+  const marked = await browserSandbox(14, true);
+  const sealedLater = await browserSandbox(15, false, later);
+  const plain = await browserSandbox(16, false, later.replace(/.$/, '0'));
+  const snap = async (sandboxId: string) => {
+    const id = `snap_${ulid()}`;
+    await pg!`INSERT INTO snapshots (id, sandbox_id, kind, host_id, manifest_key, manifest_signature, size_bytes, unique_bytes)
+              VALUES (${id}, ${sandboxId}, 'user', ${HOST}, ${`/var/platinum/data/snapshots/${sandboxId}/${id}/rootfs-template.ext4`}, 'unsigned-v1', 1, 1)`;
+    return id;
+  };
+  const fromMarked = await snap(marked);
+  // Taken while the browser was plain; its profile sealed after (another region's seal: no mark here yet).
+  const fromLater = await snap(sealedLater);
+  await pg!`UPDATE browser_profiles SET exportable = false WHERE id = ${later}`;
+  const fromPlain = await snap(plain);
+  for (const who of ['full', 'admin'] as const) {
+    for (const id of [fromMarked, fromLater]) {
+      const r = await req(who, 'POST', '/v1/sandboxes/from-snapshot', { snapshot_id: id });
+      expect([who, id, r.status, r.body?.code]).toEqual([who, id, 403, 'profile_sealed']);
+    }
+  }
+  await flushAudit();
+  const audits = await pg!`SELECT metadata FROM audit_events WHERE action = 'sandbox.sealed_refused' AND resource_id IN ${pg!([marked, sealedLater])} AND metadata->>'what' = 'from-snapshot'`;
+  expect(audits.length).toBe(4);
+  // An unsealed browser's snapshot is the route's own business.
+  const r = await req('full', 'POST', '/v1/sandboxes/from-snapshot', { snapshot_id: fromPlain });
+  expect(r.body?.code).not.toBe('profile_sealed');
+}, 60_000);

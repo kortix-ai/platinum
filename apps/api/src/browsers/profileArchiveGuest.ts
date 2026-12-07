@@ -33,6 +33,9 @@
 // After unpacking, a load walks the new directory without following links and refuses anything
 // but regular files and directories, setuid or setgid bits, and more entries than the control
 // plane allows: whatever the archive checker and GNU tar read differently, no link is swapped in.
+// Then it takes out of the new directory what would make Chromium run or trust something the
+// archive brought (SCRUB_PROFILE_JS): registered extensions, chrome://flags experiments, another
+// profile to open, stored certificate decisions.
 
 /** The watchdog a hold starts, as `sh -c HOLD_WATCHDOG_SH HOLD_WATCHDOG_NAME <hold file> <hold id>
  *  <supervisor pid> <seconds>`, in its own process group. It continues the supervisor only while the
@@ -40,6 +43,66 @@
  *  no-op. The name lets releaseHoldCmd find and end it. */
 export const HOLD_WATCHDOG_NAME = 'pt-profile-hold-watchdog';
 export const HOLD_WATCHDOG_SH = 'sleep "$4"; [ "$(cat "$1" 2>/dev/null)" = "$2" ] && rm -f "$1" && kill -CONT "$3"';
+
+/**
+ * What a full profile may not bring into a browser, taken out of a freshly unpacked user-data-dir
+ * (argv[1]) before it is swapped in, as the browser user. Chromium starts whatever a profile's
+ * Preferences register under extensions.settings, from any path in the guest, with the permissions
+ * the entry grants (the cookies API included, whatever the browser's CDP access), and an unpacked one
+ * once the same file turns developer mode on (measured on Dev, Chrome for Testing 155: an extension
+ * planted in an uploaded archive loaded and read an httpOnly cookie in a restricted browser; Chromium
+ * on Linux does not check the files' MACs). So every profile directory's Preferences and Secure
+ * Preferences lose extensions.settings (and its MACs) whole, its developer mode, and its stored
+ * certificate decisions (a passed warning loads with no warning again, whatever the policy says now),
+ * and the directory's installed extensions (Extensions/) go. No entry is kept by what it says it is:
+ * its location field is the archive's to write. Chromium's own (component) extensions register again
+ * at its start, and a browser's attached extensions come from its command line, not its profile.
+ * Local State loses chrome://flags experiments (switches Chromium applies at its start) and the
+ * profile it would open (profile.last_used): Chromium opens Default.
+ *
+ * Every file it reads is written back from what it parsed, so no byte the parse did not see stays (two
+ * parsers that disagree on duplicate keys or escapes read one file). One that does not parse as a JSON
+ * object is removed: Chromium starts that file from its defaults. Prints {"ok":true,"extensions":n}.
+ */
+export const SCRUB_PROFILE_JS = `const fs = require('fs'), path = require('path');
+const root = process.argv[1];
+const obj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+let extensions = 0;
+function scrub(f, edit) {
+  let st;
+  try { st = fs.lstatSync(f); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+  if (!st.isFile()) throw new Error(JSON.stringify(path.relative(root, f)) + ' is not a regular file');
+  let v = null;
+  try { v = JSON.parse(fs.readFileSync(f, 'utf8')); } catch {}
+  if (!obj(v)) { fs.rmSync(f, { force: true }); return; }
+  edit(v);
+  const t = f + '.pt-scrub';
+  fs.rmSync(t, { force: true });
+  fs.writeFileSync(t, JSON.stringify(v), { mode: st.mode & 0o777, flag: 'wx' });
+  fs.renameSync(t, f);
+}
+function prefs(p) {
+  if (obj(p.extensions)) {
+    if (obj(p.extensions.settings)) extensions += Object.keys(p.extensions.settings).length;
+    delete p.extensions.settings;
+    if (obj(p.extensions.ui)) delete p.extensions.ui.developer_mode;
+  }
+  if (obj(p.protection) && obj(p.protection.macs) && obj(p.protection.macs.extensions)) delete p.protection.macs.extensions.settings;
+  if (obj(p.profile) && obj(p.profile.content_settings) && obj(p.profile.content_settings.exceptions)) delete p.profile.content_settings.exceptions.ssl_cert_decisions;
+}
+for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+  if (!e.isDirectory()) continue;
+  const dir = path.join(root, e.name);
+  scrub(path.join(dir, 'Preferences'), prefs);
+  scrub(path.join(dir, 'Secure Preferences'), prefs);
+  fs.rmSync(path.join(dir, 'Extensions'), { recursive: true, force: true });
+}
+scrub(path.join(root, 'Local State'), (l) => {
+  if (obj(l.browser)) delete l.browser.enabled_labs_experiments;
+  if (obj(l.profile)) { delete l.profile.last_used; delete l.profile.last_active_profiles; }
+});
+process.stdout.write(JSON.stringify({ ok: true, extensions }) + '\\n');
+`;
 
 export const ARCHIVE_GUEST_SCRIPT = String.raw`
 const fs = require('fs');
@@ -51,6 +114,7 @@ const HOLD_COPY_S = 90;
 const HOLD_MAX_S = 110;
 const WATCHDOG_NAME = ${JSON.stringify(HOLD_WATCHDOG_NAME)};
 const WATCHDOG_SH = ${JSON.stringify(HOLD_WATCHDOG_SH)};
+const SCRUB_JS = ${JSON.stringify(SCRUB_PROFILE_JS)};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function answer(o) { process.stdout.write(JSON.stringify(o) + '\n'); process.exit(o.ok ? 0 : 1); }
 function fail(error, code) { answer(code ? { ok: false, error, code } : { ok: false, error }); }
@@ -213,6 +277,15 @@ function verifyTree(dir) {
   walk(dir);
 }
 
+// What the profile may not bring (SCRUB_PROFILE_JS), taken out as the browser user, who owns the tree.
+function scrubProfile(dir) {
+  const argv = asUser([process.execPath, '-e', SCRUB_JS, dir]);
+  const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 60000, cwd: '/' });
+  let ans = null;
+  try { ans = JSON.parse((r.stdout || '').trim().split('\n').pop()); } catch {}
+  if (r.status !== 0 || !ans || ans.ok !== true) throw new Error('its settings could not be checked: ' + ((r.stderr || '').trim().split('\n').pop() || 'exit ' + r.status).slice(0, 300));
+}
+
 function chromiumVersion(b) {
   if (!b.exe) return null;
   const r = spawnSync(b.exe, ['--version'], { encoding: 'utf8', timeout: 15000 });
@@ -270,6 +343,7 @@ async function load() {
   try {
     await untarInto(fresh);
     verifyTree(fresh);
+    scrubProfile(fresh);
   } catch (e) {
     spawn('rm', ['-rf', fresh], { detached: true, stdio: 'ignore' }).unref();
     fail('the profile could not be unpacked: ' + String(e && e.message || e));

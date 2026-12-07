@@ -54,6 +54,19 @@ def _field(body: Any, key: str) -> Any:
     return body.get(key) if isinstance(body, dict) else None
 
 
+def failed_to_connect(err: BaseException) -> bool:
+    """A transport failure before the request left: nothing reached the server."""
+    return isinstance(err.__cause__, (httpx.ConnectError, httpx.ConnectTimeout))
+
+
+def told_to_retry(err: BaseException) -> Optional[bool]:
+    """What the server said about sending the request again: its ``Should-Retry``
+    header, else ``retryable`` in the body; None when it said neither."""
+    hint = getattr(err, "_retry_hints", (None, None))[0]
+    told = hint if hint is not None else _field(getattr(err, "body", None), "retryable")
+    return told if told is True or told is False else None
+
+
 def should_retry(err: BaseException, method: str) -> bool:
     """Whether a request that failed with ``err`` may be sent again."""
     from . import PlatinumConnectionError, PlatinumError, PlatinumTimeoutError
@@ -62,7 +75,7 @@ def should_retry(err: BaseException, method: str) -> bool:
     idempotent = method.upper() in _IDEMPOTENT
     if isinstance(err, (PlatinumConnectionError, PlatinumTimeoutError)):
         # A connection that never opened sent nothing: safe on any method.
-        return isinstance(err.__cause__, (httpx.ConnectError, httpx.ConnectTimeout)) or idempotent
+        return failed_to_connect(err) or idempotent
     if not err.status:
         return False
     # The server says the command ran (exec_reply_cut, True) or may have run
@@ -72,9 +85,8 @@ def should_retry(err: BaseException, method: str) -> bool:
         ran = err.body["command_ran"]
         if ran is True or ran is None:
             return False
-    hint = getattr(err, "_retry_hints", (None, None))[0]
-    told = hint if hint is not None else _field(err.body, "retryable")
-    if told is True or told is False:
+    told = told_to_retry(err)
+    if told is not None:
         return told
     if err.status in (429, 503):
         return True
