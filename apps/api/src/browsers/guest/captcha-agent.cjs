@@ -249,10 +249,13 @@ function blockFacts() {
   if (document.body) out.text = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
   // PerimeterX's block page: its press-and-hold element and its own script or frame together (an element id alone,
   // a docs heading "PX Captcha", is never a block).
-  const pxSrc = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
-    try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
-  });
-  out.px = !!document.querySelector('#px-captcha') && pxSrc;
+  out.px = false;
+  try {
+    const pxSrc = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
+      try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
+    });
+    out.px = !!document.querySelector('#px-captcha') && pxSrc;
+  } catch (e) { /* a document without selectors: no PerimeterX page */ }
   return out;
 }
 const BLOCK_FACTS = `(${blockFacts.toString()})()`;
