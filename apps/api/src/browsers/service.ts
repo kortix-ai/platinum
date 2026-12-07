@@ -1840,8 +1840,9 @@ async function claimFromPool(
   }
   // block_ads (writeAdHosts): the pooled browser's running Chromium follows the hosts file, so the claim
   // writes it before the hand-out and the browser stays a claim (one guest call) instead of a create.
+  // The claim marked it ready already (claimPooled), so a failed write fails and cleans up a ready browser.
   if (input.block_ads && !await writeAdHosts(sandboxId)) {
-    await failAndClean(auth, id, BLOCK_ADS_FAILED);
+    await failAndClean(auth, id, BLOCK_ADS_FAILED, true);
     throw new BrowserError(500, 'browser_block_ads_failed', BLOCK_ADS_FAILED);
   }
   // Applied and proven: handed out now, and billed from now, as a cold create from its ready mark.

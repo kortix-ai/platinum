@@ -135,6 +135,9 @@ dbTest('block_ads is served from the pool: the claim writes the ad hosts into th
     expect(f.body.code).toBe('browser_block_ads_failed');
     expect(guest.filter((g) => g[3]?.includes('pt-saver-ads')).map((g) => g[0])).toEqual([p.sandboxId, q.sandboxId]);
     expect(calls).toContain('DELETE /:sid');
+    // Not left running and claimed behind the 500: failed and deleted, its sandbox with it.
+    const [b] = await pg`SELECT failed_at, deleted_at, last_error FROM browsers WHERE id = ${q.id}`;
+    expect([!!b.failed_at, !!b.deleted_at, b.last_error]).toEqual([true, true, 'the ad and tracker block could not be written in the browser']);
   } finally { adsExit = 0; }
 });
 
