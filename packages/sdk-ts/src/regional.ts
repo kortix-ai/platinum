@@ -118,16 +118,19 @@ export interface RegionalVerdict { resend: boolean; down: boolean; forget: boole
  * What a call that failed on a regional host does next, or null when the
  * failure stands. `pinned`: the host was named by the server for this handle
  * (forOrigin), not chosen by the SDK from its map. `bare`: the path is
- * /v1/<kind>/<id> itself.
+ * /v1/<kind>/<id> itself. `routed`: the path is about one sandbox or browser
+ * (routedId), not a create or a collection.
  */
-export function regionalFallback(e: unknown, method: string, how: { pinned: boolean; bare: boolean }): RegionalVerdict | null {
+export function regionalFallback(e: unknown, method: string, how: { pinned: boolean; bare: boolean; routed: boolean }): RegionalVerdict | null {
   if (!(e instanceof PlatinumError) || e instanceof PlatinumTimeoutError) return null;
   const idempotent = IDEMPOTENT.has(method.toUpperCase());
   if (e instanceof PlatinumConnectionError) {
     if (/aborted by caller/.test(e.message)) return null;
     return { resend: failedToConnect(e) || idempotent, down: true, forget: false };
   }
-  if (e.status === 404 && !how.pinned
+  // Only a call about one sandbox or browser (an id-routed path): a create's 404
+  // stands whatever its code, since the create may have done work first.
+  if (e.status === 404 && !how.pinned && how.routed
       && ((e.code !== undefined && RESOURCE_MISSING.has(e.code)) || (how.bare && (!e.code || e.code === 'not_found')))) {
     return { resend: true, down: false, forget: true };
   }
@@ -137,16 +140,20 @@ export function regionalFallback(e: unknown, method: string, how: { pinned: bool
 }
 
 /** Whether `origin` may be a regional host for a client of `home`: one
- *  pinnableOrigin() accepts that is `home` itself or a name under it (or, for
- *  a loopback `home`, any loopback origin). The normalized origin, or null. */
+ *  pinnableOrigin() accepts that is `home` itself or a name under it, on the
+ *  scheme's own port (no `:8443`); or, for a loopback `home`, any loopback
+ *  origin (local stacks and tests listen on ports). The normalized origin, or null. */
 export function regionalHost(home: string, origin: string): string | null {
   const o = pinnableOrigin(home, origin);
   if (!o) return null;
   try {
     const h = new URL(home).hostname.toLowerCase();
-    const t = new URL(o).hostname.toLowerCase();
+    const target = new URL(o);
+    const t = target.hostname.toLowerCase();
     const loop = (x: string) => x === 'localhost' || x.endsWith('.localhost') || x === '[::1]' || /^127(\.\d{1,3}){3}$/.test(x);
-    return t === h || t.endsWith('.' + h) || (loop(t) && loop(h)) ? o : null;
+    if (loop(t) && loop(h)) return o;
+    if (target.port !== '') return null;
+    return t === h || t.endsWith('.' + h) ? o : null;
   } catch {
     return null;
   }
@@ -283,7 +290,8 @@ export class RegionalRoutes {
     if (o) this.regions.set(region, o);
   }
 
-  private isRegionHost(host: string): boolean {
+  /** Whether `host` is one of the map's regional hosts (seed or GET /v1/regions). */
+  holdsHost(host: string): boolean {
     for (const h of this.regions.values()) if (h === host) return true;
     return false;
   }
@@ -295,7 +303,7 @@ export class RegionalRoutes {
     // The row's api_url picks among the hosts the map already holds; a host
     // the map does not hold is never used.
     const fromRow = typeof told === 'string' ? pinnableOrigin(this.home, told) : null;
-    const host = fromRow !== null && (fromRow === this.home || this.isRegionHost(fromRow)) ? fromRow
+    const host = fromRow !== null && (fromRow === this.home || this.holdsHost(fromRow)) ? fromRow
       : typeof region === 'string' && region ? this.regions.get(region) : undefined;
     if (!host) return;
     this.ids.delete(id);

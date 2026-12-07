@@ -21,7 +21,8 @@ import pytest
 
 from platinum import KNOWN_REGIONAL_HOSTS, Platinum, PlatinumError
 from platinum import _regional, _retry
-from platinum._regional import DOWN_S, MAX_REMEMBERED, REGIONS_TTL_S, RegionalRoutes
+from platinum._regional import (DOWN_S, MAX_REMEMBERED, REGIONS_TTL_S, RegionalRoutes, create_region,
+                                is_bare_resource, regional_fallback, regional_host, routed_id)
 from platinum.aio import AsyncPlatinum
 
 HOME = "https://api.platinum.dev"
@@ -864,6 +865,125 @@ def test_a_regions_read_that_never_answers_holds_other_creates_no_longer_than_re
     assert waited < 2.0
     assert r.seen()[:2] == [f"GET {HOME}/v1/regions", f"POST {HOME}/v1/sandboxes"]
     assert len([x for x in r.seen() if x.endswith("/v1/regions")]) == 1
+
+
+# ── hardening (security review) ──
+
+@KINDS
+def test_a_regions_row_with_an_explicit_port_never_enters_the_map(kind):
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.path == "/v1/regions":
+            return ok([{"region": "us-west", "api_url": "https://us-west.api.platinum.dev:8443"}])
+        return ok(sbx_row(region="us-west", api_url=HOME))
+
+    async def go():
+        r = Rec(h)
+        await aw(make(kind, r).sandboxes.create(template="t", region="us-west"))
+        assert r.seen() == [f"GET {HOME}/v1/regions", f"POST {HOME}/v1/sandboxes"]
+    run(go())
+
+
+@KINDS
+def test_a_regions_row_overriding_us_east_with_a_port_is_refused_and_the_seed_stays(kind):
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.path == "/v1/regions":
+            return ok([{"region": "us-east", "api_url": "https://us-east.api.platinum.dev:8443"}])
+        return us_east(c)
+
+    async def go():
+        r = Rec(h)
+        c = make(kind, r)
+        await aw(c.regions.list())
+        await aw(c.sandboxes.create(template="t", region="us-east"))
+        assert r.seen() == [f"GET {HOME}/v1/regions", f"POST {US}/v1/sandboxes"]
+    run(go())
+
+
+def test_regional_host_refuses_explicit_ports_except_loopback_to_loopback():
+    assert regional_host(HOME, "https://us-east.api.platinum.dev:8443") is None
+    assert regional_host(HOME, US) == US
+    assert regional_host("http://127.0.0.1:5000", "http://localhost:5001") == "http://localhost:5001"
+
+
+@KINDS
+def test_after_a_client_side_timeout_the_next_call_still_goes_to_the_regional_host(kind):
+    timed_out = [False]
+
+    def h(c: Call, q: httpx.Request) -> httpx.Response:
+        if c.origin == US and not timed_out[0]:
+            timed_out[0] = True
+            raise httpx.ReadTimeout("timed out", request=q)
+        return us_east(c)
+
+    async def go():
+        r = Rec(h)
+        c = make(kind, r, retries=0)
+        await aw(c.sandboxes.get("sbx_US1"))
+        with pytest.raises(PlatinumError) as e:
+            await aw(c.sandboxes.get("sbx_US1"))
+        assert e.value.code == "client_timeout"
+        await aw(c.sandboxes.get("sbx_US1"))     # not marked down, not forgotten
+        assert r.seen()[1:] == [f"GET {US}/v1/sandboxes/sbx_US1", f"GET {US}/v1/sandboxes/sbx_US1"]
+    run(go())
+
+
+def test_a_client_side_timeout_gives_no_verdict():
+    from platinum import PlatinumTimeoutError
+    err = PlatinumTimeoutError(None, "GET /v1/sandboxes/sbx_US1 timed out client-side (ReadTimeout)")
+    assert regional_fallback(err, "GET", pinned=False, bare=True, routed=True) is None
+
+
+@KINDS
+def test_a_create_answered_404_sandbox_not_found_is_never_resent(kind):
+    async def go():
+        r = Rec(lambda c, _q: status(404, {"code": "sandbox_not_found"}) if c.origin == US else us_east(c))
+        with pytest.raises(PlatinumError) as e:
+            await aw(make(kind, r).sandboxes.create(template="t", region="us-east"))
+        assert e.value.status == 404
+        assert r.seen() == [f"POST {US}/v1/sandboxes"]
+    run(go())
+
+
+def test_a_trailing_newline_never_routes():
+    routes = RegionalRoutes(HOME, KNOWN_REGIONAL_HOSTS)
+    routes.learn("GET", "/v1/sandboxes", {"rows": [{"id": "sbx_1", "region": "us-east"},
+                                                   {"id": "sbx_2\n", "region": "us-east"}]})
+    assert routes.host_for("GET", "/v1/sandboxes/sbx_1", None) == US
+    assert routes.host_for("GET", "/v1/sandboxes/sbx_1\n", None) == HOME
+    assert routes.host_of("sbx_2\n") is None
+    assert routed_id("/v1/sandboxes/sbx_1\n") is None
+    assert not is_bare_resource("/v1/sandboxes/sbx_1\n")
+    assert create_region("POST", "/v1/sandboxes\n", {"region": "us-east"}) is None
+
+
+@KINDS
+def test_a_hosted_handle_pins_only_to_a_host_the_region_map_holds(kind):
+    async def go():
+        other = Rec(lambda c, _q: ok(sbx_row(api_url="https://other.platinum.dev", region="eu-west"))
+                    if c.method == "POST" and c.path == "/v1/sandboxes" else us_east(c))
+        c = make(kind, other)
+        sbx = await aw(c.sandboxes.create(template="t"))
+        assert sbx._c is c
+        await aw(sbx.exec("echo hi"))
+        assert other.origins() == [HOME, HOME]
+
+        _regional._reset_for_tests()
+        good = Rec(us_east)
+        sbx2 = await aw(make(kind, good).sandboxes.create(template="t"))
+        assert sbx2._c.api_url == US
+    run(go())
+
+
+@KINDS
+def test_with_routing_off_a_handle_pins_to_any_pinnable_api_url_as_in_0_12(kind):
+    async def go():
+        r = Rec(lambda c, _q: ok(sbx_row(api_url="https://other.platinum.dev", region="eu-west")))
+        c = make(kind, r, regional_routing=False)
+        sbx = await aw(c.sandboxes.create(template="t"))
+        assert sbx._c.api_url == "https://other.platinum.dev"
+        await aw(sbx.exec("echo hi"))
+        assert r.origins() == [HOME, "https://other.platinum.dev"]
+    run(go())
 
 
 # ── switches ──

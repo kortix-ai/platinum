@@ -99,6 +99,7 @@ clock = _Clock()
 
 _IDEMPOTENT = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
 # /v1/sandboxes or /v1/browsers, then an optional id segment and the rest.
+# Always fullmatch(): re's `$` also matches before a trailing newline.
 _RESOURCE_PATH = re.compile(r"^/v1/(sandboxes|browsers)(?:/([A-Za-z0-9_-]+))?(/[^?]*)?(?:\?.*)?$")
 # Only these are routed by id: everything else under those collections
 # (profiles, credentials, extensions, signing-keys, events, from-snapshot…) is
@@ -121,18 +122,22 @@ class RegionalVerdict:
     forget: bool
 
 
-def regional_fallback(err: BaseException, method: str, *, pinned: bool, bare: bool) -> Optional[RegionalVerdict]:
+def regional_fallback(err: BaseException, method: str, *, pinned: bool, bare: bool,
+                      routed: bool) -> Optional[RegionalVerdict]:
     """What a call that failed on a regional host does next, or None when the
     failure stands. ``pinned``: the host was named by the server for this
     handle (``_for_origin``), not chosen by the SDK from its map. ``bare``: the
-    path is /v1/<kind>/<id> itself."""
+    path is /v1/<kind>/<id> itself. ``routed``: the path names a sandbox or
+    browser id (``routed_id``), so a create's 404 is never resent. A
+    client-side timeout gives no verdict at all: nothing is resent and the host
+    is not marked down."""
     from . import PlatinumConnectionError, PlatinumError, PlatinumTimeoutError
     if not isinstance(err, PlatinumError) or isinstance(err, PlatinumTimeoutError):
         return None
     idempotent = method.upper() in _IDEMPOTENT
     if isinstance(err, PlatinumConnectionError):
         return RegionalVerdict(resend=failed_to_connect(err) or idempotent, down=True, forget=False)
-    if err.status == 404 and not pinned and (
+    if err.status == 404 and routed and not pinned and (
             err.code in _RESOURCE_MISSING or (bare and (not err.code or err.code == "not_found"))):
         return RegionalVerdict(resend=True, down=False, forget=True)
     if err.status == 409 and err.code == "cross_region_in_process":
@@ -144,19 +149,25 @@ def regional_fallback(err: BaseException, method: str, *, pinned: bool, bare: bo
 
 def regional_host(home: str, origin: Any) -> Optional[str]:
     """Whether ``origin`` may be a regional host for a client of ``home``: one
-    ``_pinnable_origin`` accepts that is ``home`` itself or a name under it (or,
-    for a loopback ``home``, any loopback origin). The normalized origin, or None."""
+    ``_pinnable_origin`` accepts that is ``home`` itself or a name under it,
+    with no explicit port (or, for a loopback ``home``, any loopback origin,
+    port included). The normalized origin, or None."""
     from . import _is_loopback, _pinnable_origin
     o = _pinnable_origin(home, origin)
     if not o:
         return None
     try:
-        h, t = httpx.URL(home).host.lower(), httpx.URL(o).host.lower()
+        hu, tu = httpx.URL(home), httpx.URL(o)
+        h, t = hu.host.lower(), tu.host.lower()
     except Exception:
         return None
     if not h or not t:
         return None
-    return o if t == h or t.endswith("." + h) or (_is_loopback(t) and _is_loopback(h)) else None
+    if _is_loopback(t) and _is_loopback(h):
+        return o
+    if tu.port is not None:
+        return None
+    return o if t == h or t.endswith("." + h) else None
 
 
 def create_region(method: str, path: str, body: Any) -> Optional[str]:
@@ -164,7 +175,7 @@ def create_region(method: str, path: str, body: Any) -> Optional[str]:
     string ``region`` in the body. None for any other call."""
     if method.upper() != "POST":
         return None
-    m = _RESOURCE_PATH.match(path)
+    m = _RESOURCE_PATH.fullmatch(path)
     if not m or m.group(2) is not None or m.group(3) is not None:
         return None
     region = body.get("region") if isinstance(body, dict) else None
@@ -173,14 +184,14 @@ def create_region(method: str, path: str, body: Any) -> Optional[str]:
 
 def routed_id(path: str) -> Optional[str]:
     """The sandbox or browser id a call is about, when it is one routed by id."""
-    m = _RESOURCE_PATH.match(path)
+    m = _RESOURCE_PATH.fullmatch(path)
     rid = m.group(2) if m else None
-    return rid if rid is not None and _ROUTED_ID.match(rid) else None
+    return rid if rid is not None and _ROUTED_ID.fullmatch(rid) else None
 
 
 def is_bare_resource(path: str) -> bool:
     """Whether the path is /v1/<kind>/<id> itself, nothing under it."""
-    m = _RESOURCE_PATH.match(path)
+    m = _RESOURCE_PATH.fullmatch(path)
     return bool(m) and m.group(2) is not None and m.group(3) is None  # type: ignore[union-attr]
 
 
@@ -298,7 +309,7 @@ class RegionalRoutes:
                 if isinstance(row, dict) and isinstance(row.get("region"), str) and isinstance(row.get("api_url"), str):
                     self._set_region(row["region"], row["api_url"])
             return
-        r = _RESOURCE_PATH.match(p)
+        r = _RESOURCE_PATH.fullmatch(p)
         if not r or r.group(3) is not None:
             return
         if r.group(2) is None:
@@ -345,6 +356,12 @@ class RegionalRoutes:
         """The host the map holds for a region, if any."""
         return self._regions.get(region)
 
+    def holds_host(self, host: str) -> bool:
+        """Whether ``host`` is one the region map holds (the seed's or GET
+        /v1/regions')."""
+        with self._lock:
+            return host in self._regions.values()
+
     def _usable(self, host: Optional[str]) -> str:
         return host if host and host != self.home and not self.is_down(host) else self.home
 
@@ -358,7 +375,7 @@ class RegionalRoutes:
         if not isinstance(row, dict):
             return
         rid = row.get("id")
-        if not isinstance(rid, str) or not _ROUTED_ID.match(rid):
+        if not isinstance(rid, str) or not _ROUTED_ID.fullmatch(rid):
             return
         region = row.get("region")
         told = row.get("api_url")

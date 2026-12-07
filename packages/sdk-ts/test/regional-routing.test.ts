@@ -549,6 +549,59 @@ describe('what teaches the routes', () => {
   });
 });
 
+describe('hardening (security review)', () => {
+  test('a host with an explicit port never enters the map; the seed\'s portless us-east stays', async () => {
+    const r = recorder((c) => c.path === '/v1/regions'
+      ? ok([{ region: 'us-east', api_url: `${US}:8443` }, { region: 'us-west', api_url: 'https://us-west.api.platinum.dev:8443' }])
+      : ok(sbxRow({ api_url: US })));
+    const c = hosted(r.fetch);
+    await c.regions.list();
+    await c.sandboxes.create({ template: 't', region: 'us-east' });
+    await c.sandboxes.create({ template: 't', region: 'us-west' });
+    expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/sandboxes`, `POST ${HOME}/v1/sandboxes`]);
+  });
+
+  test("a read the caller's own deadline cut is neither resent nor held against the host", async () => {
+    const seen: string[] = [];
+    const f = (async (url: any, init: any) => {
+      const u = new URL(String(url));
+      seen.push(`${init?.method ?? 'GET'} ${u.origin}${u.pathname}`);
+      if (u.origin === US && u.pathname.endsWith('/files')) {
+        return new Promise((_, reject) => {
+          const abort = () => reject(new DOMException('aborted', 'AbortError'));
+          if (init.signal.aborted) abort(); else init.signal.addEventListener('abort', abort);
+        });
+      }
+      return u.pathname.endsWith('/exec') ? ok({ result: { stdout: '', exit_code: 0 } }) : ok(sbxRow());
+    }) as typeof globalThis.fetch;
+    const sbx = await hosted(f).sandboxes.create({ template: 't', region: 'us-east' });
+    await expect(sbx.files.read('/slow', { timeoutMs: 20 })).rejects.toBeDefined();
+    await sbx.exec('true');
+    expect(seen).toEqual([`POST ${US}/v1/sandboxes`, `GET ${US}/v1/sandboxes/sbx_US1/files`, `POST ${US}/v1/sandboxes/sbx_US1/exec`]);
+  });
+
+  test("a create's 404 stands even with a resource code (the parent or snapshot it names)", async () => {
+    const r = recorder((c) => c.origin === US ? json(404, { code: 'sandbox_not_found' }) : usEast(c));
+    await expect(hosted(r.fetch).sandboxes.create({ template: 't', region: 'us-east' })).rejects.toMatchObject({ status: 404 });
+    expect(r.seen()).toEqual([`POST ${US}/v1/sandboxes`]);
+  });
+
+  test('with routing on, a handle pins only to a host the map holds; off, the 0.12 rule stands', async () => {
+    const OTHER = 'https://other.platinum.dev';
+    const r = recorder(() => ok(sbxRow({ api_url: OTHER })));
+    expect((await hosted(r.fetch).sandboxes.create({ template: 't' })).client.apiUrl).toBe(HOME);
+    expect((await hosted(r.fetch, { regionalRouting: false }).sandboxes.create({ template: 't' })).client.apiUrl).toBe(OTHER);
+    const ported = recorder(() => ok(sbxRow({ api_url: `${US}:8443` })));
+    expect((await hosted(ported.fetch).sandboxes.create({ template: 't' })).client.apiUrl).toBe(HOME);
+    const good = recorder(() => ok(sbxRow({ api_url: US })));
+    const sbx = await hosted(good.fetch).sandboxes.create({ template: 't', region: 'us-east' });
+    expect(sbx.client.apiUrl).toBe(US);
+    // A pinned client asked for a host the 0.12 rule accepts (under api.platinum.dev) but the map
+    // does not hold answers with the default host, not that host and not itself.
+    expect(sbx.client.forOrigin('https://other.api.platinum.dev').apiUrl).toBe(HOME);
+  });
+});
+
 describe('switches', () => {
   test('a custom apiUrl turns routing off: every call stays on it', async () => {
     const r = recorder(usEast);

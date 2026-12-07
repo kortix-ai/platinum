@@ -80,8 +80,8 @@ region's control plane. With the default URL, the client skips that hop:
 A call the regional host cannot serve is sent to the default URL once, within the call's timeout: a connection that
 never opened (any call), a dropped connection or an edge's 5xx on a `GET`/`HEAD`/`DELETE`, or a 404 for the sandbox
 or browser itself. A host whose connection failed is skipped for 5 minutes. A control plane's own 5xx, a 5xx on a
-create or an exec, and a timeout stand. Only hosts named by `GET /v1/regions` (and under the default host) are ever
-used. A client given another `apiUrl` never leaves it unless it sets `regionalRouting: true`.
+create or an exec, and a timeout stand. Only hosts named by `GET /v1/regions` (under the default host, on its default
+port) are ever used, by handles too. A client given another `apiUrl` never leaves it unless it sets `regionalRouting: true`.
 
 ## Errors
 

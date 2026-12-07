@@ -39,7 +39,7 @@ from urllib.parse import quote as _url_quote
 
 import httpx
 from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
-from ._regional import KNOWN_REGIONAL_HOSTS, RegionalRoutes, create_region, is_bare_resource, regional_fallback, routes_for as _routes_for
+from ._regional import KNOWN_REGIONAL_HOSTS, RegionalRoutes, create_region, is_bare_resource, regional_fallback, routed_id, routes_for as _routes_for
 
 __all__ = [
     "Platinum", "Sandbox", "Template", "ExecResult",
@@ -499,6 +499,12 @@ class Platinum:
         o = _pinnable_origin(self.api_url, raw)
         if not o or o == self.api_url:
             return self
+        # With regional routing on, a handle pins only to the default host or a
+        # host the region map holds (the seed's or GET /v1/regions'), never to
+        # any other name a row carries. Off, the rule above is the whole rule.
+        routes = self._routes
+        if routes is not None and o != routes.home and not routes.holds_host(o):
+            return self
         pinned = self._origins.get(o)
         if pinned is None:
             # Shares the HTTP session (token, transport, timeouts) and the
@@ -664,7 +670,7 @@ class Platinum:
                 # from) the retries below.
                 if routes is not None and origin != routes.home:
                     verdict = regional_fallback(e, method, pinned=self.api_url != routes.home,
-                                                bare=is_bare_resource(path))
+                                                bare=is_bare_resource(path), routed=routed_id(path) is not None)
                     if verdict is not None:
                         routes.failed(origin, path, verdict)
                         if verdict.resend and not once and runtime.now() < deadline:

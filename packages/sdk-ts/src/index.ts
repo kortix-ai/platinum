@@ -1842,7 +1842,7 @@ export type { VolumeHolder } from './errors.js';
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
-import { RegionalRoutes, createRegion, isBareResource, regionalFallback, regionalRoutesFor } from './regional.js';
+import { RegionalRoutes, createRegion, isBareResource, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
@@ -1962,8 +1962,15 @@ export class Platinum {
   forOrigin(origin?: string | null): Platinum {
     const raw = (typeof origin === 'string' ? origin : '').trim().replace(/\/+$/, '');
     if (!raw || raw === this.apiUrl) return this;
-    const o = pinnableOrigin(this.apiUrl, raw);
-    if (!o || o === this.apiUrl) return this;
+    let o = pinnableOrigin(this.apiUrl, raw);
+    if (!o) return this;
+    // With regional routing on, a handle pins only to a host the region map
+    // holds (seed or GET /v1/regions) or to the default host, never to some
+    // other name under the default host's parent domain. Off, the 0.12 rule
+    // above stands.
+    const routes = this._routes;
+    if (routes && o !== routes.home && !routes.holdsHost(o)) o = routes.home;
+    if (o === this.apiUrl) return this;
     let pinned = this._origins.get(o);
     if (!pinned) {
       // The pinned client shares this one's routes: a call it cannot get
@@ -2009,8 +2016,10 @@ export class Platinum {
         // A regional host that could not serve the call: the default host
         // gets it once, within the deadline, before (and apart from) the
         // retries below.
-        if (routes && origin !== routes.home) {
-          const verdict = regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path) });
+        // A caller whose own signal fired (a raw read's deadline, a cancel) made
+        // this failure: it says nothing about the host, and resending is moot.
+        if (routes && origin !== routes.home && !opts?.signal?.aborted) {
+          const verdict = regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path), routed: routedId(path) !== null });
           if (verdict) {
             routes.failed(origin, path, verdict);
             if (verdict.resend && !once && retryRuntime.now() < deadline) {
@@ -2019,7 +2028,8 @@ export class Platinum {
             }
           }
         }
-        if (attempt < retries && shouldRetry(e, method)) {
+        // A signal the caller already fired fails every resend at once: stop here.
+        if (attempt < retries && !opts?.signal?.aborted && shouldRetry(e, method)) {
           const wait = retryDelayMs(e, attempt++);
           if (retryRuntime.now() + wait <= deadline && await retryRuntime.sleep(wait, opts?.signal)) continue;
         }
