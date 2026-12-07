@@ -143,8 +143,9 @@ describe('first-page block recovery, through the guest routes', () => {
     await grant(fx.orgId, { browserBlockRecovery: true });
     await setConfig(K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER, 1, ACTOR); await loadConfig();
     try {
-      const go = () => api(fx)('/recover', { url: 'https://www.ebay.com/sch/i.html?_nkw=x', signal: 'akamai_edge', status: 403, whole: true });
-      const [a, b] = await Promise.all([go(), go()]);
+      // Two hosts at once (a repeat for one host answers the switch already made, without a move).
+      const go = (host: string) => api(fx)('/recover', { url: `https://${host}/sch/i.html?_nkw=x`, signal: 'akamai_edge', status: 403, whole: true });
+      const [a, b] = await Promise.all([go('www.ebay.com'), go('www.ebay.co.uk')]);
       expect([a.body.action, b.body.action].sort()).toEqual(['none', 'reload']);
       expect([a.body.code, b.body.code]).toContain('exit_move_limit');
       expect((await row(fx.browserId)).captcha.exit_moves).toBe(1);

@@ -751,6 +751,9 @@ const RESET_EVERY_MS = 15_000;
 /** First-page recovery: how long DataDome's device check is given to clear by itself. On Yelp (Dev,
  *  2026-12-06, managed US) it turned into DataDome's CAPTCHA frame (t=fe) 6-7 s after the load. */
 const RECOVER_DD_WAIT_MS = 15_000;
+/** How long after a switch's answer was cut the agent asks again: the push (at most ~3 s with its waits)
+ *  and the control plane's record of the switch are in by then. */
+const RECOVER_ASK_AGAIN_MS = 4_000;
 /** A 429 right after a solve: the wait before the page again, at least (Retry-After is honoured above
  *  it, up to RETRY_MAX_MS). Reddit's 429 says Retry-After: 0; its page loaded again on the same exit 2 of 2
  *  after 3 s and 3 of 3 after 30 s, with the one solve (Dev, 2026-12-06). */
@@ -1049,8 +1052,17 @@ class Agent {
     // A whole-browser switch only for the browser's first site: a clearance another site gave the
     // old exit would not survive it. Elsewhere only the host itself may move (direct).
     const whole = site === this.firstSite;
-    const ans = await this.reportRecover({ url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole })
-      .catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
+    const body = { url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole };
+    const ask = () => this.reportRecover(body).catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
+    let ans = await ask();
+    // The switch's own push re-registers the sandbox's egress proxy, which ends every connection through
+    // it: this very call among them, after the control plane made the switch (Dev 2026-12-07: every switch
+    // made, every answer lost, the page left blocked). Asked again once the push is in, the control plane
+    // answers the switch it made for this host, without making another.
+    if (!ans || !ans.action || ans.code === 'recover_unreachable') {
+      await sleep(RECOVER_ASK_AGAIN_MS);
+      ans = await ask();
+    }
     this.log(`recover: ${host} ${c.signal}${c.t ? ` (t=${c.t})` : ''}:`, ans && ans.action === 'reload' ? `switched (${ans.route}${ans.exit_ip ? ` ${ans.exit_ip}` : ''})` : `kept (${ans && ans.code})`);
     if (!ans || ans.action !== 'reload') return false;
     this.recovering.set(host, c.signal);
