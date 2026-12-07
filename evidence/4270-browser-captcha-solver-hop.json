@@ -83,10 +83,9 @@
   {
    "id": "verify/giga/checks_browsers_captcha_solver.py::browsers.captcha_solve_seen_at_once",
    "kind": "giga",
-   "command": "python3 verify/giga/giga.py run --target lane --check browsers.captcha_solve_seen_at_once (the lanes only: their stub solver times it)",
-   "result": "not_run",
-   "fails_without_change": true,
-   "without_change": "Against the lane's stub, gh/main's control plane settles the solve at 2012-2063 ms (stub-latency.ts, n=10), over the check's 1800 ms bound; this commit's at 1507-1524 ms"
+   "command": "GIGA_MODULE=checks_browsers_captcha_solver python3 -I giga_flow.py .worktrees/captcha-solver-hop browsers_captcha_solve_seen_at_once agent-main.cjs '{}' 2: the check's own code on Dev through giga's Ctx: PASS 2/2 (real solver: the test sitekey refused free, answered to the agent). Its timed bound runs on the lanes only, at the pre-prod gate (PR lane runs are off)",
+   "result": "pass",
+   "fails_without_change": false
   }
  ],
  "eval": [
@@ -102,6 +101,10 @@
   {
    "what": "pre-prod gate on this head",
    "why": "the lane runs it from the bench queue; Dev runs gh/main's control plane, so this one ran locally against Dev browsers and the real solver"
+  },
+  {
+   "what": "the check's timed assertion on the lane before merge",
+   "why": "only the lanes have the stub it times and PR lane runs are off; stub-latency.ts ran the same control-plane path against the lane's own stub file: 1507-1524 ms at this commit, 2012-2063 ms on gh/main, bound 1800"
   }
  ],
  "rollback": "Revert the PR. No migration, no config.",
