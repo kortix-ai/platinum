@@ -1,0 +1,154 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-carry-guarded",
+ "pr": 4316,
+ "commit": "290b407ca1ef7a4acbb1a964cc6dfbcfa0998301",
+ "claim": "With captchaCarry on (off by default), a page that reloads mid-solve pays one solve, not two: Turnstile 2.0 to 1.0 solves per pass on Dev.",
+ "metrics": [
+  {
+   "name": "Turnstile (scrapingcourse.com sign-in), page reloaded mid-solve: solves paid per sign-in the site accepted",
+   "unit": "solves/pass",
+   "before": 2.0,
+   "after": 1.0,
+   "n_before": 5,
+   "n_after": 6,
+   "where": "dev",
+   "source": "scratch ab.ts via ab5.sh, arms interleaved: main after the revert (#4314's head) or this branch with the carry on (CARRY=1); Dev browsers (managed US exit), that tree's agent over CDP and control plane on a local database, the real solver; the page is loaded again 300 ms after the agent asked the solver, then the token is waited for in the reloaded document and the form submitted; before 10 paid for 5 accepted, after 6 for 6 (6 carried); ab5-turnstile.jsonl; 1 run(s) left out: refused by the local control plane as not granted (a harness grant race)"
+  },
+  {
+   "name": "Turnstile, page reloaded mid-solve: token in the reloaded page after the widget's detection, p50",
+   "unit": "ms",
+   "before": 2415,
+   "after": 1514,
+   "n_before": 5,
+   "n_after": 6,
+   "where": "dev",
+   "source": "scratch ab.ts via ab5.sh, arms interleaved: main after the revert (#4314's head) or this branch with the carry on (CARRY=1); Dev browsers (managed US exit), that tree's agent over CDP and control plane on a local database, the real solver; the page is loaded again 300 ms after the agent asked the solver, then the token is waited for in the reloaded document and the form submitted; before [1413, 1979, 2415, 6140, 9954], after [1008, 1176, 1512, 1517, 1595, 1600]; ab5-turnstile.jsonl"
+  },
+  {
+   "name": "reCAPTCHA v2 (Google's demo), page reloaded mid-solve: solves paid per pass the site accepted",
+   "unit": "solves/pass",
+   "before": 2.2,
+   "after": 1.167,
+   "n_before": 6,
+   "n_after": 6,
+   "where": "dev",
+   "source": "scratch ab.ts via ab5.sh, arms interleaved: main after the revert (#4314's head) or this branch with the carry on (CARRY=1); Dev browsers (managed US exit), that tree's agent over CDP and control plane on a local database, the real solver; the page is loaded again 300 ms after the agent asked the solver, then the token is waited for in the reloaded document and the form submitted; before 11 paid for 5 accepted, after 7 for 6 (5 carried); ab5-recaptcha_v2.jsonl"
+  },
+  {
+   "name": "reCAPTCHA v2, page reloaded mid-solve: token in the reloaded page after the widget's detection, p50",
+   "unit": "ms",
+   "before": 26965,
+   "after": 8276,
+   "n_before": 5,
+   "n_after": 6,
+   "where": "dev",
+   "source": "scratch ab.ts via ab5.sh, arms interleaved: main after the revert (#4314's head) or this branch with the carry on (CARRY=1); Dev browsers (managed US exit), that tree's agent over CDP and control plane on a local database, the real solver; the page is loaded again 300 ms after the agent asked the solver, then the token is waited for in the reloaded document and the form submitted; before [17286, 21067, 26965, 31948, 52752], after [4069, 5071, 5494, 11059, 16542, 62307]; ab5-recaptcha_v2.jsonl"
+  },
+  {
+   "name": "Turnstile, the page waits for the token (no navigation): token after detection, p50",
+   "unit": "ms",
+   "before": 1487,
+   "after": 805,
+   "n_before": 4,
+   "n_after": 4,
+   "where": "dev",
+   "source": "scratch ab.ts via ab5.sh, arms interleaved: main after the revert (#4314's head) or this branch with the carry on (CARRY=1); Dev browsers (managed US exit), that tree's agent over CDP and control plane on a local database, the real solver; the token is waited for; before [650, 1304, 1670, 1684], after [522, 782, 828, 1632]; ab5-turnstile.jsonl"
+  },
+  {
+   "name": "reCAPTCHA v2, the page waits for the token (no navigation): solves paid per pass the site accepted",
+   "unit": "solves/pass",
+   "before": 1.0,
+   "after": 1.0,
+   "n_before": 4,
+   "n_after": 4,
+   "where": "dev",
+   "source": "scratch ab.ts via ab5.sh, arms interleaved: main after the revert (#4314's head) or this branch with the carry on (CARRY=1); Dev browsers (managed US exit), that tree's agent over CDP and control plane on a local database, the real solver; the token is waited for and the form submitted; before 4 paid for 4 accepted, after 4 for 4 (0 carried); ab5-recaptcha_v2.jsonl"
+  },
+  {
+   "name": "The giga check's lane leg, emulated: Turnstile solves for one widget whose page reloads itself mid-solve",
+   "unit": "solves/reload",
+   "before": 2.0,
+   "after": 1.0,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "local",
+   "source": "scratch ab-lane.ts via lane.sh: the lane's own stub solver file on 127.0.0.1:18090 (ready at 1.5 s), the check's page served in a Dev browser's guest, each tree's agent and control plane here; the check's verdict: main 0 of 5 PASS, this branch 5 of 5 (lane.jsonl)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-carry.test.ts (the three findings, the flag off, the carry, the field wait)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-carry.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main after the revert 13 of 19 fail (every finding's case but two guards); on #4304's agent 8 of 19 fail: every finding's case (a token written into another host's page, two solves for one widget, a free pass claimed, another host's widget held) and the flag-off case"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent.e2e.test.ts (findings 1 and 2 in a real Chromium; the carry on and off)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.e2e.test.ts (real Chromium, mock control plane)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On #4304's agent: the page on localhost received the token solved for 127.0.0.1 (RC-TOKEN-1), two tokens went into one widget, a free pass was claimed; on main after the revert 5 of the 7 carry cases fail (a second solve each time)"
+  },
+  {
+   "id": "apps/api/src/browsers/captchaAgentStart.test.ts (the carry reaches the agent only when granted; off by default)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/captchaAgentStart.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main after the revert both new cases fail: no carry in the agent config, no captchaCarryEnabled"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-speed.test.ts (each ask about a solve waits past the control plane's 55 s)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-speed.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main after the revert: Expected > 55000, Received 40000"
+  },
+  {
+   "id": "apps/api/src/browsers/captcha.int.test.ts (a solve the agent dropped says so on its row)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/captcha.int.test.ts (a migrated local database)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main after the revert the dropped solve's report row has code null, expected page_navigated"
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_carry.py::browsers.captcha_solve_survives_reload",
+   "kind": "giga",
+   "command": "CARRY=1 python3 -I giga_run.py verify/giga checks_browsers_captcha_carry browsers_captcha_solve_survives_reload apps/api/src/browsers/guest/captcha-agent.cjs 3 (scratch: the check on Dev through giga's Ctx, this agent put in the guest, the grant step replaced): PASS 3/3, real solver",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "290b407ca1ef7a4acbb1a964cc6dfbcfa0998301",
+   "detail": "This commit's agent (carry on) and control plane run locally with Dev browsers and the real solver: Turnstile reloaded mid-solve 6 of 6 accepted on 6 solves; reCAPTCHA v2 6 of 6 on 7",
+   "source": "ab5-turnstile.jsonl, ab5-recaptcha_v2.jsonl, lane.jsonl (scratch ab.ts, ab-lane.ts)",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate on this head",
+   "why": "the load lane runs it from the bench queue on staging's head; this commit's agent and control plane ran locally against Dev browsers, the real solver and the lane's own stub solver file"
+  },
+  {
+   "what": "the share of paid solves dropped in Prod traffic",
+   "why": "Prod never recorded what a paid solve ended as; from this change on, a dropped solve's row carries page_navigated, one indexed query on browser_captcha_solves"
+  }
+ ],
+ "rollback": "Turn the carry off: browsers.captcha_carry false, or an org's captchaCarry false. Or revert the PR. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4316",
+  "https://github.com/kortix-ai/platinum/pull/4304",
+  "https://github.com/kortix-ai/platinum/pull/4314",
+  "docs/browsers-captcha.md"
+ ]
+}
