@@ -243,9 +243,8 @@ export const handoffView = (r: HandoffRecord): HandoffView => ({
   input_at: new Date(handoffInputAt(r)).toISOString(),
 });
 
-export const handoffKey = (sandboxId: string) => `browser.handoff.${sandboxId}`;
-
-export const HANDOFF_KEY_PREFIX = 'browser.handoff.';
+import { handoffKey, HANDOFF_KEY_PREFIX } from './handoffKey';
+export { handoffKey, HANDOFF_KEY_PREFIX };
 
 /** When a handoff's control links take input (epoch ms): its input_at, or, for a record written
  *  before there was one, HANDOFF_SETTLE_MS after its start. */

@@ -34,6 +34,24 @@
       "n_after": 300,
       "where": "dev",
       "source": "rtt.ts 300 10: one connection per path, blocks of 10 alternating, same browser and token (2026-12-07T20:49Z)"
+    },
+    {
+      "name": "cdp_round_trip_p50_same_host_runner",
+      "unit": "ms",
+      "before": 2.565,
+      "after": 1.912,
+      "n_before": 300,
+      "n_after": 300,
+      "where": "dev",
+      "source": "a pt-base sandbox on Dev host h3 beside a browser on h3, stdlib Python WebSocket client, Browser.getVersion alternating every request, this commit's listener on h3:443 (2026-12-07T21:39Z); three runs of 300 each: CP p50 2.565/2.522/2.570 ms, direct p50 1.912/1.852/1.824 ms (pair shown: run 1)"
+    },
+    {
+      "name": "guest_to_own_host_public_edge_round_trip_p50",
+      "unit": "ms",
+      "after": 0.082,
+      "n": 200,
+      "where": "dev",
+      "source": "a sandbox on Dev host h1, keep-alive HTTP round trips to its own host's public address :80 (0.082 ms) against another host's (1.468 ms), 2026-12-07T21:33Z: same-host runners reach the direct listener on the public address with no bridge listener"
     }
   ],
   "tests": [
