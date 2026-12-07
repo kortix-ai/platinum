@@ -590,6 +590,11 @@ export function inlineCaptureCondition(spec: ImageSpec): { cmd: string } | null 
   return spec.ready_cmd ? { cmd: spec.ready_cmd } : null;
 }
 
+/** The seed baker's give-up (seedBaker.ts): after 3 unmet captures it sets capture back to none and says so in the
+ *  build log. Such a template is never made stateful again here, or a doomed capture would be retried forever. */
+export const BAKER_GAVE_UP = 'stateful capture unmet';
+
+
 export async function resolveImageSpecToTemplate(
   spec: ImageSpec,
   auth: AuthCtx,
@@ -614,10 +619,12 @@ export async function resolveImageSpecToTemplate(
   if (existing?.state === 'ready') {
     // A granted org's inline template built before its grant (capture none) is made stateful in place, off the
     // create's path: the seed baker then captures its warm image, and later creates restore it.
-    if (existing.capture === 'none' && inlineStatefulEnabled(orgScope)) {
-      // The catalogue is global (db/ownership.ts): written through dbGlobal, as admission writes it.
+    if (existing.capture === 'none' && !(existing.buildLogs ?? '').includes(BAKER_GAVE_UP) && inlineStatefulEnabled(orgScope)) {
+      // The catalogue is global (db/ownership.ts): written through dbGlobal, as admission writes it. Never over the
+      // baker's give-up (BAKER_GAVE_UP), re-checked in the statement.
       void dbGlobal.update(templates).set({ capture: 'stateful', captureCondition: inlineCaptureCondition(spec) as never })
-        .where(and(eq(templates.id, existing.id), eq(templates.capture, 'none')))
+        .where(and(eq(templates.id, existing.id), eq(templates.capture, 'none'),
+          sqlExpr`position(${BAKER_GAVE_UP} in coalesce(${templates.buildLogs}, '')) = 0`))
         .catch((e) => console.warn(`[templates] ${existing.id}: making the inline template stateful: ${(e as Error).message}`));
     }
     return { templateId: existing.id, built: false, hash };

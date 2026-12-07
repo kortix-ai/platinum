@@ -90,3 +90,16 @@ dbTest('an inline template built before the grant is made stateful when a create
   await Bun.sleep(200);
   expect((await rowOf(other))?.capture).toBe('none');
 }, 20_000);
+
+dbTest('a template the seed baker gave up on (capture none, "stateful capture unmet" in its log) is never made stateful again', async () => {
+  const granted = await freshOrg();
+  const spec = { base_image: 'debian:12', steps: [] } as any;
+  const id = await makeTemplate(pg!, { state: 'ready', hostId: null });
+  await pg!`UPDATE templates SET org_id = ${granted}, name = ${inlineName(spec)}, image = ${spec.base_image}, capture = 'none',
+                   build_logs = 'stateful capture unmet 3x (ready cmd) — serving COLD (no warm snapshot, NOT failed)' WHERE id = ${id}`;
+  grant(granted);
+  const r = await resolveImageSpecToTemplate(spec, authOf(granted), { waitTimeoutMs: 0 });
+  expect(r).toMatchObject({ templateId: id, built: false });
+  await Bun.sleep(300);
+  expect((await rowOf(granted))?.capture).toBe('none');
+}, 20_000);

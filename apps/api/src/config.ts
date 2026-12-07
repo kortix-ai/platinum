@@ -4341,8 +4341,10 @@ export function orgExecOutputMaxBytes(orgId: string | null | undefined): number 
  * Whether one org's inline-image templates (`inline-<spec hash>`, built for POST /v1/sandboxes with an `image`)
  * capture a warm memory image: capture='stateful', so the seed baker boots one builder, snapshots it, and creates
  * restore that image instead of cold-booting the disk (prod bench-lab 2026-12-07, ubuntu:24.04: create 718 ms cold,
- * 445 ms restored, medians of 5). A grant, off for every org that was not given it: each warm image costs a bake
- * on every host its template lives on. Never throws: a config read that fails is off.
+ * 445 ms restored, medians of 5). It covers the org's default template too when that is an inline build. A create
+ * that brings env or secrets still cold-boots (templates.ts inlineCreateMayRestore). A grant, off for every org that
+ * was not given it: each distinct image's warm image is baked on every ready host in the org's pools and kept 7 days
+ * after its last use. Never throws: a config read that fails is off.
  */
 export function inlineStatefulEnabled(orgId: string | null | undefined): boolean {
   if (!orgId) return false;
