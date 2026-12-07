@@ -59,7 +59,7 @@ import { installExtensions } from './extensionsGuest';
 import { freshResidentialExit, profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
-import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
+import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
 import { solverConfigured } from './captchaSolver';
@@ -1837,7 +1837,13 @@ async function claimFromPool(
       if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
       // First-page block recovery (blockRecovery.ts) as a cold create decides it: the org's grant, read now. A
       // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
-      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover: blockRecoveryEnabled(auth.orgId) });
+      const recover = blockRecoveryEnabled(auth.orgId);
+      // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
+      // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
+      const t1 = Date.now();
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover });
+      console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
       throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1904,7 +1910,14 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
   }, null);
   const id = String(out.body.id), sid = String(out.body.sandbox_id);
   try {
-    await waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS);
+    // An org that may ask for CAPTCHA solving gets the agent idle in its pooled browsers, beside Chromium's
+    // start (captcha.ts preinstallCaptchaAgent): a claim with it then only writes the config. Never a
+    // config or a token here. One that does not idle leaves the browser as any other: no fill fails on it.
+    const [, idle] = await Promise.all([
+      waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS),
+      captchaSolvingEnabled(orgId) ? preinstallCaptchaAgent(sid) : Promise.resolve(null),
+    ]);
+    if (idle === false) console.warn(`[browsers] warm pool: ${id}'s CAPTCHA agent did not idle; a claim with CAPTCHA solving installs it`);
     const now = new Date();
     await db.update(browsers).set({ chromiumAnsweredAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNotNull(browsers.poolKey), isNull(browsers.deletedAt)));

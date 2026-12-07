@@ -336,6 +336,38 @@ i=0; until grep -aqE '${AGENT_READY_ERE}' ${APP_LOG}; do
   i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
 done`];
 }
+/** What the agent logs while it waits for a config (guest/captcha-agent.cjs IDLE_LINE): a warm pool's
+ *  browser, whose agent the fill put in place before the browser had an owner. */
+export const CAPTCHA_AGENT_IDLE = '[pt-captcha] idle: no config yet';
+/**
+ * A warm-pool fill's agent (browsers/captcha.ts preinstallCaptchaAgent): puts the agent the fill wrote
+ * beside its file in place (root's, 0644) with no config, and proves the supervisor runs it idle.
+ * Exit 3: not moved; 4: not idle within `waitS` seconds; 6: a config is already there (never a fill's).
+ */
+export function captchaAgentIdleCmd(waitS: number): string[] {
+  const tmp = `${CAPTCHA_AGENT_FILE}.new`;
+  return ['sh', '-c', `[ -e ${CAPTCHA_CONFIG} ] && exit 6
+chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
+i=0; until tail -c 65536 ${APP_LOG} | grep -aqF '${CAPTCHA_AGENT_IDLE}'; do
+  i=$((i + 1)); [ $i -gt ${waitS * 20} ] && exit 4; sleep 0.05
+done`];
+}
+/**
+ * A claim's CAPTCHA solving on a warm pool's browser whose agent runs idle (captchaAgentIdleCmd): puts
+ * the config the claim wrote beside its place (root's, 0600) in place, which the agent reads at once,
+ * and waits for its start line naming `nonce`. Exit 5: no idle agent there (the caller installs it the
+ * regular way); 3: not moved; 4: not started within `waitMs`.
+ */
+export function captchaAgentClaimCmd(nonce: string, waitMs: number): string[] {
+  if (!/^[\w-]{1,64}$/.test(nonce)) throw new Error('captchaAgentClaimCmd: bad nonce');
+  const tmp = `${CAPTCHA_CONFIG}.new`;
+  return ['sh', '-c', `[ -f ${CAPTCHA_AGENT_FILE} ] && [ ! -e ${CAPTCHA_CONFIG} ] && tail -c 65536 ${APP_LOG} | grep -aqF '${CAPTCHA_AGENT_IDLE}' || { rm -f ${tmp}; exit 5; }
+chown root:root ${tmp} && chmod 600 ${tmp} && mv -f ${tmp} ${CAPTCHA_CONFIG} || exit 3
+i=0; while :; do
+  tail -c 65536 ${APP_LOG} | grep -aqF '(nonce ${nonce})' && exit 0
+  i=$((i + 1)); [ $i -gt ${Math.ceil(waitMs / 10)} ] && exit 4; sleep 0.01
+done`];
+}
 /** A warm-pool claim's viewport: the nonce the claim writes for the CDP proxy (guest/cdp-proxy.cjs REFIT_FILE). */
 export const REFIT_FILE = `${LAUNCH_DIR}/refit`;
 /** Rewrites the browser's fingerprint with the window `w`x`h` (the launch file, or the create's env when
@@ -1332,7 +1364,7 @@ bash $R/watch.sh logs &
   sleep 1
 done) &
 (while :; do
-  [ -f $L/captcha.json ] && [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
+  [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
   sleep 1
 done) &
 ${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}(while :; do
