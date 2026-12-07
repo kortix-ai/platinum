@@ -33,6 +33,11 @@ class Allowlist(unittest.TestCase):
                     "browsers.pause_keeps_tabs", "browsers.resume_twice", "browsers.live_display"):
             self.assertNotIn(cid, giga.SERIAL_POOL_SAFE)
 
+    def test_no_switch_check_is_listed(self):
+        # A *_switch check flips an org-wide switch (an org override or a global config key) and reads it back: every
+        # neighbour's browser would see it.
+        self.assertEqual(sorted(c for c in giga.SERIAL_POOL_SAFE if c.endswith("_switch")), [])
+
 
 def fake_check(cid, module, log, ms=0.05):
     def fn(ctx):
