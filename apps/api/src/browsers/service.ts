@@ -37,7 +37,7 @@ import { requestResidency, residencyFor } from '../templateResidency';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -1158,6 +1158,8 @@ type ExitOptions = {
   readonly rotate?: (sandboxId: string) => Promise<void>;
   /** The exit is a saved profile's sticky session (exitSession.ts): kept unless it is elsewhere. */
   readonly sticky?: boolean;
+  /** The exit quality filter (exitQuality.ts, exitHostingFilterEnabled; proxy.ts applyProxy opts.hosting). */
+  readonly hosting?: boolean;
   /** A managed proxy without a profile: gives the sandbox's exit up for a fresh one (exitSession.ts
    *  freshResidentialExit), for exitStep's second exit. */
   readonly fresh?: (sandboxId: string) => Promise<void>;
@@ -1249,7 +1251,7 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
       : undefined;
     const applied = await applyProxy(sandboxId, proxy, {
       geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
-      saver: opts.saver ?? false, ads: opts.ads ?? false,
+      saver: opts.saver ?? false, ads: opts.ads ?? false, ...(opts.hosting ? { hosting: true } : {}),
     });
     // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
     // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
@@ -1537,6 +1539,8 @@ async function initializeSteps(
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
       rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky, saver, ads,
+      // The exit quality filter (exitQuality.ts) for the org: a hosting or proxy network's exit is moved from.
+      hosting: proxy?.type === 'managed' && exitHostingFilterEnabled(auth.orgId),
       // A second exit for a create whose first gave nothing (exitStep): never a profile's, which keeps its own.
       ...(proxy?.type === 'managed' && !sticky ? { fresh: async (sid: string) => { session = await freshResidentialExit(sid); } } : {}),
       race: { settled: null },
