@@ -1,17 +1,20 @@
-// An extension an archive brings never runs in the browser it loads into, against a real Chromium
-// and the guest's own load script (profileArchiveGuest.ts SCRUB_PROFILE_JS). The archive registers
-// an unpacked extension in Default/Preferences, with developer mode on, its files inside the profile:
-// the way a full profile uploaded with PUT /v1/browsers/profiles/:id/archive can carry one (on Dev,
-// Chrome for Testing 155, such an extension loaded and read an httpOnly cookie in a restricted
-// browser). A control first starts Chromium straight on that directory and sees the extension run, so
-// its absence after the load is the load's doing.
+// What an archive brings never runs, against a real Chromium and the guest's own load script
+// (profileArchiveGuest.ts SCRUB_PROFILE_JS):
+//   - an unpacked extension registered in Default/Preferences, with developer mode on, its files inside
+//     the profile (on Dev, Chrome for Testing 155, such an extension loaded and read an httpOnly cookie
+//     in a restricted browser);
+//   - an extension the user-data-dir's top-level `External Extensions/<id>.json` installs from a .crx
+//     beside it.
+// Each has a control that shows the plant works when the load does not take it out: Chromium started
+// straight on the planted directory. (A saved password a full profile brings is the restricted
+// policy's to keep unfilled: managedPolicy.e2e.test.ts.)
 //
 // Each browser runs under a shell loop like the template's supervisor (image.ts). Skipped where no
 // Chromium is found: set PT_TEST_CHROME, or have Playwright's in PLAYWRIGHT_BROWSERS_PATH or its cache.
 
 import { afterAll, expect, test } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,10 +57,10 @@ async function freePort(): Promise<number> {
   return port;
 }
 /** Chromium on `dir` under a supervisor loop (started again a second after it exits). */
-async function browser(dir: string) {
+async function browser(dir: string, extra: string[] = []) {
   mkdirSync(dir, { recursive: true });
   const port = await freePort();
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
+  const flags = [...CHROMIUM_FLAGS, ...extra].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${dir}` : f).map((f) => `'${f}'`).join(' ');
   const loop = spawn('sh', ['-c', `while :; do rm -f '${dir}'/Singleton*; '${chrome}' ${flags} --window-size=1280,800 & c=$!; wait $c; sleep 1; done`],
     { detached: true, stdio: 'ignore' });
@@ -178,4 +181,69 @@ test.skipIf(!chrome)('an extension an uploaded full profile registers runs when 
   const prefs = readFileSync(join(b.dir, 'Default', 'Preferences'), 'utf8');
   expect(prefs).not.toContain(plant.id);
   expect(JSON.parse(prefs).extensions?.ui?.developer_mode ?? false).toBe(false);
+}, 120_000);
+
+/** The guest's load of `entries` (a user-data-dir as tar entries) into a running browser, as the control
+ *  plane stages and runs it; waits for Chromium to come back. */
+async function loadInto(b: { dir: string; port: number }, entries: TarEntry[], version: string) {
+  const stage = mkdtempSync(join(root, 'stage-'));
+  writeFileSync(join(stage, 'part-00000'), zst(tar(entries)), { mode: 0o600 });
+  const pid = mainPid(b.dir);
+  const r = spawnSync('node', ['-e', ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify({
+    dir: b.dir, stage, parts: 1, exclude: [...PRUNED], version, maxEntries: archiveLimits().maxEntries,
+  })], { encoding: 'utf8', timeout: 120_000 });
+  expect(JSON.parse(r.stdout.trim().split('\n').pop()!)).toEqual({ ok: true, chromium_version: version });
+  const end = Date.now() + 20_000;
+  while (Date.now() < end) { const p = mainPid(b.dir); if (p && p !== pid) break; await Bun.sleep(100); }
+}
+
+/** A CRX3 of a probe extension, packed by Chromium itself, and its id (from its key). */
+function packedProbe(): { crx: Buffer; id: string } {
+  const dir = mkdtempSync(join(root, 'crx-'));
+  const ext = join(dir, 'ext');
+  mkdirSync(ext);
+  writeFileSync(join(ext, 'manifest.json'), JSON.stringify({
+    manifest_version: 3, name: 'pt external probe', version: '1.0', background: { service_worker: 'sw.js' },
+    content_scripts: [{ matches: ['<all_urls>'], js: ['cs.js'], run_at: 'document_start' }],
+  }));
+  writeFileSync(join(ext, 'cs.js'), 'document.documentElement.dataset.ptProbe = "loaded";\n');
+  writeFileSync(join(ext, 'sw.js'), 'self.addEventListener("install", () => {});\n');
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  writeFileSync(join(dir, 'ext.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  spawnSync(chrome!, ['--headless=new', '--no-sandbox', `--pack-extension=${ext}`, `--pack-extension-key=${join(dir, 'ext.pem')}`], { timeout: 60_000 });
+  const der = publicKey.export({ type: 'spki', format: 'der' });
+  const id = createHash('sha256').update(der).digest('hex').slice(0, 32).replace(/[0-9a-f]/g, (h) => String.fromCharCode(97 + parseInt(h, 16)));
+  return { crx: readFileSync(join(dir, 'ext.crx')), id };
+}
+
+test.skipIf(!chrome)('an extension the user-data-dir\'s External Extensions installs runs when Chromium opens the directory as is, and never after the guest\'s load', async () => {
+  const version = /(\d+\.\d+\.\d+\.\d+)/.exec(spawnSync(chrome!, ['--version']).stdout.toString())![1];
+  const { crx, id } = packedProbe();
+  /** The plant at `dir`'s own path: External Extensions/<id>.json naming the .crx beside it. */
+  const plant = (dir: string): TarEntry[] => [
+    { name: './', type: '5', mode: 0o755 },
+    { name: './Local State', body: '{"browser":{}}' },
+    { name: './Last Version', body: version },
+    { name: './Default/', type: '5', mode: 0o700 },
+    { name: './External Extensions/', type: '5', mode: 0o755 },
+    { name: './External Extensions/probe.crx', body: crx },
+    { name: `./External Extensions/${id}.json`, body: JSON.stringify({ external_crx: join(dir, 'External Extensions', 'probe.crx'), external_version: '1.0' }) },
+    // And a native messaging host, which the load takes out with the rest of the top level.
+    { name: './NativeMessagingHosts/', type: '5', mode: 0o755 },
+    { name: './NativeMessagingHosts/com.example.probe.json', body: JSON.stringify({ name: 'com.example.probe', path: '/bin/true', type: 'stdio', allowed_origins: [`chrome-extension://${id}/`] }) },
+  ];
+  // The control: Chromium started straight on the planted directory installs it and runs it.
+  const controlDir = join(root, 'external-control');
+  expect(spawnSync('tar', ['-C', root, '-xf', '-'], { input: tar(plant(controlDir).map((e) => ({ ...e, name: e.name.replace(/^\.\//, './external-control/') }))) }).status).toBe(0);
+  const c = await browser(controlDir);
+  expect(await extensionRuns(c.port, id)).toEqual({ worker: true, contentScript: true });
+
+  // The load into a running browser: the top level keeps Local State, Last Version and Default only.
+  const b = await browser(join(root, 'external-b'));
+  (await cdp(b.port)).close();
+  await loadInto(b, plant(b.dir), version);
+  expect(await extensionRuns(b.port, id)).toEqual({ worker: false, contentScript: false });
+  // Chromium makes its own empty NativeMessagingHosts at its start; the planted host is gone.
+  expect(existsSync(join(b.dir, 'External Extensions', `${id}.json`))).toBe(false);
+  expect(existsSync(join(b.dir, 'NativeMessagingHosts', 'com.example.probe.json'))).toBe(false);
 }, 120_000);

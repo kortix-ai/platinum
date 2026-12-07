@@ -111,8 +111,13 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // one only the discovery session saw included, no command names one, and a deeply nested sessionId
 // is not walked. So does the proof's own port fix: its TLS site waits for PROOF_PORT instead of
 // taking a port the rules refuse, and each proof logs its steps' times; a running browser was already
-// proven and need not get it.
-const PINNED = { generation: 4, filter: 'ab09f661ba5a00f74a8bb49ab116698d9681ffc5223382c6f05d3c5efaf6288a', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+// proven and need not get it. The policy's PasswordManagerBlocklist '*' (with PasswordManagerEnabled,
+// AutofillAddressEnabled and AutofillCreditCardEnabled false: no saved password, address or card is
+// filled into a page a client reads) rides along without a raise too: a running restricted browser gets
+// it through the policy check at its next CDP URL, live link or resume (image.ts restrictedStateCmd, exit
+// 11), not through the operator's sweep, which would restart every one at once. Production held no full
+// profile on 2026-12-07, so no running restricted browser holds a saved password to fill.
+const PINNED = { generation: 4, filter: 'ab09f661ba5a00f74a8bb49ab116698d9681ffc5223382c6f05d3c5efaf6288a', policy: '01d0ddf79ecd48812f02675e751e7ae8d07b78b814602a48f977764958883290' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {

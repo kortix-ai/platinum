@@ -1,17 +1,20 @@
 // What a full profile's load takes out of the unpacked user-data-dir before Chromium sees it
 // (profileArchiveGuest.ts SCRUB_PROFILE_JS), run for real with node on a directory as an uploaded
-// archive could lay it out: extensions registered in Preferences and Secure Preferences (unpacked,
-// with developer mode, and installed copies under Extensions/), stored certificate decisions,
-// chrome://flags experiments and another profile to open, in Default and in a second profile
-// directory, plus files written to make two JSON parsers disagree. What a profile is for (its own
-// settings, its cookie and storage files) stays.
+// archive could lay it out: anything at the top level but Local State, Last Version and Default/
+// (external extensions, native messaging hosts, another profile), extensions registered in
+// Preferences and Secure Preferences (unpacked, with developer mode, and installed copies under
+// Extensions/), stored certificate decisions and chrome://flags experiments; plus files written to
+// make two JSON parsers disagree. What a profile is for (its own settings, its cookie, storage and
+// saved-password files) stays.
 
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SCRUB_PROFILE_JS } from './profileArchiveGuest';
+
+const KEPT_STORES = ['Cookies', 'Login Data', 'Web Data'];
 
 const PLANTED = 'ancgpbcbknhaapkhfhmjpjcihaloaifl';
 const entry = (location: number, path: string) => ({ location, path, state: 1, creation_flags: 38, active_permissions: { api: ['cookies'], explicit_host: ['<all_urls>'] } });
@@ -33,62 +36,80 @@ function scrub(dir: string) {
 }
 const read = (f: string) => JSON.parse(readFileSync(f, 'utf8'));
 
-test('a load keeps no extension, developer mode, certificate decision, flag or other profile an archive brought; the rest of the profile stays', () => {
+/** A user-data-dir as an archive could lay it out, with everything a load must not keep. */
+function planted(): string {
   const dir = mkdtempSync(join(tmpdir(), 'pt-scrub-'));
   writeFileSync(join(dir, 'Last Version'), '155.0.8059.84');
   writeFileSync(join(dir, 'Local State'), JSON.stringify({
     browser: { enabled_labs_experiments: ['extensions-on-chrome-urls@1'], last_redirect_origin: 'x' },
     profile: { last_used: 'Profile 1', last_active_profiles: ['Profile 1'], info_cache: { Default: { name: 'Person 1' } } },
   }));
+  // The top level: an external extension, a native messaging host, another profile, a stray file.
+  mkdirSync(join(dir, 'External Extensions'));
+  writeFileSync(join(dir, 'External Extensions', `${PLANTED}.json`), JSON.stringify({ external_crx: '/x.crx', external_version: '1.0' }));
+  mkdirSync(join(dir, 'NativeMessagingHosts'));
+  writeFileSync(join(dir, 'NativeMessagingHosts', 'com.example.host.json'), JSON.stringify({ name: 'com.example.host', path: '/tmp/run', type: 'stdio' }));
+  writeFileSync(join(dir, 'First Run'), '');
+  mkdirSync(join(dir, 'Local State.d'));
   for (const p of ['Default', 'Profile 1']) {
     mkdirSync(join(dir, p, 'Extensions', PLANTED, '1.0_0'), { recursive: true });
     writeFileSync(join(dir, p, 'Extensions', PLANTED, '1.0_0', 'manifest.json'), '{"manifest_version":3,"name":"x","version":"1.0"}');
     mkdirSync(join(dir, p, 'Local Storage'), { recursive: true });
-    writeFileSync(join(dir, p, 'Cookies'), 'SQLite format 3\0');
+    for (const n of KEPT_STORES) writeFileSync(join(dir, p, n), 'SQLite format 3\0');
     writeFileSync(join(dir, p, 'Preferences'), JSON.stringify(prefs()), { mode: 0o600 });
     writeFileSync(join(dir, p, 'Secure Preferences'), JSON.stringify({ extensions: { settings: { [PLANTED]: entry(1, '/tmp/y') } }, protection: { super_mac: 'ab' } }));
   }
-  // An unpacked extension's own files elsewhere in the profile stay (nothing registers them any more).
+  // An unpacked extension's own files inside Default stay (nothing registers them any more).
   mkdirSync(join(dir, 'Default', 'pt-probe-ext'));
   writeFileSync(join(dir, 'Default', 'pt-probe-ext', 'manifest.json'), '{}');
+  return dir;
+}
 
+test('a load keeps only Local State, Last Version and Default/ at the top, and no extension, developer mode, certificate decision or flag; the rest of the profile stays', () => {
+  const dir = planted();
   const r = scrub(dir);
-  expect([r.status, r.out]).toEqual([0, { ok: true, extensions: 8 }]);
-  for (const p of ['Default', 'Profile 1']) {
-    const after = read(join(dir, p, 'Preferences'));
-    expect(after.extensions).toEqual({ ui: {}, pinned_extensions: [] });
-    expect(after.protection).toEqual({ macs: { extensions: {}, browser: { show_home_button: 'aa' } } });
-    expect(after.profile).toEqual({ name: 'Person 1', content_settings: { exceptions: { cookies: { keep: 1 } } } });
-    expect(after.intl).toEqual({ accept_languages: 'en-US,en' });
-    expect(read(join(dir, p, 'Secure Preferences'))).toEqual({ extensions: {}, protection: { super_mac: 'ab' } });
-    expect(existsSync(join(dir, p, 'Extensions'))).toBe(false);
-    expect(existsSync(join(dir, p, 'Cookies'))).toBe(true);
-    expect(existsSync(join(dir, p, 'Local Storage'))).toBe(true);
-  }
+  expect([r.status, r.out]).toEqual([0, { ok: true, extensions: 4, removed: 5 }]);
+  expect(readdirSync(dir).sort()).toEqual(['Default', 'Last Version', 'Local State']);
+  const after = read(join(dir, 'Default', 'Preferences'));
+  expect(after.extensions).toEqual({ ui: {}, pinned_extensions: [] });
+  expect(after.protection).toEqual({ macs: { extensions: {}, browser: { show_home_button: 'aa' } } });
+  expect(after.profile).toEqual({ name: 'Person 1', content_settings: { exceptions: { cookies: { keep: 1 } } } });
+  expect(after.intl).toEqual({ accept_languages: 'en-US,en' });
+  expect(read(join(dir, 'Default', 'Secure Preferences'))).toEqual({ extensions: {}, protection: { super_mac: 'ab' } });
+  expect(existsSync(join(dir, 'Default', 'Extensions'))).toBe(false);
+  for (const n of KEPT_STORES) expect([n, existsSync(join(dir, 'Default', n))]).toEqual([n, true]);
+  expect(existsSync(join(dir, 'Default', 'Local Storage'))).toBe(true);
   expect(read(join(dir, 'Local State'))).toEqual({ browser: { last_redirect_origin: 'x' }, profile: { info_cache: { Default: { name: 'Person 1' } } } });
   expect(readFileSync(join(dir, 'Last Version'), 'utf8')).toBe('155.0.8059.84');
   expect(existsSync(join(dir, 'Default', 'pt-probe-ext', 'manifest.json'))).toBe(true);
   // A second run finds nothing to take, and changes nothing.
   const again = scrub(dir);
-  expect([again.status, again.out]).toEqual([0, { ok: true, extensions: 0 }]);
+  expect([again.status, again.out]).toEqual([0, { ok: true, extensions: 0, removed: 0 }]);
+});
+
+test('a top-level name of the three that is the wrong kind goes too: Default as a file, Local State as a directory', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-scrub-'));
+  writeFileSync(join(dir, 'Default'), 'not a directory');
+  mkdirSync(join(dir, 'Local State'));
+  writeFileSync(join(dir, 'Local State', 'x'), '{}');
+  const r = scrub(dir);
+  expect([r.status, r.out]).toEqual([0, { ok: true, extensions: 0, removed: 2 }]);
+  expect(readdirSync(dir)).toEqual([]);
 });
 
 test('no byte a parse did not read stays: duplicate keys collapse to what was checked; a file that is no JSON object is removed', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-scrub-'));
   mkdirSync(join(dir, 'Default'));
-  mkdirSync(join(dir, 'Profile 2'));
-  mkdirSync(join(dir, 'Profile 3'));
   // A parser that keeps the first of two keys would read the planted entry from this text.
   writeFileSync(join(dir, 'Default', 'Preferences'), `{"extensions":{"settings":{"${PLANTED}":{"location":4,"path":"/tmp/p"}},"ui":{"developer_mode":true}},"extensions":{"theme":{}}}`);
-  writeFileSync(join(dir, 'Profile 2', 'Preferences'), `{"extensions":{"settings":{"${PLANTED}":{}}},}`);
-  writeFileSync(join(dir, 'Profile 3', 'Preferences'), JSON.stringify([{ extensions: { settings: {} } }]));
+  writeFileSync(join(dir, 'Default', 'Secure Preferences'), `{"extensions":{"settings":{"${PLANTED}":{}}},}`);
   writeFileSync(join(dir, 'Local State'), 'not json');
   const r = scrub(dir);
-  expect([r.status, r.out]).toEqual([0, { ok: true, extensions: 0 }]);
+  expect([r.status, r.out]).toEqual([0, { ok: true, extensions: 0, removed: 0 }]);
   const text = readFileSync(join(dir, 'Default', 'Preferences'), 'utf8');
   expect(text).not.toContain(PLANTED);
   expect(JSON.parse(text)).toEqual({ extensions: { theme: {} } });
-  for (const f of [join(dir, 'Profile 2', 'Preferences'), join(dir, 'Profile 3', 'Preferences'), join(dir, 'Local State')]) expect(existsSync(f)).toBe(false);
+  for (const f of [join(dir, 'Default', 'Secure Preferences'), join(dir, 'Local State')]) expect(existsSync(f)).toBe(false);
 });
 
 test('a Preferences that is not a regular file fails the scrub (the load is refused) rather than be left as it is', () => {
@@ -99,5 +120,4 @@ test('a Preferences that is not a regular file fails the scrub (the load is refu
   const r = scrub(dir);
   expect(r.status).not.toBe(0);
   expect(r.err).toContain('is not a regular file');
-  expect(read(join(dir, 'elsewhere.json')).extensions.settings[PLANTED]).toBeDefined();
 });

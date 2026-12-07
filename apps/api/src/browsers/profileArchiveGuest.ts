@@ -34,8 +34,9 @@
 // but regular files and directories, setuid or setgid bits, and more entries than the control
 // plane allows: whatever the archive checker and GNU tar read differently, no link is swapped in.
 // Then it takes out of the new directory what would make Chromium run or trust something the
-// archive brought (SCRUB_PROFILE_JS): registered extensions, chrome://flags experiments, another
-// profile to open, stored certificate decisions.
+// archive brought (SCRUB_PROFILE_JS): everything at its top level but Local State, Last Version and
+// Default/ (external extensions, native messaging hosts, other profiles), registered extensions,
+// chrome://flags experiments and stored certificate decisions.
 
 /** The watchdog a hold starts, as `sh -c HOLD_WATCHDOG_SH HOLD_WATCHDOG_NAME <hold file> <hold id>
  *  <supervisor pid> <seconds>`, in its own process group. It continues the supervisor only while the
@@ -46,28 +47,40 @@ export const HOLD_WATCHDOG_SH = 'sleep "$4"; [ "$(cat "$1" 2>/dev/null)" = "$2" 
 
 /**
  * What a full profile may not bring into a browser, taken out of a freshly unpacked user-data-dir
- * (argv[1]) before it is swapped in, as the browser user. Chromium starts whatever a profile's
- * Preferences register under extensions.settings, from any path in the guest, with the permissions
- * the entry grants (the cookies API included, whatever the browser's CDP access), and an unpacked one
- * once the same file turns developer mode on (measured on Dev, Chrome for Testing 155: an extension
- * planted in an uploaded archive loaded and read an httpOnly cookie in a restricted browser; Chromium
- * on Linux does not check the files' MACs). So every profile directory's Preferences and Secure
- * Preferences lose extensions.settings (and its MACs) whole, its developer mode, and its stored
+ * (argv[1]) before it is swapped in, as the browser user.
+ *
+ * The top level keeps only what a profile is: `Local State`, `Last Version` (the Chromium that wrote
+ * it) and the `Default` profile directory. Everything else goes, whatever its name: Chromium reads more
+ * there than a profile's state. `External Extensions/<id>.json` with a .crx beside it installs an
+ * extension at Chromium's start (measured, Chrome for Testing 159: it installed and ran, no prompt);
+ * `NativeMessagingHosts/` names programs an extension may start as the browser user; another profile
+ * directory is a second set of settings to open. A name is not judged: nothing outside the three is kept.
+ *
+ * Chromium starts whatever a profile's Preferences register under extensions.settings, from any path in
+ * the guest, with the permissions the entry grants (the cookies API included, whatever the browser's CDP
+ * access), and an unpacked one once the same file turns developer mode on (measured on Dev, Chrome for
+ * Testing 155: an extension planted in an uploaded archive loaded and read an httpOnly cookie in a
+ * restricted browser; Chromium on Linux does not check the files' MACs). So Default's Preferences and
+ * Secure Preferences lose extensions.settings (and its MACs) whole, its developer mode, and its stored
  * certificate decisions (a passed warning loads with no warning again, whatever the policy says now),
- * and the directory's installed extensions (Extensions/) go. No entry is kept by what it says it is:
- * its location field is the archive's to write. Chromium's own (component) extensions register again
- * at its start, and a browser's attached extensions come from its command line, not its profile.
- * Local State loses chrome://flags experiments (switches Chromium applies at its start) and the
- * profile it would open (profile.last_used): Chromium opens Default.
+ * and its installed extensions (Extensions/) go. No entry is kept by what it says it is: its location
+ * field is the archive's to write. Chromium's own (component) extensions register again at its start,
+ * and a browser's attached extensions come from its command line, not its profile. Local State loses
+ * chrome://flags experiments (switches Chromium applies at its start) and the profile it would open
+ * (profile.last_used): Chromium opens Default.
  *
  * Every file it reads is written back from what it parsed, so no byte the parse did not see stays (two
  * parsers that disagree on duplicate keys or escapes read one file). One that does not parse as a JSON
- * object is removed: Chromium starts that file from its defaults. Prints {"ok":true,"extensions":n}.
+ * object is removed: Chromium starts that file from its defaults. Prints {"ok":true,"extensions":n,"removed":m}.
  */
+/** What the top level of a loaded user-data-dir keeps (SCRUB_PROFILE_JS): `Default` as a directory, the
+ *  other two as files. */
+export const PROFILE_TOP_LEVEL_KEPT = ['Local State', 'Last Version', 'Default'] as const;
 export const SCRUB_PROFILE_JS = `const fs = require('fs'), path = require('path');
 const root = process.argv[1];
+const KEEP = ${JSON.stringify(PROFILE_TOP_LEVEL_KEPT)};
 const obj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
-let extensions = 0;
+let extensions = 0, removed = 0;
 function scrub(f, edit) {
   let st;
   try { st = fs.lstatSync(f); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
@@ -91,8 +104,11 @@ function prefs(p) {
   if (obj(p.profile) && obj(p.profile.content_settings) && obj(p.profile.content_settings.exceptions)) delete p.profile.content_settings.exceptions.ssl_cert_decisions;
 }
 for (const e of fs.readdirSync(root, { withFileTypes: true })) {
-  if (!e.isDirectory()) continue;
-  const dir = path.join(root, e.name);
+  const kept = KEEP.includes(e.name) && (e.name === 'Default' ? e.isDirectory() : e.isFile());
+  if (!kept) { fs.rmSync(path.join(root, e.name), { recursive: true, force: true }); removed++; }
+}
+const dir = path.join(root, 'Default');
+if (fs.existsSync(dir)) {
   scrub(path.join(dir, 'Preferences'), prefs);
   scrub(path.join(dir, 'Secure Preferences'), prefs);
   fs.rmSync(path.join(dir, 'Extensions'), { recursive: true, force: true });
@@ -101,7 +117,7 @@ scrub(path.join(root, 'Local State'), (l) => {
   if (obj(l.browser)) delete l.browser.enabled_labs_experiments;
   if (obj(l.profile)) { delete l.profile.last_used; delete l.profile.last_active_profiles; }
 });
-process.stdout.write(JSON.stringify({ ok: true, extensions }) + '\\n');
+process.stdout.write(JSON.stringify({ ok: true, extensions, removed }) + '\\n');
 `;
 
 export const ARCHIVE_GUEST_SCRIPT = String.raw`
