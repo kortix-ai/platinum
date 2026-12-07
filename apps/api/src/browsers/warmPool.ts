@@ -254,9 +254,13 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
   const nowIso = now.toISOString();
   // Handed out by the claim itself, or (an agent to install, a viewport to apply) only once the caller has.
   const handOut = !f.captcha && !f.viewport;
-  // A viewport's claim: those whose screen is the one its create would draw (service.ts claimFromPool). A
-  // plain one: those on their machine's own screen (no viewport hint, usualViewport), as its create draws.
-  const only = f.ids ? sql` AND p.id IN (${sql.join(f.ids.map((x) => sql`${x}`), sql`, `)})` : sql` AND p.viewport IS NULL`;
+  // A viewport's claim: only those whose screen is the one its create would draw (service.ts claimFromPool).
+  // A plain one (CAPTCHA solving, restricted CDP, ...): any pooled browser of the key, those on their
+  // machine's own screen first (no viewport hint, usualViewport). One whose fill drew its screen for the
+  // org's usual viewport is still a valid draw. Taking only the former sent every plain and CAPTCHA create
+  // of an org that also makes viewport creates to a cold start (the lane's warm_pool check, 2026-12-07).
+  const only = f.ids ? sql` AND p.id IN (${sql.join(f.ids.map((x) => sql`${x}`), sql`, `)})` : sql``;
+  const plainFirst = f.ids ? sql`` : sql`(p.viewport IS NULL) DESC, `;
   const port = String(BROWSER_PORT);
   // Its events, as a create records them (events.ts recordBrowserEvent): browser.created, and browser.ready
   // when the claim hands it out; written with the claim, and sent to the org's webhooks once it commits. None
@@ -278,13 +282,13 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
          WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
            AND p.ready_at IS NOT NULL AND p.chromium_answered_at IS NOT NULL
            AND s.deleted_at IS NULL AND s.state = 'running' AND s.metadata->>'pool' = 'true'${only}
-         ORDER BY ${preferred.length ? sql`(s.host_id = ANY(${pgTextArray(preferred)}::text[])) DESC, ` : sql``}p.ready_at, p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED
+         ORDER BY ${plainFirst}${preferred.length ? sql`(s.host_id = ANY(${pgTextArray(preferred)}::text[])) DESC, ` : sql``}p.ready_at, p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED
       ), b AS (
         UPDATE ${browsers} SET pool_key = NULL, name = ${f.name}, metadata = ${f.metadata ? JSON.stringify(f.metadata) : null}::jsonb,
                idle_timeout_minutes = ${f.idleTimeoutMinutes}::int, idempotency_key = ${f.idempotencyKey}, actor_key = ${f.actorKey},
                created_by = ${f.createdBy}, created_at = ${f.createdAt.toISOString()}::timestamptz,
                ready_at = ${handOut ? nowIso : null}::timestamptz, updated_at = ${nowIso}::timestamptz, last_error = NULL
-               ${f.viewport ? sql`, viewport = ${JSON.stringify(f.viewport)}::jsonb` : sql``}
+               , viewport = ${f.viewport ? JSON.stringify(f.viewport) : null}::jsonb
                ${f.region !== undefined ? sql`, region = ${f.region}` : sql``}
           FROM pick WHERE ${browsers}.id = pick.id AND ${browsers}.org_id = ${orgId}
         RETURNING ${browsers}.id, ${browsers}.sandbox_id

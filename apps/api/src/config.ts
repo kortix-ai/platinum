@@ -276,7 +276,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browserInstantRelease: one org's DELETE /v1/browsers/:id answers before its sandbox goes (browserInstantReleaseEnabled).
 // browserFitWindow: a person in control of one org's browser gets its window sized to their view (browserFitWindowEnabled).
 // directRouting: one org's previews and browser CDP connections may reach the sandbox's host directly (directRoutingEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'directRouting']);
+// inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'directRouting']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -289,6 +290,8 @@ const ORG_DISK_LIMIT_FIELDS = new Set(['vmDiskMBps', 'vmDiskIOPS']);
 // patch never deletes or overwrites an unknown field.
 export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'tier',
+  // Templates: one org's inline-image templates capture a warm memory image (inlineStatefulEnabled).
+  'inlineStateful',
   // A region is granted per org (orgGrantedRegions). Without this the grant can
   // only be written by replacing limits.org_overrides whole — a read-modify-write
   // across every org's settings — so the capability existed and was unusable.
@@ -4354,6 +4357,22 @@ export function orgExecOutputMaxBytes(orgId: string | null | undefined): number 
  * "*" entry, which this map cannot hold (validateOrgOverrides takes org ids
  * only); the environment-wide default is PT_DEFAULT_TEMPLATE. Never throws.
  */
+/**
+ * Whether one org's inline-image templates (`inline-<spec hash>`, built for POST /v1/sandboxes with an `image`)
+ * capture a warm memory image: capture='stateful', so the seed baker boots one builder, snapshots it, and creates
+ * restore that image instead of cold-booting the disk (prod bench-lab 2026-12-07, ubuntu:24.04: create 718 ms cold,
+ * 445 ms restored, medians of 5). It covers the org's default template too when that is an inline build. A create
+ * that brings env or secrets still cold-boots (templates.ts inlineCreateMayRestore). A grant, off for every org that
+ * was not given it: each distinct image's warm image is baked on every ready host in the org's pools and kept 7 days
+ * after its last use. Never throws: a config read that fails is off.
+ */
+export function inlineStatefulEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  try {
+    return (cfgJson<Record<string, { inlineStateful?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inlineStateful === true;
+  } catch { return false; }
+}
+
 export function orgDefaultTemplate(orgId: string | null | undefined): string | null {
   if (!orgId) return null;
   try {

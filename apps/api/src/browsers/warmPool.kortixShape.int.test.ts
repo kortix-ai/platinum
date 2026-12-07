@@ -167,3 +167,52 @@ dbTest('a pool filled for one place serves no create naming another, nor one nam
   const tz = await create({ ...kortixBody(), fingerprint: { country: 'US', timezone: 'America/Chicago' } });
   expect(pooled.has(tz.body.id)).toBe(false);
 }, 60_000);
+
+dbTest('plain creates after one that named a place take the pool back: its next fills are plain and serve plain creates', async () => {
+  // Release gate 1bac6d44d (2026-12-07): one create naming a timezone keyed the org's no-proxy fills to that place
+  // for a day, and every plain create after it (browsers.warm_pool's captcha claims) went cold for 240 s.
+  await create(kortixBody());
+  for (let i = 0; i < 50 && !(await usualPlace(org)); i++) { __resetPlacesForTests(); await Bun.sleep(20); }
+  expect(await usualPlace(org)).toEqual({ country: 'US' });
+  const { fingerprint: _f, ...none } = kortixBody();
+  // Four plain creates: the place is given back once 4 or more are noted and at most 1/4 name it
+  // (poolPlace.ts decidePlace). Before this fix it stayed for PLACE_KEEP_MS (a day).
+  for (let i = 0; i < 4; i++) expect((await create(none)).status).toBe(201);
+  for (let i = 0; i < 50 && (await usualPlace(org)); i++) { __resetPlacesForTests(); await Bun.sleep(20); }
+  expect(await usualPlace(org)).toBeNull();
+  const pooled = new Set<string>();
+  for (let i = 0; i < 4; i++) pooled.add(await fillPoolBrowser(org, BUCKET));
+  let served = 0;
+  for (let i = 0; i < 4; i++) {
+    const r = await create(none);
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect(r.body.captcha?.solve).toBe('auto');
+    if (pooled.has(r.body.id)) served++;
+  }
+  expect(served).toBe(4);
+}, 60_000);
+
+dbTest('an org that mixes plain creates and creates naming a place keeps its place: its pool is not retired at every switch', async () => {
+  await create(kortixBody());
+  for (let i = 0; i < 50 && !(await usualPlace(org)); i++) await Bun.sleep(20);
+  expect(await usualPlace(org)).toEqual({ country: 'US' });
+  const { fingerprint: _f, ...none } = kortixBody();
+  for (let i = 0; i < 7; i++) expect((await create(i % 2 ? kortixBody() : none)).status).toBe(201);
+  await Bun.sleep(200);
+  __resetPlacesForTests();
+  expect(await usualPlace(org)).toEqual({ country: 'US' });
+  const pooled = new Set<string>();
+  for (let i = 0; i < 2; i++) pooled.add(await fillPoolBrowser(org, BUCKET));
+  let served = 0;
+  for (let i = 0; i < 2; i++) if (pooled.has((await create(kortixBody())).body.id)) served++;
+  expect(served).toBe(2);
+}, 60_000);
+
+dbTest('an org whose creates never named a place writes no place record for its plain creates', async () => {
+  // Guards the write path: a plain create of such an org must not write a null entry into the shared row.
+  const { fingerprint: _f, ...none } = kortixBody();
+  for (let i = 0; i < 5; i++) expect((await create(none)).status).toBe(201);
+  await Bun.sleep(200);
+  const [row] = await pg`SELECT value->${org} AS e FROM region_state WHERE key = 'browsers.warm_pool.places'`;
+  expect(row?.e ?? null).toBeNull();
+}, 60_000);

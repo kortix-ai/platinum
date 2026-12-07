@@ -16,6 +16,9 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, cleanupOrg } from '../test/factories';
 import { BROWSER_TEMPLATE } from './image';
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
+// The built-in CAPTCHA solving, for the plain-and-CAPTCHA test below (no solver is called here).
+process.env.PT_CAPTCHA_SOLVER_KEY = 'test-key-not-real';
+process.env.PT_CAPTCHA_SOLVER_URL = 'https://solver.invalid';
 const pg = intPg(4);
 let templateId = '';
 let org = '';
@@ -48,6 +51,9 @@ const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async () => ({ ok: true, exit_code: 0, stdout: '{"product":"HeadlessChrome/140.0.0.0"}\nresolved after 1 tries', stderr: '' }),
+  // The CAPTCHA agent's config, written into the guest at a claim.
+  writeFile: async () => {},
+  deletePath: async () => {},
 }));
 
 const { browsersRoute, browsersGate } = await import('../api/browsers');
@@ -79,7 +85,7 @@ beforeEach(async () => {
   __setConfigValueForTest(K.BROWSERS_WARM_POOL_SIZE, 2);
   __setConfigValueForTest(K.BROWSERS_WARM_POOL_BUCKETS, 'headless');
   // Room in its resource pool for every browser here: a claimed one counts against it, as a create's does.
-  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserWarmPool: true, browserWarmPoolSize: 64, maxTotalCpu: 1000, maxTotalRamMb: 10_000_000, maxTotalDiskGb: 100_000 } });
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserWarmPool: true, browserWarmPoolSize: 64, captchaSolving: true, maxTotalCpu: 1000, maxTotalRamMb: 10_000_000, maxTotalDiskGb: 100_000 } });
   __setConfigValueForTest(K.BILLING_ENFORCED, false);
   if (!DB_READY) return;
   await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
@@ -134,4 +140,38 @@ dbTest('an org with no viewport creates keeps its machines\' own screens, and it
   let served = 0;
   for (let i = 0; i < 10; i++) { const r = await create({}); expect(r.status).toBe(201); if (pooled.has(r.body.id)) served++; }
   expect(served).toBe(10);
+}, 60_000);
+
+// The lane's warm_pool check, 2026-12-07 (release 1bac6d44d's gate): its org made viewport creates, so every
+// headless fill was drawn for that viewport, and a claim with no viewport took only a browser on its
+// machine's own screen: its plain and CAPTCHA creates all went cold ("no create with captcha settings was
+// served from the warm pool within 240 s").
+dbTest('an org that records a viewport still has its plain and CAPTCHA creates served from the pool', async () => {
+  const first = await create({ viewport: VP });
+  expect(first.status, JSON.stringify(first.body)).toBe(201);
+  for (let i = 0; i < 50 && !(await usualViewport(org)); i++) { __resetViewportsForTests(); await Bun.sleep(20); }
+  expect(await usualViewport(org)).toEqual(VP);
+  const filled = await fill(8);
+  // Only viewport-drawn ones in the pool (a machine whose own screen held the viewport is drawn plain):
+  // the case where no plain-drawn browser is left.
+  await pg`UPDATE browsers SET deleted_at = now() WHERE id IN ${pg(filled)} AND viewport IS NULL`;
+  const pooled = new Set((await pg`SELECT id FROM browsers WHERE id IN ${pg(filled)} AND deleted_at IS NULL`).map((r) => r.id as string));
+  expect(pooled.size).toBeGreaterThanOrEqual(2);
+  // Before: both cold (a claim with no viewport took only `viewport IS NULL` rows).
+  const plain = await create({});
+  expect(plain.status, JSON.stringify(plain.body)).toBe(201);
+  expect(pooled.has(plain.body.id)).toBe(true);
+  const captcha = await create({ captcha: { solve: 'auto' } });
+  expect(captcha.status, JSON.stringify(captcha.body)).toBe(201);
+  expect(pooled.has(captcha.body.id)).toBe(true);
+  expect(captcha.body.captcha?.solve).toBe('auto');
+  // Each is its caller's: no viewport it did not ask for.
+  const rows = await pg`SELECT id, viewport FROM browsers WHERE id IN (${plain.body.id}, ${captcha.body.id})`;
+  expect(rows.map((r) => r.viewport)).toEqual([null, null]);
+  // A plain-drawn browser comes first when there is one: one filled plain now (the org's viewport forgotten).
+  await pg`DELETE FROM region_state WHERE key = 'browsers.warm_pool.viewports'`;
+  __resetViewportsForTests();
+  const [plainDrawn] = await fill(1);
+  const next = await create({});
+  expect(next.body.id).toBe(plainDrawn);
 }, 60_000);

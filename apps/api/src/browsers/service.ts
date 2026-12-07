@@ -16,7 +16,7 @@ import { forfeitUnbilled, startBilling } from '../billingHold';
 import { isUpstream } from './upstream';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
-import { browserSealedById } from './sealedSandbox';
+import { browserSealedById, whenFullCdpSealed } from './sealedSandbox';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { invalidateSbx, mintExposedPortUrl } from '../api/sandboxes';
@@ -763,6 +763,18 @@ async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<
     if (ex.status >= 400) throw passthrough(ex);
     minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
     if (!minted) throw new BrowserError(500, 'internal_error', 'the CDP port could not be exposed');
+    // That expose may have put back a port a cut had just taken away: the browser marked sealed with
+    // full CDP while this request ran (after its refuseSealedFullCdp, during a guest probe). Its mark
+    // commits before its cut (cutSealedFullCdp), and this read comes after the expose, so it sees the
+    // mark: the URL is cut again and refused. A URL minted from an exposure that was there (above) needs
+    // no read: a cut before that mint would have taken the exposure away, and a cut after it moves the
+    // port's generation past the URL's.
+    const [b] = await db.select({ orgId: browsers.orgId, sealedAt: browsers.sealedAt, cdpAccess: browsers.cdpAccess }).from(browsers)
+      .where(eq(browsers.sandboxId, sandboxId)).limit(1);
+    if (b?.sealedAt && b.cdpAccess !== 'restricted') {
+      await cutSealedFullCdp(b.orgId, sandboxId);
+      throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
+    }
   }
   return { cdp_url: wsScheme(minted.url), expires_at: minted.expiresAt.toISOString() };
 }
@@ -1050,9 +1062,10 @@ export async function createBrowser(
   // A viewport create its pool could serve (a headless bucket's, never a restricted one's): its pool's fills
   // draw their screens for it (warmPool.ts usualViewport). Noted off this create's path.
   if (input.viewport && !input.pool && bucket?.kind === 'headless' && !bucket.restricted) noteViewport(auth.orgId, input.viewport);
-  // The place its fingerprint names with no proxy (poolPlace.ts): its pool's no-proxy buckets are keyed and
-  // filled for it. Noted off this create's path.
-  if (!input.pool && bucket?.place) notePlace(auth.orgId, bucket.place);
+  // The place its fingerprint names with no proxy, or none (poolPlace.ts): its pool's no-proxy buckets are
+  // keyed and filled for the last one noted, so a plain create takes them back from a place. Off this
+  // create's path.
+  if (!input.pool && bucket && !bucket.country) notePlace(auth.orgId, bucket.place ?? null);
   const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
   // A fill is this region's (poolRegion: fillPoolBrowser names it), made here and never forwarded: the
   // in-process sandbox create has no caller's credential to forward. One that would land elsewhere
@@ -2589,9 +2602,45 @@ export async function revokeStaleRestricted(auth: AuthCtx, dryRun = true): Promi
 async function refuseSealedFullCdp(row: Row): Promise<void> {
   if (row.cdpAccess === 'restricted') return;
   if (row.sealedAt || (row.profileId && await browserSealedById(row.id))) {
+    // Its URLs minted before are cut off too, not left to their own TTL.
+    await cutSealedFullCdp(row.orgId, row.sandboxId);
     throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
   }
 }
+
+/**
+ * A full-CDP browser that holds a sealed profile's state (refuseSealedFullCdp): every URL minted for it
+ * is cut off now, as the operator's sweep does for each (revokeSealedFullCdp): its CDP port unexposed,
+ * which moves the port's generation, so earlier CDP URLs and live links stop working, and closes this
+ * process's open sockets on it (api/sandboxes.ts DELETE /:id/expose/:port, forgetRoute); a running guest's
+ * CDP proxy and Chromium restart, so connections through any other process drop too; and its active
+ * hand-off ends as failed. Called the
+ * moment such a browser is found or marked: a profile's seal (profiles.ts markBrowsersOf), a check that
+ * marks it (sealedSandbox.ts browserSandboxSealed), a refused URL. Never throws: a failure is logged,
+ * its next URL is refused all the same, and the operator's sweep cuts what is left.
+ */
+export async function cutSealedFullCdp(orgId: string, sandboxId: string | null | undefined): Promise<void> {
+  if (!sandboxId) return;
+  const status = await revokeUrls(ownerOf(orgId), sandboxId).catch(() => null);
+  if (status === null || (status >= 400 && status !== 404)) {
+    console.warn(`[browsers] ${sandboxId}: a full-CDP browser that holds sealed state, its URLs not cut off now (unexpose answered ${status ?? 'nothing'}); its next URL is refused`);
+  }
+  // The unexpose re-judges only this process's sockets: a running guest's CDP proxy and Chromium restart
+  // (as the sweep does, image.ts restrictedSweepRestartCmd), so a connection through any control-plane
+  // process drops.
+  const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  if (sbx?.state === 'running') {
+    const exit = await execInvm(sandboxId, restrictedSweepRestartCmd(), 15_000).then((x) => x?.exit_code ?? null, () => null);
+    if (exit === null || (exit > 1 && exit !== RESTRICTED_SWEEP_HELD)) console.warn(`[browsers] ${sandboxId}: its CDP proxy was not restarted (exit ${exit ?? 'none'})`);
+  }
+  // Its active handoff ends now, as failed: it would hold the CAPTCHA solver's and the recording's holds
+  // until its own timeout, behind a link that no longer works.
+  const { endHandoff } = await import('./live');
+  await endHandoff(sandboxId, null, 'failed', 'this browser holds a sealed profile\'s state and its CDP is not restricted, so its links were cut off',
+    { orgId, via: 'api' }).catch((e) => console.warn(`[browsers] ${sandboxId}: its handoff was not ended (${(e as Error).message})`));
+}
+// The seal module marks a browser when a check finds its profile sealed; it cannot load this one.
+whenFullCdpSealed(cutSealedFullCdp);
 
 /**
  * The operator's sweep for refuseSealedFullCdp's browsers that are live now: every URL minted for one

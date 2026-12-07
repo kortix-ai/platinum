@@ -45,6 +45,7 @@ import { claimProcKey, recordProcStart, releaseProcKey } from '../procIdempotenc
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
+import { inlineCreateMayRestore } from '../inlineRestore';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
@@ -6384,7 +6385,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // publishes a stateful template's config from its background capture), and
     // a create that admitted terminally with no config then found one inside its
     // spawn transaction committed the sandbox and answered 500 (2026-11-13).
-    const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId);
+    // A create with env or secrets from an inline-image template cold-boots (templates.ts inlineCreateMayRestore).
+    const mayRestore = inlineCreateMayRestore(tpl.name, Object.keys((body as { envVars?: Record<string, unknown> }).envVars ?? {}).length, attachSet.length);
+    const poolPref = mayRestore ? snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId) : undefined;
     const preferSnapshotName =
       poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
         // A stateful cfg is resolved by id, so its templateId is tpl.id by

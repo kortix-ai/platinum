@@ -769,10 +769,13 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
   const screen = url.pathname === SCREEN_PATH;
   if (!screen && screenPathLike(url.pathname)) return refused('bad-screen-path');
   try {
-    const [row] = await db.select({ id: browsers.id, template: templates.name }).from(browsers)
+    const [row] = await db.select({ id: browsers.id, template: templates.name, sealedAt: browsers.sealedAt, cdpAccess: browsers.cdpAccess }).from(browsers)
       .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
       .where(and(eq(browsers.id, link.b), eq(browsers.orgId, link.o), eq(browsers.sandboxId, link.s), isNull(browsers.deletedAt))).limit(1);
     if (!row) return refused('no-browser');
+    // A full-CDP browser that holds a sealed profile's state gets no live connection: it would hand the
+    // viewer's client every cookie of the profile (service.ts refuseSealedFullCdp refuses new links).
+    if (row.sealedAt && row.cdpAccess !== 'restricted') return refused('sealed-full-cdp');
     // A headless browser has no display to stream: its view is the CDP screencast. A headful one
     // streams it behind flags.browser_display_stream (per org: browserDisplayStream).
     // A drive link or a link limited to origins has none either (live.ts screenFor).
