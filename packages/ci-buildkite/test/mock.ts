@@ -85,6 +85,13 @@ export class MockPlatinum {
   exitCodes: number[] = [];
   /** Respond to POST /v1/sandboxes with this status instead (once each). */
   createFailures: number[] = [];
+  /** Make the VM but lose the answer (502) for the next N creates. */
+  createLost = 0;
+  /** Idempotency-Key -> the VM its create made. */
+  createKeys = new Map<string, string>();
+  createHeaders: string[] = [];
+  /** Answer the next create 503 cache_bind_failed with deleted: true (the API made and removed its VM). */
+  createDeletedAgain = 0;
   finishStatus = 200;
   createState = 'running';
   /** Hold processes running until released. */
@@ -118,10 +125,22 @@ export class MockPlatinum {
     if (parts[0] !== 'v1' || parts[1] !== 'sandboxes') return new Response('nf', { status: 404 });
 
     if (req.method === 'POST' && parts.length === 2) {
+      const key = req.headers.get('idempotency-key') ?? '';
+      this.createHeaders.push(key);
+      const made = key ? this.createKeys.get(key) : undefined;
+      if (made && !this.sandboxes.get(made)?.deleted) {
+        return Response.json({ id: made, state: 'running', api_url: this.url, replayed: true, runner: { caches: [] } }, { status: 200 });
+      }
       const fail = this.createFailures.shift();
       if (fail) return Response.json({ error: 'no capacity', code: 'capacity' }, { status: fail });
+      if (this.createDeletedAgain > 0) {
+        this.createDeletedAgain--;
+        return Response.json({ error: 'caches not attached', code: 'cache_bind_failed', sandbox_id: 'sbx_gone', deleted: true }, { status: 503 });
+      }
       const id = `sbx_${++this.n}`;
       this.sandboxes.set(id, { id, state: this.createState, body, procs: new Map() });
+      if (key) this.createKeys.set(key, id);
+      if (this.createLost > 0) { this.createLost--; return Response.json({ error: 'bad gateway' }, { status: 502 }); }
       return Response.json({
         id, state: this.createState, api_url: this.url,
         expires_at: '2026-12-03T13:00:00Z',

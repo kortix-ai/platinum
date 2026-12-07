@@ -130,11 +130,17 @@ export async function leaseCaches(orgId: string, reqs: CacheRequest[], group: st
   }
 }
 
-/** The copies' sandbox, once it exists: from here the sweep judges them by it. */
-export async function bindCaches(orgId: string, leaseIds: string[], sandboxId: string): Promise<void> {
-  if (!leaseIds.length) return;
-  await db.update(runnerStickyLeases).set({ sandboxId, updatedAt: new Date() }).where(and(
-    eq(runnerStickyLeases.orgId, orgId), inArray(runnerStickyLeases.id, leaseIds), eq(runnerStickyLeases.state, 'leased')));
+/** The copies' sandbox, once it exists: from here the sweep judges them by it. Answers the lease ids it could not bind. */
+export async function bindCaches(orgId: string, leaseIds: string[], sandboxId: string): Promise<string[]> {
+  if (!leaseIds.length) return [];
+  // Retryable for the same VM: a lease already bound to it binds again; one
+  // bound to another VM, or no longer leased (swept, discarded), never does.
+  const bound = await db.update(runnerStickyLeases).set({ sandboxId, updatedAt: new Date() }).where(and(
+    eq(runnerStickyLeases.orgId, orgId), inArray(runnerStickyLeases.id, leaseIds), eq(runnerStickyLeases.state, 'leased'),
+    or(isNull(runnerStickyLeases.sandboxId), eq(runnerStickyLeases.sandboxId, sandboxId))))
+    .returning({ id: runnerStickyLeases.id });
+  const got = new Set(bound.map((r) => r.id));
+  return leaseIds.filter((id) => !got.has(id));
 }
 
 /** No VM got these copies (its create failed, or answered a replay): delete them now. */

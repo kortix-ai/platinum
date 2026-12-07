@@ -41,6 +41,7 @@ import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
+import { claimProcKey, recordProcStart, releaseProcKey } from '../procIdempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
@@ -51,7 +52,7 @@ import { previewTokenSignedFor } from '../../../edge/src/previewToken';
 import { execInvm, execInvmLargeReply, isStreamedExecReply, type StreamedExecReply, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck, rpcReplyStarted, rpcRequestDelivered } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
-  procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
+  procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait, rpcRequestNotSent,
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
@@ -108,7 +109,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit } from '../config';
+import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -1661,13 +1662,15 @@ function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number, 
  * the org's per-sandbox caps. The same checks as /resize, minus the
  * admin bypass (the range is shown to the org).
  */
-function liveLimits(row: { orgId?: string }, root: boolean, tplMin: { cpu?: number | null; ramMb?: number | null } | null) {
+function liveLimits(row: { orgId?: string; metadata?: unknown }, root: boolean, tplMin: { cpu?: number | null; ramMb?: number | null } | null) {
   const lim = row.orgId ? orgSpecLimits(row.orgId) : null;
   const m = sandboxSpecMin();
+  // An API runner VM: its runner size limit too, as /resize holds it to.
+  const runnerMax = row.orgId && isApiRunner(row.metadata) ? apiRunnerCaps(row.orgId).maxVcpu : Infinity;
   return {
     minCpu: Math.max(m.cpu, tplMin?.cpu ?? 0),
     minRamMb: Math.max(m.ramMb, tplMin?.ramMb ?? 0),
-    maxCpu: Math.min(RESIZE_CPU_SCHEMA_MAX, lim?.maxCpu ?? RESIZE_CPU_SCHEMA_MAX),
+    maxCpu: Math.min(RESIZE_CPU_SCHEMA_MAX, lim?.maxCpu ?? RESIZE_CPU_SCHEMA_MAX, runnerMax),
     maxRamMb: Math.min(root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB, lim?.maxRamMb ?? Infinity),
   };
 }
@@ -8801,6 +8804,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const unsetKeys = envUnsetKeys(sbx.metadata, merged);
     const procCmd = unsetKeys.length ? [...envArgv({}, unsetKeys), ...body.cmd] : body.cmd;
 
+    // Idempotency-Key (procIdempotency.ts): claimed before the guest is asked,
+    // so a retry of a start whose answer was lost never starts a second process.
+    const idemKey = c.req.header('idempotency-key')?.trim() || null;
+    const idem = idemKey ? { key: idemKey, actor: idemActorKey(auth) } : null;
+    if (idem) {
+      if (idemKeyInvalid(idem.key)) {
+        return err(c, 400, 'idempotency_key_invalid', `Idempotency-Key must be ${IDEM_KEY_MIN}-${IDEM_KEY_MAX} printable ASCII characters`);
+      }
+      const claim = await claimProcKey(sbx.id, idem.actor, idem.key, sha256hex(canonicalJson(body)));
+      if (claim.kind === 'mismatch') {
+        return err(c, 422, 'idempotency_key_reused', 'this Idempotency-Key was already used to start a different process in this sandbox');
+      }
+      if (claim.kind === 'pending') {
+        return err(c, 409, 'idempotency_in_progress',
+          'a start with this Idempotency-Key has no recorded answer yet (still starting, or its outcome was lost); no second process was started',
+          { idempotency_key: idem.key });
+      }
+      if (claim.kind === 'replay') {
+        return c.json({ handle: claim.handle, pid: claim.pid, pty: claim.pty, replayed: true, idempotency_key: idem.key }, 200);
+      }
+    }
+
     let r: Awaited<ReturnType<typeof procStart>>;
     try {
       r = await procStart(sbx.id, {
@@ -8814,15 +8839,31 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // the frame always matches the value the API validated.
         timeoutMs: body.timeout_ms,
       });
-    } catch (e: any) { return guestTransportError(c, e); }
+    } catch (e: any) {
+      // A request that never left for the guest cannot have started anything: its
+      // key is released, so a retry starts it. Any other failure may have started
+      // the process: the claim stays, and a retry is 409, never a second start.
+      if (idem && rpcRequestNotSent(e)) await releaseProcKey(sbx.id, idem.actor, idem.key).catch(() => {});
+      return guestTransportError(c, e);
+    }
     // A fork that failed (`no such file or directory`, exit 127) is the caller's
     // mistake, not a bad gateway — hence the 400 fallback.
-    if (!r.ok) return procError(c, r, { status: 400, code: 'process_start_failed' });
+    if (!r.ok) {
+      if (idem) await releaseProcKey(sbx.id, idem.actor, idem.key).catch(() => {});
+      return procError(c, r, { status: 400, code: 'process_start_failed' });
+    }
+    if (idem && r.handle) {
+      const rec = { handle: r.handle, pid: r.pid ?? null, pty: body.pty === true };
+      // Twice: an unrecorded start leaves the key answering 409 (safe, but no replay).
+      await recordProcStart(sbx.id, idem.actor, idem.key, rec)
+        .catch(() => recordProcStart(sbx.id, idem.actor, idem.key, rec))
+        .catch((e: any) => console.warn(`[proc] ${sbx.id}: recording the start of key ${idem.key} failed: ${e?.message ?? e}`));
+    }
 
     fireForget('audit', audit(auth, 'sandbox.proc_start', id, c));
     // 201: this created a server-side resource with its own URL, and every other
     // create in this file (sandbox, clone, snapshot) answers 201 too.
-    return c.json({ handle: r.handle, pid: r.pid, pty: body.pty === true }, 201);
+    return c.json({ handle: r.handle, pid: r.pid, pty: body.pty === true, ...(idem ? { replayed: false, idempotency_key: idem.key } : {}) }, 201);
   })
 
   // GET /:id/processes — every record the registry holds, INCLUDING exited ones
@@ -11475,6 +11516,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (auth.role !== 'admin') {
       const over = overSpecCap(auth.orgId, newCpu, newRam, newDisk, rootVol);
       if (over) return err(c, 400, 'spec_over_tier_cap', `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`, { field: over.field, requested: over.value, cap: over.cap });
+      // An API runner VM is also held to its runner size limit (apiRunnerCaps), as its
+      // create is (runners/apiRunners.ts apiRunnerAdmission): a resize cannot grow it past.
+      const runnerMax = isApiRunner(sbx.metadata) ? apiRunnerCaps(sbx.orgId).maxVcpu : null;
+      if (runnerMax !== null && newCpu > runnerMax && newCpu > sbx.cpu) {
+        return err(c, 403, 'runner_size_over_cap', `a runner of ${newCpu} vCPUs is over this organization's runner limit (${runnerMax} vCPUs); ask support to raise it`, { field: 'cpu', requested: newCpu, cap: runnerMax });
+      }
     }
     {
       // Growing + booting this box re-enters the org pool at its NEW size (it's stopped
