@@ -3,17 +3,17 @@
   "feature": "upload-parts-while-receiving",
   "pr": 4245,
   "commit": "0126bd9c5f8d809c00848be8bdeffe360e939a33",
-  "claim": "A raw browser upload over 16 MiB sends its parts into the guest while its body still arrives: 100 MB at a 64 MiB/s client takes 2248 ms p50 instead of 3213 ms.",
+  "claim": "A raw browser upload over one guest write (16 MiB by default) sends its parts into the guest while its body arrives: 100 MB at 64 MiB/s takes 2248 ms p50, not 3213.",
   "metrics": [
     {
-      "name": "100 MB raw upload through the route, body at 64 MiB/s (Europe to Dev), guest writes at 25 MiB/s each",
+      "name": "100 MB raw upload through the route, body at 64 MiB/s, guest writes at 25 MiB/s each",
       "unit": "ms p50",
       "before": 3213,
       "after": 2248,
       "n_before": 10,
       "n_after": 10,
       "where": "local",
-      "source": "cp ~/.cache/brw-merge/kortix-e2e/tools/upload-measure.int.test.ts apps/api/src/api/zz-upload-measure.int.test.ts && cd apps/api && DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/kx_files_test GUEST_MB_S=25 BODY_MB_S=64 N=5 bun test src/api/zz-upload-measure.int.test.ts (bun 1.4.2; real route and spool, guest faked at invmAgent; before a86afb48b, after this branch), two alternating rounds: before 3215 3222 3215 3236 3172 / 3210 3204 3196 3160 3284, after 2253 2247 2245 2248 2239 / 2256 2251 2242 2258 2245"
+      "source": "cp ~/.cache/brw-merge/kortix-e2e/tools/upload-measure.int.test.ts apps/api/src/api/zz-upload-measure.int.test.ts && cd apps/api && DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/kx_files_test GUEST_MB_S=25 BODY_MB_S=64 N=5 bun test src/api/zz-upload-measure.int.test.ts (bun 1.4.2; real route and spool, guest faked at invmAgent; before a86afb48b, after this branch), two alternating rounds (64 MiB/s: a 100 MB body from Europe ended at +1.5 s in Dev's guest): before 3215 3222 3215 3236 3172 / 3210 3204 3196 3160 3284, after 2253 2247 2245 2248 2239 / 2256 2251 2242 2258 2245"
     },
     {
       "name": "100 MB raw upload through the route, body at 1000 MiB/s (a client next to the API), guest writes at 25 MiB/s each",
@@ -61,7 +61,7 @@
     {
       "id": "verify/giga/checks_browser_large_upload.py::browsers.files_large_upload",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=giga-targets.json (one target, dev: https://api-dev.platinum.dev, key_file ~/.config/pt-climb/dev.key, allow light and heavy) python3 giga.py run --target dev --check browsers.files_large_upload: PASS on Dev a86afb48b (without this change), 6.8 s, upload_40mb 1708 ms, large_upload_exact, cut_body_left_nothing. The PR lane and the pre-prod gate run it with the change",
+      "command": "PR lane (dynamic on this head, required for merge) and pre-prod gate run it with the change; a direct target needs a part in the guest before the cut. Dev without it (75f50117b, edge), python3 giga.py run --target dev --check browsers.files_large_upload: PASS, upload_40mb 1278 ms, cut_body_left_nothing",
       "result": "pass",
       "fails_without_change": false
     }

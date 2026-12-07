@@ -1,12 +1,15 @@
-"""A browser's large upload: a raw body over one guest write (16 MiB) goes into the guest in parts, joined at the end.
+"""A browser's large upload: a raw body over one guest write (16 MiB by default) goes into the guest in parts,
+joined at the end.
 
 browsers.files_large_upload: a fresh restricted browser's first upload is 40 MB raw, the multi-part path
 (apps/api/src/browsers/files.ts writeInParts and joinPartsCmd) into an uploads folder that does not exist yet
 (#4243: that answered 502). It must answer 201 with the bytes' sha256; the guest's file must hash the same and
-be listed, and no part may be left. Then a body that stops at half its declared length: the client closes the
-connection, and within 30 s nothing of it is in the guest (no part, no file) and it is not listed. The parts
-of a large raw upload go to the guest while its body still arrives (#4245), so a body that fails part way must
-leave nothing. Measured: the 40 MB upload.
+be listed, and no part may be left. Then a 40 MB body that stops half way: the parts of a large raw upload go
+to the guest while its body still arrives (#4245), so the check holds the connection open until a part is in
+the guest, then closes it. Within 30 s nothing of that body may be in the guest (no part, no file), it may not
+be listed, and that must still hold 3 s later. On a target reached directly (http://, the PR and load lanes)
+a part must reach the guest before the cut; behind an edge that buffers request bodies none can, which is
+noted and not a failure. Measured: the 40 MB upload.
 """
 import hashlib
 import http.client
@@ -20,6 +23,7 @@ from checks_browsers import UPLOAD_DIR, _files_restricted, _record_browser_log, 
 PARTS_DIR = "/var/lib/pt-browser-files/parts"
 BIG_BYTES = 40_000_000
 GONE_WAIT_S = 30
+PART_WAIT_S = 20
 
 
 @check("browsers.files_large_upload", "browsers", kind="correctness", cost="heavy", serial=True)
@@ -50,8 +54,8 @@ def _listed(ctx, bid):
     return {f.get("name"): f for f in l.get("uploads", [])}
 
 
-def _half_body(ctx, bid, name, data):
-    """POST `data`'s length as Content-Length, send only its first half, then close the connection."""
+def _open_body(ctx, bid, name, data):
+    """POST `data`'s length as Content-Length and send only its first half; the open connection is returned."""
     u = urllib.parse.urlsplit(ctx.t.api)
     conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname, u.port, timeout=60)
     try:
@@ -64,9 +68,10 @@ def _half_body(ctx, bid, name, data):
         half, step = len(data) // 2, 1 << 20
         for i in range(0, half, step):
             conn.send(data[i:min(i + step, half)])
-        time.sleep(1)
-    finally:
+    except OSError as e:
         conn.close()
+        raise Fail(f"sending half of a 40 MB body failed before the cut: {e!r}"[:300])
+    return conn
 
 
 def _large_upload(ctx):
@@ -93,16 +98,34 @@ def _large_upload(ctx):
             raise Fail(f"the 40 MB upload is not listed with its size: {str(_listed(ctx, bid).get(name))[:160]}")
         ctx.metric("large_upload_exact", True)
 
-        # A body that stops half way: the API has already sent parts of it into the guest.
+        # A body that stops half way, cut once the API has sent a part of it into the guest.
         cut = f"giga-{tag}-cut.bin"
-        t0 = clock()
-        _half_body(ctx, bid, cut, data)
-        state = None
+        conn = _open_body(ctx, bid, cut, data)
+        try:
+            t0, seen = clock(), 0
+            while clock() - t0 < PART_WAIT_S and not seen:
+                seen = _guest(ctx, sid, cut)[0]
+                if not seen:
+                    time.sleep(0.5)
+        finally:
+            conn.close()
+        ctx.metric("cut_body_part_in_guest", bool(seen))
+        if not seen:
+            if urllib.parse.urlsplit(ctx.t.api).scheme == "http":
+                raise Fail(f"no part of a 40 MB body reached the guest within {PART_WAIT_S} s of its first 20 MB arriving"
+                           " (are parts written only after the whole body? is the target's single write 20 MB or more?)")
+            ctx.note(f"no part reached the guest within {PART_WAIT_S} s of the first 20 MB being sent; this target is"
+                     " reached through an edge, which may hold a request body back, so only a direct target requires one")
+        t0, state = clock(), None
         while clock() - t0 < GONE_WAIT_S:
             parts, there, _ = _guest(ctx, sid, cut)
             state = (parts, there, cut in _listed(ctx, bid))
             if state == (0, False, False):
-                break
+                time.sleep(3)
+                parts, there, _ = _guest(ctx, sid, cut)
+                state = (parts, there, cut in _listed(ctx, bid))
+                if state == (0, False, False):
+                    break
             time.sleep(1)
         if state != (0, False, False):
             raise Fail(f"{GONE_WAIT_S} s after a 40 MB body stopped half way: {state[0]} part(s) left, file in the guest {state[1]}, listed {state[2]}")
