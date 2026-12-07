@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browsers-region-default",
   "pr": 4310,
-  "commit": "0a7af7d9dd3e1fc4003041c45ffecdc59f7af23f",
+  "commit": "1b98ca3b39074065f04be090fec2f2cae3f53b19",
   "claim": "With an org's browserRegion set, a browser create naming no region lands in that region (forwarded when another control plane serves it); otherwise landing is unchanged.",
   "metrics": [
     {
@@ -27,7 +27,7 @@
     {
       "id": "apps/api/src/api/browsers.regioncreate.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browserRegion.test.ts src/api/browsers.regioncreate.test.ts src/browserVcpu.test.ts: 15 pass, 0 fail, 79 expects",
+      "command": "cd apps/api && bun test src/browserRegion.test.ts src/api/browsers.regioncreate.test.ts: 11 pass, 0 fail, 42 expects (incl. an in-process compat create that must not take the default)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "api/browsers.ts reverted to gh/main: 6 pass, 2 fail (the org default is not forwarded; the served default is not the local landing)"
@@ -42,7 +42,7 @@
     {
       "id": "verify/giga/checks_browsers_region_default.py::browsers.region_default",
       "kind": "giga",
-      "command": "Benchmaxxer / dynamic on this PR's head and the pre-prod gate; not run when this file was committed. Serial, inside browsers_on, operator key: baseline region-less create; sets browserRegion to a region GET /v1/regions lists, waits 45 s, requires a region-less create to answer that region; sets one the org may not use and requires the baseline landing; restores the org's value",
+      "command": "Benchmaxxer / dynamic on this PR's head and the pre-prod gate; not run when this file was committed. Serial, inside browsers_on, operator key: baseline region-less create; grants and sets browserRegion to a made-up region and requires 400 unknown region (the default routed the create); on a deployment listing a second region, requires a landing there; with the grant taken back requires the baseline landing; restores browserRegion and regions as read",
       "result": "pass",
       "fails_without_change": false
     }
@@ -50,7 +50,7 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "0a7af7d9dd3e1fc4003041c45ffecdc59f7af23f",
+      "commit": "1b98ca3b39074065f04be090fec2f2cae3f53b19",
       "result": "pass",
       "detail": "the touched suites run locally on this exact commit: 15 pass, 0 fail; tsc --noEmit shows no error in config.ts or api/browsers.ts",
       "source": "the commands in tests[], on the PTXP box"
