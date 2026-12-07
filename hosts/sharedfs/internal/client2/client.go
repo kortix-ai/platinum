@@ -226,9 +226,15 @@ type Client struct {
 	smu          sync.Mutex
 	scond        *sync.Cond
 	appliedStamp string
-	unsettled    string        // highest acked stamp a settle gave up on (smu)
-	caught       string        // the stream has applied the log through here (smu; proof.go)
-	evGen        atomic.Uint64 // bumped per applied event: reads that raced one are not cached
+	// doneStamp: the highest stamp ALL of whose events the stream has
+	// applied. A shared group (metad/sgroup.go) commits many ops under one
+	// stamp and its events apply one by one: appliedStamp reaches the stamp
+	// at the group's first event, doneStamp after its last. An op settles
+	// (its result is in the caches) only when its stamp is done.
+	doneStamp string
+	unsettled string        // highest acked stamp a settle gave up on (smu)
+	caught    string        // the stream has applied the log through here (smu; proof.go)
+	evGen     atomic.Uint64 // bumped per applied event: reads that raced one are not cached
 	// fillMu orders cache fills against event application: the applier
 	// holds it (W) while it applies an event and advances the applied
 	// stamp; a fill holds it (R) from its evGen / applied-stamp check
@@ -490,6 +496,7 @@ func (c *Client) Start() error {
 	}
 	c.putInode(&root)
 	c.setApplied(c.k.stamp.Load().(string))
+	c.setDone(c.k.stamp.Load().(string))
 	c.setCaught(c.k.stamp.Load().(string))
 	go c.k.loop(c.stop)
 	go c.decoder()
@@ -596,7 +603,7 @@ func (c *Client) fresh() bool {
 		return false // received, not even decoded yet
 	}
 	c.smu.Lock()
-	behind := c.unsettled != "" && c.appliedStamp < c.unsettled
+	behind := c.unsettled != "" && c.doneStamp < c.unsettled
 	c.smu.Unlock()
 	return !behind
 }
@@ -769,9 +776,22 @@ func (c *Client) setApplied(st string) {
 	c.smu.Unlock()
 }
 
+// setDone: the stream has applied every event of st (and of every stamp
+// before it).
+func (c *Client) setDone(st string) {
+	c.smu.Lock()
+	if st > c.doneStamp {
+		c.doneStamp = st
+	}
+	c.scond.Broadcast()
+	c.smu.Unlock()
+}
+
 // settle waits until the stream applied the event of our own mutation (and
 // therefore every commit before it): the caches then reflect the commit in
-// order. false = stream not there in time (caller applies the result itself).
+// order. It waits for every event of the stamp (doneStamp), not the first:
+// ops of one shared group share a stamp, and ours may be its last event.
+// false = stream not there in time (caller applies the result itself).
 func (c *Client) settle(stamp string) bool {
 	if stamp == "" {
 		return false
@@ -781,9 +801,9 @@ func (c *Client) settle(stamp string) bool {
 	defer t.Stop()
 	c.smu.Lock()
 	defer c.smu.Unlock()
-	for c.appliedStamp < stamp {
+	for c.doneStamp < stamp {
 		if time.Now().After(deadline) {
-			c.logf("settle: stream did not reach %s (at %s)", stamp, c.appliedStamp)
+			c.logf("settle: stream did not reach %s (at %s)", stamp, c.doneStamp)
 			// the caches are now known to be older than an acknowledged
 			// commit: nothing may be served from them until the stream has
 			// applied it (else a read after this op can see a state from
