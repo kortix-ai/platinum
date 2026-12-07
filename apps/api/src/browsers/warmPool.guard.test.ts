@@ -21,6 +21,7 @@ const NOT_IN_KEY: Record<string, string> = {
   recordProfileExitSession: 'profiles only, which are never pooled',
   recordProfileExitUnverified: 'profiles only, which are never pooled',
   checkCaptchaCreate: 'CAPTCHA settings only, which are never pooled',
+  captchaClickEnabled: 'CAPTCHA settings only (the click rung), which are never pooled',
   takeLease: 'a held profile only, which is never pooled',
   sealedExtensionRefusal: 'extensions and sealed profiles only, which are never pooled',
 };

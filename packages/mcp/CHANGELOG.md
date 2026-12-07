@@ -8,6 +8,10 @@
   these tools read cookies over CDP.
 - A browser a create returned before its Chromium answered reads `starting` from the API, not `unresponsive`. A page
   tool on it connects and says it was still starting, not that its browser server restarted and its tabs are gone.
+- Runner tools: `runner_create` (manage), `runner_run` (exec: a managed process waited to its exit, the output's tail
+  returned, killed when the call is cancelled), `runner_finish` (manage; reports each cache's outcome) and
+  `runner_caches_list` (read). None register under `--confine-sandbox`.
+- `sandbox_create` takes `pool`, `ssh_keys` and `ttl_seconds`.
 - Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
   `console_events: true` to turn them on.
 - `browser_create`'s managed proxy takes `state` (ISO 3166-2), `city`, `asn`, `network: 'mobile'` and `strict_target`;

@@ -58,6 +58,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // an org's browser login credentials (sealed username, password, TOTP secret): used by its
   // browsers in any region. Through dbGlobal (browsers/credentials.ts).
   'browser_credentials',
+  // OIDC trusts: which CI tokens may be exchanged for an org's short-lived
+  // API key. Global beside the api_keys the exchange mints, through dbGlobal
+  // (oidc/service.ts).
+  'oidc_trusts',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
@@ -127,6 +131,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'runner_webhook_deliveries', 'runner_spawn_failures', 'runner_abuse_flags',
   // a runner VM's CPU and memory samples, read from its sandbox row
   'runner_metric_points',
+  // a job's start trace: written beside the job and the VM that ran it
+  'runner_trace_spans',
   // a sticky disk and its leases name volumes, which are regional: with the VMs that mount them
   'runner_sticky_disks', 'runner_sticky_leases',
   // test analytics: written by the runner VMs' uploads, read beside their jobs

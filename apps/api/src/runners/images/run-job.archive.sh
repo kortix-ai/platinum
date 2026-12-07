@@ -145,6 +145,7 @@ ci_archive_probe() {
   line="$line; probe $(awk -v a="$t0" -v b="$(date +%s.%N 2>/dev/null || date +%s)" 'BEGIN { printf "%.1f", b - a }')s"
   echo "archive steer: $line"
   printf '%s\n' "$line" > "$base/done.tmp" && chmod 0644 "$base/done.tmp" && mv -f "$base/done.tmp" "$base/done"
+  { [ -p "$base/done.fifo" ] && printf 'done\n' 3<>"$base/done.fifo" >&3; } 2>/dev/null || true
   return 0
 }
 
@@ -160,8 +161,15 @@ ci_archive_hook() {
   cat > "$base/job-started.sh" <<HOOK || return 1
 #!/bin/bash
 # Package archive steering: up to ${wait}s for the probe, so its table
-# is in place before the first step. Never fails the job.
-for _ in \$(seq $((wait * 10))); do [ -e '$base/done' ] && break; sleep 0.1; done
+# is in place before the first step; woken through done.fifo. Never fails the job.
+if [ ! -e '$base/done' ]; then
+  if [ -p '$base/done.fifo' ] && exec 3<>'$base/done.fifo'; then
+    [ -e '$base/done' ] || read -r -t $wait -u 3 _ || true
+    exec 3>&-
+  else
+    for _ in \$(seq $((wait * 10))); do [ -e '$base/done' ] && break; sleep 0.1; done
+  fi
+fi
 if [ -s '$base/done' ]; then echo "Ubuntu archive: \$(cat '$base/done')"
 else echo "Ubuntu archive: probe not finished after ${wait}s; nothing steered yet"; fi
 prev='$prev'
@@ -181,6 +189,7 @@ ci_archive_setup() {
   rm -rf "$base"
   mkdir -p "$base" "$root/run/ci" "$root/var/log" || return 1
   chmod 0755 "$base"
+  mkfifo -m 0666 "$base/done.fifo" 2>/dev/null || true
   # Its own shell (no set -e) and session, so the job's process-group cleanup never takes it down.
   local sess=()
   command -v setsid >/dev/null 2>&1 && sess=(setsid)

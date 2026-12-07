@@ -754,7 +754,7 @@ func (c *txc) create() (*wire2.Resp, error) {
 	if r.Mtime != 0 {
 		mt = r.Mtime
 	}
-	in := &wire2.Inode{Ino: r.NewIno, Mode: r.Mode & 0o7777, Uid: r.Uid, Gid: r.Gid, Mtime: mt, Ctime: c.now, Nlink: 1}
+	in := &wire2.Inode{Ino: r.NewIno, Mode: r.Mode & 0o7777, Uid: r.Uid, Gid: r.Gid, Mtime: mt, Ctime: writeTime(c.now, r.Mtime), Nlink: 1}
 	ev := &wire2.Event{Parent: r.Parent, Name: r.Name, Ino: in.Ino, Inode: in}
 	switch r.Op {
 	case wire2.OCreate:
@@ -1260,7 +1260,13 @@ func (c *txc) publish() (*wire2.Resp, error) {
 	} else {
 		in.Mtime = c.now
 	}
-	in.Ctime = c.now
+	// The write's time, as the writer showed it while the file was open:
+	// the publish itself changes no attribute (never back in time).
+	if ct := writeTime(c.now, r.Mtime); ct > in.Ctime {
+		in.Ctime = ct
+	} else if r.Mtime == 0 {
+		in.Ctime = c.now
+	}
 	if len(r.Chunks) == 0 && r.BaseRoot == "" {
 		in.Inline, in.NChunks, in.C1, in.LR = append([]byte(nil), r.Data...), 0, "", ""
 		if sha := c.smallChunk(r.Data); sha != "" {
@@ -1378,4 +1384,19 @@ func Wipe(kv KV, prefix, vol string) error {
 		return nil, nil
 	})
 	return err
+}
+
+// writeTimeSkew bounds how far a client's time may be from metad's to be
+// taken as a change time.
+const writeTimeSkew = int64(10 * time.Second)
+
+// writeTime is the change time of a create or publish that carries the
+// client's time t (its Mtime: when it wrote): t, the time the client
+// showed for the file while it wrote, unless it is unset or far from now
+// (a set mtime, a skewed clock, a batch held for long), then now.
+func writeTime(now, t int64) int64 {
+	if t == 0 || t-now > writeTimeSkew || now-t > writeTimeSkew {
+		return now
+	}
+	return t
 }

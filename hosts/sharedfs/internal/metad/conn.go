@@ -323,7 +323,7 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 		return nil, fmt.Errorf("volume %s (store %s): %w", v.name, c.srv.storeID, err)
 	}
 	org, _ = v.org()
-	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org, Store: c.srv.storeID}, nil
+	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org, Store: c.srv.storeID, ChunkWait: !c.hello.Mux, LockDeleg: !c.hello.Mux}, nil
 }
 
 // errStoreMismatch: a hello refused because this store is not the one the

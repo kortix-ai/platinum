@@ -86,3 +86,14 @@ func TestTreeDeleteCollapsesAndReclaims(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// Tree delete is on in a mount that names no experiments, and -rmtree
+// turns it off.
+func TestTreeDeleteOnByDefault(t *testing.T) {
+	if c := (&Client{}); !c.exp("rmtree") {
+		t.Fatal("rmtree off by default")
+	}
+	if c := (&Client{cfg: Config{Exp: "-rmtree"}}); c.exp("rmtree") {
+		t.Fatal("-rmtree does not turn it off")
+	}
+}

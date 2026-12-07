@@ -43,6 +43,63 @@ control plane's side), `infra/systemd/platinum-runner-cache.service`,
   Upstream `actions/runner` takes the URL from the job message; with it
   (`PT_RUNNER_FLAVOR=upstream`) the cache simply goes unused.
 
+### Over vsock (preferred when available)
+
+The bridge path goes through the guest NIC, and every guest NIC carries the
+host's per-VM speed cap (`PT_VM_NET_MBPS`, `vm_ratelimit.go`). That cap is for
+the uplink, but it also throttles cache bytes that never leave the host: on
+the rig (500 Mb/s cap) a 276 MiB `actions/cache` archive downloaded at
+63 MB/s. So a runner VM reaches the cache over its vsock device, which has no
+limiter:
+
+```
+ job ──► http://<VM address>:7470/ ── socat ──► vsock CID 2 :18060
+     ──► CH ──► <jail>/vsock.sock_18060 (host-agent, internal/rcrelay)
+     ──► /var/platinum/data/runner-cache/relay.sock (this service)
+```
+
+- `run-job.sh` starts `socat` from the VM's own address (so container jobs
+  reach it too) to vsock port 18060, and uses that URL only once `/healthz`
+  answers through it; otherwise the bridge, as above. `CI_RUNNER_CACHE_VSOCK=0`
+  keeps a job on the bridge.
+- The host agent serves `<jail>/vsock.sock_18060` for every VM on a host
+  whose cache has its relay socket (`PT_RUNNER_CACHE_RELAY_SOCKET`, default
+  `/var/platinum/data/runner-cache/relay.sock`, `0` turns it off on either
+  side) and whose `pt_guest_in` lets guests open the cache's port
+  (`PT_GUEST_HOST_TCP_PORTS` holds `PT_RUNNER_CACHE_PORT`, default 7470, or
+  `PT_GUEST_INPUT=audit`). The relay is another way to the same host service,
+  so it opens it to no guest the bridge path keeps out. It passes each HTTP request to the relay socket with the VM's guest
+  address in `X-Platinum-Guest-Ip`, replacing any the guest sent, at most 64
+  connections per VM.
+- The host's firewall decides for the relay too. pt_guest_in is one of several
+  chains the bridge connection crosses: the host's own `inet platinum_filter input`
+  (01-bootstrap.sh; this installer's `--firewall` adds the cache rule to it),
+  iptables-nft's raw and mangle `PREROUTING`, and any chain an operator adds
+  see it as well, and any of them can drop it. The agent reads the live ruleset
+  (`nft -j list ruleset`) and serves a VM's relay only when every IPv4 base
+  chain on the path would admit that VM's new TCP connection to
+  `10.42.0.1:<cache port>` on `pt-br0`: ip and inet chains on prerouting and
+  input, netdev and inet chains on the bridge's ingress
+  (`internal/rcrelay/fwpolicy.go`). Whatever it cannot evaluate (a named set,
+  an `xt` match, a `fib` lookup) counts as a possible drop, and a mark that a
+  rule on the path may set is unknown from then on, so the answer errs
+  towards "no relay" and the job falls back to the bridge. Not read: the
+  bridge family (pt_l2_v1's anti-spoofing, which drops only forged sources),
+  the parameters of `xt` targets (an xt `CONNMARK` that sets the ct mark is
+  not visible), and where a prerouting DNAT sends the connection. The ruleset is
+  re-read on every 60 s reconcile: a relay the firewall now denies is closed.
+  The agent logs each change of decision with the chain that denies.
+- The relay's upstream pool has one key whatever `Host` the guest sends (the
+  cache still sees that `Host`, for its blob URLs), keeps at most 8 idle
+  connections (2 MiB of buffers each) and never more than 64 open, and is
+  closed with the VM's relay.
+- The cache believes that header on the relay socket only (mode 0600, the
+  host agent is its only client); on the bridge listener the TCP peer is the
+  VM, as before. Binding, tokens, tenancy and blob signatures are unchanged.
+- Measured on the rig (2 vCPU runner VM, 500 Mb/s NIC cap): a 289 MB blob
+  in 0.35-0.39 s instead of 3.7-4.6 s; `actions/cache` save of a Go
+  module + build cache 5.1 s to 1.6 s, restore 6.0 s to 3.9 s.
+
 ## Who is calling: the VM binding
 
 The cache sees a VM as the source address of its requests on the bridge. The
