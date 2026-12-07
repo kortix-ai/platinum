@@ -22,6 +22,7 @@ import { openSourceKeys, sealSourceKeys } from './keys';
 import { SourceError, normalizeSourceInput, type SourceInput, type SourceSpec } from './providers';
 import { DEFAULT_CONCURRENCY, DEFAULT_SLICE_MS, clampConcurrency, runExport, runImport, runVerify, type BucketSide, type Checkpoint, type PendingBatch, type Progress, type RecordStore, type RunEnd, type StoredRecord } from './mover';
 import { creditGateBlockReason } from '../../billingGate';
+import { SecretCryptoError } from '../../orgSecrets/crypto';
 import { gatewayVolumeSide, type VolumeSide } from './volumeSide';
 import { sharedfsVolumeSide } from './sharedfsSide';
 import { isSharedfs } from '../sharedfs';
@@ -460,10 +461,18 @@ async function drive(run: RunRow): Promise<RunEnd | void> {
   const [s] = await db.select().from(volumeSources).where(eq(volumeSources.id, run.sourceId)).limit(1);
   if (!s || s.disconnectedAt) return fail('disconnected', 'the bucket was disconnected');
   const concurrency = await runConcurrency();
-  const sides = sidesOverride ? sidesOverride(s) : {
-    volume: await volumeSideOf(s, concurrency),
-    bucket: clientFor(s, openSourceKeys(s)),
-  };
+  let sides: { volume: VolumeSide; bucket: BucketSide };
+  try {
+    sides = sidesOverride ? sidesOverride(s) : {
+      volume: await volumeSideOf(s, concurrency),
+      bucket: clientFor(s, openSourceKeys(s)),
+    };
+  } catch (e: any) {
+    // Keys that no longer open (a keyring without their kid, a row edited
+    // under them) fail the run now, named, instead of every claim retrying it.
+    if (e instanceof SecretCryptoError || String(e?.message).startsWith('the source has no keys')) return fail('source_keys_unreadable', 'the stored keys could not be opened; reconnect the bucket');
+    throw e;
+  }
   const renew = setInterval(() => { void report(run.id, {}).catch(() => {}); }, RENEW_MS);
   try {
     const deps = {

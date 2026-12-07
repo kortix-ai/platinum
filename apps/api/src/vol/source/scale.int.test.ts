@@ -7,6 +7,9 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { AwsV4Signer } from 'aws4fetch';
 
+process.env.PT_SECRETS_ACTIVE_KID ??= 'SCALETEST';
+process.env[`PT_SECRETS_KEY_${process.env.PT_SECRETS_ACTIVE_KID}`] ??= 'ef'.repeat(32);
+
 const { dbTest, intPg, DB_READY } = await import('../../test/integration');
 const { cleanupOrg, makeOrg } = await import('../../test/factories');
 const { newVolumeId } = await import('../paths');
@@ -276,3 +279,22 @@ signedTest('requests to an endpoint with a path are signed over the whole path, 
     gw.stop(true);
   }
 });
+
+dbTest('a run whose stored keys no longer open fails at once, named, instead of being retried by every claim', async () => {
+  const { sealSourceKeys } = await import('./keys');
+  const src = await newSource(orgA, 1);
+  // sealed for another source row: the AAD binds the row, so it cannot open here
+  const env = sealSourceKeys(orgA, 'vsrc_someoneelse', 'https://s3.example.test', { accessKeyId: 'a', secretAccessKey: 'b' });
+  await pg`UPDATE volume_sources SET keys_enc = ${JSON.stringify(env)}::jsonb WHERE id = ${src.id}`;
+  svc.__setRunSidesForTests(null);
+  try {
+    const run = await svc.enqueueRun(src.row, 'import', null);
+    await settled(run.id);
+    const r = await runOf(run.id);
+    expect(r.state).toBe('failed');
+    expect(r.error).toMatchObject({ code: 'source_keys_unreadable' });
+    expect(r.attempts).toBe(1);
+  } finally {
+    svc.__setRunSidesForTests((s) => sides.get(s.id)!);
+  }
+}, 60_000);

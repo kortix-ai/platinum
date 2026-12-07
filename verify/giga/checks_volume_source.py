@@ -90,8 +90,10 @@ def paged_import_surface(ctx):
     c = body.get("code") if isinstance(body, dict) else None
     if SECRET in text or token in text:
         bad.append("test connection with a path endpoint echoes the secret or the session token")
-    if code >= 500 or code == 0 or c == "bad_request":
-        bad.append(f"an endpoint with a path: {code} {text[:160]}")
+    if code not in (403, 404, 502) or c not in ("source_access_denied", "source_bucket_not_found", "source_unreachable"):
+        bad.append(f"an endpoint with a path: {code} {text[:160]}, wanted the bucket's named refusal")
+    elif c == "source_unreachable":
+        ctx.note("the control plane could not reach the public endpoint (no egress on this target); the path was accepted")
     code, body, _ = ctx.req("POST", "/v1/volumes/sources/test", {"source": _src(endpoint="https://s3.example.com/a/../b")}, retry_503=False)
     if code != 400 or (body or {}).get("code") != "bad_request":
         bad.append(f"an endpoint path with '..': {code} {str(body)[:160]}, wanted 400 bad_request")
@@ -99,8 +101,9 @@ def paged_import_surface(ctx):
     # A volume with no bucket connected: every source route answers by name.
     name = f"giga-src-{uuid.uuid4().hex[:8]}"
     vid = None
-    for _ in range(12):
-        code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name, "type": "block"}, timeout=90, retry_503=False)
+    for attempt in range(12):
+        # a shared volume needs no image build; a target that cannot serve one makes a block volume
+        code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name, "type": "sharedfs" if attempt == 0 else "block"}, timeout=90, retry_503=False)
         if code == 201 and isinstance(b, dict):
             vid = b.get("id") or name
             break
