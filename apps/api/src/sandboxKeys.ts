@@ -24,7 +24,7 @@
 //     owner mints. A mint first revokes this org's delegated keys whose sandbox was
 //     deleted, so those stop holding places in either count.
 
-import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
@@ -84,6 +84,36 @@ export async function revokeKeyChain(tx: any, orgId: string, keyIds: string[]): 
   const prefixes = rows.map((r: any) => String(r.prefix));
   await recordAuthInvalidations(tx, prefixes.map((p) => authCacheKey.apiKey(p)));
   return prefixes;
+}
+
+/**
+ * As revokeKeyChain, for the live keys of `orgId` matching `seed`, a condition on api_keys
+ * written with bare column names. The database picks the keys, so the statement carries a
+ * fixed number of parameters however many match (oidc/service.ts deleteTrust: one key per CI
+ * job a trust ever admitted). The seeds are never walked one by one: the first level of the
+ * chain is the org's delegated keys whose parent matches `seed` (one primary-key probe each),
+ * and only those descendants are followed down. Returns the prefixes revoked; unlike
+ * revokeKeyChain it does not record them, so the caller records them (recordAuthInvalidations)
+ * in the same transaction and evicts them after it commits.
+ */
+export async function revokeKeyChainWhere(tx: any, orgId: string, seed: SQL): Promise<string[]> {
+  const rows = await tx.execute(sql`
+    WITH RECURSIVE chain(id, depth) AS (
+      SELECT k.id, 1 FROM ${apiKeys} k
+       WHERE k.org_id = ${orgId} AND k.parent_key_id IS NOT NULL
+         -- A scalar subquery, not EXISTS: Postgres never flattens it into a join, so it
+         -- stays one primary-key probe per delegated key. As EXISTS, with stale statistics
+         -- on a freshly filled table, the planner drove a nested loop from the seeds
+         -- (66,000 seeds x every key of the org: minutes).
+         AND COALESCE((SELECT (${seed}) FROM ${apiKeys} p WHERE p.id = k.parent_key_id AND p.org_id = ${orgId}), false)
+      UNION ALL
+      SELECT k.id, c.depth + 1 FROM ${apiKeys} k JOIN chain c ON k.parent_key_id = c.id
+       WHERE k.org_id = ${orgId} AND c.depth < ${REVOKE_CHAIN_MAX}
+    )
+    UPDATE ${apiKeys} SET revoked_at = now()
+     WHERE org_id = ${orgId} AND revoked_at IS NULL AND ((${seed}) OR id IN (SELECT id FROM chain))
+    RETURNING prefix`) as any[];
+  return rows.map((r: any) => String(r.prefix));
 }
 
 /** Revoke this org's live delegated keys whose sandbox is deleted. Only a sandbox this region's

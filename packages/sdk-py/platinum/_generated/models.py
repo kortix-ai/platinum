@@ -10,6 +10,96 @@ from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
                       conint, constr)
 
 
+class Size(Enum):
+    """
+    4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.
+    """
+    field_2vcpu = '2vcpu'
+    field_4vcpu = '4vcpu'
+    field_8vcpu = '8vcpu'
+    field_16vcpu = '16vcpu'
+    field_32vcpu = '32vcpu'
+
+
+class Image(Enum):
+    ubuntu_2404 = 'ubuntu-2404'
+    ubuntu_2204 = 'ubuntu-2204'
+
+
+class RunnerCacheRequest(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    tag: constr(pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$') = Field(..., description='The cache, per organization. Made on first use (empty).')
+    path: str = Field(..., description='Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts).')
+    size_gb: conint(ge=1, le=1000) | None = Field(None, description="The room this VM's copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization's per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs.")
+
+
+class RunnerCache(BaseModel):
+    tag: str
+    path: str
+    volume_id: str | None = Field(..., description="The cache version this VM's copy started from; null when the cache had none (first use).")
+    fork_volume_id: str = Field(..., description="This VM's own copy, mounted at path.")
+
+
+class RunnerInfo(BaseModel):
+    size: str
+    image: str
+    expires_at: AwareDatetime
+    caches: list[RunnerCache]
+
+
+class Outcome(Enum):
+    """
+    promoting: becomes the cache's next version once the VM's mount has saved, unless a later finish already won.
+    """
+    promoting = 'promoting'
+    discarding = 'discarding'
+
+
+class Cache(BaseModel):
+    tag: str | None = None
+    path: str | None = None
+    fork_volume_id: str | None = None
+    outcome: Outcome | None = Field(None, description="promoting: becomes the cache's next version once the VM's mount has saved, unless a later finish already won.")
+    reason: str | None = None
+
+
+class RunnerFinished(BaseModel):
+    id: str
+    success: bool
+    deleted: bool
+    finished_at: AwareDatetime | None = None
+    caches: list[Cache]
+    error: str | None = None
+    code: str | None = Field(None, description='delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it.')
+
+
+class RunnerLimits(BaseModel):
+    api_runners: int = Field(..., description='The most API runner VMs live at once (429 runner_limit_reached past it).')
+    api_runner_vcpus: int = Field(..., description='The most vCPUs one API runner VM may have (403 runner_size_over_cap).')
+    runners: int = Field(..., description='The most runner VMs of every kind live at once (429 runner_limit).')
+
+
+class RunnerLiveRegions(BaseModel):
+    """
+    With ?regions=all: the regions that did not answer (their runners are not in the counts).
+    """
+    unavailable: list[str]
+
+
+class RunnerCacheEntry(BaseModel):
+    tag: str | None = None
+    volume_id: str | None = Field(None, description='The current version; null before a first successful finish.')
+    size_gb: int | None = None
+    used_bytes: int | None = None
+    versions: int | None = Field(None, description='Versions promoted so far.')
+    open_copies: int | None = Field(None, description='Copies held by runner VMs, not yet settled.')
+    last_used_at: AwareDatetime | None = None
+    committed_at: AwareDatetime | None = None
+    created_at: AwareDatetime | None = None
+
+
 class BlockedProtocol(Enum):
     tcp = 'tcp'
     udp = 'udp'
@@ -1645,7 +1735,7 @@ class VolumeRedaction(BaseModel):
     error: dict[str, Any] | None = None
 
 
-class Outcome(Enum):
+class Outcome1(Enum):
     fast = 'fast'
     merged = 'merged'
     queued = 'queued'
@@ -1657,7 +1747,7 @@ class CommitResult(BaseModel):
     The outcome of one commit. `merged`: someone committed first and the changed paths were laid over the new head (per-file last write wins); `overwritten` lists newer paths this commit replaced, `skipped` the deletes that lost.
     """
     commit_id: str
-    outcome: Outcome
+    outcome: Outcome1
     head_commit_id: str
     overwritten: list[PathReport]
     skipped: list[PathReport]
@@ -1665,7 +1755,7 @@ class CommitResult(BaseModel):
     duration_ms: int | None = None
 
 
-class Outcome1(Enum):
+class Outcome2(Enum):
     created = 'created'
     moved = 'moved'
     removed = 'removed'
@@ -1675,7 +1765,7 @@ class SharedfsFileWrite(BaseModel):
     """
     A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it.
     """
-    outcome: Outcome1
+    outcome: Outcome2
     commit_id: str = Field(..., description='The same value as stamp.')
     stamp: str
     path: str = Field(..., description='The folder created, the path moved to, or the path removed.')
@@ -2153,6 +2243,44 @@ class BrowserPoolResource(BaseModel):
     cap: int
 
 
+class OidcTrust(BaseModel):
+    id: str
+    name: str | None = None
+    issuer: str
+    audience: str
+    subject_pattern: str
+    claims: dict[str, str]
+    scopes: list[str]
+    ttl_seconds: int
+    created_by: str | None = Field(None, description='What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin.')
+    created_at: AwareDatetime
+    last_used_at: AwareDatetime | None = None
+
+
+class RunnerSpec(BaseModel):
+    """
+    Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    size: Size = Field(..., description="4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.")
+    image: Image | None = 'ubuntu-2404'
+    caches: list[RunnerCacheRequest] | None = Field(None, description="Named caches: each VM mounts its own copy of the cache at path. POST /v1/sandboxes/{id}/runner/finish with success true makes the copies the caches' next versions (last finish wins); anything else discards them.", max_length=8)
+    ttl_seconds: conint(ge=60, le=86400) | None = Field(3600, description='Hard lifetime: the VM is deleted past it. Same as the top-level ttl_seconds; send one.')
+
+
+class RunnerLive(BaseModel):
+    """
+    The organization's live runner VMs and its runner limits. This region's by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer.
+    """
+    region: str | None = Field(..., description='The region that answered.')
+    api_runners: int = Field(..., description='Live runner VMs made through POST /v1/sandboxes with `runner`.')
+    runners: int = Field(..., description="Those plus the organization's live GitHub runner VMs.")
+    limits: RunnerLimits
+    regions: RunnerLiveRegions | None = None
+
+
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
@@ -2257,7 +2385,8 @@ class SandboxCreated(BaseModel):
     pool: str | None = Field(None, description='Host pool requested; null = none.')
     pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
     placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
-    expires_at: AwareDatetime | None = Field(None, description='Present when the create set ttl_seconds: the sandbox is deleted at this time.')
+    expires_at: AwareDatetime | None = Field(None, description='Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time.')
+    runner: RunnerInfo | None = None
     exposed: list[ExposedPort] | None = None
     volume_mounts: list[VolumeMount] | None = None
     mounts_unavailable: bool | None = Field(None, description='Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.')

@@ -35,6 +35,8 @@ from checks_browsers import _Cdp, _operator_key, _resolves, browsers_on, failure
 
 SIZE_KEY, BUCKETS_KEY = "browsers.warm_pool_size", "browsers.warm_pool_buckets"
 PLATFORM_KEY = "browsers.default_platform"
+# One org's own size in its override entry, 0 to 64 (config.ts browserWarmPoolSizeFor).
+OWN_SIZE_FIELD = "browserWarmPoolSize"
 BUCKETS = "headless,headless:US,headless:restricted"
 WAIT_S = 240
 _ENV = "grep -E '^PT_BROWSER_' /etc/pt-env | LC_ALL=C sort"
@@ -307,7 +309,7 @@ def browsers_warm_pool(ctx):
 
 @check("browsers.warm_pool_switch", "browsers", kind="correctness", cost="light", serial=True)
 def browsers_warm_pool_switch(ctx):
-    """The warm pool's two switches: the org grant browserWarmPool and browsers.warm_pool_size, each validated and put back."""
+    """The warm pool's switches: the org grant browserWarmPool, browsers.warm_pool_size and the org's own browserWarmPoolSize, each validated and put back."""
     admin = _operator_key(ctx)
     if not admin:
         raise Skip("no operator credential for this target: the warm pool is turned on per org by an override")
@@ -319,6 +321,8 @@ def browsers_warm_pool_switch(ctx):
     r = _override(ctx, admin, org, {"set": {"browserWarmPool": True}})
     old_grant = (r.get("old") or {}).get("browserWarmPool")
     old = None
+    # Whether the check set the org's own size, and what the org had before.
+    own_set = [False, None]
     try:
         old = _config(ctx, admin)
         if (r.get("entry") or {}).get("browserWarmPool") is not True:
@@ -337,10 +341,28 @@ def browsers_warm_pool_switch(ctx):
         _put(ctx, admin, SIZE_KEY, 2)
         if _config(ctx, admin).get(SIZE_KEY) != 2:
             raise Fail(f"{SIZE_KEY} does not read 2 after it was set")
+        # The org's own size (an org that creates in bursts): 0 to 64, above the platform key's 8.
+        for bad_own in (65, 2.5, -1, "26"):
+            code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", {"set": {OWN_SIZE_FIELD: bad_own}},
+                                 retry_503=False, headers=_as(admin))
+            if code != 400:
+                raise Fail(f"{OWN_SIZE_FIELD} = {bad_own!r} was not refused: {code} {str(b)[:160]}")
+        own = _override(ctx, admin, org, {"set": {OWN_SIZE_FIELD: 26}})
+        own_set[:] = [True, (own.get("old") or {}).get(OWN_SIZE_FIELD)]
+        if (own.get("entry") or {}).get(OWN_SIZE_FIELD) != 26:
+            raise Fail(f"the org's override entry does not read {OWN_SIZE_FIELD} 26 after the PATCH: {str(own.get('entry'))[:200]}")
     finally:
         if old is not None:
             _put(ctx, admin, SIZE_KEY, old.get(SIZE_KEY, 0))
         patch = {"set": {"browserWarmPool": old_grant}} if isinstance(old_grant, bool) else {"unset": ["browserWarmPool"]}
+        if own_set[0]:
+            # Whatever the org had before this check, or nothing.
+            if isinstance(own_set[1], int):
+                patch.setdefault("set", {})[OWN_SIZE_FIELD] = own_set[1]
+            else:
+                patch.setdefault("unset", []).append(OWN_SIZE_FIELD)
         back = _override(ctx, admin, org, patch)
+        if own_set[0] and (back.get("entry") or {}).get(OWN_SIZE_FIELD) != (own_set[1] if isinstance(own_set[1], int) else None):
+            raise Fail(f"after the restore the org reads {OWN_SIZE_FIELD}={(back.get('entry') or {}).get(OWN_SIZE_FIELD)!r}, not {own_set[1]!r}")
         if (back.get("entry") or {}).get("browserWarmPool") != (old_grant if isinstance(old_grant, bool) else None):
             raise Fail(f"after the restore the org reads browserWarmPool={(back.get('entry') or {}).get('browserWarmPool')!r}, not {old_grant!r}")

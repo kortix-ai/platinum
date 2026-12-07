@@ -28,7 +28,7 @@ import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
+  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browserWarmPoolSizeFor, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { BROWSER_SANDBOX, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { creditGateBlockReason } from '../billingGate';
@@ -276,10 +276,29 @@ export function retireReason(r: PooledRow, current: Map<string, Map<string, stri
   return null;
 }
 
-/** How many fills each (org, key) needs now: size less what it has, ready or filling. */
-export function fillsNeeded(current: Map<string, Map<string, string | null>>, rows: PooledRow[], size: number, inflight: Map<string, number>): Array<{ orgId: string; key: string; bucket: string; n: number }> {
-  const out: Array<{ orgId: string; key: string; bucket: string; n: number }> = [];
+/** The ready pooled browsers above their org's size, oldest first in each (org, key): a size lowered
+ *  (an org's own browserWarmPoolSize, say from 40 to 4) gives them back now rather than at their TTL. */
+export function excessRows(current: Map<string, Map<string, string | null>>, rows: PooledRow[], sizeOf: (orgId: string) => number): PooledRow[] {
+  const out: PooledRow[] = [];
   for (const [orgId, keys] of current) {
+    const size = sizeOf(orgId);
+    for (const key of keys.values()) {
+      if (!key) continue;
+      const ready = rows.filter((r) => r.orgId === orgId && r.key === key && r.readyAt && !r.failed)
+        .sort((a, b) => a.readyAt!.getTime() - b.readyAt!.getTime() || (a.id < b.id ? -1 : 1));
+      out.push(...ready.slice(0, Math.max(0, ready.length - size)));
+    }
+  }
+  return out;
+}
+
+/** How many fills each (org, key) needs now: the org's size (one for all, or each org's own) less what
+ *  it has, ready or filling. */
+export function fillsNeeded(current: Map<string, Map<string, string | null>>, rows: PooledRow[], size: number | ((orgId: string) => number), inflight: Map<string, number>): Array<{ orgId: string; key: string; bucket: string; n: number }> {
+  const out: Array<{ orgId: string; key: string; bucket: string; n: number }> = [];
+  const sizeOf = typeof size === 'number' ? () => size : size;
+  for (const [orgId, keys] of current) {
+    const size = sizeOf(orgId);
     for (const [bucket, key] of keys) {
       if (!key) continue;
       const have = rows.filter((r) => r.orgId === orgId && r.key === key && !r.failed).length;
@@ -324,11 +343,14 @@ async function serviceDeps(): Promise<KeeperDeps> {
 /** One pass: retire what must go, start the fills each granted org's pools need. The fills run on. */
 export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Promise<{ retired: string[]; started: number }> {
   const d = deps ?? await serviceDeps();
-  const size = poolSize();
   const buckets = poolBuckets();
   const current = new Map<string, Map<string, string | null>>();
+  // Each org's own size (limits.org_overrides[org].browserWarmPoolSize, else browsers.warm_pool_size):
+  // read once a pass. Only orgs with one above 0 are here (browserWarmPoolOrgs).
+  const sizes = new Map<string, number>();
   // An org with Browsers off (flags.browsers_enabled, its override) gets no pool: its pooled ones are retired.
-  for (const orgId of size > 0 ? browserWarmPoolOrgs().filter((o) => browsersEnabled(o, false)) : []) {
+  for (const orgId of browserWarmPoolOrgs().filter((o) => browsersEnabled(o, false))) {
+    sizes.set(orgId, browserWarmPoolSizeFor(orgId));
     const keys = new Map<string, string | null>();
     // A bucket the org may not have now (poolAdmits: credit, region, residential, room) is left out:
     // its pooled browsers are retired and none is filled. One bucket's answer never stops another's.
@@ -345,11 +367,14 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
     if (!why) continue;
     if (await d.retire(r.orgId, r.id, why).catch((e) => { console.warn(`[browsers] warm pool: retiring ${r.id}: ${(e as Error).message}`); return false; })) retired.push(r.id);
   }
+  for (const r of excessRows(current, rows.filter((x) => !retired.includes(x.id)), (o) => sizes.get(o) ?? 0)) {
+    if (await d.retire(r.orgId, r.id, 'its org\'s pool is above its size').catch((e) => { console.warn(`[browsers] warm pool: retiring ${r.id}: ${(e as Error).message}`); return false; })) retired.push(r.id);
+  }
   const kept = rows.filter((r) => !retired.includes(r.id));
   let started = 0;
   const limits = fillLimits();
   let total = [...inflight.values()].reduce((a, b) => a + b, 0);
-  for (const need of fillsNeeded(current, kept, size, inflight)) {
+  for (const need of fillsNeeded(current, kept, (o) => sizes.get(o) ?? 0, inflight)) {
     const b = buckets.find((x) => bucketName(x) === need.bucket)!;
     // Backed off per bucket: a failing one (its residential exits down) does not hold the others up.
     const boKey = `${need.orgId} ${need.bucket}`;

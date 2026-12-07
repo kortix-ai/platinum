@@ -7,9 +7,12 @@ make the check Skip when absent.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import glob
 import http.client
 import json
 import os
+import pathlib
+import shutil
 import socket
 import subprocess
 import time
@@ -20,6 +23,33 @@ import urllib.request
 import core
 
 from core import Fail, Skip
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def tool_dirs() -> list[str]:
+    """Where a runner-side tool lives when it is not on PATH. A transient systemd unit (the lane's giga) gets
+    systemd's default PATH, not a login shell's, so a `curl | bash` Bun in ~/.bun/bin is invisible to it, and
+    infra/scripts/install-host-bun.sh puts a pinned Bun at /opt/bun-<version>/bun (PT_HOST_BUN_BIN)."""
+    dirs = [os.path.join(os.environ["BUN_INSTALL"], "bin")] if os.environ.get("BUN_INSTALL") else []
+    dirs += [os.path.expanduser("~/.bun/bin"), "/root/.bun/bin", "/usr/local/bin"]
+    dirs += sorted(glob.glob("/opt/*/bin"), reverse=True) + sorted(glob.glob("/opt/*/"), reverse=True)
+    return list(dict.fromkeys(os.path.normpath(d) for d in dirs))
+
+
+def find_tool(name: str) -> str | None:
+    """`name` on PATH, else the first executable `name` in tool_dirs(); None when there is none."""
+    return shutil.which(name) or next((p for p in (os.path.join(d, name) for d in tool_dirs())
+                                       if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+def find_in_repo(rel, extra=()) -> pathlib.Path | None:
+    """A checkout file. The lane runs a copy of verify/giga that may sit outside a full checkout, so look beside
+    it, under GIGA_REPO / PT_REPO, in `extra`, and above the working directory; None when none of them has it."""
+    roots = [REPO, *(pathlib.Path(os.environ[k]) for k in ("GIGA_REPO", "PT_REPO") if os.environ.get(k))]
+    roots += [pathlib.Path(r) for r in extra]
+    roots += [pathlib.Path.cwd(), *pathlib.Path.cwd().parents]
+    return next((r / rel for r in roots if (r / rel).exists()), None)
 
 
 def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absolute=False, retry_429=True,

@@ -2,7 +2,7 @@
 // what the keeper retires and fills. The claim itself is warmPool.int.test.ts (a real Postgres).
 import { describe, expect, test } from 'bun:test';
 import {
-  bucketName, bucketOfKey, fillLimits, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
+  bucketName, bucketOfKey, excessRows, fillLimits, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
 } from './warmPool';
 import { __setConfigValueForTest } from '../config';
 
@@ -151,6 +151,33 @@ describe('the keeper', () => {
       { orgId: 'org_a', key: 'headless:US/dddd', bucket: 'headless:US', n: 2 },
     ]);
   });
+  // limits.org_overrides[org].browserWarmPoolSize: an org that creates in bursts holds more than the
+  // platform's size (an org creating 50 at once needs 26 for its median create to be a claim).
+  test('each org fills to its own size', () => {
+    const cur = current({ org_a: { headless: 'headless/aaaa' }, org_b: { headless: 'headless/bbbb' } });
+    const rows = [row({}), row({ id: 'brw_b1', orgId: 'org_b', key: 'headless/bbbb' })];
+    const sizes: Record<string, number> = { org_a: 26, org_b: 2 };
+    expect(fillsNeeded(cur, rows, (o) => sizes[o], new Map([['org_a headless/aaaa', 5]]))).toEqual([
+      { orgId: 'org_a', key: 'headless/aaaa', bucket: 'headless', n: 21 },
+      { orgId: 'org_b', key: 'headless/bbbb', bucket: 'headless', n: 1 },
+    ]);
+  });
+
+  test('a pool above its org\'s size gives back its oldest ready browsers now, not at their TTL', () => {
+    const cur = current({ org_a: { headless: 'headless/aaaa' }, org_b: { headless: 'headless/bbbb' } });
+    const at = (s: number) => new Date(1_000_000 + s * 1000);
+    const rows = [
+      row({ id: 'brw_a3', readyAt: at(3) }), row({ id: 'brw_a1', readyAt: at(1) }), row({ id: 'brw_a2', readyAt: at(2) }),
+      // A fill in flight and a failed one are neither counted nor given back here.
+      row({ id: 'brw_a4', readyAt: null }), row({ id: 'brw_a5', failed: true }),
+      row({ id: 'brw_b1', orgId: 'org_b', key: 'headless/bbbb' }),
+    ];
+    const sizes: Record<string, number> = { org_a: 1, org_b: 4 };
+    expect(excessRows(cur, rows, (o) => sizes[o]).map((r) => r.id)).toEqual(['brw_a1', 'brw_a2']);
+    sizes.org_a = 3;
+    expect(excessRows(cur, rows, (o) => sizes[o])).toEqual([]);
+  });
+
   test('fills at once: 2 per org and 6 in all unless browsers.warm_pool_fills says more', () => {
     __setConfigValueForTest('browsers.warm_pool_fills', undefined);
     try {

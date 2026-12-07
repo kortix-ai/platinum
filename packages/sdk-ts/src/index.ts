@@ -33,6 +33,11 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 
 import { fileNameSegment, portSegment, resourceIdSegment } from './resource-id.js';
 import { pinnableOrigin } from './origin.js';
+import {
+  runnerCreateBody, toRunnerCaches, cacheTagSegment, checkTtlSeconds, checkIdempotencyKey, oidcExchangeBody,
+  type RunnerCreateOptions, type RunnerInfo, type RunnerSize, type RunnerImage,
+  type RunnerFinishResult, type RunnerCache, type OidcExchangeResult, type OidcExchangeOptions,
+} from './runners.js';
 
 /** The hosted control plane: what a client talks to when neither the options
  *  nor PLATINUM_API_URL / PT_API_URL name another one. */
@@ -72,6 +77,9 @@ export interface RequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /** Send no `authorization` header (routes that authenticate by their body,
+   *  such as POST /v1/auth/oidc/exchange). */
+  anonymous?: boolean;
 }
 
 /** Inline declarative image spec — alternative to `template`. Mirror of
@@ -145,6 +153,11 @@ export interface SandboxSpec {
   auto_resume?:        boolean;
   /** Automatic recovery-backup interval in minutes. 0 disables; omitted = 60. */
   backup_interval_min?: number;
+  /** Hard lifetime in seconds (60..86400): the sandbox is DELETED, not
+   *  stopped, this long after the create, and billing ends there. The
+   *  response carries the deadline as `expires_at`; `sandboxes.update(id,
+   *  { ttl_seconds })` moves it. Omitted = no hard lifetime. */
+  ttl_seconds?:        number;
   /** Parent sandbox. Omit for a top-level sandbox; set it and this sandbox is
    *  a child of that one, listable via `sandboxes.children(parentId)`. The
    *  parent must be live and in the same organization. */
@@ -763,6 +776,9 @@ export interface SandboxUpdate {
   name?: string | null;
   /** Whether an inbound request to an exposed port wakes the sandbox while stopped. */
   auto_resume?: boolean;
+  /** A new hard lifetime, counted from now (60..86400 s): `expires_at`
+   *  becomes now + ttl_seconds, which extends or shortens it. */
+  ttl_seconds?: number;
 }
 
 /** An API key confined to one sandbox (`Sandbox.createKey()`). */
@@ -779,6 +795,9 @@ export interface SandboxState {
   /** Display label, or null when none was set (fall back to `id`). */
   name: string | null;
   orgId: string;
+  /** When a sandbox with a hard lifetime (`ttl_seconds`) is deleted; null or absent without one.
+   *  Snake case, as the API sends it (the fields around it are camel case). */
+  expires_at?: string | null;
   templateId: string;
   hostId: string | null;
   state: 'pending' | 'provisioning' | 'starting' | 'running' | 'stopping'
@@ -1809,6 +1828,42 @@ import { SandboxProcesses } from './process.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
+  RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
+  CACHE_TAG_PATTERN, MAX_CACHES_PER_RUNNER, CACHE_SIZE_GB_MAX, RUNNER_FINISH_OUTCOMES,
+  runnerCreateBody, checkTtlSeconds, checkCacheTag,
+} from './runners.js';
+export type {
+  RunnerCreateOptions, RunnerCacheMount, RunnerCacheInfo, RunnerInfo, RunnerSize, RunnerImage,
+  RunnerFinishResult, RunnerFinishCache, RunnerFinishOutcome, RunnerCache, OidcExchangeResult, OidcExchangeOptions,
+} from './runners.js';
+
+/** `runners.create()`'s answer: the runner's id and deadline, the `runner`
+ *  block of the create response, and a sandbox handle to run commands with
+ *  (`runner.sandbox.process.start(...)`, `.exec`, `.sh`, the terminal). */
+export interface Runner {
+  id: string;
+  state: string;
+  /** When the runner is deleted if nothing finishes it first. */
+  expires_at: string | null;
+  runner: RunnerInfo;
+  /** True when the API answered an earlier create with the same
+   *  `idempotencyKey`: no second VM was made. */
+  replayed: boolean;
+  sandbox: Sandbox;
+}
+
+/** How `runners.create()` waits and retries. */
+export interface RunnerCreateWait {
+  waitForRunning?: boolean;
+  waitTimeoutMs?: number;
+  signal?: AbortSignal;
+  /** Sent as `Idempotency-Key` (8-255 characters). A create resent with the
+   *  same key and body (a CI step retried after a lost answer) gets the first
+   *  create's runner back instead of a second VM. */
+  idempotencyKey?: string;
+}
+
+export {
   Volume, Volumes, VolumeListing, VolumeMountSpec, VolumeUploader, SandboxVolume, SandboxVolumes,
   VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES,
 } from './volumes.js';
@@ -1937,7 +1992,10 @@ export class Platinum {
           .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
           .join('&')
       : '';
-    const headers: Record<string, string> = { authorization: `Bearer ${this.token}`, ...(opts?.headers ?? {}) };
+    const headers: Record<string, string> = {
+      ...(opts?.anonymous ? {} : { authorization: `Bearer ${this.token}` }),
+      ...(opts?.headers ?? {}),
+    };
     // fetch accepts Uint8Array at runtime in every modern runtime (Bun/Node/Deno/
     // browsers); the lib.dom.d.ts BodyInit union doesn't include it cleanly across
     // versions, so cast through `any` once at the boundary instead of polluting
@@ -2103,6 +2161,7 @@ export class Platinum {
       spec: SandboxSpec,
       opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal },
     ): Promise<Sandbox> => {
+      if (spec.ttl_seconds !== undefined) checkTtlSeconds(spec.ttl_seconds);
       const body: Record<string, unknown> = { ...spec };
       // `type` is deprecated and ignored by the API; never put it on the wire.
       delete body.type;
@@ -2120,36 +2179,7 @@ export class Platinum {
       // typo'd fourth silently attaching nothing is worse than a 400.
       if (spec.secrets) body.secrets = serializeAttachList(spec.secrets);
       if (spec.volumes) body.volumes = serializeVolumeMounts(spec.volumes);
-      const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
-      const query = wait
-        ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
-        : undefined;
-      // RPC timeout slightly above the server-side wait so the connection
-      // outlives the hold. Inline-image builds can run minutes — caller
-      // controls via waitTimeoutMs.
-      const waitMs = opts?.waitTimeoutMs ?? 60_000;
-      const startedAt = Date.now();
-      const rpcMs = wait ? waitMs + 30_000 : this.timeoutMs;
-      const created = await this.request<{
-        id: string; name?: string | null; state: string; host_id: string;
-        api_url?: string; placed_pool?: string | null;
-        exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
-      }>(
-        'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal },
-      );
-      // The handle talks to the control plane that OWNS the sandbox (its region);
-      // the client object itself keeps talking to the global endpoint.
-      const sbx = new Sandbox(this.forOrigin(created.api_url), created.id, {
-        state: created.state, name: created.name ?? null, hostId: created.host_id,
-        placedPool: created.placed_pool ?? null,
-        exposed: created.exposed,
-      });
-      if (wait && created.state !== 'running') {
-        await sbx._waitUntil('running', startedAt + waitMs, {
-          intervalMs: WAIT_CONTINUE_INTERVAL_MS, signal: opts?.signal, last: created,
-        });
-      }
-      return sbx;
+      return (await this._createSandbox(body, opts)).sandbox;
     },
     get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`),
     /** Fetch an existing sandbox by id and return a hydrated handle (name,
@@ -2207,14 +2237,56 @@ export class Platinum {
     /** PATCH /v1/sandboxes/:id — change mutable fields by id. Fields left out
      *  are unchanged. `auto_resume: false` stops inbound requests from waking
      *  the sandbox while it is stopped; only start()/resume() bring it back. */
-    update: async (id: string, patch: SandboxUpdate): Promise<SandboxState> =>
-      this.request('PATCH', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`, patch),
+    update: async (id: string, patch: SandboxUpdate): Promise<SandboxState> => {
+      if (patch?.ttl_seconds !== undefined) checkTtlSeconds(patch.ttl_seconds);
+      return this.request('PATCH', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`, patch);
+    },
     /** Iterate ALL sandboxes (auto-pagination over list()):
      *    for await (const s of dn.sandboxes.iterate({ state: 'running' })) ...
      */
     iterate: (opts?: { state?: string; pageSize?: number }): AsyncGenerator<SandboxState, void, unknown> =>
       this._iterateSandboxes(opts),
   };
+
+  /** @internal POST /v1/sandboxes with a body already on the wire shape, plus
+   *  the running-wait. Returns the handle and the raw create answer, which
+   *  carries fields the handle does not keep (a runner's `runner` block). */
+  async _createSandbox(
+    body: Record<string, unknown>,
+    opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal; headers?: Record<string, string> },
+  ): Promise<{ sandbox: Sandbox; created: Record<string, unknown> & { id: string; state: string } }> {
+    const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
+    const query = wait
+      ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
+      : undefined;
+    // RPC timeout slightly above the server-side wait so the connection
+    // outlives the hold. Inline-image builds can run minutes — caller
+    // controls via waitTimeoutMs.
+    const waitMs = opts?.waitTimeoutMs ?? 60_000;
+    const startedAt = Date.now();
+    const rpcMs = wait ? waitMs + 30_000 : this.timeoutMs;
+    const created = await this.request<{
+      id: string; name?: string | null; state: string; host_id: string;
+      api_url?: string; placed_pool?: string | null;
+      exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
+      [k: string]: unknown;
+    }>(
+      'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal, headers: opts?.headers },
+    );
+    // The handle talks to the control plane that OWNS the sandbox (its region);
+    // the client object itself keeps talking to the global endpoint.
+    const sbx = new Sandbox(this.forOrigin(created.api_url), created.id, {
+      state: created.state, name: created.name ?? null, hostId: created.host_id,
+      placedPool: created.placed_pool ?? null,
+      exposed: created.exposed,
+    });
+    if (wait && created.state !== 'running') {
+      await sbx._waitUntil('running', startedAt + waitMs, {
+        intervalMs: WAIT_CONTINUE_INTERVAL_MS, signal: opts?.signal, last: created,
+      });
+    }
+    return { sandbox: sbx, created };
+  }
 
   private async *_iterateSandboxes(opts?: { state?: string; pageSize?: number }): AsyncGenerator<SandboxState, void, unknown> {
     const limit = Math.min(opts?.pageSize ?? 100, 200);   // server caps limit at 200
@@ -2230,6 +2302,92 @@ export class Platinum {
   /** Volumes: named, versioned filesystems you mount into sandboxes or reach
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
+
+  /** Runners: sandboxes sized, imaged and placed for CI work by the API
+   *  (`POST /v1/sandboxes { runner }`). Run commands on one with the sandbox
+   *  handle (`runner.sandbox.process.start`, `.exec`, `.sh`), then `finish` it:
+   *  that keeps (success) or drops (failure) its cache writes and deletes it. */
+  readonly runners = {
+    /** POST /v1/sandboxes `{ runner: { size, image?, caches?, ttl_seconds? } }`.
+     *  `waitForRunning` / `waitTimeoutMs` as for `sandboxes.create`. */
+    create: async (opts: RunnerCreateOptions, wait?: RunnerCreateWait): Promise<Runner> => {
+      const body = runnerCreateBody(opts);
+      const headers = wait?.idempotencyKey !== undefined
+        ? { 'idempotency-key': checkIdempotencyKey(wait.idempotencyKey) }
+        : undefined;
+      const { sandbox, created } = await this._createSandbox(body, { ...wait, headers });
+      const info = (created.runner ?? {}) as Partial<RunnerInfo>;
+      const expiresAt = (typeof created.expires_at === 'string' ? created.expires_at : null) ?? info.expires_at ?? null;
+      return {
+        id: created.id,
+        state: created.state,
+        expires_at: expiresAt,
+        runner: {
+          size: (info.size ?? opts.size) as RunnerSize,
+          image: (info.image ?? opts.image ?? 'ubuntu-2404') as RunnerImage,
+          expires_at: info.expires_at ?? expiresAt,
+          caches: Array.isArray(info.caches) ? info.caches : [],
+        },
+        replayed: created.replayed === true,
+        sandbox,
+      };
+    },
+    /** POST /v1/sandboxes/:id/runner/finish — stops the VM's writers, promotes
+     *  its cache forks to the next version on `success: true` (last writer wins)
+     *  or discards them on `false`, then deletes the VM. Read each cache's
+     *  `outcome`: a `success: true` finish still discards a fork that did not
+     *  stop cleanly. When only the delete failed (502 `delete_failed`), this
+     *  returns the answer with `deleted: false` rather than throwing: the
+     *  verdict on the caches is recorded and a second finish would not report
+     *  it again. */
+    finish: async (id: string, opts: { success: boolean }): Promise<RunnerFinishResult> => {
+      if (typeof opts?.success !== 'boolean') throw new TypeError('runners.finish needs { success: boolean }');
+      try {
+        return await this.request<RunnerFinishResult>('POST', `/v1/sandboxes/${resourceIdSegment(id, 'runner id')}/runner/finish`,
+          { success: opts.success }, { timeoutMs: Math.max(this.timeoutMs, 300_000) });
+      } catch (e) {
+        const b = e instanceof PlatinumError ? e.body as Partial<RunnerFinishResult> | null : null;
+        if (e instanceof PlatinumError && e.status === 502 && b?.code === 'delete_failed' && Array.isArray(b.caches)) {
+          return b as RunnerFinishResult;
+        }
+        throw e;
+      }
+    },
+    /** DELETE /v1/sandboxes/:id — deletes the runner without a finish, which discards its cache forks. */
+    delete: async (id: string): Promise<void> => {
+      await this.request('DELETE', `/v1/sandboxes/${resourceIdSegment(id, 'runner id')}`);
+    },
+    /** The organization's named caches. */
+    caches: {
+      /** GET /v1/runners/caches — tag, size, last use and version count of each. */
+      list: async (): Promise<RunnerCache[]> => toRunnerCaches(await this.request('GET', '/v1/runners/caches')),
+      /** DELETE /v1/runners/caches/:tag — the cache and every version of it. */
+      delete: async (tag: string): Promise<void> => {
+        await this.request('DELETE', `/v1/runners/caches/${cacheTagSegment(tag)}`);
+      },
+    },
+  };
+
+  /** Authentication helpers. */
+  readonly auth = {
+    /** POST /v1/auth/oidc/exchange — trade a CI job's OIDC token (GitHub
+     *  Actions, GitLab, Buildkite) for a short-lived API key scoped by the
+     *  organization's matching trust. Sent without this client's key. Use
+     *  `Platinum.fromOidc(jwt)` when there is no key to construct a client with.
+     *  `org_id` picks the organization when the token matches trusts of more
+     *  than one (409 `ambiguous_org` otherwise). */
+    oidcExchange: async (token: string, opts?: OidcExchangeOptions): Promise<OidcExchangeResult> =>
+      this.request('POST', '/v1/auth/oidc/exchange', oidcExchangeBody(token, opts), { anonymous: true }),
+  };
+
+  /** Exchange a CI job's OIDC token for a short-lived key and return a client
+   *  that uses it — for CI jobs that hold no Platinum key at all. */
+  static async fromOidc(token: string, opts: Omit<PlatinumOptions, 'token'> & OidcExchangeOptions = {}): Promise<Platinum> {
+    const { org_id, ...clientOpts } = opts;
+    const anon = new Platinum({ ...clientOpts, token: 'oidc-exchange' });
+    const r = await anon.auth.oidcExchange(token, { org_id });
+    return new Platinum({ ...clientOpts, token: r.api_key });
+  }
 
   /**
    * Snapshots by their id alone. A durable snapshot (an organization setting)

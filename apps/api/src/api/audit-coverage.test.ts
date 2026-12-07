@@ -147,6 +147,7 @@ const EXEMPT: Record<string, string> = {
 const AUDITED_VIA_HELPER: Record<string, string> = {
   'admin.ts:POST:/archive-tarballs/reap': 'reapRoute() audits admin.archive_tarballs_reaped (sync) for dry and live runs',
   'admin.ts:POST:/archived-backups/reap': 'reapRoute() audits admin.archived_backups_reaped (sync) for dry and live runs',
+  'sandboxes.ts:POST:/:id/runner/finish': 'runnerFinish (runners/apiRunner.ts) → audit(sandbox.runner.finish) on every finish that reaches the VM; its delete audits sandbox.delete',
   'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
   'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
