@@ -355,6 +355,44 @@ dbTest('a browser started from a sealed profile: its downloads are served only w
   expect((await json(orgA, 'GET', `/v1/browsers/${c.id}/downloads`)).body.code).toBe('profile_sealed');
 });
 
+dbTest('the downloads refusal follows the browser\'s seal, not its profile\'s row: a mark from a load or a save, and a sealed profile deleted since', async () => {
+  const refused = async (id: string) => {
+    for (const path of [`/v1/browsers/${id}/downloads`, `/v1/browsers/${id}/downloads/Cookies`]) {
+      const r = await json(orgA, 'GET', path);
+      expect([path, r.status, r.body.code]).toEqual([path, 403, 'profile_sealed']);
+    }
+  };
+  // (a) Started from no profile, then marked: as load-profile of a sealed profile, or a save into one, marks it.
+  const plain = await newBrowser({ name: 'files-marked' });
+  disk(plain.sandbox_id).downloads.set('Cookies', PDF);
+  expect((await json(orgA, 'GET', `/v1/browsers/${plain.id}/downloads`)).status).toBe(200);
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${plain.id}`;
+  await refused(plain.id);
+  // (b) Started from a profile sealed since (marked at the seal), then the profile is deleted.
+  const q = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-sealed-deleted' });
+  const c = await newBrowser({ name: 'files-sealed-deleted', profile_id: q.body.id });
+  disk(c.sandbox_id).downloads.set('Cookies', PDF);
+  expect((await json(orgA, 'PATCH', `/v1/browsers/profiles/${q.body.id}`, { exportable: false })).status).toBe(200);
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${q.body.id}`)).status).toBe(200);
+  await refused(c.id);
+  // (c) Its profile sealed in another region (no mark here), then deleted before this browser was asked.
+  const r = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-sealed-elsewhere' });
+  const d = await newBrowser({ name: 'files-sealed-elsewhere', profile_id: r.body.id });
+  disk(d.sandbox_id).downloads.set('Cookies', PDF);
+  await pg`UPDATE browser_profiles SET exportable = false WHERE id = ${r.body.id}`;
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${d.id}`)[0].sealed_at).toBeNull();
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${r.body.id}`)).status).toBe(200);
+  await refused(d.id);
+  // Never read from the guest.
+  for (const b of [plain, c, d]) expect(guestSteps.filter((g) => g.sandboxId === b.sandbox_id && g.argv.some((x) => x.includes('Cookies')))).toEqual([]);
+  // An exportable profile deleted leaves its browsers' downloads served.
+  const e = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-open-deleted' });
+  const f = await newBrowser({ name: 'files-open-deleted', profile_id: e.body.id });
+  disk(f.sandbox_id).downloads.set('x.pdf', PDF);
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${e.body.id}`)).status).toBe(200);
+  expect((await json(orgA, 'GET', `/v1/browsers/${f.id}/downloads`)).status).toBe(200);
+});
+
 dbTest('two uploads at once cannot both pass the browser\'s total', async () => {
   const b = await newBrowser({ name: 'files-upload-race' });
   disk(b.sandbox_id).uploads.set('filler.bin', new Uint8Array(1));

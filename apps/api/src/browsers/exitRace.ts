@@ -43,12 +43,13 @@
 
 import net from 'node:net';
 import tls from 'node:tls';
-import { browserExitRaceEnabled } from '../config';
+import { browserExitRaceEnabled, exitHostingFilterEnabled } from '../config';
 import { creditGateBlockReason } from '../billingGate';
 import { exitRaceCandidates, recordExitRace, residentialBudgetRefusal, residentialProxyPaidFor } from '../residentialGrants';
 import { exitRaceSessionKey } from '../residentialProxy';
 import { exitTargetRefusal, hasTargeting, targetOf, type ResidentialTarget } from '../residentialTargeting';
 import { parseLookup, parseTrace } from './geo';
+import { hostingReason } from './exitQuality';
 
 export { parseTrace };
 
@@ -192,6 +193,8 @@ export type ExitRaceWin = Omit<ExitAnswer, 'ms'> & {
   ms: number;
   /** No exit from the asked country answered in time: this one is from another. */
   wrongCountry: boolean;
+  /** Held back by the exit quality filter and taken because nothing else from the country answered: why. */
+  soft?: string;
 };
 /** A race's end: the winner (or none), how many sessions it tried, what each one did, and the exits
  *  in the asked country passed over for being outside the rest of the target (`accept`). */
@@ -212,6 +215,10 @@ export function raceExits(
      *  strict_target a state or city, the answer placed it outside): why, else null. Such an exit is
      *  passed over like one from another country, inside the same budget, and never kept. */
     accept?: (a: ExitAnswer) => ExitMiss | null;
+    /** A soft refusal (the exit quality filter, exitQuality.ts): why an answer from the asked country is not wanted,
+     *  else null. Such an exit is held back and wins only when nothing else from the country answered by the end
+     *  (`soft` on the win names why): never a refusal of the create. */
+    prefer?: (a: ExitAnswer) => string | null;
   } = {},
 ): Promise<ExitRaceOutcome> {
   const target = opts.target ?? EXIT_RACE_TARGET, budgetMs = opts.budgetMs ?? EXIT_RACE_BUDGET_MS, probe = opts.probe ?? probeExit;
@@ -223,6 +230,7 @@ export function raceExits(
   return new Promise((resolve) => {
     let started = 0, failed = 0, answered = 0, over = false;
     let fallback: ExitRaceWin | null = null;
+    let held: ExitRaceWin | null = null; // the first answer from the country a soft refusal held back
     const seen: string[] = [];
     const missed: ExitMiss[] = [];
     const elapsed = () => Math.round(performance.now() - t0);
@@ -237,7 +245,7 @@ export function raceExits(
     const next = () => {
       if (over || !settledAll()) return;
       if (started < candidates.length) wave(candidates.length - started);
-      else finish(fallback);
+      else finish(held ?? fallback);
     };
     const start = (index: number) => {
       started++;
@@ -249,9 +257,11 @@ export function raceExits(
         const { ms: _ms, ...exit } = a;
         const w = { ...exit, key: c.key, index, ms: elapsed(), wrongCountry: !right };
         const miss = right && opts.accept ? opts.accept(a) : null;
-        seen[index] = `${a.ip} ${a.country ?? '??'}${a.asn != null ? ` AS${a.asn}` : ''}${miss ? ` (${miss.code})` : ''} in ${elapsed()} ms`;
-        if (right && !miss) return finish(w);
+        const soft = right && !miss && opts.prefer ? opts.prefer(a) : null;
+        seen[index] = `${a.ip} ${a.country ?? '??'}${a.asn != null ? ` AS${a.asn}` : ''}${miss ? ` (${miss.code})` : soft ? ' (held back: hosting)' : ''} in ${elapsed()} ms`;
+        if (right && !miss && !soft) return finish(w);
         if (miss) missed.push(miss);
+        else if (soft) { if (!held) held = { ...w, soft }; }
         else if (!fallback) fallback = w;
         next();
       }, (e: Error) => {
@@ -262,7 +272,7 @@ export function raceExits(
       });
     };
     const wave = (n: number) => { const from = started; for (let i = from; i < Math.min(candidates.length, from + n); i++) start(i); };
-    const budget = setTimeout(() => finish(fallback), budgetMs);
+    const budget = setTimeout(() => finish(held ?? fallback), budgetMs);
     const hedge = setTimeout(() => { if (!over && started < candidates.length) wave(candidates.length - started); }, hedgeMs);
     wave(firstWave);
   });
@@ -338,6 +348,8 @@ export function startExitRace(
     race?: typeof raceExits; record?: typeof recordExitRace; now?: () => number;
     /** The winner's zone lookup through its session's URL (EXIT_RACE_ZONE_MS). */
     zone?: (url: string) => Promise<ExitAnswer>;
+    /** The exit quality filter for the org (exitHostingFilterEnabled). */
+    hosting?: (orgId: string) => boolean;
   } = {},
 ): ExitRace | null {
   if (!managed || profileId || !(deps.enabled ?? browserExitRaceEnabled)(orgId)) return null;
@@ -350,9 +362,14 @@ export function startExitRace(
   const t0 = (deps.now ?? Date.now)();
   const race = deps.race ?? exitRaceSeams.race ?? raceExits;
   const none = { win: null, tried: 0, seen: [], ms: 0, missed: [] };
+  // The exit quality filter: each candidate is looked up in full (the lookup a targeted race reads, inside the same
+  // budget and one request each, as the trace is) so its AS number is known, and an exit from a hosting or proxy
+  // network is held back rather than refused (exitQuality.ts).
+  const hosting = (deps.hosting ?? exitHostingFilterEnabled)(orgId);
+  const prefer = hosting ? { prefer: (a: ExitAnswer) => hostingReason(a.asn) } : {};
   const raceOpts = targeted
-    ? { country, target: EXIT_RACE_LOOKUP_TARGET, accept: (a: ExitAnswer) => exitTargetRefusal(target, { city: a.city ?? null, region: a.region ?? null, asn: a.asn ?? null }) }
-    : { country };
+    ? { country, target: EXIT_RACE_LOOKUP_TARGET, accept: (a: ExitAnswer) => exitTargetRefusal(target, { city: a.city ?? null, region: a.region ?? null, asn: a.asn ?? null }), ...prefer }
+    : hosting ? { country, target: EXIT_RACE_LOOKUP_TARGET, ...prefer } : { country };
   const result = (deps.allowed ?? exitRaceSeams.allowed ?? raceAllowed)(orgId)
     .then((ok) => (ok ? race(plan.candidates, raceOpts) : none))
     .then((o) => ({ ...o, provider: plan.provider }), (e) => ({ ...none, seen: [`the race failed: ${String((e as Error)?.message ?? e).slice(0, 80)}`], provider: plan.provider }));
@@ -384,7 +401,7 @@ export function startExitRace(
       const w = won && z?.found ? { ...won, ...z.found } : won;
       const tries = o.seen.map((x, i) => `#${i + 1} ${x}`).filter(Boolean).join('; ');
       console.log(w
-        ? `[exit-race] ${browserId} ${sandboxId}: exit ${w.index + 1} of ${o.tried} tried won in ${w.ms} ms, ${w.ip} ${w.country ?? '??'}${z ? ` (zone: ${z.why})` : ''}`
+        ? `[exit-race] ${browserId} ${sandboxId}: exit ${w.index + 1} of ${o.tried} tried won in ${w.ms} ms, ${w.ip} ${w.country ?? '??'}${z ? ` (zone: ${z.why})` : ''}${w.soft ? ` (kept, nothing else answered: ${w.soft})` : ''}`
           + `${w.wrongCountry ? ` (none from ${cc} answered)` : ''} (${o.provider})${kept ? '' : '; not kept: the sandbox was granted its own session first'} [${tries}]`
         : o.tried
           ? `[exit-race] ${browserId} ${sandboxId}: no exit${cc ? ` in ${cc}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${o.tried} tried) [${tries}]`

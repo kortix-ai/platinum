@@ -47,6 +47,8 @@ Pass `"fingerprint": false` if your client applies a fingerprint of its own. The
 
 Keep the default, `linux`, unless a site refuses it. Some sites refuse or challenge a Linux desktop on the first request. For those sites only, create the browser as `windows`, the most common desktop.
 
+Never use `windows` or `mac` for a site behind DataDome (its block page is answered by `server: DataDome`, with a frame from `captcha-delivery.com`). DataDome's device check, the script it runs before it decides, tells a `windows` or `mac` browser from a real one, and bans it: no CAPTCHA, nothing to solve. On Dev (2026-12-07, Yelp, managed US exits) it banned 18 of 19 `windows` browsers, every one that ran its device check, whether the GPU was reported as Direct3D or as the browser's own and whether the fonts were Windows' or Linux's, and 2 of 2 `mac` browsers. A `linux` browser on the same exits got DataDome's slider instead, 12 of 15 times (two of the other three were banned at the first request, before any script ran: the exit's own standing), and [CAPTCHA solving](browsers-captcha.md) passes that slider.
+
 ```ts
 // POST /v1/browsers with this field in the body (see the curl tab).
 ```

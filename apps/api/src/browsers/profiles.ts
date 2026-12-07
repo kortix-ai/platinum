@@ -59,7 +59,7 @@ import { decryptWithAad, encryptWithAad } from '../secrets';
 import { browserAccountsEnabled } from '../config';
 import { deletePath, execInvm, maxWriteFilePayloadBytes, readFileStream, writeFile } from '../invmAgent';
 import type { AuthCtx } from '../auth';
-import { browserProfiles, browsers } from './schema';
+import { browserProfiles, browsers, sealedProfileTombstones } from './schema';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CHROME_FULL_VERSION, parseMachine, type Machine } from './fingerprint';
 import {
@@ -419,13 +419,20 @@ export async function updateProfile(auth: AuthCtx, id: string, patch: { exportab
 
 /** Gone for good: the encrypted state with it, and every archive version's object and sealed key.
  *  Browsers started from it keep what they loaded. A non-exportable profile is deleted the same
- *  way: its owner may always drop it. */
+ *  way: its owner may always drop it, but not its seal: a sealed profile leaves its id in
+ *  sealed_profile_tombstones, in the delete's own transaction, so a browser started from it before
+ *  its seal reached that browser's row (another region's, marked only when asked:
+ *  sealedSandbox.ts browserSandboxSealed) is still known to hold sealed state. The seal is the
+ *  row's as the delete removed it, so a seal racing the delete is never lost. */
 export async function deleteProfile(auth: AuthCtx, id: string): Promise<{ id: string; deleted: true }> {
   const r = await load(auth, id);
   // The objects first; the row's sealed data keys go with the row, so an object a failed delete
   // leaves behind can no longer be opened by anyone.
   for (const a of r.archives) await eraseObject(a);
-  await dbGlobal.delete(browserProfiles).where(eq(browserProfiles.id, r.id));
+  await dbGlobal.transaction(async (tx) => {
+    const [gone] = await tx.delete(browserProfiles).where(eq(browserProfiles.id, r.id)).returning({ exportable: browserProfiles.exportable });
+    if (gone && !gone.exportable) await tx.insert(sealedProfileTombstones).values({ profileId: r.id, orgId: r.orgId }).onConflictDoNothing();
+  });
   return { id: r.id, deleted: true };
 }
 

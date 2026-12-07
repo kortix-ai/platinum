@@ -6,17 +6,20 @@
 //
 // What stays open is what the browsers service itself sends through the sandbox route (service.ts
 // sbxCall): reads, pause and resume, stop and start, delete, and the private exposure of the
-// browser's own CDP port. Its guest steps (the profile's load and save, the CDP filter, probes) go
+// browser's own CDP port. An expose of any browser's sandbox, sealed or not, is the service's alone
+// (browserExposeRefusal). Its guest steps (the profile's load and save, the CDP filter, probes) go
 // to the guest agent directly (invmAgent.ts), never through these routes.
 //
 // A browser is known as such by its sandbox's metadata.browser_id, which only the service writes
 // (api/sandboxes.ts serviceMetadataOf), so any other sandbox costs nothing here. Its seal is its row's
 // sealed_at, or (marked here the first time it is asked) the profile its sandbox started from
-// (metadata.browser_profile_id) having been sealed since. That profile is read from this region's
-// copy of browser_profiles, so a profile sealed in another region reaches this region's browsers
-// after the replication lag (longer while the subscription stalls); this region's own seals mark at
-// once (profiles.ts markBrowsersOf). A seal is never undone, so a sealed answer is kept for good in
-// this process; an unsealed one is kept only on the narrow expose read, for UNSEALED_TTL_MS.
+// (metadata.browser_profile_id, else the row's profile_id) having been sealed since, or deleted while
+// sealed (sealed_profile_tombstones, profiles.ts deleteProfile). That profile's seal is read through
+// dbGlobal, never this region's copy of browser_profiles: a region may lag the seal, or hold no copy
+// at all, and a profile sealed in another region must mark this region's browsers the first time they
+// are asked. This region's own seals mark at once (profiles.ts markBrowsersOf). A seal is never undone,
+// so a sealed answer is kept for good in this process; an unsealed one is kept only on a read without
+// the sandbox's row (files.ts, the narrow re-expose read), for UNSEALED_TTL_MS.
 //
 // A mark is not retroactive: what the sandbox API did in a browser's sandbox before it was marked
 // (a process started, a file written, an SSH key, an exposure) stays. Every call that reaches the
@@ -25,6 +28,7 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 
 /** The browser's own CDP port (image.ts BROWSER_PORT). */
 const BROWSER_CDP_PORT = 3000;
@@ -109,6 +113,38 @@ export function sealedExposeRefusal(body: { port?: unknown; public?: unknown; pr
   return own ? null : sealedRefusal('exposing a port other than the browser\'s own CDP port, privately');
 }
 
+/** A browser's sandbox refuses every expose but the browsers service's own (browserExposeRefusal). */
+export const BROWSER_EXPOSE_REFUSED = 'browser_sandbox_expose_refused';
+
+/**
+ * POST /:id/expose on a browser's sandbox (metadata.browser_id, which only the browsers service writes):
+ * refused for every key, an admin's included, unless it is the browsers service's own call for that
+ * browser (its in-process request names the browser in service metadata, api/sandboxes.ts
+ * serviceMetadataOf, which no HTTP request can carry). A browser's ports are reached through
+ * /v1/browsers (CDP URLs, live links), which check what an expose would skip: a restricted browser's
+ * CDP port is handed out only once its filter is in and proven, and only while its guest runs the
+ * current filter and policy (service.ts keepRestrictedCurrent); and no other port of its guest is
+ * opened. Null when the expose may go on. A sandbox tagged browser_id before the key was reserved,
+ * with no browser of that id in its org, is no browser's: one indexed read, for a tagged sandbox only.
+ */
+export async function browserExposeRefusal(
+  sbx: { orgId: string; metadata: unknown }, service: { browser_id: string } | null,
+): Promise<{ status: 403; body: { error: string; code: typeof BROWSER_EXPOSE_REFUSED } } | null> {
+  const m = sbx.metadata as Record<string, unknown> | null | undefined;
+  const browserId = m && typeof m === 'object' ? m.browser_id : undefined;
+  if (typeof browserId !== 'string' || service?.browser_id === browserId) return null;
+  const rows = await db.execute(sql`SELECT 1 AS one FROM browsers WHERE id = ${browserId} AND org_id = ${sbx.orgId} LIMIT 1`) as unknown as unknown[];
+  if (!rows.length) return null;
+  return {
+    status: 403,
+    body: {
+      error: `this sandbox runs browser ${browserId}: its ports are not exposed through the sandbox API. `
+        + `Ask for its CDP URL (POST /v1/browsers/${browserId}/cdp-url) or a live link instead`,
+      code: BROWSER_EXPOSE_REFUSED,
+    },
+  };
+}
+
 const sealedSandboxes = new Set<string>();
 /** Browsers' sandboxes this process has seen touched (sandbox_touched_at set): never written again. */
 const touchedSandboxes = new Set<string>();
@@ -137,15 +173,14 @@ export async function browserSandboxSealed(sandboxId: string, metadata?: unknown
   if (metadata !== undefined && !(metadata && typeof metadata === 'object' && typeof (metadata as Record<string, unknown>).browser_id === 'string')) return false;
   if (metadata === undefined && !opts.touch && (unsealedUntil.get(sandboxId) ?? 0) > Date.now()) return false;
   const rows = await db.execute(sql`
-    SELECT b.id, b.sealed_at IS NOT NULL AS marked, COALESCE(p.exportable, true) AS exportable
+    SELECT b.id, b.org_id, b.sealed_at IS NOT NULL AS marked, COALESCE(s.metadata ->> 'browser_profile_id', b.profile_id) AS profile_id
       FROM sandboxes s
       JOIN browsers b ON b.org_id = s.org_id AND (b.id = s.metadata ->> 'browser_id' OR b.sandbox_id = s.id)
-      LEFT JOIN browser_profiles p ON p.id = s.metadata ->> 'browser_profile_id' AND p.org_id = b.org_id
      WHERE s.id = ${sandboxId}
      ORDER BY (b.id = s.metadata ->> 'browser_id') DESC NULLS LAST
-     LIMIT 1`) as unknown as { id: string; marked: boolean; exportable: boolean }[];
+     LIMIT 1`) as unknown as { id: string; org_id: string; marked: boolean; profile_id: string | null }[];
   const r = rows[0];
-  if (r && (r.marked || !r.exportable)) {
+  if (r && (r.marked || (r.profile_id && await profileSealedOrGone(r.org_id, r.profile_id)))) {
     // Its profile was sealed after it started: marked now, for good.
     if (!r.marked) await db.execute(sql`UPDATE browsers SET sealed_at = COALESCE(sealed_at, now()) WHERE id = ${r.id}`);
     keep(sealedSandboxes, sandboxId);
@@ -164,6 +199,31 @@ export async function browserSandboxSealed(sandboxId: string, metadata?: unknown
     unsealedUntil.set(sandboxId, Date.now() + UNSEALED_TTL_MS);
   }
   return false;
+}
+
+/** Whether this profile of the org is sealed, or was sealed when it was deleted (sealed_profile_tombstones):
+ *  one read of the global database, whichever region asks. */
+async function profileSealedOrGone(orgId: string, profileId: string): Promise<boolean> {
+  const [r] = await dbGlobal.execute(sql`
+    SELECT EXISTS (SELECT 1 FROM browser_profiles WHERE id = ${profileId} AND org_id = ${orgId} AND NOT exportable)
+        OR EXISTS (SELECT 1 FROM sealed_profile_tombstones WHERE profile_id = ${profileId} AND org_id = ${orgId}) AS sealed`) as unknown as { sealed: boolean }[];
+  return !!r?.sealed;
+}
+
+/**
+ * Whether a browser holds a sealed profile's state, by its id (ids are unique; an admin key reaches every
+ * org's browsers): its row's mark, or what its sandbox says (browserSandboxSealed: its profile sealed since,
+ * or deleted while sealed). What a browser's downloads ask (files.ts, through service.ts browserSealed);
+ * a save asks the same of the row and the sandbox (profiles.ts browserSealed).
+ */
+export async function browserSealedById(browserId: string): Promise<boolean> {
+  const [b] = await db.execute(sql`
+    SELECT org_id, sealed_at IS NOT NULL AS marked, sandbox_id, profile_id FROM browsers WHERE id = ${browserId} LIMIT 1`) as unknown as
+    { org_id: string; marked: boolean; sandbox_id: string | null; profile_id: string | null }[];
+  if (!b) return false;
+  if (b.marked) return true;
+  if (b.sandbox_id) return browserSandboxSealed(b.sandbox_id);
+  return !!b.profile_id && await profileSealedOrGone(b.org_id, b.profile_id);
 }
 
 /** A warm-pool browser's sandbox (browsers/warmPool.ts), by its row's metadata: no caller's until a

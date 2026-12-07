@@ -442,13 +442,42 @@ describe('a targeted race', () => {
     expect(s).toMatchObject({ kept: true, missed: [{ code: 'proxy_exit_asn_mismatch' }], win: { ip: '198.51.100.2', asn: 7922, city: 'Los Angeles', region: 'California', timezone: 'America/Los_Angeles' } });
   });
 
+  test('the quality filter: a hosting network\'s exit is held back for a consumer line answering later, and taken only when nothing else answered', async () => {
+    const hosting = await proxy(10, 200, 'u:p', lookup({ ip: '154.6.49.203', org: 'AS21743 Atlas Networks Corporation' }));
+    const consumer = await proxy(250, 200, 'u:p', lookup({ ip: '76.89.108.134', org: 'AS20001 Charter Communications Inc' }));
+    const prefer = (a: ExitAnswer) => (a.asn === 21743 ? 'hosting' : null);
+    const o = await raceExits([cand(0, hosting), cand(1, consumer)], { target: jsonTarget, country: 'us', budgetMs: 3000, probe, prefer });
+    expect(o.win).toMatchObject({ index: 1, ip: '76.89.108.134', asn: 20001 });
+    expect(o.win!.soft).toBeUndefined();
+    expect(o.seen[0]).toContain('(held back: hosting)');
+    // Only the hosting exit answers: it wins, marked, once every try is over (never no winner for it).
+    const only = await raceExits([cand(0, hosting)], { target: jsonTarget, country: 'us', budgetMs: 3000, probe, prefer });
+    expect(only.win).toMatchObject({ index: 0, ip: '154.6.49.203', soft: 'hosting', wrongCountry: false });
+    expect(only.missed).toEqual([]);
+    hosting.close(); consumer.close();
+  });
+
+  test('startExitRace with the quality filter: an untargeted race reads the lookup (AS number) instead of the trace and holds hosting exits back', async () => {
+    let raceOpts: Parameters<typeof raceExits>[1];
+    await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: () => true, allowed: async () => true, hosting: () => true,
+      candidates: (_o, _t, keys) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) }),
+      race: async (c, o) => { raceOpts = o; return won(c); }, record: async () => true,
+    })!.settle('sbx_h');
+    expect(raceOpts!.target).toBe(EXIT_RACE_LOOKUP_TARGET);
+    expect(raceOpts!.accept).toBeUndefined();
+    const a = (asn: number): ExitAnswer => ({ ms: 1, ip: '198.51.100.9', country: 'US', asn });
+    expect(raceOpts!.prefer!(a(62816))).toContain('AS62816');
+    expect(raceOpts!.prefer!(a(7922))).toBeNull();
+  });
+
   test('an untargeted race is #4106\'s: the country alone to the candidates, Cloudflare\'s trace, no target check', async () => {
     let asked: unknown;
     let raceOpts: Parameters<typeof raceExits>[1];
     await startExitRace('org_a', BRW, { country: 'US' }, null, {
       enabled: () => true, allowed: async () => true,
       candidates: (_o, t, keys) => { asked = t; return { provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) }; },
-      race: async (c, o) => { raceOpts = o; return won(c); }, record: async () => true,
+      race: async (c, o) => { raceOpts = o; return won(c); }, record: async () => true, hosting: () => false,
     })!.settle('sbx_u');
     expect(asked).toBe('us');
     expect(raceOpts).toEqual({ country: 'us' });

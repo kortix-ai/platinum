@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.11.0
+
+Regional routing (#4266), in `platinum` and `platinum.aio`: a call about a us-east sandbox or browser goes straight to
+`https://us-east.api.platinum.dev` instead of through `https://api.platinum.dev`, which forwards it (on Prod from a
+us-east caller the TypeScript twin measured `get` by id 356 → 20 ms, `delete` by id 299 → 88 ms, a us-east create
+800 → 566 ms, p50). It reads each region's host from `regions.list()` (`api_url`, served from the release that carries
+#4266) and starts from `KNOWN_REGIONAL_HOSTS`. Also in this release: CI runners, the OIDC key exchange, hard lifetimes,
+volume retention and redaction, sandboxes from snapshots, and the two fixes below.
+
 ### Added
 - Regional routing: with the default `api_url` (`https://api.platinum.dev`), a create that names a region with its own
   API host (`us-east`) goes straight to it, and every later call about that sandbox or browser by id goes there too,
