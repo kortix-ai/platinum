@@ -185,11 +185,16 @@
 //    And a new document's named worlds (part 4: a client's utility world, from its
 //    Page.addScriptToEvaluateOnNewDocument worldName) are told to the client as soon as Chromium
 //    names them, not after the main world's three reads: during a page load each read waits behind
-//    the page's own work on its main thread, and Playwright's waitForSelector, which runs in its
-//    utility world, waited for all of them (the throughput benchmark's 10-action Wikipedia loop on
-//    Dev, 2026-12-07, its three waits for the heading: 956 -> 786 ms, same browser, n=10 a side).
-//    The client hears of the main world after its named worlds then; Playwright, Puppeteer and
-//    chromium-bidi key a context by auxData.isDefault and its name, not by that order.
+//    the page's own work on its main thread. Playwright's waitForSelector finds the element in its
+//    utility world (injecting its script there first) and only then adopts it into the main world,
+//    so that work now runs while the main world is still being read, where before it waited for all
+//    of it (the third-party throughput benchmark's own test on Dev, 2026-12-07, fresh browsers, 39
+//    pairs on the same articles: its three waits for the heading 1409 -> 1256 ms, actions/s
+//    3.22 -> 3.43). The client hears of the main world after its named worlds then. Playwright and
+//    Puppeteer key a context by auxData.isDefault and its name, not by that order; chromium-bidi
+//    (a BiDi client over this CDP) gives an isolated realm the default realm's origin, so a sandbox
+//    realm it learns of first gets the origin '' (it logs "isolated realm created before the
+//    default one"); the realm itself is found as before.
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -1230,8 +1235,8 @@ function hide(c, u, first, guarded) {
    *  action speed (part 9) each named world is told as soon as Chromium answers for it, and the main
    *  world once its three more reads are answered; without it, all of them then, the main world first.
    *  Each read is a task on the page's main thread, which during a page load waits behind the page's
-   *  own work: told after them, a client's utility world (Playwright's, where its waitForSelector runs)
-   *  waited for all three. */
+   *  own work: told after them, a client's utility world (Playwright's, where its waitForSelector looks
+   *  for the element before adopting it into the main world) waited for all three. */
   async function readFrame(sessionId, s, f) {
     const g = ++gen;
     s.frames.set(f.id, { parent: f.parentId, origin: f.securityOrigin || '', gen: g });

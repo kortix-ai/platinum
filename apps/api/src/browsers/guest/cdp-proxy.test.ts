@@ -262,11 +262,12 @@ async function newDocumentWithBusyPage(port: number, describeMs: number) {
 
 test("action speed: a new document's named world is told once Chromium names it, while the main world's reads still wait on a busy page", async () => {
   const { c, told } = await newDocumentWithBusyPage(SPEED_PORT, 400);
-  expect(await until(() => told().length > 0, 300)).toBe(true);
-  expect(told()).toEqual([{ id: worlds.get('T util'), origin: 'https://a.example', name: 'util', auxData: { isDefault: false, type: 'isolated', frameId: 'T' } }]);
-  // The main world once its reads are answered, and nothing told twice.
+  // The named world first, the main world once its reads are answered (held 400 ms), and nothing told twice.
   expect(await until(() => told().length > 1, 1500)).toBe(true);
-  expect(told()[1]).toEqual({ id: main.get('T'), origin: 'https://a.example', name: '', auxData: { isDefault: true, type: 'default', frameId: 'T' } });
+  expect(told()).toEqual([
+    { id: worlds.get('T util'), origin: 'https://a.example', name: 'util', auxData: { isDefault: false, type: 'isolated', frameId: 'T' } },
+    { id: main.get('T'), origin: 'https://a.example', name: '', auxData: { isDefault: true, type: 'default', frameId: 'T' } },
+  ]);
   await settle();
   expect(told()).toHaveLength(2);
   c.close();

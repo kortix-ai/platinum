@@ -200,7 +200,8 @@ WORLD = "giga_util"
 def contexts_order(cdp_url):
     """Runtime on through the proxy (which answers it, part 4) with a named world for every new document (a
     client's utility world), then a navigation to BUSY_PAGE: the new document's contexts as the client hears of
-    them, [name, isDefault, ms after the navigation's answer], and whether each runs code there."""
+    them, [name, isDefault, ms after Page.navigate was sent (to one CDP round trip: an event is timed by the
+    answer it came with)], and whether each runs code there."""
     cdp = _Cdp(cdp_url, timeout=60)
     try:
         tid = (cdp.call("Target.createTarget", {"url": "about:blank"}) or {}).get("targetId")
@@ -221,9 +222,16 @@ def contexts_order(cdp_url):
                 cdp.call("Browser.getVersion", timeout=10)
                 now = round((time.monotonic() - t0) * 1000)
                 for e in cdp.events[seen:]:
+                    if e.get("sessionId") != ses:
+                        continue
+                    # A document before BUSY_PAGE's (the tab's about:blank committing late): the proxy clears
+                    # the frame's contexts before each new top-level document, so only those told after count.
+                    if e.get("method") == "Runtime.executionContextsCleared":
+                        told = []
+                        continue
                     p = (e.get("params") or {}).get("context") or {}
                     aux = p.get("auxData") or {}
-                    if e.get("method") == "Runtime.executionContextCreated" and e.get("sessionId") == ses and aux.get("frameId") == nav.get("frameId"):
+                    if e.get("method") == "Runtime.executionContextCreated" and aux.get("frameId") == nav.get("frameId"):
                         told.append([p.get("name"), bool(aux.get("isDefault")), now, p.get("id")])
                 seen = len(cdp.events)
                 time.sleep(0.005)
@@ -253,15 +261,23 @@ def contexts_verdict(on, got):
     return None
 
 
+# A live image's proxy keeps its builder's env and reads the create's setting from the release's live-opts
+# (cdp-proxy.cjs liveOpts, image.ts LIVE_SH): either names it.
+LIVE_OPTS = "/run/pt-browser/live-opts"
+
+
 def _contexts_browser(ctx, want=None):
     code, b, _ = ctx.req("POST", "/v1/browsers", {"name": "giga-action-speed-contexts"}, timeout=240, retry_503=False)
-    if code != 201 or not isinstance(b, dict) or b.get("status") != "running":
+    if code != 201 or not isinstance(b, dict):
         raise Fail(f"browser create -> {code}: {str(b)[:200]}")
     try:
+        if b.get("status") != "running":
+            raise Fail(f"browser create -> {code}, status {b.get('status')!r}: {str(b)[:200]}")
         pids = ctx.exec(b["sandbox_id"], _PROXY_PID, check_rc=False)[0].split()
         if not pids:
             raise Fail("no CDP proxy process in the guest")
-        env = ctx.exec(b["sandbox_id"], f"tr '\\0' '\\n' </proc/{pids[0]}/environ | grep -x '{ENV}'; true", check_rc=False)[0].strip()
+        env = ctx.exec(b["sandbox_id"], f"{{ tr '\\0' '\\n' </proc/{pids[0]}/environ; cat {LIVE_OPTS} 2>/dev/null; }} | grep -x -m1 '{ENV}'; true",
+                       check_rc=False)[0].strip()
         on = env == ENV
         if want is not None and on != want:
             raise Fail(f"the CDP proxy's environment {'lacks' if want else 'has'} {ENV}")
