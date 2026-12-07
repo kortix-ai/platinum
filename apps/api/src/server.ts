@@ -92,7 +92,7 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
-import { cdpMessage, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
+import { cdpMessage, earlyCdpReads, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
@@ -158,7 +158,7 @@ import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -3985,7 +3985,10 @@ const server = Bun.serve(scopeServe({
           // a browser's display stream opens for a live link only.
           const live = await liveUpgrade(reqWithPeer);
           if (live instanceof Response) return live;
-          const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer);
+          // flags.browser_fast_cdp_connect: a CDP URL's revocation and handoff reads start now, beside the route
+          // read, instead of one after another (browsers/liveRelay.ts earlyCdpReads); judged where they were.
+          const early = !live && browserFastCdpConnectEnabled() ? await earlyCdpReads(reqWithPeer) : undefined;
+          const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer, early);
           if (r.kind === 'response') return r.response;
           const no = await tagCdpSocket(r.data, live?.link, live ?? {}); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an

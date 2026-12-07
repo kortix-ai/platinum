@@ -136,7 +136,8 @@ import { createWsBudget, rateLimitedBudgetLog } from '../../../edge/src/wsBudget
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { isCurrent, restrictedRecord } from './restrictedGate';
 import { browserDisplayStreamEnabled, browserFitWindowEnabled } from '../config';
-import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
+import { forwardSandboxProxyMessage, signedPreviewGrant, type SandboxProxyWSData } from '../sandboxProxy';
+import { startRevocationRead, type EarlyRevocation } from '../previewRevocation';
 import { dropHeldBeat, heldActivity, sandboxesEndingOnIdle, touchHeld, writeHeldBeat } from '../compat/browsers/heldActivity';
 import { captureMessage } from '../observability';
 import { BROWSER_PORT, SCREEN_PATH, kindOfTemplate } from './image';
@@ -696,6 +697,21 @@ function closeStreamsOff() {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * flags.browser_fast_cdp_connect (server.ts, before the upgrade's route is read): an upgrade toward a
+ * browser's CDP port carrying a preview token this control plane signed for the Host's sandbox
+ * (sandboxProxy.ts signedPreviewGrant) starts its token's revocation read now (previewRevocation.ts
+ * startRevocationRead, judged where it always is, after the route), and the read of the handoffs its
+ * connection waits for when none younger than FRESH_MS has landed: tagCdpSocket's ensureFresh then finds
+ * it landed, or joins it (one poll at a time). Undefined for any other request, which starts nothing.
+ */
+export async function earlyCdpReads(req: Request): Promise<EarlyRevocation | undefined> {
+  const grant = await signedPreviewGrant(req);
+  if (!grant || grant.port !== BROWSER_PORT) return undefined;
+  if (Date.now() - lastReadAt >= FRESH_MS) void pollOnce();
+  return startRevocationRead(grant.token, grant.sbxId);
+}
 
 /** Before a CDP connection opens: a read of the handoffs younger than FRESH_MS, waited for up to
  *  CONNECT_READ_TIMEOUT_MS. A database that does not answer lets the connection open, and fenced
