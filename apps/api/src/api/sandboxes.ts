@@ -6005,7 +6005,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // legibly rather than bouncing between two control planes.
     if (!servedHere(landingRegion) && c.req.header(PROXY_HEADER) !== '1') {
       const origin = apiOriginForRegion(landingRegion);
-      if (origin) return forwardCreateToRegion(c, origin);
+      if (origin) return forwardCreateToRegion(c, origin, landingRegion);
     }
 
     // Can a host in that region READ this template? A host materializes only

@@ -35,6 +35,10 @@ import { creditGateBlockReason } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
+import { PT_REGION } from '../cpRegion';
+
+/** The keeper's region in its log lines: each region's leader keeps its own region's pools. */
+const REGION_TAG = PT_REGION ? ` (${PT_REGION})` : '';
 
 /** One pool of an org: the browser's kind, its network (no proxy, or the managed proxy in a country),
  *  and its CDP access (restricted: the filter written and proven at the fill, as a cold create does). */
@@ -169,6 +173,9 @@ export type ClaimFields = {
   viewport?: { width: number; height: number };
   /** Only these pooled browsers may be taken (a viewport: those whose screen holds its window). */
   ids?: string[];
+  /** The region the create asked for (browsers.region, null for none), as its create inserts it: the
+   *  fill named its own region (service.ts poolRegion), which is not the caller's ask. */
+  region?: string | null;
 };
 
 /**
@@ -223,6 +230,7 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
       idempotencyKey: f.idempotencyKey, actorKey: f.actorKey, createdBy: f.createdBy,
       createdAt: f.createdAt, readyAt: handOut ? now : null, updatedAt: now, lastError: null,
       ...(f.viewport ? { viewport: f.viewport } : {}),
+      ...(f.region !== undefined ? { region: f.region } : {}),
     }).where(and(sql`${browsers.id} = ${pick}`, eq(browsers.orgId, orgId)))
       .returning({ id: browsers.id, sandboxId: browsers.sandboxId });
     if (!row?.sandboxId) return null;
@@ -421,7 +429,7 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
           const prev = backoff.get(boKey)?.ms ?? 0;
           const ms = Math.min(BACKOFF_MAX_MS, prev ? prev * 2 : BACKOFF_MS);
           backoff.set(boKey, { until: Date.now() + ms, ms });
-          console.warn(`[browsers] warm pool: a fill for ${need.orgId} ${need.bucket} failed (next in ${Math.round(ms / 1000)} s): ${(e as Error).message}`);
+          console.warn(`[browsers] warm pool${REGION_TAG}: a fill for ${need.orgId} ${need.bucket} failed (next in ${Math.round(ms / 1000)} s): ${(e as Error).message}`);
         },
       ).finally(() => {
         const left = (inflight.get(k) ?? 1) - 1;
@@ -450,8 +458,8 @@ export function startBrowserWarmPool(isLeader: () => boolean): void {
     if (!kicked && Date.now() - last < (browserWarmPoolOrgs().length ? TICK_MS : OFF_TICK_MS)) return;
     kicked = false; last = Date.now(); running = true;
     keepWarmPoolsOnce()
-      .then((r) => { if (r.retired.length || r.started) console.log(`[browsers] warm pool: ${r.started} fill(s) started, ${r.retired.length} retired`); })
-      .catch((e) => console.warn(`[browsers] warm pool keeper failed: ${(e as Error).message}`))
+      .then((r) => { if (r.retired.length || r.started) console.log(`[browsers] warm pool${REGION_TAG}: ${r.started} fill(s) started, ${r.retired.length} retired`); })
+      .catch((e) => console.warn(`[browsers] warm pool keeper${REGION_TAG} failed: ${(e as Error).message}`))
       .finally(() => { running = false; });
   };
   setInterval(tick, 500).unref?.();

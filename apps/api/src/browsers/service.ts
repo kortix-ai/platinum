@@ -31,6 +31,8 @@ import { browserUsage, usageWanted } from './usage';
 import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter, resolveRegionToDatacenters } from '../regions';
 import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION } from '../cpRegion';
+import { servedHere } from '../crossRegionProxy';
+import { requestResidency, residencyFor } from '../templateResidency';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
@@ -1004,6 +1006,12 @@ export async function createBrowser(
   // A fill (input.pool) makes one for the pool with the same key.
   const bucket = input.pool ?? (browserWarmPoolEnabled(auth.orgId) ? poolBucketOf(input) : null);
   const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
+  // A fill is this region's (poolRegion: fillPoolBrowser names it), made here and never forwarded: the
+  // in-process sandbox create has no caller's credential to forward. One that would land elsewhere
+  // fails here, naming both regions, not as the other region's 404.
+  if (input.pool && !servedHere(landing)) {
+    throw new BrowserError(503, 'browser_pool_region', `warm pool: a fill would land in ${landing}, which this control plane (${PT_REGION || 'single region'}) does not serve; a fill is made in its own region, never forwarded`);
+  }
   // Only on the template of the org's size: a bigger browser's pool waits for its own template (a cold-booted
   // fill at that size would be no faster to claim than to create).
   const poolKey = bucket && template.name === kindSpec(kind, template.vcpu).template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
@@ -1874,6 +1882,8 @@ async function claimFromPool(
     got = await claimPooled(auth.orgId, key, {
       name: input.name ?? null, metadata: input.metadata ?? null, idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
       idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
+      // The region the caller asked for, as its create would have written it (the fill named its own).
+      region: input.region ?? null,
       // Its run-time limit counts from the claim (limits.ts CLOCK): the claim is this browser's start.
       sandboxMetadata: lifetimeCreateBody(input).metadata ?? {}, createdAt: new Date(t0),
       // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
@@ -1976,20 +1986,73 @@ async function claimFromPool(
  *  admission and quota included, exactly as a create of the org's would. */
 const poolAuth = (orgId: string): AuthCtx => ({ orgId, apiKeyId: null, role: 'org', orgRole: 'owner' });
 
+/**
+ * The region a warm pool's fills land in and its key names (warmPool.ts poolClass): this control
+ * plane's own. A pooled browser's row and sandbox are its region's (db/ownership.ts), and only this
+ * region's creates can claim it. A fill that named no region landed on its template's region, the home
+ * region's (browser templates are built there), so on any other region's control plane its in-process
+ * sandbox create was forwarded there as `POST /` with no credential, which the home region answers 404
+ * "no such route": Prod us-east 2026-12-07, every fill failed and no pooled browser existed there. A
+ * single-region deployment (PT_REGION unset), or a PT_REGION the region map does not know, keeps the
+ * template's, as before.
+ */
+export function poolRegion(templateRegion: string | null): string | null {
+  return ownRegion() ?? landingRegionFor(normalizeToPublicRegion(templateRegion), PT_REGION);
+}
+
+/** This control plane's public region (PT_REGION, a region or one of its datacenters), when the region
+ *  map knows it; else null. */
+function ownRegion(): string | null {
+  return PT_REGION ? normalizeToPublicRegion(landingRegionFor(null, PT_REGION)) : null;
+}
+
 /** Whether the org may have a pooled browser of the bucket now, in the region its fills land in
  *  (warmPool.ts poolAdmits): the keeper's check, the same as a claim's. */
 export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<boolean> {
   const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
-  return poolAdmits(orgId, b, landingRegionFor(normalizeToPublicRegion(t?.region ?? null), PT_REGION));
+  return poolAdmits(orgId, b, poolRegion(t?.region ?? null));
 }
 
 /** The key the org's pool of a bucket has now (warmPool.ts poolClass), or null while the bucket's
- *  current template is not ready (no fill then: a pooled browser is always on the current recipe). */
+ *  current template is not ready, or has no ready copy in this region yet (no fill then: a pooled
+ *  browser is always on the current recipe, restored from this region's own copy). */
 export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string | null> {
   // The org's size's template (a bigger browser's own): none filled until that one is ready.
   const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
   if (t?.state !== 'ready') return null;
-  return poolClass(orgId, b, t.id, landingRegionFor(normalizeToPublicRegion(t.region), PT_REGION));
+  const region = poolRegion(t.region);
+  if (!await templateCopiedHere(t.id, region)) return null;
+  return poolClass(orgId, b, t.id, region);
+}
+
+/** Templates with a ready copy in a region (`<template> <region>` to when that was read): a minute, so a
+ *  bucket added to the region map (placement.regions) is seen without a restart. */
+const copiedHere = new Map<string, number>();
+const COPIED_HERE_TTL_MS = 60_000;
+/** Templates whose missing copy the keeper has already reported, so each is logged once. */
+const copyReported = new Set<string>();
+
+/**
+ * Whether this region has its own ready copy of the template (templateResidency.ts): a fill restores
+ * from it, and a sandbox create without it answers 409 until the copy lands. None yet (a new recipe's
+ * image is copied from the home region for minutes after its build): the keeper asks for the copy, as a
+ * create would, says so once naming the region, and fills nothing until it is there, rather than fail
+ * each fill and back the bucket off past the copy's arrival.
+ */
+async function templateCopiedHere(templateId: string, region: string | null): Promise<boolean> {
+  const key = `${templateId} ${region ?? ''}`;
+  if (Date.now() - (copiedHere.get(key) ?? -Infinity) < COPIED_HERE_TTL_MS) return true;
+  const [tpl] = await db.select({ id: templates.id, manifestS3Key: templates.manifestS3Key, manifestS3Bucket: templates.manifestS3Bucket, region: templates.region })
+    .from(templates).where(eq(templates.id, templateId)).limit(1);
+  if (!tpl) return false;
+  const residency = await residencyFor(tpl, region);
+  if (residency.resident) { copiedHere.set(key, Date.now()); return true; }
+  const asked = requestResidency(tpl, residency);
+  if (!copyReported.has(key)) {
+    copyReported.add(key);
+    console.warn(`[browsers] warm pool (${region}): template ${templateId} has no ready copy in this region (${residency.state}, copy ${asked}); no fills until it lands`);
+  }
+  return false;
 }
 
 /**
@@ -2000,8 +2063,11 @@ export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string |
  */
 export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<string> {
   const auth = poolAuth(orgId);
+  // This control plane's own region (poolRegion), named, so the sandbox create places it here; never
+  // the template's (the home region's), which on another region's control plane was a forward that failed.
+  const region = ownRegion();
   const out = await createBrowser(auth, {
-    headful: b.kind === 'headful', idle_timeout_minutes: 0,
+    headful: b.kind === 'headful', idle_timeout_minutes: 0, ...(region ? { region } : {}),
     ...(b.country ? { proxy: { type: 'managed', country: b.country } as ProxyRequest } : {}),
     // Restricted: the create's own restricted path writes the filter and proves it (restrictCdp).
     ...(b.restricted ? { cdp_access: 'restricted' as const } : {}), pool: b,

@@ -379,7 +379,18 @@ export function servedHere(region: string | null | undefined): boolean {
  *  header the per-sandbox proxy uses, and the target authenticates the caller's
  *  own credential exactly as it would a direct call.
  */
-export async function forwardCreateToRegion(c: Context, origin: string): Promise<Response> {
+export async function forwardCreateToRegion(c: Context, origin: string, region?: string | null): Promise<Response> {
+  // Never an in-process create (compat/core/dispatch.ts: the browsers service and its warm-pool fills,
+  // the vendor layers). It carries no caller's credential and a dispatcher-local URL, so the hop reached
+  // the other region as an unauthenticated `POST /`, which that region answers 404 "no such route":
+  // Prod us-east 2026-12-07, every warm-pool fill. Refused here instead, naming the region; such a
+  // caller makes its create in the region it means, at the API that serves it.
+  if ((c.env as { __auth?: unknown } | undefined)?.__auth) {
+    return c.json({
+      error: `this create lands in region '${region ?? origin}', which this control plane does not serve, and an in-process create cannot be forwarded`,
+      code: 'cross_region_in_process', ...(region ? { region } : {}),
+    }, 409);
+  }
   const url = new URL(c.req.raw.url);
   const headers = new Headers();
   c.req.raw.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) headers.set(k, v); });
