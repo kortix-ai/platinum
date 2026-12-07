@@ -35,7 +35,7 @@ const widget = (sitekey: string, extra = '') => `<form id="f"><div class="cf-tur
   <script>window.onTok = (t) => { window.__tok = t; };${extra}</script>`;
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: (req) => {
+  fetch: async (req) => {
     const u = new URL(req.url);
     const html = (b: string) => new Response(`<!doctype html><title>login</title><body>${b}</body>`, { headers: { 'content-type': 'text/html' } });
     if (u.pathname === '/self-pass') {
@@ -45,6 +45,19 @@ const site = Bun.serve({
       return html(widget('0x4AAAAAAAselfpass0000000', `setTimeout(() => { const i = document.createElement('input'); i.name = 'cf-turnstile-response'; i.value = 'SELF-PASSED-TOKEN-0123456789'; document.getElementById('f').appendChild(i); }, 2000);`));
     }
     if (u.pathname === '/none') return html('<h1>no widget here</h1>');
+    // Whether the agent has asked for a solve of sitekey k: the pages below move only once one is under way.
+    if (u.pathname === '/asked') return new Response(cp.solves.some((x) => x.challenge.sitekey === u.searchParams.get('k')) ? 'yes' : 'no');
+    if (u.pathname === '/reloads' || u.pathname === '/reloads-slow' || u.pathname === '/to-other-host') {
+      // A sign-in page that loads itself again once the agent asked for its widget's (slow) solve, as a site's own reload
+      // or redirect back to its form does: the same widget on the new document. Once (a cookie says it moved).
+      // /reloads-slow: the new document's response is held 2 s, so the solve (1 s) answers while the old document is
+      // still shown and going away. /to-other-host: the same page and widget, from another host (localhost).
+      const k = u.pathname === '/reloads' ? '0x4AAAAAAAreloadSLOW00000' : u.pathname === '/reloads-slow' ? '0x4AAAAAAAreloadFAST00000' : '0x4AAAAAAAotherHOST000000';
+      const moved = /(^|;\s*)moved=1/.test(req.headers.get('cookie') ?? '');
+      if (moved && u.pathname === '/reloads-slow') await Bun.sleep(2000);
+      const to = u.pathname === '/to-other-host' ? `location.href = 'http://localhost:${u.port}/to-other-host'` : 'location.reload()';
+      return html(widget(k, moved || u.hostname === 'localhost' ? '' : `const t = setInterval(async () => { if ((await (await fetch('/asked?k=${k}')).text()) === 'yes') { clearInterval(t); document.cookie = 'moved=1; path=/'; ${to}; } }, 50);`));
+    }
     if (u.pathname === '/moves-on') {
       // A reCAPTCHA-shaped widget whose page goes elsewhere 3.5 s after load: after the agent's
       // wait (1.5 s) and while the (slow, 4 s) solve runs.
@@ -73,6 +86,11 @@ const plane = Bun.serve({
       const body = await req.json() as any;
       cp.solves.push({ ...body, at: Date.now() });
       if (cp.mode === 'down') return Response.json({ id: null, status: 'failed', type: 'turnstile', code: 'solver_unavailable', error: 'the solver is unavailable' });
+      const slow = ({ '0x4AAAAAAAreloadSLOW00000': 3000, '0x4AAAAAAAreloadFAST00000': 1000, '0x4AAAAAAAotherHOST000000': 1500 } as Record<string, number>)[body.challenge.sitekey];
+      if (slow) {
+        await Bun.sleep(slow);
+        return Response.json({ id: `cap_SLOWTS${cp.solves.length}`, status: 'solved', type: 'turnstile', solution: { token: `SLOW-TS-TOKEN-${cp.solves.length}-0123456789` }, price_usd: 0.0012 });
+      }
       if (body.challenge.sitekey === '6LstaleSTALEstaleSTALEstale0000000000000') {
         await Bun.sleep(4000);
         return Response.json({ id: 'cap_SLOW', status: 'solved', type: 'recaptcha_v2', solution: { token: 'SLOW-TOKEN-0123456789' }, price_usd: 0.0008 });
@@ -238,12 +256,49 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
     const c = await launch('auto');
     const r = await visit(c, '/moves-on', `location.pathname === '/none' ? document.querySelector('h1')?.textContent : null`, 15_000);
     expect(r.value).toBe('no widget here');
-    for (const t0 = Date.now(); !cp.events.some((e) => e.code === 'page_navigated') && Date.now() - t0 < 10_000;) await Bun.sleep(200);
+    // The page it went to is on the same host: the solve is kept for the same widget there (CARRY_MS), then dropped.
+    for (const t0 = Date.now(); !cp.events.some((e) => e.code === 'page_navigated') && Date.now() - t0 < 15_000;) await Bun.sleep(200);
     expect(cp.solves.map((x) => x.challenge.type)).toEqual(['recaptcha_v2']);
     expect(cp.events.find((e) => e.event === 'captcha.failed' && e.code === 'page_navigated')).toMatchObject({ type: 'recaptcha_v2', solve_id: 'cap_SLOW' });
     const { sessionId } = await c.send('Target.attachToTarget', { targetId: (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.url.includes('/none')).targetId, flatten: true });
     const leaked = await c.send('Runtime.evaluate', { expression: `document.documentElement.outerHTML.includes('SLOW-TOKEN')`, returnByValue: true }, sessionId);
     expect(leaked.result.value).toBe(false);
+    c.close();
+  }, 60_000);
+
+  // A page of the site's own, loaded again (a reload, a redirect back to the same form) while its widget is solved: the
+  // token is bound to the widget's sitekey and host, not to the document, so the solve goes into the same widget on the
+  // new document. Before, it was dropped (page_navigated) and a second solve was paid for the same widget.
+  const newDoc = `performance.getEntriesByType('navigation')[0]?.type === 'reload' ? (window.__tok || null) : null`;
+  test('the page loads itself again while its widget is solved: the one solve goes into the same widget on the new document; nothing dropped, no second solve', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto', {});
+    const r = await visit(c, '/reloads', newDoc, 25_000);
+    expect(r.value).toBe('SLOW-TS-TOKEN-1-0123456789');
+    await Bun.sleep(2000);
+    expect(cp.solves.filter((x) => x.challenge.sitekey === '0x4AAAAAAAreloadSLOW00000')).toHaveLength(1);
+    expect(cp.events.some((e) => e.code === 'page_navigated')).toBe(false);
+    c.close();
+  }, 60_000);
+
+  test('the solve answers while the page is going away (its reload started, not committed): kept, and put into the same widget once the new document shows it', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto', {});
+    const r = await visit(c, '/reloads-slow', newDoc, 25_000);
+    expect(r.value).toBe('SLOW-TS-TOKEN-1-0123456789');
+    await Bun.sleep(2000);
+    expect(cp.solves.filter((x) => x.challenge.sitekey === '0x4AAAAAAAreloadFAST00000')).toHaveLength(1);
+    expect(cp.events.some((e) => e.code === 'page_navigated')).toBe(false);
+    c.close();
+  }, 60_000);
+
+  test('the same widget on another host is not given the solve (a token is bound to its host): dropped at once, and that host\'s widget solved', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto', {});
+    const r = await visit(c, '/to-other-host', `location.hostname === 'localhost' ? (window.__tok || null) : null`, 25_000);
+    expect(r.value).toBe('SLOW-TS-TOKEN-2-0123456789');
+    expect(cp.solves.map((x) => new URL(x.challenge.url).hostname)).toEqual(['127.0.0.1', 'localhost']);
+    expect(cp.events.find((e) => e.code === 'page_navigated')).toMatchObject({ type: 'turnstile', solve_id: 'cap_SLOWTS1' });
     c.close();
   }, 60_000);
 
