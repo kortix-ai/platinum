@@ -16,6 +16,7 @@ back as it was.
 import base64
 import os
 import time
+import urllib.parse
 
 from core import Fail, Skip, check
 from checks_browsers import _Cdp, _PROXY_PID, browsers_on, failure_metric
@@ -179,6 +180,120 @@ def browsers_action_speed(ctx):
                     raise Skip("managed proxies are refused on this target")
                 seen.append(r)
             ctx.metric("action_speed", seen)
+        finally:
+            if isinstance(old, dict):
+                if isinstance(old.get("browserActionSpeed"), bool):
+                    _patch(ctx, admin, org, {"set": {"browserActionSpeed": old["browserActionSpeed"]}})
+                else:
+                    _patch(ctx, admin, org, {"unset": ["browserActionSpeed"]})
+
+
+# A page whose main thread stays busy for a while after its commit, in 40 ms tasks: what a page still loading
+# does to every CDP read that runs on that thread (cdp-proxy.cjs readFrame).
+BUSY_PAGE = "data:text/html," + urllib.parse.quote(
+    "<!doctype html><title>pt contexts</title><h1 id=h>pt contexts</h1><script>"
+    "const t0 = Date.now(); (function spin() { const e = Date.now() + 40; while (Date.now() < e); "
+    "if (Date.now() - t0 < 1500) setTimeout(spin, 0); })();</script>")
+WORLD = "giga_util"
+
+
+def contexts_order(cdp_url):
+    """Runtime on through the proxy (which answers it, part 4) with a named world for every new document (a
+    client's utility world), then a navigation to BUSY_PAGE: the new document's contexts as the client hears of
+    them, [name, isDefault, ms after the navigation's answer], and whether each runs code there."""
+    cdp = _Cdp(cdp_url, timeout=60)
+    try:
+        tid = (cdp.call("Target.createTarget", {"url": "about:blank"}) or {}).get("targetId")
+        ses = tid and (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
+        if not ses:
+            raise Fail("could not open and attach a tab")
+        try:
+            for method, params in (("Page.enable", {}), ("Page.addScriptToEvaluateOnNewDocument", {"source": "", "worldName": WORLD}),
+                                   ("Runtime.enable", {})):
+                if cdp.call(method, params, session=ses, timeout=30) is None:
+                    raise Fail(f"{method} got no answer")
+            # From before the navigation is sent: the proxy may tell a context before Chromium answers it.
+            t0, seen, told = time.monotonic(), len(cdp.events), []
+            nav = cdp.call("Page.navigate", {"url": BUSY_PAGE}, session=ses, timeout=30) or {}
+            if not nav.get("frameId"):
+                raise Fail(f"Page.navigate -> {nav}")
+            while time.monotonic() - t0 < 10 and len([c for c in told if c[0] in ("", WORLD)]) < 2:
+                cdp.call("Browser.getVersion", timeout=10)
+                now = round((time.monotonic() - t0) * 1000)
+                for e in cdp.events[seen:]:
+                    p = (e.get("params") or {}).get("context") or {}
+                    aux = p.get("auxData") or {}
+                    if e.get("method") == "Runtime.executionContextCreated" and e.get("sessionId") == ses and aux.get("frameId") == nav.get("frameId"):
+                        told.append([p.get("name"), bool(aux.get("isDefault")), now, p.get("id")])
+                seen = len(cdp.events)
+                time.sleep(0.005)
+            runs = {}
+            for name, _, _, cid in told:
+                r = cdp.call("Runtime.evaluate", {"expression": "document.getElementById('h') && document.title", "contextId": cid,
+                                                  "returnByValue": True}, session=ses, timeout=30) or {}
+                runs[name or "main"] = (r.get("result") or {}).get("value")
+            return {"told": [t[:3] for t in told], "runs": runs}
+        finally:
+            cdp.call("Target.closeTarget", {"targetId": tid}, timeout=10)
+    finally:
+        cdp.close()
+
+
+def contexts_verdict(on, got):
+    """What is wrong with the contexts a client heard of (contexts_order) for a proxy with action speed `on`, or None."""
+    told = got["told"]
+    names = [t[0] for t in told]
+    if sorted(names) != sorted(["", WORLD]) or [t[1] for t in told if t[0] == ""] != [True]:
+        return f"want the new document's main world and {WORLD} told once each, got {told}"
+    if any(got["runs"].get(k) != "pt contexts" for k in ("main", WORLD)):
+        return f"a context told does not run code in the new document: {got['runs']}"
+    want = [WORLD, ""] if on else ["", WORLD]
+    if names != want:
+        return f"{'with' if on else 'without'} action speed the client hears of {names}, want {want}"
+    return None
+
+
+def _contexts_browser(ctx, want=None):
+    code, b, _ = ctx.req("POST", "/v1/browsers", {"name": "giga-action-speed-contexts"}, timeout=240, retry_503=False)
+    if code != 201 or not isinstance(b, dict) or b.get("status") != "running":
+        raise Fail(f"browser create -> {code}: {str(b)[:200]}")
+    try:
+        pids = ctx.exec(b["sandbox_id"], _PROXY_PID, check_rc=False)[0].split()
+        if not pids:
+            raise Fail("no CDP proxy process in the guest")
+        env = ctx.exec(b["sandbox_id"], f"tr '\\0' '\\n' </proc/{pids[0]}/environ | grep -x '{ENV}'; true", check_rc=False)[0].strip()
+        on = env == ENV
+        if want is not None and on != want:
+            raise Fail(f"the CDP proxy's environment {'lacks' if want else 'has'} {ENV}")
+        got = contexts_order(b["cdp_url"])
+        bad = contexts_verdict(on, got)
+        if bad:
+            raise Fail(bad)
+        at = {t[0] or "main": t[2] for t in got["told"]}
+        return {"on": on, "told_ms": at, "named_ahead_ms": at.get("main", 0) - at.get(WORLD, 0)}
+    finally:
+        ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
+
+
+@check("browsers.action_speed_contexts", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_action_speed_contexts(ctx):
+    """An org with action speed: a new document's named world (a client's utility world) is told before its main
+    world, which the proxy reads behind the page's busy main thread, and both run code in that document."""
+    with browsers_on(ctx), failure_metric(ctx):
+        admin = _operator_key(ctx)
+        code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+        org = (me or {}).get("orgId") if code == 200 and isinstance(me, dict) else None
+        if not org:
+            raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
+        if not admin:
+            ctx.metric("action_speed_contexts", _contexts_browser(ctx))
+            ctx.note("no operator credential: checked the org's current setting only")
+            return
+        old = None
+        try:
+            old = _patch(ctx, admin, org, {"set": {"browserActionSpeed": True}}).get("old") or {}
+            time.sleep(SETTLE_S)
+            ctx.metric("action_speed_contexts", _contexts_browser(ctx, want=True))
         finally:
             if isinstance(old, dict):
                 if isinstance(old.get("browserActionSpeed"), bool):
