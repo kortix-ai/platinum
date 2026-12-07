@@ -80,6 +80,7 @@ import type { ProfileStep } from './profiles';
 import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
 import { notePlace, usualPlace } from './poolPlace';
+import { wantsFloorFill } from './preferHosts';
 import { claimPooled, kickWarmPool, noteViewport, poolAdmits, poolBucketOf, poolClass, pooledMachines, usualViewport, type PoolBucket } from './warmPool';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
@@ -1637,6 +1638,9 @@ async function initializeSteps(
       guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
+    // A warm-pool fill whose bucket has fewer than its floor off the org's preferred hosts keeps that floor
+    // there (preferHosts.ts): its create ranks the other hosts first, so a create that falls back is warm too.
+    const hostFloor = input.pool ? await wantsFloorFill(auth.orgId, id).catch(() => false) : false;
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
       template: tpl.id,
       envVars: Object.keys(env).length ? env : undefined,
@@ -1660,6 +1664,7 @@ async function initializeSteps(
       ...(race ? { residentialExitRaceUntil: race.until } : {}),
       // A warm-pool fill's sandbox is platform inventory until a create claims it (warmPool.ts).
       ...(input.pool ? { pool: true as const } : {}),
+      ...(hostFloor ? { hostFloor: true as const } : {}),
       // Not billed until the browser is handed out (billingHold.ts): a create that fails costs nothing.
       browserBillingHeld: true,
     });

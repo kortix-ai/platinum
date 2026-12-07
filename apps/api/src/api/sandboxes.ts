@@ -141,6 +141,7 @@ const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
 import type { ServiceMetadata } from '../compat/core/dispatch';
+import { browserPreferHostIds } from '../browsers/preferHosts';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
 import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
@@ -792,9 +793,9 @@ const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
  * browser without one.
  */
 export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): ServiceMetadata | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown } } | undefined)?.__serviceMetadata;
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown; hostFloor?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held } = s;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held, hostFloor } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
   const hasProfile = typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile);
   const race = !hasProfile && typeof until === 'number' && Number.isSafeInteger(until) && until > now && until <= now + EXIT_RACE_UNTIL_MAX_AHEAD_MS;
@@ -808,6 +809,8 @@ export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): Servi
     ...(pool === true && !hasProfile ? { pool: true as const } : {}),
     // A starting browser's sandbox, not billed until the browser is handed out (billingHold.ts).
     ...(held === true ? { browserBillingHeld: true as const } : {}),
+    // A warm-pool fill keeping its bucket's floor off the preferred hosts (browsers/preferHosts.ts).
+    ...(hostFloor === true && pool === true && !hasProfile ? { hostFloor: true as const } : {}),
   };
 }
 
@@ -5088,6 +5091,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
     const billingHeld = serviceMeta?.browserBillingHeld === true;
     if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
+    // A placement hint (browsers/preferHosts.ts), never the sandbox's own metadata.
+    if (serviceMeta?.hostFloor) delete (raw.metadata as Record<string, unknown>).hostFloor;
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
@@ -6400,6 +6405,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // ramOvercommitOf). Decided once per create, so the early reservation, the
     // in-transaction placement and the refusal's diagnosis judge the same line.
     const ramOvercommit = orgRamOvercommit(auth.orgId);
+    // BROWSERS PREFER HOSTS (browsers.prefer_hosts, browsers/preferHosts.ts): a browser create or a
+    // warm-pool fill of an org with preferred hosts ranks them first (a fill keeping its bucket's floor
+    // ranks the other hosts first instead). Only a ranking: the hosts placement may take are the same,
+    // so a full, cordoned, draining or unhealthy preferred host is simply not one. Not over a volume's
+    // own locality, nor for a Worker's cells. Unset (the default): nothing changes.
+    const browserPrefer = serviceMeta && worker === null && !mountNeeds.preferHostIds?.length
+      ? await browserPreferHostIds(auth.orgId, { floor: serviceMeta.hostFloor === true, region: effectiveRegion })
+        .catch((e) => { console.warn(`[browsers] prefer hosts: ${(e as Error).message}; placing without it`); return null; })
+      : null;
     // The unpinned placement request. ONE builder for the early reservation
     // below and the in-transaction schedule(), so the two can never ask for
     // different hosts.
@@ -6413,6 +6427,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       guestKernel: tpl.guestKernel,
       preferSnapshotName, minSecretPolicyV, runtime,
       ...mountNeeds,
+      ...(browserPrefer ? { preferHostIds: browserPrefer } : {}),
       pool: reqPool, poolFallback: reqPoolFallback,
       deferCapacityReconcile: defer,
       burstSpread,
