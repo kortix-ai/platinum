@@ -189,6 +189,7 @@ describe('the guest at the restore (image.ts LIVE_SH)', () => {
     // No TZ in the builder: Chromium follows /etc/localtime, which the restore points at the browser's zone.
     expect(live).toContain('env ${PT_BROWSER_TZ:+"TZ=$PT_BROWSER_TZ"} $e ');
     expect(at('accept_dad')).toBeLessThan(at('node $R/cdp-proxy.js'));
+    expect(at('remount,barrier=0')).toBeLessThan(at('/usr/bin/chromium'));
     expect(at('node $R/cdp-proxy.js')).toBeLessThan(at('sleep 10\n'));
     expect(at('sleep 10\n')).toBeLessThan(at('live-profile.js close 9222'));
     // The builder's network state: cookies and HTTP cache cleared, then the network service killed

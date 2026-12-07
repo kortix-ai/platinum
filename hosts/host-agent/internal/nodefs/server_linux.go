@@ -24,15 +24,18 @@ import (
 )
 
 // MaxWrite is the largest WRITE payload (and READ reply) a session
-// negotiates. It bounds a frame (nodefswire.MaxPayload) and the messages
-// on the session's internal seqpacket pair to go-fuse, whose send buffer
-// must hold one whole. The guest relay sizes its buffers from the same
-// number.
+// negotiates with a relay that does not offer nodefswire.FeatureBigIO. It
+// bounds the messages on the session's internal seqpacket pair to go-fuse,
+// whose send buffer must hold one whole. Such a relay sizes its buffers from
+// the same number.
 const MaxWrite = 128 << 10
 
-// bufSize holds any FUSE message either way: a WRITE request or READ reply
-// (headers plus MaxWrite) with room to spare.
+// bufSize holds any FUSE message either way of a MaxWrite session: a WRITE
+// request or READ reply (headers plus MaxWrite) with room to spare.
 const bufSize = MaxWrite + 64<<10
+
+// bigBufSize holds any FUSE message of a big-I/O session (BigIO payloads).
+const bigBufSize = nodefswire.BigIO + 64<<10
 
 // Options says what one guest channel serves.
 type Options struct {
@@ -139,6 +142,13 @@ type Hub struct {
 	// handles: peer -> *atomic.Int64, the files and directory streams its
 	// sessions hold (Config.MaxHandlesPerPeer)
 	handles sync.Map
+
+	// Directory leases (lease_linux.go): the table of each root, lease
+	// ids, and the keeper that watches the host client's leases.
+	lmu        sync.Mutex
+	leaseTabs  map[string]*leaseTable
+	leaseIDs   atomic.Uint64
+	keeperOnce sync.Once
 }
 
 // peerHandles is the open-handle count of peer's sessions.
@@ -192,6 +202,9 @@ type Session struct {
 	groupKey string
 	opts     Options
 	subdir   string // cleaned Subdir, "" for the whole root
+	// maxIO is the session's max_write and largest READ: MaxWrite, or
+	// nodefswire.BigIO for a relay that offers it. Set before INIT.
+	maxIO int
 
 	id       uint64
 	token    nodefswire.Token
@@ -241,6 +254,45 @@ type Session struct {
 	// nanoseconds (attr_linux.go): fileAttrTimeout if its relay delivers
 	// attribute invalidations in order, else 0. Set at every HELLO.
 	fileAttr atomic.Int64
+	// storeOK: the guest's relay writes a FUSE_NOTIFY_STORE in line
+	// (store_linux.go); stores counts the ones sent. Set at every HELLO.
+	storeOK atomic.Bool
+	stores  atomic.Uint64
+
+	// What the guest may hold of its files' attributes (attr_linux.go
+	// sentAttrs): the record by FUSE node id, the numbering of requests
+	// answering with attributes, whether a READDIRPLUS was answered (its
+	// entries are not recorded, so no open trusts the record after one),
+	// the node id of each OPEN being served (by cancel channel), how many
+	// opens kept the guest's attributes, and how many replies were found
+	// stale after one did.
+	sentMu    sync.Mutex
+	sent      map[uint64]sentAttrs
+	attrSeq   atomic.Uint64
+	plusSeen  atomic.Bool
+	openID    sync.Map
+	attrSkips atomic.Uint64
+	attrStale atomic.Uint64
+
+	// Directory leases (lease_linux.go): whether the relay takes them, the
+	// root's table, this session's leases by id and by FUSE node id, the
+	// directories its MKDIRs made (by cancel channel, for the grant), and
+	// counts.
+	leaseOK         atomic.Bool
+	namesOK         atomic.Bool // grants may list names (FeatureLeaseNames)
+	behindOK        atomic.Bool // FLUSHes may be answered by the relay (FeatureFlushBehind)
+	lt              atomic.Pointer[leaseTable]
+	leaseMu         sync.Mutex
+	leases          map[uint64]*dirLease
+	leaseByNode     map[uint64]*dirLease
+	mkdirs          sync.Map
+	misses          sync.Map // LOOKUPs that found nothing, by cancel channel: the directory (grantDir)
+	leaseGrants     atomic.Uint64
+	leaseRevokes    atomic.Uint64
+	leaseTimeouts   atomic.Uint64
+	leaseListed     atomic.Uint64
+	behindPublishes atomic.Uint64
+	noGrant         atomic.Int64 // no lease before then (unix ns): an answered close failed (behindFailed)
 
 	torn     sync.Once
 	done     chan struct{}
@@ -333,7 +385,7 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 		return s, nil
 	}
 
-	s, err := h.newSession(att, peer)
+	s, err := h.newSession(att, peer, hello.Features&nodefswire.FeatureBigIO != 0)
 	if err != nil {
 		reject(conn, nodefswire.RejectUnauthorized, err.Error())
 		return nil, err
@@ -376,7 +428,8 @@ func reject(conn net.Conn, code nodefswire.RejectCode, msg string) {
 	conn.Close()
 }
 
-func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
+// newSession opens a session; bigIO: the relay offers nodefswire.FeatureBigIO.
+func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, error) {
 	opts := att.Options
 	if opts.Root == "" || !filepath.IsAbs(opts.Root) {
 		return nil, fmt.Errorf("nodefs: root %q must be an absolute path", opts.Root)
@@ -425,8 +478,8 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		unix.Close(rootFd)
 		return nil, fmt.Errorf("nodefs: socketpair: %w", err)
 	}
-	growSocketBuffers(pair[0])
-	growSocketBuffers(pair[1])
+	bigOK := growSocketBuffers(pair[0])
+	bigOK = growSocketBuffers(pair[1]) && bigOK
 
 	s := &Session{
 		hub:      h,
@@ -443,9 +496,18 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		done:     make(chan struct{}),
 		served:   make(chan struct{}),
 		teardown: make(chan struct{}),
+
+		leases:      map[uint64]*dirLease{},
+		leaseByNode: map[uint64]*dirLease{},
 	}
 	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
+	// The transfer size is fixed for the session's life (INIT is answered
+	// once, and a resume keeps it), before the channel's goroutines start.
+	s.maxIO = MaxWrite
+	if bigIO && bigOK {
+		s.maxIO = nodefswire.BigIO
+	}
 	s.ch.init(s, pair[0], pair[1])
 	rand.Read(s.token[:])
 
@@ -549,7 +611,126 @@ func (r *rawFS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.At
 		r.s.byPath.Store(cancel, struct{}{})
 		defer r.s.byPath.Delete(cancel)
 	}
-	return r.RawFileSystem.GetAttr(cancel, in, out)
+	start := r.s.attrStart()
+	st := r.RawFileSystem.GetAttr(cancel, in, out)
+	if st == fuse.OK && r.s.noteAttrs(in.NodeId, &out.Attr, start) {
+		r.s.staleAttrs(in.NodeId)
+	}
+	return st
+}
+
+// The requests below answer with a file's attributes: each is numbered
+// before it reads them, and its reply is recorded before it is sent
+// (attr_linux.go sentAttrs).
+
+func (r *rawFS) entry(start uint64, st fuse.Status, out *fuse.EntryOut) fuse.Status {
+	if st == fuse.OK && r.s.noteAttrs(out.NodeId, &out.Attr, start) {
+		r.s.staleAttrs(out.NodeId)
+	}
+	return st
+}
+
+func (r *rawFS) Lookup(cancel <-chan struct{}, h *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	st := r.entry(start, r.RawFileSystem.Lookup(cancel, h, name, out), out)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		// The grant goes out ahead of this reply (lease_linux.go).
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+func (r *rawFS) Unlink(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	st := r.RawFileSystem.Unlink(cancel, h, name)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+func (r *rawFS) Rmdir(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	st := r.RawFileSystem.Rmdir(cancel, h, name)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+// Flush holds a FLUSH the relay answered itself back by
+// testBehindDelay (tests).
+func (r *rawFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
+	if in.Unused == nodefswire.FlushBehindMark {
+		if d := testBehindDelay.Load(); d > 0 {
+			time.Sleep(time.Duration(d))
+		}
+	}
+	return r.RawFileSystem.Flush(cancel, in)
+}
+
+func (r *rawFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
+	start := r.s.attrStart()
+	return r.entry(start, r.RawFileSystem.Create(cancel, in, name, out), &out.EntryOut)
+}
+
+func (r *rawFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	return r.entry(start, r.RawFileSystem.Mknod(cancel, in, name, out), out)
+}
+
+func (r *rawFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	st := r.entry(start, r.RawFileSystem.Mkdir(cancel, in, name, out), out)
+	if g, ok := r.s.mkdirs.LoadAndDelete(cancel); ok && st == fuse.OK {
+		// The grant goes out ahead of this reply (lease_linux.go).
+		r.s.grant(in.Unique, out.NodeId, g.(mkdirGrant))
+	}
+	return st
+}
+
+func (r *rawFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	return r.entry(start, r.RawFileSystem.Link(cancel, in, name, out), out)
+}
+
+func (r *rawFS) Symlink(cancel <-chan struct{}, h *fuse.InHeader, target, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	return r.entry(start, r.RawFileSystem.Symlink(cancel, h, target, name, out), out)
+}
+
+func (r *rawFS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	start := r.s.attrStart()
+	st := r.RawFileSystem.SetAttr(cancel, in, out)
+	if st == fuse.OK && r.s.noteAttrs(in.NodeId, &out.Attr, start) {
+		r.s.staleAttrs(in.NodeId)
+	}
+	return st
+}
+
+func (r *rawFS) Statx(cancel <-chan struct{}, in *fuse.StatxIn, out *fuse.StatxOut) fuse.Status {
+	start := r.s.attrStart()
+	st := r.RawFileSystem.Statx(cancel, in, out)
+	if r.s.unknownAttrs(in.NodeId, start) {
+		r.s.staleAttrs(in.NodeId)
+	}
+	return st
+}
+
+func (r *rawFS) ReadDirPlus(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	r.s.plusSeen.Store(true) // not offered (mountOptions); its entries are not recorded
+	return r.RawFileSystem.ReadDirPlus(cancel, in, out)
+}
+
+func (r *rawFS) Forget(nodeid, nlookup uint64) {
+	r.s.forgetAttrs(nodeid)
+	r.s.leaseForget(nodeid)
+	r.RawFileSystem.Forget(nodeid, nlookup)
+}
+
+// Open makes the open's node id known to the node (openNodeID).
+func (r *rawFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	r.s.openID.Store(cancel, in.NodeId)
+	defer r.s.openID.Delete(cancel)
+	return r.RawFileSystem.Open(cancel, in, out)
 }
 
 // OpenDir sets the reply's open flags to exactly what the node chose: the
@@ -587,7 +768,7 @@ func (s *Session) getattrByPath(ctx context.Context) bool {
 
 func (s *Session) mountOptions() *fuse.MountOptions {
 	return &fuse.MountOptions{
-		MaxWrite:      MaxWrite,
+		MaxWrite:      s.maxIO,
 		MaxBackground: 64,
 		Name:          "nodefs",
 		FsName:        "nodefs",
@@ -632,8 +813,16 @@ func (s *Session) mountOptions() *fuse.MountOptions {
 		// which a socket does not have. Writeback caching would let a
 		// guest pick O_APPEND offsets from its own cached size.
 		DisabledCapabilities: fuse.CAP_PASSTHROUGH | fuse.CAP_WRITEBACK_CACHE | fuse.CAP_AUTO_INVAL_DATA | fuse.CAP_EXPLICIT_INVAL_DATA,
-		Logger:               s.opts.Logger,
-		Debug:                s.opts.Debug,
+		// ASYNC_DIO: an asynchronous direct I/O (io_submit, io_uring)
+		// goes out as a background request and returns, so a guest
+		// with 16 reads queued has 16 in flight here, not one. Without
+		// it the guest kernel waits for each reply before io_submit
+		// returns, and any queue depth runs as depth 1. The kernel still
+		// sends a write that extends the file synchronously, and each
+		// request is a pread/pwrite on the host fd, as before.
+		ExtraCapabilities: fuse.CAP_ASYNC_DIO,
+		Logger:            s.opts.Logger,
+		Debug:             s.opts.Debug,
 	}
 }
 
@@ -663,6 +852,7 @@ func (s *Session) tearDown() {
 	s.torn.Do(func() {
 		s.hub.leave(s)
 		close(s.teardown)
+		s.endLeases()
 		s.filesMu.Lock()
 		files, dirs := s.files, s.dirs
 		s.files, s.dirs = nil, nil
@@ -915,8 +1105,10 @@ func cleanSubdir(sub string) (string, error) {
 
 // growSocketBuffers makes room for many messages in flight. A unix
 // seqpacket message must also fit the send buffer whole. Root may exceed
-// wmem_max with the FORCE variants; failure only costs throughput.
-func growSocketBuffers(fd int) {
+// wmem_max with the FORCE variants; failure only costs throughput. It says
+// whether the send buffer holds a few big-I/O messages (bigBufSize): only
+// then may the session negotiate nodefswire.BigIO.
+func growSocketBuffers(fd int) bool {
 	const want = 4 << 20
 	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, want) != nil {
 		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, want)
@@ -924,4 +1116,7 @@ func growSocketBuffers(fd int) {
 	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, want) != nil {
 		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, want)
 	}
+	// Linux reports twice what was set (the bookkeeping overhead).
+	got, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
+	return err == nil && got >= 4*bigBufSize
 }

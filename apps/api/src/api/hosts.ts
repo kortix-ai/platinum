@@ -7,6 +7,7 @@ import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { db } from '../db/client';
+import { pipelinedTransaction } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
@@ -74,8 +75,8 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
-import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, mountLandedStatements, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
@@ -691,6 +692,21 @@ const HeartbeatBody = z.object({
     skipped: z.array(z.string().max(256)).max(64).nullish(),
     error: z.string().max(512).nullish(),
     counters: z.record(z.string(), z.number()).nullish(),
+  }).passthrough().nullable().optional().catch(undefined),
+  // The per-sandbox flood guard (host-agent floodguard.go floodStatus): on or
+  // off, the configured mode, and whether drop mode really drops: only for
+  // sources the bridge's anti-spoof pins to one TAP (pinned); every other
+  // running sandbox is log-only (logOnly), and reason says why drop is not
+  // armed. Observability only, as tolerant as guestInput above.
+  floodGuard: z.object({
+    on: z.boolean().nullish(),
+    mode: z.string().max(16).nullish(),
+    pinned: z.number().nullish(),
+    logOnly: z.number().nullish(),
+    reason: z.string().max(512).nullish(),
+    overPackets: z.number().nullish(),
+    droppedPackets: z.number().nullish(),
+    removePending: z.boolean().nullish(),
   }).passthrough().nullable().optional().catch(undefined),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.
@@ -2056,7 +2072,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2119,6 +2135,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         else {
           md.guestInput = body.guestInput;
           md.guestInputAt = new Date().toISOString();
+        }
+      }
+      if (body.floodGuard !== undefined) {
+        if (body.floodGuard === null) { delete md.floodGuard; delete md.floodGuardAt; }
+        else {
+          md.floodGuard = body.floodGuard;
+          md.floodGuardAt = new Date().toISOString();
         }
       }
       if (body.volUnflushed !== undefined) {
@@ -3919,11 +3942,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         };
       }
     }
+    // One instant for the finalize, so a statement behind it can tell that
+    // this completion's finalize, not another's, wrote the row (landed below).
+    const finishedAt = new Date();
     const finalize = (h: Pick<typeof db, 'update'>) => h.update(hostCommands).set({
       status: body.status,
       result: body.result,
       errorMessage: body.errorMessage,
-      finishedAt: new Date(),
+      finishedAt,
       attempts: attemptsAfter,
     }).where(and(
       eq(hostCommands.id, body.commandId),
@@ -3935,7 +3961,25 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // one statement, which needs no transaction around it, and a transaction
     // costs two more round trips (BEGIN, COMMIT) before the waiter hears.
     const finalizeOnly = !!origCmd?.op.startsWith('volume.') && !body.sandboxStateUpdate && !lateStop;
-    if (finalizeOnly) {
+    // A done attach's mount writes (vol/hostApi.ts mountLandedStatements) go
+    // out with the finalize and its COMMIT, one round trip instead of three
+    // before the attach waiting on this command hears: the command reads
+    // done and its mount mounted in the same commit. Each write runs only
+    // if this finalize wrote the row (its finished_at is this completion's).
+    // Lock order is the finalize's command row, then the mount row; nothing
+    // takes them the other way round (nothing that holds a mount row writes
+    // an attach's command row).
+    const landedIf = sql`EXISTS (SELECT 1 FROM ${hostCommands} WHERE ${and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId), eq(hostCommands.finishedAt, finishedAt))})`;
+    const landed = finalizeOnly ? mountLandedStatements(db, origCmd, body, landedIf) : null;
+    let landedAnswers: any[] | null = null;
+    if (landed) {
+      const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
+        const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
+        return tx.send([finalize(tx), ...again.queries], { commit: true });
+      });
+      if (finalized.length) { finalizedRow = finalized[0]; landedAnswers = answers; }
+      else duplicateRace = true;
+    } else if (finalizeOnly) {
       const finalized = await finalize(db);
       if (finalized.length) finalizedRow = finalized[0];
       else duplicateRace = true;
@@ -4565,8 +4609,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // command re-reads it, or the caller is answered a pending mount. A
     // conversion's completion flips the volume's format the same way: an
     // admin convert that waited on it read vol_format 1 before the flip.
-    const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert' || origCmd?.op === 'volume.gateway.redact';
-    if (volFirst) await onVolCommandComplete(origCmd, body, null);
+    const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert' || origCmd?.op === 'volume.gateway.redact' || !!landedAnswers;
+    if (landed && landedAnswers) {
+      await landed.after(landedAnswers);
+      // The mount row this commit wrote goes to the attach with the command row.
+      const mount = landed.mount(landedAnswers);
+      if (mount && finalizedRow) handLandedMount(finalizedRow, mount);
+    } else if (volFirst) await onVolCommandComplete(origCmd, body, null);
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.

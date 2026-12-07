@@ -82,6 +82,11 @@ export function boundedPages(orgId: string, browserId: string, read: () => Promi
   return p;
 }
 
+/** An instant release's `deleting` (its sandbox still going) is, to every vendor, a session that ended. */
+export function ended(b: NativeBrowser): NativeBrowser {
+  return (b?.status as string) === 'deleting' ? { ...b, status: 'deleted' } : b;
+}
+
 export function nativeBackend(opts: { auth: AuthCtx; token: string; dispatch: Dispatch; from: Request }): BrowserBackend {
   const { auth, token, dispatch, from } = opts;
 
@@ -126,14 +131,14 @@ export function nativeBackend(opts: { auth: AuthCtx; token: string; dispatch: Di
     },
 
     async get(id) {
-      return (await call<NativeBrowser>('GET', `/${seg(id)}`)).body;
+      return ended((await call<NativeBrowser>('GET', `/${seg(id)}`)).body);
     },
 
     async list(q: ListQuery) {
       const qs = new URLSearchParams({ limit: String(q.limit), offset: String(q.offset) });
       for (const [k, v] of Object.entries(q.metadata ?? {})) qs.append(`metadata[${k}]`, v);
       const r = (await call<{ rows: NativeBrowser[]; total: number; has_more: boolean; regions?: { asked?: string[] } }>('GET', `?${qs}`)).body;
-      return { rows: r.rows ?? [], total: r.total ?? 0, has_more: !!r.has_more, fanout: (r.regions?.asked?.length ?? 0) > 0 };
+      return { rows: (r.rows ?? []).map(ended), total: r.total ?? 0, has_more: !!r.has_more, fanout: (r.regions?.asked?.length ?? 0) > 0 };
     },
 
     async delete(id) {

@@ -23,6 +23,7 @@ on a fleet of 3+ hosts they cover 3+ hosts with no change.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import json
 import time
 import uuid
 
@@ -553,4 +554,269 @@ def xattrs_listing_and_cross_host_rm(ctx):
         ctx.metric("shared_cross_host_rm_files_per_s", round(400 / max(secs, 0.001)))
         if _num(ctx, w, XGONE.format(m=MNT), timeout_ms=30000) < 0:
             raise Fail(f"the tree {hr} removed is still there on {hw} after 10 s")
+    _run(ctx, body)
+
+
+DIRECT = """import mmap,os,random,threading,time,hashlib,json
+p='{m}/direct.bin'; size=8<<20
+src=bytes(random.getrandbits(8) for _ in range(4096))*(size//4096)
+src=bytearray(src)
+for i in range(0,size,4096): src[i:i+8]=i.to_bytes(8,'little')
+src=bytes(src)
+buf=mmap.mmap(-1,1<<20)
+fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_DIRECT,0o644)
+for off in range(0,size,1<<20):
+  buf.seek(0);buf.write(src[off:off+(1<<20)]);os.pwrite(fd,buf,off)
+os.fsync(fd);os.close(fd)
+fd=os.open(p,os.O_RDONLY|os.O_DIRECT)
+big=mmap.mmap(-1,size);n=os.preadv(fd,[big],0)
+whole=n==size and hashlib.sha256(big).digest()==hashlib.sha256(src).digest()
+bad=[];done=[0];lock=threading.Lock()
+def rd(k):
+  b=mmap.mmap(-1,4096);r=random.Random(k)
+  for _ in range(250):
+    off=r.randrange(size//4096)*4096
+    if os.preadv(fd,[b],off)!=4096 or b[:]!=src[off:off+4096]:
+      with lock: bad.append(off)
+    with lock: done[0]+=1
+t=time.time();ts=[threading.Thread(target=rd,args=(k,)) for k in range(16)]
+[x.start() for x in ts];[x.join() for x in ts]
+el=time.time()-t;os.close(fd)
+print(json.dumps({{'whole':whole,'bad':len(bad),'n':done[0],'iops':round(done[0]/el)}}))"""
+
+
+@check("volume.shared.direct_io_parallel_reads_back", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def direct_io_parallel_reads_back(ctx):
+    """Direct I/O on a shared volume in a sandbox: 8 MiB written with O_DIRECT in 1 MiB writes and
+    fsynced reads back whole with one 8 MiB O_DIRECT read, and 16 threads of 4 KiB O_DIRECT reads
+    at random offsets (4000 in all) each get the bytes written there. The guest mount negotiates
+    asynchronous direct I/O and, with a current relay, 1 MiB transfers (nodefs FeatureBigIO): this
+    is what a database or fio sees. Metric: shared_direct_4k_16t_iops."""
+    import json
+
+    def body(vols):
+        hosts = _need_hosts(ctx, 1)[:1]
+        v = _volume(ctx, vols, "dio")
+        sid = _place(ctx, hosts, 1, shape=(2, 2048, 10))[hosts[0]][0]
+        _attach(ctx, sid, v)
+        out, _, _ = ctx.exec(sid, _py(DIRECT.format(m=MNT)), timeout_ms=300000)
+        try:
+            r = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"{sid}: direct I/O script printed {out[-300:]!r}")
+        if not r.get("whole") or r.get("bad") or r.get("n") != 4000:
+            raise Fail(f"direct I/O on a shared volume read back wrong bytes: {r}")
+        ctx.metric("shared_direct_4k_16t_iops", float(r["iops"]))
+
+
+FSYNC_WRITE = """import hashlib, os, random, statistics, time
+p = "{m}/fsync/db.dat"
+os.makedirs(os.path.dirname(p), exist_ok=True)
+fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+rng = random.Random({seed})
+buf = bytearray()
+lat = []
+def put(off, b):
+    global buf
+    if off + len(b) > len(buf):
+        buf += bytes(off + len(b) - len(buf))
+    buf[off:off + len(b)] = b
+    t = time.perf_counter()
+    os.pwrite(fd, b, off)
+    os.fsync(fd)
+    lat.append((time.perf_counter() - t) * 1000)
+for i in range({appends}):                      # a log: each record appended, then fsync
+    put(i * 4096, rng.randbytes(4096))
+for i in range({pages}):                        # a database: pages rewritten in place, then fsync
+    put(rng.randrange(len(buf) // 4096) * 4096, rng.randbytes(4096))
+os.close(fd)
+print(round(statistics.median(lat), 3), len(buf), hashlib.sha256(bytes(buf)).hexdigest())"""
+
+FSYNC_READ = """import hashlib, sys, time
+p, size, want = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+t, got = time.time(), ""
+while time.time() - t < 10:
+    try:
+        b = open(p, "rb").read()
+        got = hashlib.sha256(b).hexdigest()
+        if len(b) == size and got == want:
+            print("ok"); sys.exit(0)
+    except OSError:
+        pass
+    time.sleep(0.05)
+print("bad", got)"""
+
+
+@check("volume.shared.small_fsyncs_read_back", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def small_fsyncs_read_back(ctx):
+    """A writer on one host appends 4 KiB records with an fsync after each, then rewrites 4 KiB
+    pages in place with an fsync after each (an fsync sends only the written ranges of a chunk,
+    rebuilt and hash-checked by metad: wire2/delta.go). A sandbox on another host must read the
+    exact bytes (sha256 over the whole file). Metric: shared_fsync_4k_p50_ms (the writer's
+    write + fsync, median)."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)[:2]
+        v = _volume(ctx, vols, "fsync")
+        got = _place(ctx, hosts, 1)
+        w, r = got[hosts[0]][0], got[hosts[1]][0]
+        _pmap(lambda s: _attach(ctx, s, v), [w, r])
+        out, _, _ = ctx.exec(w, _py(FSYNC_WRITE.format(m=MNT, seed=time.time_ns() % 1000003, appends=600, pages=200)),
+                             timeout_ms=300000)
+        try:
+            p50, size, sha = out.strip().split()[-3:]
+            p50, size = float(p50), int(size)
+        except ValueError:
+            raise Fail(f"writer on {hosts[0]}: {out[:200]!r}")
+        ctx.metric("shared_fsync_4k_p50_ms", p50)
+        ctx.exec(r, f"cat > /tmp/fsread.py <<'PYEOF'\n{FSYNC_READ}\nPYEOF")
+        res, _, _ = ctx.exec(r, f"python3 /tmp/fsread.py {MNT}/fsync/db.dat {size} {sha}", timeout_ms=60000)
+        if res.strip() != "ok":
+            raise Fail(f"the sandbox on {hosts[1]} read {res.strip()[:100]!r} for the {size}-byte file "
+                       f"{hosts[0]} fsynced (sha256 {sha[:16]})")
+    _run(ctx, body)
+
+
+SQLITE_WRITE = """import json, sqlite3, sys, time
+db, who, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
+c = sqlite3.connect(db, timeout=60, isolation_level=None)
+c.execute("PRAGMA busy_timeout=60000")
+c.execute("PRAGMA journal_mode=delete")
+c.execute("PRAGMA synchronous=FULL")
+c.execute("CREATE TABLE IF NOT EXISTS t(who TEXT, seq INT, pad BLOB, PRIMARY KEY(who, seq))")
+n, lat, t0 = 0, [], time.time()
+while time.time() - t0 < secs:
+    s = time.perf_counter()
+    while True:
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT INTO t VALUES(?,?,randomblob(300))", (who, n + 1))
+            c.execute("COMMIT")
+            break
+        except sqlite3.OperationalError:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            time.sleep(0.005)
+    n += 1
+    lat.append((time.perf_counter() - s) * 1000)
+lat.sort()
+print(json.dumps({"who": who, "n": n, "p50": lat[len(lat) // 2] if lat else 0}))
+"""
+
+SQLITE_CHECK = """import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=60)
+ok = [r[0] for r in c.execute("PRAGMA integrity_check")]
+bad = []
+for kv in sys.argv[2].split(","):
+    w, n = kv.split("=")
+    rows = [r[0] for r in c.execute("SELECT seq FROM t WHERE who=? ORDER BY seq", (w,))]
+    if rows[:int(n)] != list(range(1, int(n) + 1)):
+        bad.append(w)
+print(json.dumps({"integrity": ok[:3], "bad": bad}))
+"""
+
+
+@check("volume.shared.sqlite_two_hosts", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def sqlite_two_hosts(ctx):
+    """Two sandboxes on different hosts commit to one SQLite database on a shared volume at once
+    (journal_mode=delete, synchronous=FULL: POSIX locks decide who writes). Every commit a writer
+    saw succeed must be in the database, read from both sandboxes, and PRAGMA integrity_check must
+    say ok. Locks a lease holder serves itself (client2 dlocks.go) move to metad when the other
+    host's lock recalls the lease. Metric: shared_sqlite_two_host_tx_s (commits per second, both
+    writers together)."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)[:2]
+        v = _volume(ctx, vols, "sqlite")
+        got = _place(ctx, hosts, 1)
+        sb = [got[hosts[0]][0], got[hosts[1]][0]]
+        _pmap(lambda s: _attach(ctx, s, v), sb)
+        db = f"{MNT}/sqlite/db"
+        for s in sb:
+            ctx.exec(s, f"mkdir -p {MNT}/sqlite; cat > /tmp/sqw.py <<'PYEOF'\n{SQLITE_WRITE}\nPYEOF\n"
+                        f"cat > /tmp/sqc.py <<'PYEOF'\n{SQLITE_CHECK}\nPYEOF")
+        ctx.exec(sb[0], f"python3 /tmp/sqw.py {db} init 0.1", timeout_ms=60000)
+        outs = _pmap(lambda i: ctx.exec(sb[i], f"python3 /tmp/sqw.py {db} w{i} 20", timeout_ms=180000)[0], [0, 1])
+        try:
+            res = [json.loads(o.strip().splitlines()[-1]) for o in outs]
+        except (ValueError, IndexError):
+            raise Fail(f"writers: {[o[:200] for o in outs]!r}")
+        ctx.metric("shared_sqlite_two_host_tx_s", sum(r["n"] for r in res) / 20.0)
+        expect = ",".join(f"{r['who']}={r['n']}" for r in res)
+        for s, h in zip(sb, hosts):
+            out, _, _ = ctx.exec(s, f"python3 /tmp/sqc.py {db} {expect}", timeout_ms=60000)
+            try:
+                chk = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                raise Fail(f"check on {h}: {out[:200]!r}")
+            if chk["integrity"] != ["ok"] or chk["bad"]:
+                raise Fail(f"on {h}: integrity {chk['integrity']}, writers missing acked commits {chk['bad']} (expected {expect})")
+
+
+CRREAD = """import os,time
+d = '{m}/cr'
+os.makedirs(d, exist_ok=True)
+for i in range(300):
+    with open(f'{{d}}/f{{i}}', 'wb') as f: f.write(bytes([97 + i % 26]) * (100 + i))
+time.sleep(0.05)
+bad, t = 0, time.time()
+for i in range(300):
+    fd = os.open(f'{{d}}/f{{i}}', os.O_RDONLY)
+    sz = os.fstat(fd).st_size
+    b = os.read(fd, 1 << 16)
+    os.close(fd)
+    bad += sz != 100 + i or b != bytes([97 + i % 26]) * (100 + i)
+print(bad, round((time.time() - t) * 1000, 1))"""
+
+OWREAD = """import os,sys,time
+p, want, t = '{m}/ow.txt', sys.argv[1], time.time()
+while True:
+    fd = os.open(p, os.O_RDONLY)
+    sz = os.fstat(fd).st_size
+    b = os.read(fd, 1 << 16).decode()
+    os.close(fd)
+    if sz != len(b) or not b.startswith('round-') or len(b) != int(b.split('-')[1].split(':')[0]):
+        print('torn', sz, len(b), b[:40]); sys.exit(0)
+    if b == want or time.time() - t > 10:
+        print('ok' if b == want else 'stale', round((time.time() - t) * 1000, 1)); sys.exit(0)
+    time.sleep(0.01)"""
+
+
+@check("volume.shared.open_sees_current_attrs", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def open_sees_current_attrs(ctx):
+    """A sandbox's open of a shared-volume file gets the file's current size and bytes. 300 small
+    files written then each opened, fstat'ed and read: every size and byte is the file's (an open
+    may keep the attributes its lookup brought, hosts/host-agent/internal/nodefs/attr_linux.go).
+    Then a file rewritten 12 times through the files API, with a different length each time, from
+    outside the sandbox (no notification reaches its guest): each open's fstat size equals the
+    bytes read, never torn, and the new version shows within 10 s. Metric:
+    shared_small_open_read_300_ms."""
+    from checks_deep_volumes import put
+
+    def body(vols):
+        _need_hosts(ctx, 1)
+        v = _volume(ctx, vols, "attrs")
+        sid, _ = ctx.create()
+        try:
+            _attach(ctx, sid, v)
+            out, _, _ = ctx.exec(sid, _py(CRREAD.format(m=MNT)), timeout_ms=300000)
+            try:
+                bad, ms = out.strip().split()[:2]
+            except ValueError:
+                raise Fail(f"cold read: {out[:160]!r}")
+            if int(bad) != 0:
+                raise Fail(f"{bad} of 300 opens saw a size or bytes that are not the file's")
+            ctx.metric("shared_small_open_read_300_ms", float(ms))
+            ctx.exec(sid, f"cat > /tmp/owread.py <<'PYEOF'\n{OWREAD.format(m=MNT)}\nPYEOF")
+            for i in range(12):
+                n = 20 + 7 * i
+                data = f"round-{n}:".ljust(n, "x")
+                code, b, _ = put(ctx, v, "/ow.txt", data.encode())
+                if code not in (200, 201):
+                    raise Fail(f"PUT /ow.txt round {i} -> {code}: {str(b)[:160]}")
+                out, _, _ = ctx.exec(sid, f"python3 /tmp/owread.py '{data}'", timeout_ms=30000)
+                if not out.startswith("ok"):
+                    raise Fail(f"round {i}: the sandbox's open of a file rewritten outside it saw {out.strip()[:160]!r}")
+        finally:
+            ctx.delete(sid)
     _run(ctx, body)

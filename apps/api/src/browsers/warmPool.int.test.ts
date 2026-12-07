@@ -115,6 +115,23 @@ describe('the claim', () => {
     expect((await pg`SELECT deleted_at FROM browsers WHERE id = ${older.id}`)[0].deleted_at).toBeNull();
   });
 
+  // Review of #4209: a claim with an agent to install hands nothing out and bills nothing until the agent
+  // runs (the caller's ready mark and billing start, service.ts claimFromPool), as a cold create.
+  dbTest('a claim with CAPTCHA solving writes it with a token naming the browser, unready and its billing held', async () => {
+    await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${orgA} AND pool_key IS NOT NULL`;
+    const p = await pooled();
+    const t = Date.now();
+    const got = await claimPooled(orgA, KEY, fields({ captcha: { settings: { solve: 'auto' }, mint: (id: string) => ({ token: `ptc_${id}_t`, hash: 'h'.repeat(64) }) } }));
+    expect(got).toEqual({ id: p.id, sandboxId: p.sandboxId, captchaToken: `ptc_${p.id}_t` });
+    const [b] = await pg`SELECT pool_key, ready_at, captcha, captcha_token_hash FROM browsers WHERE id = ${p.id}`;
+    expect([b.pool_key, b.ready_at, b.captcha, b.captcha_token_hash]).toEqual([null, null, { solve: 'auto' }, 'h'.repeat(64)]);
+    const [w] = await pg`SELECT held, billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${p.sandboxId}`;
+    expect(w.held).toBe(true);
+    expect(new Date(w.billed_through).getTime()).toBeGreaterThanOrEqual(t - 1000);
+    // Not the keeper's either: it left the pool.
+    expect((await pooledRows()).map((r) => r.id)).not.toContain(p.id);
+  });
+
   dbTest('never takes another org\'s, another key\'s, an unready, an unanswered or a stopped one', async () => {
     const other = await pooled({ org: orgB });
     const otherKey = await pooled({ key: 'headful/0000000000000000' });

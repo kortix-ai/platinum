@@ -17,6 +17,9 @@ export type CaptchaSettings = {
   manual_until?: number;
   /** Exit moves the auto ladder asked for (captcha.ts moveCaptchaExit), kept or not. */
   exit_moves?: number;
+  /** The auto ladder clicks a Cloudflare challenge page's checkbox (guest/captcha-agent.cjs, the click rung):
+   *  set at create from captchaClickEnabled, never from a request, and never shown in a read. */
+  click?: boolean;
 };
 
 /** The create's `captcha`. */

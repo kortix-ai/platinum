@@ -359,6 +359,20 @@ dbTest('exit race on: a targeted race keeps the exit inside the target and recor
     expect(bad.body.error).toContain('4 tried');
     expect(Date.now() - t0).toBeLessThan(10_000);
     expect(guest.filter((g) => g.op === 'probe' && g.path === GEO_LOOKUP_URL)).toEqual([]);
+
+    // A city the provider refuses on every session at once (IPRoyal `_city-newyork`, Dev 2026-12-06: 503
+    // within ~80 ms each): the create says the provider refused the target and what to ask instead, not
+    // that an exit was slow.
+    calls.length = 0; guest.length = 0;
+    exitRaceSeams.race = (c, opts) => raceExits(c, { ...opts, budgetMs: 2000, probe: async () => { await Bun.sleep(5); throw new Error('the proxy answered 503'); } });
+    const refused = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', city: 'Atlantis' } });
+    expect([refused.status, refused.body.code]).toEqual([500, 'proxy_exit_unreachable']);
+    expect(refused.body.error).toContain('refused every session for country US, city "Atlantis" at once (it answered 503 to 4 of 4)');
+    expect(refused.body.error).toContain('the state or the country');
+    // The same refusal for an untargeted create keeps the message it had: nothing names a target there.
+    const plain = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US' } });
+    expect([plain.status, plain.body.code]).toEqual([500, 'proxy_exit_unreachable']);
+    expect(plain.body.error).toContain('no residential exit in US answered within');
   } finally {
     delete exitRaceSeams.race; delete exitRaceSeams.allowed;
     process.env.RESIDENTIAL_PROXY_PROVIDERS = 'iproyal,massive';

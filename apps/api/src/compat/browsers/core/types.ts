@@ -16,7 +16,8 @@ import type { AuthCtx } from '../../../auth';
 
 export type { AuthCtx };
 
-/** A browser's status as the native API reports it (browsers/service.ts deriveStatus). */
+/** A browser's status as the native API reports it (browsers/service.ts deriveStatus). `deleting` (an
+ *  instant release whose sandbox is still going) never reaches a vendor map: native.ts reads it as `deleted`. */
 export type NativeStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 
 export type NativeProxyView = {

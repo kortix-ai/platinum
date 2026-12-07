@@ -5,7 +5,7 @@ import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
 import { hostCommands, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
-import { cfgNumber, cfgBool, cfgJson, K, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
+import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
 import { resolveRegionToDatacenters } from './regions';
 import { requiredSecretsWireV } from './orgSecrets/lease';
@@ -261,6 +261,9 @@ export type PlacementExclusionRequest = {
   // have taken the mounts: that is what lets the refusal say "RAM" when the
   // volume-capable hosts are merely full.
   vol?: { minVolV?: number; volFingerprint?: string | null; minVolChunkV?: number; minSharedfsV?: number };
+  // The create's per-org RAM overcommit factor (ScheduleRequest.ramOvercommit):
+  // a free-choice refusal reports the RAM line that create was judged against.
+  ramOvercommit?: number | null;
 };
 
 export async function placementExclusions(
@@ -273,9 +276,10 @@ export async function placementExclusions(
   // pinned refusal reports the fence the same way a free-choice one does.
   const tiers = poolTiers({ pool: req?.pool, poolFallback: req?.poolFallback });
   const tierArr = sql`ARRAY[${sql.join(tiers.map((t) => sql`${t}`), sql`, `)}]::text[]`;
+  const ramLine = pinned ? sql`1::float8` : sql`${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommitOf(req?.ramOvercommit))}`;
   const rows = await dbOrTx.execute(sql`
     SELECT id AS host_id, ram_allocated_mb, pool,
-           ram_total_mb * ${pinned ? sql`1::float8` : ramAllocRatioSql()} AS ram_limit_mb,
+           ram_total_mb * ${ramLine} AS ram_limit_mb,
            CASE
              WHEN NOT (pool = ANY(${tierArr}))
                THEN CASE WHEN pool = ${GENERAL_POOL} THEN 'pool_not_requested:' || pool
@@ -294,7 +298,7 @@ export async function placementExclusions(
              WHEN ${!pinned} AND COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
              ${req ? sql`
              WHEN cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
-             WHEN ram_total_mb * ${pinned ? sql`1::float8` : ramAllocRatioSql()} - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
+             WHEN ram_total_mb * ${ramLine} - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
              WHEN disk_total_gb - disk_allocated_gb < ${req.diskGb} THEN 'disk_allocation_limit'
              WHEN gpu_total - gpu_allocated < ${req.gpus ?? 0} THEN 'gpu_allocation_limit'
              WHEN ${!pinned} AND NOT (${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}) THEN 'disk_commitment_limit'
@@ -709,6 +713,34 @@ export function ramAllocRatioSql(pool: SQL = sql`pool`): SQL {
   return sql`(CASE ${pool} ${sql.join(whens, sql` `)} ELSE ${global}::float8 END)`;
 }
 
+// PER-ORG RAM OVERCOMMIT (limits.org_overrides[org].ramOvercommit, config.ts
+// orgRamOvercommit; unset for every org by default). A create of an org with a
+// factor F has room on a host while
+//     ram_allocated_mb + ram_mb <= ram_total_mb x ramAllocRatioSql() x F.
+// Only that ROOM CHECK changes, in the three places a create judges it, which
+// must agree or a reservation re-check refuses the host its own candidate read
+// offered: candidateHostsWhere (the placement's and the burst-spread read's
+// WHERE) and allocationStatement's atomic re-check. The booking is the sandbox's
+// full ram_mb as before (hosts.ram_allocated_mb, the capacity recompute, billing),
+// so every other org simply sees less room on a host such an org filled past its
+// line. hostHealthGate's MEASURED memory refuse still applies to every create.
+// The lottery still weighs free RAM against the unscaled ceiling: F decides
+// eligibility, never the ranking.
+
+/** A placement request's RAM overcommit factor: a finite number in (1, ORG_RAM_OVERCOMMIT_MAX], else 1. */
+export function ramOvercommitOf(f: unknown): number {
+  return typeof f === 'number' && Number.isFinite(f) && f > 1 && f <= ORG_RAM_OVERCOMMIT_MAX ? f : 1;
+}
+
+/**
+ * The factor's SQL, appended to `ram_total_mb * ${ramAllocRatioSql()}`. Empty
+ * at 1, so a request without the factor renders today's statement byte for byte
+ * (scheduler.orgRamOvercommit.test.ts holds it).
+ */
+function ramOvercommitSql(f: number): SQL {
+  return f === 1 ? sql`` : sql` * ${f}::float8`;
+}
+
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×
 // more likely to win than a 10 GB-free host, but both get traffic. A pure
@@ -771,6 +803,10 @@ function allocationStatement(
   // The burst-spread pick's reservation (reserveSpread): only this host, the one
   // its pick chose. null = any candidate, as always.
   onlyHostId: string | null = null,
+  // The per-org RAM overcommit factor (ramOvercommitOf): the cand WHERE and the
+  // atomic re-check below both scale the RAM line by it, the same value, so the
+  // two never disagree. 1 = today's statement, byte for byte.
+  ramOvercommit = 1,
 ): SQL {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -778,7 +814,7 @@ function allocationStatement(
   return sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
-      WHERE ${candidateHostsWhere(req, gpus, datacenters, exclude, family, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, pool, guestKernel, memoryImageCpuFeatures, admitted)}${onlyHostId ? sql` AND id = ${onlyHostId}` : sql``}
+      WHERE ${candidateHostsWhere(req, gpus, datacenters, exclude, family, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, pool, guestKernel, memoryImageCpuFeatures, admitted, ramOvercommit)}${onlyHostId ? sql` AND id = ${onlyHostId}` : sql``}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true
@@ -986,7 +1022,7 @@ function allocationStatement(
        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated)         >= ${req.cpu}
        -- Atomic re-check; must mirror the cand WHERE reserve exactly, otherwise
        -- two concurrent allocations could both slip past the ratio ceiling.
-       AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
+       AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
@@ -1039,6 +1075,11 @@ function candidateHostsWhere(
   guestKernel: string | null,
   memoryImageCpuFeatures: CpuFeatures | null,
   admitted: SQL,
+  // The request's per-org RAM overcommit factor (ramOvercommitOf): it scales the
+  // RAM line below (ramOvercommitSql, nothing at 1); hostHealthGate's measured
+  // memory refuse applies whatever it is. No SQL comment says so: at factor 1 the
+  // statement text must stay today's, byte for byte.
+  ramOvercommit: number,
 ): SQL {
   return sql`state = 'ready' AND ${admitted}
         -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
@@ -1052,7 +1093,7 @@ function candidateHostsWhere(
         -- also carries CH RSS (~30-50 MiB/VM), page tables (~0.2%), virtiofsd and
         -- its virtio-fs page cache, so the real slice footprint runs above the
         -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
-        AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
+        AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
@@ -1165,7 +1206,7 @@ function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; 
           * random()
       )::float8 AS score
       FROM ${hosts}
-     WHERE ${candidateHostsWhere(req, a.gpus, a.datacenters, a.exclude, a.family, a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, pool, a.guestKernel, a.memoryImageCpuFeatures, sql`TRUE`)}
+     WHERE ${candidateHostsWhere(req, a.gpus, a.datacenters, a.exclude, a.family, a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, pool, a.guestKernel, a.memoryImageCpuFeatures, sql`TRUE`, a.ramOvercommit)}
   `;
 }
 
@@ -1206,6 +1247,11 @@ type ScheduleRequest = {
     // create need not read the row again in its transaction. Only reserveHost's
     // answer changes; which host is picked and what is reserved do not.
     returnHostFacts?: boolean;
+    // PER-ORG RAM OVERCOMMIT: a customer create passes its org's factor
+    // (config.ts orgRamOvercommit), decided once per create. A host has room
+    // while ram_allocated_mb + ramMb <= ram_total_mb x its ratio x this; the
+    // booking is still the full ramMb. Absent, 1 or out of range = today's check.
+    ramOvercommit?: number | null;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
     // When set, scheduler prefers hosts that already have this rootfs
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
@@ -1335,6 +1381,7 @@ function placementArgs(req: ScheduleRequest) {
     gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured,
     requiredVsockCid, minSecretPolicyV, vol, preferHosts, guestKernel, pollingHostIds, preferRamLine,
     memoryImageCpuFeatures: req.memoryImageCpuFeatures ?? null,
+    ramOvercommit: ramOvercommitOf(req.ramOvercommit),
   };
 }
 
@@ -1344,6 +1391,7 @@ function allocationFor(req: ScheduleRequest, a: PlacementArgs, pool: string, adm
     req, a.gpus, a.datacenters, a.preferTpl, a.preferTplId, a.exclude, a.family, a.preferSnap,
     a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, a.preferHosts,
     a.pollingHostIds, pool, a.guestKernel, a.preferRamLine, a.memoryImageCpuFeatures, admitted, rememberHost, onlyHostId,
+    a.ramOvercommit,
   );
 }
 

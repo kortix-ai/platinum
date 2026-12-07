@@ -10,6 +10,12 @@
 
   Decoration is left to Chromium, which asks per window through _MOTIF_WM_HINTS: the main window
   draws its own, popups get openbox's. The root window is unbound: no root menu.
+
+  No mouse binding in the Frame or Client context (both cover a browser window): openbox grabs the
+  button for any, and the display's own press (XTest, what the CAPTCHA agent's click rung sends,
+  guest/captcha-agent.cjs) then never reached Chromium: on Dev, with Focus/Raise bound on press, no
+  xdotool click reached a page; without them, every one did (2026-12-06). A new window still takes
+  the focus as it maps; nothing else sends input through the display (a live view's goes over CDP).
 -->
 <openbox_config xmlns="http://openbox.org/3.4/rc">
   <theme>
@@ -26,28 +32,8 @@
     </application>
   </applications>
   <mouse>
-    <context name="Frame">
-      <mousebind button="Left" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-    </context>
     <context name="Titlebar Close">
       <mousebind button="Left" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-    </context>
-    <context name="Client">
-      <mousebind button="Left" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-      <mousebind button="Middle" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-      <mousebind button="Right" action="Press">
         <action name="Focus"/>
         <action name="Raise"/>
       </mousebind>

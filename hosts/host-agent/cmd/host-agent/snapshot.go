@@ -369,6 +369,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			return "", fmt.Errorf("clone setupTAP: %w", err)
 		}
 		meterBindTap(sandboxID, tapName, ip)
+		rcRelayEnsure(sandboxID, ip)
 		// The fork comes up holding the SNAPSHOT's baked address and only moves
 		// to its own after the reconfigure_net below, so bind the baked pair too
 		// or every frame it sends in that window is dropped as spoofed. The
@@ -451,6 +452,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 				return "", fmt.Errorf("setupTAP %s: %w", tapName, err)
 			}
 			meterBindTap(sandboxID, tapName, ip) // no-op when ip did not decode
+			rcRelayEnsure(sandboxID, ip)
 			if decoded {
 				ipMu.Lock()
 				collided := usedIPs[ipOct]
@@ -1494,6 +1496,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Bound to the NEW address only: the baked one is the source sandbox's,
 	// and mapping it here would take its counter's element away.
 	meterBindTap(sandboxID, tapName, newIP)
+	rcRelayEnsure(sandboxID, newIP)
 	if err := attachTAPBridge(tapName, binds...); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)
@@ -1620,8 +1623,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	// This host's per-sandbox speed limits, not the ones the template or source
 	// was captured under (vm_ratelimit.go): a warm-pool create is this restore.
 	if applyVMRateLimitsToSnapConfig(c, lim) {
-		log.Printf("[host-agent] clone/restore config: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
-			lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
+		log.Printf("[host-agent] clone/restore config: rate limits %s", lim)
 	}
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
 	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).

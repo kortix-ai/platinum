@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
-import { KILL_CHROMIUM, NO_DAD } from './image';
+import { KILL_CHROMIUM, NO_DAD, ROOT_NO_BARRIER } from './image';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
@@ -79,6 +79,23 @@ test('a restored browser does no IPv6 DAD whatever its host agent runs: the supe
   const none = run(join(conf, 'missing'));
   expect([none.exitCode, none.stdout.toString(), none.stderr.toString()]).toEqual([0, 'next\n', '']);
   rmSync(conf, { recursive: true, force: true });
+});
+
+test('a restored browser\'s root disk has no journal barriers: the supervisor remounts it before the capture hold, never fatally', () => {
+  // In the template's memory image before the capture (a mount's options are kernel state, so every
+  // restore keeps them), and before any Chromium: its first page's request waited on fsyncs.
+  for (const [sup, exp] of [[BROWSER_SUPERVISOR, BROWSER_EXPANDED], [HEADFUL_SUPERVISOR, HEADFUL_EXPANDED]]) {
+    expect(sup.split('\n')[3]).toBe(ROOT_NO_BARRIER);
+    expect(exp.indexOf(ROOT_NO_BARRIER)).toBeLessThan(exp.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]; then'));
+    expect(exp.indexOf(ROOT_NO_BARRIER)).toBeLessThan(exp.indexOf('/usr/bin/chromium'));
+  }
+  expect(ROOT_NO_BARRIER).toStartWith('mount -o remount,barrier=0 / ');
+  // A mount that refuses (no privilege, another filesystem) says so and the supervisor goes on.
+  const dir = mkdtempSync(join(tmpdir(), 'nobarrier-'));
+  writeFileSync(join(dir, 'mount'), '#!/bin/sh\necho "mount: permission denied" >&2\nexit 32\n', { mode: 0o755 });
+  const ran = Bun.spawnSync(['sh', '-c', `${ROOT_NO_BARRIER}; echo next`], { env: { PATH: `${dir}:/usr/bin:/bin` } });
+  expect([ran.exitCode, ran.stdout.toString(), ran.stderr.toString()]).toEqual([0, '[pt-browser] the root disk keeps its journal barriers\nnext\n', '']);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('every Chromium starts on about:blank, never its New Tab page, whatever the browser\'s CDP access', () => {

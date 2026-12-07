@@ -447,6 +447,33 @@ dbTest('handoff on a solve_captchas browser: the guest holds its solver (the end
   }
 });
 
+dbTest('handoff on a browser whose CAPTCHA agent clicks challenge pages (captcha.click): its clicks are held as a solve_captchas solver is; captcha without the click takes no hold', async () => {
+  const { CAPTCHA_HOLD_FILE, captchaHoldClearCmd, captchaHoldCmd } = await import('../browsers/image');
+  const holds = () => guestCmds.filter((g) => g.cmd.includes(CAPTCHA_HOLD_FILE));
+  _test.reset();
+  try {
+    await pg`UPDATE browsers SET captcha = ${pg.json({ solve: 'auto' })} WHERE id = ${browserId}`;
+    guestCmds.length = 0;
+    expect((await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 })).status).toBe(200);
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await Bun.sleep(100);
+    expect(holds()).toEqual([]);
+
+    await pg`UPDATE browsers SET captcha = ${pg.json({ solve: 'auto', click: true })} WHERE id = ${browserId}`;
+    guestCmds.length = 0;
+    const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
+    expect(h.status).toBe(200);
+    expect(holds()).toEqual([{ sid: sandboxId, cmd: captchaHoldCmd(Date.parse(h.body.handoff.expires_at), h.body.handoff.id) }]);
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await Bun.sleep(100);
+    expect(holds().at(-1)).toEqual({ sid: sandboxId, cmd: captchaHoldClearCmd(h.body.handoff.id) });
+  } finally {
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await Bun.sleep(100);
+    await pg`UPDATE browsers SET captcha = NULL WHERE id = ${browserId}`;
+  }
+});
+
 dbTest('another process: a handoff started or ended elsewhere reaches this one by the poll, and so does a revoke', async () => {
   const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
   // This process forgets everything, as a second control-plane process would never have known, and

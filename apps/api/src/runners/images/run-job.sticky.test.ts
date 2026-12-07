@@ -40,7 +40,7 @@ function stickyVm(o: { mounted: boolean; commitFails?: boolean; usedPct?: number
   exe('bin/mountpoint', '[ -f "$2/.mounted" ]');
   // Up until TERM; gives up on its own once the root is gone.
   exe('bin/dockerd', [
-    `printf "%s\\n" "$@" > ${R}/dockerd.args; echo $$ > ${R}/dockerd.pid; touch ${R}/dockerd.up`,
+    `printf "%s\\n" "$@" > ${R}/dockerd.args; echo $$ > ${R}/dockerd.pid; touch ${R}/dockerd.up; echo 'msg="API listen on /var/run/docker.sock"'`,
     `trap 'rm -f ${R}/dockerd.up; touch ${R}/dockerd.stopped; exit 0' TERM`,
     `while [ -d ${R} ]; do sleep 0.1; done`,
   ].join('\n'));
@@ -545,7 +545,7 @@ describe('run-job.sh: the runner does not wait for dockerd', () => {
     exe('bin/dockerd', [
       `printf "%s\\n" "$@" > ${R}/dockerd.args; echo $$ > ${R}/dockerd.pid`,
       `trap 'rm -f ${R}/dockerd.up; touch ${R}/dockerd.stopped; exit 0' TERM`,
-      `sleep ${upAfter}; date +%s%N > ${R}/dockerd.upat; touch ${R}/dockerd.up`,
+      `sleep ${upAfter}; date +%s%N > ${R}/dockerd.upat; touch ${R}/dockerd.up; echo 'msg="API listen on /var/run/docker.sock"'`,
       `while [ -d ${R} ]; do sleep 0.1; done`,
     ].join('\n'));
   }

@@ -35,7 +35,10 @@
 //            host's cache also reads the mode from the VM's binding
 //            (cacheBinding.ts), so a VM whose job turns out to be another
 //            repository's gets no lint results it is not opted in for.
-//   docker   the Docker Hub mirror the templates were built with, when set.
+//   docker   the Docker Hub mirror the templates were built with, when set;
+//            with dockerMirrorAll, on templates built without one too.
+//   apt      the host's apt proxy, when set: every repository (the proxy
+//            serves public Ubuntu and Debian archives only).
 //
 // And whether run-job.sh looks for the runner cache at all (CI_RUNNER_CACHE,
 // hostRunnerCache below): 0 when the VM's host certainly drops a guest's
@@ -57,6 +60,7 @@ export function runnerCaches(): RunnerCaches {
   return {
     git: { ...d.git, ...v.git }, actions: { ...d.actions, ...v.actions }, releases: { ...d.releases, ...v.releases },
     eslint: { ...d.eslint, ...v.eslint }, dockerMirror: v.dockerMirror ?? d.dockerMirror,
+    dockerMirrorAll: v.dockerMirrorAll ?? d.dockerMirrorAll, aptProxy: v.aptProxy ?? d.aptProxy,
     warm: { ...d.warm, ...v.warm },
   };
 }
@@ -156,14 +160,16 @@ export async function orgMayMirror(orgId: string, c: RunnerCaches = runnerCaches
  * The CI_* lines run-job.sh reads after the JIT config, for one VM of
  * repository `r`. `repoOnly`: the VM's runner takes this repository's jobs
  * alone (its registration scope is the repository). `sandboxId`: the VM, for
- * CI_RUNNER_CACHE from its host (hostRunnerCache). Empty when every cache is
- * off and the host is not known.
+ * what its host serves (hostGuestInput): CI_RUNNER_CACHE (runnerCacheSwitch)
+ * and CI_DOCKER_MIRROR (dockerMirrorSwitch). Empty when every cache is off and
+ * the host is not known.
  */
 export async function cacheSwitches(r: RepoIds & { repoOnly: boolean; sandboxId?: string }): Promise<Record<string, string>> {
   const c = runnerCaches();
   const out: Record<string, string> = {};
-  if (r.sandboxId) {
-    const v = await hostRunnerCache(r.sandboxId);
+  const host = r.sandboxId ? await hostGuestInput(r.sandboxId) : null;
+  if (host) {
+    const v = runnerCacheSwitch(host);
     if (v) out.CI_RUNNER_CACHE = v;
   }
   if (c.git.on) {
@@ -177,7 +183,12 @@ export async function cacheSwitches(r: RepoIds & { repoOnly: boolean; sandboxId?
   }
   const mode = eslintCacheMode(r, c);
   if (mode) out.CI_ESLINT_CACHE = mode;
-  if (c.dockerMirror) out.CI_DOCKER_MIRROR = c.dockerMirror;
+  // Only where the VM's host is known to serve it: elsewhere every pull waits ~30 s on the mirror first.
+  if (c.dockerMirror && host && dockerMirrorSwitch(host, c.dockerMirror)) {
+    out.CI_DOCKER_MIRROR = c.dockerMirror;
+    if (c.dockerMirrorAll) out.CI_DOCKER_MIRROR_ALL = '1';
+  }
+  if (c.aptProxy) out.CI_APT_PROXY = c.aptProxy;
   return out;
 }
 
@@ -198,32 +209,75 @@ export const GUEST_INPUT_FRESH_MS = 10 * 60_000;
  * in audit mode or failed: then nothing is sent and run-job.sh probes as before.
  */
 export function runnerCacheSwitch(md: unknown, now = Date.now()): '0' | '1' | null {
-  const m = (md ?? {}) as { guestInput?: { mode?: unknown; extraTcp?: unknown; error?: unknown } | null; guestInputAt?: unknown };
-  const gi = m.guestInput;
-  const at = Date.parse(String(m.guestInputAt ?? ''));
-  if (!gi || typeof gi !== 'object' || !(now - at <= GUEST_INPUT_FRESH_MS)) return null;
-  const extra = gi.extraTcp ?? [];
-  if (!Array.isArray(extra)) return null;
-  const open = extra.some((p) => {
-    const m = /^(\d+)(?:-(\d+))?$/.exec(String(p));
-    return !!m && Number(m[1]) <= RUNNER_CACHE_PORT && RUNNER_CACHE_PORT <= Number(m[2] ?? m[1]);
-  });
+  const gi = freshGuestInput(md, now);
+  if (!gi) return null;
+  const open = offersPort(gi, RUNNER_CACHE_PORT);
+  if (open === null) return null;
   if (open) return '1';
   return gi.mode === 'enforce' && !gi.error ? '0' : null;
 }
 
-/** runnerCacheSwitch for the host sandbox `sandboxId` runs on; null when that is not known. Never throws. */
-export async function hostRunnerCache(sandboxId: string, now = Date.now()): Promise<'0' | '1' | null> {
+/**
+ * Whether a VM on a host whose heartbeat metadata is `md` gets the Docker Hub
+ * mirror `mirror` (runners.caches.dockerMirror, a URL; its port, else 80 or
+ * 443). Only when the host's guest input report is fresh, enforcing and
+ * healthy, and offers that port to guests (PT_GUEST_HOST_TCP_PORTS, which
+ * install-registry-mirror.sh sets to include 5000 on a host that runs the
+ * mirror). Anything else, a missing, stale, audit-mode or failed report
+ * included, is false: run-job.sh then takes the mirror out of the image's
+ * daemon.json and BuildKit config, and pulls go to Docker Hub at once
+ * instead of first waiting ~30 s on a mirror the host does not run.
+ */
+export function dockerMirrorSwitch(md: unknown, mirror: string, now = Date.now()): boolean {
+  const gi = freshGuestInput(md, now);
+  if (!gi || gi.mode !== 'enforce' || gi.error) return false;
+  let port: number;
+  try {
+    const u = new URL(mirror);
+    port = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
+  } catch {
+    return false;
+  }
+  return offersPort(gi, port) === true;
+}
+
+type GuestInputReport = { mode?: unknown; extraTcp?: unknown; error?: unknown };
+
+/** The host's guest input report from its metadata, when one is there and fresh (GUEST_INPUT_FRESH_MS). */
+function freshGuestInput(md: unknown, now: number): GuestInputReport | null {
+  const m = (md ?? {}) as { guestInput?: GuestInputReport | null; guestInputAt?: unknown };
+  const gi = m.guestInput;
+  const at = Date.parse(String(m.guestInputAt ?? ''));
+  return gi && typeof gi === 'object' && now - at <= GUEST_INPUT_FRESH_MS ? gi : null;
+}
+
+/** Whether the report's extraTcp ("5000", "8000-9000") offers `port` to guests; null when extraTcp is malformed. */
+function offersPort(gi: GuestInputReport, port: number): boolean | null {
+  const extra = gi.extraTcp ?? [];
+  if (!Array.isArray(extra)) return null;
+  return extra.some((p) => {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(String(p));
+    return !!m && Number(m[1]) <= port && port <= Number(m[2] ?? m[1]);
+  });
+}
+
+/**
+ * The guest input report of the host sandbox `sandboxId` runs on, as
+ * runnerCacheSwitch and dockerMirrorSwitch read it; null when that is not
+ * known. Never throws.
+ */
+export async function hostGuestInput(sandboxId: string): Promise<{ guestInput: unknown; guestInputAt: unknown } | null> {
   try {
     // Only the guest input report, never the whole (large) metadata.
     const [h] = await db.select({ guestInput: sql<unknown>`${hosts.metadata}->'guestInput'`, guestInputAt: sql<unknown>`${hosts.metadata}->>'guestInputAt'` })
       .from(sandboxes).innerJoin(hosts, eq(hosts.id, sandboxes.hostId)).where(eq(sandboxes.id, sandboxId)).limit(1);
-    return h ? runnerCacheSwitch(h, now) : null;
+    return h ?? null;
   } catch (e) {
-    console.warn(`[runners] ${sandboxId}: its host's runner cache not looked up (${String((e as Error)?.message ?? e).slice(0, 200)}); the VM probes for it`);
+    console.warn(`[runners] ${sandboxId}: its host's guest input not looked up (${String((e as Error)?.message ?? e).slice(0, 200)}); the VM probes for the runner cache and gets no Docker mirror`);
     return null;
   }
 }
+
 
 // ── the host cache's git source ────────────────────────────────────────────
 

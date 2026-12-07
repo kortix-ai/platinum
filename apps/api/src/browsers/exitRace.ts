@@ -28,7 +28,9 @@
 // unknown. One guest lookup through the exit (ipinfo.io) waited out its 15 s, then the check URL
 // took the rest; the host's CONNECT through the provider may take 15 s and be tried once more.
 // With the race on, a create that gets no exit from the asked country, nor any, within the budget
-// fails at once with 502 proxy_exit_unreachable naming the country and what each try saw.
+// gives the race up for one fresh session of the sandbox's own, checked in the guest (service.ts
+// exitStep); with that one dead too it fails with proxy_exit_unreachable naming the country and what
+// each try saw.
 //
 // The race runs beside the restore, so the create waits only for what is left of it once the
 // guest is up; the host's first grant of the sandbox waits for the winner
@@ -264,6 +266,20 @@ export function raceExits(
     const hedge = setTimeout(() => { if (!over && started < candidates.length) wave(candidates.length - started); }, hedgeMs);
     wave(firstWave);
   });
+}
+
+/**
+ * The provider's answer when it refused every try outright: each CONNECT was answered with an error
+ * status (`seen` as raceExits writes it: "the proxy answered 503 after 79 ms"), none timed out or got
+ * as far as TLS. The first status, else null. A target the provider does not know by that name looks
+ * like this (IPRoyal `_city-newyork`: 503 within ~80 ms on every session, Dev 2026-12-06), and no
+ * budget helps it.
+ */
+export function refusedOutright(seen: readonly string[]): number | null {
+  const tries = seen.filter(Boolean);
+  if (!tries.length) return null;
+  const codes = tries.map((s) => /^the proxy answered (\d{3}) after \d+ ms$/.exec(s)?.[1]);
+  return codes.every(Boolean) ? Number(codes[0]) : null;
 }
 
 /** Whether the org may spend the provider's connections at all: what every grant of its sandboxes

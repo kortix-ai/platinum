@@ -60,6 +60,8 @@ const filesOf = (sid: string): ExitFiles => { let f = guestFiles.get(sid); if (!
 let releaseFailures = 0;
 // How many sandbox DELETEs to refuse (500) before one lands.
 let deleteFailures = 0;
+// While set, every sandbox DELETE waits for it: an instant release's sandbox still going.
+let deleteGate: Promise<void> | null = null;
 // Guests whose exit-state query does not answer, and a hook run when one is asked (a race to stage).
 const silentGuests = new Set<string>();
 let onExitState: ((sid: string) => Promise<void>) | null = null;
@@ -104,6 +106,7 @@ mock.module('../compat/core/dispatch', () => ({
       return { status: 200, body: { state: resumeState } };
     }
     if (method === 'DELETE' && !path.includes('/expose/')) {
+      if (deleteGate) await deleteGate;
       if (deleteFailures > 0) { deleteFailures--; return { status: 500, body: { error: 'host unreachable', code: 'internal_error' } }; }
       if (sandboxDeleteRefused) return { status: 500, body: { error: 'the host did not answer', code: 'internal_error' } };
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
@@ -239,7 +242,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
-const { EARLY_CHECK, STRANDED, drainBrowserFinishes, reapStrandedStarts, resetStrandedLeft, retryStrandedCleanups } = await import('../browsers/service');
+const { EARLY_CHECK, LOST_RELEASE_GRACE_MS, STRANDED, drainBrowserFinishes, reapStrandedStarts, resetStrandedLeft, retryLostReleases, retryStrandedCleanups } = await import('../browsers/service');
 const { flushAudit } = await import('../audit');
 const { GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL, DOH_PROBE_URLS } = await import('../browsers/proxy');
 const { writeDohPolicyCmd } = await import('../browsers/image');
@@ -1961,7 +1964,7 @@ dbTest('a managed proxy with no country whose lookup fails starts with no exit I
   exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 }, 30_000);
 
-dbTest('a managed exit that reaches neither DNS-over-HTTPS resolver fails the create, rather than hand out a browser that resolves no name', async () => {
+dbTest('a managed exit that reaches neither DNS-over-HTTPS resolver is given up for one fresh exit; the create fails when that one reaches none either, rather than hand out a browser that resolves no name', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
   proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.20","country":"US","timezone":"America/Chicago"}}';
@@ -1970,7 +1973,11 @@ dbTest('a managed exit that reaches neither DNS-over-HTTPS resolver fails the cr
     const r = await call(orgA, 'POST', '/v1/browsers', { name: 'no-doh', proxy: { type: 'managed', country: 'us' } });
     expect([r.status, r.body.code]).toEqual([500, 'proxy_exit_unreachable']);
     expect(r.body.error).toContain('reaches neither DNS-over-HTTPS resolver');
-    expect(guestCalls.filter((g) => isDoh(g.path)).length).toBe(6);
+    expect(r.body.error).toContain('A second exit was tried too');
+    // Each exit's resolvers get their tries: two exits, the second on the sandbox's next session.
+    expect(guestCalls.filter((g) => isDoh(g.path)).length).toBe(12);
+    const [moved] = await pg`SELECT s.metadata FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id WHERE b.org_id = ${orgA} AND b.name = 'no-doh'`;
+    expect(moved.metadata.residentialSession).toBe(1);
     expect(guestCalls.some((g) => g.op === 'doh-policy' || (g.op === 'write' && g.path?.endsWith('/flags')))).toBe(false);
     const [row] = await pg`SELECT sandbox_id, failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'no-doh'`;
     expect(row.failed_at).toBeTruthy();
@@ -1982,7 +1989,7 @@ dbTest('a managed exit that reaches neither DNS-over-HTTPS resolver fails the cr
   }
 }, 30_000);
 
-dbTest('a managed proxy whose exit answers nothing fails the create with proxy_exit_unreachable and cleans up', async () => {
+dbTest('a managed proxy whose exit answers nothing gets one fresh exit; dead too, the create fails with proxy_exit_unreachable and cleans up', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
   // The host takes the guest's connect and closes it: the residential exit carries nothing.
@@ -1996,11 +2003,15 @@ dbTest('a managed proxy whose exit answers nothing fails the create with proxy_e
   expect(r.status).toBe(500);
   expect(r.body.code).toBe('proxy_exit_unreachable');
   expect(r.body.error).toContain('residential exit carries no connection');
-  expect(r.body.error).toEndWith('Create the browser again for a new exit');
-  // The lookup gets its rising tries, then the second lookup and the exit check; the DNS-over-HTTPS probes run beside them.
-  expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL]);
-  // A dead exit is not moved on from.
-  expect(pushes).toEqual([]);
+  expect(r.body.error).toContain('Create the browser again for a new exit');
+  expect(r.body.error).toContain('A second exit was tried too');
+  // On each exit the lookup gets its rising tries, then the second lookup and the exit check; the
+  // DNS-over-HTTPS probes run beside them.
+  const one = [GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL];
+  expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([...one, ...one]);
+  // A dead exit is moved on from once: one push, to the sandbox's next session.
+  const [sb] = await pg`SELECT sandbox_id FROM browsers WHERE org_id = ${orgA} AND name = 'dead-exit'`;
+  expect(pushes).toEqual([sb.sandbox_id]);
   // Chromium was never restarted on it.
   expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
   expect(guestCalls.some((g) => g.op === 'doh-policy')).toBe(false);
@@ -2150,7 +2161,7 @@ dbTest('a dead exit on a browser from a saved profile says the profile keeps tha
   }
 }, 30_000);
 
-dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exit_ip recorded); no exit within its budget fails the create at once', async () => {
+dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exit_ip recorded); no exit within its budget, or a dead raced exit, gets one fresh exit checked in the guest, and fails naming both when it is dead too', async () => {
   const { exitRaceSeams, EXIT_RACE_BUDGET_MS } = await import('../browsers/exitRace');
   const { cfgJson } = await import('../config');
   const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) ?? {};
@@ -2202,14 +2213,37 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     exitRaceSeams.zone = undefined;
     await call(orgA, 'DELETE', `/v1/browsers/${us.body.id}`);
 
-    guestCalls.length = 0; calls.length = 0;
+    // No exit within the race's budget: one slow pool does not lose the create. Its exit is given up for a
+    // fresh session of the sandbox's own (no race key, the next session number, pushed) and checked once
+    // more in the guest, as a create without the race is; here that exit is in the country.
+    guestCalls.length = 0; calls.length = 0; pushes.length = 0;
     exitRaceSeams.race = async () => ({ win: null, tried: 4, seen: ['no answer within 4000 ms after 4000 ms', 'the proxy answered 502 after 900 ms'], ms: EXIT_RACE_BUDGET_MS });
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.40","country":"ME","timezone":"Europe/Podgorica"}}';
+    const second = await call(orgA, 'POST', '/v1/browsers', { name: 'second-exit', proxy: { type: 'managed', country: 'ME' } });
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    expect([second.body.proxy.exit_ip, second.body.proxy.country]).toEqual(['203.0.113.40', 'ME']);
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toContain(GEO_LOOKUP_URL);
+    const [moved] = await pg`SELECT metadata FROM sandboxes WHERE id = ${second.body.sandbox_id}`;
+    expect(moved.metadata.residentialExitKey).toBeUndefined();
+    expect(moved.metadata.residentialSession).toBe(1);
+    expect(pushes).toContain(second.body.sandbox_id);
+    await call(orgA, 'DELETE', `/v1/browsers/${second.body.id}`);
+
+    // The second exit dead too (no lookup, no exit check, no resolver answers through it): the create
+    // fails once, naming both. A coded 500, never a 502: the edge swaps a 502's body for its own page.
+    guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = '{"ok":false,"error":"timed out"}'; exitCheckAnswer = '{"ok":false,"error":"timed out"}';
+    fallbackAnswer = '{"ok":false,"error":"timed out"}'; dohAnswer = '{"ok":false,"error":"timed out"}';
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'no-exit', proxy: { type: 'managed', country: 'ME' } });
-    // A coded 500, never a 502: the edge swaps a 502's body for its own page (Dev 2026-12-06).
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}'; fallbackAnswer = '{"ok":true,"status":200,"body":null}';
+    dohAnswer = '{"ok":true,"status":200,"body":null}';
     expect([dead.status, dead.body.code]).toEqual([500, 'proxy_exit_unreachable']);
+    expect(dead.body.error).toContain('A second exit was tried too');
     expect(dead.body.error).toContain(`no residential exit in ME answered within ${EXIT_RACE_BUDGET_MS} ms (4 tried`);
     expect(dead.body.error).toContain('the proxy answered 502');
-    expect(guestCalls.filter((g) => g.op === 'proxy-probe')).toEqual([]);
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').length).toBeGreaterThan(0);
+
     const [row] = await pg`SELECT sandbox_id, failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'no-exit'`;
     expect(row.failed_at).toBeTruthy();
     // Never handed out: its start forfeited before its sandbox went (billingHold.ts), so the delete's
@@ -2217,6 +2251,23 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     const [forfeit] = await pg`SELECT billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${row.sandbox_id}`;
     expect(new Date(forfeit.billed_through).getTime()).toBeGreaterThanOrEqual(new Date(row.failed_at).getTime());
     expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
+
+    // The race's exit reaches neither DNS-over-HTTPS resolver (Dev 2026-12-06: 1 of 50 managed US creates):
+    // it is left, race key and all, for the sandbox's own next session, and checked once more.
+    guestCalls.length = 0; calls.length = 0;
+    exitRaceSeams.race = async (c) => ({ win: { key: c[0]!.key, index: 0, ms: 500, ip: '198.51.100.63', country: 'ME', timezone: 'Europe/Podgorica', wrongCountry: false }, tried: 1, seen: ['a'], ms: 500 });
+    dohAnswer = '{"ok":false,"error":"timed out"}';
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.41","country":"ME","timezone":"Europe/Podgorica"}}';
+    const noDns = await call(orgA, 'POST', '/v1/browsers', { name: 'raced-no-dns', proxy: { type: 'managed', country: 'ME' } });
+    dohAnswer = '{"ok":true,"status":200,"body":null}';
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    expect([noDns.status, noDns.body.code]).toEqual([500, 'proxy_exit_unreachable']);
+    expect(noDns.body.error).toContain('reaches neither DNS-over-HTTPS resolver');
+    expect(noDns.body.error).toContain('A second exit was tried too');
+    const [noDnsRow] = await pg`SELECT b.sandbox_id, s.metadata FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id WHERE b.org_id = ${orgA} AND b.name = 'raced-no-dns'`;
+    expect(noDnsRow.metadata.residentialExitKey).toBeUndefined();
+    expect(noDnsRow.metadata.residentialSession).toBe(1);
+    exitRaceSeams.race = async () => ({ win: null, tried: 4, seen: ['no answer within 4000 ms after 4000 ms', 'the proxy answered 502 after 900 ms'], ms: EXIT_RACE_BUDGET_MS });
 
     // A profile's browser is not raced: its guest runs the lookup.
     guestCalls.length = 0;
@@ -3087,4 +3138,98 @@ dbTest('the CAPTCHA report of a deleted browser is still read, as its GET is (th
   expect(rep.body.totals).toMatchObject({ solved: 0, failed: 0, spend_usd: 0 });
   expect((await call(orgB, 'GET', `/v1/browsers/${r.body.id}/captcha`)).status).toBe(404);
   expect((await call(orgA, 'POST', `/v1/browsers/${r.body.id}/captcha/solve`, {})).status).toBe(404);
+});
+
+// Instant release (flags.browser_instant_release, limits.org_overrides[org].browserInstantRelease).
+const deletedEvents = async (id: string) =>
+  Number((await pg`SELECT count(*)::int AS n FROM browser_events WHERE browser_id = ${id} AND type = 'browser.deleted'`)[0].n);
+const sandboxGone = async (sid: string) => !!(await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sid}`)[0]?.deleted_at;
+async function until(what: string, ok: () => Promise<boolean>, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!(await ok())) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+dbTest('instant release: DELETE answers deleting before the sandbox goes, a read shows deleting then deleted, browser.deleted once it is gone; an org without it waits', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  let open: () => void = () => {};
+  try {
+    await overrides({ [orgA]: { browserInstantRelease: true } }); await loadConfig();
+    const b = await call(orgA, 'POST', '/v1/browsers', { name: 'instant' });
+    expect(b.status).toBe(201);
+    const { id, sandbox_id: sid } = b.body;
+    deleteGate = new Promise<void>((r) => { open = r; });
+    // Answered while the sandbox delete is held: the answer never waited for it.
+    const del = await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    expect(del.status).toBe(200);
+    expect(del.body).toEqual({ id, status: 'deleting' });
+    expect(await sandboxGone(sid)).toBe(false);
+    expect((await call(orgA, 'GET', `/v1/browsers/${id}`)).body.status).toBe('deleting');
+    expect((await call(orgA, 'GET', '/v1/browsers')).body.rows.map((r: any) => r.id)).not.toContain(id);
+    expect(await deletedEvents(id)).toBe(0);
+    // A second DELETE meanwhile sweeps itself and answers once the sandbox is gone.
+    const again = call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    open(); deleteGate = null;
+    expect((await again).body).toEqual({ id, status: 'deleted' });
+    await until('the background release', async () => (await sandboxGone(sid)) && (await deletedEvents(id)) === 1);
+    expect((await call(orgA, 'GET', `/v1/browsers/${id}`)).body.status).toBe('deleted');
+    expect(await deletedEvents(id)).toBe(1);
+
+    // Org B has no grant: its DELETE waits for the sandbox and answers deleted, as before.
+    const c = await call(orgB, 'POST', '/v1/browsers', { name: 'sync' });
+    expect(c.status).toBe(201);
+    const d = await call(orgB, 'DELETE', `/v1/browsers/${c.body.id}`);
+    expect(d.body).toEqual({ id: c.body.id, status: 'deleted' });
+    expect(await sandboxGone(c.body.sandbox_id)).toBe(true);
+    expect(await deletedEvents(c.body.id)).toBe(1);
+
+    // Under the flag, an org switched off waits too.
+    await setConfig(K.BROWSER_INSTANT_RELEASE, true, 'browsers.int.test');
+    await overrides({ [orgA]: { browserInstantRelease: false } }); await loadConfig();
+    const e = await call(orgA, 'POST', '/v1/browsers', { name: 'switched-off' });
+    expect((await call(orgA, 'DELETE', `/v1/browsers/${e.body.id}`)).body.status).toBe('deleted');
+    expect(await sandboxGone(e.body.sandbox_id)).toBe(true);
+  } finally {
+    open(); deleteGate = null;
+    await setConfig(K.BROWSER_INSTANT_RELEASE, false, 'browsers.int.test');
+    await overrides({}); await loadConfig();
+  }
+});
+
+dbTest('instant release: a teardown that did not land is retried by retryLostReleases past the grace, once', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  try {
+    await overrides({ [orgA]: { browserInstantRelease: true } }); await loadConfig();
+    const b = await call(orgA, 'POST', '/v1/browsers', { name: 'lost' });
+    const { id, sandbox_id: sid } = b.body;
+    sandboxDeleteRefused = true;
+    const del = await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    expect(del.body).toEqual({ id, status: 'deleting' });
+    // The background sandbox delete was refused: the browser stays deleted, its sandbox live.
+    await until('the refused background delete', async () => calls.some((x) => x.method === 'DELETE' && x.path === `/${sid}`));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await sandboxGone(sid)).toBe(false);
+    expect((await call(orgA, 'GET', `/v1/browsers/${id}`)).body.status).toBe('deleting');
+    sandboxDeleteRefused = false;
+    // Inside the grace the sweep leaves it to the release.
+    expect((await retryLostReleases()).released).not.toContain(id);
+    expect(await sandboxGone(sid)).toBe(false);
+    // Past it, the sweep deletes the sandbox and records browser.deleted, once.
+    const later = new Date(Date.now() + LOST_RELEASE_GRACE_MS + 1000);
+    expect((await retryLostReleases(later)).released).toContain(id);
+    expect(await sandboxGone(sid)).toBe(true);
+    expect(await deletedEvents(id)).toBe(1);
+    expect((await call(orgA, 'GET', `/v1/browsers/${id}`)).body.status).toBe('deleted');
+    expect((await retryLostReleases(later)).released).not.toContain(id);
+    expect(await deletedEvents(id)).toBe(1);
+  } finally {
+    sandboxDeleteRefused = false;
+    await overrides({}); await loadConfig();
+  }
 });

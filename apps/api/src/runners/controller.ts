@@ -86,18 +86,21 @@ import { deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerS
 import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec, warmTemplateFor } from './image';
 import {
   LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
-  cooldownMs, endState, isPendingId, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
+  cooldownMs, endState, isPendingId, nextOrgOfPass, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
 } from './vm';
-import { onRunnerWake } from './wake';
+import { onRunnerWake, type RunnerWake } from './wake';
 import { sameRepo } from './jobs';
 import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './sticky';
 import { stickyVolumes } from './stickyVolumes';
 import { held, holdUntil } from './debugShell';
 import { SAFETY_POLL_MS, resetSafetyPoll, safetyPoll } from './poll';
-import { grantSpawns, resetSpawnRate, spawnRoom } from './abuseResponse';
+import { grantSpawns, resetSpawnRate, returnSpawn, spawnRoom } from './abuseResponse';
 import { agentEnvFor } from './tests/service';
 import { cacheSwitches } from './caches';
 import { isOrgSuspended } from '../orgSuspension';
+import { collectTrace, span, traceForSpawn } from './trace';
+import { sandboxNotificationVersion, waitForSandboxEvent } from '../sandboxEvents';
+import { dbWakeHealthy, onDbWake, publishDbWake } from '../dbWake';
 import { capState, endCap, noteCap, resetCapState, seedCapState } from './capWatch';
 
 /** How often a pass covers every org. */
@@ -107,6 +110,8 @@ const CREATE_TIMEOUT_MS = 60_000;
 const CALL_TIMEOUT_MS = 30_000;
 /** Asking the guest for its process list. */
 const PROCS_TIMEOUT_MS = 10_000;
+/** Reading the guest's start trace once run-job.sh has exited: in the pass, ahead of its org's next spawn, so short. */
+const TRACE_TIMEOUT_MS = 2_000;
 /** Attempts at minting a JIT config when GitHub fails in a way it may not repeat (5xx, 429, the network). */
 const JIT_ATTEMPTS = 3;
 /** Reaps and guest checks in flight at once, per org. */
@@ -133,6 +138,8 @@ const spawning = new Map<string, Promise<void>>();
 const reapingHere = new Set<string>();
 /** (org, pool)s whose last spawn failed: when the next may try. */
 const cooldown = new Map<string, { until: number; failures: number }>();
+/** Start traces whose spawn was paced here: the next spawn that takes one records itself as the retry (runners/trace.ts). */
+const pacedTraces = new Set<string>();
 /** (org, repo, label)s a wake named since the last pass: their spawns say 'webhook'. */
 const woken = new Set<string>();
 const keyOf = (orgId: string, repo: string, label: string) => `${orgId}|${repo}|${label}`;
@@ -220,20 +227,52 @@ async function deleteSandboxes(orgId: string, ids: string[]): Promise<boolean> {
   return ok;
 }
 
-async function waitRunning(sandboxId: string, stop: { why?: string }): Promise<void> {
+/**
+ * The longest the wait for 'running' goes without reading the row. The host's
+ * completion is committed by the process its poll is held on, which then
+ * calls notifySandbox (api/hosts.ts): in that process the wait wakes at once.
+ * This re-read is for a completion committed elsewhere (the other blue-green
+ * colour, a second control plane) and for a sandbox that went without a
+ * notification (deleted, reconciled). No event crosses processes, so there
+ * it is the only wake: kept at the old poll's 500 ms (sandboxEvents.ts
+ * SANDBOX_STATE_BACKSTOP_MS), so a completion that lands on the other colour
+ * during a deploy waits no longer than before. A boot takes about one read.
+ */
+export const RUNNING_BACKSTOP_MS = 500;
+
+/**
+ * Wait for the sandbox to be 'running'. Woken by the in-process sandbox event
+ * the completion handler fires after its commit; reads the row on each wake
+ * and every `backstopMs` without one, so a lost event costs one backstop
+ * interval, never the spawn.
+ */
+export async function waitRunning(sandboxId: string, stop: Stop, backstopMs = RUNNING_BACKSTOP_MS): Promise<void> {
   const t0 = Date.now();
   for (;;) {
     if (stop.why) throw new Error(`stopped waiting for the sandbox: ${stop.why}`);
+    // Taken before the read: a notification that lands while the read is in
+    // flight changes it, and the loop reads again instead of waiting.
+    const seen = sandboxNotificationVersion(sandboxId);
     const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes)
       .where(eq(sandboxes.id, sandboxId)).limit(1);
     if (!s || s.deletedAt || s.state === 'deleted') throw new Error('the sandbox was deleted before it ran');
     if (s.state === 'running') return;
     if (s.state === 'failed-start') throw new Error('the sandbox failed to start');
-    if (Date.now() - t0 > RUNNING_TIMEOUT_MS) throw new Error(`the sandbox was still ${s.state} after ${RUNNING_TIMEOUT_MS / 1000}s`);
-    // Every 500 ms for a typical boot, then every second for a cold host's long first one.
-    await Bun.sleep(Date.now() - t0 < 30_000 ? 500 : 1000);
+    const waited = Date.now() - t0;
+    if (waited > RUNNING_TIMEOUT_MS) throw new Error(`the sandbox was still ${s.state} after ${RUNNING_TIMEOUT_MS / 1000}s`);
+    if (stop.why) continue;
+    if (sandboxNotificationVersion(sandboxId) !== seen) continue;
+    // Parked until the sandbox's event, the backstop, or a stop (stop.wake).
+    await new Promise<void>((resolve) => {
+      stop.wake = resolve;
+      void waitForSandboxEvent(sandboxId, Math.min(backstopMs, Math.max(1, RUNNING_TIMEOUT_MS - waited + 1))).then(() => resolve());
+    });
+    stop.wake = undefined;
   }
 }
+
+/** What stops a waitRunning: `why` set, then `wake` called so a parked wait sees it now. */
+type Stop = { why?: string; wake?: () => void };
 
 /** Why run-job.sh is not running in this VM, or null when it runs (or the guest cannot say). */
 async function runnerStopped(vm: Vm): Promise<string | null> {
@@ -342,10 +381,17 @@ async function finishReap(vm: Vm, repos: Map<string, Repo>): Promise<boolean> {
 async function startSpawn(orgId: string, repo: Repo, l: Label, tpl: SpawnTemplate, decidedAt: Date): Promise<void> {
   const runnerName = `${LABEL_PREFIX}-${randomBytes(8).toString('hex')}`;
   const why = woken.has(keyOf(orgId, repo.fullName, l.label)) ? 'webhook' : 'pass';
+  const trace = traceForSpawn(orgId, repo, l.label);
   const [vm] = await db.insert(runnerVms).values({
     sandboxId: pendingId(runnerName), orgId, repo: repo.fullName, repoId: repo.repoId, label: l.label, runnerName, state: 'creating',
-    decidedAt, createRequestedAt: new Date(), spawnWhy: why,
+    decidedAt, createRequestedAt: new Date(), spawnWhy: why, ...(trace ? { traceId: trace } : {}),
   }).returning();
+  // The pass that decided it (its start), and the row: the first of this VM's start trace (runners/trace.ts).
+  // A trace whose earlier spawn was paced keeps that one's spans; this one is its retry.
+  const retry = vm!.traceId ? pacedTraces.has(vm!.traceId) : false;
+  if (retry) pacedTraces.delete(vm!.traceId!);
+  span(vm!.traceId, retry ? 'spawn.retry.pass' : 'controller.pass', decidedAt, { orgId, attrs: { why } });
+  span(vm!.traceId, retry ? 'spawn.retry' : 'spawn.row', vm!.createRequestedAt, { orgId, attrs: { runner: runnerName } });
   const p = spawn(vm!, l, tpl, repo).finally(() => spawning.delete(runnerName));
   spawning.set(runnerName, p);
 }
@@ -376,6 +422,8 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     if (PACED.has(res.status)) throw new Paced(answerOf(res));
     sandboxId = typeof res.body?.id === 'string' ? res.body.id : null;
     if (res.status >= 400 || !sandboxId) throw new Error(`the sandbox create answered ${answerOf(res)}`);
+    span(vm.traceId, 'sandbox.create.answered', Date.now(), { orgId: vm.orgId, attrs: { sandbox: sandboxId } });
+    pacingOver(vm.orgId);
     if (!await move(vm.sandboxId, 'booting', { sandboxId })) throw new Error('the runner was reaped while its sandbox was being made');
     vm = { ...vm, sandboxId, state: 'booting' };
     const id = sandboxId;
@@ -385,11 +433,16 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     // offline (so GitHub gives it no job) until run-job.sh starts it.
     step = 'register';
     if (repo.installationId === null) throw new Error(`${vm.repo} is no longer granted to a linked installation`);
-    const stop: { why?: string } = {};
-    const booted = waitRunning(id, stop).then(() => db.update(runnerVms).set({ runningAt: new Date() }).where(eq(runnerVms.sandboxId, id)));
+    const stop: Stop = {};
+    const booted = waitRunning(id, stop).then(() => {
+      const at = new Date();
+      span(vm.traceId, 'sandbox.running.seen', at, { orgId: vm.orgId });
+      return db.update(runnerVms).set({ runningAt: at }).where(eq(runnerVms.sandboxId, id));
+    });
     const minted = (async () => {
       stillLeader();
       const jit = await mintJit(repo.installationId!, repo.scope, vm, (n) => { attempts = n; });
+      span(vm.traceId, 'jit.minted', Date.now(), { orgId: vm.orgId, attrs: { attempts } });
       vm = { ...vm, ghRunnerId: jit.runner.id };
       // Known at once, so any failure after this deregisters it by id.
       await db.update(runnerVms).set({ ghRunnerId: jit.runner.id }).where(eq(runnerVms.sandboxId, id));
@@ -402,6 +455,7 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
       // Whichever failed first, the other settles before the cleanup, so a
       // registration still being minted is known (and deleted) by then.
       stop.why = String((e as Error)?.message ?? e).slice(0, 100);
+      stop.wake?.();
       const [b, m] = await Promise.allSettled([booted, minted]);
       step = m.status === 'rejected' && m.reason === e ? 'register' : b.status === 'rejected' && b.reason === e ? 'boot' : step;
       throw e;
@@ -423,10 +477,13 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     const proc = await sbx(vm.orgId, 'POST', `/${id}/processes`, runJobProcess);
     const handle = proc.body?.handle;
     if (proc.status >= 400 || typeof handle !== 'string') throw new Error(`starting ${RUN_JOB} answered ${answerOf(proc)}`);
+    span(vm.traceId, 'runjob.started', Date.now(), { orgId: vm.orgId });
     const fed = await sbx(vm.orgId, 'POST', `/${id}/processes/${encodeURIComponent(handle)}/stdin`, jitStdin(jit.encoded_jit_config, { ...agentEnv, ...caches }));
     if (fed.status >= 400) throw new Error(`writing the JIT config to ${RUN_JOB} answered ${answerOf(fed)}`);
     // Bound to a job already (one fast enough to beat this write): it stays busy.
-    await db.update(runnerVms).set({ readyAt: new Date() }).where(eq(runnerVms.sandboxId, id));
+    const readyAt = new Date();
+    span(vm.traceId, 'runjob.fed', readyAt, { orgId: vm.orgId });
+    await db.update(runnerVms).set({ readyAt }).where(eq(runnerVms.sandboxId, id));
     await move(id, 'idle');
     cooldown.delete(`${vm.orgId}|${poolOf(repo.scope, vm.label)}`);
   } catch (e) {
@@ -457,8 +514,53 @@ class Paced extends Error {}
  * and the pool does not cool down.
  */
 async function pace(vm: Vm, answer: string): Promise<void> {
+  span(vm.traceId, 'spawn.paced', Date.now(), { orgId: vm.orgId, attrs: { answer: answer.slice(0, 200) } });
+  if (vm.traceId) { pacedTraces.add(vm.traceId); if (pacedTraces.size > 1_000) pacedTraces.delete(pacedTraces.values().next().value!); }
   await db.delete(runnerVms).where(and(eq(runnerVms.sandboxId, vm.sandboxId), eq(runnerVms.state, 'creating')));
-  console.log(`[runners] spawn of ${vm.runnerName} (${vm.repo} ${vm.label}) paced, the next pass tries again: ${answer}`);
+  // It started nothing: its grant of the spawn rate goes back (abuseResponse.ts).
+  returnSpawn(vm.orgId);
+  const ms = retryPaced(vm.orgId);
+  console.log(`[runners] spawn of ${vm.runnerName} (${vm.repo} ${vm.label}) paced, tried again within ${ms / 1000}s: ${answer}`);
+}
+
+// ── paced orgs ─────────────────────────────────────────────────────────────
+// A paced spawn's job is still queued, so any pass of its org tries again.
+// Rather than wait for the next full pass (PASS_MS), the org gets a pass of
+// its own PACED_RETRY_MS after the pace, doubling for each pace in a row up
+// to PACED_RETRY_MAX_MS. A create that goes through ends it. The room it
+// waits for is usually one of the org's own VMs ending, which only a pass
+// sees (run-job.sh's exit, runnerStopped); that pass reaps it before its own
+// demand step, so a reap needs no wake of its own.
+
+/** The first retry after a paced spawn. */
+export const PACED_RETRY_MS = 1_000;
+/** The longest gap between retries while the org stays paced: half a full pass. */
+export const PACED_RETRY_MAX_MS = PASS_MS / 2;
+/** The gap before the retry after `n` paces in a row (n >= 0). */
+export const pacedRetryGap = (n: number): number => Math.min(PACED_RETRY_MAX_MS, PACED_RETRY_MS * 2 ** Math.min(n, 10));
+/** Orgs whose last spawn was paced: paces in a row, when the retry runs, its timer. */
+const pacedOrgs = new Map<string, { n: number; due: number; timer: ReturnType<typeof setTimeout> | null }>();
+
+/** Schedule the org's retry (one at a time). Returns how soon it runs, in ms. */
+function retryPaced(orgId: string): number {
+  const now = Date.now();
+  const p = pacedOrgs.get(orgId) ?? { n: 0, due: 0, timer: null };
+  pacedOrgs.set(orgId, p);
+  if (p.timer) return Math.max(0, p.due - now);
+  const ms = pacedRetryGap(p.n);
+  p.n++;
+  p.due = now + ms;
+  p.timer = setTimeout(() => { p.timer = null; wokenOrgs.add(orgId); kick(); }, ms);
+  p.timer.unref?.();
+  return ms;
+}
+
+/** A create of the org's went through: no retry pending. */
+function pacingOver(orgId: string): void {
+  const p = pacedOrgs.get(orgId);
+  if (!p) return;
+  if (p.timer) clearTimeout(p.timer);
+  pacedOrgs.delete(orgId);
 }
 
 /** Record the failure, cool the (repo, label) down, and reap whatever the spawn made. */
@@ -668,6 +770,8 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   await eachLimit(watched, IO_CONCURRENCY, async (vm) => {
     const why = await runnerStopped(vm);
     if (!why) return;
+    // Its start trace: the guest read before the VM goes; the rest is filed in the background (runners/trace.ts).
+    await collectTrace(vm, (cmd) => sbx(vm.orgId, 'POST', `/${vm.sandboxId}/exec`, { cmd, timeout_ms: 1_500 }, TRACE_TIMEOUT_MS));
     const reason = jobOf.get(vm.sandboxId) === 'completed' ? 'job finished' : why;
     doomed.set(vm.sandboxId, { vm: tookUnknown.has(vm.sandboxId) ? { ...vm, state: 'busy' } : vm, reason });
   });
@@ -765,13 +869,24 @@ async function recover(): Promise<void> {
 
 /** The first error of a pass, as recorded for the heartbeat; null when every org's pass went through. */
 async function pass(orgs: string[]): Promise<string | null> {
-  if (!orgs.length) return null;
+  if (!orgs.length && !wokenOrgs.size) return null;
   const templatesReady = await readyRunnerTemplates();
   const now = Date.now();
   let failed: string | null = null;
-  for (const orgId of orgs) {
+  const line = [...orgs];
+  // An org a wake named since this pass began goes next, ahead of the rest
+  // of a full pass, rather than after all of it: a job queued mid-pass waits
+  // for one org's pass at most. Its own visit later in the line is dropped.
+  // Once per org per pass (nextOrgOfPass): a later wake for it waits for the
+  // next pass (kick's `again`), so wakes cannot keep this pass from ending.
+  const jumped = new Set<string>();
+  for (;;) {
     if (!leading()) return failed;
-    try { await passOrg(orgId, templatesReady, now); }
+    const next = nextOrgOfPass(line, wokenOrgs, jumped);
+    if (!next) break;
+    const orgId = next.orgId;
+    const at = next.woken ? Date.now() : now;
+    try { await passOrg(orgId, templatesReady, at); }
     catch (e: any) {
       console.warn(`[runners] pass for ${orgId} failed: ${e?.message ?? e}`);
       failed ??= `pass for ${orgId}: ${e?.message ?? e}`;
@@ -779,6 +894,8 @@ async function pass(orgs: string[]): Promise<string | null> {
   }
   woken.clear();
   for (const [k, c] of cooldown) if (c.until < now - 10 * 60_000) cooldown.delete(k);
+  // A paced org whose job went (cancelled, taken elsewhere) leaves its count behind.
+  for (const [k, p] of pacedOrgs) if (!p.timer && p.due < now - 10 * 60_000) pacedOrgs.delete(k);
   return failed;
 }
 
@@ -860,18 +977,56 @@ function kick(): void {
 
 // ── wakes from other processes ─────────────────────────────────────────────
 // A webhook delivery may land on a follower: it records the job and its
-// receipt, and its in-process wake reaches no one here. The leader looks for
-// those every FOLLOWER_WAKE_MS: receipts of the last WAKE_LOOKBACK_MS
-// (runner_webhook_deliveries_received_idx) whose job is still queued, joined
-// on runner_jobs' primary key. A job woken once (here or by an earlier look)
-// is not woken again.
+// receipt, and its in-process wake reaches no one here. So the follower hands
+// the wake on (dbWake.ts, a NOTIFY on RUNNER_WAKE_CHANNEL) and the leader
+// takes it as its own. Behind that, the leader still looks for such jobs:
+// receipts of the last WAKE_LOOKBACK_MS (runner_webhook_deliveries_received_idx)
+// whose job is still queued, joined on runner_jobs' primary key, every
+// FOLLOWER_WAKE_MS while cross-process wakes are not proven to arrive
+// (dbWakeHealthy), and every FOLLOWER_SCAN_MS while they are. A job woken
+// once (here or by an earlier look) is not woken again.
 
-/** How often the leader looks for jobs other processes recorded queued. */
+/** How often the leader looks for jobs other processes recorded queued, without cross-process wakes. */
 export const FOLLOWER_WAKE_MS = 1_000;
+/** How often it looks while cross-process wakes arrive: the backstop for a lost one. */
+export const FOLLOWER_SCAN_MS = 5_000;
 /** How far back each look reads receipts: past a slow commit, and a look that ran late. */
-const WAKE_LOOKBACK_MS = 5_000;
+const WAKE_LOOKBACK_MS = 3 * FOLLOWER_SCAN_MS;
+/** The NOTIFY channel a follower hands a job's wake to the leader on. */
+export const RUNNER_WAKE_CHANNEL = 'pt_runner_wake';
 /** Jobs this process has woken for, by org|job id, and when. */
 const wakeSeen = new Map<string, number>();
+
+/** A wake this process heard (its own webhook, or a follower's hand-off): the next pass, for its org, now. */
+function takeWake(j: RunnerWake, handedOff = false): void {
+  const k = `${j.orgId}|${j.jobId}`;
+  // The hand-off of a queued job this process already woke for (a look found it first): nothing new.
+  if (handedOff && j.status === 'queued' && wakeSeen.has(k)) return;
+  wakeSeen.set(k, Date.now());
+  if (j.status === 'queued') woken.add(keyOf(j.orgId, j.repo, j.label));
+  wokenOrgs.add(j.orgId);
+  kick();
+}
+
+/**
+ * A job this process recorded moved. A follower keeps nothing: it hands the
+ * wake to the leader (which also finds the row by followerWakes, or its pass).
+ */
+export function heardWake(j: RunnerWake): void {
+  if (!leading()) { publishDbWake(RUNNER_WAKE_CHANNEL, j); return; }
+  takeWake(j);
+}
+
+/** A follower's hand-off (RUNNER_WAKE_CHANNEL). */
+export function heardHandOff(j: unknown): void {
+  if (leading() && isRunnerWake(j)) takeWake(j, true);
+}
+
+const isRunnerWake = (j: unknown): j is RunnerWake => {
+  const w = j as RunnerWake | null;
+  return !!w && typeof w.orgId === 'string' && typeof w.repo === 'string' && typeof w.label === 'string'
+    && typeof w.jobId === 'number' && typeof w.status === 'string';
+};
 
 /** Wake for the jobs another process recorded queued in the last few seconds. Returns how many. */
 export async function followerWakes(now = Date.now()): Promise<number> {
@@ -906,21 +1061,16 @@ export function startRunnerController(leader: () => boolean): void {
   if (started) return;
   started = true;
   isLeader = leader;
-  onRunnerWake((j) => {
-    // A follower records the job and keeps nothing: the leader finds the row (followerWakes, or its pass).
-    if (!leading()) return;
-    wakeSeen.set(`${j.orgId}|${j.jobId}`, Date.now());
-    if (j.status === 'queued') woken.add(keyOf(j.orgId, j.repo, j.label));
-    wokenOrgs.add(j.orgId);
-    kick();
-  });
+  onRunnerWake(heardWake);
+  onDbWake(RUNNER_WAKE_CHANNEL, heardHandOff);
   setInterval(() => { fullDue = true; kick(); }, PASS_MS).unref?.();
-  let looking = false;
-  setInterval(() => {
-    if (looking || !leading()) return;
-    looking = true;
-    followerWakes().catch((e: any) => console.warn(`[runners] follower wakes: ${e?.message ?? e}`)).finally(() => { looking = false; });
-  }, FOLLOWER_WAKE_MS).unref?.();
+  // A timeout chain, not an interval: the gap follows dbWakeHealthy() look by look.
+  const look = () => {
+    const next = () => setTimeout(look, dbWakeHealthy() ? FOLLOWER_SCAN_MS : FOLLOWER_WAKE_MS).unref?.();
+    if (!leading()) { next(); return; }
+    followerWakes().catch((e: any) => console.warn(`[runners] follower wakes: ${e?.message ?? e}`)).finally(next);
+  };
+  setTimeout(look, FOLLOWER_WAKE_MS).unref?.();
   let polling = false;
   setInterval(() => {
     if (polling || !leading()) return;
@@ -948,6 +1098,9 @@ export async function passesSettled(): Promise<void> {
   while (running) await running;
 }
 
+/** Whether a retry of the org's paced spawn is scheduled (tests). */
+export const pacedRetryPending = (orgId: string): boolean => !!pacedOrgs.get(orgId)?.timer;
+
 /** Whether the (org, pool) is cooling down after failed spawns (tests). */
 export const coolingDown = (orgId: string) => [...cooldown.keys()].some((k) => k.startsWith(`${orgId}|`));
 
@@ -958,7 +1111,9 @@ export async function spawnsSettled(): Promise<void> {
 
 /** Forget all in-process state, as a fresh process would. */
 export function resetRunnerController(): void {
-  spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear();
+  spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear(); pacedTraces.clear();
+  for (const p of pacedOrgs.values()) if (p.timer) clearTimeout(p.timer);
+  pacedOrgs.clear();
   resetSafetyPoll(); resetSpawnRate(); resetCapState();
   ledLastPass = false; fullDue = true;
 }

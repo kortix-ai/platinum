@@ -53,8 +53,7 @@ func rewriteSnapConfigForRestore(cfgPath string, lim vmRateLimits) error {
 		stripNetHostMAC(c)
 	}
 	if applyVMRateLimitsToSnapConfig(c, lim) {
-		log.Printf("[host-agent] restore config %s: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
-			cfgPath, lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
+		log.Printf("[host-agent] restore config %s: rate limits %s", cfgPath, lim)
 	}
 	out, err := json.Marshal(c)
 	if err != nil {
