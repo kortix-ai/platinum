@@ -355,7 +355,9 @@ export const DESTROY_SITES = {
        + 'settings its pool is keyed on, its bucket is above its size or had no claim in browsers.warm_pool_idle_minutes, its '
        + 'sandbox stopped running, or its fill did not finish), and its sandbox. The mark is one '
        + 'UPDATE that requires pool_key still set: the claim clears it in the transaction that hands the browser to a caller, and '
-       + 'mints its first CDP URL only after, so a retired browser was never anyone\'s and holds nothing a caller made.',
+       + 'mints its first CDP URL only after, so a retired browser was never anyone\'s and holds nothing a caller made. A create '
+       + 'that finds no host with room retires the fewest pooled browsers on one host for it the same way (api/sandboxes.ts, '
+       + 'service.ts evictPooledFor).',
   },
   'browser-stranded-start': {
     file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',

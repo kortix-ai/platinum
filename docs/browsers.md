@@ -169,7 +169,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `fingerprint` | on | The desktop the browser presents. See [Fingerprint and proxies](browsers-identity.md). |
 | `proxy` | none | A proxy for the browser's traffic. See [Fingerprint and proxies](browsers-identity.md#route-through-your-own-proxy). |
 | `web_bot_auth` | `false` | Sign every request the browser sends. `true` signs under the platform's key, `{ key_id }` under one of your own. See [Fingerprint and proxies](browsers-identity.md#sign-requests-with-web-bot-auth). |
-| `cdp_access` | `full` | `restricted` keeps cookies and stored data out of reach of CDP clients. See [Restricted CDP](#restricted-cdp). |
+| `cdp_access` | `full` | `restricted` keeps cookies and stored data out of reach of CDP clients. A browser from a [sealed profile](browsers-profiles.md#seal-a-profile) is always `restricted`. See [Restricted CDP](#restricted-cdp). |
 | `console_events` | `false` | `true` sends the page's console calls and uncaught errors to your CDP client, and lets pages tell a client is attached. See [Console events](#console-events). |
 | `block_ads` | `false` | `true` never sends a request to a built-in list of ad, ad-measurement and analytics hosts, with or without a proxy: pages load with fewer connections and bytes. A page can tell those requests failed, as it can for a person's ad blocker. |
 | `solve_captchas` | `false` | `true` lets the browser click Cloudflare Turnstile checkboxes itself. See [Fingerprint and proxies](browsers-identity.md#let-the-browser-click-turnstile). |
@@ -328,7 +328,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"profile_id": "bpf_01...", "cdp_access": "restricted"}'
 ```
 
-The mode is set at create and cannot change. It applies to every CDP URL of the browser, the dashboard's live view included.
+The mode is set at create and cannot change. It applies to every CDP URL of the browser, the dashboard's live view included. A browser created from a [sealed profile](browsers-profiles.md#seal-a-profile) is restricted when you leave `cdp_access` out, and `"full"` fails with `400 sealed_profile_requires_restricted_cdp`.
 
 A restricted browser refuses:
 
@@ -414,7 +414,7 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `solve_captchas_rate_limited` | 429 | Your organization reached its hourly limit of browsers with `solve_captchas`. Retry after the `Retry-After` seconds, or create one without it. |
 | `browser_init_failed` | 500 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
 | `browser_cdp_restrict_failed` | 500 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
-| `browser_recording_failed` | 502 | `record: true`, and the recorder did not start in the new browser. Create it again. No browser is left behind. |
+| `browser_recording_failed` | 500 | `record: true`, and the recorder did not start in the new browser. Create it again. No browser is left behind. |
 | `browser_recording_unavailable` | 503 | `record: true`, and the region cannot reach the object storage that recordings are kept in. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. From `create`: the browser started, but its CDP URL could not be issued. The browser is kept. Retry with the same `Idempotency-Key`, or [mint a CDP URL](browsers-manage.md#mint-a-fresh-cdp-url) for the id in the message. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |

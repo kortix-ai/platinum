@@ -23,6 +23,7 @@ import {
 import { FileTooLargeToRead, WriteTooLargeForTransport } from '../invmAgent';
 import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { BrowserError } from '../browsers/service';
+import { upstreamRetryHint } from '../browsers/upstream';
 // One namespace: route tests mock this module with only what they use.
 import * as files from '../browsers/files';
 
@@ -39,7 +40,7 @@ const MULTIPART_ROOM = 64 * 1024;
 
 const on = (id: string, ok: boolean, metadata?: Record<string, unknown>) =>
   ({ resourceType: 'browser', resourceId: id, status: ok ? 'ok' as const : 'error' as const, ...(metadata ? { metadata } : {}) });
-const refusal = (c: any, e: BrowserError) => c.json({ error: e.message, code: e.code }, e.status as any);
+const refusal = (c: any, e: BrowserError) => { upstreamRetryHint(c, e); return c.json({ error: e.message, code: e.code }, e.status as any); };
 async function answer(c: any, fn: () => Promise<unknown>) {
   try { return c.json(await fn(), 200); }
   catch (e) { if (e instanceof BrowserError) return refusal(c, e); throw e; }
@@ -145,7 +146,7 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'control plane is at its in-memory body budget, retry shortly', code: e.code, retry_after_s: e.retryAfterS }, 503);
       }
       if (e instanceof FileTooLargeToRead) return c.json({ error: `the file is ${e.size} bytes, over the ${e.maxBytes} one download returns`, code: 'file_too_large' }, 413);
-      return c.json({ error: `the file could not be read from the browser: ${(e as Error)?.message ?? e}`, code: 'browser_files_failed' }, 502);
+      return refusal(c, new BrowserError(502, 'browser_files_failed', `the file could not be read from the browser: ${(e as Error)?.message ?? e}`));
     }
   })
 
@@ -228,7 +229,8 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof FileUploadSpoolExhausted) { c.header('retry-after', String(e.retryAfterS)); return fail(503, e.code, e.message, { retry_after_s: e.retryAfterS }); }
       if (e instanceof FileUploadReceiveTimeout) return fail(408, 'upload_timeout', e.message);
       if ((e as Error)?.name === 'AbortError') return new Response(JSON.stringify({ error: 'upload aborted' }), { status: 499, headers: { 'content-type': 'application/json' } });
-      return fail(502, 'browser_files_failed', `the file could not be written into the browser: ${(e as Error)?.message ?? e}`);
+      const up = new BrowserError(502, 'browser_files_failed', `the file could not be written into the browser: ${(e as Error)?.message ?? e}`);
+      return fail(up.status, up.code, up.message);
     } finally {
       await spool?.dispose();
     }

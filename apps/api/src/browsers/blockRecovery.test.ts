@@ -96,6 +96,11 @@ describe('which exit a residential switch keeps', () => {
     // A browser whose zone was never known keeps any zone.
     expect(switchRefusal({ ip: '38.148.86.94', timezone: 'America/Denver' }, { exit_ip: null, timezone: null }, t)).toBeNull();
   });
+  test('with the quality filter, an exit from a hosting or proxy network is passed over; without it, kept', () => {
+    expect(switchRefusal({ ip: '154.6.49.203', timezone: 'America/New_York', asn: 21743 }, view, t, true)?.message).toContain('AS21743 is a hosting or proxy network');
+    expect(switchRefusal({ ip: '154.6.49.203', timezone: 'America/New_York', asn: 21743 }, view, t)).toBeNull();
+    expect(switchRefusal({ ip: '76.89.108.134', timezone: 'America/New_York', asn: 20001 }, view, t, true)).toBeNull();
+  });
   test('a targeted browser\'s exit stays in its network', () => {
     expect(switchRefusal({ ip: '1.2.3.4', timezone: 'America/New_York', asn: 7922 }, view, targetOf({ country: 'us', asn: 701 }))?.code).toBe('proxy_exit_asn_mismatch');
   });

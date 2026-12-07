@@ -538,7 +538,7 @@ An idle pause, a resume on connect, and a Chromium restart send no browser event
 | `handoff_active` | 409 | The browser already has an active handoff. |
 | `bad_request` | 400 | For `allowed_origins`: a `view` link, a value that is not an `http` or `https` origin on the public web, more than 20, or `allow_subdomains` on a public suffix such as `github.io`. |
 | `no_active_handoff` | 409 | There is no active handoff to complete. |
-| `browser_recording_hold_failed` | 502 | A handoff with `block: "all"` on a [recorded](browsers-recordings.md) browser, and the recording could not be paused. The handoff was not started. |
+| `browser_recording_hold_failed` | 500 | A handoff with `block: "all"` on a [recorded](browsers-recordings.md) browser, and the recording could not be paused. The handoff was not started. |
 | `sandbox_deleting` | 409 | The browser is being deleted at the end of its `max_duration_minutes`. |
 | `browser_not_ready` | 503 | Chromium is not answering, bringing a restricted browser up to date failed, or a `solve_captchas` browser could not stop its solver for a handoff. Retry after the `Retry-After` seconds. After a `resume` that answers it, ask for a CDP URL: the browser is running. |
 | `browser_cdp_restrict_stale` | 409 | A restricted browser created under earlier rules failed to come up to date three times within an hour. Its URLs no longer work. Create a new browser from the same profile. |

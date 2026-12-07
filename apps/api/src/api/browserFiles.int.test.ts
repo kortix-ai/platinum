@@ -62,6 +62,8 @@ let writeMs = 0;
 const staged = new Map<string, Uint8Array>();
 /** An upload's parts as written, and the part count of each join. */
 const partFiles = new Map<string, Uint8Array>();
+/** The guest's free disk the parts step reports (KB); undefined = not reported. */
+let guestFreeKb: number | undefined;
 /** Part writes the guest has begun (each reads its whole range first, then takes `writeMs`). */
 let partWritesStarted = 0;
 const joins: number[] = [];
@@ -95,7 +97,7 @@ mock.module('../invmAgent', () => ({
       if (mode === 'remove') return answer(which.delete(rest[0]!) ? { ok: true } : { ok: false, code: 'not_found', error: 'no such file' });
     }
     // An upload over one transport write: the parts directory, then the join (files.ts writeInParts).
-    if (cmd[0] === 'sh' && cmd[3] === 'mkdir') return answer({ ok: true });
+    if (cmd[0] === 'sh' && cmd[3] === 'mkdir') return answer({ ok: true, ...(guestFreeKb === undefined ? {} : { free_kb: guestFreeKb }) });
     if (cmd[0] === 'sh' && cmd[3] === 'join') {
       const [dest, , ...names] = cmd.slice(4);
       const bufs = names.map((n) => partFiles.get(n));
@@ -353,6 +355,44 @@ dbTest('a browser started from a sealed profile: its downloads are served only w
   expect((await json(orgA, 'GET', `/v1/browsers/${c.id}/downloads`)).body.code).toBe('profile_sealed');
 });
 
+dbTest('the downloads refusal follows the browser\'s seal, not its profile\'s row: a mark from a load or a save, and a sealed profile deleted since', async () => {
+  const refused = async (id: string) => {
+    for (const path of [`/v1/browsers/${id}/downloads`, `/v1/browsers/${id}/downloads/Cookies`]) {
+      const r = await json(orgA, 'GET', path);
+      expect([path, r.status, r.body.code]).toEqual([path, 403, 'profile_sealed']);
+    }
+  };
+  // (a) Started from no profile, then marked: as load-profile of a sealed profile, or a save into one, marks it.
+  const plain = await newBrowser({ name: 'files-marked' });
+  disk(plain.sandbox_id).downloads.set('Cookies', PDF);
+  expect((await json(orgA, 'GET', `/v1/browsers/${plain.id}/downloads`)).status).toBe(200);
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${plain.id}`;
+  await refused(plain.id);
+  // (b) Started from a profile sealed since (marked at the seal), then the profile is deleted.
+  const q = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-sealed-deleted' });
+  const c = await newBrowser({ name: 'files-sealed-deleted', profile_id: q.body.id });
+  disk(c.sandbox_id).downloads.set('Cookies', PDF);
+  expect((await json(orgA, 'PATCH', `/v1/browsers/profiles/${q.body.id}`, { exportable: false })).status).toBe(200);
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${q.body.id}`)).status).toBe(200);
+  await refused(c.id);
+  // (c) Its profile sealed in another region (no mark here), then deleted before this browser was asked.
+  const r = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-sealed-elsewhere' });
+  const d = await newBrowser({ name: 'files-sealed-elsewhere', profile_id: r.body.id });
+  disk(d.sandbox_id).downloads.set('Cookies', PDF);
+  await pg`UPDATE browser_profiles SET exportable = false WHERE id = ${r.body.id}`;
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${d.id}`)[0].sealed_at).toBeNull();
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${r.body.id}`)).status).toBe(200);
+  await refused(d.id);
+  // Never read from the guest.
+  for (const b of [plain, c, d]) expect(guestSteps.filter((g) => g.sandboxId === b.sandbox_id && g.argv.some((x) => x.includes('Cookies')))).toEqual([]);
+  // An exportable profile deleted leaves its browsers' downloads served.
+  const e = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-open-deleted' });
+  const f = await newBrowser({ name: 'files-open-deleted', profile_id: e.body.id });
+  disk(f.sandbox_id).downloads.set('x.pdf', PDF);
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${e.body.id}`)).status).toBe(200);
+  expect((await json(orgA, 'GET', `/v1/browsers/${f.id}/downloads`)).status).toBe(200);
+});
+
 dbTest('two uploads at once cannot both pass the browser\'s total', async () => {
   const b = await newBrowser({ name: 'files-upload-race' });
   disk(b.sandbox_id).uploads.set('filler.bin', new Uint8Array(1));
@@ -462,3 +502,19 @@ dbTest('a multipart upload of a file over a few hundred KB completes (its byte r
   expect(await res.json()).toMatchObject({ name: 'scan 2026.pdf', size: pdf.length, sha256: sha(pdf) });
   expect(sha(disk(b.sandbox_id).uploads.get('scan 2026.pdf')!)).toBe(sha(pdf));
 }, 30_000);
+
+dbTest('an upload the browser has no disk for is refused up front with the numbers (507), and nothing is written', async () => {
+  const b = await newBrowser({ name: 'files-disk-full' });
+  const big = noise(realInvm.maxWriteFilePayloadBytes() + 2 ** 20);
+  guestFreeKb = 10 * 1024; // 10 MB free
+  try {
+    const before = partFiles.size;
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=big2.bin`, { body: big, headers: { 'content-length': String(big.length) } });
+    expect(res.status).toBe(507);
+    const body = await res.json() as any;
+    expect(body.code).toBe('browser_disk_full');
+    expect(body.error).toMatch(/has 10 MB free/);
+    expect(partFiles.size).toBe(before);
+    expect(disk(b.sandbox_id).uploads.has('big2.bin')).toBe(false);
+  } finally { guestFreeKb = undefined; }
+}, 60_000);

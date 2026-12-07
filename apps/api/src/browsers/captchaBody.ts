@@ -23,6 +23,9 @@ export type CaptchaSettings = {
   /** The auto ladder clicks a Cloudflare challenge page's checkbox (guest/captcha-agent.cjs, the click rung):
    *  set at create from captchaClickEnabled, never from a request, and never shown in a read. */
   click?: boolean;
+  /** The auto ladder drags DataDome's "slide right" CAPTCHA itself (guest/captcha-agent.cjs, the slide rung):
+   *  set at create from captchaSlideEnabled, never from a request, and never shown in a read. */
+  slide?: boolean;
 };
 
 /** The create's `captcha`. */

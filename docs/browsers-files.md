@@ -126,4 +126,4 @@ The browser must be `running`. A paused browser answers `409 browser_not_running
 | `browser_not_running` | 409 | The browser is not `running`. Resume it. |
 | `payload_too_large` | 413 | The upload is over 100 MiB. |
 | `uploads_full` | 413 | The upload would take the browser past 1 GiB of uploads. Delete some first. |
-| `browser_files_failed` | 502 | The browser's files could not be read or written. Retry. |
+| `browser_files_failed` | 500 | The browser's files could not be read or written. Retry. |

@@ -13,6 +13,7 @@ import { EXTENSIONS_PER_BROWSER, extensionsForCreate } from '../browsers/extensi
 import { CredentialRefs, NOT_ENABLED, browserCredentialUseRoute, browserCredentialsRoute, credentialsOn } from './browserCredentials';
 import { credentialIdsFor } from '../browsers/credentials';
 import { getProfile, profileLoader } from '../browsers/profiles';
+import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from '../browsers/sealedSandbox';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browserEventsRoute } from './browserEvents';
@@ -33,6 +34,7 @@ import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
+import { upstreamRetryHint } from '../browsers/upstream';
 
 // The browser's fingerprint (browsers/fingerprint.ts): who the browser says it is, drawn from
 // the saved profile (or the browser) so a profile always comes back as the same machine. The
@@ -122,6 +124,7 @@ const bad = (c: any, e: z.ZodError) =>
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
 function refusal(c: any, e: BrowserError) {
   if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
+  upstreamRetryHint(c, e);
   return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
 }
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
@@ -224,7 +227,14 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const loadProfile = profile_id ? () => profileLoader(auth, profile_id) : undefined;
       const loaded = loadProfile && !holds ? await loadProfile() : undefined;
       // An unknown profile is a 404 before anything else, held or not.
-      if (holds) await getProfile(auth, profile_id!);
+      const heldView = holds ? await getProfile(auth, profile_id!) : undefined;
+      // A sealed profile's browser has restricted CDP (browsers/sealedSandbox.ts SEALED_NEEDS_RESTRICTED):
+      // left out, cdp_access is "restricted"; "full" is refused before anything is made. A holding create
+      // reads the seal again at its lease (browsers/service.ts), and refuses a profile sealed in between.
+      if (loaded ? loaded.sealed : heldView ? !heldView.exportable : false) {
+        if (input.cdp_access === 'full') throw new BrowserError(400, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('create'));
+        input.cdp_access = 'restricted';
+      }
       // Extensions are the org's own, and none that could export cookies goes into a browser with
       // restricted CDP or a sealed profile: refused here, before anything is made. The seal is the
       // one the read above saw (the mark the browser gets); a holding create's is read at its lease,

@@ -123,14 +123,17 @@ const listing = (a: { files: GuestFile[]; count: number; total_bytes: number }) 
 });
 
 /**
- * A browser started from a sealed profile whose CDP is full access: a client of it can send a tab to
- * file:// and so save the profile's cookie database as a download, so its downloads are not served
- * (403 profile_sealed). A restricted browser's managed policy and filter keep every tab off file://
- * (its filter file, written at create and never removed, says it is one). The seal is the profile's
- * now; a seal #4002 marks on the browser itself joins it there.
+ * A browser that holds a sealed profile's state and whose CDP is full access: a client of it can send a
+ * tab to file:// and so save the profile's cookie database as a download, so its downloads are not
+ * served (403 profile_sealed). A restricted browser's managed policy and filter keep every tab off
+ * file:// (its filter file, written at create and never removed, says it is one). The seal is the
+ * browser's (service.ts browserSealed): its own mark (a create from a sealed profile, load-profile, a
+ * save into one), its profile sealed since, or deleted while sealed. Never only the profile as it is
+ * now: a browser keeps what it loaded after its profile is deleted, and holds a sealed state it
+ * loaded or saved whatever profile it started from.
  */
-async function refuseSealedFullAccess(sid: string): Promise<void> {
-  if (!await service.browserProfileSealed(sid)) return;
+async function refuseSealedFullAccess(browserId: string, sid: string): Promise<void> {
+  if (!await service.browserSealed(browserId)) return;
   let restricted = false;
   try { restricted = (await execInvm(sid, ['test', '-f', CDP_FILTER_FILE], STEP_TIMEOUT_MS))?.exit_code === 0; } catch { /* unknown: refused */ }
   if (!restricted) {
@@ -142,7 +145,7 @@ async function refuseSealedFullAccess(sid: string): Promise<void> {
 /** GET /v1/browsers/:id/downloads */
 export async function listDownloads(auth: AuthCtx, id: string) {
   const sid = await ownSandbox(auth, id);
-  await refuseSealedFullAccess(sid);
+  await refuseSealedFullAccess(id, sid);
   const a = await step(sid, listFilesCmd(DOWNLOAD_DIR, BROWSER_USER, `${SUMS_DIR}/downloads`, FILES_LIST_MAX, RUNNING_FILE), LIST_TIMEOUT_MS);
   const { files, total_bytes, truncated } = listing(a);
   // Still downloading: they count toward the caps, and DELETE of one's name cancels it.
@@ -166,7 +169,7 @@ export async function openDownload(auth: AuthCtx, id: string, rawName: string, s
   const name = fileName(rawName);
   if (!name) throw badName();
   const sid = await ownSandbox(auth, id);
-  await refuseSealedFullAccess(sid);
+  await refuseSealedFullAccess(id, sid);
   const staged = await step(sid, stageFileCmd(DOWNLOAD_DIR, BROWSER_USER, name, STAGE_DIR, ulid()));
   const done = () => { void deletePath(sid, staged.path).catch(() => {}); };
   try {
@@ -217,15 +220,22 @@ export function partRanges(size: number, partBytes: number): Array<{ start: numb
   return out;
 }
 
-/** The guest step that joins `parts` (in order) into `dest`: through a temp file in PARTS_DIR, then renamed over
- *  `dest`, so a reader sees the old file or the whole new one. Paths are arguments, never spliced into the script.
- *  `dest`'s directory is made first (root's, 0755): a browser's first upload larger than one write is a join, and
- *  only a one-write upload made UPLOAD_DIR before (Dev 2026-12-07: every such first upload answered 502).
- *  The parts and the temp file are removed whatever happens. Answers the step's one JSON line. */
+/** The guest step that joins `parts` (in order) into `dest`: the first part becomes the temp file and each next part is
+ *  appended to it and removed at once, so the disk holds at most the file plus one part (a join that copied every part
+ *  first needed twice the file free, and a 100 MB upload failed in fresh browsers with ~150 MB free, Dev 12-06). Then
+ *  mode 0644 and a rename over `dest`, so a reader sees the old file or the whole new one. Paths are arguments, never
+ *  spliced into the script. `dest`'s directory is made first (root's, 0755): a browser's first upload larger than one
+ *  write is a join, and only a one-write upload made UPLOAD_DIR before (Dev 2026-12-07: every such first upload
+ *  answered 502). On failure the temp file and every part left are removed, and the answer names the step and the
+ *  free space. Answers the step's one JSON line. */
 export function joinPartsCmd(dest: string, joined: string, parts: string[]): string[] {
   const script = 'dest=$1; tmp=$2; shift 2; '
-    + 'if mkdir -p -m 0755 -- "$(dirname -- "$dest")" && cat -- "$@" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$dest"; '
-    + 'then rm -f -- "$@"; echo \'{"ok":true}\'; else rc=$?; rm -f -- "$tmp" "$@"; echo "{\\"ok\\":false,\\"code\\":\\"join_failed\\",\\"error\\":\\"exit $rc\\"}"; fi';
+    + 'fail() { msg=$1; shift; rm -f -- "$tmp" "$@"; free=$(df -Pk -- "${tmp%/*}" 2>/dev/null | awk \'NR==2{print $4}\'); '
+    + 'printf \'{"ok":false,"code":"join_failed","error":"%s (%s KB free)"}\\n\' "$msg" "${free:-?}"; exit 0; }; '
+    + 'mkdir -p -m 0755 -- "$(dirname -- "$dest")" || fail "upload directory" "$@"; '
+    + 'mv -f -- "$1" "$tmp" || fail "first part" "$@"; shift; '
+    + 'n=1; for p in "$@"; do cat -- "$p" >> "$tmp" || fail "append part $n" "$@"; rm -f -- "$p"; n=$((n+1)); shift; done; '
+    + 'chmod 0644 -- "$tmp" || fail "chmod"; mv -f -- "$tmp" "$dest" || fail "rename"; echo \'{"ok":true}\'';
   return ['sh', '-c', script, 'join', dest, joined, ...parts];
 }
 
@@ -241,7 +251,14 @@ async function writeInParts(
   const joined = `${PARTS_DIR}/${tag}-all`;
   let sha256: string;
   try {
-    await step(sid, ['sh', '-c', 'mkdir -p -m 0700 -- "$1" && echo \'{"ok":true}\'', 'mkdir', PARTS_DIR]);
+    // The parts and the joined file need the file plus one part on the guest's disk: refuse up front, with the numbers,
+    // rather than fail at the join.
+    const prep = await step(sid, ['sh', '-c', 'mkdir -p -m 0700 -- "$1" && printf \'{"ok":true,"free_kb":%s}\\n\' "$(df -Pk -- "$1" | awk \'NR==2{print $4}\')"', 'mkdir', PARTS_DIR]);
+    const need = size + partBytes + 8 * 2 ** 20;
+    if (typeof prep?.free_kb === 'number' && prep.free_kb * 1024 < need) {
+      throw new service.BrowserError(507, 'browser_disk_full', `this browser has ${Math.floor(prep.free_kb / 1024)} MB free on its disk; a ${Math.ceil(size / 2 ** 20)} MB upload needs ${Math.ceil(need / 2 ** 20)} MB. `
+        + 'Delete uploads or downloads first, or create the browser with a larger disk.');
+    }
     let next = 0;
     let stopped = false;
     const worker = async () => {

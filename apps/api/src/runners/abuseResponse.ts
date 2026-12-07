@@ -36,7 +36,7 @@ import { invalidateOrgSuspension } from '../orgSuspension';
 import { installationGh, repoPath, type GhFn } from './github';
 import { egressHits, poolAddresses, type Egress } from './blocklist';
 import { runnerAbuseFlags, runnerVms } from './schema';
-import { API_RUNNER_KEY, API_RUNNER_VALUE, apiRunnerVm, deleteApiRunner } from './apiRunners';
+import { apiRunnerVm, deleteApiRunner } from './apiRunners';
 import { ulid } from 'ulid';
 
 const RATE_WINDOW_MS = 60_000;
@@ -281,18 +281,41 @@ export async function onEgressSample(sandboxId: string, egress: readonly Egress[
   return 'none';
 }
 
-/** Every live runner VM of a suspended org is stopped, API runner VMs deleted. Returns the sandboxes it stopped. */
-export async function stopSuspendedOrgs(): Promise<string[]> {
-  const rows = await sql<Array<{ sandbox_id: string; reason: string }>>`
-    SELECT v.sandbox_id, s.reason FROM runner_vms v JOIN org_suspensions s ON s.org_id = v.org_id AND s.expires_at > now()
-    WHERE v.state IN ('booting', 'idle', 'busy')`;
-  const out: string[] = [];
-  for (const r of rows) if ((await stopRunnerJob(r.sandbox_id, `org suspended: ${r.reason}`)).stopped) out.push(r.sandbox_id);
-  const api = await sql<Array<{ id: string; org_id: string; reason: string }>>`
-    SELECT x.id, x.org_id, o.reason FROM sandboxes x JOIN org_suspensions o ON o.org_id = x.org_id AND o.expires_at > now()
-    WHERE x.deleted_at IS NULL AND x.state NOT IN ('deleted', 'failed-start') AND x.metadata->>${API_RUNNER_KEY} = ${API_RUNNER_VALUE}
+/**
+ * The live API runner VMs of these orgs, by sandboxes_live_api_runner_idx: its
+ * predicate with the runner key and value as SQL literals (a parameter can
+ * never match a partial index), keyed by org. Exported with its client as an
+ * argument so the tests plan this exact statement.
+ */
+export const liveApiRunnersOfOrgs = (q: typeof sql, orgIds: readonly string[]) => q<Array<{ id: string; org_id: string }>>`
+    SELECT x.id, x.org_id FROM sandboxes x
+    WHERE x.org_id = ANY(${[...orgIds]}::text[])
+      AND x.deleted_at IS NULL AND x.state NOT IN ('deleted', 'failed-start') AND (x.metadata->>'runner') = 'api'
       AND NOT EXISTS (SELECT 1 FROM runner_vms v WHERE v.sandbox_id = x.id)`;
-  for (const r of api) if (await deleteApiRunner(r.org_id, r.id, `org suspended: ${r.reason}`)) out.push(r.id);
+
+/**
+ * Every live runner VM of a suspended org is stopped, API runner VMs deleted.
+ * Returns the sandboxes it stopped.
+ *
+ * The active suspensions are read first, and with none (the usual case) the
+ * pass reads nothing else. Prod 2026-12-07: the join from sandboxes walked all
+ * ~80k live rows and detoasted their metadata, 27 s every 30 s, for 3
+ * suspensions none of whose orgs had a live API runner.
+ */
+export async function stopSuspendedOrgs(): Promise<string[]> {
+  const suspended = await sql<Array<{ org_id: string; reason: string }>>`
+    SELECT org_id, reason FROM org_suspensions WHERE expires_at > now()`;
+  if (!suspended.length) return [];
+  const reasons = new Map(suspended.map(s => [s.org_id, s.reason]));
+  const orgIds = [...reasons.keys()];
+  const rows = await sql<Array<{ sandbox_id: string; org_id: string }>>`
+    SELECT v.sandbox_id, v.org_id FROM runner_vms v
+    WHERE v.org_id = ANY(${orgIds}::text[]) AND v.state IN ('booting', 'idle', 'busy')`;
+  const out: string[] = [];
+  for (const r of rows) if ((await stopRunnerJob(r.sandbox_id, `org suspended: ${reasons.get(r.org_id)}`)).stopped) out.push(r.sandbox_id);
+  for (const r of await liveApiRunnersOfOrgs(sql, orgIds)) {
+    if (await deleteApiRunner(r.org_id, r.id, `org suspended: ${reasons.get(r.org_id)}`)) out.push(r.id);
+  }
   return out;
 }
 

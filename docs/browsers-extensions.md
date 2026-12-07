@@ -103,7 +103,7 @@ A browser created with an extension keeps its copy after you delete it.
 An extension's code runs on its own, with the powers its permissions give it, and can talk to any site. Two kinds of browser promise more than that allows:
 
 - A browser with [restricted CDP](browsers.md#restricted-cdp) promises that its cookies cannot be exported through CDP.
-- A [sealed profile](browsers-profiles.md#seal-a-profile) promises that its state never leaves Platinum through an API key. A full-CDP browser started from it can still read its cookies over CDP: that is the client you chose. An extension is not that client, so a sealed profile holds it to the same rule, whatever the browser's CDP access.
+- A [sealed profile](browsers-profiles.md#seal-a-profile) promises that its state never leaves Platinum through an API key. Its browsers run with restricted CDP, so no CDP client reads its cookies, and an extension is held to the same rule.
 
 So such a browser takes an extension only if every permission it asks for, optional ones included, is on this list, and every content script it declares runs in the page's own world (`"world": "MAIN"`):
 
@@ -161,4 +161,4 @@ With no extension attached, a browser is unchanged. An attached extension shows 
 | `extension_limit` | 409 | Your organization holds 50 extensions. Delete one first. |
 | `payload_too_large` | 413 | The upload is over 10 MiB. |
 | `extension_upload_busy` | 429 | Another extension upload of your organization is in progress. Retry after `Retry-After`. |
-| `browser_extension_load_failed` | 502 | The extensions could not be put into the browser, or Chromium did not load one (the message gives its reason). No browser is left behind. |
+| `browser_extension_load_failed` | 500 | The extensions could not be put into the browser, or Chromium did not load one (the message gives its reason). No browser is left behind. |

@@ -1559,7 +1559,7 @@ dbTest('a profile\'s timezone stays with its exit: a failed lookup keeps the zon
     // The same IP placed outside the proxy's country is not served either (it was served with this zone before the country rule).
     proxyAnswer = ok('198.51.100.30', 'America/Toronto', 'CA');
     const outside = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
-    expect([outside.status, outside.body.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+    expect([outside.status, outside.body.code]).toEqual([500, 'proxy_exit_country_mismatch']);
     expect((await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`)[0].exit_zones['managed:US']).toMatchObject({ ip: '198.51.100.30', tz: z1 });
     expect(await create(ok('198.51.100.30', z1))).toMatchObject({ zone: z1, shown: z1 });
     // The provider replaced the exit: the new IP's zone, kept from then on.
@@ -2120,7 +2120,9 @@ dbTest('no exit in the country after three exits fails the create closed with pr
   exitBySession = [LISBON, LISBON, '{"ok":true,"status":200,"body":{"ip":"203.0.113.11","country":"DE"}}', US_EXIT];
   try {
     const r = await call(orgA, 'POST', '/v1/browsers', { name: 'no-us-exit', proxy: { type: 'managed', country: 'us' } });
-    expect(r.status).toBe(502);
+    // A coded 500, never a 502 the edge would swallow; a POST gets no retry hint (the SDKs never retried it).
+    expect(r.status).toBe(500);
+    expect(r.headers?.get?.('should-retry') ?? null).toBeNull();
     expect(r.body.code).toBe('proxy_exit_country_mismatch');
     expect(r.body.error).toContain("no residential exit in US was found after 3 tries (the exits' countries: PT, PT, DE");
     const [row] = await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = 'no-us-exit'`;
@@ -2136,7 +2138,7 @@ dbTest('no exit in the country after three exits fails the create closed with pr
     guestCalls.length = 0; pushes.length = 0; pushOk = false;
     exitBySession = [LISBON, US_EXIT];
     const stuck = await call(orgA, 'POST', '/v1/browsers', { name: 'no-move', proxy: { type: 'managed', country: 'us' } });
-    expect([stuck.status, stuck.body.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+    expect([stuck.status, stuck.body.code]).toEqual([500, 'proxy_exit_country_mismatch']);
     expect(stuck.body.error).toContain('no other exit could be set up (the host did not take the new exit in time)');
     expect(pushes).toHaveLength(1);
   } finally {
@@ -3150,7 +3152,7 @@ dbTest('a profile whose exits were all elsewhere starts its next browser past ev
     calls.length = 0; pushes.length = 0;
     exitBySession = [LISBON, LISBON, LISBON, US_EXIT];
     const refused = await call(orgA, 'POST', '/v1/browsers', { name: 'refused-profile', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
-    expect([refused.status, refused.body.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+    expect([refused.status, refused.body.code]).toEqual([500, 'proxy_exit_country_mismatch']);
     expect(refused.body.error).toContain("the profile's next browser starts on exits not tried here: create it again, or ask for another country");
     expect(pushes).toHaveLength(2);
     // Recorded past the last exit tried (2), though no exit was accepted.
