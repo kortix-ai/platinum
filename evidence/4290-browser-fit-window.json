@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-fit-window",
   "pr": 4290,
-  "commit": "f02c9ca6b1eb",
+  "commit": "cc5bbf8a8389",
   "claim": "In control, the page reads exactly the person's area (1180x690 asked, read) with screen.* unchanged; the end restores the window exactly; watching never resizes.",
   "rollback": "Unset limits.org_overrides[org].browserFitWindow (or flags.browser_fit_window): Platinum.fitWindow is refused and every view scales the page to fit, as before; a window already fitted is still put back. Or revert the PR.",
   "metrics": [
@@ -38,18 +38,18 @@
     {
       "id": "apps/api/src/browsers/fitWindow.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/fitWindow.test.ts (3 pass): a refused restore is asked again and true once every window is back; one refused throughout is false at its budget; no proxy or no answer is false",
+      "command": "cd apps/api && bun test src/browsers/fitWindow.test.ts (4 pass): a refused restore is asked again and true once every window is back; one refused throughout is false; no proxy or no answer is false; exit 9 (guest predates fitting) is true at once, asked once",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On the reviewed head dce3fbc39: 2 of 3 fail (one ask, no retry: the restore that clears on the second ask returns false; the guard test passes)."
+      "without_change": "On dce3fbc39: 2 of 3 fail (one ask, no retry). On ce0fe0299: the exit-9 test fails (retried until its budget ran out, false after 1758 ms)."
     },
     {
       "id": "apps/api/src/browsers/guest/cdp-proxy-fit.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-fit.test.ts (4 pass, 3.4 s): the proxy against a scripted Chromium; a refused restore exits 7 and keeps the window, the proxy's retry puts it back; a proxy started again restores the original bounds; a request asked 2.5 s ago with 4 s left is refused; a restore with no record puts the fingerprint's window back",
+      "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-fit.test.ts (7 pass): the proxy against a scripted Chromium; refused restores exit 7 and are retried; a restarted proxy restores; aged requests refused; no-record restores touch no window unless the state was lost; a failed fallback is retried, never done; bad saved bounds never sent",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On the reviewed head dce3fbc39: 4 of 4 fail (a refused restore exits 0 and drops the window; a restarted proxy restores 0 windows; the aged request is fitted; no fallback)."
+      "without_change": "On dce3fbc39: 4 of 4 then-written tests fail. On ce0fe0299: 4 of the 4 re-review tests fail (no-record restore resized an agent-sized window; a failed fallback read as done on the next ask; invalid saved bounds sent to Chromium; the lost-state case lacks its log line)."
     },
     {
       "id": "apps/api/src/browsers/guest/cdp-proxy-fit.e2e.test.ts",
