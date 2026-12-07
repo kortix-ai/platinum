@@ -477,6 +477,15 @@ dbTest('handoff on a browser whose CAPTCHA agent clicks challenge pages (captcha
     await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
     await Bun.sleep(100);
     expect(holds().at(-1)).toEqual({ sid: sandboxId, cmd: captchaHoldClearCmd(h2.body.handoff.id) });
+
+    // The platform rung (captcha.platform_auto: it reloads pages after a switch) is held the same way.
+    await pg`UPDATE browsers SET captcha = ${pg.json({ solve: 'manual', platform_auto: true })} WHERE id = ${browserId}`;
+    guestCmds.length = 0;
+    const h3 = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
+    expect(h3.status).toBe(200);
+    expect(holds()).toEqual([{ sid: sandboxId, cmd: captchaHoldCmd(Date.parse(h3.body.handoff.expires_at), h3.body.handoff.id) }]);
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await Bun.sleep(100);
   } finally {
     await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
     await Bun.sleep(100);

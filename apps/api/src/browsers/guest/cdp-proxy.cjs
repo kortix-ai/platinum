@@ -348,7 +348,32 @@ const REFIT_FILE = path.join(path.dirname(FP_FILE), 'refit');
 const REFIT_WAIT_MS = 5000;
 /** The window before the claim's, once one was applied: a new window that has it is resized too. */
 let refitted = null;
+/** The browser's platform switched while it runs (guest/captcha-agent.cjs, the platform rung, browserPlatformAuto): root
+ *  writes the fingerprint with the other platform's identity (FP_FILE) and a nonce here, then sends this proxy SIGUSR2.
+ *  Every session it prepared gets the new identity for its next document: the user agent and its client hints, and
+ *  the init script (the old one removed, the new one added); a worker started from then on gets it too. Chromium is not
+ *  restarted, so a client stays connected; its pages run the new identity once they load again, which the agent does.
+ *  `persona <nonce>: <platform> (<n> sessions)` is logged once done, which the agent waits for; `persona <nonce>
+ *  failed` when there was no session or no fingerprint. */
+const PERSONA_FILE = path.join(path.dirname(FP_FILE), 'persona');
+/** The last switch put on: its nonce, if root's file is still there at a later SIGUSR2, is no request (a refit is). */
+let personaDone = '';
+function personaRequest() {
+  let nonce = '';
+  try { nonce = fs.readFileSync(PERSONA_FILE, 'utf8').trim(); } catch { return false; }
+  if (!/^[\w-]{1,64}$/.test(nonce) || nonce === personaDone) return false;
+  personaDone = nonce;
+  // The agent (root) removes it once it reads the answer; this proxy (kernel) cannot in root's directory.
+  try { fs.unlinkSync(PERSONA_FILE); } catch { /* root's */ }
+  (async () => {
+    if (!injector.ok) await Promise.race([injector.ready, sleep(REFIT_WAIT_MS)]);
+    const r = injector.repersona ? await injector.repersona() : null;
+    log(r ? `persona ${nonce}: ${r.platform} (${r.n} sessions)` : `persona ${nonce} failed: no fingerprint or no session`);
+  })().catch((e) => log(`persona ${nonce} failed: ${e.message}`));
+  return true;
+}
 process.on('SIGUSR2', () => {
+  if (personaRequest()) return;
   let nonce = '';
   try { nonce = fs.readFileSync(REFIT_FILE, 'utf8').trim(); } catch { /* none written */ }
   if (!/^[\w-]{1,64}$/.test(nonce)) { log('refit: SIGUSR2 with no request'); return; }
@@ -492,7 +517,7 @@ function matchVersion(f, product) {
 // `call` sends the session a command; `held` counts the pages being created with a URL whose
 // documents it pauses, `admitting` the paused requests not yet let go, and `fetching` is the
 // Fetch.enable on its way or answered.
-const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null };
+const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null, repersona: null };
 /** The Chromium (its browser target's path) whose start page has had the focus: a session opened
  *  again on the same Chromium leaves its pages as they are. */
 let focusedOn = null;
@@ -546,11 +571,16 @@ const CHROME_ORDER = ['device-memory', 'sec-ch-device-memory', 'dpr', 'sec-ch-dp
   'sec-ch-ua-full-version-list', 'sec-ch-ua-form-factors', 'sec-ch-prefers-color-scheme', 'sec-ch-prefers-reduced-motion',
   'sec-ch-prefers-reduced-transparency', 'upgrade-insecure-requests', 'user-agent', 'origin', 'content-type', 'accept', 'referer'];
 const rank = (name) => CHROME_ORDER.indexOf(name.toLowerCase());
-function hinted(headers, m) {
+/** A user agent's platform part (its first parenthesis: "Windows NT 10.0; Win64; x64", "X11; Linux x86_64"). */
+const uaPlatform = (ua) => (/\(([^)]*)\)/.exec(String(ua || '')) || [])[1] || '';
+function hinted(headers, m, ua) {
   let changed = false;
   const out = Object.entries(headers || {}).map(([name, value]) => {
     const h = m && HINTS[name.toLowerCase()];
-    const v = h ? h(m) : value;
+    // The User-Agent with its hints where it names another platform: Chromium's own (--user-agent) is the identity it
+    // started with, which a platform switch (PERSONA_FILE) replaced, and a new tab's first request comes before its
+    // session's override. One of the same platform goes as it came.
+    const v = h ? h(m) : ua && name.toLowerCase() === 'user-agent' && uaPlatform(value) !== uaPlatform(ua) ? ua : value;
     if (v !== value) changed = true;
     return { name, value: v };
   });
@@ -613,7 +643,8 @@ function startInjector() {
   // Whatever ends this try starts the next one, once: Chromium not answering yet, the session
   // closing, or no session attached within INJECTOR_TRY_MS. Nothing of it is kept: a document
   // pause it had on ended with it (part 2).
-  let over = false, sock = null, meta = null;
+  // `meta`, `uaNow`: the fingerprint's client hints and user agent now (a platform switch changes them).
+  let over = false, sock = null, meta = null, uaNow = null;
   const retry = (ms = LIVE ? CHROMIUM_POLL_MS : 1000) => {
     if (over) return;
     over = true; clearTimeout(guard);
@@ -631,7 +662,7 @@ function startInjector() {
     if (!v) return retry(CHROMIUM_POLL_MS);
     // Null until a live image is released: its targets go on with nothing of a browser's own.
     let f = fp && matchVersion(fp, v.product);
-    meta = f ? f.uaMetadata : null;
+    meta = f ? f.uaMetadata : null; uaNow = f ? f.userAgent : null;
     const ws = sock = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
     // A handshake that fails (refused, closed before the upgrade, or Chromium refusing the id of the
     // one it replaced) fires only `error` in Node 22: no `close`, readyState left at 0. Main ignored
@@ -665,6 +696,7 @@ function startInjector() {
       }
       if (msg.method === 'Target.detachedFromTarget') {
         for (const [t, ses] of pageSessions) if (ses === msg.params.sessionId) pageSessions.delete(t);
+        prepSessions.delete(msg.params.sessionId);
         if (msg.params.targetId) { injector.targets.delete(msg.params.targetId); fresh.delete(msg.params.targetId); expire(msg.params.targetId); }
       } else if (msg.method === 'Page.frameNavigated' && msg.params && msg.params.frame && !msg.params.frame.parentId && msg.params.frame.url !== 'about:blank') {
         // A tab apart whose first document came with no request (data:, a service worker's).
@@ -707,7 +739,7 @@ function startInjector() {
       }
       if (LIVE && !f) {
         fp = loadFp();
-        if (fp) { f = matchVersion(fp, v.product); meta = f.uaMetadata; scripts = scriptsFor(fp); injector.call = (method, params) => send(ws, method, params); }
+        if (fp) { f = matchVersion(fp, v.product); meta = f.uaMetadata; uaNow = f.userAgent; scripts = scriptsFor(fp); injector.call = (method, params) => send(ws, method, params); }
         else log('live image released with no fingerprint');
       }
       if (LIVE && !liveDone) {
@@ -726,7 +758,7 @@ function startInjector() {
         const next = loadFp();
         if (!next || !f || ws.readyState !== 1) return null;
         const was = f.window;
-        fp = next; f = matchVersion(next, v.product); meta = f.uaMetadata; scripts = scriptsFor(next);
+        fp = next; f = matchVersion(next, v.product); meta = f.uaMetadata; uaNow = f.userAgent; scripts = scriptsFor(next);
         refitted = was;
         const want = { left: 0, top: f.workArea.top, width: f.window.width, height: f.window.height };
         let n = 0;
@@ -740,6 +772,27 @@ function startInjector() {
           n++;
         }
         return { n, window: f.window };
+      };
+      // The platform switched while the browser runs (PERSONA_FILE above): the fingerprint root wrote, on every
+      // session prepared, for its next document. Nothing of a document already loaded changes (the agent loads it again).
+      injector.repersona = async () => {
+        const next = loadFp();
+        if (!next || !f || ws.readyState !== 1) return null;
+        fp = next; f = matchVersion(next, v.product); meta = f.uaMetadata; uaNow = f.userAgent; scripts = scriptsFor(next);
+        const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
+        const { page: pageScript } = scripts[consoleEvents() ? 1 : 0];
+        let n = 0;
+        for (const [ses, x] of [...prepSessions]) {
+          const q = (method, params) => send(ws, method, params, ses);
+          // A worker that runs: its requests from now on (its navigator is the one it started with).
+          if (x.type !== 'page' && x.type !== 'iframe') { if (!await q('Network.setUserAgentOverride', ua)) prepSessions.delete(ses); else n++; continue; }
+          if (!await q('Emulation.setUserAgentOverride', ua)) { prepSessions.delete(ses); continue; }
+          if (x.script) await q('Page.removeScriptToEvaluateOnNewDocument', { identifier: x.script });
+          const r = await q('Page.addScriptToEvaluateOnNewDocument', { source: pageScript });
+          prepSessions.set(ses, { type: x.type, script: r && r.identifier });
+          n++;
+        }
+        return { platform: f.platform, n };
       };
       log(`injector attached (${v.product})`);
       markReady();
@@ -755,6 +808,8 @@ function startInjector() {
   let scripts = fp ? scriptsFor(fp) : null;
   /** The injector's session on each page it prepared, by target: liveApply reads its first tab there. */
   const pageSessions = new Map();
+  /** Every session prepared (page, frame, worker): its type and its init script's identifier (repersona). */
+  const prepSessions = new Map();
 
   /**
    * A live image's identity, on the Chromium it resumed (the header above): what the launch
@@ -850,13 +905,17 @@ function startInjector() {
         q('Emulation.setLocaleOverride', { locale: f.languages[0] }),
         // The script needs the Page domain on in this session; it sends this session page events only.
         q('Page.enable'),
-        q('Page.addScriptToEvaluateOnNewDocument', { source: pageScript, runImmediately: true }),
+        q('Page.addScriptToEvaluateOnNewDocument', { source: pageScript, runImmediately: true }).then((r) => {
+          if (r && r.identifier) prepSessions.set(s, { type: t.type, script: r.identifier });
+          return r;
+        }),
         // This target's own children: its out-of-process frames and its workers.
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
       // The start page: there before this session (not held for it), the first page of a new Chromium.
       if (HUMAN && t.type === 'page' && !waitingForDebugger && focusedOn !== browser) { focusedOn = browser; all.push(q('Page.bringToFront')); }
     } else if (t.type === 'worker' || t.type === 'shared_worker' || t.type === 'service_worker') {
+      prepSessions.set(s, { type: t.type, script: null });
       all.push(
         q('Network.setUserAgentOverride', ua),
         q('Emulation.setHardwareConcurrencyOverride', { hardwareConcurrency: f.hardwareConcurrency }),
@@ -901,7 +960,7 @@ function startInjector() {
     if (page && !first) await prepared(frameId);
     const own = page && (first || unseen || fresh.has(frameId));
     if (own) fresh.delete(frameId);
-    const headers = own && hinted(request && request.headers, meta);
+    const headers = own && hinted(request && request.headers, meta, uaNow);
     send(ws, 'Fetch.continueRequest', headers ? { requestId, headers } : { requestId });
     if (first) first();
     if (injector.ws !== ws) return;

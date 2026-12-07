@@ -903,6 +903,151 @@ const RETRY_AFTER_SOLVE_MS = 60_000;
 /** No second solve on a site that rate-limited the exit right after one: the solve passed, the rate did not. */
 const RATE_HOLD_MS = 10 * 60_000;
 
+// ── the platform rung: the browser's platform switched for a site that refuses the one it has ──
+//
+// A site can refuse a browser for the platform it presents, whatever its exit (Dev, 2026-12-07):
+//   - DataDome's device check bans a Windows or macOS browser outright: 18 of 19 Windows and 2 of 2 macOS on Yelp were
+//     banned after the check (t=bv, no CAPTCHA), whatever the GPU and fonts said; Linux got the slider (12 of 15);
+//   - a Cloudflare rule some sites run refuses a Linux desktop's user agent ("Page blocked ... your browser looks like an
+//     automated program", 403): Edina Realty refused Linux 2 of 2 and served the Windows identity 2 of 2.
+// Where the org has it (browserPlatformAuto: the config's `platform_auto`), the agent switches the browser's platform
+// for that site once, and loads the page again: Linux after DataDome's device-check ban of another platform, Windows
+// after that Cloudflare block of Linux. The switch is the identity only (the user agent and its client hints,
+// navigator.platform, the WebGL GPU, the speech voices), which the control plane drew for this browser at its create
+// (`alt`); the CDP proxy puts it on every session for its next document, without restarting Chromium, so a client keeps
+// its connection (cdp-proxy.cjs PERSONA_FILE). The window, screen and fonts Chromium started with stay. The page after
+// the switch is reported (passed or not), and the control plane remembers per org and host the platform that passed:
+// the next browser takes it at its first page of that host (`hosts`). At most PLATFORM_SWITCHES a browser, one per host.
+const PLATFORM_SWITCHES = 2;
+/** How long, from a page's start, a switched page is given to show it passed (DataDome's device check runs first). */
+const PLATFORM_SETTLE_MS = 10_000;
+/** The identity fields a platform switch replaces (fingerprint.ts); the rest of the fingerprint stays. */
+const IDENTITY_FIELDS = ['platform', 'userAgent', 'uaMetadata', 'navigatorPlatform', 'webgl', 'voices'];
+/** That Cloudflare rule's block page text (403). */
+const CF_UA_BLOCK = /your browser looks like an automated program/i;
+const LAUNCH_FP_FILE = '/var/lib/pt-browser-launch/fp';
+const PERSONA_FILE = '/var/lib/pt-browser-launch/persona';
+/** The rung's own state across an agent restart (root's, 0600): the switches made and the hosts they were for. */
+const PLATFORM_STATE_FILE = '/var/lib/pt-browser-launch/platform-state.json';
+/** DataDome's device check: its frame's path on its CAPTCHA host. */
+const DD_CHECK_PATH = /^\/interstitial\/?$/;
+const GUEST_ENV_FILE = '/etc/pt-env';
+const APP_LOG_FILE = '/var/log/pt-app.log';
+/** How long the CDP proxy is given to put a switched identity on its sessions. */
+const PERSONA_WAIT_MS = 6000;
+
+/**
+ * Whether a page refuses the platform the browser presents, and the platform to switch to: { signal, want } or null.
+ * `facts`: blockFacts; `frames`: the page's frames ({ url }); `sawCheck`: DataDome's device check ran in this document
+ * (an /interstitial/ frame); `platform`: the browser's now. DataDome's ban of a non-Linux browser counts only after its
+ * device check: a ban at the first request is the exit's (recovery's).
+ */
+function platformSignal({ facts, frames, sawCheck, platform }) {
+  if (!facts) return null;
+  if (platform !== 'linux' && sawCheck && facts.status >= 400 && facts.dd && facts.dd.host
+    && (frames || []).some((f) => { const x = slideFrameOf(f.url, facts.dd.host, facts.url); return !!x && x.t === 'bv'; })) {
+    return { signal: 'datadome_device_ban', want: 'linux' };
+  }
+  if (platform === 'linux' && facts.status === 403 && CF_UA_BLOCK.test(`${facts.title || ''} ${facts.text || ''}`)) {
+    return { signal: 'cloudflare_ua_block', want: 'windows' };
+  }
+  return null;
+}
+
+/** Whether a page still refuses the browser the way the platform rung acts on: DataDome's ban (its CAPTCHA frame with
+ *  t=bv on the host its block names) or that Cloudflare rule's block. Pure. */
+function refusedAgain(facts, frames) {
+  if (!facts) return false;
+  const ddBan = !!(facts.dd && facts.dd.host) && (frames || []).some((f) => { const x = slideFrameOf(f.url, facts.dd.host, facts.url); return !!x && x.t === 'bv'; });
+  return ddBan || (facts.status === 403 && CF_UA_BLOCK.test(`${facts.title || ''} ${facts.text || ''}`));
+}
+
+/** A fingerprint with another platform's identity fields (the rest of it as it is). Pure. */
+function withIdentity(fp, identity) {
+  const out = { ...fp };
+  for (const k of IDENTITY_FIELDS) { if (identity[k] !== undefined) out[k] = identity[k]; else delete out[k]; }
+  return out;
+}
+/** The identity fields of a fingerprint. Pure. */
+function identityOf(fp) {
+  const out = {};
+  for (const k of IDENTITY_FIELDS) if (fp && fp[k] !== undefined) out[k] = fp[k];
+  return out;
+}
+
+/** The browser's fingerprint now: the launch file's, else the create's env. */
+function currentFp(fpFile = LAUNCH_FP_FILE, envFile = GUEST_ENV_FILE) {
+  let b = '';
+  try { b = fs.readFileSync(fpFile, 'utf8').trim(); } catch { /* none written */ }
+  if (!b) { try { const l = fs.readFileSync(envFile, 'utf8').split('\n').filter((x) => x.startsWith('PT_BROWSER_FP=')).pop(); b = l ? l.slice(14) : ''; } catch { /* none */ } }
+  if (!b) return null;
+  try { return JSON.parse(Buffer.from(b, 'base64').toString('utf8')); } catch { return null; }
+}
+
+/** The CDP proxy's process (node <run dir>/cdp-proxy.js), or 0. */
+function proxyPid() {
+  for (const d of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(d)) continue;
+    let c = ''; try { c = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8'); } catch { continue; }
+    const a = c.split('\0');
+    if (/(^|\/)node$/.test(a[0]) && /\/cdp-proxy\.js$/.test(a[1] || '')) return Number(d);
+  }
+  return 0;
+}
+
+/** The guest's switch: the fingerprint with the new identity in the launch file (root's, 0644, as a launch writes it), a
+ *  nonce beside it, SIGUSR2 to the CDP proxy, then its `persona <nonce>: ` line in the log. True once it is on. */
+async function applyPlatformInGuest(fp, nonce, files = { fp: LAUNCH_FP_FILE, persona: PERSONA_FILE, log: APP_LOG_FILE }, pidOf = proxyPid, waitMs = PERSONA_WAIT_MS) {
+  const pid = pidOf();
+  if (!pid) return false;
+  const put = (file, text) => { fs.writeFileSync(`${file}.new`, text, { mode: 0o644 }); fs.renameSync(`${file}.new`, file); };
+  let before = null; try { before = fs.readFileSync(files.fp); } catch { /* none written: the env's */ }
+  let start = 0; try { start = fs.statSync(files.log).size; } catch { /* none */ }
+  let on = false;
+  try {
+    put(files.fp, Buffer.from(JSON.stringify(fp)).toString('base64') + '\n');
+    put(files.persona, `${nonce}\n`);
+    process.kill(pid, 'SIGUSR2');
+    for (const end = Date.now() + waitMs; Date.now() < end;) {
+      await sleep(100);
+      let tail = '';
+      try { const fd = fs.openSync(files.log, 'r'); const size = fs.fstatSync(fd).size; const n = Math.min(65536, Math.max(0, size - start)); const buf = Buffer.alloc(n); fs.readSync(fd, buf, 0, n, size - n); fs.closeSync(fd); tail = buf.toString('utf8'); } catch { /* none */ }
+      if (tail.includes(`persona ${nonce}: `)) { on = true; break; }
+      if (tail.includes(`persona ${nonce} failed`)) break;
+    }
+    return on;
+  } finally {
+    // The nonce goes either way (the proxy, not root, cannot remove it): a later SIGUSR2 is a refit again. A switch
+    // that did not go on leaves the fingerprint as it was, so nothing puts it on later behind the agent's back.
+    try { fs.unlinkSync(files.persona); } catch { /* none */ }
+    if (!on) {
+      try { if (before) put(files.fp, before); else fs.unlinkSync(files.fp); } catch { /* as it is */ }
+    }
+  }
+}
+
+/** The rung's state an earlier agent of this browser kept (PLATFORM_STATE_FILE): { switches, hosts: { host: platform },
+ *  alt: { platform: identity } (the identity it switched from too) }. */
+function readPlatformState(file) {
+  const none = { switches: 0, hosts: {}, alt: {} };
+  if (!file) return none;
+  try {
+    const o = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const obj = (x) => (x && typeof x === 'object' && !Array.isArray(x) ? x : {});
+    return { switches: Number.isInteger(o.switches) ? o.switches : 0, hosts: obj(o.hosts), alt: obj(o.alt) };
+  } catch { return none; }
+}
+
+/** Whether a frame URL is DataDome's device check (its /interstitial/ frame) on its CAPTCHA host: https on
+ *  captcha-delivery.com, or loopback under a loopback page (tests). Pure. */
+function ddCheckFrame(url, pageUrl) {
+  let u; try { u = new URL(url); } catch { return false; }
+  if (!DD_CHECK_PATH.test(u.pathname)) return false;
+  if (u.protocol === 'https:' && DD_HOST.test(u.hostname.toLowerCase())) return true;
+  let page = null; try { page = new URL(pageUrl); } catch { /* none */ }
+  return u.protocol === 'http:' && LOOPBACK.test(u.host) && !!page && LOOPBACK.test(page.host);
+}
+
 /**
  * The agent: one CDP connection to the browser, every page watched. `solve(cap)` answers
  * { solution } or { error, code }; `report(event)` takes the events (both the control plane's in
@@ -911,7 +1056,8 @@ const RATE_HOLD_MS = 10 * 60_000;
 class Agent {
   constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
     recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS,
-    click = false, slide = false, display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
+    click = false, slide = false, platformAuto = null, applyPlatform = null, reportPlatform = null, readFp = null, platformStateFile = null,
+    display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
     // First-page block recovery (never beside mode "auto"'s own egress ladder): reportRecover(body) →
     // the control plane's answer (an exit switched, or why not); reportRecoverResult(body) after the
@@ -938,6 +1084,26 @@ class Agent {
     this.slides = []; // { t, site }: the slides of the last hour
     this.slid = new Set(); // sites the slide rung is done with (slid, or left): recovery may switch for them
     this.slideHeld = new Map(); // site → until: DataDome rejected a slide there, none again before then
+    // `platformAuto`: the platform rung (the control plane's browserPlatformAuto): { platform, alt: { linux?, windows? }
+    // identities, hosts: { host: platform } remembered for the org }. `applyPlatform(fp, nonce)` puts a fingerprint on
+    // (the guest's: applyPlatformInGuest); `reportPlatform(body)` tells the control plane the page after a switch.
+    // An agent started again after a switch (its supervisor) takes the platform from the fingerprint as it is now, and
+    // the switches, their hosts and the identity switched from from `platformStateFile` (the guest's
+    // PLATFORM_STATE_FILE), which each switch writes: so it can still switch back, and its bounds hold.
+    const pa = platformAuto && typeof platformAuto === 'object' && typeof platformAuto.platform === 'string' ? platformAuto : null;
+    this.platformAuto = !!pa;
+    this.readFp = readFp || currentFp;
+    this.platformStateFile = platformStateFile;
+    const kept = pa ? readPlatformState(platformStateFile) : { switches: 0, hosts: {}, alt: {} };
+    this.platformAlt = { ...(pa && pa.alt && typeof pa.alt === 'object' ? pa.alt : {}), ...kept.alt };
+    this.platformHosts = new Map(pa && pa.hosts && typeof pa.hosts === 'object' ? Object.entries(pa.hosts).filter(([, v]) => typeof v === 'string') : []);
+    let now = null; try { now = pa ? this.readFp() : null; } catch { /* none */ }
+    this.platform = pa ? (now && typeof now.platform === 'string' ? now.platform : pa.platform) : null;
+    // host → { from, to, nav, signal, pending }: a switch made for it (one an earlier agent made: no report owed).
+    this.platformSwitched = new Map(Object.entries(kept.hosts).filter(([, v]) => typeof v === 'string').map(([h, to]) => [h, { from: null, to, nav: -1, signal: 'kept', pending: false }]));
+    this.platformSwitches = Math.max(0, Math.min(PLATFORM_SWITCHES, kept.switches));
+    this.applyPlatform = applyPlatform || applyPlatformInGuest;
+    this.reportPlatform = reportPlatform || (() => Promise.resolve());
     this.pointer = new Map(); // page session → where its CDP pointer is
     // `solving`: CAPTCHAs are worked on by this agent (captcha auto, or a manual pass).
     // `egress`: mode "auto"'s egress now ('direct' | 'residential'), null when the browser's egress is
@@ -989,7 +1155,14 @@ class Agent {
       // `parent`: the session whose auto-attach brought it (an out-of-process frame's page).
       const s = { targetId: t.targetId, type: t.type, url: t.url, parent: m.sessionId || null, navAt: Date.now(), nav: 0, done: new Set(), timer: 0, judged: -1,
         recovered: -1, loaderId: null, doc: null };
+      // A frame's page document when it attached: a frame of an earlier document (its events may still come in after
+      // the page went on) never speaks for the page's document now.
+      const pg0 = s.parent ? this.targets.get(s.parent) : null;
+      s.pageNav = pg0 ? pg0.nav : -1;
       this.targets.set(p.sessionId, s);
+      // A frame attached on DataDome's device check (it may have gone on to its CAPTCHA before its own navigations
+      // reach this session): read from its URL at the attach.
+      if (t.type === 'iframe') this.ddCheckSeen({ ...s, frameUrl: t.url || '' });
       const q = (method, params) => this.c.send(method, params, p.sessionId).catch(() => null);
       // Page events on this session only (a client's sessions do not see them), and this target's
       // own out-of-process frames. Nothing held, nothing run in the page. With recovery, the page's
@@ -999,9 +1172,9 @@ class Agent {
         .then(async () => {
           // The slide rung reads a frame's URL from its own navigations; one that committed before Page.enable took
           // effect is read once here (a navigation seen meanwhile is newer and wins).
-          if (this.slide && t.type === 'iframe') {
+          if ((this.slide || this.platformAuto) && t.type === 'iframe') {
             const r = await this.c.send('Target.getTargetInfo', { targetId: t.targetId }).catch(() => null);
-            if (s.frameUrl === undefined && r && r.targetInfo) s.frameUrl = r.targetInfo.url || '';
+            if (s.frameUrl === undefined && r && r.targetInfo) { s.frameUrl = r.targetInfo.url || ''; this.ddCheckSeen(s); }
           }
           this.schedule(p.sessionId, 500);
         });
@@ -1017,8 +1190,11 @@ class Agent {
     }
     if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) { s.url = p.frame.url; s.loaderId = p.frame.loaderId || null; s.navAt = Date.now(); s.nav++; s.done = new Set(); this.schedule(m.sessionId, 300); }
     // An out-of-process frame's own document now (the slide rung reads it from here: no call per look).
-    if (m.method === 'Page.frameNavigated' && p.frame && s.type === 'iframe' && p.frame.id === s.targetId) s.frameUrl = p.frame.url || '';
-    else if (m.method === 'Page.loadEventFired' || m.method === 'Page.frameStoppedLoading') this.schedule(m.sessionId, 200);
+    if (m.method === 'Page.frameNavigated' && p.frame && s.type === 'iframe' && p.frame.id === s.targetId) {
+      s.frameUrl = p.frame.url || '';
+      this.ddCheckSeen(s);
+    }
+    if (m.method === 'Page.loadEventFired' || m.method === 'Page.frameStoppedLoading') this.schedule(m.sessionId, 200);
     // A CAPTCHA's frame committed: its host document now. An out-of-process frame's own root is hosted by the session
     // that attached it; any other frame by this session's document.
     if (m.method === 'Page.frameNavigated' && p.frame && CAPTCHA_FRAME.test(p.frame.url || '')) {
@@ -1040,7 +1216,8 @@ class Agent {
     try { await this.pass(sessionId); } catch (e) { this.log('captcha scan:', e.message); }
     if (!this.targets.has(sessionId)) return;
     // Nothing more to look at on this document: an agent that does not solve stops once it judged.
-    if (!this.solving && (s.type !== 'page' || ((!this.egress || s.judged === s.nav) && (!this.recover || s.recovered === s.nav)))) return;
+    if (!this.solving && (s.type !== 'page' || ((!this.egress || s.judged === s.nav) && (!this.recover || s.recovered === s.nav)
+      && (!this.platformAuto || s.platDone === s.nav)))) return;
     const fast = Date.now() - s.navAt < SCAN_FAST_FOR_MS;
     this.schedule(sessionId, fast ? SCAN_EVERY_MS : SCAN_SLOW_EVERY_MS);
   }
@@ -1049,6 +1226,8 @@ class Agent {
    *  then each open CAPTCHA found is worked on (once at a time). */
   async pass(sessionId, opts = {}) {
     // DataDome's "slide right" CAPTCHA, dragged here (the slide rung): before recovery, which would switch the exit.
+    // A site that refuses the browser's platform (the platform rung): before anything that would act on its block.
+    if (!opts.manual && this.platformAuto && await this.platformRung(sessionId)) return [];
     if (!opts.manual && this.slide && this.solving && await this.slideRung(sessionId)) return [];
     if (!opts.manual && this.recover && await this.recoverPage(sessionId)) return [];
     if (!opts.manual && this.egress && await this.judge(sessionId)) return [];
@@ -1179,6 +1358,9 @@ class Agent {
     // DataDome's CAPTCHA goes to the slide rung first, where it is on and DataDome's own frame is under the page (a
     // first-party CAPTCHA host, or an in-process frame, never is): the switch once the rung is done with the site.
     if (c.signal === 'datadome_challenge' && this.slidePending(sessionId, t, facts, site)) return false;
+    // A device-check ban of a non-Linux browser goes to the platform rung first, where it is on (its switch, then the
+    // page again); a ban after that, or one at the first request (the exit's), is recovery's.
+    if (c.signal === 'datadome_banned' && this.platformFirst(host, t)) return false;
     t.recovered = nav;
     if (was && c.action !== 'retry') {
       // Blocked again after the switch: the route did not pass, and is reported so before any next rung (the
@@ -1439,6 +1621,105 @@ class Agent {
     return run;
   }
 
+  /** Whether the platform rung may still switch for `host` (recovery leaves a device-check ban to it). */
+  platformFirst(host, t) {
+    return this.platformAuto && this.platform !== 'linux' && !!this.platformAlt.linux && !this.platformSwitched.has(host)
+      && this.platformSwitches < PLATFORM_SWITCHES && t.ddCheck === t.nav && t.platDone !== t.nav;
+  }
+
+  /**
+   * The platform rung on one page target: a host remembered for another platform, or a page that refuses this one
+   * (platformSignal), gets the switch and the page again; the page after a switch is reported once it settles. True when
+   * it loaded the page again (the look ends there).
+   */
+  async platformRung(sessionId) {
+    const t = this.targets.get(sessionId);
+    if (!t || t.type !== 'page' || t.platBusy) return false;
+    const url = t.url || '';
+    if (!/^https?:\/\//i.test(url)) { t.platDone = t.nav; return false; }
+    const host = hostOf(url), nav = t.nav;
+    const sw = this.platformSwitched.get(host);
+    // The page after a switch: refused the same way again (DataDome's ban, Cloudflare's block), or not within
+    // PLATFORM_SETTLE_MS (a challenge left, DataDome's slider, is the CAPTCHA ladder's and counts as passed here).
+    if (sw && sw.pending && nav !== sw.nav) {
+      const f = await readFacts(this.c, sessionId);
+      if (!f || this.targets.get(sessionId) !== t || t.nav !== nav) return false;
+      const refused = refusedAgain(f, this.ddFrames(sessionId, SLIDE_PATH, t.navAt));
+      if (!refused && Date.now() - t.navAt < PLATFORM_SETTLE_MS) return false;
+      const ok = !refused;
+      sw.pending = false;
+      t.platDone = nav;
+      if (ok) this.platformHosts.set(host, sw.to);
+      this.log(`platform on ${host}: ${sw.to} ${ok ? 'passed' : 'still refused'} after ${sw.signal}`);
+      this.reportPlatform({ url: f.url, platform: sw.to, ok, signal: sw.signal }).catch((e) => this.log('platform: result not sent:', e.message));
+      return false;
+    }
+    if (t.platDone === nav) return false;
+    const can = (want) => want !== this.platform && !!this.platformAlt[want] && !sw && this.platformSwitches < PLATFORM_SWITCHES;
+    // A host the org's browsers passed on another platform: that platform at once.
+    const remembered = this.platformHosts.get(host);
+    if (remembered && can(remembered) && Date.now() - t.navAt >= VERDICT_SETTLE_MS) return this.switchPlatform(sessionId, t, host, remembered, 'remembered');
+    // A page that refuses this platform. Cheap first: a non-Linux browser only once DataDome's frame is there; a Linux
+    // one reads its page once, after it settled.
+    const frames = this.ddFrames(sessionId, SLIDE_PATH, t.navAt);
+    if (this.platform !== 'linux' && !frames.length) { if (Date.now() - t.navAt > PLATFORM_SETTLE_MS + RECOVER_DD_WAIT_MS) t.platDone = nav; return false; }
+    if (this.platform === 'linux' && Date.now() - t.navAt < VERDICT_SETTLE_MS) return false;
+    const facts = await readFacts(this.c, sessionId);
+    if (!facts || this.targets.get(sessionId) !== t || t.nav !== nav) return false;
+    if (this.platform === 'linux' && facts.ready !== 'loading') t.platDone = nav;
+    const sig = platformSignal({ facts, frames, sawCheck: t.ddCheck === nav, platform: this.platform });
+    // Nothing this rung does for the page (no refusal it reads once settled, or one it cannot switch for): the page is
+    // recovery's now.
+    if (!sig) { if (Date.now() - t.navAt > PLATFORM_SETTLE_MS + RECOVER_DD_WAIT_MS) t.platDone = nav; return false; }
+    if (!can(sig.want)) { t.platDone = nav; return false; }
+    return this.switchPlatform(sessionId, t, host, sig.want, sig.signal);
+  }
+
+  /** DataDome's device check ran under a page's document now (its /interstitial/ frame on DataDome's host, a frame of
+   *  that document): the platform rung reads a ban after it as the device check's. */
+  ddCheckSeen(s) {
+    const pg = this.platformAuto && s.type === 'iframe' && s.parent ? this.targets.get(s.parent) : null;
+    if (pg && pg.nav === s.pageNav && ddCheckFrame(s.frameUrl || '', pg.url || '')) pg.ddCheck = pg.nav;
+  }
+
+  /** The rung's switches and their hosts, for an agent started again (platformStateFile). */
+  keepPlatformState() {
+    if (!this.platformStateFile) return;
+    const hosts = Object.fromEntries([...this.platformSwitched].map(([h, x]) => [h, x.to]));
+    try { fs.writeFileSync(`${this.platformStateFile}.new`, JSON.stringify({ switches: this.platformSwitches, hosts, alt: this.platformAlt }), { mode: 0o600 }); fs.renameSync(`${this.platformStateFile}.new`, this.platformStateFile); } catch (e) { this.log('platform: state not kept:', e.message); }
+  }
+
+  /** The switch for one host: the other identity on (applyPlatform), the old exit's bot-management cookies of the page
+   *  dropped, then the page again. True when it loaded the page again. */
+  async switchPlatform(sessionId, t, host, want, signal) {
+    t.platBusy = true;
+    try {
+      if (held(Date.now(), this.holdFile)) return false;
+      const fp = this.readFp();
+      if (!fp) { this.log(`platform on ${host}: no fingerprint to switch`); t.platDone = t.nav; return false; }
+      const from = this.platform, nonce = `pl${Date.now().toString(36)}${Math.floor(this.rnd() * 1e6).toString(36)}`;
+      const next = withIdentity(fp, this.platformAlt[want]);
+      const ok = await this.applyPlatform(next, nonce).catch(() => false);
+      if (!ok) { this.log(`platform on ${host}: the switch to ${want} did not go on`); t.platDone = t.nav; return false; }
+      this.platformAlt[from] = identityOf(fp);
+      this.platform = want;
+      this.platformSwitches++;
+      this.platformSwitched.set(host, { from, to: want, nav: t.nav, signal, pending: true });
+      // The refused document is done with: nothing else acts on it while the page loads again (recovery would read
+      // its ban before the new document commits and switch the exit too).
+      t.platDone = t.nav; t.recovered = t.nav;
+      this.keepPlatformState();
+      this.log(`platform on ${host}: ${from} -> ${want} (${signal})`);
+      const url = t.url;
+      const dropped = await dropAntiBotCookies(this.c, sessionId, url);
+      if (dropped) this.log(`platform on ${host}: ${dropped} bot-management cookie(s) dropped`);
+      const again = retryUrl(url);
+      if (again) await this.c.send('Page.navigate', { url: again }, sessionId).catch(() => {});
+      else await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+      return true;
+    } finally { t.platBusy = false; }
+  }
+
   /** A slide's slot within the hour's budget (the browser's, the site's), taken now; null when there is none. */
   takeSlide(site) {
     const now = Date.now();
@@ -1452,10 +1733,11 @@ class Agent {
   /** The frames under a page target on DataDome's CAPTCHA path, by the URL each frame's own navigations gave it (no
    *  CDP call: a page without such a frame costs a look at this agent's own list): [{ session, targetId, url }]. The URL
    *  is read again from Chromium before the press (slideBlocked). */
-  ddFrames(sessionId, path = SLIDE_PATH) {
+  ddFrames(sessionId, path = SLIDE_PATH, since = 0) {
     const out = [];
     for (const [fs, f] of this.targets) {
-      if (f.type !== 'iframe' || f.parent !== sessionId) continue;
+      // `since`: only frames attached from then on (a page's document: a frame of the one before can linger a moment).
+      if (f.type !== 'iframe' || f.parent !== sessionId || f.navAt < since) continue;
       const url = f.frameUrl !== undefined ? f.frameUrl : f.url || '';
       let u; try { u = new URL(url); } catch { continue; }
       if (path.test(u.pathname)) out.push({ session: fs, targetId: f.targetId, url });
@@ -1993,6 +2275,8 @@ function controlPlane(cfg, log) {
     },
     /** Recovery: the page after a switch passed (ok) or was blocked again. */
     async recoverResult(body) { await call('POST', '/v1/browser-captcha/recover/result', body, 10_000); },
+    /** The platform rung: the page after a switch passed (ok) or was refused again; the control plane remembers a pass. */
+    async platform(body) { await call('POST', '/v1/browser-captcha/platform', body, 10_000); },
     /** Mode "auto": the browser's egress now (an agent that restarted reads it, not its config's). */
     async state() {
       const r = await call('GET', '/v1/browser-captcha/egress', null, 10_000);
@@ -2097,7 +2381,9 @@ async function main(argv) {
   const recover = !once && cfg.recover === true && !egress;
   // The claim's nonce, for the claim that waits on it (image.ts captchaAgentClaimCmd): once this agent runs.
   const started = () => { if (nonceOf(cfg)) { try { fs.writeFileSync(state.started, `${cfg.nonce}\n`, { mode: 0o644 }); } catch (e) { log('its started file:', e.message); } } };
-  if (!once && cfg.mode !== 'auto' && !egress && !recover) {
+  // The platform rung where the control plane turned it on (browserPlatformAuto): watches pages in either mode.
+  const platformAuto = !once && cfg.platform_auto && typeof cfg.platform_auto === 'object' ? cfg.platform_auto : null;
+  if (!once && cfg.mode !== 'auto' && !egress && !recover && !platformAuto) {
     log(startLine(cfg, egress) + nonceOf(cfg));
     started();
     setInterval(() => {}, 1 << 30);
@@ -2117,7 +2403,8 @@ async function main(argv) {
     // The click rung where the control plane turned it on; a headful browser's display, when its socket is there.
     click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null,
     // The slide rung on DataDome's "slide right" CAPTCHA where the control plane turned it on.
-    slide: !once && cfg.slide === true });
+    slide: !once && cfg.slide === true,
+    platformAuto, reportPlatform: (b) => cp.platform(b), platformStateFile: platformAuto ? PLATFORM_STATE_FILE : null });
   await agent.start();
   if (!once && egress) setInterval(() => { agent.checkEgress().catch((e) => log('auto: egress check:', e.message)); }, STATE_EVERY_MS);
   if (once) {
@@ -2130,6 +2417,7 @@ async function main(argv) {
   started();
   if (agent.click) log(`clicking challenge pages with ${agent.display ? 'the display\'s pointer' : 'Chromium input'}`);
   if (agent.slide) log('sliding DataDome\'s slider CAPTCHA with Chromium input');
+  if (agent.platformAuto) log(`switching the platform for sites that refuse it (now ${agent.platform})`);
   await new Promise((r) => { const t = setInterval(() => { if (agent.closed) { clearInterval(t); r(); } }, 1000); });
   log('the CDP connection closed; exiting (the supervisor starts it again)');
   process.exit(0);
@@ -2137,5 +2425,6 @@ async function main(argv) {
 
 module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
   CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses,
-  SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath };
+  SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath,
+  PLATFORM_SWITCHES, IDENTITY_FIELDS, platformSignal, refusedAgain, withIdentity, identityOf, currentFp, applyPlatformInGuest, readPlatformState, ddCheckFrame };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

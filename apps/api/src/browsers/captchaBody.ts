@@ -28,6 +28,10 @@ export type CaptchaSettings = {
   /** The auto ladder drags DataDome's "slide right" CAPTCHA itself (guest/captcha-agent.cjs, the slide rung):
    *  set at create from captchaSlideEnabled, never from a request, and never shown in a read. */
   slide?: boolean;
+  /** The platform rung (guest/captcha-agent.cjs, browsers/platformAuto.ts): set at create from
+   *  browserPlatformAutoEnabled for a browser with a fingerprint, no saved profile and no saved logins, never from a
+   *  request, and never shown in a read. */
+  platform_auto?: boolean;
 };
 
 /**
