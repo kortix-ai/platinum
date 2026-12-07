@@ -718,8 +718,13 @@ def small_fsyncs_read_back(ctx):
         got = _place(ctx, hosts, 1)
         w, r = got[hosts[0]][0], got[hosts[1]][0]
         _pmap(lambda s: _attach(ctx, s, v), [w, r])
-        out, _, _ = ctx.exec(w, _py(FSYNC_WRITE.format(m=MNT, seed=time.time_ns() % 1000003, appends=600, pages=200)),
-                             timeout_ms=300000)
+        # 150 + 50 fsyncs, not 600 + 200: without exec long-stream (off on the lane, flags.exec_long_stream) the API cuts
+        # a command at ~85 s whatever timeout_ms asks, and 800 fsyncs on a shared volume took ~75 s on an IDLE lane
+        # (~94 ms each). Under the release gate's load the writer ran past the cut and came back exit -1 with no output
+        # (gate on 1fa9ae80b, 2026-12-07 03:00). 200 samples still give the p50, and the timeout stays inside the cut so a
+        # slow run reports as a timeout of its own.
+        out, _, _ = ctx.exec(w, _py(FSYNC_WRITE.format(m=MNT, seed=time.time_ns() % 1000003, appends=150, pages=50)),
+                             timeout_ms=80000)
         try:
             p50, size, sha = out.strip().split()[-3:]
             p50, size = float(p50), int(size)
