@@ -6,6 +6,9 @@ credential and put back after), the region's leader fills one ready browser per 
 its managed exit checked, Chromium answering. A plain create of the org then claims it:
 
 - claimed: the create answers running, and its sandbox was made before the create (by the fill);
+- fresh claims: five plain claims in a row, each of the fill made after the one before, taken as soon as
+  it is claimable, each navigating at once (warm_pool_fresh_claim_commit): a fill proves its browser
+  resolves a name before it is claimable;
   timed as warm_pool_claim_create (POST to answer), warm_pool_claim_cdp (to CDP answering) and
   warm_pool_claim_commit (to a first navigation committed);
 - isolation: until the claim, the org's own sandbox list did not show that sandbox, though it ran;
@@ -21,7 +24,10 @@ its managed exit checked, Chromium answering. A plain create of the org then cla
   (browsers.default_platform) is claimed (warm_pool_claim_create_fingerprint); one with the built-in
   CAPTCHA solving (`captcha`) is claimed too, its row answering the solving it asked for, the agent
   installed at the claim (warm_pool_claim_create_captcha). No solver on this API: that half is skipped
-  and said so.
+  and said so;
+- a viewport at the claim: a create with a viewport is claimed and its windows sized before it is
+  handed out: the page open at the claim and a new tab both read the viewport (innerWidth,
+  innerHeight), timed as warm_pool_claim_create_viewport.
 
 A create that asks for anything a pooled browser lacks (here a fingerprint `timezone`) takes the regular
 path: its sandbox is made after its create began. No operator credential: Skip. No managed proxy for
@@ -39,6 +45,9 @@ PLATFORM_KEY = "browsers.default_platform"
 OWN_SIZE_FIELD = "browserWarmPoolSize"
 BUCKETS = "headless,headless:US,headless:restricted"
 WAIT_S = 240
+# Claims in a row right after their fills, each navigating at once (lane 2026-12-07: a plain claim 1.2 s
+# after its fill's restore resolved no name; a fill now proves its browser resolves one first).
+FRESH_CLAIMS = 5
 _ENV = "grep -E '^PT_BROWSER_' /etc/pt-env | LC_ALL=C sort"
 # Seed-free lines: the same for every browser of a kind and place (the rest is drawn from the seed).
 _SAME_FOR_ALL = ("PT_BROWSER_START", "PT_BROWSER_SUM")
@@ -167,6 +176,23 @@ def _claim_captcha(ctx, made):
         time.sleep(5)
 
 
+def _page_sizes(url):
+    """[innerWidth, innerHeight] of the page open at the claim and of a new tab, over CDP."""
+    expr = "[innerWidth, innerHeight]"
+    cdp = _Cdp(url)
+    try:
+        out = []
+        pages = [t for t in ((cdp.call("Target.getTargets") or {}).get("targetInfos") or []) if t.get("type") == "page"]
+        new = (cdp.call("Target.createTarget", {"url": "about:blank"}) or {}).get("targetId")
+        for tid in ([pages[0]["targetId"]] if pages else []) + ([new] if new else []):
+            ses = (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
+            r = ses and cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, session=ses)
+            out.append(((r or {}).get("result") or {}).get("value"))
+        return out
+    finally:
+        cdp.close()
+
+
 def _first_commit(url):
     """ms to CDP answering, then to a first navigation committed, on a new tab."""
     t = time.monotonic()
@@ -227,6 +253,18 @@ def browsers_warm_pool(ctx):
             ctx.time("warm_pool_claim_commit", ms + commit_ms)
             env_a = env_lines(ctx.exec(a["sandbox_id"], _ENV, timeout_ms=20000)[0])
 
+            # Fresh claims: with a pool of one, each is the fill made after the claim before it, taken as soon
+            # as it is claimable, and its first navigation runs at once: it must resolve the name.
+            ages = []
+            for k in range(FRESH_CLAIMS):
+                f, fms, _ = _claim(ctx, {}, f"giga-warm-pool-fresh-{k}", made)
+                fs = _sandbox(ctx, f["sandbox_id"])
+                ages.append(int(_iso_ms(f["created_at"]) - _iso_ms(fs.get("createdAt") or fs.get("created_at"))))
+                _, fcommit = _first_commit(f["cdp_url"])
+                ctx.time("warm_pool_fresh_claim_commit", fms + fcommit)
+                ctx.req("DELETE", f"/v1/browsers/{f['id']}", timeout=120)
+            ctx.note(f"{FRESH_CLAIMS} claims right after their fills (sandbox age at the claim, ms: {ages}) all navigated")
+
             b, _, _ = _claim(ctx, {}, "giga-warm-pool-b", made)
             if b["sandbox_id"] == a["sandbox_id"] or b["id"] == a["id"]:
                 raise Fail(f"two claims got the same browser: {a['id']} {a['sandbox_id']}")
@@ -278,6 +316,17 @@ def browsers_warm_pool(ctx):
                 ctx.time("warm_pool_claim_create_captcha", cms)
                 if (c.get("captcha") or {}).get("solve") != "auto":
                     raise Fail(f"a claimed browser with captcha settings reads captcha={c.get('captcha')!r}")
+
+            # A viewport: the claimed browser's windows are sized to it before the hand-out, the open page's
+            # and every new one's, as a cold create with this viewport opens them.
+            vp = {"width": 1024, "height": 640}
+            w, wms, _ = _claim(ctx, {"viewport": vp}, "giga-warm-pool-viewport", made)
+            ctx.time("warm_pool_claim_create_viewport", wms)
+            if w.get("viewport") != vp:
+                raise Fail(f"a claimed browser with a viewport reads viewport={w.get('viewport')!r}")
+            sizes = _page_sizes(w["cdp_url"])
+            if len(sizes) < 2 or any(x != [vp["width"], vp["height"]] for x in sizes):
+                raise Fail(f"a claimed browser's pages read {sizes} (the open one, a new tab), not the viewport {vp}")
 
             m, mms, _ = _claim(ctx, {"proxy": {"type": "managed", "country": "US"}}, "giga-warm-pool-us", made)
             if m is None:

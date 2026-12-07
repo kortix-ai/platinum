@@ -71,7 +71,8 @@ import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNod
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
-import { cfgNumber, K } from '../config';
+import { cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled } from '../config';
+import type { ExecRoutePrime } from './sandboxes';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
@@ -86,6 +87,16 @@ import { gitMirrorSource } from '../runners/caches';
 // command-completion path locks and reads one sandbox row per lifecycle
 // completion across the fleet and never uses the environment.
 const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
+// flags.exec_route_prime: the running row's host address and region, for the
+// transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
+// columns vsockProxyURLFor and readHostRegion read, at the same commit.
+// The outer row is named in full: drizzle writes a column interpolated into an
+// UPDATE's RETURNING without its table, and inside `FROM hosts h` a bare
+// "region" would be the host's.
+const EXEC_ROUTE_OF_SANDBOX = sql<ExecRoutePrime['route']>`(SELECT json_build_object(
+  'public_ip', h.public_ip, 'internal_ip', h.internal_ip, 'region', h.region, 'proxy_via', h.proxy_via,
+  'host_alive', h.last_heartbeat > now() - interval '60 seconds',
+  'host_region', COALESCE(h.region, "sandboxes"."region")) FROM "hosts" h WHERE h.id = "sandboxes"."host_id")`;
 type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
@@ -3972,6 +3983,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const landedIf = sql`EXISTS (SELECT 1 FROM ${hostCommands} WHERE ${and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId), eq(hostCommands.finishedAt, finishedAt))})`;
     const landed = finalizeOnly ? mountLandedStatements(db, origCmd, body, landedIf) : null;
     let landedAnswers: any[] | null = null;
+    // flags.exec_route_prime (api/sandboxes.ts armExecRoutePrime): armed before
+    // the transaction whose UPDATE may record this sandbox running, settled once
+    // it has committed with what that UPDATE returned, so a lifecycle write in
+    // between wins. Not armed at all while no org has the setting.
+    const primeId = !finalizeOnly && body.sandboxStateUpdate?.state === 'running' && execRoutePrimeAnyOrg()
+      ? body.sandboxStateUpdate.sandboxId : null;
+    const settlePrime = primeId ? (await import('./sandboxes')).armExecRoutePrime(primeId) : null;
+    let primed: ExecRoutePrime | undefined;
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
         const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
@@ -3993,6 +4012,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // duplicate completion locks the row for a moment and returns; the
       // transaction ends and releases it.
       snapshotInserted = false;   // a re-run transaction reports its own insert
+      primed = undefined;         // and its own prime
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -4571,8 +4591,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Mirrors the transition check in sandboxStateUpdateCausallyOwned.
         conds.push(inArray(sandboxes.state, hostReportFromStates(u.state) ?? []));
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
+        // The org's first exec needs this row and its host: returned by this
+        // statement, stored after COMMIT (flags.exec_route_prime).
+        const prime = !!settlePrime && u.state === 'running' && execRoutePrimeEnabled(lockedSandboxRow?.orgId);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
-          .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
+          .returning({ ...(prime ? { ...SANDBOX_NO_ENV, __route: EXEC_ROUTE_OF_SANDBOX } : {}),
+            id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
             // A policy stored while the box was stopped (POST /:id/network,
             // applied_at: null) is settled once it is running: below, after COMMIT.
             pendingPolicy: sql<boolean>`coalesce(jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null', false)`,
@@ -4586,6 +4610,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? { createMounts: sandboxMountsEventProjection(u.sandboxId) } : {}),
           });
         appliedStateRow = appliedState[0];
+        if (prime && appliedState[0]) {
+          // The waiters' event carries what it always did; the row goes to the prime.
+          const { __route, pendingPolicy, pooled, createMounts, ...row } = appliedState[0] as any;
+          primed = { row, route: __route ?? null };
+          appliedStateRow = { id: row.id, orgId: row.orgId, state: row.state, pendingPolicy, pooled,
+            ...(createMounts !== undefined ? { createMounts } : {}) } as typeof appliedStateRow;
+        }
         if (!appliedState.length) supersededTarball = null;
         // The command row is still finalized above, but every effect below
         // (capacity release, billing flush, attachment replay, webhooks) belongs
@@ -4599,7 +4630,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // budget of a warm exec, and the same row was just locked and written.
         webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
-    });
+    }).then(
+      // Committed: the prime may store. Rolled back: it stores nothing.
+      (v) => { settlePrime?.(primed); return v; },
+      (e) => { settlePrime?.(undefined); throw e; },
+    );
+    // A branch above that never ran the transaction settles with nothing.
+    settlePrime?.(undefined);
     if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });
     // (Assigned inside the transaction callback, which narrowing cannot see.)
     const superseded = supersededTarball as { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null;
@@ -4621,6 +4658,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
     notifyCommand(body.commandId, finalizedRow);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
+    // flags.exec_route_prime: a report that moved the sandbox off running drops
+    // what an earlier prime stored for it (its row, its host address).
+    if (changedSandboxId && appliedStateRow && appliedStateRow.state !== 'running'
+      && execRoutePrimeEnabled(lockedSandboxRow?.orgId)) {
+      (await import('./sandboxes')).dropExecRoute(changedSandboxId);
+    }
     if (changedSandboxId) {
       notifySandbox(changedSandboxId, appliedStateRow && {
         ...appliedStateRow,

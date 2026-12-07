@@ -1,8 +1,8 @@
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import {
   CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, countryZones, effectiveTypeOf, fingerprintEnv, fingerprintFor, heapLimitFor, siteFigures,
-  HEADLESS_FRAME_HEIGHT, VIEWPORT_LIMITS, viewportEnv, viewportError, withViewport,
+  HEADLESS_FRAME_HEIGHT, VIEWPORT_LIMITS, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
 } from './fingerprint';
 import { CHROMIUM_FLAGS } from './image';
 import { GL } from './webglProfile';
@@ -305,4 +305,32 @@ test('wave 3: cores, memory, heap and GPU are one machine, and one a page timing
   expect([...renderers].filter((r) => /Iris\(R\) Xe|TGL|0x00001638|0x00001F99/.test(r))).toEqual([]);
   expect([...renderers].filter((r) => r.startsWith('linux|') && /TGL|DG2|NVIDIA/.test(r))).toEqual([]);
   expect(renderers.size).toBe(10);
+});
+
+// A warm-pool claim applies a viewport to a running browser only when its own screen holds the window
+// (warmPool.ts, service.ts claimFromPool): then the claim's browser is the one a cold create with that
+// viewport draws, its screen kept, only the window changed.
+describe('viewportFitsScreen', () => {
+  test('true exactly when withViewport keeps the drawn screen', () => {
+    const vps = [{ width: 800, height: 600 }, { width: 1280, height: 720 }, { width: 1366, height: 680 }, { width: 1920, height: 1080 }, { width: 2560, height: 1300 }];
+    let both = 0, neither = 0;
+    for (let i = 0; i < 300; i++) {
+      for (const platform of ['linux', 'windows', 'mac'] as const) {
+        const fp = fingerprintFor(`brw_fit_${i}`, { platform });
+        for (const vp of vps) {
+          const kept = withViewport(fp, vp).screen === fp.screen;
+          expect([i, platform, vp, viewportFitsScreen(fp, vp)]).toEqual([i, platform, vp, kept]);
+          if (kept) both++; else neither++;
+        }
+      }
+    }
+    // Both answers come up: the test is not one-sided.
+    expect(both).toBeGreaterThan(100);
+    expect(neither).toBeGreaterThan(100);
+  });
+
+  test('the window is the viewport and the headless frame above it', () => {
+    expect(viewportWindow({ width: 1280, height: 720 })).toEqual({ width: 1280, height: 720 + HEADLESS_FRAME_HEIGHT });
+    expect(withViewport(fingerprintFor('brw_fit_w', {}), { width: 1280, height: 720 }).window).toEqual(viewportWindow({ width: 1280, height: 720 }));
+  });
 });

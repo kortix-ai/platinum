@@ -378,9 +378,24 @@ export async function replayIsLive(auth: AuthCtx, key: string): Promise<boolean>
  * cap). True only when the delete route said it is gone (2xx or 404): the
  * caller is told which, never "deleted" on a refusal.
  */
+/** Test seam: the binding of a create's cache copies (apiCaches.ts bindCaches). */
+export const __bindTest: { bind: typeof bindCaches } = { bind: bindCaches };
+const BIND_ATTEMPTS = 3;
+
+/** Bind the copies to the VM, retrying what is left; answers the lease ids still unbound. */
+async function bindAll(orgId: string, leaseIds: string[], id: string): Promise<string[]> {
+  let left = leaseIds;
+  for (let i = 0; i < BIND_ATTEMPTS && left.length; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 100 * 2 ** i));
+    try { left = await __bindTest.bind(orgId, left, id); }
+    catch (e: any) { console.warn(`[runners] ${id}: binding cache copies failed (try ${i + 1}): ${e?.message ?? e}`); }
+  }
+  return left;
+}
+
 async function failClosed(auth: AuthCtx, id: string, why: string): Promise<boolean> {
   try {
-    // DESTROY(api-runner-over-cap): the sandbox this owner's own create just made, deleted before that create answers.
+    // DESTROY(api-runner-over-cap): the sandbox this owner's own create just made (over a cap, or its caches unbound), deleted before that create answers.
     const r = await __finishTest.dispatch(auth, 'DELETE', `/${id}`);
     if (r.status < 300 || r.status === 404) return true;
     console.error(`[runners] ${id}: delete after ${why} refused: ${r.status} ${r.body?.code ?? ''}`);
@@ -466,8 +481,21 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
     // A retry of a create that already made its sandbox: these copies were for nothing.
     await dropCaches(auth.orgId, leaseIds, 'the create was an idempotent replay').catch(() => {});
     caches = spec ? await cachesOf(auth.orgId, id) : [];
-  } else {
-    await bindCaches(auth.orgId, leaseIds, id).catch((e: any) => console.warn(`[runners] ${id}: binding cache copies failed: ${e?.message ?? e}`));
+  } else if (leaseIds.length) {
+    // Every copy must be bound to this VM before the create answers: an unbound
+    // copy is one the sweep discards and the VM's finish never finds, so its
+    // writes would be lost. Binding is retryable for the same VM; a copy that
+    // still is not bound fails the create, and the VM goes with it.
+    const unbound = await bindAll(auth.orgId, leaseIds, id);
+    if (unbound.length) {
+      await dropCaches(auth.orgId, leaseIds, 'its copies could not be bound to the runner VM').catch(() => {});
+      const deleted = await failClosed(auth, id, 'its cache copies could not be bound');
+      const error = `the runner's cache copies could not be attached to it (${unbound.length} of ${leaseIds.length}); create it again (with a new Idempotency-Key if you sent one)`;
+      return c.json({
+        error: deleted ? error : `${error}; the sandbox this create made could not be deleted: delete it (DELETE /v1/sandboxes/${id})`,
+        code: 'cache_bind_failed', sandbox_id: id, deleted,
+      }, 503);
+    }
   }
   if (plan && !out.replayed) {
     let over: Refusal | null = null;

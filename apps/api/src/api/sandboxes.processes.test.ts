@@ -105,6 +105,29 @@ mock.module('../invmAgent', () => ({
   procKill: stub('procKill'),
   procResize: stub('procResize'),
   procWait: stub('procWait'),
+  // A start that never left for the guest: the real mark is private to invmAgent.ts.
+  rpcRequestNotSent: (e: any) => e?.notSent === true,
+}));
+
+// The process start keys (procIdempotency.ts), in memory: what the route does
+// with each answer is under test here; the table itself in procIdempotency.int.test.ts.
+const idemRows = new Map<string, { hash: string; handle: string | null; pid: number | null; pty: boolean }>();
+mock.module('../procIdempotency', () => ({
+  claimProcKey: async (sbx: string, actor: string, key: string, hash: string) => {
+    const k = `${sbx}|${actor}|${key}`;
+    const row = idemRows.get(k);
+    if (!row) { idemRows.set(k, { hash, handle: null, pid: null, pty: false }); return { kind: 'fresh' }; }
+    if (row.hash !== hash) return { kind: 'mismatch' };
+    if (row.handle == null) return { kind: 'pending' };
+    return { kind: 'replay', handle: row.handle, pid: row.pid, pty: row.pty };
+  },
+  recordProcStart: async (sbx: string, actor: string, key: string, r: { handle: string; pid: number | null; pty: boolean }) => {
+    Object.assign(idemRows.get(`${sbx}|${actor}|${key}`)!, r);
+  },
+  releaseProcKey: async (sbx: string, actor: string, key: string) => {
+    const k = `${sbx}|${actor}|${key}`;
+    if (idemRows.get(k)?.handle == null) idemRows.delete(k);
+  },
 }));
 
 const { sandboxesRoute } = await import('./sandboxes');
@@ -175,6 +198,67 @@ test('a failed fork is the caller’s 400, not a bad gateway', async () => {
   const r = await req('POST', `/${ID}/processes`, { cmd: ['/bin/nope'] });
   expect(r.status).toBe(400);
   expect((await jsonOf(r)).code).toBe('process_start_failed');
+});
+
+// ── 1b. start with an Idempotency-Key ─────────────────────────────────────────
+
+const keyed = (body: any, key = 'stage-key-0001') => {
+  currentAuth = { role: 'org', orgId: ORG, userId: 'usr_a', apiKeyId: 'key_a' };
+  return app.request(`/${ID}/processes`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': key }, body: JSON.stringify(body),
+  });
+};
+
+test('a keyed start retried after a lost answer gets the original handle; the process starts once', async () => {
+  replies.procStart = { ok: true, handle: 'p_00112233445566b0', pid: 11 };
+  const a = await keyed({ cmd: ['bash', '-c', 'make test'] });
+  expect(a.status).toBe(201);
+  expect(await jsonOf(a)).toEqual({ handle: 'p_00112233445566b0', pid: 11, pty: false, replayed: false, idempotency_key: 'stage-key-0001' });
+  const b = await keyed({ cmd: ['bash', '-c', 'make test'] });
+  expect(b.status).toBe(200);
+  expect(await jsonOf(b)).toEqual({ handle: 'p_00112233445566b0', pid: 11, pty: false, replayed: true, idempotency_key: 'stage-key-0001' });
+  expect(nth('procStart')).toBe(1);
+});
+
+test('the same key for a different process is refused, and starts nothing', async () => {
+  replies.procStart = { ok: true, handle: 'p_00112233445566b1', pid: 12 };
+  expect((await keyed({ cmd: ['true'] })).status).toBe(201);
+  const r = await keyed({ cmd: ['false'] });
+  expect(r.status).toBe(422);
+  expect((await jsonOf(r)).code).toBe('idempotency_key_reused');
+  expect(nth('procStart')).toBe(1);
+});
+
+test('a keyed start whose guest answer was lost: a retry is 409 in progress, never a second process', async () => {
+  replies.procStart = new Error('vsock: connection reset');
+  const a = await keyed({ cmd: ['make'] });
+  expect(a.status).toBeGreaterThanOrEqual(500);
+  replies.procStart = { ok: true, handle: 'p_00112233445566b2', pid: 13 };
+  const b = await keyed({ cmd: ['make'] });
+  expect(b.status).toBe(409);
+  expect((await jsonOf(b)).code).toBe('idempotency_in_progress');
+  expect(nth('procStart')).toBe(1);
+});
+
+test('a keyed start that never reached the guest releases its key: a retry starts it', async () => {
+  replies.procStart = (n: number) => (n === 0 ? Object.assign(new Error('dial vsock: connection refused'), { notSent: true }) : { ok: true, handle: 'p_00112233445566b4', pid: 15 });
+  expect((await keyed({ cmd: ['make'] })).status).toBe(502);
+  expect((await keyed({ cmd: ['make'] })).status).toBe(201);
+  expect(nth('procStart')).toBe(2);
+});
+
+test('a keyed start the guest refused outright never ran: the same key may start it', async () => {
+  replies.procStart = (n: number) => (n === 0 ? { ok: false, error: 'fork/exec /bin/x: no such file or directory' } : { ok: true, handle: 'p_00112233445566b3', pid: 14 });
+  expect((await keyed({ cmd: ['/bin/x'] })).status).toBe(400);
+  expect((await keyed({ cmd: ['/bin/x'] })).status).toBe(201);
+  expect(nth('procStart')).toBe(2);
+});
+
+test('an invalid Idempotency-Key is a 400 before any start', async () => {
+  const r = await keyed({ cmd: ['true'] }, 'short');
+  expect(r.status).toBe(400);
+  expect((await jsonOf(r)).code).toBe('idempotency_key_invalid');
+  expect(nth('procStart')).toBe(0);
 });
 
 // ── 2. list ─────────────────────────────────────────────────────────────────
