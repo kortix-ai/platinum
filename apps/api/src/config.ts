@@ -243,6 +243,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // (captchaExitMoveEnabled), over browsers.captcha_exit_move.
 // captchaClick turns the CAPTCHA ladder's click on a Cloudflare challenge page's checkbox on or off
 // for one org's new browsers (captchaClickEnabled), over browsers.captcha_click.
+// captchaSlide turns the CAPTCHA ladder's slide on DataDome's "slide right" CAPTCHA on or off for one
+// org's new browsers (captchaSlideEnabled), over browsers.captcha_slide.
 // captchaSolving grants CAPTCHA solving to one org's browsers (captchaSolvingEnabled): off
 // for every org that has not been granted it.
 // browserAnswerAtRestore answers one org's restored managed-proxy browser creates
@@ -265,7 +267,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browserWarmPool gives one org's browsers a warm pool (browserWarmPoolEnabled, browsers/warmPool.ts):
 // off for every org that has not been granted it, and for every org while browsers.warm_pool_size is 0.
 // browserInstantRelease: one org's DELETE /v1/browsers/:id answers before its sandbox goes (browserInstantReleaseEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -374,6 +376,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'captchaExitMove',
   // Browsers: the CAPTCHA ladder's click on a challenge page's checkbox for one org (captchaClickEnabled).
   'captchaClick',
+  // Browsers: the CAPTCHA ladder's slide on DataDome's "slide right" CAPTCHA for one org (captchaSlideEnabled).
+  'captchaSlide',
   // Browsers: mode "auto" for one org (browserAutoEnabled).
   'browserAuto',
   // Browsers: first-page block recovery for one org (blockRecoveryEnabled), and whether it may put a
@@ -1297,6 +1301,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.captcha_wait_ms': { type: 'json', default: { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 0, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 }, validate: validateCaptchaWaits, category: 'limits', description: 'Browsers: how long the guest\'s CAPTCHA agent waits at most, by type, for a widget to pass by itself before it asks for a (billed) solve: the ladder\'s wait rung (docs/browsers-captcha.md). reCAPTCHA v2 never passes by itself (0); a Turnstile widget or a challenge page that shows its checkbox ends its wait at once. Read at each create.' },
   'browsers.captcha_exit_move': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s automatic exit move (browsers/captcha.ts moveCaptchaExit): a managed browser that a site keeps challenging is moved to another residential exit in the same country and UTC offset. Off (the default): the ladder\'s last rung is advice only (browser.captcha_failed, captcha_repeats: start a new browser on another exit), nothing is pushed or switched. A browser created from a saved profile is never moved, on or off. Per-org: limits.org_overrides[orgId].captchaExitMove = true turns one org on while this is off, false turns one org off. Known gaps to close before turning it on anywhere: the move serves traffic through exits not yet checked for country (E1), does not change the exit of a browser with an exit-race key (E2), and a page can trigger it from iframes (E3).' },
   'browsers.captcha_click': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s click rung (guest/captcha-agent.cjs). A browser with captcha solve "auto" clicks, as a person would and before any (billed) solve, the checkbox of Cloudflare\'s challenge page ("Just a moment...", cf-mitigated: challenge) once it shows it, and of a Turnstile widget when it shows it within the widget\'s wait (a later one goes to the solver at the wait\'s end; the field that had the focus gets it back). Headful: the display\'s own pointer (X11 XTest input, as a mouse gives); headless: Chromium input along a human path. A pass by the click is free (browser.captcha_solved, method waited, with clicks). At most 2 clicks per page, 10 an hour per browser and 5 per site; never while a person has the browser (a handoff); never in a browser created with solve_captchas (its own solver clicks). Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaClick = true turns one org on while this is off, false turns one org off.' },
+  'browsers.captcha_slide': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s slide rung (guest/captcha-agent.cjs slideRung). A browser with captcha solve "auto" that meets DataDome\'s CAPTCHA of the "slide right" kind (a block page answered 403 with DataDome\'s parameters, its CAPTCHA frame on the host those parameters name, a slider with no picture) drags the slider onto its target itself, as a person drags it (Chromium input along a human path, sent to DataDome\'s own frame), and DataDome loads the page again with its clearance. Free, and nothing leaves the guest: the clearance is bound to the address it is earned from, so it is earned through the browser\'s own exit, which is never handed to anyone. One slide per page, at most 6 an hour per browser and 3 per site; never while a person has the browser (a handoff); a picture puzzle or a banned visitor (t=bv) is left to first-page block recovery. With block recovery on, a DataDome CAPTCHA gets the slide before an exit switch. A pass is a free passed row (type datadome, browser.captcha_solved method waited, rung slide); a slide the site rejects is browser.captcha_failed code slide_rejected. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaSlide = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_max_attempts_per_browser': { type: 'number', default: 200, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves one browser may ASK for in its life, failed ones included (pending, solved and failed). Failed solves are free to the org, so without this a page that keeps showing CAPTCHAs the solver cannot solve could drive the solver without end. Over it: no solve, browser.captcha_limit_reached (limit attempts), the page left alone.' },
   'browsers.captcha_max_exit_moves_per_browser': { type: 'number', default: 3, min: 0, max: 100, category: 'limits', description: 'Browsers: how many times the CAPTCHA ladder may move one managed browser to another exit (browsers/captcha.ts moveCaptchaExit) when a site keeps challenging or rejecting it, a move tried counting whether or not an exit was kept. Each move keeps the country and the timezone\'s offset. Over it: browser.captcha_limit_reached (limit exit_moves) and the browser keeps its exit. 0 = never move.' },
   'browsers.captcha_low_balance_usd': { type: 'number', default: 10, min: 0, max: 1e6, category: 'limits', description: 'Browsers: below this solver balance (USD) the CAPTCHA balance check logs an alert and the metric platinum_captcha_solver_low_balance reads 1. Checked every 10 minutes while solving is configured.' },
@@ -1872,6 +1877,7 @@ export const K = {
   CAPTCHA_MAX_ATTEMPTS_PER_BROWSER: 'browsers.captcha_max_attempts_per_browser',
   CAPTCHA_EXIT_MOVE: 'browsers.captcha_exit_move',
   CAPTCHA_CLICK: 'browsers.captcha_click',
+  CAPTCHA_SLIDE: 'browsers.captcha_slide',
   BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
   BROWSER_HUMAN_LIKE: 'flags.browser_human_like',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
@@ -2812,6 +2818,20 @@ export function captchaClickEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.CAPTCHA_CLICK);
+}
+
+/**
+ * Browsers: the CAPTCHA ladder's slide on DataDome's "slide right" CAPTCHA, for one org's new browsers
+ * (browsers/captcha.ts agentConfig, guest/captcha-agent.cjs slideRung): the org's captchaSlide override,
+ * else browsers.captcha_slide (off).
+ */
+export function captchaSlideEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { captchaSlide?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.captchaSlide; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.CAPTCHA_SLIDE);
 }
 
 /**

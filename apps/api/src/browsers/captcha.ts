@@ -629,15 +629,22 @@ export function startCaptchaLoops(): void {
 
 // ── the agent's own reports ─────────────────────────────────────────────────
 
+/** What the agent passes in the browser itself and never asks the solver for: DataDome's "slide right"
+ *  CAPTCHA (the slide rung). Reported and kept as free rows, never a solver type (ChallengeBody). */
+export const AGENT_ONLY_TYPES = ['datadome'] as const;
+
 export const AgentEventBody = z.object({
   event: z.enum(['captcha.detected', 'captcha.solved', 'captcha.failed']),
-  type: z.enum(CAPTCHA_TYPES),
+  type: z.enum([...CAPTCHA_TYPES, ...AGENT_ONLY_TYPES]),
   url: S(4096),
   method: z.enum(['waited']).optional(),
   ms: z.number().int().min(0).max(3_600_000).optional(),
   // A free pass the click rung earned: how many clicks on the challenge page's checkbox it took.
   clicks: z.number().int().min(0).max(10).optional(),
-  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated']).optional(),
+  // The rung that earned a free pass (the agent's ladder): the slide's (DataDome's slider, dragged in the
+  // browser) is said in the webhook; the wait's and the click's are as before (`clicks` says the click's).
+  rung: z.enum(['wait', 'click', 'slide']).optional(),
+  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated', 'slide_rejected']).optional(),
   solve_id: S(64).optional(),
   reason: S(300).optional(),
 });
@@ -654,7 +661,7 @@ function allowReport(id: string, now = Date.now()): boolean {
   return ++w.n <= REPORTS_PER_MINUTE;
 }
 
-/** A free pass (the wait rung, or the click rung: `clicks`) is kept as a row of its own, for the encounter counts;
+/** A free pass (the wait rung, the click rung: `clicks`, or the slide rung: `rung`) is kept as a row of its own, for the encounter counts;
  *  it is never billed. The rest are events only. */
 async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>): Promise<void> {
   const host = hostOf(ev.url);
@@ -663,7 +670,8 @@ async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>):
     const id = `cap_${ulid()}`;
     await db.insert(browserCaptchaSolves).values({ id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ev.type, host,
       mode: b.captcha.solve, status: 'passed', latencyMs: ev.ms ?? null, settledAt: new Date() });
-    emit(b, 'browser.captcha_solved', { solve_id: id, type: ev.type, host, mode: b.captcha.solve, method: 'waited', price_usd: 0, ...(ev.clicks ? { clicks: ev.clicks } : {}) });
+    emit(b, 'browser.captcha_solved', { solve_id: id, type: ev.type, host, mode: b.captcha.solve, method: 'waited', price_usd: 0, ...(ev.clicks ? { clicks: ev.clicks } : {}),
+      ...(ev.rung === 'slide' ? { rung: 'slide' } : {}) });
     return;
   }
   if (ev.event === 'captcha.failed' && ev.code) {
@@ -809,9 +817,11 @@ function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState |
   const egress = auto && auto.egress !== 'fixed' ? auto.egress : undefined;
   // `recover`: first-page block recovery (blockRecovery.ts), never beside auto's own egress ladder.
   // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
+  // `slide`: the auto ladder's slide rung on DataDome's "slide right" CAPTCHA (captchaSlideEnabled at create).
   const recover = !!opts.recover && !!s && !egress;
   return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
-    ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(egress ? { egress, reset_sockets: true } : {}),
+    ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(s?.slide && s.solve === 'auto' ? { slide: true } : {}),
+    ...(egress ? { egress, reset_sockets: true } : {}),
     ...(recover ? { recover: true } : {}), ...(opts.nonce ? { nonce: opts.nonce } : {}) });
 }
 

@@ -454,7 +454,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).',
     properties: {
       id: { type: 'string', description: 'cap_<ulid>' },
-      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] },
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest', 'datadome'], description: 'datadome: DataDome\'s "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).' },
       host: { type: ['string', 'null'], description: 'The page\'s host (never its path).' },
       mode: { type: 'string', enum: ['auto', 'manual'] },
       status: { type: 'string', enum: ['pending', 'passed', 'solved', 'failed'] },
