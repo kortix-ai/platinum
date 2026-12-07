@@ -413,6 +413,38 @@ def runners_image_wiring(ctx):
     ctx.metric("runner_flavor", flavor)
 
 
+@check("runners.api_live_and_shorthand", "meta", kind="correctness", cost="light")
+def runners_api_live_and_shorthand(ctx):
+    """Runner VMs from the sandbox API: GET /v1/runners/live answers the org's live runner counts
+    and its limits (api_runners, api_runner_vcpus, runners), GET /v1/runners/caches lists its named
+    caches, and a `runner` create that also names a field the shorthand fills (cpu) is refused
+    400 runner_field_conflict before anything is made. Makes no VM. Switched off: 404."""
+    code, b, _ = ctx.req("GET", "/v1/runners/labels")
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target: every runner route is a 404")
+        return
+    code, live, _ = ctx.req("GET", "/v1/runners/live", retry_503=False)
+    if code != 200 or not isinstance(live, dict):
+        raise Fail(f"GET /v1/runners/live -> {code}, wanted 200 while runners are on: {str(live)[:200]}")
+    lim = live.get("limits")
+    for k in ("api_runners", "runners"):
+        if not isinstance(live.get(k), int) or live[k] < 0:
+            raise Fail(f"GET /v1/runners/live {k} is not a count: {str(live)[:200]}")
+    if not isinstance(lim, dict) or not all(isinstance(lim.get(k), int) and lim[k] >= 1 for k in ("api_runners", "api_runner_vcpus", "runners")):
+        raise Fail(f"GET /v1/runners/live limits lack api_runners, api_runner_vcpus or runners: {str(live)[:200]}")
+    code, caches, _ = ctx.req("GET", "/v1/runners/caches", retry_503=False)
+    if code != 200 or not isinstance(caches, dict) or not isinstance(caches.get("caches"), list):
+        raise Fail(f"GET /v1/runners/caches -> {code}, wanted 200 with caches[]: {str(caches)[:200]}")
+    code, r, _ = ctx.req("POST", "/v1/sandboxes", {"runner": {"size": "2vcpu"}, "cpu": 4}, retry_503=False)
+    if code == 201 and isinstance(r, dict) and r.get("id"):
+        ctx.req("DELETE", f"/v1/sandboxes/{r['id']}", retry_503=False)
+    if code != 400 or not isinstance(r, dict) or r.get("code") != "runner_field_conflict" or r.get("fields") != ["cpu"]:
+        raise Fail(f"POST /v1/sandboxes {{runner, cpu}} -> {code}, wanted 400 runner_field_conflict on cpu: {str(r)[:200]}")
+    ctx.metric("api_runners_live", live["api_runners"])
+    ctx.metric("api_runner_limit", lim["api_runners"])
+    ctx.metric("runner_caches", len(caches["caches"]))
+
+
 # run-job.sh's vsock path to the runner cache, alone, in the VM: socat from the VM's own address on
 # the cache port to vsock 18060, which the host agent relays to the cache (internal/rcrelay).
 # RJ: the run-job.sh to read. The probe stops the socat it started by its pid ($! in the bash that
@@ -1292,6 +1324,55 @@ def admin_runners_ops(ctx):
     status, _, _ = _req(ctx, "POST", "/internal/admin/runners/maintenance/everything", token=admin)
     if status != 400:
         raise Fail(f"POST /internal/admin/runners/maintenance/<unknown> -> {status}, wanted 400")
+
+
+ALLOWANCE_KEY = "runners.api_free_minutes"
+
+
+@check("runners.api_allowance", "admin", kind="correctness", cost="light")
+def runners_api_allowance(ctx):
+    """API runner VMs' free monthly minutes (runners/allowance.ts): runners.api_free_minutes is a
+    config key (default 3000, 0 = off), and the 'api-allowance' maintenance task, run by an operator,
+    answers how many orgs it covered and what it granted, with no failures. Refused to an org key.
+    Not on prod: a pass there writes real grant rows (the leader's timer does the same every 30 min)."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    path = "/internal/admin/runners/maintenance/api-allowance"
+    status, _, _ = _req(ctx, "POST", path, token=ctx.t.key)
+    if status not in (401, 403):
+        raise Fail(f"an org key on POST {path} -> {status}, wanted 401/403")
+    if ctx.t.name == "prod" or ctx.t.api.rstrip("/") == "https://api.platinum.dev":
+        raise Skip("runs the allowance pass, which writes grant rows: never on prod")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusal ran")
+
+    status, cfg, _ = _req(ctx, "GET", "/internal/admin/config.json", token=admin)
+    if status != 200 or not isinstance(cfg, dict):
+        raise Fail(f"GET /internal/admin/config.json -> {status}: {str(cfg)[:200]}")
+    row = next((r for r in cfg.get("config") or [] if isinstance(r, dict) and r.get("key") == ALLOWANCE_KEY), None)
+    if row is None:
+        raise Fail(f"{ALLOWANCE_KEY} is not a config key on this API")
+    if row.get("default") != 3000 or not isinstance(row.get("value"), (int, float)) or row["value"] < 0:
+        raise Fail(f"{ALLOWANCE_KEY}: default {row.get('default')!r}, value {row.get('value')!r}; want default 3000 and a value >= 0")
+    ctx.metric("api_runner_free_minutes", row["value"])
+
+    status, b, ms = _req(ctx, "POST", path, token=admin, timeout=120)
+    if status != 200 or not isinstance(b, dict) or b.get("task") != "api-allowance":
+        raise Fail(f"POST {path} -> {status}: {str(b)[:200]}")
+    r = b.get("result")
+    if isinstance(r, dict) and r.get("skipped") == "already running":
+        raise Skip("the leader's own allowance pass was running")
+    if not isinstance(r, dict) or not all(isinstance(r.get(k), int) and r[k] >= 0 for k in ("orgs", "granted_micros", "failed")):
+        raise Fail(f"the allowance pass answered {str(r)[:200]}, want orgs, granted_micros and failed as counts")
+    if r["failed"] != 0:
+        raise Fail(f"the allowance pass failed for {r['failed']} of {r['orgs']} orgs")
+    ctx.metric("api_allowance_pass_ms", round(ms, 1))
+    ctx.metric("api_allowance_orgs", r["orgs"])
+    ctx.metric("api_allowance_granted_micros", r["granted_micros"])
 
 
 @check("admin.runners_cache_storage", "admin", kind="correctness", cost="light")

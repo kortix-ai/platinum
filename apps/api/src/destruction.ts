@@ -205,6 +205,24 @@ export const DESTROY_SITES = {
   // In-process calls into DELETE /v1/sandboxes/:id: the route's tombstone above,
   // reached from code that is not the route. Each caller is its own entry, because
   // 'user-delete-sandbox' is only honest for a request the owner sent to the route.
+  'api-runner-finish': {
+    file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
+    why: 'POST /v1/sandboxes/:id/runner/finish: the owner ends the runner VM it names (metadata runner=api); its cache forks '
+       + 'are promoted or discarded first, then the sandbox goes through DELETE /v1/sandboxes/:id in-process as the same caller.',
+  },
+  'api-runner-over-cap': {
+    file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
+    why: 'inside the owner\'s own POST /v1/sandboxes { runner } request: the sandbox that request created seconds earlier put '
+       + 'the org over a runner cap on the recheck, so it is deleted through DELETE /v1/sandboxes/:id as the same caller before '
+       + 'the create answers with the refusal (and deleted: true); its id is never handed out as a created runner.',
+  },
+  'api-runner-stop': {
+    file: 'runners/apiRunners.ts', sites: 1, safety: 'single-use',
+    why: 'deleteApiRunner: an API runner VM (metadata runner=api) stopped by the platform, for abuse, its job time limit (abuseResponse.ts, '
+       + 'apiAbuse.ts) or org suspension, through DELETE /v1/sandboxes/:id in-process as the org. The create forces '
+       + 'backup_interval_min 0 (runners/apiRunner.ts planRunner), so the VM never holds a backup a restore could use; '
+       + 'it also has a hard ttl_seconds lifetime. What its job produced leaves through the job, not the box.',
+  },
   'sandbox-ttl-expiry': {
     file: 'sandboxTtl.ts', sites: 1, safety: 'user-requested',
     why: 'the expiry sweep: DELETE /v1/sandboxes/:id in-process for a sandbox whose owner gave it a hard lifetime at create '
@@ -378,6 +396,11 @@ export const DESTROY_SITES = {
        + 'catalogue lives elsewhere cannot erase inside the regional transaction. One site is '
        + 'the single-database path, the other the global-database half that follows the '
        + 'regional revoke.',
+  },
+  'oidc-trust-delete': {
+    file: 'oidc/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/auth/oidc/trusts/:id soft-deletes an oidc_trusts row the org owner/admin named and '
+       + 'revokes the short-lived API keys it minted. No sandbox, volume or backup is touched.',
   },
 
   // ── UNSAFE TODAY — being fixed on sibling branches ────────────────────────

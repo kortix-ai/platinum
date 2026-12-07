@@ -66,7 +66,7 @@ export function wantsAllRegions(c: Context): boolean {
  * the confusion this aggregator exists to end.
  */
 export async function fanOut(c: Context, pickRows: (body: any) => unknown[], regions = siblingRegions(),
-  options: { query?: Record<string, string>; timeoutMs?: number } = {}): Promise<RegionReply[]> {
+  options: { query?: Record<string, string>; timeoutMs?: number; path?: string } = {}): Promise<RegionReply[]> {
   if (regions.length === 0) return [];
   const auth = c.req.header('authorization');
   const cookie = c.req.header('cookie');
@@ -74,7 +74,8 @@ export async function fanOut(c: Context, pickRows: (body: any) => unknown[], reg
 
   return Promise.all(regions.map(async (region): Promise<RegionReply> => {
     const origin = apiOriginForRegion(region);
-    const target = new URL(url.pathname + url.search, origin);
+    // `path`: ask the sibling another route than this request's (its query is not carried).
+    const target = new URL(options.path ?? url.pathname + url.search, origin);
     target.searchParams.delete('regions');                   // the target answers for itself
     for (const [key, value] of Object.entries(options.query ?? {})) target.searchParams.set(key, value);
     const ctl = new AbortController();

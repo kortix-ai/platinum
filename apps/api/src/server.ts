@@ -54,6 +54,7 @@ import {
   renderOAuthLoginHtml,
 } from './oauth';
 import { authRoute } from './api/auth';
+import { oidcRoute } from './oidc/routes';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
@@ -95,6 +96,8 @@ import { cdpMessage, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, t
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
+import { runnerCachesRoute, runnerLiveRoute } from './api/runnerCaches';
+import { startCacheSweep as startRunnerCacheSweep } from './runners/apiCaches';
 import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
@@ -1670,6 +1673,9 @@ const PUBLIC_AUTH_PATHS = new Set([
   // Dev-only invite-email HTML preview (auth.ts self-guards on PT_PRODUCTION,
   // returning 404 in prod so the template markup can't be scraped).
   '/v1/auth/invite-email-preview',
+  // A CI job's OIDC token for a short-lived key: the token is the credential,
+  // verified in the handler (oidc/routes.ts).
+  '/v1/auth/oidc/exchange',
 ]);
 // Public GETs that vary by :id. Kept public so the login screen can render an
 // invite banner ("You were invited to <org> — sign in as <email>") BEFORE the
@@ -2218,6 +2224,7 @@ if (adminAllowlistEnabled()) {
   console.log('[admin-gate] IP allowlist NOT set (PT_ADMIN_IP_ALLOWLIST empty) — relying on role check only');
 }
 
+app.route('/v1/auth/oidc', oidcRoute);  // OIDC trusts + token exchange (oidc/routes.ts)
 app.route('/v1/auth', authRoute);
 // Discoverability aliases — top-level nouns (/v1/orgs, /v1/api-keys) 308 to
 // the canonical /v1/auth/orgs and /v1/auth/api-keys so SDK callers and
@@ -2279,6 +2286,10 @@ app.route('/v1/browsers', browserLiveRoute);
 // Runners: GitHub Actions jobs on sandboxes. runners.enabled off: every route
 // 404s. On: all but the label catalog answer 503 until the runner GitHub App
 // is configured.
+// Named runner caches (runners/apiCaches.ts): ahead of /v1/runners, whose routes need the GitHub App.
+app.route('/v1/runners/caches', runnerCachesRoute);
+// The org's live runner counts (api/runnerCaches.ts): also what another region's runner create asks.
+app.route('/v1/runners/live', runnerLiveRoute);
 app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
@@ -3662,9 +3673,11 @@ startCompatIdleSweep(() => regionLeader.isLeader());
 // Every API process beats the compat held-socket registry from boot (compat/browsers/heldActivity.ts):
 // the idle sweep ends nothing while any live process's beat is stale.
 idleEndHold.start();
-// Sandboxes past their ttl_seconds are deleted (sandboxTtl.ts). Region leader:
-// sandboxes are regional.
+// Sandboxes past their ttl_seconds are deleted (sandboxTtl.ts), and the named
+// caches of runner VMs that are gone are promoted or discarded
+// (runners/apiCaches.ts). Region leader: sandboxes and runner tables are regional.
 startSandboxExpirySweep(() => regionLeader.isLeader());
+startRunnerCacheSweep(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the
