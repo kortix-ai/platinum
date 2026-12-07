@@ -111,7 +111,8 @@ def reach(fn, depth=3):
 
 
 def literals(src):
-    return set(re.findall(r"""["']([\w.]+)["']""", src))
+    """Quoted names, and a config key written into an admin URL ("/internal/admin/config/placement.regions")."""
+    return set(re.findall(r"""["']([\w.]+)["']""", src)) | set(re.findall(r"/internal/admin/config/([\w.]+)", src))
 
 
 def config_keys(src):
@@ -119,7 +120,11 @@ def config_keys(src):
 
 
 def override_fields(src):
-    return (literals(src) & OVERRIDE_FIELDS) - COMMON_WORDS
+    """Override fields named anywhere (an everyday word aside), and every field a {"set": {...}} literal sets, everyday
+    words included: {"set": {"tier": "pro"}} changes every limit of the org."""
+    in_set = {k for body in re.findall(r"""["']set["']\s*:\s*\{([^}]*)\}""", src)
+              for k in re.findall(r"""["'](\w+)["']\s*:""", body)}
+    return ((literals(src) & OVERRIDE_FIELDS) - COMMON_WORDS) | (in_set & OVERRIDE_FIELDS)
 
 
 class Allowlist(unittest.TestCase):
@@ -156,6 +161,11 @@ class Allowlist(unittest.TestCase):
         self.assertIn("browserDisplayStream", override_fields(reach(REGISTRY["browsers.live_display"].fn)))
         self.assertIn("residentialTargeting", override_fields(reach(REGISTRY["browsers.proxy_targeting"].fn)))
         self.assertTrue({"maxCpu", "maxRamMb"} <= literals(reach(REGISTRY["browsers.vcpu4"].fn)))
+        # A key inline in an admin URL, and an everyday-word field in a "set" literal, are switches too.
+        self.assertEqual(config_keys('ctx.req("PUT", "/internal/admin/config/flags.memory_clone", {"value": True})'),
+                         {"flags.memory_clone"})
+        self.assertEqual(override_fields('_patch(ctx, admin, org, {"set": {"tier": "pro"}})'), {"tier"})
+        self.assertEqual(override_fields('b.get("sandboxes") or {"tier": 1}'), set())
 
 
 class ChainLists(unittest.TestCase):
