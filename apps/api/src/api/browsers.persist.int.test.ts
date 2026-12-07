@@ -55,6 +55,10 @@ mock.module('../compat/core/dispatch', () => ({
       await pg`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${sid}`;
       return { status: 200, body: { state: 'running' } };
     }
+    if (method === 'DELETE' && path.endsWith('/expose/3000')) {
+      log.push(`unexpose ${path.split('/')[1]}`);
+      return { status: 200, body: {} };
+    }
     if (method === 'DELETE' && !path.includes('/expose/')) {
       log.push(`delete ${path.slice(1)}`);
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
@@ -108,6 +112,7 @@ mock.module('../invmAgent', () => ({
       return answer({ ok: true, path: args.out, bytes: captureArchive.length, unpacked_bytes: 1, chromium_version: '155.0.8059.84' });
     }
     if (cmd[0] === 'node' && cmd[3] === 'archive-load') { log.push(`archive-load ${sandboxId}`); return answer(loadAnswer, loadAnswer.ok === true); }
+    if (cmd[3] === 'restricted-sweep-restart') { log.push(`sweep-restart ${sandboxId}`); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'mkdir' || (cmd[0] === 'sh' && cmd[2]?.includes('kill -CONT'))) return { ok: true, exit_code: 0, stdout: '' };
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) return { ok: true, exit_code: 0, stdout: '' };
     // Every other exec is the CDP probe: Chromium answers.
@@ -968,6 +973,68 @@ dbTest('a save into a sealed profile needs a browser the sandbox API never reach
   expect((await call(org, 'POST', `/v1/browsers/${fresh.id}/save-profile`, { profile_id: sealed })).status).toBe(200);
   expect((await browserRow(fresh.id)).sealed_at).not.toBeNull();
   for (const id of [b.id, old.id, fresh.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
+});
+
+// ── a full-CDP browser that holds sealed state gets no URL ──────────────────────────────────────
+
+dbTest('a full-CDP browser that holds a sealed profile\'s state gets no CDP URL, live link or resume; a restricted one and an unsealed one do', async () => {
+  const { createLiveUrl } = await import('../browsers/live');
+  const code = async (p: Promise<unknown>) => { try { await p; return 'ok'; } catch (e: any) { return `${e.status} ${e.code}`; } };
+  // Marked, with full CDP: made before a sealed profile's browsers were restricted, as a row reads.
+  const marked = (await call(org, 'POST', '/v1/browsers', {})).body;
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${marked.id}`;
+  for (const rotate of [false, true]) {
+    const r = await call(org, 'POST', `/v1/browsers/${marked.id}/cdp-url`, rotate ? { rotate: true } : {});
+    expect([rotate, r.status, r.body.code]).toEqual([rotate, 409, 'sealed_profile_requires_restricted_cdp']);
+  }
+  expect(await code(createLiveUrl({ orgId: org, apiKeyId: null, role: 'org' } as any, marked.id, 'view', 300))).toBe('409 sealed_profile_requires_restricted_cdp');
+  // Paused, it is not woken by a resume: refused before the sandbox is asked.
+  expect((await call(org, 'POST', `/v1/browsers/${marked.id}/pause`)).body.status).toBe('paused');
+  log.length = 0;
+  const resumed = await call(org, 'POST', `/v1/browsers/${marked.id}/resume`);
+  expect([resumed.status, resumed.body.code]).toEqual([409, 'sealed_profile_requires_restricted_cdp']);
+  expect(ops(marked.sandbox_id)).not.toContain('resume');
+  // Started from a profile sealed in another region, not yet marked: refused, and marked.
+  const pid = await newProfile(org, 'sealed-elsewhere-url');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${pid}/state`, STATE)).status).toBe(200);
+  const later = (await call(org, 'POST', '/v1/browsers', { profile_id: pid })).body;
+  expect((await call(org, 'POST', `/v1/browsers/${later.id}/cdp-url`, {})).status).toBe(200);
+  await pg`UPDATE browser_profiles SET exportable = false WHERE id = ${pid}`;
+  // The first ask's unsealed answer is kept for 5 s (sealedSandbox.ts UNSEALED_TTL_MS).
+  await Bun.sleep(5_100);
+  expect((await call(org, 'POST', `/v1/browsers/${later.id}/cdp-url`, {})).body.code).toBe('sealed_profile_requires_restricted_cdp');
+  expect((await browserRow(later.id)).sealed_at).not.toBeNull();
+  // A restricted browser that holds sealed state, and a plain one, get theirs.
+  const restricted = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${restricted.id}`;
+  const plain = (await call(org, 'POST', '/v1/browsers', {})).body;
+  for (const b of [restricted, plain]) {
+    const r = await call(org, 'POST', `/v1/browsers/${b.id}/cdp-url`, {});
+    expect([r.status, typeof r.body.cdp_url]).toEqual([200, 'string']);
+  }
+  for (const b of [marked, later, restricted, plain]) await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+}, 30_000);
+
+dbTest('the operator\'s sweep cuts off every URL of a live full-CDP browser that holds sealed state, and restarts a running one\'s proxy; a dry run only counts', async () => {
+  const { revokeSealedFullCdp } = await import('../browsers/service');
+  const admin = { role: 'admin', orgId: org, apiKeyId: null } as any;
+  const running = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const paused = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const restricted = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id IN ${pg([running.id, paused.id, restricted.id])}`;
+  expect((await call(org, 'POST', `/v1/browsers/${paused.id}/pause`)).body.status).toBe('paused');
+  log.length = 0;
+  const dry = await revokeSealedFullCdp(admin);
+  expect(dry).toMatchObject({ dry_run: true, revoked: 0, proxies_restarted: 0, failed: [] });
+  expect(dry.found).toBeGreaterThanOrEqual(2);
+  expect(log.filter((l) => l.startsWith('unexpose') || l.startsWith('sweep-restart'))).toEqual([]);
+  const done = await revokeSealedFullCdp(admin, false);
+  expect(done).toMatchObject({ dry_run: false, failed: [] });
+  expect(done.revoked).toBe(done.found);
+  expect(ops(running.sandbox_id)).toEqual(expect.arrayContaining(['unexpose', 'sweep-restart']));
+  expect(ops(paused.sandbox_id)).toEqual(['unexpose']);
+  expect(ops(restricted.sandbox_id)).toEqual([]);
+  for (const b of [running, paused, restricted]) await call(org, 'DELETE', `/v1/browsers/${b.id}`);
 });
 
 // ── extensions and sealed profiles: the create-time rule, kept for every later way in ──────────────

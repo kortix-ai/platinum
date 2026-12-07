@@ -525,6 +525,43 @@ test('the whole check ends within EXIT_CHECK_DEADLINE_MS, however the exits hang
   } finally { Date.now = realNow; }
 });
 
+// ── the exit quality filter (exitQuality.ts): a hosting or proxy network's exit is moved from, never refused ──
+
+test('the quality filter: an exit from a hosting network is moved from to a consumer line, with the same one lookup per exit', async () => {
+  const { state, rotate } = exitsInTurn([
+    { [GEO_LOOKUP_URL]: exitIn('154.6.49.203', { asn: 21743 }) },
+    { [GEO_LOOKUP_URL]: exitIn('76.89.108.134', { asn: 20001 }) },
+  ]);
+  const r = await applyProxy('sbx_t', managed(), { rotate, hosting: true });
+  expect([state.moves, r.exitIp]).toEqual([1, '76.89.108.134']);
+  expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+  // Off: the hosting exit is served as before, nothing moved.
+  const off = exitsInTurn([{ [GEO_LOOKUP_URL]: exitIn('154.6.49.203', { asn: 21743 }) }, { [GEO_LOOKUP_URL]: exitIn('76.89.108.134', { asn: 20001 }) }]);
+  expect([(await applyProxy('sbx_t', managed(), { rotate: off.rotate })).exitIp, off.state.moves]).toEqual(['154.6.49.203', 0]);
+});
+
+test('the quality filter never fails a create: every exit a hosting network\'s, the last is kept after the exit check\'s own tries; no way to move, the first', async () => {
+  const all = exitsInTurn(Array.from({ length: EXIT_TRIES + 2 }, (_, i) => ({ [GEO_LOOKUP_URL]: exitIn(`154.6.49.${i + 1}`, { asn: 21743 }) })));
+  const r = await applyProxy('sbx_t', managed(), { rotate: all.rotate, hosting: true });
+  expect(all.state.moves).toBe(EXIT_TRIES - 1);
+  expect(r.exitIp).toBe(`154.6.49.${EXIT_TRIES}`);
+  const fixed = exitsInTurn([{ [GEO_LOOKUP_URL]: exitIn('154.6.49.9', { asn: 62816 }) }]);
+  expect((await applyProxy('sbx_t', managed(), { hosting: true })).exitIp).toBe('154.6.49.9');
+  expect(fixed.state.moves).toBe(0);
+});
+
+test('the quality filter moves only with the time a move needs: late, the hosting exit is kept', async () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  Date.now = () => clock;
+  try {
+    let moves = 0;
+    const late = async () => { clock += EXIT_CHECK_DEADLINE_MS - EXIT_MOVE_MIN_LEFT_MS + 1; return { ok: true, status: 200, body: { ip: '154.6.49.1', country: 'US', org: 'AS21743 Atlas Networks Corporation' } }; };
+    const got = await managedExit(late as any, 'US', async () => { moves++; }, { prefer: (l) => (l.asn === 21743 ? 'hosting' : null) });
+    expect([got?.ip, moves]).toEqual(['154.6.49.1', 0]);
+  } finally { Date.now = realNow; }
+});
+
 test('managedExit alone: the accepted exit\'s lookup; with no country, the first exit\'s', async () => {
   const exits = [LISBON, US_EXIT];
   let k = 0;

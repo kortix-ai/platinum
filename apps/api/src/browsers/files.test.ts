@@ -12,7 +12,7 @@ import { join } from 'node:path';
 class BrowserError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); }
 }
-mock.module('./service', () => ({ BrowserError, runningBrowserSandbox: async () => ({}), browserProfileSealed: async () => false }));
+mock.module('./service', () => ({ BrowserError, runningBrowserSandbox: async () => ({}), browserSealed: async () => false }));
 const files = await import('./files');
 const { DOWNLOADS_POLICY_FILE, downloadsPolicy, expandedSupervisor, BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR } = await import('./image');
 const filter = require('./guest/cdp-filter.cjs');

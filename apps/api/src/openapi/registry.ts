@@ -2816,6 +2816,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/sandboxes/{id}/expose': {
     type: 'object',
+    description: 'A browser\'s sandbox exposes no port through the sandbox API, for any key: 403 browser_sandbox_expose_refused. Reach a browser through its CDP URL (POST /v1/browsers/{id}/cdp-url) or a live link.',
     properties: {
       port: { type: 'integer', minimum: 1, maximum: 65535 },
       public: { type: 'boolean', default: false, description: 'http: serve without a preview token. tcp: always true; false is refused.' },

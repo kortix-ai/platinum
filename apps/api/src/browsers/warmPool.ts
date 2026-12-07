@@ -22,13 +22,13 @@
 // nothing crosses orgs. A shared pool would have to move a running sandbox between orgs; not done.
 
 import { createHash } from 'node:crypto';
-import { and, asc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes } from '../db/schema';
+import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
-  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolOrgs, browserWarmPoolSizeFor, browsersEnabled, orgMayUseRegion,
+  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
+  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { creditGateBlockReason } from '../billingGate';
@@ -140,6 +140,9 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
     // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
     vcpu: browserVcpuFor(orgId),
+    // A managed bucket's exit was checked at the fill with the org's exit quality filter as it was then
+    // (exitQuality.ts): turning it on retires the pooled browsers whose exits it never judged.
+    ...(b.country !== null && exitHostingFilterEnabled(orgId) ? { exitq: 1 } : {}),
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
@@ -317,14 +320,15 @@ export function retireReason(r: PooledRow, current: Map<string, Map<string, stri
   return null;
 }
 
-/** The ready pooled browsers above their org's size, oldest first in each (org, key): a size lowered
- *  (an org's own browserWarmPoolSize, say from 40 to 4) gives them back now rather than at their TTL. */
-export function excessRows(current: Map<string, Map<string, string | null>>, rows: PooledRow[], sizeOf: (orgId: string) => number): PooledRow[] {
+/** The ready pooled browsers above their bucket's size now, oldest first in each (org, key): a size lowered
+ *  (an org's own browserWarmPoolSize, say from 40 to 4), or a bucket gone idle (bucketSize), gives them
+ *  back now rather than at their TTL. `sizeOf`: the size of the org's bucket now. */
+export function excessRows(current: Map<string, Map<string, string | null>>, rows: PooledRow[], sizeOf: (orgId: string, bucket: string) => number): PooledRow[] {
   const out: PooledRow[] = [];
   for (const [orgId, keys] of current) {
-    const size = sizeOf(orgId);
-    for (const key of keys.values()) {
+    for (const [bucket, key] of keys) {
       if (!key) continue;
+      const size = sizeOf(orgId, bucket);
       const ready = rows.filter((r) => r.orgId === orgId && r.key === key && r.readyAt && !r.failed)
         .sort((a, b) => a.readyAt!.getTime() - b.readyAt!.getTime() || (a.id < b.id ? -1 : 1));
       out.push(...ready.slice(0, Math.max(0, ready.length - size)));
@@ -333,21 +337,112 @@ export function excessRows(current: Map<string, Map<string, string | null>>, row
   return out;
 }
 
-/** How many fills each (org, key) needs now: the org's size (one for all, or each org's own) less what
- *  it has, ready or filling. */
-export function fillsNeeded(current: Map<string, Map<string, string | null>>, rows: PooledRow[], size: number | ((orgId: string) => number), inflight: Map<string, number>): Array<{ orgId: string; key: string; bucket: string; n: number }> {
+/** How many fills each (org, key) needs now: the size of the org's bucket now (one for all, or each
+ *  org's own, or an idle bucket's floor: bucketSize) less what it has, ready or filling. */
+export function fillsNeeded(current: Map<string, Map<string, string | null>>, rows: PooledRow[], size: number | ((orgId: string, bucket: string) => number), inflight: Map<string, number>): Array<{ orgId: string; key: string; bucket: string; n: number }> {
   const out: Array<{ orgId: string; key: string; bucket: string; n: number }> = [];
   const sizeOf = typeof size === 'number' ? () => size : size;
   for (const [orgId, keys] of current) {
-    const size = sizeOf(orgId);
     for (const [bucket, key] of keys) {
       if (!key) continue;
+      const size = sizeOf(orgId, bucket);
       const have = rows.filter((r) => r.orgId === orgId && r.key === key && !r.failed).length;
       const n = size - Math.max(have, inflight.get(`${orgId} ${key}`) ?? 0);
       if (n > 0) out.push({ orgId, key, bucket, n });
     }
   }
   return out;
+}
+
+// ── idle buckets ────────────────────────────────────────────────────────────
+//
+// A bucket nobody claims from holds its whole size in idle browsers, each a running 2 vCPU sandbox, refilled
+// every TTL: Prod eu-west 2026-12-07, one org's 4 buckets of 32 (127 running browsers) for a benchmark that
+// had created 3 browsers in the 17 hours since its last burst and never a headful one. Each region's keeper
+// counts the claims of its own pooled browsers (a pooled row it saw that left the pool with pool_key
+// cleared, which only a claim does), keeps the last per (org, bucket) in region_state, and holds a bucket
+// with none in browsers.warm_pool_idle_minutes at browsers.warm_pool_idle_floor.
+
+/** browsers.warm_pool_idle_minutes, in ms; 0: buckets never shrink. */
+export const poolIdleMs = (): number => { try { return Math.max(0, Math.floor(cfgNumber(K.BROWSERS_WARM_POOL_IDLE_MINUTES))) * 60_000; } catch { return 30 * 60_000; } };
+/** browsers.warm_pool_idle_floor: what an idle bucket keeps; at least 1, the browser whose claim wakes it. */
+export const poolIdleFloor = (): number => { try { return Math.max(1, Math.floor(cfgNumber(K.BROWSERS_WARM_POOL_IDLE_FLOOR))); } catch { return 1; } };
+
+/** The size a bucket keeps now: its org's size while a create claimed from it within `idleMs` (or with
+ *  `idleMs` 0), else at most `floor`. No claim on record is idle: a new grant starts at the floor and
+ *  grows at its first claim. */
+export function bucketSize(size: number, lastClaimAt: number | undefined, now: number, idleMs: number, floor: number): number {
+  if (idleMs <= 0) return size;
+  if (lastClaimAt !== undefined && now - lastClaimAt <= idleMs) return size;
+  return Math.min(size, floor);
+}
+
+/** How long a bucket the org sized by name (browserWarmPoolSizes) keeps its size after its last claim in
+ *  this region, or after the keeper first saw that size here: an org that sizes a bucket for its bursts
+ *  (a benchmark's, hours apart) has it ready for the next one, and a region where it no longer creates
+ *  gives the browsers back two days later. */
+export const NAMED_IDLE_MS = 48 * 60 * 60_000;
+/** The region_state row of this region's warm pool: each (org, bucket)'s last claim here, and since when
+ *  each bucket an org sizes by name has been so sized here: { claims: { "<org> <bucket>": ms }, named: {...} }. */
+export const CLAIMS_KEY = 'browsers.warm_pool.last_claims';
+/** A claim on record older than this is dropped from the row (every idle time, a named bucket's too, has passed). */
+const CLAIM_KEEP_MS = NAMED_IDLE_MS + 24 * 60 * 60_000;
+
+const lastClaims = new Map<string, number>();
+/** Since when each (org, bucket) has been sized by name here: kept while it is named, whatever its age, and
+ *  dropped once it is not, so naming it again starts a new hold. */
+const namedSince = new Map<string, number>();
+/** lastClaims or namedSince changed since region_state last took them (a failed save is retried). */
+let claimsDirty = false;
+/** The pooled browsers this keeper last saw (its last pass, and fills that finished since): id -> "<org> <bucket>". */
+const seen = new Map<string, string>();
+/** Whether this process read lastClaims from region_state (once, as the region's leader). */
+let claimsLoaded = false;
+/** (org, bucket)s held at the floor now: a bucket's change either way is logged once. */
+const idleNow = new Set<string>();
+
+async function loadClaims(): Promise<void> {
+  if (claimsLoaded) return;
+  const [row] = await db.select({ value: regionState.value }).from(regionState).where(eq(regionState.key, CLAIMS_KEY)).limit(1);
+  const value = (row?.value ?? {}) as { claims?: Record<string, unknown>; named?: Record<string, unknown> };
+  // Claims noted before a read that failed are kept (the later wins); the named marks are the row's.
+  for (const [k, v] of Object.entries(value.claims ?? {})) if (typeof v === 'number' && Number.isFinite(v)) lastClaims.set(k, Math.max(v, lastClaims.get(k) ?? 0));
+  namedSince.clear();
+  for (const [k, v] of Object.entries(value.named ?? {})) if (typeof v === 'number' && Number.isFinite(v)) namedSince.set(k, v);
+  claimsLoaded = true;
+}
+
+/**
+ * Notes the claims since the last pass: a pooled row seen before and gone from the pool now was claimed
+ * when its row has pool_key cleared (a claim, service.ts claimFromPool); one retired, or a fill refused
+ * before its sandbox, keeps its key or is gone. New claims go to region_state, so the next leader keeps
+ * them. Then `rows` is what this pass saw.
+ */
+async function noteClaims(rows: PooledRow[], now: number): Promise<void> {
+  const here = new Set(rows.map((r) => r.id));
+  const gone = [...seen.keys()].filter((id) => !here.has(id));
+  if (gone.length) {
+    const claimed = await db.select({ id: browsers.id }).from(browsers)
+      .where(and(inArray(browsers.id, gone), isNull(browsers.poolKey)));
+    for (const { id } of claimed) {
+      const k = seen.get(id);
+      if (k) { lastClaims.set(k, now); claimsDirty = true; }
+    }
+  }
+  seen.clear();
+  for (const r of rows) seen.set(r.id, `${r.orgId} ${bucketOfKey(r.key)}`);
+}
+
+/** lastClaims (those within CLAIM_KEEP_MS) and namedSince into region_state, when they changed. Never
+ *  before this process read the row: what it holds then would replace the region's record. */
+async function saveClaims(now: number): Promise<void> {
+  if (!claimsDirty || !claimsLoaded) return;
+  const claims: Record<string, number> = {};
+  for (const [k, at] of lastClaims) if (now - at <= CLAIM_KEEP_MS) claims[k] = at;
+  const value = { claims, named: Object.fromEntries(namedSince) };
+  await db.insert(regionState).values({ key: CLAIMS_KEY, value, updatedBy: 'browsers-warm-pool' })
+    .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: 'browsers-warm-pool', updatedAt: new Date() } });
+  claimsDirty = false;
 }
 
 // ── the keeper ──────────────────────────────────────────────────────────────
@@ -386,30 +481,65 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   const d = deps ?? await serviceDeps();
   const buckets = poolBuckets();
   const current = new Map<string, Map<string, string | null>>();
-  // Each org's own size (limits.org_overrides[org].browserWarmPoolSize, else browsers.warm_pool_size):
-  // read once a pass. Only orgs with one above 0 are here (browserWarmPoolOrgs).
-  const sizes = new Map<string, number>();
+  // Each (org, bucket)'s size, "<org> <bucket>" (browserWarmPoolBucketSize: the org's own for the bucket,
+  // else its own size, else browsers.warm_pool_size): read once a pass. Only orgs with a bucket above 0 are
+  // here (browserWarmPoolOrgs).
+  const sizes = new Map<string, { size: number; own: boolean }>();
   // An org with Browsers off (flags.browsers_enabled, its override) gets no pool: its pooled ones are retired.
   for (const orgId of browserWarmPoolOrgs().filter((o) => browsersEnabled(o, false))) {
-    sizes.set(orgId, browserWarmPoolSizeFor(orgId));
     const keys = new Map<string, string | null>();
     // A bucket the org may not have now (poolAdmits: credit, region, residential, room) is left out:
     // its pooled browsers are retired and none is filled. One bucket's answer never stops another's.
+    // So is one the org has at 0 (browserWarmPoolSizes: { headful: 0 }).
     for (const b of buckets) {
+      const size = browserWarmPoolBucketSize(orgId, bucketName(b));
+      if (!(size.size > 0)) continue;
+      sizes.set(`${orgId} ${bucketName(b)}`, size);
       if (!await d.admits(orgId, b).catch(() => false)) continue;
       keys.set(bucketName(b), await d.keyFor(orgId, b).catch(() => null));
     }
     current.set(orgId, keys);
   }
   const rows = await pooledRows();
+  // The claims since the last pass, then each bucket's size now: an idle one's floor (bucketSize). Until
+  // the last claims are read (a database error), no bucket counts as idle: it keeps its size, as before.
+  await loadClaims().catch((e) => console.warn(`[browsers] warm pool: reading the last claims: ${(e as Error).message}`));
+  await noteClaims(rows, now).catch((e) => console.warn(`[browsers] warm pool: noting claims: ${(e as Error).message}`));
+  const idleMs = poolIdleMs(), floor = poolIdleFloor();
+  // Since when each bucket sized by name has been so sized here (namedSince): one named now and not on
+  // record from now; one no longer named is forgotten, so naming it again starts a new hold.
+  if (claimsLoaded) {
+    for (const [k, { own }] of sizes) if (own && !namedSince.has(k)) { namedSince.set(k, now); claimsDirty = true; }
+    for (const k of namedSince.keys()) if (!sizes.get(k)?.own) { namedSince.delete(k); claimsDirty = true; }
+  }
+  const sizeOf = (orgId: string, bucket: string): number => {
+    const k = `${orgId} ${bucket}`;
+    const { size, own } = sizes.get(k) ?? { size: 0, own: false };
+    if (!claimsLoaded) return size;
+    // A bucket the org sized by name keeps its size NAMED_IDLE_MS after its last claim here, or after it
+    // was named here if that is later: its org wants it ready for a burst hours after the last.
+    const named = own && idleMs > 0;
+    const window = named ? Math.max(idleMs, NAMED_IDLE_MS) : idleMs;
+    const last = named ? Math.max(lastClaims.get(k) ?? -Infinity, namedSince.get(k) ?? now) : lastClaims.get(k);
+    const n = bucketSize(size, last, now, window, floor);
+    if (n < size && !idleNow.has(k)) {
+      idleNow.add(k);
+      console.log(`[browsers] warm pool: ${orgId} ${bucket} had no claim in ${Math.round(window / 60_000)} min: kept at ${n} of ${size}`);
+    } else if (n >= size && idleNow.delete(k)) {
+      console.log(`[browsers] warm pool: ${orgId} ${bucket} was claimed from: back to ${size}`);
+    }
+    return n;
+  };
   const retired: string[] = [];
   for (const r of rows) {
     const why = retireReason(r, current, now, poolTtlMs());
     if (!why) continue;
     if (await d.retire(r.orgId, r.id, why).catch((e) => { console.warn(`[browsers] warm pool: retiring ${r.id}: ${(e as Error).message}`); return false; })) retired.push(r.id);
   }
-  for (const r of excessRows(current, rows.filter((x) => !retired.includes(x.id)), (o) => sizes.get(o) ?? 0)) {
-    if (await d.retire(r.orgId, r.id, 'its org\'s pool is above its size').catch((e) => { console.warn(`[browsers] warm pool: retiring ${r.id}: ${(e as Error).message}`); return false; })) retired.push(r.id);
+  for (const r of excessRows(current, rows.filter((x) => !retired.includes(x.id)), sizeOf)) {
+    const why = sizeOf(r.orgId, bucketOfKey(r.key)) < (sizes.get(`${r.orgId} ${bucketOfKey(r.key)}`)?.size ?? 0)
+      ? 'its bucket had no claim in browsers.warm_pool_idle_minutes' : 'its org\'s pool is above its size';
+    if (await d.retire(r.orgId, r.id, why).catch((e) => { console.warn(`[browsers] warm pool: retiring ${r.id}: ${(e as Error).message}`); return false; })) retired.push(r.id);
   }
   const kept = rows.filter((r) => !retired.includes(r.id));
   let started = 0;
@@ -439,7 +569,7 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   lastPass = { held: 0, started: 0, why: '' };
   const limits = fillLimits();
   let total = [...inflight.values()].reduce((a, b) => a + b, 0);
-  for (const need of fillsNeeded(current, kept, (o) => sizes.get(o) ?? 0, inflight)) {
+  for (const need of fillsNeeded(current, kept, sizeOf, inflight)) {
     const b = buckets.find((x) => bucketName(x) === need.bucket)!;
     // Backed off per bucket: a failing one (its residential exits down) does not hold the others up.
     const boKey = `${need.orgId} ${need.bucket}`;
@@ -461,7 +591,8 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
       inflight.set(k, (inflight.get(k) ?? 0) + 1);
       total++; started++;
       void d.fill(need.orgId, b).then(
-        () => { backoff.delete(boKey); },
+        // Seen from now on: one claimed before the next pass reads the pool still counts (noteClaims).
+        (id) => { backoff.delete(boKey); if (id) seen.set(id, boKey); },
         (e) => {
           const prev = backoff.get(boKey)?.ms ?? 0;
           const ms = Math.min(BACKOFF_MAX_MS, prev ? prev * 2 : BACKOFF_MS);
@@ -474,6 +605,7 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
       });
     }
   }
+  await saveClaims(now).catch((e) => console.warn(`[browsers] warm pool: saving the last claims: ${(e as Error).message}`));
   return { retired, started };
 }
 
@@ -488,7 +620,10 @@ export function __resetRegionRoomForTests(): void { regionFull = false; lastPass
 export function kickWarmPool(): void { kicked = true; }
 
 /** Tests: forget the keeper's in-process state. */
-export function __resetWarmPoolForTests(): void { inflight.clear(); backoff.clear(); running = false; kicked = false; }
+export function __resetWarmPoolForTests(): void {
+  inflight.clear(); backoff.clear(); running = false; kicked = false;
+  lastClaims.clear(); namedSince.clear(); seen.clear(); idleNow.clear(); claimsLoaded = false; claimsDirty = false;
+}
 
 let started = false;
 /** The region's leader keeps every granted org's pools full: every TICK_MS, or at once after a claim. */
@@ -497,7 +632,12 @@ export function startBrowserWarmPool(isLeader: () => boolean): void {
   started = true;
   let last = 0;
   const tick = () => {
-    if (running || !isLeader()) return;
+    if (running) return;
+    // Not the leader now: another may note claims meanwhile, so the next lead reads them again (loadClaims).
+    if (!isLeader()) {
+      if (claimsLoaded) { claimsLoaded = false; claimsDirty = false; seen.clear(); lastClaims.clear(); namedSince.clear(); }
+      return;
+    }
     // Off (no org granted, or the size 0): a pass a minute retires what an earlier setting left.
     if (!kicked && Date.now() - last < (browserWarmPoolOrgs().length ? TICK_MS : OFF_TICK_MS)) return;
     kicked = false; last = Date.now(); running = true;

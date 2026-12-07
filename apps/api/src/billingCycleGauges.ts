@@ -110,6 +110,24 @@ export function refreshBillingCycleGauges(ex: Executor, now: () => number = Date
   return refreshing;
 }
 
+/**
+ * How often the sampler re-reads the gauges. Prod 2026-12-07 ~16:00 UTC: the read took ~22 s
+ * (pg_stat_activity, 15 of 15 samples over 45 s) and ran after every 60 s cycle on a request connection,
+ * so one request connection held it about a third of the time. A slow scan there holds up the requests
+ * queued behind it (billingReadDb.ts). Neither gauge needs a minute's freshness: the storage age keeps
+ * growing with wall-clock between reads (billingCycleGauges below), and the other is a one-hour sum.
+ */
+export const GAUGES_REFRESH_MS = 5 * 60_000;
+let lastStartedAt = -Infinity;
+
+/** refreshBillingCycleGauges, at most once per GAUGES_REFRESH_MS (the first call always reads). */
+export function refreshBillingCycleGaugesIfDue(ex: Executor, now: () => number = Date.now): Promise<void> | null {
+  const t = now();
+  if (t - lastStartedAt < GAUGES_REFRESH_MS) return null;
+  lastStartedAt = t;
+  return refreshBillingCycleGauges(ex, now);
+}
+
 export type BillingCycleGauges = { microsLastHour: string; oldestUnsettledStorageS: number };
 
 /** The values /metrics prints, or null in a process that does not run the sampler. */
@@ -128,4 +146,5 @@ export function __resetBillingCycleGauges(opts: { samplerHere?: boolean } = {}):
   samplerHere = opts.samplerHere ?? false;
   last = null;
   refreshing = null;
+  lastStartedAt = -Infinity;
 }

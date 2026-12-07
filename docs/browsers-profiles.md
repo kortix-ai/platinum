@@ -432,10 +432,10 @@ Reads show a sealed profile with `exportable: false`. A download fails, and the 
 A browser that holds a sealed profile's state is marked for good. That is a browser started from the profile, one that saved into it, and one already running from it when it was sealed. A marked browser:
 
 - Saves only into sealed profiles. A `save-profile` into an exportable one fails with `409 profile_sealed`.
-- Has restricted CDP, unless it was already running from the profile when the profile was sealed. Such a browser keeps the CDP access it was created with.
-- Runs in a sandbox that refuses every call that reads its disk or runs code in it, with `403 profile_sealed` for every key, an admin key included. That is exec, files, terminal, processes, environment, snapshots, fork, clone, backups, volumes, and any expose but the browser's own CDP port. Reads, pause, resume and delete still work.
+- Has restricted CDP, unless it was already running from the profile when the profile was sealed. Such a browser keeps the CDP access it was created with, and gets no new CDP URL or live link, nor a resume's (`409 sealed_profile_requires_restricted_cdp`).
+- Runs in a sandbox that refuses every call that reads its disk or runs code in it, with `403 profile_sealed` for every key, an admin key included. That is exec, files, terminal, processes, environment, snapshots, fork, clone, backups and volumes. Reads, pause, resume and delete still work.
 
-The audit log records each refusal. A browser started from a sealed profile is marked before its sandbox exists. A later mark does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed. A profile sealed in another region marks this region's browsers after replication, usually within seconds.
+The audit log records each refusal. A browser started from a sealed profile is marked before its sandbox exists. A later mark does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed. A profile sealed in another region marks this region's browsers the first time one of them is checked: a sandbox call, a save, or a download. Deleting a sealed profile does not unmark its browsers, in any region. A sandbox started from a snapshot of a marked browser's sandbox is refused with `403 profile_sealed`. No browser's sandbox, sealed or not, exposes a port through the sandbox API (`403 browser_sandbox_expose_refused`): use its CDP URL or a live link.
 
 Sealing stops downloads through the API: directly, through another profile, or through the browser's sandbox. It also keeps the state from CDP clients: only a browser with [restricted CDP](browsers.md#restricted-cdp) takes a sealed profile's state.
 
@@ -562,7 +562,7 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `profile_format_mismatch` | 409 | The call needs the other format. A state profile has no archive, and a full profile has no state. |
 | `profile_chromium_newer` | 409 | A newer Chromium wrote the full profile than the browser runs. It never loads into an older one. |
 | `profile_sealed` | 409 | A sealed profile cannot be made exportable again, a browser that holds a sealed profile's state cannot save into an exportable one, and `load-profile` and `save-profile` refuse a sealed profile for a browser the sandbox API already reached. |
-| `sealed_profile_requires_restricted_cdp` | 400, 409 | A sealed profile's state goes only into a browser with restricted CDP. A create with `cdp_access: "full"` fails with 400; `load-profile` and `save-profile` with a full-CDP browser fail with 409. |
+| `sealed_profile_requires_restricted_cdp` | 400, 409 | A sealed profile's state goes only into a browser with restricted CDP. A create with `cdp_access: "full"` fails with 400; `load-profile` and `save-profile` with a full-CDP browser fail with 409, and so do a CDP URL, a live link and a resume of a full-CDP browser that holds a sealed profile's state. |
 | `payload_too_large` | 413 | The state is over 4 MiB, or a full profile's archive is over its limit. |
 | `profile_archive_busy` | 429 | Your organization already runs 2 archive uploads or full saves on this API node. Retry after `Retry-After` seconds. |
 | `browser_profile_load_failed` | 500 | The state could not be loaded into the new browser. No browser is left behind. |

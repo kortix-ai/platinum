@@ -16,6 +16,7 @@ import { forfeitUnbilled, startBilling } from '../billingHold';
 import { isUpstream } from './upstream';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
+import { browserSealedById } from './sealedSandbox';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { invalidateSbx, mintExposedPortUrl } from '../api/sandboxes';
@@ -39,7 +40,7 @@ import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -751,8 +752,10 @@ const wsScheme = (url: string) => url.replace(/^https:/, 'wss:').replace(/^http:
 async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<{ cdp_url: string; expires_at: string }> {
   let minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
   if (!minted) {
-    // The exposure was revoked through the sandbox API: put it back (needs running).
-    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false });
+    // The exposure was revoked (an unexpose, the operator's sweep): put it back (needs running), as
+    // this browser's own (service metadata), the one expose the sandbox API takes on a browser's sandbox.
+    const [own] = await db.select({ browserId: sql<string | null>`${sandboxes.metadata} ->> 'browser_id'` }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false }, undefined, own?.browserId ? { browser_id: own.browserId } : undefined);
     if (ex.status === 409) throw new BrowserError(409, 'browser_not_running', 'the CDP port is not exposed; resume the browser first');
     if (ex.status >= 400) throw passthrough(ex);
     minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
@@ -1170,6 +1173,8 @@ type ExitOptions = {
   readonly rotate?: (sandboxId: string) => Promise<void>;
   /** The exit is a saved profile's sticky session (exitSession.ts): kept unless it is elsewhere. */
   readonly sticky?: boolean;
+  /** The exit quality filter (exitQuality.ts, exitHostingFilterEnabled; proxy.ts applyProxy opts.hosting). */
+  readonly hosting?: boolean;
   /** A managed proxy without a profile: gives the sandbox's exit up for a fresh one (exitSession.ts
    *  freshResidentialExit), for exitStep's second exit. */
   readonly fresh?: (sandboxId: string) => Promise<void>;
@@ -1261,7 +1266,7 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
       : undefined;
     const applied = await applyProxy(sandboxId, proxy, {
       geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
-      saver: opts.saver ?? false, ads: opts.ads ?? false,
+      saver: opts.saver ?? false, ads: opts.ads ?? false, ...(opts.hosting ? { hosting: true } : {}),
     });
     // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
     // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
@@ -1549,6 +1554,8 @@ async function initializeSteps(
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
       rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky, saver, ads,
+      // The exit quality filter (exitQuality.ts) for the org: a hosting or proxy network's exit is moved from.
+      hosting: proxy?.type === 'managed' && exitHostingFilterEnabled(auth.orgId),
       // A second exit for a create whose first gave nothing (exitStep): never a profile's, which keeps its own.
       ...(proxy?.type === 'managed' && !sticky ? { fresh: async (sid: string) => { session = await freshResidentialExit(sid); } } : {}),
       race: { settled: null },
@@ -1731,7 +1738,8 @@ async function initializeSteps(
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (holdLeft) { await retried(() => dropExitHold(sid)); holdLeft = false; }
         if (!exposed && !restricted && !input.pool) {
-          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
+          // As this browser's own (service metadata): the sandbox API refuses any other expose of a browser's port.
+          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false }, undefined, { browser_id: id });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
@@ -1782,7 +1790,9 @@ async function initializeSteps(
       // (its exit is its account's identity), one given saved logins, or auto's own egress ladder.
       const recover = blockRecoveryEnabled(auth.orgId) && !input.profileId && !input.credentialIds?.length
         && (!input.auto || input.auto.egress === 'fixed');
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover }); }
+      // Its exit ladder (browserBlockLadder): up to three checked exits for the browser's first site.
+      const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1961,11 +1971,12 @@ async function claimFromPool(
       // First-page block recovery (blockRecovery.ts) as a cold create decides it: the org's grant, read now. A
       // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
       const recover = blockRecoveryEnabled(auth.orgId);
+      const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
       // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
       // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
       const t1 = Date.now();
-      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover });
-      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover });
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder });
       console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
@@ -2491,6 +2502,54 @@ export async function revokeStaleRestricted(auth: AuthCtx, dryRun = true): Promi
   console.log(`[browsers] restricted CDP revoke (${dryRun ? 'dry run' : 'done'}): ${JSON.stringify({ ...out, failed: out.failed.length })}`);
   return out;
 }
+/**
+ * A browser that holds a sealed profile's state but whose CDP is not restricted: made before a sealed
+ * profile's browsers were restricted (#4265), or running from a profile sealed after its create (it
+ * keeps the CDP access it was created with). A CDP URL or a live link to it would hand a client every
+ * cookie of the profile, so none is minted (409 sealed_profile_requires_restricted_cdp): not by
+ * cdp-url, a live link (which asks cdp-url), a resume or a create's replay. Its mark, or (for a browser
+ * started from a profile, one read of the global database, only when its CDP is full) its profile
+ * sealed since or deleted while sealed (sealedSandbox.ts browserSealedById, which marks it).
+ */
+async function refuseSealedFullCdp(row: Row): Promise<void> {
+  if (row.cdpAccess === 'restricted') return;
+  if (row.sealedAt || (row.profileId && await browserSealedById(row.id))) {
+    throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
+  }
+}
+
+/**
+ * The operator's sweep for refuseSealedFullCdp's browsers that are live now: every URL minted for one
+ * is cut off (the port unexposed, which bumps its generation, so earlier CDP URLs and live links stop
+ * working), and a running one's CDP proxy and Chromium restart (image.ts restrictedSweepRestartCmd), so
+ * the connections open through it drop too. Nothing is resumed. `dryRun` (the default) only counts.
+ * Browsers whose profile was sealed in another region and that no check has marked yet are not listed:
+ * their next URL is refused.
+ */
+export async function revokeSealedFullCdp(auth: AuthCtx, dryRun = true): Promise<{
+  dry_run: boolean; found: number; running: number; not_running: number; revoked: number; proxies_restarted: number; failed: string[];
+}> {
+  const rows = await db.select({ id: browsers.id, sandboxId: browsers.sandboxId, state: sandboxes.state }).from(browsers)
+    .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(isNull(browsers.deletedAt), isNotNull(browsers.sealedAt), sql`${browsers.cdpAccess} IS DISTINCT FROM 'restricted'`,
+      isNull(sandboxes.deletedAt), sql`${sandboxes.state} <> 'deleted'`));
+  const out = { dry_run: dryRun, found: rows.length, running: 0, not_running: 0, revoked: 0, proxies_restarted: 0, failed: [] as string[] };
+  for (const b of rows) {
+    const running = b.state === 'running';
+    if (running) out.running++; else out.not_running++;
+    if (dryRun) continue;
+    const status = await revokeUrls(auth, b.sandboxId!);
+    if (status !== null && status < 400 || status === 404) out.revoked++; else { out.failed.push(`${b.id}: unexpose answered ${status ?? 'nothing'}`); continue; }
+    if (!running) continue;
+    try {
+      const exit = (await execInvm(b.sandboxId!, restrictedSweepRestartCmd(), 15_000))?.exit_code ?? 1;
+      if (exit <= 1) out.proxies_restarted++; else out.failed.push(`${b.id}: the CDP proxy restart exited ${exit}`);
+    } catch (e) { out.failed.push(`${b.id}: ${(e as Error).message}`); }
+  }
+  console.log(`[browsers] sealed full-CDP revoke (${dryRun ? 'dry run' : 'done'}): ${JSON.stringify({ ...out, failed: out.failed.length })}`);
+  return out;
+}
+
 /** A ready browser the create could not hand out this time; it stays, and a retry gets it. */
 const notHandedOut = (id: string, why: string) => new BrowserError(503, 'browser_not_ready',
   `browser ${id} started, but its CDP URL could not be issued (${why}); retry with the same Idempotency-Key, `
@@ -2526,6 +2585,7 @@ async function replay(auth: AuthCtx, b: Row) {
     throw initFailed(v.last_error ?? INTERRUPTED);
   }
   if (v.status === 'deleted' || v.status === 'failed' || v.status === 'unresponsive' || !row.sandboxId) return v;
+  await refuseSealedFullCdp(row);
   await keepRestrictedCurrent(auth, row.id, row.sandboxId, v.status);
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
@@ -2550,15 +2610,9 @@ export async function runningBrowserSandbox(auth: AuthCtx, id: string, hint: str
   return { sandboxId: row.sandboxId, orgId: row.orgId };
 }
 
-/** Whether the profile a browser was started from is sealed (exportable: false), now: read off its
- *  sandbox's browser_profile_id. A browser started from no profile, or from one since deleted, is not. */
-export async function browserProfileSealed(sandboxId: string): Promise<boolean> {
-  const [s] = await db.select({ m: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  const pid = (s?.m as { browser_profile_id?: unknown } | null | undefined)?.browser_profile_id;
-  if (typeof pid !== 'string') return false;
-  const [p] = await dbGlobal.select({ exportable: browserProfiles.exportable }).from(browserProfiles).where(eq(browserProfiles.id, pid)).limit(1);
-  return !!p && !p.exportable;
-}
+/** Whether a browser holds a sealed profile's state (sealedSandbox.ts browserSealedById): its row's
+ *  mark, its profile sealed since, or deleted while sealed. For another module's guest steps (files.ts). */
+export const browserSealed = (browserId: string): Promise<boolean> => browserSealedById(browserId);
 
 /** The machine a browser presents (its row's fingerprint, fingerprint.ts Machine), for a save to
  *  pin on its profile. Null for a browser made before the row recorded it. 404 like a get. */
@@ -2637,6 +2691,8 @@ export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserVi
 export async function resumeBrowser(auth: AuthCtx, id: string) {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
+  // Its answer carries a CDP URL: refused before it is woken, as a cdp-url is.
+  await refuseSealedFullCdp(row);
   const sid = row.sandboxId!;
   // A restricted browser recorded stale wakes with no URL that reaches it, until it is up to date.
   const rec = await restrictedRecord(sid);
@@ -2698,6 +2754,8 @@ async function resumeSandbox(auth: AuthCtx, id: string, sid: string): Promise<vo
 export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: boolean) {
   const { row, sbx } = await load(auth, id);
   const sid = row.sandboxId!;
+  // A live link asks here first (live.ts createLiveUrl), so it is refused the same way.
+  await refuseSealedFullCdp(row);
   if (rotate) {
     // Cutting off earlier URLs never waits on Chromium: the guest is not asked.
     if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'rotating the CDP URL needs a running browser');
