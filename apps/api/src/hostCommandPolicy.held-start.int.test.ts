@@ -31,7 +31,7 @@ async function fixture(state = 'starting') {
     started_at = now() - interval '1 day', region = 'test-dc', internal_ip = ${`10.42.9.${ids.length + 10}`} WHERE id = ${id}`;
   const vol = newVolumeId(), commit = newCommitId(), mount = newMountId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode)
-    VALUES (${vol}, ${org}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${host}, 1, 1, 'git')`;
+    VALUES (${vol}, ${org}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${host}, 2, 1, 'git')`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
     VALUES (${commit}, ${vol}, ${org}, 1, true, 'init', 'system', ${'a'.repeat(64)}, ${'b'.repeat(64)}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${commit} WHERE id = ${vol}`;
@@ -231,13 +231,13 @@ dbTest('explicit caller mount payload bypasses held work without changing the ov
 dbTest('legacy host all-held preparation retains ordinary pre-enqueue metadata path', async () => {
   const f = await heldFixture(); const meta = await import('./vol/meta');
   const flush = spyOn(meta, 'flushVolumeMeta').mockResolvedValue(undefined);
-  await pg`UPDATE hosts SET vol_v = 0 WHERE id = ${host}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 0 WHERE id = ${host}`;
   try {
     const p = await readPrepared(f.id);
     expect(flush).toHaveBeenCalledWith(f.vol);
     expect((await heldRow(f.mount)).state).toBe('pending');
     expect(await p.insertStartIfClaim(fence(f.token))).toBe(true);
-  } finally { flush.mockRestore(); await pg`UPDATE hosts SET vol_v = 14 WHERE id = ${host}`; }
+  } finally { flush.mockRestore(); await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 14 WHERE id = ${host}`; }
 });
 
 // Early preparation uses the same real fixtures with a completed-read barrier.

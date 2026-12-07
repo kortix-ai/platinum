@@ -158,19 +158,6 @@ func (m *ImageMap) Encode() ([]byte, string) {
 	return raw, Sum(raw).String()
 }
 
-// Segments returns every non-hole segment in upload form (used when an image
-// is re-published in a new location, e.g. a derived image).
-func (m *ImageMap) AllSegments() []Segment {
-	var out []Segment
-	for i, seg := range m.segs {
-		if seg != nil {
-			raw := EncodeSegment(seg)
-			out = append(out, Segment{Index: i, Raw: raw, Sha: m.Desc.Segments[i]})
-		}
-	}
-	return out
-}
-
 // imageCacheKiB bounds the loaded maps kept, by the segments they hold: a
 // map holds 128 KiB a non-hole 4 GiB segment, so a bound by count held
 // anything from KB to (256 maps of 40 TiB) hundreds of GB.

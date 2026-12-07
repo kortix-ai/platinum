@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
 
@@ -245,45 +243,4 @@ func TestTrimFreshForkDirty(t *testing.T) {
 	if len(dirtyOf(m)) != 0 {
 		t.Fatalf("trimming free space dirtied %d blocks", len(dirtyOf(m)))
 	}
-}
-
-// seedSparse seeds a base image from a sparse file, reading only its data.
-func seedSparse(t *testing.T, st *memStore, objs *memObjects, id, path string) CommitRef {
-	t.Helper()
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	fi, _ := f.Stat()
-	img := EmptyImage(fi.Size())
-	buf := make([]byte, BlockSize)
-	for off := int64(0); off < fi.Size(); {
-		d, err := unix.Seek(int(f.Fd()), off, unix.SEEK_DATA)
-		if err != nil {
-			break
-		}
-		b := d / BlockSize
-		if _, err := f.ReadAt(buf, b*BlockSize); err != nil {
-			t.Fatal(err)
-		}
-		if !isZero(buf) {
-			h, _, err := st.Put(context.Background(), "org", buf)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s, _ := ParseSha(h)
-			img.Set(int64(b), s)
-		}
-		off = (b + 1) * BlockSize
-	}
-	desc, bodies := img.Describe(nil)
-	for _, body := range bodies {
-		if _, err := objs.PutMap(context.Background(), "org", body); err != nil {
-			t.Fatal(err)
-		}
-	}
-	j := desc.Canonical()
-	objs.put(id+"/image.json", j)
-	return CommitRef{CommitID: id, ImageSha: sum(j).String(), SizeBytes: fi.Size()}
 }

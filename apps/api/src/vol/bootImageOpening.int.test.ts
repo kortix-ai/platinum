@@ -61,7 +61,7 @@ async function volume() {
   const id = newVolumeId(), c1 = newCommitId(), c2 = newCommitId(); vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes,
     storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode)
-    VALUES (${id}, ${org}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${host}, 1, 2, 'drive')`;
+    VALUES (${id}, ${org}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${host}, 2, 2, 'drive')`;
   for (const [i, c] of [c1, c2].entries()) await pg`INSERT INTO volume_commits
     (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
     VALUES (${c}, ${id}, ${org}, ${i + 1}, true, 'init', 'system', ${sha}, ${sha}, 1073741824, true)`;
@@ -91,7 +91,7 @@ beforeAll(async () => {
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${`boot_open_${process.pid}`}, region = 'test-dc', vol_v = 14, vol_config_fingerprint = ${FP},
     secret_policy_v = 3, internal_ip = '127.0.0.1', proxy_reachable = true, last_heartbeat = now(),
-    metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1 })} WHERE id = ${host}`;
+    metadata = ${pg.json({ volChunkV: 1, s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1 })} WHERE id = ${host}`;
   await pg`UPDATE templates SET guest_caps = ${pg.json([mounts.GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
   spies.push(spyOn(opening, 'consumeSandboxStartOpening').mockImplementation(store.consume));
   spies.push(spyOn(mounts, 'settleBootImages').mockImplementation(async (id, _wait, rows) => {

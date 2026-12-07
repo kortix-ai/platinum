@@ -39,7 +39,8 @@ beforeAll(async () => {
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   otherHostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 14, vol_config_fingerprint = ${FP} WHERE id IN (${hostId}, ${otherHostId})`;
+  // No chunk reader: no gateway is picked, so no merge is dispatched beside the submits this file counts.
+  await pg`UPDATE hosts SET metadata = metadata - 'volChunkV', vol_v = 14, vol_config_fingerprint = ${FP} WHERE id IN (${hostId}, ${otherHostId})`;
 });
 
 afterAll(async () => {

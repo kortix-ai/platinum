@@ -11,7 +11,7 @@ mock.module('../db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { volumeFormat, assertNewVolumeFormat, NEW_VOLUME_FORMAT } = await import('./service');
+const { assertFormat2, assertNewVolumeFormat, NEW_VOLUME_FORMAT } = await import('./service');
 const { mountPolicy, volMountPayload } = await import('./mounts');
 const { VOL_V_CHUNK_BEHIND } = await import('./meta');
 const { loadConfig, K } = await import('../config');
@@ -22,13 +22,16 @@ const ORG = 'org_fmt';
 beforeAll(async () => { await seed([]); });
 afterAll(async () => { cfgRows = []; await loadConfig(); });
 
-describe('volumeFormat', () => {
-  test('maps vol_format to 1 or 2', () => {
-    expect(volumeFormat({})).toBe(1);
-    expect(volumeFormat({ volFormat: null })).toBe(1);
-    expect(volumeFormat({ volFormat: 1 })).toBe(1);
-    expect(volumeFormat({ volFormat: 2 })).toBe(2);
-    expect(volumeFormat({ volFormat: 3 })).toBe(2);
+describe('assertFormat2', () => {
+  test('passes a format 2 block volume and a shared volume; refuses format 1 and NULL', () => {
+    expect(() => assertFormat2({ id: 'v2', volFormat: 2 })).not.toThrow();
+    expect(() => assertFormat2({ id: 'vs', volFormat: null, fsType: 'sharedfs' })).not.toThrow();
+    for (const volFormat of [null, undefined, 1]) {
+      let err: any = null;
+      try { assertFormat2({ id: 'v1', volFormat }); } catch (e) { err = e; }
+      expect(err?.status).toBe(409);
+      expect(err?.code).toBe('volume_format_retired');
+    }
   });
 });
 
@@ -48,132 +51,115 @@ describe('a new volume is format 2', () => {
 describe('mountPolicy', () => {
   test('fast ack follows the operator flag and the L2 for format 2', async () => {
     await seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true }]);
-    const f2 = mountPolicy(ORG, 12, false, 2);
+    const f2 = mountPolicy(ORG, 12, false);
     expect(f2.format).toBe(2);
     expect(f2.fastAck).toBe(true);
     expect(f2.writeBehind).toBe(false);
-    expect(mountPolicy(ORG, 12, false, 1).fastAck).toBe(true);
     await seed([{ key: K.VOL_FAST_COMMIT_ACK, value: true }]);
-    expect(mountPolicy(ORG, 12, false, 2).fastAck).toBe(false);
+    expect(mountPolicy(ORG, 12, false).fastAck).toBe(false);
     await seed([]);
   });
   test('a format 2 mount is sent writeBehind false (staging and the behind-the-ack chunk write are host-side), a forked explicit-commit one keeps whole-block write-behind', async () => {
     await seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true }]);
     // Sent as false, not left off, on a host with or without the fast commit path.
-    expect(mountPolicy(ORG, 12, false, 2).writeBehind).toBe(false);
-    expect(mountPolicy(ORG, 0, false, 2).writeBehind).toBe(false);
-    expect(mountPolicy(ORG, 12, false, 2).inlineMeta).toBe(true);
-    expect(mountPolicy(ORG, 12, false, 2).fastAck).toBe(true);
+    expect(mountPolicy(ORG, 12, false).writeBehind).toBe(false);
+    expect(mountPolicy(ORG, 0, false).writeBehind).toBe(false);
+    expect(mountPolicy(ORG, 12, false).inlineMeta).toBe(true);
+    expect(mountPolicy(ORG, 12, false).fastAck).toBe(true);
     // A fork's explicit-commit mount is sent no format: whole blocks with write-behind, as format 1.
-    const fork = mountPolicy(ORG, 12, false, 2, false, true);
+    const fork = mountPolicy(ORG, 12, false, false, true);
     expect(fork.format).toBeUndefined();
     expect(fork.writeBehind).toBe(true);
     await seed([]);
   });
-  test('format 2 stays 2; a format 2 root disk is told its format too', async () => {
+  test('every mount is told format 2, a root disk too', async () => {
     await seed([]);
-    expect(mountPolicy(ORG, 12, false, 2).format).toBe(2);
-    expect(mountPolicy(ORG, 12, true, 2).format).toBe(2);
-    expect(mountPolicy(ORG, 12, true, 1).format).toBeUndefined();
-    expect(mountPolicy(ORG, 12, false, 1).format).toBeUndefined();
+    expect(mountPolicy(ORG, 12, false).format).toBe(2);
+    expect(mountPolicy(ORG, 12, true).format).toBe(2);
   });
-  test('a format 2 root disk saves like a format 1 one: fast ack, the root cadence, the async index and the RPO', async () => {
+  test('a root disk saves with fast ack, the root cadence, the async index and the RPO', async () => {
     await seed([
       { key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true },
       { key: K.ORG_OVERRIDES, value: { [ORG]: { volAsyncIndex: true, volRpo: true } } },
     ]);
-    const one = mountPolicy(ORG, 12, true, 1);
-    const two = mountPolicy(ORG, 12, true, 2);
+    const two = mountPolicy(ORG, 12, true);
     expect(two.fastAck).toBe(true);
-    expect(two.fastAck).toBe(one.fastAck);
     expect(two.asyncIndex).toBe(true);
-    expect(two.asyncIndex).toBe(one.asyncIndex);
-    // The whole-block write-behind (S3 ahead of the commit) is format 1's: a format 2 mount stages on the host instead.
-    expect(one.writeBehind).toBe(true);
+    // It stages on the host instead of the whole-block write-behind (S3 ahead of the commit).
     expect(two.writeBehind).toBe(false);
-    for (const k of ['backgroundMs', 'minIntervalMs', 'flushDebounceMs', 'syncBudgetMs', 'maxDeferMs', 'reportSave', 'rpoTargetS', 'rpoAlertS', 'backpressureS', 'backpressureBytes', 'inlineMeta', 'l2', 'zstdBody'] as const) {
-      expect(two[k]).toEqual(one[k]);
-    }
+    expect(two.minIntervalMs).toBe(5000);
+    expect(two.syncBudgetMs).toBe(2000);
     expect(two.reportSave).toBe(true);
-    // No prefetch of a root's blocks, in either format.
+    // No prefetch of a root's blocks.
     expect(two.prewarm).toBeUndefined();
     // A host below the async-index version is sent neither.
-    const old = mountPolicy(ORG, 11, true, 2);
+    const old = mountPolicy(ORG, 11, true);
     expect(old.asyncIndex).toBeUndefined();
     expect(old.reportSave).toBeUndefined();
-    // The flags that turn fast ack and the async index off do so for a format 2 root as for a format 1 one.
+    // The flags that turn fast ack and the async index off do so for a root disk.
     await seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.ORG_OVERRIDES, value: { [ORG]: { volAsyncIndex: false } } }]);
-    expect(mountPolicy(ORG, 12, true, 2).fastAck).toBe(false);
-    expect(mountPolicy(ORG, 12, true, 2).asyncIndex).toBeUndefined();
+    expect(mountPolicy(ORG, 12, true).fastAck).toBe(false);
+    expect(mountPolicy(ORG, 12, true).asyncIndex).toBeUndefined();
     await seed([]);
   });
-  test('asyncIndex goes to a single-writer mount with no format or format 2, never to a shared chunked data mount', async () => {
+  test('asyncIndex goes to a single-writer mount, never to a shared data mount', async () => {
     await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volAsyncIndex: true } } }]);
-    expect(mountPolicy(ORG, 12, true, 1).asyncIndex).toBe(true);
-    expect(mountPolicy(ORG, 12, true, 2).asyncIndex).toBe(true);
-    expect(mountPolicy(ORG, 12, false, 2).asyncIndex).toBeUndefined();
-    expect(mountPolicy(ORG, 12, false, 2, true).asyncIndex).toBe(true);
-    expect(mountPolicy(ORG, 12, false, 1, true).asyncIndex).toBe(true);
+    expect(mountPolicy(ORG, 12, true).asyncIndex).toBe(true);
+    expect(mountPolicy(ORG, 12, false).asyncIndex).toBeUndefined();
+    expect(mountPolicy(ORG, 12, false, true).asyncIndex).toBe(true);
   });
-  test('the RPO goes to every single-writer mount, whatever its format', async () => {
+  test('the RPO goes to every single-writer mount', async () => {
     await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volRpo: true } } }]);
-    for (const f of [1, 2]) {
-      expect(mountPolicy(ORG, 12, true, f).reportSave).toBe(true);
-      expect(mountPolicy(ORG, 12, false, f, true).reportSave).toBe(true);
-    }
-    expect(mountPolicy(ORG, 11, true, 2).reportSave).toBeUndefined();
+    expect(mountPolicy(ORG, 12, true).reportSave).toBe(true);
+    expect(mountPolicy(ORG, 12, false, true).reportSave).toBe(true);
+    expect(mountPolicy(ORG, 11, true).reportSave).toBeUndefined();
   });
 });
 
-describe('a fork of a format 2 volume saves chunked behind the ack where its host can, whole blocks where it cannot', () => {
+describe('a fork saves chunked behind the ack where its host can, whole blocks where it cannot', () => {
   const FAST = () => seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true }]);
   const base = { id: 'vm_1', orgId: ORG, volumeId: 'vol_1', mountPath: '/mnt/x', readOnly: false, subPath: '', generation: 1, baseCommitId: 'vc_1', exclusive: false, required: true } as any;
   const ref = { commitId: 'vc_1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64), sizeBytes: 1 };
 
   test('a host at the capability with fast ack on is sent format 2, fast ack and no write-behind', async () => {
     await FAST();
-    const p = mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2, false, true);
+    const p = mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, false, true);
     expect(p.format).toBe(2);
     expect(p.fastAck).toBe(true);
     expect(p.writeBehind).toBe(false);
     expect(p.inlineMeta).toBe(true);
     // Exactly what a mount that is not an explicit-commit one is sent.
-    expect(p).toEqual(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2));
+    expect(p).toEqual(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false));
   });
   test('a host below it keeps the whole-block shortcut, fast ack on or off', async () => {
     await FAST();
-    const old = mountPolicy(ORG, VOL_V_CHUNK_BEHIND - 1, false, 2, false, true);
+    const old = mountPolicy(ORG, VOL_V_CHUNK_BEHIND - 1, false, false, true);
     expect(old.format).toBeUndefined();
     expect(old.writeBehind).toBe(true);
     expect(old.inlineMeta).toBe(true);
     await seed([]);
-    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND - 1, false, 2, false, true).format).toBeUndefined();
+    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND - 1, false, false, true).format).toBeUndefined();
   });
   test('fast ack off, or no L2 (so no fast ack), keeps the shortcut on a host at the capability', async () => {
     await seed([]);
-    const off = mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2, false, true);
+    const off = mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, false, true);
     expect(off.fastAck).toBe(false);
     expect(off.format).toBeUndefined();
     expect(off.writeBehind).toBe(true);
     await seed([{ key: K.VOL_FAST_COMMIT_ACK, value: true }]);
-    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2, false, true).format).toBeUndefined();
+    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, false, true).format).toBeUndefined();
     await seed([{ key: K.VOL_L2_ENABLED, value: true }]);
-    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2, false, true).format).toBeUndefined();
-    await seed([]);
-  });
-  test('only a fork mount is affected; format 1 is unchanged', async () => {
-    await FAST();
-    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 1, false, true).format).toBeUndefined();
+    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, false, true).format).toBeUndefined();
     await seed([]);
   });
   test('the mount payload of a fork follows the host the command is for', async () => {
     await FAST();
-    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND, 'git', 2, undefined, true).policy.format).toBe(2);
-    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'git', 2, undefined, true).policy.format).toBeUndefined();
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND, 'git', undefined, true).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'git', undefined, true).policy.format).toBeUndefined();
     // Not a fork, drive mode and an exclusive mount were chunked on every host.
-    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'git', 2, undefined, false).policy.format).toBe(2);
-    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'drive', 2, undefined, true).policy.format).toBe(2);
-    expect(volMountPayload({ ...base, exclusive: true }, ref, VOL_V_CHUNK_BEHIND - 1, 'git', 2, undefined, true).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'git', undefined, false).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'drive', undefined, true).policy.format).toBe(2);
+    expect(volMountPayload({ ...base, exclusive: true }, ref, VOL_V_CHUNK_BEHIND - 1, 'git', undefined, true).policy.format).toBe(2);
     await seed([]);
   });
 });

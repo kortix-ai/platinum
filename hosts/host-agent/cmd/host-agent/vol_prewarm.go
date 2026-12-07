@@ -27,14 +27,6 @@ import (
 // volume.prewarm. A capability of its own, not a vol_v step.
 const volPrewarmV = 1
 
-// volConvertV is the heartbeat's volConvertV: 1 once the host runs
-// volume.gateway.convert (volgw/convert.go), the format 1 to 2 converter;
-// 2 once it also runs volume.format (a live mount moved to format 2);
-// 3 once a conversion can take a base commit (only the delta is converted
-// and verified).
-// Like volPrewarmV, a capability of its own, not a vol_v step.
-const volConvertV = 3
-
 // volRedactV is the heartbeat's volRedactV: 1 once the host runs
 // volume.gateway.redact (volgw/redact.go). A capability of its own.
 const volRedactV = 1

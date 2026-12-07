@@ -78,7 +78,7 @@ async function volume(o: { images?: Array<[number, string]>; noHead?: boolean } 
   const c1 = newCommitId(), c2 = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${volId}, ${ORG}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 100, 107374182400, ${FP}, ${HOST}, 1, 2, 'drive')`;
+           VALUES (${volId}, ${ORG}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 100, 107374182400, ${FP}, ${HOST}, 2, 2, 'drive')`;
   if (o.noHead) return { volId, name: volId.toLowerCase(), c1, c2 };
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
            VALUES (${c1}, ${volId}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true, now() - interval '2 minutes'),
@@ -132,7 +132,7 @@ beforeAll(async () => {
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 32768, disk_total_gb = 500, vol_v = 3, vol_config_fingerprint = ${FP},
                             internal_ip = '127.0.0.1', proxy_reachable = true,
-                            metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })}
+                            metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', volChunkV: 1 })}
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
   await pg`UPDATE templates SET org_id = ${ORG}, guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${TPL}`;

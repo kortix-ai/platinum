@@ -219,9 +219,6 @@ type genReq struct {
 	// RpoTargetS (POST mounts/<id>/rpo): the mount's bounded RPO from now on
 	// (Mount.SetRpoTarget): seconds, -1 off, 0 the host's default.
 	RpoTargetS *int64 `json:"rpoTargetS,omitempty"`
-	// Format (POST mounts/<id>/format): the format the mount commits in from
-	// its next commit boundary (Mount.SetFormat).
-	Format int `json:"format,omitempty"`
 	// ReleaseAll (POST mounts/<id>/hold) ends every holder's hold.
 	ReleaseAll bool `json:"releaseAll,omitempty"`
 	// Reason (POST mounts/<id>/wedge): why the host agent fences the mount.
@@ -524,13 +521,6 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"rpoTargetS": m.RpoTarget()})
-	case "format":
-		f, err := m.SetFormat(r.Context(), req.Format)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"format": f})
 	case "hold":
 		if req.ReleaseAll {
 			m.ReleaseHolds()
@@ -839,15 +829,6 @@ func (c *Client) SetRpoTarget(ctx context.Context, id string, gen int, targetS i
 	}
 	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/rpo", genReq{Gen: gen, RpoTargetS: &targetS}, &out)
 	return out.RpoTargetS, err
-}
-
-// SetFormat moves the mount to a format live (Mount.SetFormat).
-func (c *Client) SetFormat(ctx context.Context, id string, gen int, format int) (int, error) {
-	var out struct {
-		Format int `json:"format"`
-	}
-	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/format", genReq{Gen: gen, Format: format}, &out)
-	return out.Format, err
 }
 
 // HoldAs is Hold on behalf of holder: releasing it ends that holder's hold

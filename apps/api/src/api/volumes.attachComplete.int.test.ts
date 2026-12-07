@@ -65,10 +65,10 @@ beforeAll(async () => {
   TPL = await makeTemplate(pg);
   VOL = newVolumeId(); VNAME = VOL.toLowerCase(); HEAD = newCommitId();
   const host = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${host}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${host}`;
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${VOL}, ${ORG}, ${VNAME}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${host}, 1, 1, 'drive')`;
+           VALUES (${VOL}, ${ORG}, ${VNAME}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${host}, 2, 1, 'drive')`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${HEAD}, ${VOL}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${HEAD} WHERE id = ${VOL}`;

@@ -44,7 +44,7 @@ async function placeableHost(): Promise<string> {
   const h = await makeHost(pg!, { state: 'ready' });
   await pg!`UPDATE hosts SET pool = 'general', cpu_total = 16, ram_total_mb = 32768, disk_total_gb = 200,
              vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1',
-             metadata = '{"cpu_used_pct":0}'::jsonb, last_heartbeat = now() WHERE id = ${h}`;
+             metadata = '{"cpu_used_pct":0,"volChunkV":1}'::jsonb, last_heartbeat = now() WHERE id = ${h}`;
   return h;
 }
 
@@ -56,7 +56,7 @@ async function stoppedRootSandbox(): Promise<string> {
   await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes,
              storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, mount_path, created_at)
            VALUES (${vid}, ${orgId}, ${vid.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824,
-             ${FP}, ${ownHost}, 1, 1, '/', now())`;
+             ${FP}, ${ownHost}, 2, 1, '/', now())`;
   await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${vid}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
   await pg!`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vid}`;

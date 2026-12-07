@@ -41,7 +41,6 @@
 11 src/vol/sweepShutdown.int.test.ts
 10 src/regionalBilling.int.test.ts
 10 src/terminalGate.int.test.ts
-10 src/vol/convert.int.test.ts
 9 src/api/volumes.stale.int.test.ts
 9 src/db/describedTypes.int.test.ts
 9 src/previewHeadTimeout.test.ts
@@ -900,7 +899,6 @@
 1 src/vol/commitBody.test.ts
 1 src/vol/commitBodyRoute.int.test.ts
 1 src/vol/commitUploads.int.test.ts
-1 src/vol/convertBulk.int.test.ts
 1 src/vol/createMountSavepoint.int.test.ts
 1 src/vol/createRefusalOrder.int.test.ts
 1 src/vol/deleteRace.int.test.ts
@@ -925,7 +923,6 @@
 1 src/vol/ghostUnflushed.int.test.ts
 1 src/vol/grow.test.ts
 1 src/vol/headJobOutcome.int.test.ts
-1 src/vol/legacyBilling.int.test.ts
 1 src/vol/listSearch.int.test.ts
 1 src/vol/mergeExtend.int.test.ts
 1 src/vol/mountHolds.test.ts

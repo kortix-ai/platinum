@@ -45,35 +45,33 @@ describe('the bounded RPO is on by default', () => {
   });
 
   test('a root disk and a work volume carry the target on a vol_v 12+ host', () => {
-    for (const p of [mountPolicy(ORG, 14, true, 1), mountPolicy(ORG, 14, false, 1, true)]) {
+    for (const p of [mountPolicy(ORG, 14, true), mountPolicy(ORG, 14, false, true)]) {
       expect([p.rpoTargetS, p.rpoAlertS, p.reportSave]).toEqual([60, 60, true]);
       // The older hosts' cliff still goes, for hosts that predate the target.
       expect(p.backpressureS).toBeGreaterThan(0);
     }
   });
 
-  test('so does a chunked work volume (the cut is below the filesystem)', () => {
-    const p = mountPolicy(ORG, 14, false, 2, true);
+  test('a work volume is told no async index unless its org has it', () => {
+    const p = mountPolicy(ORG, 14, false, true);
     expect(p.rpoTargetS).toBe(60);
   });
 
   test('a format 2 single writer under the RPO gets the soft index, so a slow inline index cannot hold its saves past the target', async () => {
     // Chunked root disk and chunked work volume: on by default with the RPO.
-    expect(mountPolicy(ORG, 14, true, 2).asyncIndex).toBe(true);
-    expect(mountPolicy(ORG, 14, false, 2, true).asyncIndex).toBe(true);
-    // Format 1 commits with no index at all under asyncIndex: unchanged, still the org flag's.
-    expect(mountPolicy(ORG, 14, true, 1).asyncIndex).toBe(undefined);
+    expect(mountPolicy(ORG, 14, true).asyncIndex).toBe(true);
+    expect(mountPolicy(ORG, 14, false, true).asyncIndex).toBe(true);
     // A shared mount and an old host: never.
-    expect(mountPolicy(ORG, 14, false, 2).asyncIndex).toBe(undefined);
-    expect(mountPolicy(ORG, 11, true, 2).asyncIndex).toBe(undefined);
+    expect(mountPolicy(ORG, 14, false, false).asyncIndex).toBe(undefined);
+    expect(mountPolicy(ORG, 11, true).asyncIndex).toBe(undefined);
     // The org's switches still win: async index off, or the RPO off.
     for (const o of [{ volAsyncIndex: false }, { volRpo: false }]) {
       await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: o } }]);
-      try { expect(mountPolicy(ORG, 14, true, 2).asyncIndex).toBe(undefined); } finally { await seed(); }
+      try { expect(mountPolicy(ORG, 14, true).asyncIndex).toBe(undefined); } finally { await seed(); }
     }
     // So does the global flag, when stored off.
     await seed([{ key: K.VOL_ASYNC_INDEX, value: false }]);
-    try { expect(mountPolicy(ORG, 14, true, 2).asyncIndex).toBe(undefined); } finally { await seed(); }
+    try { expect(mountPolicy(ORG, 14, true).asyncIndex).toBe(undefined); } finally { await seed(); }
   });
 
   test('a writable home (drive) mount carries it, without the older cliff; a read-only view does not', () => {
@@ -84,7 +82,7 @@ describe('the bounded RPO is on by default', () => {
   });
 
   test('a host older than vol_v 12 gets none of it', () => {
-    expect(mountPolicy(ORG, 11, true, 1).rpoTargetS).toBe(undefined);
+    expect(mountPolicy(ORG, 11, true).rpoTargetS).toBe(undefined);
     expect(volMountPayload(row({}), ref, 11, 'drive').policy.rpoTargetS).toBe(undefined);
   });
 
@@ -93,7 +91,7 @@ describe('the bounded RPO is on by default', () => {
     try {
       expect(volMountPayload(row({}), ref, 14, 'drive').policy.rpoTargetS).toBe(-1);
       expect(volMountPayload(row({ mountPath: '/' }), ref, 14, 'git').policy.rpoTargetS).toBe(-1);
-      expect(mountPolicy(ORG, 14, true, 1).reportSave).toBe(undefined);
+      expect(mountPolicy(ORG, 14, true).reportSave).toBe(undefined);
     } finally {
       await seed();
     }

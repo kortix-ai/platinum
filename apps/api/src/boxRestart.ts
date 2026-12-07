@@ -60,7 +60,6 @@ import { sandboxes } from './db/schema';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { capabilityLost } from './capabilityLoss';
 import { isRootSandbox } from './vol/rootVolume';
-import { ROOT_PRECONVERT_KEY } from './vol/convert';
 import { hostReportsWedged } from './wedgedSandbox';
 import type { AuthCtx } from './auth';
 
@@ -526,11 +525,7 @@ export async function advanceRestarts(scope: SQL = sql`TRUE`, step: typeof advan
      LIMIT 200
   `)) as any[];
   for (const r of rows) {
-    const stepped = step(r.id, { skipIfBusy: true }).catch((e) => console.warn(`[restart] ${r.id}: ${e?.message ?? e}`));
-    // Its start may hold for a conversion (vol/convert.ts HOLD_MS): the
-    // reconciler's pass must not wait on it. The next pass finds the step
-    // still in flight and leaves it (skipIfBusy).
-    if (!r.metadata?.[ROOT_PRECONVERT_KEY]) await stepped;
+    await step(r.id, { skipIfBusy: true }).catch((e) => console.warn(`[restart] ${r.id}: ${e?.message ?? e}`));
   }
 }
 

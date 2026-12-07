@@ -1,31 +1,28 @@
-// Format 2 placement and mount policy (vol/mounts.ts): a format 2 volume
-// mounts only on a host that reads chunked blocks, and its mounts are told
-// the format and get no write-behind.
+// Format 2 placement and mount policy (vol/mounts.ts): a volume mounts only
+// on a host that reads chunked blocks, and its mounts are told the format and
+// get no write-behind.
 import { describe, expect, test } from 'bun:test';
 import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPlacementForRows, mountPolicy, SHAREDFS_HOST_V, volMountPayload, VOL_CHUNK_READ_V } from './mounts';
 import { ChunkClaimBody, ChunkStoredBody } from './chunks';
 import { capacityShortfall, noCapacityMessage } from '../scheduler';
 
-const vol = (volFormat: number | null, fp = 'f'.repeat(64)) => ({ vol: { storageConfigFingerprint: fp, volFormat } as any });
+const vol = (fp = 'f'.repeat(64)) => ({ vol: { storageConfigFingerprint: fp, volFormat: 2 } as any });
 const host = (volChunkV?: number, volV = 9) => ({ volV, volConfigFingerprint: 'f'.repeat(64), metadata: volChunkV === undefined ? {} : { volChunkV } });
 
 describe('format 2 placement', () => {
-  test('a format 2 volume among the mounts needs a host that reads chunked blocks', () => {
-    expect(mountPlacement([vol(1), vol(null)])).toEqual({ minVolV: 1, volFingerprint: 'f'.repeat(64) });
-    expect(mountPlacement([vol(1), vol(2)])).toEqual({ minVolV: 1, volFingerprint: 'f'.repeat(64), minVolChunkV: VOL_CHUNK_READ_V });
+  test('a volume mount needs a host that reads chunked blocks', () => {
+    expect(mountPlacement([vol(), vol()])).toEqual({ minVolV: 1, volFingerprint: 'f'.repeat(64), minVolChunkV: VOL_CHUNK_READ_V });
     expect(mountPlacement([])).toEqual({ minVolV: 0, volFingerprint: null });
   });
 
   test('a shared volume has no object store: it mounts beside block volumes of any', () => {
     const sfs = { vol: { fsType: 'sharedfs', storageConfigFingerprint: null, volFormat: null } as any };
-    expect(mountPlacement([vol(1), sfs]).volFingerprint).toBe('f'.repeat(64));
-    expect(() => mountPlacement([vol(1), vol(1, 'e'.repeat(64)), sfs])).toThrow(/different object stores/);
+    expect(mountPlacement([vol(), sfs]).volFingerprint).toBe('f'.repeat(64));
+    expect(() => mountPlacement([vol(), vol('e'.repeat(64)), sfs])).toThrow(/different object stores/);
   });
 
-  test('hostMeetsVol checks the host\'s volChunkV only when a format 2 volume is mounted', () => {
-    const f1 = mountPlacement([vol(1)]);
-    const f2 = mountPlacement([vol(2)]);
-    expect(hostMeetsVol(host(), f1)).toBe(true);
+  test('hostMeetsVol checks the host\'s volChunkV', () => {
+    const f2 = mountPlacement([vol()]);
     expect(hostMeetsVol(host(), f2)).toBe(false);
     expect(hostMeetsVol(host(1), f2)).toBe(true);
     expect(hostMeetsVol(host(2), f2)).toBe(true);
@@ -59,9 +56,9 @@ describe('shared-volume placement', () => {
   test('a required shared-volume mount needs a host that reports sharedfsV; an optional one does not', () => {
     expect(mountPlacement([sfs()]).minSharedfsV).toBe(SHAREDFS_HOST_V);
     expect(mountPlacement([sfs(true)]).minSharedfsV).toBeUndefined();
-    expect(mountPlacement([vol(2)]).minSharedfsV).toBeUndefined();
-    expect(mountPlacementForRows([{ fp: null, format: 2, sfs: true }]).minSharedfsV).toBe(SHAREDFS_HOST_V);
-    expect(mountPlacementForRows([{ fp: null, format: 2, sfs: false }]).minSharedfsV).toBeUndefined();
+    expect(mountPlacement([vol()]).minSharedfsV).toBeUndefined();
+    expect(mountPlacementForRows([{ fp: null, sfs: true }]).minSharedfsV).toBe(SHAREDFS_HOST_V);
+    expect(mountPlacementForRows([{ fp: null, sfs: false }]).minSharedfsV).toBeUndefined();
   });
 
   test('hostMeetsVol refuses a host without the shared-volume client for a required mount', () => {
@@ -73,31 +70,25 @@ describe('shared-volume placement', () => {
 });
 
 describe('format 2 mount policy', () => {
-  test('a format 2 mount is told its format, without write-behind; fast ack is the operator flag as for format 1', () => {
-    const p = mountPolicy('org_x', 9, false, 2);
+  test('a mount is told its format, without write-behind; fast ack is the operator flag', () => {
+    const p = mountPolicy('org_x', 9, false);
     expect(p.format).toBe(2);
     expect(p.writeBehind).toBe(false);
     // The flag (and the L2) is off here: nothing is acknowledged early.
     expect(p.fastAck).toBe(false);
-    const p1 = mountPolicy('org_x', 9, false, 1);
-    expect(p1.format).toBeUndefined();
-    expect(p1.writeBehind).toBe(true);
   });
 
-  test('a root disk is told its format too; a format 1 root is unchanged', () => {
-    expect(mountPolicy('org_x', 9, true, 2).format).toBe(2);
-    expect(mountPolicy('org_x', 9, true, 2).writeBehind).toBe(false);
-    expect(mountPolicy('org_x', 9, true, 2).prewarm).toBeUndefined();
-    expect(mountPolicy('org_x', 9, true, 1).format).toBeUndefined();
-    expect(mountPolicy('org_x', 9, true, 1).writeBehind).toBe(true);
+  test('a root disk is told its format too', () => {
+    expect(mountPolicy('org_x', 9, true).format).toBe(2);
+    expect(mountPolicy('org_x', 9, true).writeBehind).toBe(false);
+    expect(mountPolicy('org_x', 9, true).prewarm).toBeUndefined();
   });
 
-  test('an explicit-commit mount of a format 2 volume stores whole blocks on the fast path', () => {
-    const p = mountPolicy('org_x', 9, false, 2, false, true);
+  test('an explicit-commit mount stores whole blocks on the fast path', () => {
+    const p = mountPolicy('org_x', 9, false, false, true);
     expect(p.format).toBeUndefined();
     expect(p.writeBehind).toBe(true);
     expect(p.inlineMeta).toBe(true);
-    expect(mountPolicy('org_x', 9, false, 1, false, true).format).toBeUndefined();
   });
 
   test('only a writable whole-volume git mount that is not a single writer is explicit-commit', () => {
@@ -117,12 +108,12 @@ describe('format 2 mount policy', () => {
     const base = { id: 'vm_1', orgId: 'org_x', volumeId: 'vol_1', mountPath: '/mnt/x', readOnly: false, subPath: '', generation: 1, baseCommitId: 'vc_1', exclusive: false, required: true } as any;
     const ref = { commitId: 'vc_1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64), sizeBytes: 1 };
     // fork (sticky disk): whole-block fast path
-    expect(volMountPayload(base, ref, 9, 'git', 2, undefined, true).policy.format).toBeUndefined();
+    expect(volMountPayload(base, ref, 9, 'git', undefined, true).policy.format).toBeUndefined();
     // non-fork (workspace): chunked commits
-    expect(volMountPayload(base, ref, 9, 'git', 2).policy.format).toBe(2);
-    expect(volMountPayload(base, ref, 9, 'git', 2, undefined, false).policy.format).toBe(2);
-    expect(volMountPayload(base, ref, 9, 'drive', 2, undefined, true).policy.format).toBe(2);
-    expect(volMountPayload({ ...base, exclusive: true }, ref, 9, 'git', 2, undefined, true).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, 9, 'git').policy.format).toBe(2);
+    expect(volMountPayload(base, ref, 9, 'git', undefined, false).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, 9, 'drive', undefined, true).policy.format).toBe(2);
+    expect(volMountPayload({ ...base, exclusive: true }, ref, 9, 'git', undefined, true).policy.format).toBe(2);
   });
 });
 

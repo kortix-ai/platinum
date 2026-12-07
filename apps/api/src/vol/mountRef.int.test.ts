@@ -25,7 +25,7 @@ beforeAll(async () => {
   oldId = newCommitId();
   headId = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 2)`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 2, 2)`;
   for (const [id, seq, c] of [[oldId, 1, '1'], [headId, 2, '2']] as const) {
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
              VALUES (${id}, ${volId}, ${orgId}, ${seq}, true, 'init', 'system', ${sha(c)}, ${sha('e')}, 1073741824, true)`;

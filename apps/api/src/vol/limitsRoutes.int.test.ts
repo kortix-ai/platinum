@@ -96,7 +96,7 @@ beforeAll(async () => {
   await loadConfig();
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id = ${hostId}`;
   volId = newVolumeId();
   [c1, c2] = [newCommitId(), newCommitId()];
   // A free-tier volume: 10 GiB, 9 GiB of it used.

@@ -140,19 +140,16 @@ export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: s
  * The rows a writer's report for one commit also clears: the same bytes from
  * the same writer pending on a fork (at any depth) of that commit's volume,
  * copied there by copyPendingToFork. The block is in S3 under the org's
- * prefix in the source's format, which is all such a row waits for: a fork
- * of the same format reads it as stored, and a format 2 fork of a format 1
- * source (every fork is made format 2) reads a whole block as well.
+ * prefix, whole or as a recipe, which is all such a row waits for: the fork
+ * reads it as stored.
  */
 const forkCopyOf = (commitId: string, t: 'volume_pending_blocks' | 'volume_pending_commits') => {
   const r = sql.raw(t);
   return sql`EXISTS (
   SELECT 1 FROM volume_commits fc
-    JOIN volumes cv ON cv.id = fc.volume_id
     JOIN volumes bv ON bv.id = ${r}.volume_id
    WHERE fc.id = ${commitId} AND bv.forked_from_volume_id IS NOT NULL
      AND ${r}.volume_id <> fc.volume_id AND ${r}.org_id = fc.org_id
-     AND (COALESCE(bv.vol_format, 1) = COALESCE(cv.vol_format, 1) OR (COALESCE(bv.vol_format, 1) = 2 AND COALESCE(cv.vol_format, 1) = 1))
      AND fc.volume_id IN (WITH RECURSIVE up(id, d) AS (
            SELECT bv.forked_from_volume_id, 1
            UNION ALL SELECT v.forked_from_volume_id, up.d + 1 FROM volumes v JOIN up ON v.id = up.id
@@ -338,33 +335,33 @@ function flushedSql(owner: string, part: string[], commitId: string | null, scop
 
 /** S3 checks in flight at once (confirmInS3). */
 const CONFIRM_PARALLEL = 32;
-const s3Key = (org: string, sha: string, chunked: boolean) => `${org}\n${sha}\n${chunked ? 2 : 1}`;
+const s3Key = (org: string, sha: string) => `${org}\n${sha}`;
 
 /**
- * Which (org, sha, format) copies are in S3: a whole block under the org's
- * prefix, or for a chunked volume its recipe. Each distinct one is checked
+ * Which (org, sha) copies are in S3: a whole block under the org's prefix,
+ * or its recipe. Each distinct one is checked
  * once, CONFIRM_PARALLEL at a time, at most `max` of them (the rest count as
  * not found). A check that errs counts as not found. Null when S3 is not
  * configured.
  */
-async function confirmInS3(items: Array<{ org: string; sha: string; chunked: boolean }>,
+async function confirmInS3(items: Array<{ org: string; sha: string }>,
   stat?: (key: string) => Promise<unknown | null>, max = Infinity): Promise<Set<string> | null> {
   const { volS3, statObject, objKey } = await import('./s3');
   const s3 = volS3();
   if (!s3) return null;
   const look = stat ?? ((key: string) => statObject(s3, key));
-  const todo = new Map<string, { org: string; sha: string; chunked: boolean }>();
+  const todo = new Map<string, { org: string; sha: string }>();
   for (const it of items) {
     if (todo.size >= max) break;
-    todo.set(s3Key(it.org, it.sha, it.chunked), it);
+    todo.set(s3Key(it.org, it.sha), it);
   }
   const queue = [...todo];
   const found = new Set<string>();
   const worker = async () => {
     for (let next = queue.shift(); next; next = queue.shift()) {
-      const [k, { org, sha, chunked }] = next;
+      const [k, { org, sha }] = next;
       const hit = await look(objKey(s3.cfg, org, 'blocks', sha)).catch(() => null)
-        ?? (chunked ? await look(objKey(s3.cfg, org, 'recipes', sha)).catch(() => null) : null);
+        ?? await look(objKey(s3.cfg, org, 'recipes', sha)).catch(() => null);
       if (hit) found.add(k);
     }
   };
@@ -380,29 +377,29 @@ const UNSCOPED_FLUSH_HEADS = 4096;
  * same bytes can be pending from this host for several orgs, and the report
  * does not say which org's copy it stored, so no row is cleared on the host's
  * word alone: each (org, sha) is checked by HEAD under that org's prefix (a
- * whole block, or a recipe for a chunked volume) and only the rows of orgs
+ * whole block, or its recipe) and only the rows of orgs
  * whose copy exists go, scoped to their volume. A row not confirmed (S3
  * unreachable, past the HEAD budget) stays for healStalePending.
  */
 export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat?: (key: string) => Promise<unknown | null>, settle?: Set<string>): Promise<number> {
   if (!shas.length) return 0;
-  const rows: Array<{ org_id: string; volume_id: string; sha: string; chunked: boolean }> = [];
+  const rows: Array<{ org_id: string; volume_id: string; sha: string }> = [];
   for (let i = 0; i < shas.length; i += 5000) {
     const part = shas.slice(i, i + 5000);
     rows.push(...await db.execute(sql`
-      SELECT DISTINCT p.org_id, p.volume_id, p.sha, COALESCE(v.vol_format, 1) >= 2 AS chunked
-        FROM ${PENDING_ROWS} p LEFT JOIN volumes v ON v.id = p.volume_id
+      SELECT DISTINCT p.org_id, p.volume_id, p.sha
+        FROM ${PENDING_ROWS} p
        WHERE p.host_id = ${hostId} AND p.lost_at IS NULL
          AND p.sha = ANY(${pgTextArray(part)}::text[])
     `) as any[]);
   }
   if (!rows.length) return 0;
-  // One answer per (org, sha, format): every volume of that org shares the copy.
-  const found = await confirmInS3(rows.map((r) => ({ org: r.org_id, sha: r.sha, chunked: !!r.chunked })), stat, UNSCOPED_FLUSH_HEADS);
+  // One answer per (org, sha): every volume of that org shares the copy.
+  const found = await confirmInS3(rows.map((r) => ({ org: r.org_id, sha: r.sha })), stat, UNSCOPED_FLUSH_HEADS);
   if (!found) return 0;
   const groups = new Map<string, { volumeId: string; orgId: string; shas: string[] }>();
   for (const r of rows) {
-    if (!found.has(s3Key(r.org_id, r.sha, !!r.chunked))) continue;
+    if (!found.has(s3Key(r.org_id, r.sha))) continue;
     const k = `${r.org_id}\n${r.volume_id}`;
     const g = groups.get(k) ?? { volumeId: r.volume_id, orgId: r.org_id, shas: [] };
     g.shas.push(r.sha);
@@ -757,21 +754,21 @@ export async function healStalePending(stat?: (key: string) => Promise<unknown |
   // with it, and that org's durable_seq and sweep live set moved on a block it
   // never stored.
   const rows = await db.execute(sql`
-    SELECT p.org_id, p.volume_id, p.sha, p.host_id, COALESCE(v.vol_format, 1) >= 2 AS chunked
-      FROM ${PENDING_ROWS} p LEFT JOIN volumes v ON v.id = p.volume_id
+    SELECT p.org_id, p.volume_id, p.sha, p.host_id
+      FROM ${PENDING_ROWS} p
      WHERE p.lost_at IS NULL AND p.created_at < now() - make_interval(secs => ${FAST_ACK_HEAL_AFTER_MS / 1000})
-     GROUP BY p.org_id, p.volume_id, p.sha, p.host_id, v.vol_format
+     GROUP BY p.org_id, p.volume_id, p.sha, p.host_id
      ORDER BY p.org_id, p.sha LIMIT 200
-  `) as Array<{ org_id: string; volume_id: string; sha: string; host_id: string; chunked: boolean }>;
+  `) as Array<{ org_id: string; volume_id: string; sha: string; host_id: string }>;
   if (!rows.length) return 0;
-  // One check per (org, sha, format), however many volumes or writers hold
+  // One check per (org, sha), however many volumes or writers hold
   // it, CONFIRM_PARALLEL at a time: the tick this runs in also gates the
   // writer-loss reconcile, and must stay short.
-  const found = await confirmInS3(rows.map((r) => ({ org: r.org_id, sha: r.sha, chunked: !!r.chunked })), stat);
+  const found = await confirmInS3(rows.map((r) => ({ org: r.org_id, sha: r.sha })), stat);
   if (!found) return 0;
   const groups = new Map<string, { host: string; volumeId: string; orgId: string; shas: string[] }>();
   for (const r of rows) {
-    if (!found.has(s3Key(r.org_id, r.sha, !!r.chunked))) continue;
+    if (!found.has(s3Key(r.org_id, r.sha))) continue;
     const k = `${r.host_id}\n${r.org_id}\n${r.volume_id}`;
     const g = groups.get(k) ?? { host: r.host_id, volumeId: r.volume_id, orgId: r.org_id, shas: [] };
     g.shas.push(r.sha);

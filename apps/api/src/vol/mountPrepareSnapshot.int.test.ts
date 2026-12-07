@@ -46,7 +46,7 @@ async function commit(v: string, seq: number, indexed = true) {
 async function fixture(indexed = true) {
   const v = newVolumeId(); vols.push(v);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq)
-    VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, 1, 1)`;
+    VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, 2, 1)`;
   const h = await commit(v, 1, indexed);
   await pg`UPDATE volumes SET head_commit_id = ${h} WHERE id = ${v}`;
   return { v, h };
@@ -428,7 +428,7 @@ dbTest('opening affinity ignores another org\'s volume sharing the id list', asy
   // the caller's own row, so only the filter inside the affinity read holds.
   const own = await fixture(), other = await makeOrg(pg), f = newVolumeId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq)
-    VALUES (${f}, ${other}, ${f.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, 1, 1)`;
+    VALUES (${f}, ${other}, ${f.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, 2, 1)`;
   const c = newCommitId(), box = await makeSandbox(pg, { orgId: other, hostId: host, templateId: tpl }), m = newMountId();
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
     VALUES (${c}, ${f}, ${other}, 1, true, 'init', 'system', ${'1'.repeat(64)}, ${'e'.repeat(64)}, 1073741824, true)`;

@@ -284,10 +284,10 @@ for (const failName of [false, true]) {
 dbTest('template NAME plus sandbox name plus key and optional node mounts commit one associated command', async () => {
   const fp = '9'.repeat(64), vol = newVolumeId(), head = newCommitId();
   await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${fp} WHERE id = ${host}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${fp} WHERE id = ${host}`;
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
     gateway_host_id, vol_format, commit_seq, sync_mode)
-    VALUES (${vol}, ${org}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${fp}, ${host}, 1, 1, 'drive')`;
+    VALUES (${vol}, ${org}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${fp}, ${host}, 2, 1, 'drive')`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
     VALUES (${head}, ${vol}, ${org}, 1, true, 'init', 'system', ${'1'.repeat(64)}, ${'2'.repeat(64)}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;

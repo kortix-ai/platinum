@@ -40,7 +40,7 @@ beforeAll(async () => {
     const vol = newVolumeId(); const c1 = newCommitId(); const c2 = newCommitId();
     VOLS.push(vol);
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode)
-             VALUES (${vol}, ${ORG}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, ${HOST}, ${i === 2 ? 2 : 1}, 2, ${i === 1 ? 'drive' : 'git'})`;
+             VALUES (${vol}, ${ORG}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, ${HOST}, 2, 2, ${i === 1 ? 'drive' : 'git'})`;
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, sub_path, image_sha, index_sha, size_bytes, s3_written, stats, created_at)
              VALUES (${c1}, ${vol}, ${ORG}, 1, true, 'init', 'system', '', ${sha('1')}, ${sha('2')}, 1073741824, true, '{}'::jsonb, now() - interval '1 hour'),
                     (${c2}, ${vol}, ${ORG}, 2, true, 'fast', 'system', '', ${sha('3')}, ${sha('4')}, 9007199254740, true,

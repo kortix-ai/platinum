@@ -25,7 +25,7 @@ import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BY
 import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX, settleFlushed } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { onShareCommandComplete, shareAttachLandedStatements, SHARE_ATTACH_OP, SHARE_OPS } from './sharedfs';
-import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
+import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
 import { recordFencedDrop } from './fencedDrops';
 import { withdrawHostLostWrites } from './hostLostWrites';
@@ -880,17 +880,10 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
       .orderBy(sql`${volumeMounts.unmountedAt} IS NULL DESC`).limit(1),
   ]);
   if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
-  // A conversion of the volume running on this host writes its recipes
-  // through the catalog while the volume is still format 1 (chunks.ts
-  // convertingSql): let in, asked only when the answer would be a refusal.
-  let converting: boolean | null = null;
-  const isConverting = async () => (converting ??= await hostConverting(hostId, volumeId));
   // A closed mount's grace is for a volume that still exists (holdsSql).
   const mounts = !!m && (m.open || !vol.deletedAt);
-  if (vol.gw !== hostId) {
-    if (!mounts && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
-  }
-  if (Number(vol.format ?? 1) < 2 && !(await isConverting())) return formatOne;
+  if (vol.gw !== hostId && !mounts) return deny('this host neither mounts that volume nor is its gateway');
+  if (Number(vol.format ?? 1) < 2) return formatOne;
   rememberVolumeOrg(volumeId, vol.orgId);
   return { orgId: vol.orgId };
 }
@@ -1287,7 +1280,7 @@ export function volUnflushedList(raw: unknown[], prev?: unknown, now: Date = new
 // ── command completion ────────────────────────────────────────────────────
 
 /** Ops that run inside the agent process and cannot outlive it. */
-const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.gateway.convert', 'volume.gateway.redact', 'volume.unmount'];
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.gateway.redact', 'volume.unmount'];
 
 /**
  * How many times a detach whose agent died under it is sent again. Each one is
@@ -1717,12 +1710,6 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         // the jobs of a failed (or hand-off-less) command need requeueing.
         await onMergeCommandFailed(cmd.id, body.status === 'failed' ? (body.errorMessage ?? 'merge failed') : 'merge finished without a hand-off', body.result);
         return;
-      case 'volume.gateway.convert': {
-        // The format flip rests on the host's verified result (vol/convert.ts).
-        const { onConvertCommandComplete } = await import('./convert');
-        await onConvertCommandComplete(cmd, body.status, r, body.errorMessage ?? null);
-        return;
-      }
       case 'volume.gateway.redact': {
         // A redaction applies the host's answer, or records why it failed (vol/redact.ts).
         const { onRedactCommandComplete } = await import('./redact');

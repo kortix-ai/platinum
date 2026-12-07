@@ -17,7 +17,7 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET state = 'ready', cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     vol_v = 14, vol_config_fingerprint = ${'d'.repeat(64)}, secret_policy_v = 3,
-    proxy_reachable = true, last_heartbeat = now(), metadata = '{"cpu_used_pct":1,"mem_used_pct":1}' WHERE id = ${host}`;
+    proxy_reachable = true, last_heartbeat = now(), metadata = '{"cpu_used_pct":1,"mem_used_pct":1,"volChunkV":1}' WHERE id = ${host}`;
 });
 afterAll(async () => {
   if (DB_READY) {
@@ -47,7 +47,7 @@ async function fixture() {
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes,
     storage_config_fingerprint, gateway_host_id, vol_format, sync_mode)
     VALUES (${vol}, ${org}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824,
-      ${'d'.repeat(64)}, ${host}, 1, 'git')`;
+      ${'d'.repeat(64)}, ${host}, 2, 'git')`;
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, state,
     generation, required, retry_at) VALUES (${mount}, ${vol}, ${org}, ${id}, NULL, '/data', 'parked',
     1, false, now() + interval '1 day')`;
@@ -85,7 +85,7 @@ for (const change of ['detach', 'generation', 'required', 'device', 'attach', 'f
   if (change === 'attach') await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, state,
     generation, required, retry_at) VALUES (${newMountId()}, ${f.vol}, ${org}, ${f.id}, '/new', 'pending', 1, false, now())`;
   if (change === 'fingerprint') await pg`UPDATE volumes SET storage_config_fingerprint = ${'e'.repeat(64)} WHERE id = ${f.vol}`;
-  if (change === 'host') await pg`UPDATE hosts SET vol_v = 0 WHERE id = ${host}`;
+  if (change === 'host') await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 0 WHERE id = ${host}`;
   if (change === 'env') await pg`UPDATE sandboxes SET env_vars = '{"NEW":"env"}' WHERE id = ${f.id}`;
   const mountBefore = await mountRow(f.mount);
   try {
@@ -95,5 +95,5 @@ for (const change of ['detach', 'generation', 'required', 'device', 'attach', 'f
     expect(await commands(f.id)).toHaveLength(0);
     expect((await mountRow(f.mount))[0]).toEqual(mountBefore[0]);
     expect((await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`)[0]!.cpu_allocated).toBe(before);
-  } finally { await pg`UPDATE hosts SET vol_v = 14 WHERE id = ${host}`; }
+  } finally { await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 14 WHERE id = ${host}`; }
 });

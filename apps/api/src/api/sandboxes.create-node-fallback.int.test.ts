@@ -49,14 +49,14 @@ beforeAll(async () => {
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 32768, disk_total_gb = 500, vol_v = 1, vol_config_fingerprint = ${FP},
-                            metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', sharedfsV: 1 })}
+                            metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', sharedfsV: 1, volChunkV: 1 })}
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
   await pg`UPDATE templates SET org_id = ${ORG}, guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_SHARE_CAP])}, guest_caps_at = now() WHERE id = ${TPL}`;
   const id = newVolumeId(), head = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${ORG}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 1, 1, 'drive')`;
+           VALUES (${id}, ${ORG}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 2, 1, 'drive')`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;

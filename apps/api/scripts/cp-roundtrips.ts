@@ -421,11 +421,6 @@ const PROD_APP_CONFIG: Record<string, unknown> = {
   'flags.cell_runtime_enabled': true,
   'flags.tier_auto_upgrade': true,
   'flags.vol_root_volume_enabled': true,
-  'flags.shared_volumes_enabled': true,
-  'flags.shared_volume_creation_enabled': true,
-  'flags.juicefs_volumes_enabled': true,
-  'flags.juicefs_multi_rw_enabled': true,
-  'flags.storage_nodes_enabled': true,
   'overcommit.ram_alloc_ratio': 1.3,
   'stopsnap.local_ttl_min': 720,
 };

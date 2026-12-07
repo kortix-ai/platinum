@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { REGISTRY, effectiveConfig, isSecretKey, redactConfigValue } from './config';
 
 const SECRET_KEYS = [
-  'github.app_private_key', 'github.app_client_secret', 'github.webhook_secret',
+  'github.app_private_key', 'github.app_client_secret',
   'runners.github_app_private_key', 'runners.github_app_client_secret', 'runners.github_app_webhook_secret', 'runners.abuse_notify_url',
   'inference.prototype_key',
 ];
@@ -45,16 +45,16 @@ describe('secret config redaction', () => {
   });
 
   test('an unset secret reports set:false; non-secret rows are unchanged', () => {
-    const saved = REGISTRY['github.webhook_secret'].default;
+    const saved = REGISTRY['github.app_client_secret'].default;
     try {
-      (REGISTRY['github.webhook_secret'] as { default: unknown }).default = '';
+      (REGISTRY['github.app_client_secret'] as { default: unknown }).default = '';
       const rows = effectiveConfig() as any[];
-      expect(rows.find((r) => r.key === 'github.webhook_secret').set).toBe(false);
+      expect(rows.find((r) => r.key === 'github.app_client_secret').set).toBe(false);
       const plain = rows.find((r) => r.key === 'github.app_id');
       expect(plain.value).toBe(REGISTRY['github.app_id'].default);
       expect('set' in plain).toBe(false);
     } finally {
-      (REGISTRY['github.webhook_secret'] as { default: unknown }).default = saved;
+      (REGISTRY['github.app_client_secret'] as { default: unknown }).default = saved;
     }
   });
 

@@ -10,7 +10,7 @@ import { db } from '../db/client';
 import { volumes, volumeCommitIntents, volumeMergeJobs } from '../db/schema';
 import { COMMIT_ID_RE, newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, mergePending, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
+import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError, GATEWAY_CHUNK_V } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
 import { limitRefusal, SINGLE_PUT_MAX_BYTES, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
@@ -647,7 +647,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
         // orgs): spread to another gateway host rather than fail the org.
         // A per-org refusal (429) is this org's own limit and stands.
         if (!(e instanceof GatewayError) || e.status !== 503 || tried.length > UPLOAD_SPREAD) throw e;
-        const next = await pickGatewayHost(vol.storageConfigFingerprint, tried, undefined, Number((vol as { volFormat?: number | null }).volFormat ?? 1) >= 2 ? 1 : 0);
+        const next = await pickGatewayHost(vol.storageConfigFingerprint, tried, undefined, GATEWAY_CHUNK_V);
         if (!next) throw e;
         tried.push(next.id);
         hostId = next.id;

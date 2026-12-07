@@ -66,7 +66,7 @@ beforeAll(async () => {
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   deadHostId = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1, lastHeartbeat: new Date(Date.now() - 3_600_000) });
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id IN (${hostId}, ${deadHostId})`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id IN (${hostId}, ${deadHostId})`;
 });
 
 afterAll(async () => {

@@ -3,8 +3,8 @@
 // bytes those heads reference, each distinct chunk once. Real Postgres, real
 // gc.ts IO, an in-process S3. The fixtures are the three cases that bent the
 // old figure (logical ÷ unique_bytes): a churny volume whose retained history
-// outweighs its head, a fork, and a format 1 volume, beside volumes made from
-// scratch that wrote the same files.
+// outweighs its head and a fork, beside volumes made from scratch that wrote
+// the same files.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -95,10 +95,10 @@ function putPack(name: string, n: number) {
   return s;
 }
 
-async function volume(opts: { format: 1 | 2; logical: number; forkOf?: string; commits: Block[][] }) {
+async function volume(opts: { logical: number; forkOf?: string; commits: Block[][] }) {
   const id = vid();
-  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, forked_from_volume_id, created_at)
-           VALUES (${id}, ${org}, ${id}, 'vol', 'vold', 'volume', 'available', 1, ${1024 * MiB}, ${opts.format}, ${opts.forkOf ?? null}, ${new Date(OLD + seq * 1000)})`;
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, forked_from_volume_id, mount_path, created_at)
+           VALUES (${id}, ${org}, ${id}, 'vol', 'vold', 'volume', 'available', 1, ${1024 * MiB}, 2, ${opts.forkOf ?? null}, '/mnt/data', ${new Date(OLD + seq * 1000)})`;
   let head = '';
   for (const [c, blocks] of opts.commits.entries()) {
     const commit = cid();
@@ -112,8 +112,7 @@ async function volume(opts: { format: 1 | 2; logical: number; forkOf?: string; c
     store.set(ok('maps', mapSha), { body: mapSeg(blocks.map((b) => b.sha)), mtime: OLD });
     store.set(ok('idx', page), { body: new Uint8Array(10), mtime: OLD });
     for (const b of blocks) {
-      if (opts.format === 2) store.set(ok('recipes', b.sha), { body: recipe(b.pack, b.chunks), mtime: OLD });
-      else store.set(ok('blocks', b.sha), { body: new Uint8Array(Math.round(MiB * STORED)), mtime: OLD });
+      store.set(ok('recipes', b.sha), { body: recipe(b.pack, b.chunks), mtime: OLD });
     }
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, logical_bytes, s3_written, created_at)
              VALUES (${commit}, ${id}, ${org}, ${c + 1}, true, 'fast', 'system', ${sha(`i-${commit}`)}, ${sha(`x-${commit}`)}, ${1024 * MiB}, ${opts.logical}, true, ${new Date(OLD + seq * 1000)})`;
@@ -139,31 +138,29 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('the dedup ratio counts head bytes once, leaves out history, compression, forks and format 1', async () => {
+dbTest('the dedup ratio counts head bytes once, leaves out history, compression and forks', async () => {
   // A: four blocks, sixteen new chunks, 3.5 MiB of files.
   const aPack = putPack('a', 16);
   const a = [1, 2, 3, 4].map((i) => block(`a${i}`, chunks(`a${i}`), aPack));
-  const A = await volume({ format: 2, logical: 3.5 * MiB, commits: [a] });
+  const A = await volume({ logical: 3.5 * MiB, commits: [a] });
   // B1..B3, made from scratch: the same files written by other sessions. The
   // image lays them out elsewhere (other block shas) but they cut into the
   // same chunks; each adds one block of its own.
   for (const k of [1, 2, 3]) {
     const pack = putPack(`b${k}`, 4);
     const own = [1, 2, 3].map((i) => block(`b${k}-${i}`, chunks(`a${i}`), aPack));
-    await volume({ format: 2, logical: 3.5 * MiB, commits: [[...own, block(`b${k}-4`, chunks(`b${k}`), pack)]] });
+    await volume({ logical: 3.5 * MiB, commits: [[...own, block(`b${k}-4`, chunks(`b${k}`), pack)]] });
   }
   // F: a fork of A with one block more.
   const fPack = putPack('f', 4);
-  await volume({ format: 2, logical: 4.5 * MiB, forkOf: A, commits: [[...a, block('f5', chunks('f5'), fPack)]] });
+  await volume({ logical: 4.5 * MiB, forkOf: A, commits: [[...a, block('f5', chunks('f5'), fPack)]] });
   // C: churny. Twenty retained commits, each rewriting its two blocks.
   const commits: Block[][] = [];
   for (let c = 0; c < 20; c++) {
     const pack = putPack(`c${c}`, 8);
     commits.push([block(`c${c}-1`, chunks(`c${c}-1`), pack), block(`c${c}-2`, chunks(`c${c}-2`), pack)]);
   }
-  await volume({ format: 2, logical: 1.5 * MiB, commits });
-  // D: format 1, two whole blocks.
-  await volume({ format: 1, logical: 1.5 * MiB, commits: [[block('d1', [], ''), block('d2', [], '')]] });
+  await volume({ logical: 1.5 * MiB, commits });
 
   const { sweepOrg, sweepDedupKey } = await import('./gc');
   const r = await sweepOrg(org);
@@ -193,7 +190,7 @@ dbTest('the dedup ratio counts head bytes once, leaves out history, compression,
   expect(v.dedup_ratio).toBe(1.72);
   // File bytes of every head, forks at full size, over their stored bytes: compression included.
   expect(d.all.logical / d.all.stored).toBeCloseTo(20 * MiB / stored(40), 2);
-  // The old figure fell under the new one: C's history and format 1 drag it down.
+  // The old figure fell under the new one: C's history drags it down.
   expect(Number(old!.ratio)).toBeLessThan(1.2);
 
   // The next run: unchanged heads come from their records, not their images.
@@ -216,7 +213,7 @@ dbTest('an org past the slice threshold is measured across slices, and its censu
   const sharedPack = putPack('s', 4);
   const shared = block('s', chunks('s'), sharedPack);
   for (let k = 1; k <= 6; k++) {
-    await volume({ format: 2, logical: 2 * MiB, commits: [[shared, block(`o${k}`, chunks(`o${k}`), putPack(`o${k}`, 4))]] });
+    await volume({ logical: 2 * MiB, commits: [[shared, block(`o${k}`, chunks(`o${k}`), putPack(`o${k}`, 4))]] });
   }
   const { sweepOrg, sweepDedupKey } = await import('./gc');
   // Sliced, with room to measure three heads: each call stops after one pass
@@ -271,12 +268,12 @@ dbTest('an org past the slice threshold is measured across slices, and its censu
   expect(d3.census.kinds.packs.atHead).toBe(7 * pack);
 }, 120_000);
 
-dbTest('a run resumed and re-measured keeps no blended at-head split, and a census-only sweep keeps the last figure', async () => {
+dbTest('a run resumed and re-measured keeps no blended at-head split', async () => {
   org = await makeOrg(pg);
   orgs.push(org);
   const sharedPack = putPack('s2', 4);
   const shared = block('s2', chunks('s2'), sharedPack);
-  for (let k = 1; k <= 4; k++) await volume({ format: 2, logical: 2 * MiB, commits: [[shared, block(`p${k}`, chunks(`p${k}`), putPack(`p${k}`, 4))]] });
+  for (let k = 1; k <= 4; k++) await volume({ logical: 2 * MiB, commits: [[shared, block(`p${k}`, chunks(`p${k}`), putPack(`p${k}`, 4))]] });
   const { sweepOrg, sweepDedupKey } = await import('./gc');
   // One slice, sampled; then a call that is not sliced resumes the run and measures every head.
   const r1 = await sweepOrg(org, { sliceMs: 1, headSampleMax: 2 });
@@ -291,16 +288,4 @@ dbTest('a run resumed and re-measured keeps no blended at-head split, and a cens
   const [bill] = await pg`SELECT sum(unique_bytes)::float8 AS n FROM volumes WHERE org_id = ${org}`;
   expect(d.census.billed).toBe(Number(bill!.n));
   for (const k of Object.values(d.census.kinds) as any[]) expect(k.atHead).toBeUndefined();
-
-  // An org with no format 2 volume yields a census and no figure: the row's last figure stays.
-  org = await makeOrg(pg);
-  orgs.push(org);
-  await volume({ format: 1, logical: MiB, commits: [[block('f1', [], '')]] });
-  await pg`INSERT INTO region_state (key, value) VALUES (${sweepDedupKey(org)}, ${pg.json({ own: { volumes: 1, logical: 5, raw: 1, stored: 1 }, all: { volumes: 1, logical: 5, raw: 1, stored: 1 }, sampleLevel: 0, at: 1 })})`;
-  const r3 = await sweepOrg(org);
-  expect(r3.reason).toBeUndefined();
-  const [row3] = await pg`SELECT value FROM region_state WHERE key = ${sweepDedupKey(org)}`;
-  const d3 = row3!.value as any;
-  expect(d3.own.logical).toBe(5);
-  expect(d3.census.logical).toBe(MiB);
 }, 120_000);

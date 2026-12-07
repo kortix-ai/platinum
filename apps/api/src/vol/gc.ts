@@ -45,7 +45,6 @@ import { platformSweepIO } from './platformSweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, verifyHeldMeta, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { directoryPass } from './directory';
-import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
 import { sharedfsReach } from './sharedfsReach';
 import { flushChainShas, FlushChainUnreadable } from './flushChainHeld';
@@ -1254,9 +1253,7 @@ type PendingBill = { id: string; bytes: number; sweptAt: string; fails?: number;
  * read never finished were retried every 10 minutes, each a 30 s statement on the request pool, about 9 of
  * every 10 minutes, and user reads from those two orgs waited 3-11 s behind them.
  */
-let pendingBillBackoffMs = [0, 60 * 60_000, 6 * 60 * 60_000];
-/** Tests only. */
-export function setPendingBillBackoffForTests(ms: number[] | null): void { pendingBillBackoffMs = ms ?? [0, 60 * 60_000, 6 * 60 * 60_000]; }
+const pendingBillBackoffMs = [0, 60 * 60_000, 6 * 60 * 60_000];
 
 function backedOff(b: PendingBill, now: number): PendingBill {
   const fails = (b.fails ?? 0) + 1;
@@ -1424,14 +1421,6 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
           from ? sql`(${volumes.createdAt}, ${volumes.id}) > (${from.at.toISOString()}::timestamptz, ${from.id})` : undefined))
           .orderBy(volumes.createdAt, volumes.id).limit(VOLUME_PAGE));
         if (!page.length) return;
-        // A format 1 root disk with no-flip passes (vol/convert.ts) keeps the
-        // recipes and packs of what it reaches, as a chunked volume does: its
-        // blocks stay whole too (reachSink adds to the walk, never replaces it).
-        const fmt1 = page.filter((v) => Number(v.volFormat ?? 1) < 2 && !v.deletedAt).map((v) => v.id);
-        const preconverted = new Set<string>(fmt1.length ? (await dbRetry(`${org} preconverted`, () => sdb.execute(sql`
-          SELECT DISTINCT payload->>'volumeId' AS id FROM host_commands
-           WHERE payload->>'volumeId' IN (${sql.join(fmt1.map((id) => sql`${id}`), sql`, `)}) AND op = 'volume.gateway.convert'
-             AND created_at > now() - make_interval(days => ${PRECONVERT_KEEP_DAYS}) AND COALESCE((payload->>'noFlip')::boolean, false)`)) as Array<{ id: string }>).map((r) => r.id) : []);
         yield page.map((v) => {
           // A shared volume: no commits; its chunks (format 2, in this org's
           // store) are what its metadata service names (sharedfsReach.ts).
@@ -1440,12 +1429,13 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
           if (v.fsType === 'sharedfs') {
             return { id: v.id, ageKey: `~~${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: true, sharedfs: true, logicalBytes: Number(v.logicalBytes ?? 0) };
           }
-          const chunked = Number(v.volFormat ?? 1) >= 2;
-          // The dedup figure's volumes (sweep.ts HeadDedup): live format 2
-          // data volumes, not a sandbox's root disk.
-          const measured = chunked && !v.deletedAt && v.headCommitId && v.mountPath !== '/';
+          // Every block volume is format 2: its blocks are recipes or, where
+          // a gateway or merge wrote them, whole (the walk keeps both).
+          // The dedup figure's volumes (sweep.ts HeadDedup): live data
+          // volumes, not a sandbox's root disk.
+          const measured = !v.deletedAt && v.headCommitId && v.mountPath !== '/';
           return {
-            id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: chunked || preconverted.has(v.id),
+            id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: true,
             logicalBytes: Number(v.logicalBytes ?? 0),
             head: measured ? { commitId: v.headCommitId!, logicalBytes: Number(v.logicalBytes), fork: !!v.forkedFromVolumeId } : undefined,
           };
@@ -1514,7 +1504,7 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
       return body ? { packs: recipePacksRaw(body), chunks: () => recipeRefsRaw(body).chunks } : null;
     },
     async chunked() {
-      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`(${volumes.volFormat} >= 2 OR ${volumes.fsType} = 'sharedfs')`)).limit(1));
+      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), eq(volumes.driver, 'vold'))).limit(1));
       return !!row;
     },
     sharedReach: (v) => sharedfsReach(v.id),
@@ -2442,7 +2432,7 @@ async function reapDeadGatewayCommands(): Promise<void> {
            error_message = 'gateway host lost before the command finished; requeued on another gateway'
       FROM hosts h
      WHERE h.id = c.host_id
-       AND c.op IN ('volume.gateway.merge', 'volume.gateway.subimage', 'volume.gateway.mkempty', 'volume.gateway.convert', 'volume.gateway.redact', 'volume.flush_l2')
+       AND c.op IN ('volume.gateway.merge', 'volume.gateway.subimage', 'volume.gateway.mkempty', 'volume.gateway.redact', 'volume.flush_l2')
        AND c.status IN ('pending', 'in_progress')
        AND c.created_at < now() - interval '30 seconds'
        AND (h.state = 'lost' OR h.vol_v < 1 OR h.last_heartbeat IS NULL OR h.last_heartbeat < now() - interval '60 seconds')
@@ -2453,7 +2443,7 @@ async function reapDeadGatewayCommands(): Promise<void> {
     if (c.op === 'volume.gateway.merge') await onMergeCommandFailed(c.id, 'gateway host lost before the merge finished');
     // A flush_l2 needs nothing: the fast-ack reconciler sends another.
     // A redaction's record is finished by the next redactions step (resumeRedactions).
-    else if (c.op !== 'volume.flush_l2' && c.op !== 'volume.gateway.convert' && c.op !== 'volume.gateway.redact' && c.volume_id) notifyVol(subimageKey(c.volume_id));
+    else if (c.op !== 'volume.flush_l2' && c.op !== 'volume.gateway.redact' && c.volume_id) notifyVol(subimageKey(c.volume_id));
   }
 }
 

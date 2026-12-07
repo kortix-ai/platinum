@@ -120,7 +120,10 @@ dbTest('every non-secret sandbox column survives — no silent drift', async () 
   const camel = (s: string) => s.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
   const row = rowOf(await (await app.request('/a/overview.json')).json().then((j: any) => j.sandboxes));
   const served = new Set(Object.keys(row));
-  const missing = cols.filter((c) => c !== 'env_vars' && !served.has(camel(c)));
+  // Retired from the schema; the column stays in the table until the
+  // drop-retired-volume-engines hand migration removes it.
+  const retired = new Set(['env_vars', 'backup_volume_attachment_manifest']);
+  const missing = cols.filter((c) => !retired.has(c) && !served.has(camel(c)));
   expect(missing).toEqual([]);
   expect(served.has('envVars')).toBe(false);
 });

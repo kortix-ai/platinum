@@ -18,10 +18,10 @@ var ErrFormatBusy = &CodedError{Code: "format_busy", Msg: "the mount had a commi
 // setFormatWait bounds how long SetFormat waits for a commit boundary.
 var setFormatWait = 30 * time.Second
 
-// SetFormat moves an open read/write mount of a format 1 volume to format 2
-// after the control plane flipped the volume (vol/convert.ts): its next
-// commit stores the changed blocks as recipes, as a mount opened on the
-// flipped volume would. What it committed before stays whole, which a
+// SetFormat moves an open read/write mount kept at format 1 (a stopped
+// sandbox's kept generation) to format 2 when the volume is reopened under a
+// format 2 policy: its next commit stores the changed blocks as recipes, as a
+// freshly opened mount would. What it committed before stays whole, which a
 // format 2 volume reads (its recipe lookup misses, the whole block is found).
 //
 // Only between commits: with no commit in flight (commitMu) and no frozen

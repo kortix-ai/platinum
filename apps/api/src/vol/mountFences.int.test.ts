@@ -29,7 +29,7 @@ beforeAll(async () => {
   hostA = await makeHost(pg, { state: 'ready' });
   hostB = await makeHost(pg, { state: 'ready' });
   templateId = await makeTemplate(pg);
-  await pg`UPDATE hosts SET vol_v = 11, vol_config_fingerprint = ${FP} WHERE id IN (${hostA}, ${hostB})`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 11, vol_config_fingerprint = ${FP} WHERE id IN (${hostA}, ${hostB})`;
 });
 
 afterAll(async () => {
@@ -58,7 +58,7 @@ async function mountOn(state: string, o: { commandId?: string | null; prevGenera
   const head = newCommitId();
   vols.push(volId);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, sync_mode)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 1, 'git')`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 2, 1, 'git')`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${volId}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volId}`;

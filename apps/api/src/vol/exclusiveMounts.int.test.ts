@@ -25,7 +25,7 @@ beforeAll(async () => {
   hostA = await makeHost(pg, { state: 'ready' });
   hostB = await makeHost(pg, { state: 'ready' });
   for (const h of [hostA, hostB]) {
-    await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${h}`;
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${h}`;
   }
   templateId = await makeTemplate(pg, {});
 });
@@ -58,7 +58,7 @@ async function volume(opts: { syncMode?: 'git' | 'drive'; createdAgo?: string } 
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, mount_path, sync_mode, created_at)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostA}, 1, 1,
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostA}, 2, 1,
              null, ${opts.syncMode ?? 'drive'}, now() - ${opts.createdAgo ?? '0 seconds'}::interval)`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${id}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
@@ -660,7 +660,7 @@ dbTest('a drive sync never targets an exclusive mount', async () => {
   const { scheduleDriveSync } = await import('./driveSync');
   const v = await volume({ syncMode: 'drive' });
   const { mount } = await workSandbox(v.id, v.head, hostA, { state: 'mounted', sbxState: 'running' });
-  await pg`UPDATE hosts SET vol_v = 11 WHERE id = ${hostA}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 11 WHERE id = ${hostA}`;
   // Head moved past what the mount shows (a restore while it ran would do that).
   const later = newCommitId();
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, parent_id)
@@ -671,7 +671,7 @@ dbTest('a drive sync never targets an exclusive mount', async () => {
     const [{ n }] = await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.sync' AND payload->>'mountId' = ${mount}`;
     expect(n).toBe(0);
   } finally {
-    await pg`UPDATE hosts SET vol_v = 1 WHERE id = ${hostA}`;
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1 WHERE id = ${hostA}`;
   }
 });
 
@@ -682,7 +682,7 @@ dbTest('an exclusive mount commits without its index as a fast-forward, like a r
   const { singleWriterMount } = await import('./mounts');
   expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '', exclusive: true }, 'drive')).toBe(true);
   expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '', exclusive: false }, 'git')).toBe(false);
-  await pg`UPDATE hosts SET vol_v = 12 WHERE id = ${hostA}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 12 WHERE id = ${hostA}`;
   try {
     const send = (vid: string, mount: string, base: string) => hostSubmitCommit(hostA, {
       volumeId: vid, mountId: mount, commitId: newCommitId(), baseCommitId: base, generation: 1,
@@ -700,7 +700,7 @@ dbTest('an exclusive mount commits without its index as a fast-forward, like a r
     const refused = await send(p.id, plain.mount, p.head);
     expect([refused.status, (refused.body as any).code]).toEqual([409, 'index_required']);
   } finally {
-    await pg`UPDATE hosts SET vol_v = 1 WHERE id = ${hostA}`;
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1 WHERE id = ${hostA}`;
   }
 });
 

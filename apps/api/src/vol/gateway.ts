@@ -25,10 +25,10 @@ export class GatewayError extends Error {
   }
 }
 
-type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null; volFormat?: number | null };
+type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null };
 
-/** A format 2 volume's gateway must read chunked blocks (heartbeat volChunkV, vol/mounts.ts VOL_CHUNK_READ_V). */
-const chunkNeed = (vol: { volFormat?: number | null }): number => (Number(vol.volFormat ?? 1) >= 2 ? 1 : 0);
+/** A volume's gateway must read chunked (format 2) blocks: heartbeat volChunkV, vol/mounts.ts VOL_CHUNK_READ_V. */
+export const GATEWAY_CHUNK_V = 1;
 const chunkGate = (minChunkV: number) => minChunkV > 0 ? sql`COALESCE((h.metadata->>'volChunkV')::int, 0) >= ${minChunkV}` : sql`true`;
 type GatewayHost = { id: string; url: string };
 
@@ -92,7 +92,7 @@ async function hostState(hostId: string, fingerprint: string | null, minChunkV =
  * reachability probe does not move the gateway, nor stall that work.
  */
 export async function ensureGateway(vol: GatewayVolume, dial = true): Promise<GatewayHost> {
-  const need = chunkNeed(vol);
+  const need = GATEWAY_CHUNK_V;
   if (vol.gatewayHostId) {
     const st = await hostState(vol.gatewayHostId, vol.storageConfigFingerprint, need);
     if (dial ? st?.healthy : st?.commandable) return { id: vol.gatewayHostId, url: st!.url };
@@ -249,7 +249,7 @@ export type GatewayHealth = {
 export async function probeGatewayHealth(vol: GatewayVolume, timeoutMs = 1_500, ask = true): Promise<GatewayHealth> {
   const hostId = vol.gatewayHostId;
   if (!hostId) return { hostId: null, healthy: false, probe: 'skipped' };
-  const st = await hostState(hostId, vol.storageConfigFingerprint, chunkNeed(vol));
+  const st = await hostState(hostId, vol.storageConfigFingerprint, GATEWAY_CHUNK_V);
   if (!st?.healthy) return { hostId, healthy: false, probe: 'skipped' };
   if (!ask) return { hostId, healthy: true, probe: 'skipped' };
   const ctl = new AbortController();

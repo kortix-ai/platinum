@@ -75,8 +75,6 @@ on:
       - 'infra/scripts/resolve-host-cp.sh'
       - 'infra/test/regional-deployment.test.sh'
       - 'infra/test/verify-host-agent-readback.test.sh'
-      - 'infra/scripts/cleanup-legacy-volume-units.sh'
-      - 'infra/test/cleanup-legacy-volume-units.test.sh'
       - 'infra/test/deploy-hosts-cas-env.test.sh'
       - 'infra/test/deploy-hosts-sharedfs.test.sh'
       - 'infra/restart-edge-proxy.sh'
@@ -124,11 +122,6 @@ on:
         description: 'Optional configured regional CP alias; requires explicit hosts and proves their regional ownership before mutation'
         required: false
         type: string
-      legacy_volume_cleanup:
-        description: 'Stop and disable retired volume units (JuiceFS, storage node, object-FUSE) on each rolled host.'
-        type: boolean
-        required: false
-        default: false
       edge_only:
         description: 'Emergency repair: restart and health-gate only platinum-edge-proxy; do not sync source or restart host-agent.'
         required: false
@@ -576,9 +569,6 @@ jobs:
           PT_LIVE_RESIZE_MAX_RAM_MB: ${{ vars.PT_LIVE_RESIZE_MAX_RAM_MB }}
           # on | off: root-volume boots return freed guest memory to the host.
           PT_GUEST_FREE_PAGE_REPORTING: ${{ vars.PT_GUEST_FREE_PAGE_REPORTING }}
-          # Retired volume units are stopped only on an explicit dispatch; a
-          # push roll never touches them.
-          PT_LEGACY_VOLUME_CLEANUP: ${{ (github.event_name == 'workflow_dispatch' && inputs.legacy_volume_cleanup) && '1' || '0' }}
           # A push roll never touches CH; only an explicit dispatch does.
           CH_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.ch || 'none' }}
           CH_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.ch_only || 'false' }}

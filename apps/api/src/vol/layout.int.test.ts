@@ -29,7 +29,7 @@ async function volume(root: boolean): Promise<{ id: string; name: string; head: 
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, mount_path, sync_mode)
-           VALUES (${id}, ${ORG}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 1, 1,
+           VALUES (${id}, ${ORG}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 2, 1,
              ${root ? '/' : null}, ${root ? 'git' : 'drive'})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
@@ -55,7 +55,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 12, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${HOST}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 12, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg);
 });
 

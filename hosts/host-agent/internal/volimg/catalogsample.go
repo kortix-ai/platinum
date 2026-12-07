@@ -66,15 +66,6 @@ func CatalogKeep(refs []ChunkRef) []ChunkRef {
 	return out
 }
 
-func shaLess(a, b SHA) bool {
-	for i := range a {
-		if a[i] != b[i] {
-			return a[i] < b[i]
-		}
-	}
-	return false
-}
-
 // PackFooterReader reads the chunk list of a stored pack (DecodePackFooter,
 // with Pack set); ErrNotFound when the pack is gone.
 type PackFooterReader interface {

@@ -1681,6 +1681,20 @@
       "when": 1796654581174,
       "tag": "0249_sealed_profile_tombstones",
       "breakpoints": true
+    },
+    {
+      "idx": 250,
+      "version": "7",
+      "when": 1796685968610,
+      "tag": "0250_stop_declaring_legacy_volume_system",
+      "breakpoints": true
+    },
+    {
+      "idx": 251,
+      "version": "7",
+      "when": 1796685969610,
+      "tag": "0251_drop_retired_volume_config",
+      "breakpoints": true
     }
   ]
 }

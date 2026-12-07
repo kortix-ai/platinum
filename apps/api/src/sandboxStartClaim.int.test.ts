@@ -48,10 +48,10 @@ const claim = (id: string) => sql`WITH prev AS (SELECT billable_since FROM sandb
   UPDATE sandboxes SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END, lifecycle_claimed_at = now()
   WHERE id = ${id} AND deleted_at IS NULL AND (state IN ('stopped', 'archived') OR (state = 'failed-start' AND started_at IS NOT NULL))
   RETURNING id, state, extract(epoch from lifecycle_claimed_at)::text AS claim_token, (SELECT billable_since FROM prev) AS prev_billable_since`;
-async function mount(id: string, path = '/data', format: number | null = 3) {
+async function mount(id: string, path = '/data') {
   const v = newVolumeId(); vols.push(v);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format)
-    VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', ${format})`;
+    VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 2)`;
   const m = newMountId();
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, state)
     VALUES (${m}, ${v}, ${org}, ${id}, ${host}, ${path}, 1, 'parked')`;
@@ -69,12 +69,11 @@ dbTest('batch returns a mapped authoritative row, exact token, narrow host and n
   expect(out.facts!.rootSandbox).toBe(false); expect(out.facts!.minSecretPolicyV).toBe(0);
   expect(mountPlacementForRows(out.facts!.placementRows)).toEqual({ minVolV: 0, volFingerprint: null });
 });
-// Format 3 is gone (#3115 removed packed-block volumes), so its row went with it.
-for (const [format, expected] of [[null, 0], [1, 0], [2, 1]] as const) dbTest(`placement mapping keeps format ${format} and held root semantics`, async () => {
-  const id = await fixture(); await mount(id, '/', format);
+dbTest('placement mapping keeps the chunk reader need and held root semantics', async () => {
+  const id = await fixture(); await mount(id, '/');
   const out = await claimResidentStart(id, claim(id));
   expect(out.facts!.rootSandbox).toBe(true);
-  expect(mountPlacementForRows(out.facts!.placementRows)).toEqual({ minVolV: 1, volFingerprint: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', ...(expected ? { minVolChunkV: expected } : {}) });
+  expect(mountPlacementForRows(out.facts!.placementRows)).toEqual({ minVolV: 1, volFingerprint: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', minVolChunkV: 1 });
 });
 dbTest('failure after a claim write rolls back the claim and its token', async () => {
   const id = await fixture();

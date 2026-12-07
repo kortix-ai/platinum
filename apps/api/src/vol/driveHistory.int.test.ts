@@ -88,7 +88,7 @@ beforeAll(async () => {
   await loadConfig();
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg);
-  await pg`UPDATE hosts SET metadata = jsonb_build_object('sharedfsV', 1), state = 'ready', vol_v = 1, vol_config_fingerprint = ${FP},
+  await pg`UPDATE hosts SET metadata = jsonb_build_object('sharedfsV', 1, 'volChunkV', 1), state = 'ready', vol_v = 1, vol_config_fingerprint = ${FP},
             internal_ip = '127.0.0.1', proxy_reachable = true WHERE id = ${hostId}`;
   metad = await startTestMetad();
 }, 120_000);
@@ -257,7 +257,7 @@ t('an idle drive converts end to end: same id, the size of a shared volume, a fi
   const id = newVolumeId();
   const c0 = newCommitId(), c1 = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode, fs_type)
-           VALUES (${id}, ${orgId}, 'idle-drive', 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 2, 'drive', 'block')`;
+           VALUES (${id}, ${orgId}, 'idle-drive', 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 2, 2, 'drive', 'block')`;
   const now = Date.now();
   for (const [i, cid] of [c0, c1].entries()) {
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, parent_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, sub_path, created_at)

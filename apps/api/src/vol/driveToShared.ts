@@ -68,7 +68,7 @@ import { GatewayError } from './gateway';
 import { hostVolV } from './fastack';
 import { assertMountedImagesCurrent, mountedImages, prepareMountSet, volMountPayload, type MountRow } from './mounts';
 import { newMountId } from './paths';
-import { volumeFormat, type Author } from './service';
+import { type Author } from './service';
 import { admitSharedfsWriter, fleetMovesAgents, GUEST_SHARE_CAP, GUEST_UPGRADE_CAP, hostSharedfsV, SHAREDFS_V_MOVES_AGENT, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
 import { sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFiles';
 import { sfsChanges } from './sharedfsHistory';
@@ -661,7 +661,7 @@ async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 
   const [row] = await tx.insert(volumeMounts).values({ ...base, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId }).returning() as MountRow[];
   const cmd = await enqueue(s.hostId, s.sandboxId, 'volume.mount', {
     sandboxId: s.sandboxId,
-    mount: volMountPayload(row, prepared.commit, await hostVolV(s.hostId, tx), prepared.vol.syncMode, volumeFormat(prepared.vol), undefined, prepared.vol.forkedFromVolumeId != null),
+    mount: volMountPayload(row, prepared.commit, await hostVolV(s.hostId, tx), prepared.vol.syncMode, undefined, prepared.vol.forkedFromVolumeId != null),
   }, tx);
   await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
   return cmd;

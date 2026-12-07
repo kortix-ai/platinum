@@ -112,7 +112,6 @@ var notBytes = map[string]string{
 	"host-agent/vol_logapply.go:volGuestFS.stageFiles":   "sparseness; the bytes come from its read callback (Gateway.Read)",
 	"host-agent/vol_sync_chunk.go:volFromHead":           "block shas for dedupe hints",
 	"host-agent/vol_sync_chunk.go:volGuestFS.prepStaged": "sparseness",
-	"volgw/convert.go:clipFiles":                         "format conversion, block for block",
 	"volgw/diff.go:extentsKey":                           "an identity key",
 	"volgw/merge.go:edgeReads.add":                       "read-ahead hints",
 	"volgw/upload.go:freedBytes":                         "block accounting: the image bytes a remove frees, for the size check; never read as a file",

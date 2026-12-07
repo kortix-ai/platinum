@@ -34,14 +34,13 @@ describe('dense recipe gate', () => {
 });
 
 describe('mountPolicy denseRecipes', () => {
-  test('closed by default: a format 2 mount is told nothing', () => {
-    expect(mountPolicy('org_x', 15, false, 2).denseRecipes).toBeUndefined();
+  test('closed by default: a mount is told nothing', () => {
+    expect(mountPolicy('org_x', 15, false).denseRecipes).toBeUndefined();
   });
 
-  test('open: only a format 2 mount that is not a root disk gets it', () => {
+  test('open: only a mount that is not a root disk gets it', () => {
     setDenseRecipesAllowed(true);
-    expect(mountPolicy('org_x', 15, false, 2).denseRecipes).toBe(true);
-    expect(mountPolicy('org_x', 15, false, 1).denseRecipes).toBeUndefined();
-    expect(mountPolicy('org_x', 15, true, 2).denseRecipes).toBeUndefined();
+    expect(mountPolicy('org_x', 15, false).denseRecipes).toBe(true);
+    expect(mountPolicy('org_x', 15, true).denseRecipes).toBeUndefined();
   });
 });

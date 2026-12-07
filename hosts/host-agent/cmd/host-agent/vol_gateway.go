@@ -329,16 +329,6 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 			break
 		}
 		res, err = gw.SubImage(ctx, req)
-	case "volume.gateway.convert":
-		// Format 1 to 2 (volgw/convert.go): recipes and packs for the head
-		// image's blocks, verified. Writes no commit; the control plane flips
-		// the volume's format on the verified result.
-		var req volgw.ConvertReq
-		if err = json.Unmarshal(c.Payload, &req); err != nil {
-			err = fmt.Errorf("volume.gateway.convert: invalid payload: %w", err)
-			break
-		}
-		res, err = gw.Convert(ctx, req)
 	case "volume.gateway.redact":
 		// An admin's redaction (volgw/redact.go): finds the redacted
 		// commits' content in the volume's other commits and, when asked and

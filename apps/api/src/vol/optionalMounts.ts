@@ -26,7 +26,7 @@ import { db } from '../db/client';
 import { sandboxes, volumeMounts } from '../db/schema';
 import { volLimits } from '../config';
 import { VolConflict } from './commits';
-import { resolveVolume, volumeFormat } from './service';
+import { resolveVolume } from './service';
 import { mountKey, notifyVol } from './events';
 import { createPhaseClock } from '../createPhaseClock';
 import { classifyMountFailure, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
@@ -241,7 +241,7 @@ async function retryHeld(mountId: string): Promise<boolean> {
       }).where(eq(volumeMounts.id, m.id)).returning() as MountRow[];
       const cmd = sfs
         ? await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: sfs.SHARE_ATTACH_OP, payload: sfs.sharedfsAttachPayload(row!) } as any, tx)
-        : await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.mount', payload: { sandboxId: m.sandboxId, mount: volMountPayload(row!, prepared.commit, volV, prepared.vol.syncMode, volumeFormat(prepared.vol), undefined, prepared.vol.forkedFromVolumeId != null) } } as any, tx);
+        : await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.mount', payload: { sandboxId: m.sandboxId, mount: volMountPayload(row!, prepared.commit, volV, prepared.vol.syncMode, undefined, prepared.vol.forkedFromVolumeId != null) } } as any, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, m.id));
       return true;
     });

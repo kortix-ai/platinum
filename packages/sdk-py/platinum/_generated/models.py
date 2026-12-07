@@ -1533,29 +1533,6 @@ class VolumeSourceInput(BaseModel):
     secret_access_key: str
 
 
-class Legacy(Enum):
-    boolean_True = True
-
-
-class ReadOnly(Enum):
-    boolean_True = True
-
-
-class LegacyVolume(BaseModel):
-    """
-    A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it.
-    """
-    id: str
-    name: str
-    legacy: Legacy
-    read_only: ReadOnly
-    engine: str | None = Field(..., description='The retired engine: local, object_fuse or juicefs.')
-    size_limit_bytes: int
-    state: str
-    retired: bool = Field(..., description='Its data was imported (or given up) and the row is kept for the record.')
-    created_at: str | None
-
-
 class Type6(Enum):
     file = 'file'
     dir = 'dir'

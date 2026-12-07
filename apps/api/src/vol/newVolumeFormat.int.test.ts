@@ -36,7 +36,7 @@ beforeAll(async () => {
   reader = await makeHost(pg, { state: 'ready' });
   plain = await makeHost(pg, { state: 'ready' });
   for (const h of [reader, plain]) {
-    await pg`UPDATE hosts SET vol_v = 12, vol_config_fingerprint = ${fp}, internal_ip = '127.0.0.1', proxy_reachable = true,
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) - 'volChunkV', vol_v = 12, vol_config_fingerprint = ${fp}, internal_ip = '127.0.0.1', proxy_reachable = true,
                last_heartbeat = now() WHERE id = ${h}`;
   }
   await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 3}'::jsonb WHERE id = ${reader}`;
@@ -60,7 +60,7 @@ afterAll(async () => {
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
   const { patchOrgOverride, setConfig, K } = await import('../config');
-  await patchOrgOverride(orgId, { unset: ['volChunked', 'volMaxCount'] }, 'newVolumeFormat.int').catch(() => {});
+  await patchOrgOverride(orgId, { unset: ['volMaxCount'] }, 'newVolumeFormat.int').catch(() => {});
   await pg`DELETE FROM app_config WHERE key = ${K.VOL_FORK_GROW}`.catch(() => {});
   await setConfig(K.VOL_L2_ENABLED, false, 'newVolumeFormat.int').catch(() => {});
   await setConfig(K.VOL_FAST_COMMIT_ACK, false, 'newVolumeFormat.int').catch(() => {});
@@ -76,22 +76,19 @@ afterAll(async () => {
   await pg.end();
 });
 
-/** The flag and override combinations that used to pick format 1. */
+/** The flag combinations that used to pick format 1. */
 async function eachSetting(fn: (label: string) => Promise<void>): Promise<void> {
-  const { patchOrgOverride, setConfig, K } = await import('../config');
+  const { setConfig, K } = await import('../config');
   const cases: Array<[string, () => Promise<unknown>]> = [
-    ['chunked, L2 and fast ack on', async () => {
+    ['L2 and fast ack on', async () => {
       await setConfig(K.VOL_L2_ENABLED, true, 'newVolumeFormat.int');
       await setConfig(K.VOL_FAST_COMMIT_ACK, true, 'newVolumeFormat.int');
-      await patchOrgOverride(orgId, { set: { volChunked: true } }, 'newVolumeFormat.int');
     }],
     ['fast ack off', () => setConfig(K.VOL_FAST_COMMIT_ACK, false, 'newVolumeFormat.int')],
     ['L2 off', async () => {
       await setConfig(K.VOL_FAST_COMMIT_ACK, true, 'newVolumeFormat.int');
       await setConfig(K.VOL_L2_ENABLED, false, 'newVolumeFormat.int');
     }],
-    ['org volChunked false', () => patchOrgOverride(orgId, { set: { volChunked: false } }, 'newVolumeFormat.int')],
-    ['no override', () => patchOrgOverride(orgId, { unset: ['volChunked'] }, 'newVolumeFormat.int')],
   ];
   for (const [label, apply] of cases) {
     await apply();

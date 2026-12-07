@@ -129,7 +129,7 @@ for (const change of ['token', 'deleted', 'policy', 'env', 'shape', 'secret_epoc
     if (change === 'mount') await pg`UPDATE volume_mounts SET generation = generation + 1 WHERE id = ${f.mount}`;
     if (change === 'scratch') await pg`INSERT INTO sandbox_scratch_disks (id, org_id, size_gb, host_id, state) VALUES (${f.id}, ${org}, 1, ${host}, 'pending')`;
     if (change === 'capacity') await pg`UPDATE hosts SET cpu_allocated = cpu_total * 100 WHERE id = ${host}`;
-    if (change === 'capability') await pg`UPDATE hosts SET vol_v = 1 WHERE id = ${host}`;
+    if (change === 'capability') await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1 WHERE id = ${host}`;
     const before = await heldRow(f.mount), alloc = await allocation();
     let wakes = 0; setRemoteWakeHook(() => { wakes++; });
     try {

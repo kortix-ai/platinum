@@ -1511,22 +1511,6 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['provider', 'bucket', 'access_key_id', 'secret_access_key'],
   },
-  LegacyVolume: {
-    type: 'object',
-    description: 'A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it.',
-    properties: {
-      id: { type: 'string' },
-      name: { type: 'string' },
-      legacy: { type: 'boolean', enum: [true] },
-      read_only: { type: 'boolean', enum: [true] },
-      engine: { type: ['string', 'null'], description: 'The retired engine: local, object_fuse or juicefs.' },
-      size_limit_bytes: { type: 'integer' },
-      state: { type: 'string' },
-      retired: { type: 'boolean', description: 'Its data was imported (or given up) and the row is kept for the record.' },
-      created_at: { type: ['string', 'null'] },
-    },
-    required: ['id', 'name', 'legacy', 'read_only', 'engine', 'size_limit_bytes', 'state', 'retired', 'created_at'],
-  },
   VolumeDiffSide: {
     type: 'object',
     properties: {
@@ -3499,7 +3483,6 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       type: 'object',
       properties: {
         volumes: { type: 'array', items: ref('Volume') }, next_cursor: { type: ['string', 'null'] },
-        legacy_volumes: { type: 'array', items: ref('LegacyVolume'), description: 'Only with include_legacy=true.' },
       },
       required: ['volumes', 'next_cursor'],
     },
@@ -3823,7 +3806,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('encoding'), q('max_seconds', 'integer'),
   ],
   'GET /v1/secrets': [q('limit', 'integer'), q('cursor')],
-  'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean'), q('include_legacy', 'boolean')],
+  'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean')],
   'DELETE /v1/volumes/{v}': [q('missing_ok', 'boolean')],
   'GET /v1/volumes/{v}/commits': [q('limit', 'integer'), q('before'), q('include_side', 'boolean')],
   'GET /v1/volumes/{v}/health': [q('probe', 'boolean')],

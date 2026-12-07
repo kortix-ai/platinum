@@ -27,7 +27,7 @@ beforeAll(async () => {
   (volS3()!.client as any).delete = async () => {};
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${'d'.repeat(64)}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${'d'.repeat(64)}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
 });
 
 afterAll(async () => {
@@ -57,7 +57,7 @@ async function busyVolume(syncMode: 'git' | 'drive' = 'git') {
   vols.push(id);
   const now = Date.now();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${hostId}, 1, 120, ${syncMode})`;
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${hostId}, 2, 120, ${syncMode})`;
   const head: Array<{ id: string; at: number }> = [];
   for (let k = 119; k >= 0; k--) {
     const c = newCommitId();
@@ -395,7 +395,7 @@ dbTest('drive mode: a lost mount its host comes back serving is mounted again an
   // retention had purged by then: each one parked and its host gave it up.
   const v = await busyVolume('drive');
   const back = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${back}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 3 WHERE id = ${back}`;
   const tpl = await makeTemplate(pg);
   const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: back });
   // Two more of its mounts, which must stay lost: one its host restarted

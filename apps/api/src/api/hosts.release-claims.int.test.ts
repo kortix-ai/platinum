@@ -54,7 +54,7 @@ beforeAll(async () => {
   HOST = await makeHost(pg, { state: 'ready' });
   OTHER = await makeHost(pg, { state: 'ready' });
   // HOST is also a volume gateway, for the merge case.
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${HOST}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${HOST}`;
 });
 afterAll(async () => {
   if (!pg) return;

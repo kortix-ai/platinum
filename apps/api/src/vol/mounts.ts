@@ -9,13 +9,13 @@ import { startQuery } from '../db/startQuery';
 import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from './bootImageOpening';
 import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
-import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
+import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeSubimages } from '../db/schema';
 import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
 import { rpoPolicy } from './policy';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathImageMaxBytes } from './limits';
-import { growOnDemand, liveVolumeWhere, resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
+import { assertFormat2, growOnDemand, liveVolumeWhere, resolveRef, resolveVolume, VOL_FORMAT_CHUNKED } from './service';
 import { canMoveMount, guardedMountUpdate, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
@@ -890,6 +890,7 @@ export async function prepareOne(
     mark('pm_sharedfs');
     return { vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit: SHAREDFS_NO_COMMIT, baseCommitId: '', sharedfs: true };
   }
+  assertFormat2(vol);
   if (s.ref) {
     await assertMountableBeside(vol, false);
     const pinned = await preparePinned(vol, s, opts.subimageWaitMs, opts.optional === true);
@@ -1523,13 +1524,8 @@ type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?:
 /** The sharedfsV a host needs to serve a required shared-volume mount. */
 export const SHAREDFS_HOST_V = 1;
 
-/** A host that reads format 2 (chunked) blocks advertises volChunkV >= this. */
+/** A host that reads format 2 (chunked) blocks, which every volume mount needs, advertises volChunkV >= this. */
 export const VOL_CHUNK_READ_V = 1;
-
-/** The volChunkV a host needs to mount volumes of these formats; 0 for none. */
-function minChunkVFor(formats: number[]): number {
-  return formats.some((f) => f >= VOL_FORMAT_CHUNKED) ? VOL_CHUNK_READ_V : 0;
-}
 
 /** The heartbeat's volChunkV of a host row (hosts.metadata), 0 when absent. */
 export function hostChunkV(host: { metadata?: unknown } | null | undefined): number {
@@ -1538,8 +1534,8 @@ export function hostChunkV(host: { metadata?: unknown } | null | undefined): num
 }
 
 /**
- * Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes'
- * object store, and one that reads chunked blocks when any is format 2.
+ * Hosts a sandbox with these mounts may land on: vol_v >= 1, the volumes'
+ * object store, and one that reads chunked blocks.
  */
 export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?: boolean; sharedfs?: true; optional?: boolean }>): VolNeeds {
   if (!prepared.length) return { minVolV: 0, volFingerprint: null };
@@ -1551,11 +1547,10 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?:
   const fps = new Set(prepared.filter((p) => !(p.sharedfs || isSharedfs(p.vol))).map((p) => p.vol.storageConfigFingerprint ?? ''));
   if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
   const fp = [...fps][0] || null;
-  const minChunkV = minChunkVFor(prepared.map((p) => volumeFormat(p.vol)));
   // A mount that opens behind its head needs a host that runs volume.sync,
   // or it would stay behind.
   const minVolV = prepared.some((p) => p.behindHead) ? DRIVE_SYNC_MIN_VOL_V : 1;
-  return { minVolV, volFingerprint: fp, ...(minChunkV ? { minVolChunkV: minChunkV } : {}), ...(sfs ? { minSharedfsV: SHAREDFS_HOST_V } : {}) };
+  return { minVolV, volFingerprint: fp, minVolChunkV: VOL_CHUNK_READ_V, ...(sfs ? { minSharedfsV: SHAREDFS_HOST_V } : {}) };
 }
 
 /**
@@ -1594,14 +1589,9 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string; f
   return { preferHostIds: row?.hostId ? [row.hostId] : [] };
 }
 
-/** The first preferred host of volumeAffinityHosts, or null. */
-export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }>): Promise<string | null> {
-  return (await volumeAffinityHosts(prepared)).preferHostIds[0] ?? null;
-}
-
 /** The same requirement for an existing sandbox, from its live mount rows. */
 export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Promise<VolNeeds> {
-  const rows = await ex.select({ fp: volumes.storageConfigFingerprint, format: volumes.volFormat,
+  const rows = await ex.select({ fp: volumes.storageConfigFingerprint,
     sfs: sql<boolean>`(${volumes.fsType} = 'sharedfs' AND ${volumeMounts.required})` }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))).limit(MAX_MOUNTS_PER_SANDBOX);
@@ -1610,11 +1600,10 @@ export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Pro
 
 /** Shared by the ordinary read and the ordered resident START batch. */
 /** `sfs`: a required mount of a shared volume among the volume's rows. */
-export function mountPlacementForRows(rows: Array<{ fp: string | null; format: number | null; sfs?: boolean | null }>): VolNeeds {
+export function mountPlacementForRows(rows: Array<{ fp: string | null; sfs?: boolean | null }>): VolNeeds {
   if (!rows.length) return { minVolV: 0, volFingerprint: null };
-  const minChunkV = minChunkVFor(rows.map((r: { format: number | null }) => volumeFormat({ volFormat: r.format })));
   const sfs = rows.some((r) => r.sfs === true);
-  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(minChunkV ? { minVolChunkV: minChunkV } : {}), ...(sfs ? { minSharedfsV: SHAREDFS_HOST_V } : {}) };
+  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, minVolChunkV: VOL_CHUNK_READ_V, ...(sfs ? { minSharedfsV: SHAREDFS_HOST_V } : {}) };
 }
 
 /** Does an already-chosen host satisfy a sandbox's mount requirement? */
@@ -1992,7 +1981,7 @@ export function volAckPolicy(): { l2: boolean; fastAck: boolean } {
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
-export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root, explicitCommit = false): VolPolicy {
+export function mountPolicy(orgId: string, hostVolV = 0, root = false, singleWriter = root, explicitCommit = false): VolPolicy {
   const { l2, fastAck } = volAckPolicy();
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
@@ -2010,14 +1999,14 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
-  // A root disk of format 2 is told its format like a data volume is.
-  // A fork's explicit-commit mount stores whole blocks only where a chunked
+  // Every volume is format 2, a root disk included. A fork's explicit-commit
+  // mount stores whole blocks (the format 1 policy) only where a chunked
   // save would not acknowledge as fast: a host below VOL_V_CHUNK_BEHIND, or
   // fast ack off. Both hold, and it saves chunked behind the ack like any
   // format 2 mount; whole blocks stay the fallback, so the control plane can
   // be deployed ahead of the hosts, and the hosts rolled ahead of the flag.
   const wholeBlocks = explicitCommit && !(hostVolV >= VOL_V_CHUNK_BEHIND && policy.fastAck);
-  if (format >= VOL_FORMAT_CHUNKED && !wholeBlocks) {
+  if (!wholeBlocks) {
     policy.format = VOL_FORMAT_CHUNKED;
     // The format 1 write-behind stores whole blocks in S3 ahead of the
     // commit, and a chunked volume's sweep keeps a whole block live beside
@@ -2149,12 +2138,12 @@ export function rpoOverrideOf(row: Pick<MountRow, 'readOnly' | 'rpoTargetOverrid
   return v;
 }
 
-export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1, durability?: string | null, fork = false): VolMount {
+export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, durability?: string | null, fork = false): VolMount {
   // An exclusive mount is the volume's one writer: no drive sync, no drive
   // log, no read-only view; its commits fast-forward the head (git mode).
   const exclusive = row.exclusive === true;
   const single = singleWriterMount(row, syncMode);
-  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, single, explicitCommitMount(row, syncMode, single, fork));
+  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', single, explicitCommitMount(row, syncMode, single, fork));
   if (fsyncMount(row, syncMode, durability, hostVolV)) policy.durability = 'peer';
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/' && !exclusive
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
@@ -2441,7 +2430,6 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   for (let row of rows) {
     const vinfo = modes.get(row.volumeId);
     const mode = vinfo?.syncMode;
-    const format = vinfo ? volumeFormat(vinfo) : 1;
     // A held optional mount has no device and no decided share: the retry
     // loop attaches it once the sandbox runs, through the attach path
     // (optionalMounts.ts). A stop parked it; this boot makes it due now.
@@ -2490,6 +2478,8 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       out.push(sharedfsBootEntry(row));
       continue;
     }
+    // A block volume: format 2, or refused (assertFormat2).
+    if (vinfo) assertFormat2({ id: row.volumeId, volFormat: vinfo.volFormat, fsType: vinfo.fsType });
     if (row.shareEffective === 'node') {
       // A block row a retired node share left: private from here on, through
       // the private path below.
@@ -2533,11 +2523,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       const [updated] = await guardedMountUpdate(ex, row.id, ['unflushed'], { state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() },
         { hostId, generation: Number(row.generation) }) as MountRow[];
       if (!updated) continue; // moved since it was read: no longer this boot's to reopen
-      const vm = volMountPayload(updated, ref, volV, mode, format, vinfo?.durability, vinfo?.fork);
+      const vm = volMountPayload(updated, ref, volV, mode, vinfo?.durability, vinfo?.fork);
       const fb = await headRefFor(updated, ex);
       if (fb) {
         vm.reopen = true;
-        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format, vinfo?.durability, vinfo?.fork);
+        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, vinfo?.durability, vinfo?.fork);
       }
       out.push(vm); privateDisks++;
       continue;
@@ -2558,7 +2548,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
       const ref = row.subPath ? (subimages.get(subimageKey3(row.volumeId, c.id, row.subPath)) ?? await subimageOf(row.volumeId, c.id, row.subPath, ex)) : refOf(c);
-      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability, vinfo?.fork), row, c)); privateDisks++; }
+      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, vinfo?.durability, vinfo?.fork), row, c)); privateDisks++; }
       continue;
     }
     const at = await headRefFor(row, ex, vinfo, subimages);
@@ -2588,7 +2578,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }, { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(([updated]) => {
-      if (updated) out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), updated, vinfo?.head);
+      if (updated) out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, vinfo?.durability, vinfo?.fork), updated, vinfo?.head);
     }));
     repoints[repoints.length - 1]!.catch(() => {});
   }

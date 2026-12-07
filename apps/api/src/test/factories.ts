@@ -69,10 +69,12 @@ export async function makeHost(
   opts: { id?: string; state?: string; region?: string; lastHeartbeat?: Date; unarchiveRefsV?: number } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('host_test');
+  // volChunkV: every volume is format 2, so a host that mounts one reads
+  // chunked blocks (vol/mounts.ts VOL_CHUNK_READ_V), as every real one does.
   await pg`INSERT INTO hosts
-           (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v)
+           (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v, metadata)
            VALUES (${id}, ${opts.region ?? 'test-dc'}, 'tz', '203.0.113.97', ${opts.state ?? 'draining'}, 0, 0, 0,
-                   ${opts.lastHeartbeat ?? new Date()}, now(), ${opts.unarchiveRefsV ?? 0})`;
+                   ${opts.lastHeartbeat ?? new Date()}, now(), ${opts.unarchiveRefsV ?? 0}, ${pg.json({ volChunkV: 1 })})`;
   return id;
 }
 

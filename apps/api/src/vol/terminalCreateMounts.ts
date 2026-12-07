@@ -9,6 +9,7 @@ import { volLimits } from '../config';
 import { freshMountRow, mountedImages, mountedImagesSql, volMountPayload, type MountRow, type PreparedMount } from './mounts';
 import { shareColumns } from './nodeShare';
 import { VOL_V_INLINE_META, VOL_V_CHUNK_BEHIND } from './meta';
+import { VOL_FORMAT_CHUNKED } from './service';
 
 /** A required plain private mount has no host-dependent share decision and no
  * optional child recovery. Keep every other share form on its existing path. */
@@ -34,7 +35,7 @@ export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId
     variants[v] = rows.map((r, i) => ({ r, p: prepared[i]! }))
       .sort((a, b) => a.r.mountPath < b.r.mountPath ? -1 : a.r.mountPath > b.r.mountPath ? 1 : 0)
       .map(({ r, p }) => volMountPayload(r as MountRow, p.commit, v, p.vol.syncMode,
-        p.vol.volFormat ?? 1, p.vol.durability, !!p.vol.forkedFromVolumeId));
+        p.vol.durability, !!p.vol.forkedFromVolumeId));
   }
   // Do not serialize hostId: on terminal placement it is a SQL expression.
   const checks = rows.map((r, i) => {
@@ -42,7 +43,8 @@ export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId
     return { id: r.id, volumeId: r.volumeId, mountPath: r.mountPath, subPath: r.subPath, readOnly: r.readOnly,
       baseCommitId: r.baseCommitId, mountedCommitId: r.mountedCommitId, required: !p.optional,
       shareFallbackReason: r.shareFallbackReason ?? null,
-      syncMode: p.vol.syncMode, volFormat: p.vol.volFormat ?? 1, durability: p.vol.durability ?? 'async',
+      // The row must still be format 2 (prepareOne refused any other).
+      syncMode: p.vol.syncMode, volFormat: VOL_FORMAT_CHUNKED, durability: p.vol.durability ?? 'async',
       fork: !!p.vol.forkedFromVolumeId, commit: p.commit };
   });
   return { sandboxId, orgId, rows, checks, variants, images: mountedImages(prepared) };

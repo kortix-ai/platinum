@@ -3768,22 +3768,6 @@ export interface components {
             access_key_id: string;
             secret_access_key: string;
         };
-        /** @description A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it. */
-        LegacyVolume: {
-            id: string;
-            name: string;
-            /** @enum {boolean} */
-            legacy: true;
-            /** @enum {boolean} */
-            read_only: true;
-            /** @description The retired engine: local, object_fuse or juicefs. */
-            engine: string | null;
-            size_limit_bytes: number;
-            state: string;
-            /** @description Its data was imported (or given up) and the row is kept for the record. */
-            retired: boolean;
-            created_at: string | null;
-        };
         VolumeDiffSide: {
             /** @enum {string} */
             type: "file" | "dir" | "symlink" | "other";
@@ -8742,7 +8726,6 @@ export interface operations {
                 limit?: number;
                 before?: string;
                 include_temporary?: boolean;
-                include_legacy?: boolean;
             };
             header?: never;
             path?: never;
@@ -8759,8 +8742,6 @@ export interface operations {
                     "application/json": {
                         volumes: components["schemas"]["Volume"][];
                         next_cursor: string | null;
-                        /** @description Only with include_legacy=true. */
-                        legacy_volumes?: components["schemas"]["LegacyVolume"][];
                     };
                 };
             };

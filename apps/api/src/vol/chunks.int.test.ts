@@ -38,7 +38,7 @@ beforeAll(async () => {
   hostA = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   hostB = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   for (const h of [hostA, hostB]) {
-    await pg`UPDATE hosts SET vol_v = 9, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id = ${h}`;
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) - 'volChunkV', vol_v = 9, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id = ${h}`;
   }
   await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 2}'::jsonb WHERE id = ${hostA}`;
 });
@@ -266,7 +266,7 @@ dbTest('a stored row of another length is not the chunk: the writer stores its o
   expect(await claimChunks(orgId, 'vc_l2', [{ sha: c, raw: 200 }], [])).toEqual([]);
 });
 
-dbTest('only a host that commits a format 2 volume may use its catalog', async () => {
+dbTest('only a host that commits a format 2 volume may use its catalog; a retired format 1 row is refused', async () => {
   const { hostClaimChunks, hostChunksStored } = await import('./hostApi');
   const v2 = await volume(2, hostA);
   const v1 = await volume(1, hostA);
@@ -306,11 +306,8 @@ dbTest('only a host that commits a format 2 volume may use its catalog', async (
   expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
 });
 
-dbTest('a format 2 volume needs a reader host', async () => {
-  const { volumeFormat } = await import('./service');
+dbTest('a volume needs a reader host', async () => {
   const { pickGatewayHost } = await import('./gateway');
-  expect(volumeFormat({ volFormat: null })).toBe(1);
-  expect(volumeFormat({ volFormat: 2 })).toBe(2);
   // Only hostA reads chunked blocks (volChunkV 2): a format 2 gateway is never hostB.
   for (let i = 0; i < 12; i++) {
     const gw = await pickGatewayHost(FP, null, undefined, 1);
