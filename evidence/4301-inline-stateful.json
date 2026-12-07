@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "inline-stateful",
  "pr": 4301,
- "commit": "6ddc90eae59c2a4baba7e478239a4606431bffd3",
+ "commit": "4c46aab8097795e2007dba3dad947e504b0a8857",
  "claim": "An org granted inlineStateful gets stateful inline-image templates, so its image creates restore a warm memory image instead of cold-booting the disk.",
  "metrics": [
   {
@@ -40,7 +40,15 @@
    "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54322/pt_kubet_poolplace bun test src/api/templates.inline-stateful.int.test.ts (a freshly migrated local Postgres)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With api/templates.ts at gh/main: 0 pass, 2 fail (Expected: \"stateful\" Received: \"none\")."
+   "without_change": "With api/templates.ts at gh/main: 1 pass, 2 fail (Expected: \"stateful\" Received: \"none\"); the passing one is the baker give-up case, which holds either way."
+  },
+  {
+   "id": "apps/api/src/inlineRestore.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/inlineRestore.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "At gh/main the module apps/api/src/inlineRestore.ts does not exist: the file does not load (0 pass, 1 fail)."
   },
   {
    "id": "verify/giga/checks_inline_stateful.py::sandbox.inline_stateful",
@@ -54,10 +62,10 @@
  "eval": [
   {
    "kind": "ci",
-   "commit": "6ddc90eae59c2a4baba7e478239a4606431bffd3",
+   "commit": "4c46aab8097795e2007dba3dad947e504b0a8857",
    "result": "pass",
-   "detail": "Local CI-equivalent run on this commit: the new integration test passes (2), giga definition tests 24 pass, tsc --noEmit -p apps/api exit 0.",
-   "source": "cd apps/api && bun test src/api/templates.inline-stateful.int.test.ts && bunx tsc --noEmit -p . && cd ../../verify/giga && python3 -m pytest -q test_serial_pool.py"
+   "detail": "Local CI-equivalent run on this commit: the integration test passes (3), the unit test passes (2), giga definition tests 24 pass, tsc --noEmit -p apps/api exit 0.",
+   "source": "cd apps/api && bun test src/inlineRestore.test.ts src/api/templates.inline-stateful.int.test.ts && bunx tsc --noEmit -p . && cd ../../verify/giga && python3 -m pytest -q test_serial_pool.py"
   }
  ],
  "not_measured": [
