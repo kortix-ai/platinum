@@ -208,10 +208,12 @@ export function partRanges(size: number, partBytes: number): Array<{ start: numb
 
 /** The guest step that joins `parts` (in order) into `dest`: through a temp file in PARTS_DIR, then renamed over
  *  `dest`, so a reader sees the old file or the whole new one. Paths are arguments, never spliced into the script.
+ *  `dest`'s directory is made first (root's, 0755): a browser's first upload larger than one write is a join, and
+ *  only a one-write upload made UPLOAD_DIR before (Dev 2026-12-07: every such first upload answered 502).
  *  The parts and the temp file are removed whatever happens. Answers the step's one JSON line. */
 export function joinPartsCmd(dest: string, joined: string, parts: string[]): string[] {
   const script = 'dest=$1; tmp=$2; shift 2; '
-    + 'if cat -- "$@" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$dest"; '
+    + 'if mkdir -p -m 0755 -- "$(dirname -- "$dest")" && cat -- "$@" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$dest"; '
     + 'then rm -f -- "$@"; echo \'{"ok":true}\'; else rc=$?; rm -f -- "$tmp" "$@"; echo "{\\"ok\\":false,\\"code\\":\\"join_failed\\",\\"error\\":\\"exit $rc\\"}"; fi';
   return ['sh', '-c', script, 'join', dest, joined, ...parts];
 }
