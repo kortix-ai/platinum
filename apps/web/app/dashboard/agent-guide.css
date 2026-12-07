@@ -1,6 +1,6 @@
 /* The getting-started guide (agent-guide.tsx): a pixel cube in the bottom-right corner and what it says.
  * Dashboard rules: --dx-* / --ui-* tokens in both themes, square corners, hairlines, Inter. One line, one sentence,
- * one button: the page's own main action keeps the violet, so Copy is the inverted platinum primary.
+ * one button: Copy is the card's one main action, so it is accent (components/ui/button.tsx).
  * It sits under the phone rail (39/40), drawers (60) and ⌘K (100). Motion is stepped, like the sprite. */
 
 .pg-root {

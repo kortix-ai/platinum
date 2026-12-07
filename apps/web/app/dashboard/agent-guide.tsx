@@ -170,7 +170,7 @@ export function AgentGuide({ api, me, summon }: { api: Api; me: Me; summon: numb
           <p id="pg-title" className="pg-title">Lost? Let your agent set it up.</p>
           <p className="pg-line">Copy one prompt into Claude Code, Codex or Cursor. It does the rest.</p>
           <div className="pg-actions">
-            <Button ref={copyRef} variant="primary" onClick={copy}>
+            <Button ref={copyRef} variant="accent" onClick={copy}>
               {copied ? <Check size={15} weight="bold" aria-hidden /> : <Copy size={15} aria-hidden />}
               {copied ? 'Copied' : 'Copy prompt'}
             </Button>
