@@ -37,7 +37,7 @@ import { requestResidency, residencyFor } from '../templateResidency';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -991,6 +991,10 @@ export async function createBrowser(
   // browser's life. Never beside solve_captchas: its own solver, in the CDP proxy, clicks that checkbox.
   if (input.captcha?.solve === 'auto' && !input.solve_captchas && captchaClickEnabled(auth.orgId)) {
     input = { ...input, captcha: { ...input.captcha, click: true } };
+  }
+  // The auto ladder's slide on DataDome's "slide right" CAPTCHA (captchaSlideEnabled), fixed for the browser's life.
+  if (input.captcha?.solve === 'auto' && captchaSlideEnabled(auth.orgId)) {
+    input = { ...input, captcha: { ...input.captcha, slide: true } };
   }
   if (input.viewport) {
     if (input.headful) throw new BrowserError(400, 'bad_request', 'viewport is for headless browsers: a headful browser\'s window fills its 1920x1080 display');

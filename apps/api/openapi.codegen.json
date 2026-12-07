@@ -1281,8 +1281,10 @@
               "turnstile",
               "cloudflare_challenge",
               "aws_waf",
-              "geetest"
-            ]
+              "geetest",
+              "datadome"
+            ],
+            "description": "datadome: DataDome's \"slide right\" CAPTCHA, which the browser drags itself (free; never asked of the solver)."
           },
           "host": {
             "type": [

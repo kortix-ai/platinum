@@ -1301,7 +1301,8 @@ export interface BrowserCaptchaOptions {
 /** One CAPTCHA a browser met. */
 export interface BrowserCaptchaSolve {
   id: string;
-  type: 'recaptcha_v2' | 'recaptcha_v3' | 'turnstile' | 'cloudflare_challenge' | 'aws_waf' | 'geetest';
+  /** datadome: DataDome's "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver). */
+  type: 'recaptcha_v2' | 'recaptcha_v3' | 'turnstile' | 'cloudflare_challenge' | 'aws_waf' | 'geetest' | 'datadome';
   host: string | null;
   mode?: 'auto' | 'manual';
   status: 'pending' | 'passed' | 'solved' | 'failed';
