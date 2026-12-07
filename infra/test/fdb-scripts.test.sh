@@ -126,6 +126,21 @@ echo "$out" | grep -qF -e 'tok-secret' -e 'fixture' && fail "a secret was printe
 MD="$M/etc/systemd/system/platinum-sharedfs-metad-fdb.service.d/platinum.conf"
 grep -q '^CPUAffinity=12-15 28-31$' "$MD" && pass "metad is pinned to cores 12-15 (and their SMT siblings), off fdbserver's" || fail "metad cpus: $(cat "$MD" 2>/dev/null)"
 bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" --cpus x --render "$T/mbad" >/dev/null 2>&1 && fail "--cpus x accepted" || pass "refused: --cpus x"
+# --peer: the pair. Rendered from the box's own env (how a running box is paired and
+# unpaired) the args come out the same but for -peer.
+MP="$T/mpeer"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --peer 10.0.0.2 --from-env "$T/old-metad.env" --render "$MP" >/dev/null 2>&1
+EP="$MP/etc/platinum/sharedfs-metad-fdb.env"
+wantp=${want/ -cache-max 200G / -cache-max 200G -peer http:\/\/10.0.0.2:7601 }
+[ "$(grep '^METAD_ARGS=' "$EP")" = "$wantp" ] && pass "--peer adds -peer http://<peer>:7601, nothing else changes" || fail "peer args: $(grep '^METAD_ARGS=' "$EP")"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --peer 10.0.0.2 --from-env "$EP" --render "$T/mpeer2" >/dev/null 2>&1
+[ "$(grep '^METAD_ARGS=' "$T/mpeer2/etc/platinum/sharedfs-metad-fdb.env")" = "$wantp" ] && pass "re-rendered from the paired env: unchanged (one -peer)" || fail "re-pair: $(grep '^METAD_ARGS=' "$T/mpeer2/etc/platinum/sharedfs-metad-fdb.env")"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$EP" --render "$T/munpair" >/dev/null 2>&1
+[ "$(grep '^METAD_ARGS=' "$T/munpair/etc/platinum/sharedfs-metad-fdb.env")" = "$want" ] && pass "re-rendered from the paired env without --peer: today's args (rollback)" || fail "unpair: $(grep '^METAD_ARGS=' "$T/munpair/etc/platinum/sharedfs-metad-fdb.env")"
+for bad in "--peer x" "--peer 10.0.0.1"; do
+  # shellcheck disable=SC2086
+  bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" $bad --render "$T/mbad" >/dev/null 2>&1 && fail "accepted $bad" || pass "refused: $bad"
+done
 U="$HERE/systemd/platinum-sharedfs-metad-fdb.service"
 grep -q '^ExecStartPre=/usr/bin/test -f /etc/platinum/sharedfs-metad-fdb.copied$' "$U" && grep -q '^ExecStart=/usr/local/bin/pt-sharedfs metad \$METAD_ARGS$' "$U" \
   && pass "the metad unit refuses to start before the store is copied in" || fail "metad unit guard"
