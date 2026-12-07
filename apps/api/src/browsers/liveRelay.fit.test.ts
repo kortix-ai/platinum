@@ -1,7 +1,7 @@
 // A person's window (liveRelay.ts Platinum.fitWindow, flags.browser_fit_window): the relay answers it itself and
 // judges it server-side, whatever the page shows. A view link is never fitted (-32601), nor is a link of an org
 // without the flag, a headful browser, a tab the link does not show, or anything outside the active handoff:
-// only the handoff's own link, or a drive link (the dashboard's) that names the handoff it started. What passes
+// only the handoff's own link, or a drive link that names the active handoff. What passes
 // is marked on the handoff's row before the window moves (live.ts markHandoffFitted) and sent to the guest
 // (fitWindow.ts), which is stood in for here: the guest's own side runs for real in guest/cdp-proxy-fit.e2e.test.ts.
 
@@ -172,7 +172,7 @@ test('only the person in control: no handoff, another handoff, a shared control 
   // A control link that is no handoff's (shared with someone): never, even naming the handoff.
   ({ ws, s } = await open(link({ h: undefined, k: 'lvl_C' })));
   expect((await ask(ws, s, { ...AREA, handoff: 'hnd_A' })).error.message).toContain('only the handoff');
-  // A drive link (the dashboard's): only naming the active handoff.
+  // A drive link (the org's own credentials mint one; the dashboard holds one): only naming the active handoff.
   ({ ws, s } = await open(link({ m: 'drive', h: undefined, k: 'lvl_D' })));
   expect((await ask(ws, s, AREA)).error.message).toContain('only the handoff');
   expect((await ask(ws, s, { ...AREA, handoff: 'hnd_OTHER' }, 9)).error.message).toContain('only the handoff');

@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-fit-window",
   "pr": 4290,
-  "commit": "ba1bc6aafb9a",
+  "commit": "f02c9ca6b1eb",
   "claim": "In control, the page reads exactly the person's area (1180x690 asked, read) with screen.* unchanged; the end restores the window exactly; watching never resizes.",
   "rollback": "Unset limits.org_overrides[org].browserFitWindow (or flags.browser_fit_window): Platinum.fitWindow is refused and every view scales the page to fit, as before; a window already fitted is still put back. Or revert the PR.",
   "metrics": [
@@ -30,10 +30,26 @@
     {
       "id": "apps/api/src/browsers/liveRelay.fit.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/liveRelay.fit.test.ts (bun 1.3.14; 8 pass, 0 fail): fits only on the hand-off's own link or the dashboard's drive link naming it; view links -32601; flag and org overrides; headful, hidden tabs, malformed asks refused; waits for input; endHandoff restores before its UPDATE",
+      "command": "cd apps/api && bun test src/browsers/liveRelay.fit.test.ts (bun 1.3.14; 11 pass): own link or a drive link naming the hand-off only; view links -32601; flag and org overrides; headful, hidden tabs, malformed asks refused; waits for input; marked before every fit, a fit after the end refused; one fit at a time, 400 ms apart; end and expiry restore before their UPDATE",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On main (a33ad21bc): every test fails at setup, 'not a config key: flags.browser_fit_window'; Platinum.fitWindow is 'not a Platinum method' there."
+      "without_change": "On main (a33ad21bc): every test fails at setup, 'not a config key: flags.browser_fit_window'. On the reviewed head dce3fbc39: 4 of 11 fail (marked once, not before every fit; a fit after the end allowed; two links' fits overlap; expireHandoffs has no restore before its UPDATE)."
+    },
+    {
+      "id": "apps/api/src/browsers/fitWindow.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/fitWindow.test.ts (3 pass): a refused restore is asked again and true once every window is back; one refused throughout is false at its budget; no proxy or no answer is false",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On the reviewed head dce3fbc39: 2 of 3 fail (one ask, no retry: the restore that clears on the second ask returns false; the guard test passes)."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-proxy-fit.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-fit.test.ts (4 pass, 3.4 s): the proxy against a scripted Chromium; a refused restore exits 7 and keeps the window, the proxy's retry puts it back; a proxy started again restores the original bounds; a request asked 2.5 s ago with 4 s left is refused; a restore with no record puts the fingerprint's window back",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On the reviewed head dce3fbc39: 4 of 4 fail (a refused restore exits 0 and drops the window; a restarted proxy restores 0 windows; the aged request is fitted; no fallback)."
     },
     {
       "id": "apps/api/src/browsers/guest/cdp-proxy-fit.e2e.test.ts",
@@ -62,7 +78,7 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "a33ad21bc5b3",
+      "commit": "a33ad21bcf7c",
       "result": "pass",
       "detail": "Before only, on Dev (main): in control the dashboard view letterboxes the remote page (bands above and below it), the problem this fixes; the repo's web E2E on the same Dev passed 30/30 steps for the frame PR this builds beside.",
       "source": "~/.cache/brw-merge/live-chrome-native/dash-after2 and harness2, 2026-12-07"
