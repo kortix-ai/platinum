@@ -40,7 +40,7 @@ import { dbGlobal, inGlobalHalf, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
-import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
+import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
@@ -60,6 +60,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
+import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
 import { isBrowserSandbox } from '../browsers/cdpClose';
 import { TTL_MAX_S, TTL_MIN_S, expiresAtFor, expiresAtJson, expiresAtSql, ttlRefusal, ttlSecondsSchema } from '../sandboxTtl';
@@ -908,8 +909,12 @@ const CreateBody = z.object({
   // omission preserves the existing 60-minute policy for every other caller.
   backup_interval_min: z.number().int().min(0).max(43200).optional(),
   // Hard lifetime: past it the sandbox is deleted (sandboxTtl.ts). Written by
-  // the create's INSERT (expires_at), in the create transaction.
+  // the create's INSERT (expires_at), in the create transaction; a runner
+  // create's comes from its plan (runners/apiRunner.ts planRunner).
   ttl_seconds:        ttlSecondsSchema.optional(),
+  // The runner shorthand: expanded by the wrapper into the fields above before
+  // this parse, so a body here never carries it (runners/apiRunner.ts planRunner).
+  runner:             z.unknown().optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
   // Public region (e.g. 'eu-west' — see GET /v1/regions). Optional: absent →
   // inherit the template's region, else anywhere. Validated against the region
@@ -1431,7 +1436,8 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
 const BLOCKED_READ_WAIT_MS = 5_000;
 
 type NetworkApplyResult =
-  | { ok: true; wire: NetworkPolicy; warning?: string; pending: boolean }
+  /** `owned`: the tenant policy as stored (a runner's carries its mandatory deny entries too). */
+  | { ok: true; wire: NetworkPolicy; owned: NetworkPolicy; warning?: string; pending: boolean }
   | { ok: false; response: Response };
 
 /** 409 for a sandbox whose state is moving: no stored policy can be promised to
@@ -1511,6 +1517,15 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     }
     const storeOnly = (POLICY_STORE_STATES as readonly string[]).includes(sbx.state);
     if (sbx.state !== 'running' && !storeOnly) return { ok: false, response: policyStateBusy(c, sbx.state) };
+    // A runner VM made with `runner` keeps its mining-pool deny entries through
+    // every replace (runners/apiRunner.ts runnerPolicy): they are stored and
+    // pushed with the caller's own, and a policy that would drop or override
+    // them is refused before anything is written.
+    if (isApiRunner(sbx.metadata)) {
+      const kept = runnerPolicy(policy);
+      if ('status' in kept) return { ok: false, response: c.json(kept.body, kept.status as any) };
+      policy = kept;
+    }
 
     // Merge CP-owned transforms onto the requested tenant base before applying
     // it. Refuse rather than clamp on the cap: a policy over a
@@ -1556,7 +1571,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
         if (!now || now.deletedAt) return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
         return { ok: false, response: policyStateBusy(c, now.state) };
       }
-      return { ok: true, wire, pending: true };
+      return { ok: true, wire, owned: policy, pending: true };
     }
     // Enqueued on `db`, NOT on `tx`: the host reads host_commands from its own
     // connection, so a command inserted inside this transaction stays invisible
@@ -1599,7 +1614,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     await tx.update(sandboxes)
       .set({ metadata: sqlExpr`(coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'egress') || ${stored}::jsonb` })
       .where(eq(sandboxes.id, id));
-    return { ok: true, wire, warning, pending: false };
+    return { ok: true, wire, owned: policy, warning, pending: false };
   }).catch((e: any) => {
     if (e instanceof PolicyLockBusyError) {
       return { ok: false as const, response: c.json({ error: e.message, code: 'policy_apply_busy' }, 409) };
@@ -2600,6 +2615,8 @@ const UNCARRIED_METADATA = new Set([
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
   'residentialProvider', 'residentialProviderMovedAt', 'residentialSession', 'residentialExitKey', 'residentialExitRaceUntil',
+  // A copy is not the runner VM it was made from (runners/apiRunner.ts RUNNER_META_KEY).
+  'runner', 'runner_size', 'runner_image',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -4615,7 +4632,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx };
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).
@@ -4890,7 +4907,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return c.json(refusal.body, refusal.status);
   })
 
-  .post('/', async (c) => {
+  // A `runner` body is the wrapper's (runners/apiRunner.ts): it becomes an ordinary create body, and the create below is unchanged.
+  .post('/', (c) => withRunnerCreate(c, async () => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // One [create-timing] line per cold create; see createPhaseClock.ts.
@@ -4917,7 +4935,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // apiKeyId ?? userId ?? 'org': keys are per-ACTOR, never org-wide. See the
     // sandboxIdempotencyKeys comment in db/schema.ts.
-    const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
+    const actorKey = idemActorKey(auth);
     // Reject an oversized body before parsing it, so a single 100 MiB JSON
     // payload can never be turned into a JS object for the GC to walk. The
     // global Bun cap is the outer safety net; this is the inner one.
@@ -5052,8 +5070,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // other memory image is ever paired with it (rootVolume.ts
         // exclusiveBootRefusal, the routes' exclusiveMountRefusal).
       }
+      // Only the mounts no grant covers are graded: a create whose every mount
+      // is a copy made for it (a runner's cache copies) needs no volumes scope.
       const graded = mountSpecs.filter((m) => !grants.includes(m.volume));
-      if (!mountScopeAllowed(auth, graded)) {
+      if (graded.length && !mountScopeAllowed(auth, graded)) {
         const required = `volumes:${graded.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
       }
@@ -5097,7 +5117,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // wait_timeout_ms change create semantics but live outside the body.
     const requestHash = idemKey
       ? sha256hex(canonicalJson({
-          b: raw,
+          b: c.get('runnerCreate')?.hashBody ?? raw,
           q: { s: c.req.query('wait_for_state') ?? null, t: c.req.query('wait_timeout_ms') ?? null },
         }))
       : '';
@@ -5204,6 +5224,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Corpse. Do NOT delete the key here (pre-tx is racy) — the in-tx path
         // under the advisory lock deletes it and proceeds to a genuine create.
       }
+    }
+    // A runner create the wrapper passed as a replay was not expanded or
+    // capped (runners/apiRunner.ts replayOnly): if its sandbox went between
+    // the two lookups, it never becomes a create here. The retry plans afresh.
+    if (c.get('runnerCreate')?.replayOnly) {
+      return c.json({ error: 'the sandbox this Idempotency-Key created is gone; retry to create a new one', code: 'idempotency_replay_gone' }, 409);
     }
     // Replay missed (or pointed at a corpse) → this is a genuine create, so the
     // operator kill-switch applies after all.
@@ -5841,7 +5867,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: 'pool_fallback is only meaningful with a pool', code: 'bad_request' }, 400);
     }
     const reqPoolFallback = reqPool ? (body.pool_fallback ?? 'any') : null;
-    if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool)) {
+    // A runner create's pool is runners.host_pool, which every org's runner VMs may use (runners/apiRunner.ts).
+    if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool) && c.get('runnerCreate')?.pool !== reqPool) {
       return c.json({
         error: `host pool '${reqPool}' is not enabled for this organization`,
         code: 'pool_not_enabled',
@@ -7917,7 +7944,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // without letting an unused read's failure replace the original answer.
       await Promise.allSettled([createOpening?.drainSecrets?.(), tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
-  })
+  }))
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
   //
@@ -8533,6 +8560,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if ('expiresAt' in lifetime) fireForget('audit', audit(auth, 'sandbox.ttl.update', id, c, { ttl_seconds: ttlSeconds, expires_at: lifetime.expiresAt.toISOString() }));
     return c.json({ ...withPublicRegion({ ...sbx, ...patch, ...lifetime } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
   })
+
+  // POST /v1/sandboxes/:id/runner/finish — end a runner VM made with `runner`:
+  // keep (success) or discard its caches' copies, then delete it (runners/apiRunner.ts).
+  .post('/:id/runner/finish', (c) => runnerFinish(c))
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
   .get('/:id/terminal', async (c) => {
@@ -13332,7 +13363,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A stored-only apply (stopped / archived / failed-start) answers the same
     // view with `applied_at: null, pending: true`: the next boot applies it.
     return c.json({
-      ok: true, ...toPublicView(res.wire, res.pending ? null : new Date().toISOString(), policy),
+      ok: true, ...toPublicView(res.wire, res.pending ? null : new Date().toISOString(), res.owned),
       pending: res.pending,
       ...(res.warning ? { warning: res.warning } : {}),
       ...(residentialExit ? { residential_exit: residentialExit } : {}),

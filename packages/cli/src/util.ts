@@ -146,6 +146,16 @@ export async function confirm(question: string, def = false): Promise<boolean> {
   return a === '' ? def : a === 'y' || a === 'yes';
 }
 
+/** A `--ttl` value in seconds: a bare number of seconds, or a number with an
+ *  s/m/h/d unit (`90s`, `30m`, `1h`, `1d`). The API takes 60..86400. */
+export function parseTtl(raw: unknown, flag = '--ttl'): number {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$/i.exec(String(raw ?? ''));
+  if (!m) throw new CliError(`${flag} must be seconds or a duration like 90s, 30m, 1h, 1d`);
+  const secs = Math.round(Number(m[1]) * ({ '': 1, s: 1, m: 60, h: 3600, d: 86_400 } as Record<string, number>)[m[2].toLowerCase()]);
+  if (secs < 60 || secs > 86_400) throw new CliError(`${flag} must be between 1m and 24h (60-86400 seconds)`);
+  return secs;
+}
+
 // non-error status line to stderr, silenced by --quiet
 export function note(ctx: Ctx, msg: string): void {
   if (!ctx.quiet) process.stderr.write(msg + '\n');

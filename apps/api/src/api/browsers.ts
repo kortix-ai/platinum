@@ -393,7 +393,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .delete('/:id', async (c) => {
     const id = c.req.param('id');
-    const res = await held(c, () => answer(c, () => deleteBrowser(c.get('auth'), id)));
+    // Instant release (browserInstantReleaseEnabled): an org that has it is answered `deleting`
+    // before its sandbox goes.
+    const res = await held(c, () => answer(c, () => deleteBrowser(c.get('auth'), id, undefined, { instant: true })));
     await audit(c, 'browser.delete', on(id, res.status < 400));
     return res;
   });
