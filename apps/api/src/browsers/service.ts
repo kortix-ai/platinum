@@ -65,6 +65,7 @@ import { describeTarget, hasTargeting, targetFields, targetZone, type Residentia
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
+import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
 import { solverConfigured } from './captchaSolver';
 import { inFlightOnce } from './inflight';
@@ -955,6 +956,8 @@ export async function createBrowser(
   // timeout gets the org's default.
   const lifetimeError = lifetimeInputError(input);
   if (lifetimeError) throw new BrowserError(400, 'bad_request', lifetimeError);
+  // A sealed profile's browser has restricted CDP; the route already made it so (api/browsers.ts).
+  if (input.sealed && input.cdp_access !== 'restricted') throw new BrowserError(400, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('create'));
   input = { ...input, idle_timeout_minutes: idleTimeoutFor(auth, input.idle_timeout_minutes) };
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
   const prior = async () => idemKey
@@ -1089,6 +1092,9 @@ export async function createBrowser(
   if (input.loadProfile) {
     try {
       const { sealed, prepare, pin } = await input.loadProfile();
+      // The route read the seal before the lease and made a sealed profile's create restricted
+      // (sealedSandbox.ts SEALED_NEEDS_RESTRICTED). Sealed since, this create's CDP is not: refused.
+      if (sealed && input.cdp_access !== 'restricted') throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('sealed-since'));
       // The route checked the extensions against the seal as it stood then: a profile sealed since (or only
       // now read) still keeps out one that could export its state.
       if (sealed && input.extensions?.length) {

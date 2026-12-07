@@ -30,6 +30,25 @@ import { db } from '../db/client';
 const BROWSER_CDP_PORT = 3000;
 export const PROFILE_SEALED_CODE = 'profile_sealed';
 
+/**
+ * A sealed profile's state goes only into a browser with restricted CDP: a full-CDP client reads every
+ * cookie (Storage.getCookies, Network.getAllCookies), so a sealed profile in a full-CDP browser would
+ * be exported by the first client that asked. A create from a sealed profile that leaves cdp_access out
+ * is restricted; one that asks for "full" is refused (400), as are load-profile and save-profile with
+ * a browser whose CDP is not restricted (409). browsers.cdp_access is fixed at create.
+ */
+export const SEALED_NEEDS_RESTRICTED = 'sealed_profile_requires_restricted_cdp';
+export const sealedNeedsRestrictedMessage = (what: 'create' | 'load' | 'save' | 'sealed-since'): string => ({
+  create: 'a browser created from a sealed profile (exportable: false) has restricted CDP: a full-CDP client can read every cookie of the profile. '
+    + 'Leave cdp_access out, or set it to "restricted"',
+  load: 'a sealed profile (exportable: false) loads only into a browser with restricted CDP: a full-CDP client of this browser could read every cookie '
+    + 'of the profile. Create a browser from the profile instead (its CDP is restricted)',
+  save: 'only a browser with restricted CDP saves into a sealed profile (exportable: false): a full-CDP client of this browser could read every cookie '
+    + 'the profile would hold. Create a browser with cdp_access "restricted" (or from the profile) and save that one',
+  'sealed-since': 'the profile was sealed (exportable: false) while this browser was being created without restricted CDP, so it was not made. '
+    + 'Create it again: a browser from a sealed profile has restricted CDP',
+})[what];
+
 interface SealedRoute {
   /** Matched against the path after the router's mount prefix, `/:id/...`. */
   test: RegExp;

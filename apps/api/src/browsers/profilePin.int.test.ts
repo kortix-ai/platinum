@@ -248,7 +248,8 @@ dbTest('what a save pins: no fingerprint pins linux, an upload pins nothing, a b
 
   // A sealed profile is pinned like any other, and shows it; its state still never leaves.
   const sealed = await newProfile(org, 'sealed', { exportable: false });
-  const signIn = await create(org);
+  // Restricted: only such a browser saves into a sealed profile.
+  const signIn = await create(org, { cdp_access: 'restricted' });
   expect((await save(org, signIn.id, sealed)).body).toMatchObject({ exportable: false, fingerprint: { platform: 'windows' } });
   expect(await pinOf(sealed)).toEqual({ seed: signIn.id, platform: 'windows' });
   expect((await call(org, 'GET', `/v1/browsers/profiles/${sealed}/state`)).status).toBe(403);

@@ -18,7 +18,11 @@
 //     never cleared): one created from it, given it by load-profile, saved into
 //     a sealed profile, or whose profile is sealed later. It saves only into
 //     sealed profiles, and its sandbox refuses every route that reads its disk
-//     (sealedSandbox.ts), so that state is never copied out and downloaded;
+//     (sealedSandbox.ts), so that state is never copied out and downloaded.
+//     Only a browser with restricted CDP takes a sealed profile's state (a
+//     full-CDP client reads every cookie): a create from one is restricted, and
+//     load-profile and a save into one need a restricted browser the sandbox API
+//     never reached (markSealedHolder);
 //   - full profiles (`format: "full"`): the whole Chromium user-data-dir instead
 //     of a storageState, kept as sealed tar.zst versions in object storage
 //     (profileArchive.ts, profileArchiveStore.ts), captured and loaded by
@@ -67,7 +71,7 @@ import { archiveCaptureCmd, archiveLoadCmd, archiveWipeCmd, releaseHoldCmd } fro
 import { CDP_PROBE_EXEC_SLACK_MS, cdpProbeCmd, cdpProbeOk } from './image';
 import { BrowserError, browserMachine, getBrowser } from './service';
 import { CDP_READY_TIMEOUT_MS, PROFILE_DIR } from './image';
-import { browserSandboxSealed, noteSealedSandbox } from './sealedSandbox';
+import { SEALED_NEEDS_RESTRICTED, browserSandboxSealed, noteSealedSandbox, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { captureCmd, loadCmd } from './profileGuest';
 import { sealedExtensionRefusal } from './extensions';
 import { type ProfileUsage, profileUsage } from './usage';
@@ -264,31 +268,31 @@ export async function refuseUnsafeExtensions(row: Row, browserId: string): Promi
   if (why) throw new BrowserError(409, 'extension_not_allowed', why);
 }
 
-/** Mark a browser as holding a sealed profile's state, for good. Only for a browser known to be the
- *  caller's (or the service's own). */
-async function markSealed(browserId: string): Promise<void> {
-  const rows = await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` })
-    .where(eq(browsers.id, browserId)).returning({ sandboxId: browsers.sandboxId });
-  for (const r of rows) noteSealedSandbox(r.sandboxId);
-}
-
 /**
- * Mark a browser that a sealed profile is about to load into, only if the sandbox API never reached its
- * guest (sandbox_touched_at, sealedSandbox.ts): a process or an exposure made before the mark would
- * outlive it and read the profile through Chromium. Only a browser created since touches are recorded
- * (pristine_at) can be vouched for. One statement, against the gate's own (which touches only an
- * unsealed browser), so a touch and this mark never both win.
+ * Mark a browser as holding a sealed profile's state, for good: before anything of the profile reaches it
+ * (load-profile), or anything of it reaches the profile (a save into a sealed profile). Only a browser that
+ * can be vouched for is marked, and so takes part:
+ *   - its CDP is restricted (sealedSandbox.ts SEALED_NEEDS_RESTRICTED): a full-CDP client reads every cookie;
+ *   - the sandbox API never reached its guest (sandbox_touched_at, sealedSandbox.ts): a process, a snapshot
+ *     or an exposure made before the mark would outlive it, and read the profile through Chromium, or hold
+ *     a copy of what was saved. Only a browser created since touches are recorded (pristine_at) can be
+ *     vouched for.
+ * One statement, against the gate's own (which touches only an unsealed browser), so a touch and this mark
+ * never both win. A browser marked at its create from a sealed profile meets both by construction.
  */
-async function markSealedForLoad(browserId: string): Promise<void> {
+async function markSealedHolder(browserId: string, how: 'load' | 'save'): Promise<void> {
   const rows = await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` })
-    .where(and(eq(browsers.id, browserId), isNotNull(browsers.pristineAt), isNull(browsers.sandboxTouchedAt)))
+    .where(and(eq(browsers.id, browserId), eq(browsers.cdpAccess, 'restricted'), isNotNull(browsers.pristineAt), isNull(browsers.sandboxTouchedAt)))
     .returning({ sandboxId: browsers.sandboxId });
   if (!rows.length) {
-    const [b] = await db.select({ pristineAt: browsers.pristineAt }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
+    const [b] = await db.select({ cdpAccess: browsers.cdpAccess, pristineAt: browsers.pristineAt }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
+    if (b && b.cdpAccess !== 'restricted') throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage(how));
+    const rule = how === 'load' ? 'a sealed profile loads only into a browser the sandbox API never reached'
+      : 'only a browser the sandbox API never reached saves into a sealed profile';
     throw new BrowserError(409, PROFILE_SEALED, b && !b.pristineAt
-      ? 'this browser predates the check that a sealed profile loads only into a browser the sandbox API never reached, so it cannot be vouched for: create a new browser for sealed profiles'
-      : 'this browser\'s sandbox was used through the sandbox API (exec, files, a terminal, an exposure), and what that left could read the profile: '
-        + 'a sealed profile loads only into a browser the sandbox API never reached. Create a browser from it instead');
+      ? `this browser predates the check that ${rule}, so it cannot be vouched for: create a new browser for sealed profiles`
+      : 'this browser\'s sandbox was used through the sandbox API (exec, files, a terminal, a snapshot, an exposure), and what that left could read the profile: '
+        + `${rule}. ${how === 'load' ? 'Create a browser from it instead' : 'Create a browser from the profile (or with cdp_access "restricted") and save that one'}`);
   }
   for (const r of rows) noteSealedSandbox(r.sandboxId);
 }
@@ -542,8 +546,9 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
 /** The running browser's cookies and localStorage into a state profile (or an empty full one),
  *  only if they meet `guard` (a guarded save-profile; a persist save has none). */
 async function captureState(row: Row, browserId: string, sid: string, machine: Machine | null, guard: SaveGuard = {}): Promise<ProfileView> {
-  // Into a sealed profile: the browser holds that profile's state from now on.
-  if (!row.exportable) await markSealed(browserId);
+  // Into a sealed profile: the browser holds that profile's state from now on (refused for a browser
+  // that cannot hold it, before anything is read).
+  if (!row.exportable) await markSealedHolder(browserId, 'save');
   let answer: ReturnType<typeof guestAnswer>;
   try {
     answer = guestAnswer(await execInvm(sid, captureCmd(PROFILE_DIR), GUEST_STEP_TIMEOUT_MS));
@@ -664,7 +669,7 @@ export async function loadProfile(auth: AuthCtx, browserId: string, profileId: s
   const full = row.format === 'full' ? fullLoader(row) : undefined;
   await refuseUnsafeExtensions(row, b.id);
   // Marked before anything of the profile reaches the browser, and kept if the load then fails.
-  if (!row.exportable) await markSealedForLoad(b.id);
+  if (!row.exportable) await markSealedHolder(b.id, 'load');
   if (full) await full(b.sandbox_id);
   else {
     await wipe(b.sandbox_id);
@@ -911,8 +916,9 @@ async function saveFullProfile(auth: AuthCtx, row: Row, browserId: string, opts:
 
 /** `stopping`: the browser stops right after (persist.ts), so Chromium is let go but not waited for. */
 async function captureInto(row: Row, browserId: string, sid: string, opts: SaveOptions & { savedBy: string | null; stopping?: boolean }, machine: Machine | null): Promise<ProfileView & { chromium_restarted: boolean }> {
-  // Into a sealed profile: the browser holds that profile's state from now on.
-  if (!row.exportable) await markSealed(browserId);
+  // Into a sealed profile: the browser holds that profile's state from now on (refused for a browser
+  // that cannot hold it, before Chromium is stopped).
+  if (!row.exportable) await markSealedHolder(browserId, 'save');
   const limits = archiveLimits();
   const out = `${STAGE_DIR}/save-${ulid()}.tar.zst`;
   let answer: ReturnType<typeof guestAnswer>;

@@ -570,7 +570,8 @@ export const COMPONENTS: Record<string, JSON> = {
       exportable: {
         type: 'boolean',
         description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
-          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. Its state goes only into a browser '
+          + 'with cdp_access "restricted": a create from it is restricted when cdp_access is left out (400 sealed_profile_requires_restricted_cdp for "full").',
       },
       metadata: OwnerMetadata(' `{}` when none was given.'),
       external_id: {
@@ -2256,6 +2257,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
           + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
           + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
+          + 'With a sealed profile (exportable: false) it is "restricted" when left out, and "full" is refused with 400 sealed_profile_requires_restricted_cdp. '
           + '500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
       },
       console_events: {
@@ -2433,7 +2435,8 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/browsers/{id}/save-profile': {
     type: 'object',
     properties: {
-      profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced.' },
+      profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced. '
+        + 'Into a sealed profile only from a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed).' },
       format: { type: 'string', enum: ['state', 'full'], description: 'The profile\'s own format when left out. full closes and restarts the browser\'s Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.' },
       service_worker_cache: { type: 'boolean', default: false, description: 'Full only: keep the Cache API storage of service workers, which is left out by default.' },
       require_origins: {
@@ -2454,6 +2457,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     description: 'Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile\'s directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). '
       + 'Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. '
+      + 'A sealed profile loads only into a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed). '
       + '409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.',
     properties: { profile_id: { type: 'string', description: 'The profile to load (bpf_…).' } },
     required: ['profile_id'],
