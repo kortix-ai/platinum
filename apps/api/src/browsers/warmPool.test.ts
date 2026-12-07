@@ -2,9 +2,9 @@
 // what the keeper retires and fills. The claim itself is warmPool.int.test.ts (a real Postgres).
 import { describe, expect, test } from 'bun:test';
 import {
-  bucketName, bucketOfKey, excessRows, fillLimits, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
+  bucketName, bucketOfKey, bucketSize, excessRows, fillLimits, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
 } from './warmPool';
-import { __setConfigValueForTest } from '../config';
+import { __setConfigValueForTest, browserWarmPoolBucketSize, browserWarmPoolEnabled, browserWarmPoolOrgs, validateOrgOverrides, warmPoolSizesError } from '../config';
 
 const ALL: PoolBucket[] = parseBuckets('headless,headless:US,headful,headful:US');
 
@@ -209,6 +209,40 @@ describe('the keeper', () => {
     expect(excessRows(cur, rows, (o) => sizes[o])).toEqual([]);
   });
 
+  // An org sizes single buckets (browserWarmPoolSizes): a bucket's size is its own, not its org's.
+  test('fills and gives back each bucket to its own size', () => {
+    const cur = current({ org_a: { headless: 'headless/aaaa', 'headless:US': 'headless:US/dddd' } });
+    const at = (s: number) => new Date(1_000_000 + s * 1000);
+    const rows = [
+      row({ id: 'brw_h1', readyAt: at(1) }),
+      row({ id: 'brw_u1', key: 'headless:US/dddd', readyAt: at(1) }), row({ id: 'brw_u2', key: 'headless:US/dddd', readyAt: at(2) }),
+      row({ id: 'brw_u3', key: 'headless:US/dddd', readyAt: at(3) }),
+    ];
+    const size = (_o: string, b: string) => (b === 'headless' ? 50 : 2);
+    expect(fillsNeeded(cur, rows, size, new Map())).toEqual([{ orgId: 'org_a', key: 'headless/aaaa', bucket: 'headless', n: 49 }]);
+    expect(excessRows(cur, rows, size).map((r) => r.id)).toEqual(['brw_u1']);
+  });
+
+  // browsers.warm_pool_idle_minutes / _idle_floor: a bucket nobody claims from holds the floor, not its size.
+  test('a bucket keeps its size while claimed from within the idle time, else the floor; 0 never shrinks', () => {
+    const min = 60_000, now = 10_000 * min;
+    expect(bucketSize(32, now - 5 * min, now, 30 * min, 1)).toBe(32);
+    expect(bucketSize(32, now - 30 * min, now, 30 * min, 1)).toBe(32);
+    expect(bucketSize(32, now - 31 * min, now, 30 * min, 1)).toBe(1);
+    // Never claimed from (a new grant, a new bucket): the floor until its first claim.
+    expect(bucketSize(32, undefined, now, 30 * min, 2)).toBe(2);
+    // Never above the bucket's own size.
+    expect(bucketSize(1, undefined, now, 30 * min, 2)).toBe(1);
+    expect(bucketSize(32, undefined, now, 30 * min, 0)).toBe(0);
+    // Idle time 0: off.
+    expect(bucketSize(32, undefined, now, 0, 1)).toBe(32);
+  });
+
+  test('an idle bucket keeps at least 1: the browser whose claim wakes it', () => {
+    expect(() => __setConfigValueForTest('browsers.warm_pool_idle_floor', 0)).toThrow();
+    __setConfigValueForTest('browsers.warm_pool_idle_floor', undefined);
+  });
+
   test('fills at once: 2 per org and 6 in all unless browsers.warm_pool_fills says more', () => {
     __setConfigValueForTest('browsers.warm_pool_fills', undefined);
     try {
@@ -221,5 +255,59 @@ describe('the keeper', () => {
       // The registry refuses what the admin route refuses: 0, fractions, past 8.
       for (const bad of [0, 2.5, 9]) expect(() => __setConfigValueForTest('browsers.warm_pool_fills', bad)).toThrow();
     } finally { __setConfigValueForTest('browsers.warm_pool_fills', undefined); }
+  });
+});
+
+// limits.org_overrides[org].browserWarmPoolSizes: one org's size of single buckets (config.ts).
+describe('an org\'s own bucket sizes', () => {
+  const ORG = 'org_bucketsizes';
+  const set = (entry: Record<string, unknown> | undefined, size: number | undefined = 2) => {
+    __setConfigValueForTest('browsers.warm_pool_size', size);
+    __setConfigValueForTest('limits.org_overrides', entry ? { [ORG]: entry } : undefined);
+  };
+  test('a named bucket takes its own size, held; any other the org\'s size, else the platform\'s', () => {
+    try {
+      set({ browserWarmPool: true, browserWarmPoolSize: 8, browserWarmPoolSizes: { headless: 50, headful: 0, 'headless:US': 4 } });
+      expect(browserWarmPoolBucketSize(ORG, 'headless')).toEqual({ size: 50, own: true });
+      expect(browserWarmPoolBucketSize(ORG, 'headful')).toEqual({ size: 0, own: true });
+      expect(browserWarmPoolBucketSize(ORG, 'headless:US')).toEqual({ size: 4, own: true });
+      expect(browserWarmPoolBucketSize(ORG, 'headful:US')).toEqual({ size: 8, own: false });
+      set({ browserWarmPool: true, browserWarmPoolSizes: { headless: 50 } });
+      expect(browserWarmPoolBucketSize(ORG, 'headful')).toEqual({ size: 2, own: false });
+      // A stored size above the maximum reads as the maximum (the admin PATCH refuses it).
+      set({ browserWarmPool: true, browserWarmPoolSizes: { headless: 500 } });
+      expect(browserWarmPoolBucketSize(ORG, 'headless').size).toBe(64);
+      // browsers.warm_pool_size 0 stays every pool's switch.
+      set({ browserWarmPool: true, browserWarmPoolSizes: { headless: 50 } }, 0);
+      expect(browserWarmPoolBucketSize(ORG, 'headless').size).toBe(0);
+      expect(browserWarmPoolOrgs()).not.toContain(ORG);
+    } finally { set(undefined, undefined); }
+  });
+  test('an org whose only size is one bucket\'s is granted a pool; one with every size 0 is not', () => {
+    try {
+      set({ browserWarmPool: true, browserWarmPoolSize: 0, browserWarmPoolSizes: { headless: 50 } });
+      expect(browserWarmPoolOrgs()).toContain(ORG);
+      expect(browserWarmPoolEnabled(ORG)).toBe(true);
+      set({ browserWarmPool: true, browserWarmPoolSize: 0, browserWarmPoolSizes: { headless: 0 } });
+      expect(browserWarmPoolOrgs()).not.toContain(ORG);
+      expect(browserWarmPoolEnabled(ORG)).toBe(false);
+      // Sizes without the grant are no pool.
+      set({ browserWarmPoolSizes: { headless: 50 } });
+      expect(browserWarmPoolEnabled(ORG)).toBe(false);
+    } finally { set(undefined, undefined); }
+  });
+  test('only bucket names to whole sizes are taken', () => {
+    expect(warmPoolSizesError({ headless: 50, 'headful:US': 0, 'headless:DE:restricted': 3 }, 64)).toBeNull();
+    expect(warmPoolSizesError({ headless: 65 }, 64)).toMatch(/integer from 0 to 64/);
+    expect(warmPoolSizesError({ headless: -1 }, 64)).toMatch(/integer from 0 to 64/);
+    expect(warmPoolSizesError({ headless: 1.5 }, 64)).toMatch(/integer/);
+    expect(warmPoolSizesError({ chrome: 2 }, 64)).toMatch(/not a bucket/);
+    expect(warmPoolSizesError([2], 64)).toMatch(/object/);
+    expect(warmPoolSizesError(50, 64)).toMatch(/object/);
+    // The stored map: a larger size is kept (read as the maximum), and a name this release does not know
+    // (a newer one's bucket) never refuses every org's overrides; a size that is no whole number does.
+    expect(validateOrgOverrides({ [ORG]: { browserWarmPoolSizes: { headless: 500 } } })).toBeNull();
+    expect(validateOrgOverrides({ [ORG]: { browserWarmPoolSizes: { 'headless:XX:newer': 2 } } })).toBeNull();
+    expect(validateOrgOverrides({ [ORG]: { browserWarmPoolSizes: { headless: -1 } } })).toMatch(/browserWarmPoolSizes/);
   });
 });

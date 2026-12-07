@@ -29,14 +29,22 @@ const dirs: string[] = [];
 afterAll(() => { for (const p of procs) p.kill(9); for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
 // ── the control plane, as the agent sees it ──
-const cp = { recovers: [] as any[], results: [] as any[], solves: [] as any[], switched: false, switches: 0, cutFirst: false };
-const reset = () => Object.assign(cp, { recovers: [], results: [], solves: [], switched: false, switches: 0, cutFirst: false });
+const cp = { recovers: [] as any[], results: [] as any[], solves: [] as any[], switched: false, switches: 0, cutFirst: false, rung: 0, noExitOn: 0 };
+const reset = () => Object.assign(cp, { recovers: [], results: [], solves: [], switched: false, switches: 0, cutFirst: false, rung: 0, noExitOn: 0 });
 const plane = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   async fetch(req) {
     const u = new URL(req.url);
     if (u.pathname === '/v1/browser-captcha/recover') {
-      cp.recovers.push(await req.json());
+      const body = await req.json() as { attempt?: number };
+      cp.recovers.push(body);
+      // The exit ladder (an ask that names its rung): as blockRecovery.ts, a new rung is a new switch, its repeat
+      // the one that was made; `noExitOn`: that rung's race finds no exit.
+      if (body.attempt) {
+        if (body.attempt === cp.noExitOn) return Response.json({ action: 'none', code: 'no_matching_exit', error: 'no exit kept the identity' });
+        if (body.attempt > cp.rung) { cp.rung = body.attempt; cp.switches++; cp.switched = true; }
+        return Response.json({ action: 'reload', route: 'residential', exit_ip: `203.0.113.${cp.switches + 10}`, remembered: false });
+      }
       // As blockRecovery.ts: one switch per host; a repeat answers the switch that was made.
       if (!cp.switched) { cp.switched = true; cp.switches++; }
       // The switch's push ends the connection its answer is on (the egress proxy re-registers): cut.
@@ -70,6 +78,20 @@ const server = Bun.serve({
     }
     // An edge that refuses every exit.
     if (u.pathname === '/stuck') return html('Error Page | Site', '<p>Something went wrong on our end</p>', 403, { server: 'AkamaiGHost' });
+    // eBay's edge as most IPRoyal exits met it on Dev (2026-12-07): the first two exits refused, the third served.
+    if (u.pathname === '/ladder') {
+      return cp.switches >= 2 ? content() : html('Error Page | Site', '<p>SORRY</p><p>Something went wrong on our end</p>', 403, { server: 'AkamaiGHost' });
+    }
+    // walmart.com's PerimeterX block on the first request: 307 to /blocked?url=<the path in base64>, answered 200
+    // with its press-and-hold element and its own script; served once the exit switched.
+    if (u.pathname === '/search') {
+      return cp.switched ? content() : new Response(null, { status: 307, headers: { location: `/blocked?url=${Buffer.from(u.pathname + u.search).toString('base64')}&uuid=giga` } });
+    }
+    if (u.pathname === '/blocked') {
+      return html('Robot or human?', `<h1>Robot or human?</h1><p>Activate and hold the button to confirm that you're human.</p><div id="px-captcha"></div>
+        <script src="/px/PXlocal1234/init.js"></script>`);
+    }
+    if (u.pathname.startsWith('/px/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
     // DataDome's ban (t=bv) through a refused exit.
     if (u.pathname === '/datadome') {
       return cp.switched ? content() : html('site', `<p id="cmsg">Please enable JS and disable any ad blocker</p><script>var dd={'rt':'c','cid':'AHrl','hsh':'3BD2','t':'bv','s':46977,'host':'geo.captcha-delivery.com'}</script>`,
@@ -107,8 +129,9 @@ async function cdp(url: string) {
   return { send, close: () => w.close() };
 }
 
-/** Chromium with the guest's switches and the agent with recovery, as the supervisor runs them. */
-async function launch() {
+/** Chromium with the guest's switches and the agent with recovery, as the supervisor runs them; `extra` joins the
+ *  agent's config (the exit ladder's recover_switches and recover_budget_ms, as captcha.ts writes them). */
+async function launch(extra: Record<string, unknown> = {}) {
   const profile = mkdtempSync(join(tmpdir(), 'pt-recover-test-')); dirs.push(profile);
   const flags = ownDevtoolsPort(CHROMIUM_FLAGS.map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f)).map((f) => `'${f}'`).join(' ');
   const browser = Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags}`], { stdout: 'ignore', stderr: 'ignore' });
@@ -116,7 +139,7 @@ async function launch() {
   // This test's own Chromium (testChromium.ts), then its agent on that port.
   const { port, ws } = await devtoolsOf(profile);
   const cfg = join(profile, 'captcha.json');
-  writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', recover: true, port, wait: { recaptcha_v2: 500 } }));
+  writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', recover: true, port, wait: { recaptcha_v2: 500 }, ...extra }));
   const agentProc = Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'ignore', stderr: 'inherit' });
   procs.push(agentProc);
   const c = await cdp(ws);
@@ -213,6 +236,61 @@ suite('first-page block recovery in a real Chromium, with zero client calls', ()
     // Retry-After: 0 is waited out at RETRY_MIN_MS (3 s) before the page again.
     expect(Date.now() - t0).toBeGreaterThan(3000);
     expect(cp.solves).toHaveLength(1);
+    expect(cp.recovers).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('the exit ladder: a site that refuses two exits gets a third, each rung asked after the one before was reported refused', async () => {
+    reset();
+    const c = await launch({ recover_switches: 3, recover_budget_ms: 8000 });
+    const r = await visit(c, at('/ladder'), OK, 40_000);
+    expect(r.value).toBe('the results');
+    expect(cp.switches).toBe(2);
+    expect(cp.recovers.map((b) => [b.signal, b.whole, b.attempt])).toEqual([['akamai_edge', true, 1], ['akamai_edge', true, 2]]);
+    // Each rung names what is left of the budget; the second less than the first.
+    expect(cp.recovers[0].budget_ms).toBe(8000);
+    expect(cp.recovers[1].budget_ms).toBeLessThan(8000);
+    // The refusal after the first switch was reported before the second rung was asked; the pass after the second.
+    await Bun.sleep(3000);
+    expect(cp.results).toEqual([{ url: at('/ladder'), ok: false }, { url: at('/ladder'), ok: true }]);
+    c.close();
+  }, 120_000);
+
+  test('the exit ladder: a rung whose race found no exit is followed by the next at once', async () => {
+    reset(); cp.noExitOn = 1;
+    const c = await launch({ recover_switches: 3, recover_budget_ms: 8000 });
+    // The first ask finds no exit, the second switches (1 switch): still refused; the third switches again (2): served.
+    const r = await visit(c, at('/ladder'), OK, 40_000);
+    expect(r.value).toBe('the results');
+    expect(cp.recovers.map((b) => b.attempt)).toEqual([1, 2, 3]);
+    c.close();
+  }, 120_000);
+
+  test('the exit ladder stops at its switches: a site that refuses every exit is left after three', async () => {
+    reset();
+    const c = await launch({ recover_switches: 3, recover_budget_ms: 8000 });
+    const r = await visit(c, at('/stuck'), OK, 30_000);
+    expect(r.value).toBeNull();
+    expect(cp.recovers.map((b) => b.attempt)).toEqual([1, 2, 3]);
+    await Bun.sleep(2500);
+    expect(cp.results.every((x) => x.ok === false)).toBe(true);
+    c.close();
+  }, 120_000);
+
+  test('the exit ladder: PerimeterX\'s block on the first request (307 to /blocked) is a switch, and the page it stood in for is loaded again', async () => {
+    reset();
+    const c = await launch({ recover_switches: 3, recover_budget_ms: 8000 });
+    const r = await visit(c, at('/search?q=instant+pot'), OK, 30_000);
+    expect(r.value).toBe('the results');
+    expect(cp.recovers).toHaveLength(1);
+    expect(cp.recovers[0]).toMatchObject({ signal: 'perimeterx_block', status: 200, whole: true, attempt: 1 });
+    c.close();
+  }, 120_000);
+
+  test('without the ladder a PerimeterX block asks nothing (one switch a site stays the rule)', async () => {
+    reset();
+    const c = await launch();
+    await visit(c, at('/search?q=x'), OK, 8_000);
     expect(cp.recovers).toHaveLength(0);
     c.close();
   }, 90_000);

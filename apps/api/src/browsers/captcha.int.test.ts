@@ -303,6 +303,38 @@ describe('a pass by the browser\'s own slide is free (DataDome\'s slider)', () =
   });
 });
 
+describe('the platform rung\'s reports (platformAuto.ts)', () => {
+  dbTest('a pass is remembered for the org and host, read back for its next browsers; a refusal of it forgets it; another org sees nothing', async () => {
+    const { rememberedHosts } = await import('./platformAuto');
+    const fx = await fixture({ captcha: { solve: 'auto', platform_auto: true } });
+    const other = await fixture({ captcha: { solve: 'auto', platform_auto: true } });
+    expect(await rememberedHosts(fx.orgId)).toEqual({});
+    let r = await api(fx)('POST', '/platform', { url: 'https://www.yelp.com/search?q=1', platform: 'linux', ok: true, signal: 'datadome_device_ban' });
+    expect(r.status).toBe(200);
+    r = await api(fx)('POST', '/platform', { url: 'https://www.edinarealty.com/', platform: 'windows', ok: true, signal: 'cloudflare_ua_block' });
+    expect(r.status).toBe(200);
+    expect(await rememberedHosts(fx.orgId)).toEqual({ 'www.yelp.com': 'linux', 'www.edinarealty.com': 'windows' });
+    expect(await rememberedHosts(other.orgId)).toEqual({});
+    // A refusal of the remembered platform forgets it; a refusal of another leaves it.
+    await api(fx)('POST', '/platform', { url: 'https://www.yelp.com/', platform: 'windows', ok: false });
+    expect((await rememberedHosts(fx.orgId))['www.yelp.com']).toBe('linux');
+    await api(fx)('POST', '/platform', { url: 'https://www.yelp.com/', platform: 'linux', ok: false, signal: 'remembered' });
+    expect(await rememberedHosts(fx.orgId)).toEqual({ 'www.edinarealty.com': 'windows' });
+    // The row names no org and lives under the exit records' prefix (pruned with them).
+    const keys = (await pg`SELECT key FROM region_state WHERE key LIKE 'residential.exit.platform.%' AND value->>'orgId' = ${fx.orgId}`).map((x: any) => x.key);
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).not.toContain(fx.orgId);
+  });
+  dbTest('a browser created without the rung is refused (409); a body out of shape is 400', async () => {
+    const fx = await fixture({ captcha: { solve: 'auto' } });
+    const r = await api(fx)('POST', '/platform', { url: 'https://www.yelp.com/', platform: 'linux', ok: true });
+    expect([r.status, ((await r.json()) as any).code]).toEqual([409, 'platform_auto_off']);
+    const on = await fixture({ captcha: { solve: 'auto', platform_auto: true } });
+    expect((await api(on)('POST', '/platform', { url: 'https://www.yelp.com/', platform: 'beos', ok: true })).status).toBe(400);
+    expect((await api(on)('POST', '/platform', { url: 'javascript:1', platform: 'linux', ok: true })).status).toBe(400);
+  });
+});
+
 describe('who is debited', () => {
   dbTest('a Kortix-internal org: the event at list price, no debit', async () => {
     const fx = await fixture({ internal: true });
