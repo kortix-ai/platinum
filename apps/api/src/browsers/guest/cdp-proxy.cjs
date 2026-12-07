@@ -388,8 +388,15 @@ const FIT_DIR = path.join(path.dirname(FP_FILE), 'fit');
 const FIT_MARK = 'pt-window-fit/v1';
 /** A request file older than this (one its command left behind) is not acted on. */
 const FIT_STALE_MS = 30000;
-/** This proxy puts a handoff's windows back by itself this long before the end its fit named. */
+/** This proxy puts a handoff's windows back by itself this long before its end (the end its first fit named,
+ *  counted from that request file's mtime: the moment the control plane asked, not when this proxy got to it). */
 const FIT_EARLY_MS = 2000;
+/** How often windows that could not go back (Chromium refused, no session yet) are tried again. */
+const FIT_RETRY_MS = 1000;
+/** Where the handoffs' saved windows are kept (image.ts makes it, this proxy's user's): a proxy started again (its
+ *  watch, a stall, RESTART_CDP_PROXY_CMD) reads them back, re-arms their timers and still puts them back. The
+ *  supervisor empties RUN_DIR only when it starts Chromium again too, whose windows then open at their own size. */
+const FIT_STATE = path.join(process.env.PT_FIT_STATE_DIR || `${RUN_DIR}/fit-state`, 'state.json');
 /** How long a fit waits for the page to read its new size after the resize. */
 const FIT_SETTLE_MS = 1500;
 /** How long a size read in the page may take (a page whose script never yields does not answer). */
@@ -397,7 +404,8 @@ const FIT_READ_MS = 1000;
 /** The world the proxy reads a page's size in: its own, so no page script stands in for innerWidth. */
 const FIT_WORLD = '__pt_fit__';
 /** By handoff: its windows' bounds before its first fit of each (windowId -> bounds), whether it ended
- *  (restored: no fit after), and the timer that restores it before its end. */
+ *  (restored: no fit after), its end (epoch ms), the timer that restores it before that end, and the timer that
+ *  tries again windows that did not go back. Kept in FIT_STATE as it changes. */
 const fits = new Map();
 /** Requests already read (by nonce): a later signal finds their files until their commands remove them. */
 const fitNonces = new Set();
@@ -410,65 +418,149 @@ function fitRequests() {
   let any = false;
   for (const n of names) {
     if (!/^[0-9a-f]{8,64}$/.test(n) || fitNonces.has(n)) continue;
-    let r = null;
+    let r = null, at = 0;
     try {
       const file = path.join(FIT_DIR, n);
-      if (Date.now() - fs.statSync(file).mtimeMs > FIT_STALE_MS) continue;
+      at = fs.statSync(file).mtimeMs;
+      if (Date.now() - at > FIT_STALE_MS) continue;
       r = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch { continue; }
     fitNonces.add(n);
     if (fitNonces.size > 256) fitNonces.delete(fitNonces.values().next().value);
     any = true;
-    fitting = fitting.then(() => fitOne(n, r)).catch((e) => log(`fit ${n} refused: ${e.message}`));
+    fitting = fitting.then(() => fitOne(n, r, at)).catch((e) => log(`fit ${n} refused: ${e.message}`));
   }
   return any;
 }
 
-/** One request: `fit` {handoff, ms (to the handoff's end), target, width, height, min ([w, h] of the
- *  smallest window), max ([w, h] of the largest viewport)} or `restore` {handoff}. Refusals throw. */
-async function fitOne(n, r) {
+/** One request: `fit` {handoff, ms (to the handoff's end when the control plane asked, `at`: the request file's
+ *  mtime), target, width, height, min ([w, h] of the smallest window), max ([w, h] of the largest viewport)} or
+ *  `restore` {handoff}. Refusals throw, a restore that left a window where it was included. */
+async function fitOne(n, r, at = Date.now()) {
   if (!r || typeof r.handoff !== 'string' || !/^[\w-]{1,80}$/.test(r.handoff)) throw new Error('not a request');
   if (!injector.ok) await Promise.race([injector.ready, sleep(REFIT_WAIT_MS)]);
   if (r.op === 'restore') {
-    const k = await restoreFit(r.handoff);
+    const k = await restoreFit(r.handoff, true);
     log(`fit ${n}: restored ${k} window(s) of ${r.handoff} (${FIT_MARK})`);
     return;
   }
   if (r.op !== 'fit') throw new Error(`no such request: ${String(r.op).slice(0, 20)}`);
   if (!injector.fit) throw new Error('no session on the browser');
-  const x = await injector.fit(r);
+  const x = await injector.fit({ ...r, deadline: at + (Number(r.ms) || 0) });
   log(`fit ${n}: viewport ${x.viewport[0]}x${x.viewport[1]} window ${x.window.width}x${x.window.height} (asked ${r.width}x${r.height})`);
 }
 
-/** A handoff's state, made on its first request: a restore of a handoff never fitted leaves one too, ended. */
-function fitState(id, ms) {
+/** FIT_STATE as it is now: what a proxy started again needs (the ended handoffs are kept to refuse a late fit). */
+function saveFits() {
+  const out = {};
+  for (const [id, st] of fits) out[id] = { closed: st.closed, deadline: st.deadline, windows: [...st.windows] };
+  try {
+    fs.writeFileSync(FIT_STATE + '.new', JSON.stringify(out), { mode: 0o600 });
+    fs.renameSync(FIT_STATE + '.new', FIT_STATE);
+  } catch (e) { log(`fit: state not saved: ${e.message}`); }
+}
+
+/** A handoff's restore before its end, on the requests' queue: a fit running then ends before its window goes back. */
+function arm(id, st) {
+  clearTimeout(st.timer); st.timer = null;
+  if (st.closed || st.deadline === null) return;
+  st.timer = setTimeout(() => {
+    fitting = fitting.then(() => restoreFit(id)).then((k) => log(`fit: restored ${k} window(s) of ${id} before its end`), (e) => log(`fit: ${id} not restored before its end: ${e.message}`));
+  }, Math.min(Math.max(0, st.deadline - FIT_EARLY_MS - Date.now()), 2 ** 31 - 1));
+}
+
+/** Windows that did not go back are tried again every FIT_RETRY_MS, for as long as they are left. */
+function retryLater(id, st) {
+  if (st.retry) return;
+  st.retry = setTimeout(() => {
+    st.retry = null;
+    fitting = fitting.then(() => restoreFit(id)).then((k) => log(`fit: restored ${k} window(s) of ${id} on a retry`), () => { /* retried again */ });
+  }, FIT_RETRY_MS);
+}
+
+/** A handoff's state, made on its first request (`deadline`: its end, epoch ms; null: a restore of a handoff this
+ *  proxy never fitted, which leaves one ended). */
+function fitState(id, deadline) {
   let st = fits.get(id);
   if (st) return st;
-  st = { windows: new Map(), closed: ms === null, timer: null };
-  if (ms !== null) {
-    // On the requests' queue: a fit running then ends before its window goes back.
-    st.timer = setTimeout(() => {
-      fitting = fitting.then(() => restoreFit(id)).then((k) => log(`fit: restored ${k} window(s) of ${id} before its end`), (e) => log(`fit: ${id} not restored before its end: ${e.message}`));
-    }, Math.min(Math.max(0, ms - FIT_EARLY_MS), 2 ** 31 - 1));
-  }
+  st = { windows: new Map(), closed: deadline === null, deadline, timer: null, retry: null };
   fits.set(id, st);
+  arm(id, st);
   // Only one handoff at a time is a browser's: the ended ones are kept only to refuse a late fit.
-  for (const [k, s] of fits) { if (fits.size <= 32) break; if (s.closed && k !== id) fits.delete(k); }
+  for (const [k, s] of fits) { if (fits.size <= 32) break; if (s.closed && !s.windows.size && k !== id) fits.delete(k); }
   return st;
 }
 
-/** A handoff's windows back to their bounds before its first fit; it takes no fit from now on. How many. */
-async function restoreFit(id) {
-  const st = fitState(id, null);
-  if (st.closed && !st.windows.size) return 0;
-  st.closed = true;
-  clearTimeout(st.timer);
-  let n = 0;
-  // Always on the requests' queue (fitOne, the timer), so no fit is half done.
-  for (const [windowId, bounds] of st.windows) {
-    if (injector.send && await injector.send('Browser.setWindowBounds', { windowId, bounds })) n++;
+// A proxy started again: the handoffs it had, their timers, and the windows it still owes.
+try {
+  for (const [id, x] of Object.entries(JSON.parse(fs.readFileSync(FIT_STATE, 'utf8')))) {
+    if (!/^[\w-]{1,80}$/.test(id) || !x || !Array.isArray(x.windows)) continue;
+    const st = { windows: new Map(x.windows), closed: !!x.closed, deadline: Number.isFinite(x.deadline) ? x.deadline : null, timer: null, retry: null };
+    fits.set(id, st);
+    arm(id, st);
+    if (st.closed && st.windows.size) retryLater(id, st);
   }
-  st.windows.clear();
+  if (fits.size) log(`fit: ${fits.size} handoff(s) read back from ${FIT_STATE}`);
+} catch { /* none saved */ }
+
+/** The page windows Chromium has now, by windowId (null when it could not say: no session). */
+async function pageWindows() {
+  if (!injector.send) return null;
+  const t = await injector.send('Target.getTargets');
+  if (!t || !Array.isArray(t.targetInfos)) return null;
+  const out = new Map();
+  for (const x of t.targetInfos) {
+    if (x.type !== 'page') continue;
+    const w = await injector.send('Browser.getWindowForTarget', { targetId: x.targetId });
+    if (!w) return null;
+    out.set(w.windowId, w.bounds);
+  }
+  return out;
+}
+
+/**
+ * A handoff's windows back to their bounds before its first fit; it takes no fit from now on. How many went back.
+ * A window only leaves the list once it is back, or gone (its tab closed, Chromium started again): one Chromium
+ * refused, or with no session to send on, stays, is tried again every FIT_RETRY_MS, and makes this throw, so the
+ * control plane hears it did not go back. A restore the control plane asks for (`asked`) of a handoff this proxy
+ * has no record of (one whose record was lost) puts every page window still off the fingerprint's back to it, as
+ * a warm-pool claim's refit does.
+ */
+async function restoreFit(id, asked = false) {
+  const known = fits.has(id);
+  const st = fitState(id, null);
+  st.closed = true;
+  clearTimeout(st.timer); st.timer = null;
+  let n = 0;
+  // The window a page window starts with: the fingerprint's (refit keeps fp current), else Chromium's --window-size.
+  const own = fp && fp.window && fp.workArea ? { left: 0, top: fp.workArea.top, width: fp.window.width, height: fp.window.height }
+    : BUILDER_WINDOW.length === 2 && BUILDER_WINDOW.every((x) => x > 0) ? { left: 0, top: 0, width: BUILDER_WINDOW[0], height: BUILDER_WINDOW[1] } : null;
+  if (!known && asked && own) {
+    const want = own;
+    const wins = await pageWindows();
+    if (!wins) { saveFits(); throw new Error(`no session to put ${id}'s windows back on`); }
+    for (const [windowId, b] of wins) {
+      if (b.width === want.width && b.height === want.height) continue;
+      if (!await injector.send('Browser.setWindowBounds', { windowId, bounds: want })) { saveFits(); throw new Error(`Chromium refused window ${windowId}'s bounds`); }
+      n++;
+    }
+    saveFits();
+    return n;
+  }
+  // Always on the requests' queue (fitOne, the timers), so no fit is half done.
+  for (const [windowId, bounds] of [...st.windows]) {
+    if (injector.send && await injector.send('Browser.setWindowBounds', { windowId, bounds })) { st.windows.delete(windowId); n++; }
+  }
+  if (st.windows.size) {
+    const wins = await pageWindows();
+    if (wins) for (const windowId of [...st.windows.keys()]) if (!wins.has(windowId)) st.windows.delete(windowId);
+  }
+  saveFits();
+  if (st.windows.size) {
+    retryLater(id, st);
+    throw new Error(`${st.windows.size} window(s) of ${id} not put back (${injector.send ? 'Chromium refused their bounds' : 'no session yet'}); trying again`);
+  }
+  clearTimeout(st.retry); st.retry = null;
   return n;
 }
 
@@ -873,11 +965,14 @@ function startInjector() {
         const ask = { width: Number(r.width), height: Number(r.height) };
         const pair = (x, d) => (Array.isArray(x) && x.length === 2 && x.every((n) => Number.isInteger(n) && n > 0) ? x : d);
         if (!(Number.isInteger(ask.width) && ask.width > 0 && Number.isInteger(ask.height) && ask.height > 0) || typeof r.target !== 'string') throw new Error('not a tab and a size');
-        // One handoff at a time is a browser's: another one's windows are over (its end did not reach this proxy).
-        for (const [id, other] of fits) if (id !== r.handoff && !other.closed) await restoreFit(id);
+        // One handoff at a time is a browser's: another one's windows are over (its end did not reach this proxy),
+        // and back first, ended ones still owed included: this fit keeps their original bounds, not their fitted
+        // ones, and none of theirs goes back over it later. One that cannot go back refuses this fit.
+        for (const [id, other] of fits) if (id !== r.handoff && (!other.closed || other.windows.size)) await restoreFit(id);
         const known = fits.get(r.handoff);
         if (known && known.closed) throw new Error(`handoff ${r.handoff} has ended`);
-        if (!known && !(Number(r.ms) > FIT_EARLY_MS)) throw new Error(`handoff ${r.handoff} ends in ${Number(r.ms) || 0} ms`);
+        const remains = (known && known.deadline !== null ? known.deadline : Number(r.deadline)) - Date.now();
+        if (!(remains > FIT_EARLY_MS)) throw new Error(`handoff ${r.handoff} ends in ${Math.max(0, Math.round(remains || 0))} ms`);
         if (ws.readyState !== 1) throw new Error('no session on the browser');
         const win = await send(ws, 'Browser.getWindowForTarget', { targetId: r.target });
         const b = win && win.bounds;
@@ -894,15 +989,16 @@ function startInjector() {
         const frame = { width: b.width - was[0], height: b.height - was[1] };
         const vp = fitViewport(ask, frame, avail, pair(r.min, [800, 600]), pair(r.max, [1920, 1080]));
         const want = { width: vp.width + frame.width, height: vp.height + frame.height };
-        const st = fitState(r.handoff, Number(r.ms));
+        const st = fitState(r.handoff, Number(r.deadline));
         const first = !st.windows.has(win.windowId);
-        if (first) st.windows.set(win.windowId, { left: b.left, top: b.top, width: b.width, height: b.height });
+        // Kept before the window moves: a proxy that dies mid-resize still knows what to put back.
+        if (first) { st.windows.set(win.windowId, { left: b.left, top: b.top, width: b.width, height: b.height }); saveFits(); }
         // Where it is, unless the new size would leave the work area.
         const left = Math.max(avail.left, Math.min(b.left, avail.left + avail.width - want.width));
         const top = Math.max(avail.top, Math.min(b.top, avail.top + avail.height - want.height));
         const moves = want.width !== b.width || want.height !== b.height || left !== b.left || top !== b.top;
         if (moves && !await send(ws, 'Browser.setWindowBounds', { windowId: win.windowId, bounds: { left, top, ...want } })) {
-          if (first) st.windows.delete(win.windowId);
+          if (first) { st.windows.delete(win.windowId); saveFits(); }
           throw new Error('Chromium refused the window\'s bounds');
         }
         // The page reads its new size once its renderer has the resize.
@@ -913,7 +1009,7 @@ function startInjector() {
         }
         // A viewport that did not follow its window is a client's (Emulation.setDeviceMetricsOverride): no fit.
         if (moves && (now[0] !== vp.width || now[1] !== vp.height) && now[0] === was[0] && now[1] === was[1]) {
-          if (first) { await send(ws, 'Browser.setWindowBounds', { windowId: win.windowId, bounds: st.windows.get(win.windowId) }); st.windows.delete(win.windowId); }
+          if (first && await send(ws, 'Browser.setWindowBounds', { windowId: win.windowId, bounds: st.windows.get(win.windowId) })) { st.windows.delete(win.windowId); saveFits(); }
           throw new Error(`tab ${r.target}'s viewport does not follow its window (a client's emulated viewport)`);
         }
         return { viewport: now, window: want };

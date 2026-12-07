@@ -8,7 +8,9 @@
 // writes, and SIGUSR2), never over a CDP connection: no client of the browser can ask (an agent's, or a live
 // link's, whose Platinum.* calls the relay answers itself), a restricted browser's filter and a
 // console_events browser's byte-for-byte relay are not in the way, and any control-plane process can put a
-// window back, whether or not it holds a connection to the browser.
+// window back, whether or not it holds a connection to the browser. A restore is true only when the guest says
+// every window is back; the guest keeps what it owes in its runtime directory, so a proxy started again still
+// owes it, and tries again by itself until it is back.
 //
 // The sizing policy (decided 2026-12-07): watching, following the agent and view-only links never change the
 // browser's size (the page is scaled to fit); a person in control gets the window sized to their area,
@@ -28,6 +30,8 @@ export const FIT_MAX_VIEWPORT = { width: VIEWPORT_LIMITS.maxWidth, height: VIEWP
 export const FIT_WAIT_MS = 4000;
 /** How long a handoff's end waits for its windows to go back before it ends anyway (live.ts endHandoff). */
 export const RESTORE_WAIT_MS = 3000;
+/** Between two tries of a restore the guest refused (a window it could not put back yet). */
+export const RESTORE_RETRY_MS = 250;
 
 export type FitAsk = { handoff: string; ms: number; targetId: string; width: number; height: number };
 export type Fitted = { viewport: { width: number; height: number }; window: { width: number; height: number } };
@@ -80,25 +84,35 @@ export async function fitWindow(sandboxId: string, a: FitAsk): Promise<Fitted | 
 }
 
 /**
- * Puts back every window handoff `handoffId` fitted, and closes it to fits, within `ms` at most. Never throws:
- * false (logged) when the guest did not say it did; the guest puts them back by itself before the handoff's
- * own end either way.
+ * Puts back every window handoff `handoffId` fitted, and closes it to fits, within `ms` at most. True only when
+ * the guest said every window is back (or gone): a refusal (a window Chromium would not size, no session yet) is
+ * asked again every RESTORE_RETRY_MS while `ms` lasts. Never throws: false (logged) when the guest did not say so in
+ * time; the guest keeps trying by itself (cdp-proxy.cjs FIT_RETRY_MS), and puts them back before the handoff's own
+ * end either way.
  */
 export async function restoreFittedWindows(sandboxId: string, handoffId: string, ms = RESTORE_WAIT_MS): Promise<boolean> {
   if (!HANDOFF_ID.test(handoffId)) return false;
-  const t0 = Date.now();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<{ refused: string }>((r) => { timer = setTimeout(() => r({ refused: `no answer in ${ms} ms` }), ms); });
-  try {
-    const out = await Promise.race([ask(sandboxId, { op: 'restore', handoff: handoffId }, Math.max(0, ms - 500)), late])
-      .catch((e) => ({ refused: (e as Error).message }));
-    if ('refused' in out) {
-      console.warn(`[browsers] ${sandboxId}: handoff ${handoffId}'s window was not put back (${Date.now() - t0} ms): ${out.refused}`);
-      return false;
-    }
-    console.log(`[browsers] ${sandboxId}: handoff ${handoffId}: ${out.line.replace(/^.*?fit [0-9a-f]+: /, '')} in ${Date.now() - t0} ms`);
-    return true;
-  } finally { clearTimeout(timer); }
+  const t0 = Date.now(), end = t0 + ms;
+  let why = 'not asked', tries = 0;
+  while (Date.now() < end) {
+    tries++;
+    const left = end - Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<{ refused: string }>((r) => { timer = setTimeout(() => r({ refused: `no answer in ${left} ms` }), left); });
+    try {
+      const out = await Promise.race([ask(sandboxId, { op: 'restore', handoff: handoffId }, Math.max(0, left - 500)), late])
+        .catch((e) => ({ refused: (e as Error).message }));
+      if (!('refused' in out)) {
+        console.log(`[browsers] ${sandboxId}: handoff ${handoffId}: ${out.line.replace(/^.*?fit [0-9a-f]+: /, '')} in ${Date.now() - t0} ms (${tries} tries)`);
+        return true;
+      }
+      why = out.refused;
+    } finally { clearTimeout(timer); }
+    if (end - Date.now() <= RESTORE_RETRY_MS) break;
+    await new Promise((r) => setTimeout(r, RESTORE_RETRY_MS));
+  }
+  console.warn(`[browsers] ${sandboxId}: handoff ${handoffId}'s window was not put back (${Date.now() - t0} ms, ${tries} tries): ${why}`);
+  return false;
 }
 
 /** Tests: the guest's command run elsewhere (a local shell against a local proxy); null: exec. */

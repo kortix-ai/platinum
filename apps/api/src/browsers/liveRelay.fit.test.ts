@@ -16,11 +16,11 @@ mock.module('./live', () => ({
   ...realLive,
   markHandoffFitted: async (_sbx: string, id: string) => { marked.push(id); return markOk; },
 }));
-const fits: Array<{ sbx: string; a: any }> = [];
-mock.module('./fitWindow', () => ({
-  fitWindow: async (sbx: string, a: any) => { fits.push({ sbx, a }); return { viewport: { width: a.width, height: a.height }, window: { width: a.width, height: a.height + 87 } }; },
-  restoreFittedWindows: async () => true,
-}));
+// The guest is stood in for at its exec (fitWindow.ts _test.setExec): the real fitWindow.ts runs, and the request
+// the guest would read is recorded, with when it ran.
+const fits: Array<{ sbx: string; a: any; start: number; end: number }> = [];
+let fitMs = 0;
+const { _test: fitExec } = await import('./fitWindow');
 const relay = await import('./liveRelay');
 const { _test, cdpMessage, tagCdpSocket } = relay;
 
@@ -67,8 +67,17 @@ async function ask(ws: any, s: Sent, params: object, id = 7) {
 const AREA = { targetId: 'T1', width: 1180, height: 690 };
 
 beforeEach(() => {
+  fitExec.setExec(async (sbx, cmd) => {
+    const [nonce, request] = cmd.slice(-2) as [string, string];
+    const r = JSON.parse(request);
+    const start = Date.now();
+    if (fitMs) await new Promise((res) => setTimeout(res, fitMs));
+    // The relay's request as the guest reads it: `target` is the tab; `targetId` kept for the assertions below.
+    fits.push({ sbx, a: { ...r, targetId: r.target }, start, end: Date.now() });
+    return { exit_code: 0, stdout: `fit ${nonce}: viewport ${r.width}x${r.height} window ${r.width}x${r.height + 87} (asked ${r.width}x${r.height})\n` };
+  });
   _test.reset(); _test.setPolling(false);
-  marked.length = 0; fits.length = 0; markOk = true;
+  marked.length = 0; fits.length = 0; markOk = true; fitMs = 0;
   __setConfigValueForTest('flags.browser_fit_window', true);
   __setConfigValueForTest('limits.org_overrides', {});
 });
@@ -85,10 +94,44 @@ test('the handoff\'s own link, in control: the window is fitted to the area, the
   expect(fits[0]!.a.ms).toBeGreaterThan(590_000);
   // Never sent to Chromium: the relay answers it.
   expect(s.toGuest.some((m) => m.includes('fitWindow'))).toBe(false);
-  // Marked once per handoff, however often the person's area changes.
+  // Marked before every fit, however often the person's area changes (the review of #4290: a fit on another
+  // process after the end must find the handoff no longer active). The second waits out the gap.
+  await new Promise((r) => setTimeout(r, 450));
   await ask(ws, s, { ...AREA, width: 1000 }, 8);
-  expect(marked).toEqual(['hnd_A']);
+  expect(marked).toEqual(['hnd_A', 'hnd_A']);
   expect(fits).toHaveLength(2);
+});
+
+test('a fit after the handoff ended in the database (another process ended it) is refused, even after earlier fits', async () => {
+  _test.started(handoff());
+  const { ws, s } = await open(link());
+  expect((await ask(ws, s, AREA)).result).toBeDefined();
+  // Ended elsewhere: this process has not read it yet, but its row no longer matches an active handoff.
+  markOk = false;
+  await new Promise((r) => setTimeout(r, 450));
+  const a = await ask(ws, s, { ...AREA, width: 1000 }, 8);
+  expect(a.error.message).toContain('has ended');
+  expect(fits).toHaveLength(1);
+});
+
+test('one fit at a time per handoff, 400 ms apart at least: two links of one person, and a window being dragged', async () => {
+  _test.started(handoff());
+  fitMs = 60;
+  const own = await open(link());
+  const drive = await open(link({ m: 'drive', h: undefined, k: 'lvl_D' }));
+  cdpMessage(own.ws, msg({ id: 21, method: 'Platinum.fitWindow', params: AREA }));
+  cdpMessage(drive.ws, msg({ id: 22, method: 'Platinum.fitWindow', params: { ...AREA, width: 1000, handoff: 'hnd_A' } }));
+  for (let i = 0; i < 100 && fits.length < 2; i++) await settle();
+  expect(fits).toHaveLength(2);
+  const [x, y] = fits.sort((a, b) => a.start - b.start);
+  expect(y!.start).toBeGreaterThanOrEqual(x!.end + 380);   // never at once, and the gap between
+  // A drag on one link: the asks replace one another while one runs; what runs keeps the gap.
+  fits.length = 0;
+  for (let i = 0; i < 5; i++) cdpMessage(own.ws, msg({ id: 30 + i, method: 'Platinum.fitWindow', params: { ...AREA, width: 900 + i } }));
+  for (let i = 0; i < 100 && !own.s.toClient.some((m) => JSON.parse(m).id === 34); i++) await settle();
+  expect(fits.length).toBeLessThanOrEqual(2);
+  for (let i = 1; i < fits.length; i++) expect(fits[i]!.start).toBeGreaterThanOrEqual(fits[i - 1]!.end + 380);
+  expect(fits.at(-1)!.a.width).toBe(904);
 });
 
 test('a view link is never fitted, whatever it sends: -32601, nothing marked, nothing sent', async () => {
@@ -179,6 +222,15 @@ test('Platinum.getLiveInfo says fit_window only where a fit can be asked: never 
   expect(await info(link(), true)).toBe(false);
   __setConfigValueForTest('flags.browser_fit_window', false);
   expect(await info(link())).toBe(false);
+});
+
+test('a timeout puts a fitted window back before the UPDATE that marks it, as the end does (live.ts expireHandoffs)', async () => {
+  const src = await Bun.file(new URL('./live.ts', import.meta.url)).text();
+  const ex = src.slice(src.indexOf('export async function expireHandoffs('), src.indexOf('export async function expireHandoff('));
+  const restore = ex.indexOf('await Promise.all(fitted.map((x) => restoreFittedWindows(');
+  const update = ex.indexOf("UPDATE region_state SET value = value || jsonb_build_object('status', 'timeout'");
+  expect(restore).toBeGreaterThan(0);
+  expect(update).toBeGreaterThan(restore);
 });
 
 test('the end puts a fitted window back before the UPDATE that lets the agent act (live.ts endHandoff)', async () => {

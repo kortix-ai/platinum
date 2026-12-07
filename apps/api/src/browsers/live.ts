@@ -302,6 +302,13 @@ export const keysIn = (keys: string[]) => sql`(SELECT jsonb_array_elements_text(
 export async function expireHandoffs(sandboxIds: string[], client: { execute(q: SQL): Promise<unknown> } = db): Promise<HandoffRecord[]> {
   if (!sandboxIds.length) return [];
   const now = new Date().toISOString();
+  // A person's window fitted in a handoff past its end goes back before the UPDATE below lets the agent act, as
+  // endHandoff does (the guest has put it back by itself already, FIT_EARLY_MS before; this is the second word).
+  const fitted = rowsOf(await client.execute(sql`/* live.expire-fitted */
+    SELECT value->>'sandbox_id' AS sandbox_id, value->>'id' AS id FROM region_state
+    WHERE key IN ${keysIn(sandboxIds.map(handoffKey))} AND value->>'status' = 'active' AND (value->>'expires_at') < ${now}
+      AND value->>'fitted' = 'true'`));
+  if (fitted.length) await Promise.all(fitted.map((x) => restoreFittedWindows(String(x.sandbox_id), String(x.id))));
   const r = rowsOf(await client.execute(sql`/* live.expire */
     UPDATE region_state SET value = value || jsonb_build_object('status', 'timeout', 'ended_at', value->>'expires_at'),
                             updated_at = now(), updated_by = 'browsers'
@@ -315,9 +322,6 @@ export async function expireHandoffs(sandboxIds: string[], client: { execute(q: 
     });
     onEnded?.(e);
     if (e.captcha_hold) void captchaHold(e.sandbox_id, e.id, null);
-    // The guest put a fitted window back by itself before this end (cdp-proxy.cjs FIT_EARLY_MS); in case it
-    // could not (its proxy started again since), once more.
-    if (e.fitted) void restoreFittedWindows(e.sandbox_id, e.id);
     void releaseRecording(e).catch(() => {});
   }
   return ended;
@@ -408,6 +412,7 @@ export async function markHandoffFitted(sandboxId: string, handoffId: string): P
   const r = rowsOf(await db.execute(sql`
     UPDATE region_state SET value = value || '{"fitted": true}'::jsonb, updated_at = now(), updated_by = 'browsers'
      WHERE key = ${handoffKey(sandboxId)} AND value->>'id' = ${handoffId} AND value->>'status' = 'active'
+       AND (value->>'expires_at') > ${new Date().toISOString()}
     RETURNING value->>'id' AS id`));
   return r.length > 0;
 }

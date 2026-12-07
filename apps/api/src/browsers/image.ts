@@ -1396,6 +1396,7 @@ sh $R/policy.sh
 ${WRITE_DOWNLOADS_POLICY}
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
+mkdir -m 700 $R/fit-state && chown -h kernel:kernel $R/fit-state || exit 1
 bash $R/watch.sh logs &
 (while :; do
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi

@@ -117,11 +117,12 @@
 //
 // A person's window (Platinum.fitWindow, flags.browser_fit_window, fitWindow.ts): the person in control
 // sends the size of the area they see, and the browser's window is resized to it in the guest. Only the
-// handoff's own link may, or a drive link (the dashboard's) that names the active handoff; never a view
-// link, whatever it sends. It waits for the handoff's input to open, as the person's input does, is
-// marked on the handoff's row before the window first moves (live.ts markHandoffFitted: whichever process
-// ends the handoff puts the window back first), and runs one at a time per link, the latest replacing
-// one still waiting.
+// handoff's own link may, or a drive link that names the active handoff (drive links are minted only with
+// the org's own credentials: the dashboard holds one); never a view link, whatever it sends. It waits for
+// the handoff's input to open, as the person's input does, and is marked on the handoff's row before every
+// fit (live.ts markHandoffFitted, which matches only an active handoff before its end: whichever process ends it puts the
+// window back first, and a fit after the end, on any process, is refused). Fits run one at a time per
+// handoff on this process, FIT_GAP_MS apart at least, and per link the latest replaces one still waiting.
 // Revoked links are closed by the same poll on every process (at once on the one that revoked).
 
 import { randomBytes } from 'node:crypto';
@@ -417,7 +418,7 @@ function ended(r: HandoffRecord) {
     if (link.h === r.id && !answering.has(ws)) closeWs(ws, 1000, `handoff ${r.status}`);
   }
   holds.delete(r.id);
-  fitMarked.delete(r.id);
+  fitTurns.delete(r.id);
 }
 
 function revoked(sandboxId: string, linkId: string) {
@@ -1695,8 +1696,10 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
 
 // ── a person's window ───────────────────────────────────────────────────────
 
-/** Handoffs this process marked fitted on their row (markHandoffFitted): written once per handoff. */
-const fitMarked = new Set<string>();
+/** The least time between two fits of one handoff's window (a window being dragged asks at most this often). */
+const FIT_GAP_MS = 400;
+/** By handoff: the fit running or last run (one at a time), and when the last one ended. */
+const fitTurns = new Map<string, { chain: Promise<unknown>; endedAt: number }>();
 /** Handoffs a Platinum.fitWindow waits on, for their input to open: their acks are read meanwhile (watchAcks). */
 const fitWaits = new Set<string>();
 const fitRefused = (message: string, code = -32000) => ({ error: { code, message: `Platinum.fitWindow is refused: ${message}` } });
@@ -1707,7 +1710,7 @@ const fitRefused = (message: string, code = -32000) => ({ error: { code, message
  * {viewport, window} as the guest applied them, or refused with why; the page keeps scaling to fit then.
  * Judged here, whatever the page shows: a view link never (-32601); the org's flag; no headful browser; a
  * tab this link shows; an active handoff that is the link's own (a handoff's link), or that a drive link
- * names (`handoff`: the dashboard that started it).
+ * names (`handoff`; a drive link is minted only with the org's own credentials, and the dashboard holds one).
  */
 function fitWindowCall(ws: Ws, live: LiveState, id: number, p: any) {
   const no = (message: string, code?: number) => send(ws, { id, ...fitRefused(message, code) });
@@ -1725,7 +1728,7 @@ function fitWindowCall(ws: Ws, live: LiveState, id: number, p: any) {
   const gate = activeGate(link.s);
   if (!gate) return no('only a person in control fits the window, and this browser has no handoff');
   if (link.h ? link.h !== gate.id : !(link.m === 'drive' && p?.handoff === gate.id)) {
-    return no(link.h ? `this link's handoff (${link.h}) is not the active one` : 'only the handoff\'s own link, or the owner\'s view naming the handoff it started (handoff), fits the window');
+    return no(link.h ? `this link's handoff (${link.h}) is not the active one` : 'only the handoff\'s own link, or a drive link naming the active handoff (handoff), fits the window');
   }
   const q = live.fit ??= { busy: false };
   if (q.next) send(ws, { id: q.next.id, ...fitRefused('a later Platinum.fitWindow replaced it') });
@@ -1762,14 +1765,25 @@ async function fitOnce(ws: Ws, live: LiveState, c: FitCall): Promise<object> {
       await sleep(ACK_CHECK_MS);
     }
   } finally { fitWaits.delete(c.handoff); }
-  // On the handoff's row before the window first moves: whichever process ends it puts the window back first.
-  if (!fitMarked.has(g.id)) {
-    if (!(await markHandoffFitted(sbx, g.id))) return fitRefused(`the handoff (${g.id}) has ended`);
-    if (fitMarked.size >= 4096) fitMarked.delete(fitMarked.values().next().value!);
-    fitMarked.add(g.id);
-  }
-  const out = await fitWindow(sbx, { handoff: g.id, ms: Date.parse(g.expires_at) - Date.now(), targetId: c.targetId, width: c.width, height: c.height });
-  return 'refused' in out ? fitRefused(out.refused) : { result: out };
+  // One at a time per handoff, FIT_GAP_MS apart at least (two links of one person, a window being dragged).
+  const handoff = g.id;
+  const turn = fitTurns.get(handoff) ?? { chain: Promise.resolve(), endedAt: 0 };
+  const run = turn.chain.then(async () => {
+    const wait = turn.endedAt + FIT_GAP_MS - Date.now();
+    if (wait > 0) await sleep(wait);
+    // On the handoff's row before every fit, on whichever process: markHandoffFitted matches only an active
+    // handoff, so a fit that comes after the end (read here or not yet) is refused, and whichever process ends
+    // it puts the window back first.
+    if (ws.readyState !== 1) return fitRefused('the link closed');
+    if (!(await markHandoffFitted(sbx, handoff))) return fitRefused(`the handoff (${handoff}) has ended`);
+    const gate = activeGate(sbx);
+    const out = await fitWindow(sbx, { handoff, ms: Date.parse((gate?.id === handoff ? gate : g!).expires_at) - Date.now(), targetId: c.targetId, width: c.width, height: c.height });
+    return 'refused' in out ? fitRefused(out.refused) : { result: out };
+  }).finally(() => { turn.endedAt = Date.now(); });
+  turn.chain = run.catch(() => undefined);
+  fitTurns.set(handoff, turn);
+  if (fitTurns.size > 4096) fitTurns.delete(fitTurns.keys().next().value!);
+  return run;
 }
 
 /** Tests: what this process knows, and a way to start clean. */
@@ -1808,7 +1822,7 @@ export const _test = {
   setPolling(on: boolean) { pollingOn = on; },
   reset() {
     for (const s of sockets) releaseContexts(tagOf(s)?.agent);
-    gates.clear(); sockets.clear(); opened.clear(); watching.clear(); holds.clear(); fitMarked.clear(); fitWaits.clear();
+    gates.clear(); sockets.clear(); opened.clear(); watching.clear(); holds.clear(); fitTurns.clear(); fitWaits.clear();
     lastReadAt = 0; ackedAt = null; ackSentAt = -Infinity; wroteRow = false; gcAt = 0; steps = Promise.resolve(); retired = false;
     pollSeq = 0; seenIn.clear(); redo = false;
     pollingOn = true; discoveryStartMs = 10_000; screenGreetingMs = 10_000; holdMs = 300; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;
