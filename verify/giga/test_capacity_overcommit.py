@@ -22,8 +22,10 @@ RATIO = 1.3
 class _CP:
     """The fake control plane's state."""
 
-    def __init__(self, hosts_mb, honours_factor=True, old_entry=None, share=None, share_writable=True):
-        self.hosts = [{"id": f"h{i}", "total": t, "alloc": 0} for i, t in enumerate(hosts_mb)]
+    def __init__(self, hosts_mb, honours_factor=True, old_entry=None, share=None, share_writable=True, others=None):
+        # others: {host index: MB} held by other checks' sandboxes (not the run org's), given back by free_others().
+        self.hosts = [{"id": f"h{i}", "total": t, "alloc": (others or {}).get(i, 0)} for i, t in enumerate(hosts_mb)]
+        self.placed = []                # (ram_mb, the factor it was judged by, its host's plain room before it)
         self.entry = dict(old_entry or {"tier": "enterprise"})
         self.honours_factor = honours_factor
         self.share = share              # limits.org_max_fleet_share_pct stored in the DB; None = the default 40
@@ -39,6 +41,10 @@ class _CP:
 
     def room(self, h, f=1):
         return h["total"] * RATIO * f - h["alloc"]
+
+    def free_others(self, i, mb):
+        """Another check's sandboxes on host i deleted: their RAM comes back."""
+        self.hosts[i]["alloc"] -= mb
 
     def org_cap(self):
         """orgPool.ts effectiveOrgPool for RAM: min(configured, share ceiling), the ceiling never under one host."""
@@ -112,6 +118,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return 503, {"error": "no capacity: no host has enough free memory (RAM) for this sandbox",
                              "code": "capacity", "resource": "ram"}
             h = max(fits, key=lambda x: cp.room(x))
+            cp.placed.append((ram, cp.factor(), cp.room(h)))
             h["alloc"] += ram
             cp.seq += 1
             sid = f"sbx_{cp.seq}"
@@ -210,6 +217,64 @@ class OrgRamOvercommitCheck(unittest.TestCase):
         self.assertIn("-> 503", r["detail"])
         self.assertEqual(cp.boxes, {})
         self.assertEqual(cp.entry, {"tier": "enterprise", "ramOvercommit": 1.5})
+
+    def _free_during_settles(self, cp, host, chunks):
+        """While ramOvercommit is set, each settle gives back the next chunk of another check's RAM on `host`."""
+        chunks = list(chunks)
+
+        def pause(ctx, s, **kw):
+            if s == mod.SETTLE_S and cp.entry.get("ramOvercommit") == mod.FACTOR and chunks:
+                with cp.lock:
+                    cp.free_others(host, chunks.pop(0))
+        mod.request_pause = pause
+        return chunks
+
+    def test_room_another_check_gives_back_while_the_setting_settles_is_ballasted_again(self):
+        # Release gate b755233ee (2026-12-07): the roomiest host's room grew to 35172 MB during the settle and
+        # the check failed. Here 120 GB of another check's sandboxes on h1 go while the setting settles.
+        cp = _CP([386_048, 386_048], others={1: 120_000})
+        left = self._free_during_settles(cp, 1, [120_000])
+        r = self.run_on(cp)
+        self.assertEqual(r["status"], "pass", r["detail"])
+        self.assertEqual(left, [])                       # the room did grow under the settle
+        self.assertEqual(r["metrics"]["reballast_rounds"], 1)
+        self.assertEqual(r["metrics"]["overcommit_answer"], 201)
+        self.assertTrue(any("grew to" in n and "ballast again" in n for n in r["notes"]), r["notes"])
+        # Every ballast was placed with the setting unset; the one create judged by the factor is past the
+        # plain room of the host it landed on, and is the create the check asked for.
+        by_factor = [p for p in cp.placed if p[1] != 1]
+        self.assertEqual(len(by_factor), 1, cp.placed)
+        ram, _, plain_room = by_factor[0]
+        self.assertGreater(ram, plain_room)
+        self.assertEqual(ram, r["metrics"]["ask_mb"])
+        self.assertEqual(cp.boxes, {})
+        self.assertEqual([h["alloc"] for h in cp.hosts], [0, 0])
+        self.assertEqual(cp.entry, {"tier": "enterprise"})
+        self.assertIsNone(cp.share)
+
+    def test_a_control_plane_that_ignores_the_setting_still_fails_after_ballasting_again(self):
+        # The same growth, but the factor does nothing: the create past the room, made after the re-ballast,
+        # is refused 503 capacity and the check fails on that, not on the growth.
+        cp = _CP([386_048, 386_048], honours_factor=False, others={1: 120_000})
+        self._free_during_settles(cp, 1, [120_000])
+        r = self.run_on(cp)
+        self.assertEqual(r["status"], "fail")
+        self.assertIn("ramOvercommit 2: a ", r["detail"])
+        self.assertIn("-> 503", r["detail"])
+        self.assertNotIn("grew to", r["detail"])
+        self.assertEqual(cp.boxes, {})
+        self.assertEqual(cp.entry, {"tier": "enterprise"})
+
+    def test_room_that_keeps_growing_fails_after_the_bounded_rounds(self):
+        # Every settle gives back another 40 GB: the check stops after REBALLAST_ROUNDS and says why.
+        cp = _CP([386_048, 386_048], others={1: 40_000 * (mod.REBALLAST_ROUNDS + 2)})
+        self._free_during_settles(cp, 1, [40_000] * (mod.REBALLAST_ROUNDS + 2))
+        r = self.run_on(cp)
+        self.assertEqual(r["status"], "fail")
+        self.assertIn(f"after {mod.REBALLAST_ROUNDS} rounds", r["detail"])
+        self.assertTrue(all(p[1] == 1 for p in cp.placed), cp.placed)   # no ballast ever judged by the factor
+        self.assertEqual(cp.boxes, {})
+        self.assertEqual(cp.entry, {"tier": "enterprise"})
 
     def test_a_fleet_too_big_to_fill_fails_with_why(self):
         cp = _CP([2_000_000] * 2)

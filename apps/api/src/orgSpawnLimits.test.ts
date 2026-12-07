@@ -105,7 +105,9 @@ test('spawnThrottled admits on the resolved limits and audits the bucket that re
   const SRC = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
   const fn = SRC.slice(SRC.indexOf('async function spawnThrottled('), SRC.indexOf('async function spawnThrottled(') + 3000);
   expect(fn).toContain('const lim = orgSpawnLimits(');
-  expect(fn).toContain('auth.orgId, lim.ipOwnBucket ? `${ip}@${auth.orgId}` : ip,');
+  // The IP bucket's key: the org's own bucket, or one per org for a create with no client address
+  // (rateLimit.ts spawnIpKey; rateLimit.spawn.test.ts and sandboxes.spawn-inprocess.int.test.ts).
+  expect(fn).toContain('auth.orgId, spawnIpKey(ip, auth.orgId, lim.ipOwnBucket),');
   expect(fn).toContain('lim.orgRatePerS, lim.orgBurst, lim.ipRatePerS, lim.ipBurst,');
   expect(fn).toContain('const auditKey = r.key;');
 });

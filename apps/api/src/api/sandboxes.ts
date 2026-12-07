@@ -4329,7 +4329,7 @@ function sseUnderHold(release: () => void, body: (stream: SSEStreamingApi) => Pr
 // Admins keep their existing full bypass.
 async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   if (auth.role !== 'org') return null;
-  const { spawnAdmit, shouldAuditThrottle, clientIp, rateIpKey } = await import('../rateLimit');
+  const { spawnAdmit, shouldAuditThrottle, clientIp, rateIpKey, spawnIpKey } = await import('../rateLimit');
   // The org's own limits (limits.org_overrides, then its tier) over the platform
   // defaults. An org with its own per-IP limits gets its own IP bucket.
   const lim = orgSpawnLimits(
@@ -4339,7 +4339,7 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   );
   const ip = rateIpKey(clientIp(c.req.raw.headers));
   const r = spawnAdmit(
-    auth.orgId, lim.ipOwnBucket ? `${ip}@${auth.orgId}` : ip,
+    auth.orgId, spawnIpKey(ip, auth.orgId, lim.ipOwnBucket),
     lim.orgRatePerS, lim.orgBurst, lim.ipRatePerS, lim.ipBurst,
   );
   if (r.ok) return null;

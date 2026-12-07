@@ -51,7 +51,7 @@ import {
 } from './fingerprint';
 import type { Geo } from './geo';
 import {
-  EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
+  EXIT_ADVICE, PROFILE_EXIT_ADVICE, adHostsCmd, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
   resolvedTarget, type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
 import { EXIT_RACE_BUDGET_MS, refusedOutright, startExitRace, type ExitRaceSettled } from './exitRace';
@@ -358,10 +358,14 @@ function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx, vcpu: BrowserVcpu = 
 /** Start the build of every kind's current template that needs one (startUpgradeBuild), as `as`
  *  when given: switching Browsers on passes its admin, so the build's audit row names them. */
 export async function buildBrowserTemplates(as?: AuthCtx): Promise<void> {
-  // The 4 vCPU templates (browserSpec) only while an org has 4 vCPU browsers (config.ts browserVcpuFor):
-  // each is a whole template build and a capture on every host.
-  const sizes: BrowserVcpu[] = browserVcpu4Anywhere() ? [DEFAULT_BROWSER_VCPU, 4] : [DEFAULT_BROWSER_VCPU];
+  const sizes = browserSizesInUse();
   await Promise.all((Object.keys(BROWSER_KINDS) as BrowserKind[]).flatMap((kind) => sizes.map((v) => startUpgradeBuild(kind, as, v))));
+}
+
+/** The sizes whose templates are kept built: the 4 vCPU ones (browserSpec) only while an org has 4 vCPU
+ *  browsers (config.ts browserVcpuFor), since each is a whole template build and a capture on every host. */
+function browserSizesInUse(): BrowserVcpu[] {
+  return browserVcpu4Anywhere() ? [DEFAULT_BROWSER_VCPU, 4] : [DEFAULT_BROWSER_VCPU];
 }
 
 /** One pass of the keeper: every kind's current template is built before any create asks for it.
@@ -392,23 +396,28 @@ export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<b
  * release keeps serving meanwhile, on its own templates, which a new name never touches. It never
  * holds a release for long: a refused or failed build, Browsers off, or `timeoutMs` passed end the
  * wait, and the release goes out as it did before, its keeper building after the swap. Elsewhere
- * it does nothing (only the home region builds). What it found, per kind.
+ * it does nothing (only the home region builds). Every size the keeper keeps (browserSizesInUse): an
+ * org with 4 vCPU browsers otherwise got cold boots for the ~65 s its sized template took to build
+ * after the swap (Dev b755233ee, 2026-12-07, 5.1 and 5.3 s creates). What it found, per kind and
+ * size ("headless", "headless@4").
  */
 export type PrebuildOutcome = 'ready' | 'skipped' | 'failed' | 'timeout';
 export async function prebuildBrowserTemplates(opts: {
   timeoutMs: number; pollMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void>;
-}): Promise<{ outcome: PrebuildOutcome; why: string; kinds: Partial<Record<BrowserKind, string>> }> {
+}): Promise<{ outcome: PrebuildOutcome; why: string; kinds: Record<string, string> }> {
   if (!isHomeRegion()) return { outcome: 'skipped', why: `not the home region (${PT_HOME_REGION}): it builds the browser templates`, kinds: {} };
   if (!cfgBool(K.BROWSERS_ENABLED)) return { outcome: 'skipped', why: 'Browsers are off', kinds: {} };
   const now = opts.now ?? Date.now, sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
   const kindsAll = Object.keys(BROWSER_KINDS) as BrowserKind[];
+  const sizes = browserSizesInUse();
   const t0 = now();
   for (;;) {
-    const kinds: Partial<Record<BrowserKind, string>> = {};
-    for (const kind of kindsAll) {
-      let t = await currentTemplate(kind);
-      if (t?.state !== 'ready') { await startUpgradeBuild(kind); t = await currentTemplate(kind); }
-      kinds[kind] = t?.state ?? (refusals.get(kind) ? `refused: ${refusals.get(kind)!.reason}` : `failed: ${(await lastFailure(kind))?.reason ?? 'no build'}`);
+    const kinds: Record<string, string> = {};
+    for (const kind of kindsAll) for (const vcpu of sizes) {
+      const key = sizeKey(kind, vcpu);
+      let t = await currentTemplate(kind, vcpu);
+      if (t?.state !== 'ready') { await startUpgradeBuild(kind, undefined, vcpu); t = await currentTemplate(kind, vcpu); }
+      kinds[key] = t?.state ?? (refusals.get(key) ? `refused: ${refusals.get(key)!.reason}` : `failed: ${(await lastFailure(kind, vcpu))?.reason ?? 'no build'}`);
     }
     const states = Object.values(kinds);
     if (states.every((s) => s === 'ready')) return { outcome: 'ready', why: `ready after ${Math.round((now() - t0) / 1000)} s`, kinds };
@@ -440,13 +449,13 @@ export function startBrowserTemplateKeeper(isLeader: () => boolean): void {
   setInterval(tick, TEMPLATE_TICK_MS).unref?.();
 }
 
-/** Why the current template of a kind is not there when its build failed: the newest row of its
- *  name is a failed one, or (this process's own) the templates route refused the last attempt. */
-async function lastFailure(kind: BrowserKind): Promise<{ id: string | null; reason: string } | null> {
+/** Why the current template of a kind (at a size) is not there when its build failed: the newest row
+ *  of its name is a failed one, or (this process's own) the templates route refused the last attempt. */
+async function lastFailure(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<{ id: string | null; reason: string } | null> {
   const [last] = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
-    .from(templates).where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template)))
+    .from(templates).where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template)))
     .orderBy(desc(templates.createdAt)).limit(1);
-  const refused = refusals.get(sizeKey(kind, DEFAULT_BROWSER_VCPU));
+  const refused = refusals.get(sizeKey(kind, vcpu));
   if (refused && refused.at >= (last?.createdAt.getTime() ?? 0)) return { id: null, reason: refused.reason };
   return last?.state === 'failed' ? { id: last.id, reason: lastLogLine(last.buildLogs) } : null;
 }
@@ -863,6 +872,9 @@ type CreateInput = {
   /** CDP clients' Runtime domain reaches Chromium: they get the page's console calls and uncaught
    *  errors, and pages can tell a client is attached (guest/cdp-proxy.cjs part 4). Off by default. */
   console_events?: boolean;
+  /** The browser never sends a request to the ad and tracker hosts of adHosts.ts (writeAdHosts), on
+   *  any egress. Off by default. */
+  block_ads?: boolean;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
   /** The start tab opens it before the create answers, committed (startUrl.ts). */
@@ -1710,6 +1722,10 @@ async function initializeSteps(
       }
     }
     if (input.console_events) await markConsoleEvents(auth, id, sid);
+    if (input.block_ads && !await writeAdHosts(sid)) {
+      await failAndClean(auth, id, BLOCK_ADS_FAILED);
+      throw new BrowserError(500, 'browser_block_ads_failed', BLOCK_ADS_FAILED);
+    }
     // The solver goes in beside the steps below (two guest calls), and is proven before the browser
     // is handed out. Settled to its error, so a step below that fails first leaves nothing unhandled.
     const solver = input.solve_captchas ? installSolver(sid).then(() => null, (e: Error) => e) : null;
@@ -1808,7 +1824,7 @@ async function initializeSteps(
   // A warm-pool fill is handed to nobody: no URL is minted (its claim mints the first one).
   if (input.pool) return v;
   try {
-    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
+    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events, block_ads: !!input.block_ads };
     // The last look before it is handed out: a client gone by now never gets it either.
     if (gone?.aborted) throw new Error(ABANDONED);
     return out;
@@ -1923,6 +1939,13 @@ async function claimFromPool(
       throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
     }
   }
+  // block_ads (writeAdHosts): the pooled browser's running Chromium follows the hosts file, so the claim
+  // writes it before the hand-out and the browser stays a claim (one guest call) instead of a create.
+  // The claim marked it ready already (claimPooled), so a failed write fails and cleans up a ready browser.
+  if (input.block_ads && !await writeAdHosts(sandboxId)) {
+    await failAndClean(auth, id, BLOCK_ADS_FAILED, true);
+    throw new BrowserError(500, 'browser_block_ads_failed', BLOCK_ADS_FAILED);
+  }
   // Applied and proven: handed out now, and billed from now, as a cold create from its ready mark.
   if (input.captcha || input.viewport) {
     const now = new Date();
@@ -1936,7 +1959,7 @@ async function claimFromPool(
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);
     if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);
-    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false };
+    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false, block_ads: !!input.block_ads };
     // As on the regular path: a client gone before the answer (no Idempotency-Key) never gets it, so it goes.
     if (gone?.aborted) throw new Error(ABANDONED);
     return { status: 201, body };
@@ -2048,6 +2071,24 @@ async function markConsoleEvents(auth: AuthCtx, id: string, sandboxId: string): 
   const why = 'console events could not be turned on in the browser';
   await failAndClean(auth, id, why);
   throw new BrowserError(500, 'browser_console_events_failed', why);
+}
+
+/**
+ * block_ads: the ad, ad-measurement and analytics-beacon hosts of adHosts.ts go into the guest's
+ * /etc/hosts (proxy.ts adHostsCmd, the residential bytes saver's ad sub-flag's own write), each on an
+ * address that never leaves the guest, before the create answers. Chromium reads the file before any
+ * DNS lookup, over DNS-over-HTTPS too, and follows a change while it runs, so a request to one of them
+ * fails in the guest at once: no lookup, no connection, no byte through a residential exit. It works on
+ * every egress (none, custom proxy, managed proxy), and on a warm pool claim. The file is on the
+ * browser's disk, so a pause and resume keep it. A page can tell these requests failed, as it can for
+ * a person's ad blocker, which is why it is the caller's choice and off by default. Measured on Dev
+ * (2026-12-06, 30 popular pages, the managed US exit): see the PR's evidence. True when the block is
+ * in place; false when the guest step failed (the create then fails rather than hand out a browser
+ * that loads them).
+ */
+export const BLOCK_ADS_FAILED = 'the ad and tracker block could not be written in the browser';
+async function writeAdHosts(sandboxId: string): Promise<boolean> {
+  try { return ((await execInvm(sandboxId, ['sh', '-c', adHostsCmd()], 15_000))?.exit_code ?? 1) === 0; } catch { return false; }
 }
 
 /**

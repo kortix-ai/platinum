@@ -12,6 +12,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS } from '../image';
+import { devtoolsOf, ownDevtoolsPort } from './testChromium';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -111,20 +112,16 @@ async function cdp(url: string) {
 
 /** Chromium with the guest's switches and the agent, as the supervisor runs them; the client's CDP connection. */
 async function launch(agentMode: 'auto' | 'off') {
-  const port = 29200 + Math.floor(Math.random() * 1500);
   const profile = mkdtempSync(join(tmpdir(), 'pt-agent-test-')); dirs.push(profile);
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
-    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+  const flags = ownDevtoolsPort(CHROMIUM_FLAGS.map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f)).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags}`], { stdout: 'ignore', stderr: 'ignore' }));
+  // This test's own Chromium (testChromium.ts), then its agent on that port.
+  const { port, ws } = await devtoolsOf(profile);
   if (agentMode === 'auto') {
     const cfg = join(profile, 'captcha.json');
     // wait: the pass the identity may earn by itself, shortened for the test.
     writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', port, wait: { turnstile: 5000, cloudflare_challenge: 500 } }));
     procs.push(Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'ignore', stderr: 'inherit' }));
-  }
-  let ws = '';
-  for (let i = 0; i < 100 && !ws; i++) {
-    try { ws = ((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
   }
   const c = await cdp(ws);
   await Bun.sleep(1200); // the agent attaches to Chromium

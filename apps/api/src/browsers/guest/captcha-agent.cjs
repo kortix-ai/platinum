@@ -534,6 +534,15 @@ const b64 = (s) => {
   try { const d = Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'); return /^\/[\x20-\x7e]*$/.test(d) ? d : null; } catch { return null; }
 };
 
+/** An expression's value in an isolated world of one frame, or null when it cannot be read. */
+async function inFrame(c, sessionId, frameId, expression) {
+  try {
+    const w = await c.send('Page.createIsolatedWorld', { frameId, worldName: WORLD, grantUniveralAccess: false }, sessionId);
+    const r = await c.send('Runtime.evaluate', { expression, contextId: w.executionContextId, returnByValue: true, silent: true }, sessionId);
+    return r && r.result ? r.result.value : null;
+  } catch { return null; }
+}
+
 /** Runs fn(...args) in the page's own world with `this` = the frame's document. */
 async function inMainWorld(c, sessionId, frameId, fn, args) {
   const w = await c.send('Page.createIsolatedWorld', { frameId, worldName: WORLD, grantUniveralAccess: false }, sessionId);
@@ -567,12 +576,6 @@ async function inject(c, sessionId, cap, solution) {
   }
 }
 
-/** Whether the same CAPTCHA (type and key) is still there and open on the target. */
-async function stillOpen(c, sessionId, cap) {
-  const now = await scanTarget(c, sessionId);
-  const same = now.find((x) => x.type === cap.type && (x.sitekey || x.captcha_id || x.gt || '') === (cap.sitekey || cap.captcha_id || cap.gt || ''));
-  return !!same && !same.solved;
-}
 
 // ── the click rung: Cloudflare's challenge page asks for a click on its own checkbox ──
 
@@ -719,6 +722,13 @@ const WIDGET_CLICK_AFTER_MS = 700;
 /** Run on the element that had the focus before a widget's click: an editable field gets it back, so a client typing
  *  there keeps typing into it (a person's click would leave it in the widget). */
 const REFOCUS = 'function () { if (this && this.isConnected && (/^(INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || this.isContentEditable) && document.activeElement !== this) this.focus({ preventScroll: true }); }';
+
+/** A Turnstile widget's frame on Cloudflare's challenge platform names the widget's sitekey in its path
+ *  (.../turnstile/f/av0/rch/<id>/<sitekey>/auto/...; a test key starts 1x, 2x or 3x). turnstile.render draws the frame
+ *  into a closed shadow root, which no DOM read sees: the frame's own target (its URL) is how such a widget is found. */
+const TS_SITEKEY = /\/turnstile\/[^?#]*?\/([0-3]x[0-9A-Za-z_-]{16,})(?:[/?#]|$)/;
+/** Run in the widget's host document: its response field holds a token (the widget passed). */
+const TS_FILLED = `(() => Array.from(document.querySelectorAll('input[name="cf-turnstile-response"]')).some((i) => (i.value || '').length > 20))()`;
 
 /** Types drawn in Cloudflare's challenge platform frame, whose checkbox (challengeBox) ends the wait. */
 const CHECKBOX_TYPES = new Set(['turnstile', 'cloudflare_challenge']);
@@ -900,7 +910,7 @@ class Agent {
     if (!opts.manual && this.recover && await this.recoverPage(sessionId)) return [];
     if (!opts.manual && this.egress && await this.judge(sessionId)) return [];
     if (!opts.manual && !this.solving) return [];
-    const caps = await scanTarget(this.c, sessionId);
+    const caps = await this.scan(sessionId);
     const t = this.targets.get(sessionId);
     const results = [];
     for (const cap of caps) {
@@ -1228,9 +1238,9 @@ class Agent {
     const site = siteOf(cap.url), waitMs = this.wait[cap.type] ?? 0;
     let clicks = 0, last = 0;
     const gone = async () => {
-      if (await stillOpen(this.c, sessionId, cap)) return false;
+      if (await this.stillOpen(sessionId, cap)) return false;
       await sleep(GONE_GAP_MS / 2);
-      return !await stillOpen(this.c, sessionId, cap);
+      return !await this.stillOpen(sessionId, cap);
     };
     for (;;) {
       if (this.stopped || !this.targets.has(sessionId)) return { passed: false, clicks };
@@ -1304,6 +1314,48 @@ class Agent {
       await c.send('DOM.disable', {}, box.session).catch(() => {});
       await c.send('DOM.disable', {}, sessionId).catch(() => {});
     }
+  }
+
+  /** Every CAPTCHA of a target: what its documents show (scanTarget), and the Turnstile widgets only their frames show. */
+  async scan(sessionId) {
+    const found = await scanTarget(this.c, sessionId);
+    return found.concat(await this.frameTurnstiles(sessionId, found));
+  }
+
+  /**
+   * Turnstile widgets no DOM read shows (turnstile.render draws its frame into a closed shadow root): one per
+   * challenge-platform frame attached under this target whose URL names a sitekey (TS_SITEKEY) not already found.
+   * Hosted by the target's top document, where its response field is (TS_FILLED says whether it passed). Never on
+   * Cloudflare's challenge page, whose own frame has the same shape.
+   */
+  async frameTurnstiles(sessionId, found) {
+    if (found.some((x) => x.type === 'cloudflare_challenge')) return [];
+    const keys = new Set(found.filter((x) => x.type === 'turnstile').map((x) => x.sitekey));
+    const out = [];
+    let top = null;
+    for (const [, f] of this.targets) {
+      if (f.type !== 'iframe' || f.parent !== sessionId) continue;
+      const info = await this.c.send('Target.getTargetInfo', { targetId: f.targetId }).catch(() => null);
+      const url = (info && info.targetInfo && info.targetInfo.url) || '';
+      const m = this.challengeFrame.test(url) ? TS_SITEKEY.exec(url) : null;
+      if (!m || keys.has(m[1])) continue;
+      keys.add(m[1]);
+      if (!top) {
+        const tree = await this.c.send('Page.getFrameTree', {}, sessionId).catch(() => null);
+        if (!tree) return out;
+        top = tree.frameTree.frame;
+      }
+      out.push({ type: 'turnstile', url: top.url, sitekey: m[1], frameId: top.id, loaderId: top.loaderId,
+        solved: await inFrame(this.c, sessionId, top.id, TS_FILLED) === true, via: 'frame' });
+    }
+    return out;
+  }
+
+  /** Whether the same CAPTCHA (type and key) is still there and open on the target, frame-found widgets included. */
+  async stillOpen(sessionId, cap) {
+    const now = await this.scan(sessionId);
+    const same = now.find((x) => x.type === cap.type && (x.sitekey || x.captcha_id || x.gt || '') === (cap.sitekey || cap.captcha_id || cap.gt || ''));
+    return !!same && !same.solved;
   }
 
   /** Whether the display's pointer can click (asked once): xdotool reaches the display, and the window manager
@@ -1416,7 +1468,7 @@ class Agent {
     const waitMs = opts.manual ? 0 : this.wait[cap.type] ?? 0;
     for (const end = t0 + waitMs; Date.now() < end;) {
       await sleep(Math.min(WAIT_STEP_MS, Math.max(0, end - Date.now())));
-      if (clicking ? await challengeGone(this.c, sessionId) : !await stillOpen(this.c, sessionId, cap)) return passed(0);
+      if (clicking ? await challengeGone(this.c, sessionId) : !await this.stillOpen(sessionId, cap)) return passed(0);
       // A checkbox shown: no pass is coming by itself; the click (b2) or the solver (c) now.
       if (CHECKBOX_TYPES.has(cap.type) && (!clicking || Date.now() - t0 >= CLICK_AFTER_MS) && await this.challengeBox(sessionId)) break;
     }
@@ -1456,7 +1508,7 @@ class Agent {
       if (m === 'advise') this.advise(view, t0);
     }
     // (c) the solver.
-    const { frameId, loaderId, solved, visible, callback, ...challenge } = cap;
+    const { frameId, loaderId, solved, visible, callback, via, ...challenge } = cap;
     if (opts.action && cap.type === 'recaptcha_v3') challenge.action = opts.action;
     // When, from the detection, the solver is asked (and how long it took): the ladder's timing in the guest's log.
     const t1 = Date.now();
@@ -1495,7 +1547,7 @@ class Agent {
     // rejects the exit. Another exit and the page again from it; else the site is left alone.
     if (CLEARANCE.has(cap.type)) {
       await sleep(SETTLE_MS);
-      if (await stillOpen(this.c, sessionId, cap)) {
+      if (await this.stillOpen(sessionId, cap)) {
         const r = { ...view, outcome: 'failed', code: 'clearance_rejected', ms: Date.now() - t0, solve_id: ans.id, injected: did };
         this.report({ event: 'captcha.failed', ...r });
         if (opts.manual) return r;
@@ -1714,5 +1766,5 @@ async function main(argv) {
 }
 
 module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
-  CF_FRAME, CAPTCHA_FRAME, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
+  CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

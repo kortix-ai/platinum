@@ -34,8 +34,13 @@ const chl = '<!doctype html><html><head><title>Just a moment...</title></head><b
 const widget = '<!doctype html><html><head><title>Sign in</title>'
   + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>'
   + '<body><form><input name="user"><div class="cf-turnstile" data-sitekey="3x00000000000000000000FF"></div></form></body></html>';
+// turnstile.render's form: the widget drawn into a div by script (its frame in a closed shadow root).
+const rendered = '<!doctype html><html><head><title>Checkout</title></head><body><form><input name="card"><div id="w"></div></form>'
+  + '<script>window.ptGo = function () { turnstile.render(document.getElementById("w"), { sitekey: "3x00000000000000000000FF" }); };</script>'
+  + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=ptGo&render=explicit" async defer></script></body></html>';
 http.createServer((req, res) => {
   if (req.url.startsWith('/widget')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(widget); }
+  if (req.url.startsWith('/rendered')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(rendered); }
   if (req.url.startsWith('/cdn-cgi/challenge-platform/')) { res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(''); }
   if (/(^|;\s*)giga_clr=1/.test(req.headers.cookie || '')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<!doctype html><title>welcome</title><h1>welcome</h1>'); }
   res.writeHead(403, { 'content-type': 'text/html' }); res.end(chl);
@@ -188,9 +193,20 @@ def browsers_captcha_wait_ends_on_checkbox(ctx):
 @check("browsers.captcha_widget_click", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_captcha_widget_click(ctx):
     """With captchaClick a Turnstile widget in a sign-in form is clicked once it shows its checkbox and passes free: a passed row, $0, no solve."""
+    _widget_click(ctx, "/widget", "browsers_captcha_widget_click_pass")
+
+
+@check("browsers.captcha_turnstile_render", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_captcha_turnstile_render(ctx):
+    """A Turnstile widget drawn by turnstile.render (its frame in a closed shadow root, out of any DOM read) is found by its frame, clicked with captchaClick and passes free."""
+    _widget_click(ctx, "/rendered", "browsers_captcha_turnstile_render_pass")
+
+
+def _widget_click(ctx, path, metric):
+    """captchaClick granted, a spend cap below one solve (nothing is paid; a pass can only be the click's): the page at
+    `path` in the guest, opened by a client that never clicks, must end with a free passed Turnstile row within 40 s."""
     with browsers_on(ctx), failure_metric(ctx):
         with _granted(ctx, {"captchaSolving": True, "captchaClick": True}):
-            # A spend cap below one solve: whatever happens, nothing is paid; a pass can only be the click's.
             bid, sid, cdp = _create_with_click(ctx, True, {"solve": "auto", "max_spend_usd": 0.001})
             try:
                 _serve(ctx, sid)
@@ -201,7 +217,7 @@ def browsers_captcha_widget_click(ctx):
                     if not a.get("sessionId"):
                         raise Fail(f"no session on a new tab: {t} {a}")
                     t0 = clock()
-                    c.call("Page.navigate", {"url": f"http://localhost:{PORT}/widget"}, session=a["sessionId"], timeout=30)
+                    c.call("Page.navigate", {"url": f"http://localhost:{PORT}{path}"}, session=a["sessionId"], timeout=30)
                     rep, passed = {}, []
                     while not passed and clock() - t0 < 40:
                         time.sleep(1)
@@ -211,8 +227,8 @@ def browsers_captcha_widget_click(ctx):
                     c.close()
                 if not passed:
                     log = ctx.exec(sid, "grep -a 'captcha' /var/log/pt-app.log | grep -v watching | tail -4")[0].strip()
-                    raise Fail(f"captchaClick: the interactive Turnstile widget did not pass within 40 s: {log[-300:]}")
-                ctx.time("browsers_captcha_widget_click_pass", (clock() - t0) * 1000)
+                    raise Fail(f"captchaClick: the interactive Turnstile widget at {path} did not pass within 40 s: {log[-300:]}")
+                ctx.time(metric, (clock() - t0) * 1000)
                 if rep.get("totals", {}).get("spend_usd") != 0 or rep.get("totals", {}).get("solved") != 0:
                     raise Fail(f"the click's pass is not free: {str(rep)[:300]}")
             finally:

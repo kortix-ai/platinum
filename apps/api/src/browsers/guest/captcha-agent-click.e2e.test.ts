@@ -20,6 +20,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS } from '../image';
+import { devtoolsOf, ownDevtoolsPort } from './testChromium';
 
 const { Agent, DETECT, VERDICT } = require('./captcha-agent.cjs');
 
@@ -66,7 +67,16 @@ const site = Bun.serve({
     const u = new URL(req.url);
     const html = (b: string, status = 200) => new Response(b, { status, headers: { 'content-type': 'text/html' } });
     // ?after=<ms>: the checkbox shows that long after the frame loads (1.5 s otherwise).
-    if (u.pathname === '/frame') return html(FRAME.replace('}, 1500);', `}, ${Number(u.searchParams.get('after')) || 1500});`));
+    if (u.pathname === '/frame' || u.pathname.startsWith('/frame/')) return html(FRAME.replace('}, 1500);', `}, ${Number(u.searchParams.get('after')) || 1500});`));
+    if (u.pathname === '/explicit') {
+      // turnstile.render's shape: the widget's frame (its URL names the sitekey) in a closed shadow root, the response
+      // field in the page. A pass (the click) fills it and runs the callback; a token put in the field changes it.
+      return html(`<!doctype html><title>Checkout</title><body><form><input name="card"><div id="w"></div><input type="hidden" name="cf-turnstile-response"></form><script>
+        const root = document.getElementById('w').attachShadow({ mode: 'closed' }); const f = document.createElement('iframe');
+        f.src = 'http://localhost:${site.port}/frame/turnstile/f/av0/rch/abc12/0x4AAAAAAAexplicitWidget00/auto/fbE/new/normal'; f.style = 'width:300px;height:65px;border:0'; root.appendChild(f);
+        const field = document.querySelector('[name=cf-turnstile-response]'); field.addEventListener('change', () => { if (field.value.length > 20) document.title = 'explicit filled'; });
+        addEventListener('message', (e) => { if (e.data.cleared) { field.value = 'EXPLICIT-CLICK-TOKEN-0123456789'; document.title = 'explicit passed'; } });</script></body>`);
+    }
     if (u.pathname.startsWith('/cdn-cgi/challenge-platform/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
     if (u.pathname === '/widget') {
       // A Turnstile widget in a sign-in form: its frame (Cloudflare's, here this site's other origin) shows its checkbox.
@@ -97,24 +107,26 @@ async function cdp(url: string): Promise<{ send: Send; close: () => void }> {
 
 /** Chromium with the guest's switches (headless), or headful on an X display; its browser WebSocket URL. */
 async function launch(display?: string): Promise<string> {
-  const port = 30200 + Math.floor(Math.random() * 1500);
   const profile = mkdtempSync(join(tmpdir(), 'pt-click-test-')); dirs.push(profile);
-  const flags = display
-    ? ['--no-first-run', '--no-default-browser-check', '--no-sandbox', '--ozone-platform=x11', '--window-position=40,60', '--window-size=1280,860', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, 'about:blank']
-    : CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}` : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f);
+  // DevTools on a port Chromium picks, read from this profile (testChromium.ts): only ever this test's Chromium.
+  const flags = ownDevtoolsPort(display
+    ? ['--no-first-run', '--no-default-browser-check', '--no-sandbox', '--ozone-platform=x11', '--window-position=40,60', '--window-size=1280,860', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank']
+    : CHROMIUM_FLAGS.map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f));
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags.map((f) => `'${f}'`).join(' ')}`], { env: { ...process.env, ...(display ? { DISPLAY: display } : {}) }, stdout: 'ignore', stderr: 'ignore' }));
-  for (let i = 0; i < 100; i++) {
-    try { return ((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
-  }
-  throw new Error('Chromium did not start');
+  return (await devtoolsOf(profile)).ws;
 }
 
 /** The agent as main() builds it (auto, solving), with a solver that answers as for a managed exit. */
-async function agentOn(ws: string, o: { click: boolean; display?: string; holdFile?: string; wait?: Record<string, number> }) {
+async function agentOn(ws: string, o: { click: boolean; display?: string; holdFile?: string; wait?: Record<string, number>; token?: boolean }) {
   const seen = { solves: [] as any[], events: [] as any[], log: [] as string[] };
   const a = new Agent({
     url: ws, auto: true, wait: o.wait ?? { cloudflare_challenge: 3000 },
-    solve: async (ch: any) => { seen.solves.push({ ...ch, at: Date.now() }); return { error: 'bound to the browser\'s IP', code: 'needs_own_exit' }; },
+    solve: async (ch: any) => {
+      seen.solves.push({ ...ch, at: Date.now() });
+      // token: a Turnstile solve answers a token, as the solver does; anything else is refused as for a managed exit.
+      if (o.token && ch.type === 'turnstile') return { id: 'cap_TEST', solution: { token: 'SOLVED-TURNSTILE-TOKEN-0123456789' } };
+      return { error: 'bound to the browser\'s IP', code: 'needs_own_exit' };
+    },
     moveExit: async () => ({ moved: false, code: 'exit_move_off' }),
     report: (e: any) => seen.events.push({ ...e, at: Date.now() }), log: (...m: unknown[]) => seen.log.push(m.join(' ')),
     click: o.click, display: o.display ?? null, holdFile: o.holdFile ?? join(tmpdir(), `pt-no-hold-${process.pid}`),
@@ -147,6 +159,19 @@ async function visit(c: { send: Send }, path: string, want: string, ms: number) 
   }
   return { title, ms: Date.now() - t0, sessionId };
 }
+
+// A test's Chromium is its own: two launches that draw the same DevTools port (as two tests can by chance) must not
+// reach one browser. When they did, the second test's client and agent worked the first test's tabs too: the flaky
+// "checkbox comes after its wait" case saw a second solve ask and a click on another test's widget (2026-12-07).
+test.skipIf(!chrome)('two launches never share a Chromium, even when they draw the same port', async () => {
+  const random = Math.random;
+  Math.random = () => 0.5; // every launch draws the same number
+  try {
+    const a = await launch();
+    const b = await launch();
+    expect(b).not.toBe(a);
+  } finally { Math.random = random; }
+}, 60_000);
 
 const suite = chrome ? describe : describe.skip;
 suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with zero client clicks', () => {
@@ -255,6 +280,31 @@ suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with 
       await visit(c, '/widget?late', 'never', 6000);
       expect(seen.solves.map((x) => x.type), JSON.stringify({ log: seen.log, events: seen.events })).toEqual(['turnstile']);
       expect(seen.log.some((l) => /captcha click/.test(l))).toBe(false);
+    } finally { c.close(); }
+  }, 60_000);
+
+  test('a Turnstile widget rendered into a closed shadow root (turnstile.render) is found by its frame: clicked and passed free', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: true, wait: { turnstile: 6000 } });
+      const v = await visit(c, '/explicit', 'explicit passed', 15_000);
+      expect(v.title, JSON.stringify({ log: seen.log, events: seen.events })).toBe('explicit passed');
+      expect(seen.events.find((e) => e.event === 'captcha.detected')).toMatchObject({ type: 'turnstile', sitekey: '0x4AAAAAAAexplicitWidget00' });
+      expect(seen.solves).toEqual([]);
+      expect(await passEvent(seen)).toMatchObject({ type: 'turnstile', rung: 'click', clicks: 1 });
+    } finally { c.close(); }
+  }, 60_000);
+
+  test('the same widget with the click off: solved, and the token put into the page\'s response field', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: false, token: true, wait: { turnstile: 1000 } });
+      const v = await visit(c, '/explicit', 'explicit filled', 15_000);
+      expect(v.title, JSON.stringify({ log: seen.log, events: seen.events })).toBe('explicit filled');
+      expect(seen.solves).toMatchObject([{ type: 'turnstile', sitekey: '0x4AAAAAAAexplicitWidget00' }]);
+      expect(seen.solves[0].via).toBeUndefined();
     } finally { c.close(); }
   }, 60_000);
 

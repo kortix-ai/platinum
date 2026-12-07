@@ -10,9 +10,13 @@ past it is read, not guessed, and read again right before each create. A host wi
 largest plain sandbox (32 GiB) is first brought under it with ballast sandboxes of the org's own, each placed and
 running under the unchanged line.
 
+Ballast is only ever made with the setting unset: with the factor, a ballast box could itself land past a
+host's line. Room other checks give back while the setting settles can grow past the largest plain create;
+the setting is then unset, the room ballasted again and the setting set again, up to REBALLAST_ROUNDS times.
+
 It runs serially (alone after the parallel pass): ballast fills the general pool's sellable RAM for a few
 minutes. It needs the operator key (meta.admin_key_file). For the run it sets the org's maxRamMb to the
-schema's 65,536 and maxTotalRamMb to 16 TiB, and limits.org_max_fleet_share_pct to 100 (one org may
+plain-create cap of 32,768 and maxTotalRamMb to 16 TiB, and limits.org_max_fleet_share_pct to 100 (one org may
 otherwise hold about one host of a two-host region, less than the ballast), and toggles ramOvercommit,
 each time waiting 45 s for the control plane's config refresh and its 30 s region-supply cache. Every
 sandbox is deleted and every value it touched is put back as it was read before the run (or unset),
@@ -38,6 +42,10 @@ FIELDS = ("ramOvercommit", "maxRamMb", "maxTotalRamMb")
 RUN_LIMITS = {"maxRamMb": MAX_ONE_MB, "maxTotalRamMb": 16 * 1024 * 1024}
 SHARE_KEY = "limits.org_max_fleet_share_pct"
 RELEASE_WAIT_S = 120
+# Room other checks give back while ramOvercommit settles can grow past the largest plain create: release gate
+# b755233ee (2026-12-07 04:24) failed on "the roomiest host's room grew to 35172 MB while the setting settled".
+# Each round unsets the setting, ballasts the room back under the line and sets it again (2 settles + ballast).
+REBALLAST_ROUNDS = 3
 
 
 def _admin(ctx):
@@ -190,14 +198,27 @@ def org_ram_overcommit(ctx):
         ctx.metric("unset_answer", code)
 
         # 3. ramOvercommit 2: a create still past the roomiest host's room (read again now) is placed and runs.
-        #    No ballast from here on: with the factor, a ballast box could itself land past a host's line.
-        lane.patch({"set": {"ramOvercommit": FACTOR}})
-        request_pause(ctx, SETTLE_S)
-        room = _max_one_host(ctx)
+        #    No ballast while the setting is set: with the factor, a ballast box could itself land past a host's
+        #    line. Room another check gives back during the settle can grow past the largest plain create; then
+        #    the setting is unset (and settled) again, the room ballasted under the line, and the setting set again.
+        for rounds in range(REBALLAST_ROUNDS + 1):
+            lane.patch({"set": {"ramOvercommit": FACTOR}})
+            request_pause(ctx, SETTLE_S)
+            room = _max_one_host(ctx)
+            if room + STEP_MB <= MAX_ONE_MB:
+                break
+            if rounds == REBALLAST_ROUNDS:
+                raise Fail(f"ramOvercommit {FACTOR}: the roomiest host's room grew to {room} MB while the setting "
+                           f"settled, again after {REBALLAST_ROUNDS} rounds of unset, ballast, set; no create can "
+                           f"step past it")
+            ctx.note(f"ramOvercommit {FACTOR}: the roomiest host's room grew to {room} MB while the setting settled "
+                     f"(round {rounds + 1}); unset, ballast again, set again")
+            lane.patch({"unset": ["ramOvercommit"]})
+            request_pause(ctx, SETTLE_S)
+            _ballast(ctx, made)
+        ctx.metric("reballast_rounds", rounds)
+        ctx.metric("ballast_sandboxes", made[0])
         ask = max(ask, room + STEP_MB)
-        if ask > MAX_ONE_MB:
-            raise Fail(f"ramOvercommit {FACTOR}: the roomiest host's room grew to {room} MB while the setting settled; "
-                       f"no create can step past it")
         code, b = _create(ctx, ask, wait=False)
         if code not in (200, 201, 202) or not b.get("id"):
             raise Fail(f"ramOvercommit {FACTOR}: a {ask} MB create past the roomiest host's {room} MB -> {code}: {str(b)[:200]}")

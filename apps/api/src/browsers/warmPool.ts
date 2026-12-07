@@ -65,8 +65,9 @@ export const poolTtlMs = (): number => { try { return Math.max(2, cfgNumber(K.BR
 /**
  * What a create may ask for and still be served from the pool: what the claim sets (the row's name and
  * metadata, the sandbox's idle timeout and run time), what the claim applies before it hands the browser
- * out (the built-in CAPTCHA solving, `captcha`: its agent goes in at the claim as at a create, after
- * Chromium and the exit), what a pooled browser already is (a fingerprint whose platform is the pool's
+ * out (block_ads: the hosts file a running Chromium follows, service.ts writeAdHosts; the built-in
+ * CAPTCHA solving, `captcha`: its agent goes in at the claim as at a create, after Chromium and the
+ * exit), what a pooled browser already is (a fingerprint whose platform is the pool's
  * default platform and whose country is its managed proxy's), a headless viewport (the claim sizes the
  * running browser's windows to it: only a pooled browser whose own screen holds that window is taken,
  * service.ts claimFromPool), and the bucket itself (headful, the managed proxy's country, restricted
@@ -76,7 +77,7 @@ export const poolTtlMs = (): number => { try { return Math.max(2, cfgNumber(K.BR
  * proxy), so it takes the regular path. A field a later change adds is not in this list, so it takes
  * the regular path too.
  */
-const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access', 'captcha', 'fingerprint', 'viewport']);
+const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access', 'captcha', 'fingerprint', 'viewport', 'block_ads']);
 
 /** The pool a create can be served from, or null when it asks for anything a pooled browser lacks.
  *  `platform`: the platform a pooled browser is drawn with (browsers.default_platform). */
