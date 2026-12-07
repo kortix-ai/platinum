@@ -37,12 +37,19 @@ const SRC_ROOT = import.meta.dir;
 // incidents: 08-01 was the deleted_at stamp, 08-12 was the sandbox.delete
 // enqueue, and state='deleted' alone is equally terminal (hosts.ts's jaildir
 // reaper drops any row whose state is 'deleted' from its keep-set).
-const DESTRUCTIVE: [string, RegExp][] = [
+//
+// The last kind is the route's tombstone reached in-process: sbxCall, internalRequest,
+// a Hono loopback into sandboxesRoute, any helper that sends DELETE /:id to the sandbox
+// route. 'user-delete-sandbox' justifies that route for a request the OWNER sent; an
+// automated caller reaching it in-process must say for itself why it may (the browsers
+// stale-start sweep did not, 2026-12-03). DELETE of a template's /:id is not a sandbox.
+const DESTRUCTIVE: [string, RegExp, RegExp?][] = [
   ['deleted_at (sql)',   /deleted_at\s*=\s*(?:NOW\(\)|now\(\)|CASE)/],
   ['deletedAt (orm)',    /deletedAt\s*[:=]\s*new Date\(\)/],
   ['state=deleted (sql)', /state\s*=\s*'deleted'/],
   ['state=deleted (orm)', /state:\s*'deleted'/],
   ['sandbox.delete',     /op:\s*'sandbox\.delete'/],
+  ['sandbox route DELETE (in-process)', /'DELETE',\s*(?:`\/\$\{[^}`]+\}`|'\/'\s*\+\s*[\w.]+)\s*[,)]/, /templates(?:Route|Call)\b/],
 ];
 
 // A whole browser deleted in-process (browsers/service.ts deleteBrowser: its sandbox through
@@ -50,6 +57,10 @@ const DESTRUCTIVE: [string, RegExp][] = [
 // own auth (c.get('auth')): the owner asking. Any other caller (a sweep, a reaper) acts with nobody
 // asking at that moment, so it is a site like any other.
 DESTRUCTIVE.push(['browser delete (in-process)', /(?<!function )\bdeleteBrowser\((?!c\.get\('auth'\))/]);
+// A browser's sandbox deleted by its service acting for nobody (a reaper, a sweep): the same in-process
+// DELETE /v1/sandboxes/:id, reached through the service's own helpers with a system caller (ownerOf).
+// The warm pool's keeper (browsers/warmPool.ts) deletes a pooled browser's sandbox as its org (poolAuth): nobody asked either.
+DESTRUCTIVE.push(['browser sandbox delete as the system', /\b(?:failAndClean|deleteSandboxes)\((?:ownerOf|poolAuth)\(/]);
 
 // A JSON response body naming a state is a report, not a write. Excluding it is
 // what keeps `return c.json({ ...sbx, state: 'deleted' })` in the Daytona compat
@@ -107,7 +118,7 @@ function scan(): Found[] {
     });
     code.forEach((l, i) => {
       if (NOT_A_WRITE.test(l)) return;
-      const kind = DESTRUCTIVE.find(([, re]) => re.test(l))?.[0];
+      const kind = DESTRUCTIVE.find(([, re, not]) => re.test(l) && !not?.test(l))?.[0];
       if (!kind) return;
       const near = markers
         .filter((m) => m.line >= i - MARKER_WINDOW_ABOVE && m.line <= i + MARKER_WINDOW_BELOW)
@@ -161,6 +172,26 @@ test('every destructive site is registered in DESTROY_SITES', () => {
   ).toBe(0);
 });
 
+test('an in-process DELETE of a sandbox by id is a destructive site; a template or a sub-resource is not', () => {
+  // Mutant: drop the rule, and the browsers stale-start sweep's sandbox delete (2026-12-03)
+  // hides behind the route's 'user-requested' entry again.
+  const kind = (l: string) => DESTRUCTIVE.find(([, re, not]) => re.test(l) && !not?.test(l))?.[0] ?? null;
+  for (const l of [
+    "const res = await sbxCall(auth, 'DELETE', `/${sid}`);",
+    "await loopback(sandboxesRoute, auth, 'DELETE', `/${sbxId}`);",
+    "unwrap<any>(await internalRequest(auth, 'DELETE', '/' + full));",
+    "const r = await sbx(orgId, 'DELETE', `/${id}`);",
+    "await call('DELETE', `/${id}`).catch(() => {});",
+  ]) expect(kind(l), l).toBe('sandbox route DELETE (in-process)');
+  for (const l of [
+    "await loopback(templatesRoute, auth, 'DELETE', `/${tplId}`);",
+    "const r = await templatesCall(await authFor(orgId), 'DELETE', `/${t.id}`);",
+    "const del = await sbxCall(auth, 'DELETE', `/${sid}/expose/${BROWSER_PORT}`);",
+    "const res = await internalRequest(auth, 'DELETE', `/${full}/files`, undefined, { path });",
+    "if (!finished || rec?.timed_out) await call('DELETE', p).catch(() => {});",
+  ]) expect(kind(l), l).toBeNull();
+});
+
 test('DESTROY_SITES matches the source exactly — file and line count', () => {
   const found = scan().filter((f) => f.key && f.key in DESTROY_SITES);
   const actual = new Map<string, Found[]>();
@@ -189,9 +220,14 @@ test('DESTROY_SITES matches the source exactly — file and line count', () => {
 // justification the next reader would trust, which is the whole failure mode
 // this file exists to prevent. So the proof must appear in the destructive
 // statement's own window, and PROOFS is the one place a label maps to it.
-const PROOFS: Partial<Record<string, { token: string; what: string }>> = {
+const PROOFS: Partial<Record<string, { token: string | string[]; what: string }>> = {
   'restorable-checked': { token: 'RESTORABLE', what: 'filter on RESTORABLE' },
   'never-held-data': { token: 'neverHeldData(', what: 'call neverHeldData()' },
+  // The stale-start sweep's delete reads ready_at IS NULL itself; the stranded-start reaper's go through
+  // failNeverReady()/failedNeverReady(), which require it.
+  // A pooled browser (browsers/warmPool.ts) is handed out only by the claim that clears its pool_key: the
+  // retire's UPDATE requires the key still set.
+  'never-handed-out': { token: ['ready_at IS NULL', 'NeverReady(', 'isNotNull(browsers.poolKey)'], what: 'read the browser\'s ready_at IS NULL, or fail the browser through failNeverReady() or pick it through failedNeverReady() (both require ready_at IS NULL), or require a pooled browser\'s pool_key still set (isNotNull(browsers.poolKey))' },
 };
 
 test('a safe label is backed by the proof at that site, not merely in that file', () => {
@@ -203,7 +239,7 @@ test('a safe label is backed by the proof at that site, not merely in that file'
     const proof = PROOFS[entry.safety];
     if (!proof) continue;
     for (const site of byKey.get(key) ?? []) {
-      expect(site.proof.includes(proof.token),
+      expect([proof.token].flat().some((t) => site.proof.includes(t)),
         `DESTROY_SITES['${key}'] is labelled '${entry.safety}', but ${site.file}:${site.line} does not ` +
         `${proof.what} anywhere in its statement:\n    ${site.text}\n` +
         `  Either gate the statement or label it 'UNSAFE' — an honest UNSAFE gets fixed, ` +

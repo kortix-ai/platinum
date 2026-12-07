@@ -19,7 +19,7 @@ import { flushRequestUsage } from './requestMeter';
 import { db } from './db/client';
 import { billingReadDb } from './billingReadDb';
 import { billingEvents, sandboxes } from './db/schema';
-import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
+import { usagePeriod, usageWindow, usageSeries, usageMicros, USAGE_DIVISORS } from './usageSource';
 import { HOUR_MS, rollupCoverage } from './adminRollups';
 import { sql } from 'drizzle-orm';
 export { billingReadDb };
@@ -36,7 +36,7 @@ import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
-import { noteBillingSamplerHere, refreshBillingCycleGauges } from './billingCycleGauges';
+import { noteBillingSamplerHere, refreshBillingCycleGaugesIfDue } from './billingCycleGauges';
 import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
 import { pruneResidentialSessions } from './residentialGrants';
@@ -196,10 +196,12 @@ export function startBillingSampler(): void {
             .finally(() => { workerStorageRunning = false; });
         }
       }
-      // The two /metrics billing gauges too slow to compute per scrape, read once
-      // this cycle's settlement has landed (billingCycleGauges.ts). Beside the
-      // loop, not awaited: a slow read must never delay the next settlement.
-      void refreshBillingCycleGauges(db);
+      // The two /metrics billing gauges too slow to compute per scrape, read
+      // after a cycle's settlement has landed (billingCycleGauges.ts), at most
+      // every GAUGES_REFRESH_MS and on the billing loops' own read client, never
+      // a request connection (a ~22 s read there, every cycle, on 2026-12-07).
+      // Beside the loop, not awaited: a slow read must never delay the next settlement.
+      void refreshBillingCycleGaugesIfDue(billingReadDb());
       // Absorbed work per org (internalCosts.ts): not metering, so it runs in
       // every billing mode.
       if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
@@ -396,6 +398,30 @@ import type { SamplePrices } from './billingMeter';
 // removes. The key is deliberately NOT in the config REGISTRY: it is runtime
 // state, not an operator setting, and loadConfig ignores unknown keys. Same
 // pattern alert-cron uses for alert.last_delivered and the fleet-breach streak.
+/**
+ * The API runner VMs (metadata runner=api) among `ids`: one primary-key
+ * lookup. Empty for none, so a region with no runners pays one trivial
+ * statement per settlement chunk.
+ */
+async function apiRunnerIdsOf(ids: string[]): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const rows = await billingReadDb().execute(sql`
+    SELECT id FROM ${sandboxes} WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`,`)})
+       AND metadata->>'runner' = 'api'`) as unknown as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * A cycle debit's API runner share: `runnerMicros` maps each runner VM it paid
+ * for to the µ$ of it, rounded as the debit is (billingSettlementShip.ts).
+ * Only runner VMs are listed, so an ordinary org's debit carries nothing more.
+ */
+export function runnerShare(runners: Map<string, number>): { runnerMicros?: Record<string, number> } {
+  const out: Record<string, number> = {};
+  for (const [id, m] of runners) { const r = Math.round(m); if (r > 0) out[id] = r; }
+  return Object.keys(out).length ? { runnerMicros: out } : {};
+}
+
 type SettlementClaim = {
   id: string; observed: string; storageObserved: string; next: string; nextStorage: string;
   orgId: string; openVer: number; needsResumeFence: boolean;
@@ -942,6 +968,11 @@ export async function sampleUptime(
                    <= now() - ${sql.raw(`interval '${archivedSecs} seconds'`)})
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+         -- A browser's sandbox until the browser is handed out (billingHold.ts): its hand-out
+         -- moves the watermark to that instant, and a create that fails bills nothing of its start.
+         -- On the watermark, not the sandbox: the walk stays an index-only scan of
+         -- sandboxes_billable_cover_idx (hotPathIndexes.int.test.ts).
+         AND w.held IS NOT TRUE
          -- A SHAPE THAT CAN METER NOTHING IS NOT A CANDIDATE.
          --
          -- cpu=0, ram_mb=0, disk_gb=0 rows are filtered out again a few lines
@@ -1215,11 +1246,23 @@ export async function sampleUptime(
       // roughly 7% at the default of 16 — and it is only paid when there is
       // more than one chunk to make.
       for (const claims of settlementChunks(allClaims, settleOrgsPerTx)) {
+      // Which of this chunk's charged sandboxes are API runner VMs (metadata
+      // runner=api): their share of each cycle debit is recorded on it, for the
+      // free runner minutes (runners/allowance.ts). Looked up by primary key,
+      // once per chunk and before its transaction, for enforced orgs only: the
+      // candidate scan above stays index-only (it never reads metadata).
+      let runnerIds: Set<string>;
+      try { runnerIds = await apiRunnerIdsOf(claims.filter((c) => enforced.get(c.orgId)).map((c) => c.id)); }
+      catch (e: any) {
+        // Nothing is claimed yet: these sandboxes are billed next cycle, as a failed chunk's are.
+        console.warn(`[billing] runner lookup err (${claims.length} sandboxes deferred, nothing billed or charged): ${e.message}`);
+        continue;
+      }
       const pending: SampleRow[] = [];
       // Keyed by (org, period), not org: one batch can settle usage that ended
       // in two different months, and each month is its own accrual row and its
       // own ledger debit.
-      const batchOwed = new Map<string, { orgId: string; periodMs: number; micros: number; boxes: number }>();
+      const batchOwed = new Map<string, { orgId: string; periodMs: number; micros: number; boxes: number; runners: Map<string, number> }>();
       let claimedIds: string[] = [];
       let batchDebited = 0;
       let batchKeys: string[] = [];
@@ -1457,11 +1500,12 @@ export async function sampleUptime(
             for (const row of rowsBySandbox.get(c.id) ?? []) {
               const periodMs = periodOf(row.tsMs);
               const k = `${c.orgId} ${periodMs}`;
-              const agg = batchOwed.get(k) ?? { orgId: c.orgId, periodMs, micros: 0, boxes: 0 };
+              const agg = batchOwed.get(k) ?? { orgId: c.orgId, periodMs, micros: 0, boxes: 0, runners: new Map<string, number>() };
               // Counted once per (sandbox, period), matching what `boxes`
               // reports: how many sandboxes this debit is paying for.
               if (!seen.has(periodMs)) { agg.boxes++; seen.add(periodMs); }
               agg.micros += row.micros;
+              if (runnerIds.has(c.id)) agg.runners.set(c.id, (agg.runners.get(c.id) ?? 0) + row.micros);
               batchOwed.set(k, agg);
             }
           }
@@ -1510,7 +1554,7 @@ export async function sampleUptime(
             owedRows.push({
               key: `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}:p${periodStart}`,
               kind: 'sampler', target: 'debit', orgId, periodStart, micros: agg.micros, bumpDebited: accWrite,
-              metadata: { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart },
+              metadata: { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart, ...runnerShare(agg.runners) },
             });
           }
           batchKeys = await recordSettlementRows(tx, owedRows);
@@ -1782,6 +1826,16 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
 // writes every 60s — no new collection, no host overhead. cpu-seconds are
 // vCPU-seconds (quantity = seconds × vcpu); the ram_mb rows were stored ÷10
 // (see emitUptimeRow's bigint workaround) so we ×10 to recover MB-seconds.
+//
+// The residential proxy is a sandbox's own charge too (egressMetering.ts,
+// sandbox.residential_proxy, priced per GiB), and for a browser on the managed
+// proxy it is most of what the sandbox costs: on Dev 2026-12-05 a browser that
+// pulled 30 MB billed $0.0116 of compute and $0.224 of proxy. Both per-sandbox
+// views used to leave it out, so that browser read $0.0117 per sandbox while the
+// org total carried the $0.224. Egress (sandbox.egress, $0.04/GiB) stays out: one
+// row per sandbox-hour with traffic is most of an org's raw rows (297k in 30
+// days on the largest org, 2026-12-05) for a small share of the money.
+const PER_SANDBOX_EVENT_TYPES = sql`('sandbox.uptime', 'sandbox.requests', 'sandbox.residential_proxy')`;
 
 type SandboxUsage = {
   since: string;
@@ -1791,8 +1845,9 @@ type SandboxUsage = {
   ram_gb_hours: number;    // GB-hours
   storage_gb_hours: number; // GiB-hours of disk (0 unless flags.bill_storage on)
   requests: number;         // external requests through the sandbox proxy (src/requestMeter.ts)
+  residential_bytes: number; // bytes through the residential proxy, both directions (egressMetering.ts)
   cost_usd: number;
-  cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number };
+  cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number; residential: number };
 };
 
 // Single-sandbox roll-up. Caller MUST org-scope the sandbox first (so a leaked
@@ -1807,10 +1862,11 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
       FROM ${usageWindow(since)} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id = ${sandboxId}
-       AND event_type IN ('sandbox.uptime', 'sandbox.requests')
+       AND event_type IN ${PER_SANDBOX_EVENT_TYPES}
      GROUP BY size_class
   `);
   let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0, storGibSec = 0, storMicros = 0, requests = 0, reqMicros = 0;
+  let resiBytes = 0, resiMicros = 0;
   for (const r of (rows as any[])) {
     if (r.size_class === 'cpu')     { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
     // RAM: accumulate both the legacy MB-second rows (×10) and the new
@@ -1820,6 +1876,8 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     // storage: quantity is GiB-seconds, price is per GiB-HOUR → micros is ×3600.
     if (r.size_class === 'storage') { storGibSec = Number(r.units); storMicros = Number(r.micros) / 3600; }
     if (r.size_class === 'requests') { requests = Number(r.units); reqMicros = Number(r.micros); }
+    // residential: quantity is bytes, price is per GiB.
+    if (r.size_class === 'residential_bytes') { resiBytes = Number(r.units); resiMicros = Number(r.micros) / USAGE_DIVISORS.residential_bytes; }
   }
   return {
     since: since.toISOString(),
@@ -1829,12 +1887,14 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     ram_gb_hours: +(ramMbSec / 1024 / 3600).toFixed(4),
     storage_gb_hours: +(storGibSec / 3600).toFixed(4),
     requests,
-    cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros) / 1_000_000).toFixed(6),
+    residential_bytes: resiBytes,
+    cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros + resiMicros) / 1_000_000).toFixed(6),
     cost_breakdown_usd: {
       cpu: +(cpuMicros / 1_000_000).toFixed(6),
       ram: +(ramMicros / 1_000_000).toFixed(6),
       storage: +(storMicros / 1_000_000).toFixed(6),
       requests: +(reqMicros / 1_000_000).toFixed(6),
+      residential: +(resiMicros / 1_000_000).toFixed(6),
     },
   };
 }
@@ -1869,13 +1929,14 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
            COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.uptime' AND be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
+           COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.residential_proxy' THEN be.quantity END), 0) AS residential_bytes,
            COALESCE(SUM(${usageMicros('be')}), 0)                                         AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
       LEFT JOIN runner_vms rv ON rv.sandbox_id = be.sandbox_id AND rv.org_id = be.org_id
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
-       AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
+       AND be.event_type IN ${PER_SANDBOX_EVENT_TYPES}
      GROUP BY be.sandbox_id, s.name, rv.label, rv.repo
      ORDER BY micros DESC
      LIMIT ${lim + 1}
@@ -1901,6 +1962,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
       disk_gb_hours: +Number(r.disk_gib_hours ?? 0).toFixed(4),
+      residential_bytes: Number(r.residential_bytes ?? 0),
       cost_usd: +(Number(r.micros) / 1_000_000).toFixed(6),
     })),
   };

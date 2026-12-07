@@ -14,7 +14,6 @@ The check reads what a recipient would get:
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import subprocess
 import time
@@ -27,14 +26,9 @@ _REL = pathlib.Path("apps") / "api" / "src" / "email" / "templates"
 
 
 def templates_dir() -> pathlib.Path | None:
-    """The checkout's email templates. The lane runs a copy of verify/giga that may sit outside a full checkout,
-    so look beside it, under GIGA_REPO, and above the working directory; None when none of them has the frame."""
-    roots = [web.REPO, *(pathlib.Path(os.environ[k]) for k in ("GIGA_REPO", "PT_REPO") if os.environ.get(k))]
-    roots += [pathlib.Path.cwd(), *pathlib.Path.cwd().parents]
-    for r in roots:
-        if (r / _REL / "layout.ts").exists():
-            return r / _REL
-    return None
+    """The checkout's email templates, wherever this copy of verify/giga sits (gutil.find_in_repo)."""
+    layout = g.find_in_repo(_REL / "layout.ts")
+    return layout.parent if layout else None
 
 # Renders all 20 customer emails with the checkout's templates and prints their HTML as a JSON list.
 RENDER = r"""

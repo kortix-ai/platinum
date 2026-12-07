@@ -21,7 +21,9 @@
 //  4. drop  → every Deny CIDR          ('0.0.0.0/0' here = default-deny), each
 //     preceded by a rate-limited NFLOG copy
 //     when the caller asks for one
-//  5. accept                           (terminal: absent policy, egress is open)
+//  5. accept                           (terminal: absent policy, egress is open;
+//     a WebOnly policy drops here instead,
+//     after a rate-limited NFLOG copy)
 //
 // ── Why the host re-validates ───────────────────────────────────────────────
 // Every CIDR reaches `nft ... ip daddr <cidr> ...` in root argv, where nft
@@ -63,6 +65,14 @@ type Wire struct {
 	// the control plane hands out (upstream.go), except for Bypass hosts.
 	Upstream bool     `json:"upstream"`
 	Bypass   []string `json:"bypass"`
+	// WebOnly (requires Upstream): the sandbox reaches the internet through
+	// the egress proxy alone, TCP :80/:443. Every other packet it sends is
+	// dropped, except DNS to the AllowDNS resolvers. The control plane sets it
+	// for a managed-proxy browser (apps/api/src/api/network.ts
+	// browserResidential): without it Chromium's other ports (a page on :8080,
+	// Google's GCM on :5228) and its DNS left from this host's address. An
+	// agent that predates the field ignores it and leaves those open, as before.
+	WebOnly bool `json:"webOnly"`
 }
 
 // Rule is a per-host request transform.
@@ -96,6 +106,9 @@ type Policy struct {
 	// to a host matching Bypass (same domain syntax as Domains).
 	Upstream bool
 	Bypass   []string
+	// WebOnly: nothing leaves the sandbox past the egress chain but DNS to
+	// AllowDNS; its :80/:443 are redirected to the proxy before the chain.
+	WebOnly bool
 
 	// raw copies, kept so the nft builder emits exactly the strings that were
 	// validated rather than re-formatting a netip.Prefix into something subtly
@@ -221,10 +234,10 @@ func Parse(w Wire) (*Policy, error) {
 			return nil, fmt.Errorf("mode must be allow|deny")
 		}
 		w.Domains, w.AllowDNS, w.Rules, w.Proxy = nil, nil, nil, false
-		w.Upstream, w.Bypass = false, nil
+		w.Upstream, w.Bypass, w.WebOnly = false, nil, false
 	}
 
-	p := &Policy{Proxy: w.Proxy, Upstream: w.Upstream}
+	p := &Policy{Proxy: w.Proxy, Upstream: w.Upstream, WebOnly: w.WebOnly}
 	var err error
 	if p.Allow, p.allowRaw, err = parseCIDRList(w.Allow, "allow"); err != nil {
 		return nil, err
@@ -299,6 +312,15 @@ func Parse(w Wire) (*Policy, error) {
 			return nil, fmt.Errorf("bypass: %w", err)
 		}
 		p.Bypass = append(p.Bypass, n)
+	}
+	// WebOnly is a narrowing of the upstream's datapath: on its own there is no
+	// proxy to carry :80/:443, and an address allow would read as "this address
+	// on every port" while the chain's terminal drop refuses it.
+	if w.WebOnly && !w.Upstream {
+		return nil, fmt.Errorf("webOnly requires upstream")
+	}
+	if w.WebOnly && len(p.Allow) > 0 {
+		return nil, fmt.Errorf("webOnly admits no address allow (%d given)", len(p.Allow))
 	}
 	// Domain filtering without a default-deny is a no-op that READS like a
 	// restriction. The CP rejects it; refuse it here too rather than install a
@@ -826,6 +848,19 @@ func (p *Policy) FilterRulesLogged(logPrefix string) [][]string {
 	// Terminal verdict. Explicit rather than falling through to the generic
 	// forward chain so the chain's meaning is readable in `nft list ruleset`
 	// without knowing what follows the jump.
+	//
+	// WebOnly ends in a drop instead. Its :80/:443 never reach this chain (the
+	// nat redirect takes them to the proxy first, see RedirectRules), and DNS
+	// to its resolvers was accepted above, so what is left is TCP to any other
+	// port, ICMP and DNS to other resolvers: all of it would leave from this
+	// host's address, around the upstream. Parse refuses an address allow with
+	// it, so nothing above reopens another port.
+	if p.WebOnly {
+		if logPrefix != "" {
+			rules = append(rules, DropLogRule(logPrefix))
+		}
+		return append(rules, []string{"drop"})
+	}
 	rules = append(rules, []string{"accept"})
 	return rules
 }
@@ -927,6 +962,11 @@ func (p *Policy) Fingerprint() string {
 	w("r=", rs)
 	w("b=", p.Bypass)
 	fmt.Fprintf(&b, "u=%v;p=%v", p.Upstream, p.Proxy)
+	// Only when set, so every policy without it fingerprints exactly as before
+	// the field existed.
+	if p.WebOnly {
+		b.WriteString(";w=true")
+	}
 	return b.String()
 }
 

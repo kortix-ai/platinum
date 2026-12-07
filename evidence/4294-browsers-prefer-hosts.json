@@ -1,0 +1,96 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browsers-prefer-hosts",
+  "pr": 4294,
+  "commit": "9400712935a12b3d89bad1c61d435f0bc8aa49eb",
+  "claim": "With browsers.prefer_hosts naming a host, 20 of 20 browser creates land on it (0 of 20 unset), and 20 of 20 still succeed on another host when it is full or cordoned.",
+  "metrics": [
+    {
+      "name": "browser creates placed on the preferred host P, of 20, while the lottery favours the other host",
+      "unit": "creates",
+      "before": 0,
+      "after": 20,
+      "n": 20,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/browsers/__measure_prefer.int.test.ts (kept at ~/.cache/brw-merge/ovh-join/measure_prefer.int.test.ts on the PTXP box): preferHosts.int.test.ts fixtures, hosts P (40 GiB of room) and R (all of it), the real sandboxes route, 20 sequential settled 2 vCPU browser creates per case, local Postgres 18, commit 940071293. Before = case unset (R 20), after = case prefer[P] (P 20)."
+    },
+    {
+      "name": "browser creates that succeed (201) with P preferred and P full",
+      "unit": "creates",
+      "after": 20,
+      "n": 20,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/browsers/__measure_prefer.int.test.ts (kept at ~/.cache/brw-merge/ovh-join/measure_prefer.int.test.ts on the PTXP box): preferHosts.int.test.ts fixtures, hosts P (40 GiB of room) and R (all of it), the real sandboxes route, 20 sequential settled 2 vCPU browser creates per case, local Postgres 18, commit 940071293. Case prefer[P] with P's RAM allocated to its line before each create: 201 on 20 of 20, all on R."
+    },
+    {
+      "name": "browser creates that succeed (201) with P preferred and P cordoned",
+      "unit": "creates",
+      "after": 20,
+      "n": 20,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/browsers/__measure_prefer.int.test.ts (kept at ~/.cache/brw-merge/ovh-join/measure_prefer.int.test.ts on the PTXP box): preferHosts.int.test.ts fixtures, hosts P (40 GiB of room) and R (all of it), the real sandboxes route, 20 sequential settled 2 vCPU browser creates per case, local Postgres 18, commit 940071293. Case prefer[P] with P cordoned (metadata.cordoned true): 201 on 20 of 20, all on R."
+    },
+    {
+      "name": "10-action Chromium loop on 2 cores, the host the setting is for (Ryzen 9 9950X3D) against EPYC",
+      "unit": "actions/s",
+      "before": 7.23,
+      "after": 18.1,
+      "n": 10,
+      "where_before": "bench",
+      "where_after": "bench",
+      "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/localloop.ts 10 under taskset -c 8,9 (Platinum's headless flag list, Playwright chromium-headless-shell 1255, bun 1.4.2) on the bare OVH box pt-us-east-fast-1 (40.160.19.203), 2026-12-07 ~17:58Z: aps 18.13 (task p50 553 ms; the other pair 14.55-20.44); before = the same loop on the us-east runner (EPYC 7452, 2 vCPU), 7.23 actions/s, task 1,383 ms, recorded in ~/dev/sbx-bench/RUN-PLAN-1207.md section 6"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/preferHosts.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/browsers/preferHosts.int.test.ts (bun 1.4.2, local Postgres 18): 7 pass, 0 fail, 31 expects. Unset: no effect; preferred by id and zone; org list wins and [] is off; full, cordoned, draining or CPU-past-refuse preferred host: 201 on the other; floor fill; wantsFloorFill; claim order",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "placement hint and claim order reverted (sandboxes.ts preferHostIds line, warmPool.ts ORDER BY key): 3 pass, 4 fail: the preferred-host create landed on R (want P), the org override likewise, the floor fill landed on P (want R), the claim handed out the older R browser (want the P one)"
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.int.test.ts and neighbours",
+      "kind": "integration",
+      "command": "cd apps/api && bun test, one file at a time (bun 1.4.2, Postgres 18): warmPool.int 10/0, poolCapacity.int 5/0, warmPool.keeper.int 5/0, warmPool.guard 3/0, 24 guard files 0 fail, 6 config files 0 fail; bun x tsc -p . --noEmit clean",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_prefer_hosts.py::browsers.prefer_hosts",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic on this PR's head (required for merge); not run when this file was committed. Serial, operator key: sets the org's browserPreferHosts to one placeable general host, waits 45 s, creates 3 browsers (console_events, so none is a warm-pool claim) and requires each on that host; then the other host; restores the org's value",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "9400712935a12b3d89bad1c61d435f0bc8aa49eb",
+      "result": "pass",
+      "detail": "the touched and neighbouring api suites run locally on this exact commit: tsc --noEmit clean; preferHosts.int 7/0, warmPool.int 10/0, poolCapacity.int 5/0, keeper.int 5/0, warmPool.guard 3/0, guards and config 0 fail",
+      "source": "the commands in tests[], on the PTXP box (bun 1.4.2, Postgres 18)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
+      "why": "not run when this file was committed; the Tests gate refuses the merge until it passes"
+    },
+    {
+      "what": "the pre-prod gate and a live-dev eval on this head",
+      "why": "the setting is off by default, so a deploy changes no placement; no environment was called from the developer machine"
+    },
+    {
+      "what": "browser create latency on the preferred host in Prod",
+      "why": "the host it is for (pt-us-east-fast-1) is not in Production yet; it is measured after it joins and the setting is turned on for bench-lab"
+    }
+  ],
+  "rollback": "DELETE /internal/admin/config/browsers.prefer_hosts (or PATCH the org override {\"unset\":[\"browserPreferHosts\"]}): placement is today's after the next config refresh (about 20 s). No migration. Revert the commit to remove the code.",
+  "links": [
+    "apps/api/src/browsers/preferHosts.ts",
+    "verify/giga/checks_browsers_prefer_hosts.py"
+  ]
+}

@@ -14,7 +14,8 @@
 // helper below reads the live map through the config cache (a cheap Map lookup)
 // and stays SYNCHRONOUS — the scheduler hot path is unchanged.
 import { configuredPublicApiUrl } from './publicUrl';
-import { DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
+import { DATACENTER_COUNTRIES, DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
+import { SUPPORTED_COUNTRIES } from './browsers/fingerprint';
 import { cfgJson, K } from './config';
 import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 
@@ -86,6 +87,49 @@ export function normalizeToPublicRegion(input: string | null | undefined): strin
 
 export const listRegions = () =>
   Object.entries(getRegions()).map(([key, d]) => ({ key, label: d.label, datacenters: d.datacenters }));
+
+/** The country of a datacenter or zone name: the DATACENTER_COUNTRIES prefix it is or starts
+ *  with (nl-ams-2 is nl-ams). Null for a name that names no country (eu-west, eu-west-1). */
+export function countryOfDatacenter(name: string | null | undefined): string | null {
+  const n = typeof name === 'string' ? name.trim().toLowerCase() : '';
+  if (!n) return null;
+  for (const [prefix, cc] of Object.entries(DATACENTER_COUNTRIES)) {
+    if (n === prefix || n.startsWith(`${prefix}-`)) return cc;
+  }
+  return null;
+}
+
+/** Where a host is: its datacenter tag (hosts.region) and zone. */
+export type HostPlace = { region: string; zone?: string | null };
+
+/**
+ * The country a public region's sandboxes appear to be in when they use no proxy.
+ *
+ * The live map's egress_country when it names one (an override). Else from the hosts a create
+ * there may land on, which the caller reads (`hosts`: those in the region's datacenters count,
+ * each by its zone, else its datacenter tag); with none, from the region's datacenters as the map
+ * lists them. One country across every one of them is the answer. Null when they disagree, when
+ * any names no country, or for no region or an unknown one: a browser there keeps the US default.
+ */
+export function egressCountryForRegion(publicRegion: string | null | undefined, hosts: readonly HostPlace[] = []): string | null {
+  if (!publicRegion) return null;
+  const R = getRegions();
+  if (!Object.hasOwn(R, publicRegion)) return null;
+  // Admin-edited JSON: only a country the browser fingerprint supports counts as an override. A
+  // write naming another is refused (config.ts validatePlacementRegions), but a stored value is never
+  // judged at load, so one that is not usable here is skipped and the hosts decide.
+  const set = R[publicRegion]?.egress_country;
+  const override = typeof set === 'string' ? set.trim().toUpperCase() : '';
+  if (SUPPORTED_COUNTRIES.includes(override)) return override;
+  const dcs = R[publicRegion]?.datacenters;
+  if (!Array.isArray(dcs) || !dcs.length) return null;
+  const here = hosts.filter((h) => dcs.includes(h.region));
+  const countries = new Set(here.length
+    ? here.map((h) => countryOfDatacenter(h.zone) ?? countryOfDatacenter(h.region))
+    : dcs.map((dc) => countryOfDatacenter(dc)));
+  const [only] = countries;
+  return countries.size === 1 && only ? only : null;
+}
 
 /** The bucket a public region's hosts materialize from, or null when the map
  *  does not say (single-bucket deployment, or an unknown region). See

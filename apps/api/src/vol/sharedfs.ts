@@ -27,8 +27,9 @@
 // advisory lock of the volume. Past it a mount is refused at once with 409
 // sharedfs_writers_full, never queued into a timeout.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { volumeMounts } from '../db/schema';
 import { K, retiredNumber } from '../config';
 import { VolConflict } from './commits';
@@ -52,18 +53,23 @@ export function isSharedfs(v: { fsType?: string | null } | null | undefined): bo
  * The type a create asks for, from the request alone: the same request makes
  * the same type whatever the fleet is doing. Absent: sharedfs, the default
  * for every new volume (product decision, 2026-11-18); block is the explicit
- * opt-in. A request that names sync_mode, a block-only field, without a type
- * is block, as it always was. Whether a host serves shared volumes now is the
- * caller's check (createFsType): an explicit sharedfs create where none does
- * is refused, never turned into block; an untyped one is block there.
+ * opt-in. A request that names sync_mode or retention, block-only fields,
+ * without a type is block, as it always was for sync_mode. Whether a host
+ * serves shared volumes now is the caller's check (createFsType): an explicit
+ * sharedfs create where none does is refused, never turned into block; an
+ * untyped one is block there.
  */
 export function parseFsType(body: Record<string, unknown> | null | undefined): FsType | { problem: string } {
   const v = body?.type;
   const syncMode = body?.sync_mode !== undefined && body?.sync_mode !== null && body?.sync_mode !== '';
-  if (v === undefined || v === null || v === '') return syncMode ? 'block' : 'sharedfs';
+  const retention = body?.retention !== undefined && body?.retention !== null;
+  if (v === undefined || v === null || v === '') return syncMode || retention ? 'block' : 'sharedfs';
   if (v === 'sharedfs' || v === 'block') {
     if (v === 'sharedfs' && syncMode) {
       return { problem: 'sync_mode applies to block volumes only; a sharedfs volume is always shared live' };
+    }
+    if (v === 'sharedfs' && retention) {
+      return { problem: 'retention applies to block volumes only: a shared volume keeps its history on the default policy' };
     }
     return v;
   }
@@ -138,19 +144,47 @@ export function sharedfsSpecProblem(s: { mountPath: string; ref?: unknown; exclu
  * and the drive converter's flip all meet the cap here.
  */
 export async function admitSharedfsWriter(tx: Tx, volumeId: string, readOnly: boolean, exclude: string[] = []): Promise<void> {
-  if (readOnly) return;
+  const c = sharedfsWriterChecks(volumeId, readOnly, exclude);
+  if (c.queries.length) c.check(await Promise.all(inOrder(tx, c.queries)));
+}
+
+/**
+ * admitSharedfsWriter's lock and count, for a transaction that sends them in
+ * one batch (db/pipeline.ts inOrder): `queries` in this order (none for a
+ * read-only mount), then `check` with their answers in the same order, which
+ * throws what admitSharedfsWriter would. The count runs once the lock is held.
+ */
+export function sharedfsWriterChecks(volumeId: string, readOnly: boolean, exclude: string[] = [], opts: { refuseInSql?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
+  if (readOnly) return { queries: [], check() {} };
   const cap = sharedfsWriterCap();
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sharedfs:' + volumeId}))`);
   const ex = exclude.length ? sql`AND id NOT IN (${sql.join(exclude.map((id) => sql`${id}`), sql`, `)})` : sql``;
-  const rows = await tx.execute(sql`
+  const full = (n: number) => new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
+  const count = sql`
     SELECT count(*)::int AS n FROM volume_mounts
      WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND read_only = false
        AND state IN (${sql.join(SHAREDFS_LIVE_WRITER_STATES.map((st) => sql`${st}`), sql`, `)}) ${ex}
-  `) as Array<{ n: number }>;
-  const n = Number(rows[0]?.n ?? 0);
-  if (n >= cap) {
-    throw new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
-  }
+  `;
+  return {
+    queries: [
+      sql`SELECT pg_advisory_xact_lock(hashtext(${'sharedfs:' + volumeId}))`,
+      // refuseInSql: the count also fails its statement at the cap
+      // (db/pipeline.ts refuseWhen), with the count in its message, so the
+      // caller can send its writes and COMMIT behind it in the same batch.
+      opts.refuseInSql
+        ? sql`SELECT c.n, ${refuseWhen(sql`c.n >= ${cap}`, sql`c.n`)} AS refused FROM (${count}) c`
+        : count,
+    ],
+    check(rows, failed) {
+      if (rows.length < 2) {
+        // The count refused by failing (refuseInSql); any other failure is not judged.
+        const detail = rows.length === 1 ? refusalDetail(failed) : null;
+        if (detail !== null) throw full(Number(detail));
+        return;
+      }
+      const n = Number((rows[1] as Array<{ n: number }> | undefined)?.[0]?.n ?? 0);
+      if (n >= cap) throw full(n);
+    },
+  };
 }
 
 /** The mount states that hold a writer slot: a mount on a running box (or on its way on or off one). */
@@ -309,6 +343,35 @@ async function endAttachment(mountId: string, state: 'unmounted' | 'failed', err
 }
 
 /** The CP's reaction to volume.share.attach / volume.share.detach finishing (vol/hostApi.ts onVolCommandComplete). */
+/** A done share attach's mounted state; `finalized` as in mountLandedStatements. */
+function shareAttachMounted(h: Pick<typeof db, 'update'>, mountId: string, finalized: SQL | null) {
+  return h.update(volumeMounts).set({ state: 'mounted', error: null, errorCode: null, updatedAt: new Date() })
+    .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'), ...(finalized ? [finalized] : []))).returning();
+}
+
+async function afterShareAttachMounted(mountId: string, got: typeof volumeMounts.$inferSelect | undefined): Promise<void> {
+  notifyVol(mountKey(mountId));
+  if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+}
+
+/** onShareCommandComplete's write for a done share attach, for the completion's finalize batch (vol/hostApi.ts mountLandedStatements). */
+export function shareAttachLandedStatements(h: Pick<typeof db, 'update'>, cmd: Cmd, finalized: SQL):
+  { mountId: string; queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void> } | null {
+  const mountId = (cmd.payload as any)?.attachmentId;
+  if (typeof mountId !== 'string' || !mountId) return null;
+  return {
+    mountId,
+    queries: [shareAttachMounted(h, mountId, finalized)],
+    async after([mounted]) {
+      try {
+        await afterShareAttachMounted(mountId, mounted?.[0]);
+      } catch (e: any) {
+        console.warn(`[vol] completion of ${cmd.op} ${cmd.id}: ${e?.message ?? e}`);
+      }
+    },
+  };
+}
+
 export async function onShareCommandComplete(cmd: Cmd, body: Completion): Promise<void> {
   const p = (cmd.payload ?? {}) as any;
   const r = (body.result ?? {}) as any;
@@ -317,10 +380,8 @@ export async function onShareCommandComplete(cmd: Cmd, body: Completion): Promis
   if (!mountId) return;
   if (cmd.op === SHARE_ATTACH_OP) {
     if (body.status === 'done') {
-      const [got] = await db.update(volumeMounts).set({ state: 'mounted', error: null, errorCode: null, updatedAt: now })
-        .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
-      notifyVol(mountKey(mountId));
-      if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+      const [got] = await shareAttachMounted(db, mountId, null);
+      await afterShareAttachMounted(mountId, got);
     } else {
       // A guest that cannot mount shares at all ends with the fix in its
       // message, whatever the host said (an older host sends no code).

@@ -193,6 +193,31 @@ tr '\n' '\0' < "$logdir/parallel.txt" | xargs -0 -r -P "$jobs" -n1 bash -c 'run_
 batch_status=$?
 while IFS= read -r f; do run_one "$logdir" 1 "$f"; done < "$logdir/serial-present.txt"
 
+# One retry of the files that failed, when only a few did. A timing-sensitive
+# file (a real Chromium, a port) failing once on a loaded runner cost the whole
+# job a manual rerun: 2026-12-06, credentials.e2e, cdp-filter's certificate and
+# startUrlGuardedSave each failed api-unit/api-int once and passed alone. A file
+# that passes on its retry is a pass, reported as a ::warning:: with its first
+# attempt's log kept beside the retry's; a file that fails twice fails. More than
+# TEST_RETRY_MAX failures is a real break, not a flake: nothing is retried.
+# TEST_RETRY_FAILED=0 turns the retry off.
+: > "$logdir/flaky.txt"
+retry_max=${TEST_RETRY_MAX:-5}
+first_failed=$(wc -l < "$logdir/failed.txt" | tr -d ' ')
+if [ "${TEST_RETRY_FAILED:-1}" != 0 ] && [ "$first_failed" -gt 0 ] && [ "$first_failed" -le "$retry_max" ] && [ "$batch_status" -eq 0 ]; then
+  sort -u "$logdir/failed.txt" > "$logdir/retry.txt" || die "listing the files to retry failed"
+  : > "$logdir/failed.txt"
+  while IFS= read -r f; do
+    name=$(printf %s "$f" | tr '/' '_')
+    mv "$logdir/$name.log" "$logdir/$name.attempt1.log" 2>/dev/null || true
+  done < "$logdir/retry.txt"
+  echo "retrying $first_failed failed file(s) once"
+  tr '\n' '\0' < "$logdir/retry.txt" | xargs -0 -r -P "$jobs" -n1 bash -c 'run_one "$1" "$2" "$3"' _ "$logdir" "$jobs"
+  batch_status=$?
+  pick -vxF -f "$logdir/failed.txt" "$logdir/retry.txt" > "$logdir/flaky.txt" || die "listing the files that passed on retry failed"
+  while IFS= read -r f; do echo "::warning::flaky: $f failed, then passed on its retry (first attempt's log above its retry's)"; done < "$logdir/flaky.txt"
+fi
+
 echo "── full output, in file order ──"
 while IFS= read -r f; do
   log="$logdir/$(printf %s "$f" | tr '/' '_').log"
@@ -201,6 +226,8 @@ while IFS= read -r f; do
   if [ ! -f "$log" ]; then
     echo "FAIL $f: never ran"; echo "$f" >> "$logdir/failed.txt"
   else
+    attempt1="$logdir/$(printf %s "$f" | tr '/' '_').attempt1.log"
+    [ ! -f "$attempt1" ] || { echo "── $f: first attempt (failed; retried below) ──"; cat "$attempt1"; echo "── $f: retry ──"; }
     cat "$log"
     [ -f "$logdir/$(printf %s "$f" | tr '/' '_').done" ] ||
       { echo "FAIL $f: did not finish (its worker died)"; echo "$f" >> "$logdir/failed.txt"; }
@@ -209,7 +236,8 @@ done < "$list"
 [ "$batch_status" -eq 0 ] || echo "::error::test-files.sh: the parallel batch exited $batch_status"
 
 failed=$(wc -l < "$logdir/failed.txt" | tr -d ' ')
-echo "── $n file(s) in $(( $(date +%s) - start ))s, $jobs at a time: $failed failed ──"
+flaky=$(wc -l < "$logdir/flaky.txt" | tr -d ' ')
+echo "── $n file(s) in $(( $(date +%s) - start ))s, $jobs at a time: $failed failed$([ "$flaky" -eq 0 ] || echo ", $flaky passed on retry") ──"
 if [ "$failed" -gt 0 ] || [ "$batch_status" -ne 0 ]; then
   sort "$logdir/failed.txt" | sed 's/^/  FAIL /'
   exit 1

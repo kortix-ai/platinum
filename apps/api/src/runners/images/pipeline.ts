@@ -24,7 +24,7 @@ import { sandboxes, templates } from '../../db/schema';
 import { getAdminOrgId, type AuthCtx } from '../../auth';
 import { internalRequest } from '../../compat/core/dispatch';
 import { BUILDABLE, IMAGES, sizeFor, type Vcpu } from '../labels';
-import { readyRunnerTemplates, runnerPool } from '../image';
+import { readyRunnerTemplates, runnerPool, runnerPoolFallback } from '../image';
 import { GIT_MIN, IMAGE_JSON, RUN_JOB, WAIT_WARM_IMAGES, recipe, runnerTemplateName, type RunnerSpec } from './recipe';
 import { DEFAULT_RUNNER_FLAVOR } from './options';
 import { latestVersions, type ToolVersions } from './versions';
@@ -46,8 +46,27 @@ export interface ImageBackend {
 export const SMOKE_OK = 'RUNNER-IMAGE-SMOKE-OK';
 /** The vCPU count of the boot-check VM: the smallest runner, so the tightest disk. */
 export const SMOKE_VCPU: Vcpu = 2;
-/** The boot check's budget, boot excluded. */
-export const SMOKE_JOB_MS = 5 * 60_000;
+/** The boot check's budget, boot excluded: room for DOCKERD_WAIT_S on a cold first boot (the 2404 checks of
+ *  2026-12-06/07 ran 140-196 s of script with a 60 s Docker wait). */
+export const SMOKE_JOB_MS = 8 * 60_000;
+/**
+ * How long the boot check waits for dockerd to answer. A job's run-job.sh allows 60 s (ci_dockerd_wait) on a VM
+ * restored from a warm template; the check boots the template's first VM, whose disk is still read cold (boots of
+ * 29-98 s on Dev), and 60 s failed it about one build in four with no other fault: 2404 on 12-06 and 12-07, 2204
+ * on 12-02, while the same templates and the same script pass on a warm boot in 41 s.
+ */
+export const DOCKERD_WAIT_S = 180;
+
+/**
+ * dockerd started as a job's run-job.sh starts it, given `waitS` to answer. One that never does fails the check
+ * with what decides the fix: whether it is still starting or exited, and its log's tail.
+ */
+export const dockerdCheck = (waitS: number) => `if ! docker info >/dev/null 2>&1; then
+  (dockerd >/var/log/dockerd.log 2>&1 & echo $! >/var/log/dockerd.smoke.pid)
+  for _ in $(seq ${waitS * 2}); do docker info >/dev/null 2>&1 && break; sleep 0.5; done
+fi
+docker info >/dev/null 2>&1 || { echo "smoke: dockerd did not answer within ${waitS} s ($(kill -0 "$(cat /var/log/dockerd.smoke.pid 2>/dev/null)" 2>/dev/null && echo still starting || echo exited)); its log's tail:" >&2; tail -n 40 /var/log/dockerd.log >&2 || true; exit 1; }
+`;
 /** How much of each output stream a boot check reads back: more than smokeOutput keeps. */
 const SMOKE_TAIL_BYTES = 64 * 1024;
 
@@ -128,11 +147,7 @@ for v in $(jq -r '.toolchain.python[]' ${IMAGE_JSON}); do test -f /opt/hostedtoo
 while read -r p; do test -f "$p/INSTALLATION_COMPLETE"; echo "playwright $p"; done < /opt/ci/playwright-browsers.txt
 for pm in $(jq -r '.toolchain.packageManagers[]' ${IMAGE_JSON}); do (cd /tmp && sudo -u runner -H env COREPACK_ENABLE_NETWORK=0 corepack "$pm" --version); done
 test "$(sudo -u runner -H /home/runner/.bun/bin/bun --version)" = "$(bun --version)"
-if ! docker info >/dev/null 2>&1; then
-  (dockerd >/var/log/dockerd.log 2>&1 &)
-  for _ in $(seq 120); do docker info >/dev/null 2>&1 && break; sleep 0.5; done
-fi
-docker info --format 'dockerd {{.ServerVersion}}'
+${dockerdCheck(DOCKERD_WAIT_S)}docker info --format 'dockerd {{.ServerVersion}}'
 docker buildx version; docker compose version
 d=$(mktemp -d); cd "$d"
 printf 'package main\\nimport "fmt"\\nfunc main() { fmt.Println("hello from go") }\\n' > main.go
@@ -270,7 +285,7 @@ export function platinumBackend(): ImageBackend {
         template: templateId, cpu: size.vcpu, ram_mb: size.ramMb, disk_gb: size.diskGb + (o.extraDiskGb ?? 0),
         metadata: { runner_image_smoke: image }, auto_stop_minutes: 0, auto_archive_days: 0, ttl_seconds: 3600,
         backup_interval_min: 0, auto_resume: false,
-        ...(pool ? { pool, pool_fallback: 'any' } : {}),
+        ...(pool ? { pool, pool_fallback: runnerPoolFallback() } : {}),
       });
       const id = made.body?.id;
       if (made.status >= 400 || typeof id !== 'string') return { ok: false, output: `create answered ${made.status}: ${JSON.stringify(made.body).slice(0, 400)}` };
@@ -292,6 +307,7 @@ export function platinumBackend(): ImageBackend {
         // Which VM, and how far it got, for whoever reads the failed row.
         throw new Error(`${id} after ${Date.now() - t0} ms: ${String((e as Error)?.message ?? e)}`);
       } finally {
+        // DESTROY(runner-image-smoke-vm): the boot check's own VM, started above from the image.
         await call('DELETE', `/${id}`).catch(() => {});
       }
     },
@@ -314,7 +330,7 @@ export async function liveSandboxesOn(template: string, orgId: string | null): P
 }
 
 const DAY = 86_400_000;
-/** A build is up to 100 minutes and the boot check up to 10; a row untouched for longer belongs to a leader that is gone. */
+/** A build is up to 100 minutes and the boot check up to about 13 (a 5 min boot, then SMOKE_JOB_MS); a row untouched for longer belongs to a leader that is gone. */
 export const STALE_MS = 2 * 60 * 60_000 + 30 * 60_000;
 /** A failed build is retried after this, not at the next request. An interrupted one does not wait. */
 export const FAILED_RETRY_MS = 6 * 3600_000;

@@ -339,6 +339,17 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 			break
 		}
 		res, err = gw.Convert(ctx, req)
+	case "volume.gateway.redact":
+		// An admin's redaction (volgw/redact.go): finds the redacted
+		// commits' content in the volume's other commits and, when asked and
+		// none serves it live, zeroes it where it is residue. The control
+		// plane records the new image shas and puts each image.json in place.
+		var req volgw.RedactReq
+		if err = json.Unmarshal(c.Payload, &req); err != nil {
+			err = fmt.Errorf("volume.gateway.redact: invalid payload: %w", err)
+			break
+		}
+		res, err = gw.Redact(ctx, req)
 	case "volume.gateway.mkempty":
 		var req struct {
 			SizeGiB int `json:"sizeGiB"`

@@ -71,6 +71,11 @@ export const apiKeys = pgTable('api_keys', {
   // parent_key_id chain leads to it. Both null for every ordinary key.
   sandboxId: text('sandbox_id'),
   parentKeyId: text('parent_key_id'),
+  // Keys minted by POST /v1/auth/oidc/exchange: the trust that admitted the CI
+  // token (oidc_trusts.id). Short-lived, with their own per-org cap, and never
+  // able to manage trusts or mint further keys (oidc/service.ts). Null for
+  // every other key.
+  oidcTrustId: text('oidc_trust_id'),
 }, (t) => ({
   // Bootstrap-register + /vsock-cert ask "does this host already hold a live
   // minted credential?" on a cold path. Partial: only host keys are ever
@@ -78,6 +83,8 @@ export const apiKeys = pgTable('api_keys', {
   hostIdIdx: index('api_keys_host_id_idx').on(t.hostId).where(sql`${t.hostId} is not null`),
   cacheNodeIdIdx: index('api_keys_cache_node_id_idx').on(t.cacheNodeId).where(sql`${t.cacheNodeId} is not null`),
   storageNodeIdIdx: index('api_keys_storage_node_id_idx').on(t.storageNodeId).where(sql`${t.storageNodeId} is not null`),
+  // Revoking a deleted trust's keys and counting an org's live OIDC keys.
+  oidcTrustIdIdx: index('api_keys_oidc_trust_id_idx').on(t.oidcTrustId).where(sql`${t.oidcTrustId} is not null`),
   // AT MOST ONE machine binding, expressed as a count rather than as pairwise
   // NOTs. The pairwise form was already the whole constraint with two columns;
   // with three it would need three clauses, and a fourth binding would need
@@ -1275,6 +1282,26 @@ export const sandboxIdempotencyKeys = pgTable('sandbox_idempotency_keys', {
   createdAtIdx:    index('sbx_idem_created_at_idx').on(t.createdAt),
 }));
 
+// The opt-in Idempotency-Key on POST /v1/sandboxes/:id/processes: one row per
+// (sandbox, caller, key), written BEFORE the process is started. `handle` is
+// NULL until the start is answered; a retry finds the row and is answered the
+// original handle (replayed: true), or, while handle is still NULL (a start in
+// flight, or one whose outcome was lost), 409 idempotency_in_progress: never a
+// second process. Swept after 24 h (reconciler.ts), like sandbox_idempotency_keys.
+export const sandboxProcessIdempotencyKeys = pgTable('sandbox_process_idempotency_keys', {
+  sandboxId:   text('sandbox_id').notNull(),
+  actorKey:    text('actor_key').notNull(),
+  key:         text('key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  handle:      text('handle'),
+  pid:         integer('pid'),
+  pty:         boolean('pty').notNull().default(false),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk:           primaryKey({ name: 'sandbox_process_idempotency_keys_pkey', columns: [t.sandboxId, t.actorKey, t.key] }),
+  createdAtIdx:    index('sbx_proc_idem_created_at_idx').on(t.createdAt),
+}));
+
 // In-flight admissions for POST /v1/sandboxes when the create skips the
 // per-org spawn lock (limits.spawn_skip_lock_unlimited_orgs). One row per
 // create that the in-flight cap admitted and whose sandbox row is not
@@ -1634,6 +1661,11 @@ export const volumes = pgTable('volumes', {
   // mount (root, exclusive) on a host at vol_v >= 15. Rows from before the
   // column are async.
   durability: text('durability').notNull().default('async'),
+  // The volume's own history retention (vol/retention.ts parseRetention), set
+  // at create or by PATCH: {"mode":"never_expire"[,"max_stored_bytes":N]} or
+  // {"mode":"window","days":D,"keep_last":K}. NULL: the default policy
+  // (vol/policy.ts historyPolicy), every volume before 0241.
+  retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
   // auth.userId; a sandbox's own root volume carries the sandbox's creator.
@@ -1714,11 +1746,15 @@ export const volumeDirectory = pgTable('volume_directory', {
 // can be rebuilt from the bucket alone.
 // When the retention pass next has a reason to read a volume (vol/gc.ts
 // nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
-// and org-usage triggers, and this row is written on every read.
+// and org-usage triggers, and this row is written on every read. retention:
+// the setting (volumes.retention) the visit that wrote the row applied; NULL
+// also for a row written before 0241. A never_expire value means none of the
+// volume's commits is expired: a visit then reads no commit (retainVolume).
 export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   volumeId: text('volume_id').primaryKey(),
   visitedAt: timestamp('visited_at', { withTimezone: true }).notNull(),
   nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
+  retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
 });
 
 // A customer's bucket connected to a volume (vol/source): its objects are
@@ -1846,6 +1882,12 @@ export const volumeCommits = pgTable('volume_commits', {
   metaFlushed: boolean('meta_flushed').notNull().default(true),
   expiredAt: timestamp('expired_at', { withTimezone: true }),
   purgedAt: timestamp('purged_at', { withTimezone: true }),
+  // Set by a redaction (vol/redact.ts, POST /v1/volumes/{v}/redactions) with
+  // expired_at and purged_at: every read of the version answers 410
+  // version_redacted, its files are deleted, and the row stays as the
+  // tombstone the history lists (the purged-commit reaper skips it). NULL for
+  // every row before 0242.
+  redactedAt: timestamp('redacted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   seqUq: uniqueIndex('volume_commits_volume_seq_uq').on(t.volumeId, t.seq).where(sql`${t.seq} is not null`),
@@ -1862,6 +1904,39 @@ export const volumeCommits = pgTable('volume_commits', {
   purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
   metaPendingIdx: index('volume_commits_meta_pending_idx').on(t.createdAt).where(sql`${t.metaFlushed} = false`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
+}));
+
+// One redaction of a block volume's versions (vol/redact.ts): who asked, why,
+// the plan the gateway host computed, and the outcome. state: running (the
+// host computes or scrubs), cleaning (the versions are redacted in Postgres;
+// the bucket writes and deletes are retried until they land), done, failed.
+// One running or cleaning redaction per volume. Never holds file content:
+// removed_paths are the paths the redacted versions added or changed.
+export const volumeCommitRedactions = pgTable('volume_commit_redactions', {
+  id: text('id').primaryKey(), // vrd_<ulid>
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  state: text('state').notNull().default('running'),
+  dryRun: boolean('dry_run').notNull().default(false),
+  commits: jsonb('commits').$type<string[]>().notNull(),
+  reason: text('reason').notNull(),
+  apiKeyId: text('api_key_id'),
+  userId: text('user_id'),
+  commandId: text('command_id'),
+  hostId: text('host_id'),
+  plan: jsonb('plan').notNull().default({}),
+  removedPaths: jsonb('removed_paths').$type<Array<{ commit_id: string; paths: string[] }>>().notNull().default([]),
+  // While cleaning: the bucket work left (holder image.json bodies to put,
+  // commit and sub_path image objects to delete). Emptied when done.
+  pending: jsonb('pending').notNull().default({}),
+  error: jsonb('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  volumeIdx: index('volume_commit_redactions_volume_idx').on(t.volumeId, t.createdAt),
+  oneOpenUq: uniqueIndex('volume_commit_redactions_one_open_uq').on(t.volumeId).where(sql`${t.state} in ('running','cleaning')`),
+  cleaningIdx: index('volume_commit_redactions_cleaning_idx').on(t.createdAt).where(sql`${t.state} = 'cleaning'`),
+  stateCk: check('volume_commit_redactions_state_ck', sql`${t.state} in ('running','cleaning','done','failed')`),
 }));
 
 // Each commit's uploaded bytes (stats.uploadedBytes), one narrow row per commit
@@ -1896,9 +1971,11 @@ export const volumeRecipeWrites = pgTable('volume_recipe_writes', {
 }));
 
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
-// map segments, index and ino pages), held until the same bytes are in S3.
-// Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
-// rows are deleted once flushed. Bodies are raw (never the codec envelope)
+// map segments, index and ino pages), held until the same bytes are in S3
+// and then until the bucket has shown them back twice (vol/meta.ts
+// verifyHeldMeta): read and rehashed about 1 h and 24 h after the flush, and
+// dropped 48 h after it. Readers fall back to it on an S3 miss (GET
+// /internal/hosts/:id/vol/meta). Bodies are raw (never the codec envelope)
 // and sha256(body) = sha, checked on the way in.
 export const volumeCommitMeta = pgTable('volume_commit_meta', {
   commitId: text('commit_id').notNull().references(() => volumeCommits.id, { onDelete: 'cascade' }),
@@ -1908,9 +1985,21 @@ export const volumeCommitMeta = pgTable('volume_commit_meta', {
   sha: text('sha').notNull(),
   body: bytea('body').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  // When the commit's flush was confirmed. NULL: not in S3 yet (the only
+  // state before 0247, when rows were deleted at the flush).
+  flushedAt: timestamp('flushed_at', { withTimezone: true }),
+  // When verifyHeldMeta looks at the row next; NULL while unflushed.
+  checkAt: timestamp('check_at', { withTimezone: true }),
+  // Reads of the stored object that hashed right since the flush.
+  checks: integer('checks').notNull().default(0),
+  // The last time a check found the stored object missing or wrong (and
+  // wrote the held bytes back). NULL: never.
+  lostAt: timestamp('lost_at', { withTimezone: true }),
 }, (t) => ({
   pk: primaryKey({ columns: [t.commitId, t.kind, t.sha] }),
   orgKindShaIdx: index('volume_commit_meta_org_kind_sha_idx').on(t.orgId, t.kind, t.sha),
+  checkIdx: index('volume_commit_meta_check_idx').on(t.checkAt).where(sql`${t.checkAt} is not null`),
+  lostIdx: index('volume_commit_meta_lost_idx').on(t.lostAt).where(sql`${t.lostAt} is not null`),
   kindCk: check('volume_commit_meta_kind_ck', sql`${t.kind} in ('image','index','maps','idx')`),
 }));
 
@@ -2247,6 +2336,12 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // its commit records them unless the commit call names its own.
   onBehalfOf: jsonb('on_behalf_of').$type<{ kind: string; id: string; label: string }>(),
   message: text('message'),
+  // An upload plan's base_id check (vol/files.ts commitUpload): 'bound', the
+  // plan named base_id and its commit lands only on that commit, on the head;
+  // 'head_moved', it was released because the head was not its base, and
+  // every later commit call answers 409 head_moved. NULL: no base_id, and
+  // every intent before 0240.
+  baseCheck: text('base_check').$type<'bound' | 'head_moved'>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
@@ -2407,6 +2502,16 @@ export const snapshots = pgTable('snapshots', {
   // Snapshot storage is settled up to here. NULL = nothing settled yet, so the
   // next settlement starts at created_at.
   billedThrough: timestamp('billed_through', { withTimezone: true }),
+  // A user snapshot that outlives its sandbox (an org's durableSnapshots,
+  // snapshotsDurable.ts): deleting the sandbox keeps its dir on the host and
+  // its storage billed until the snapshot itself is deleted, and new sandboxes
+  // can be created from it (POST /v1/sandboxes/from-snapshot). False for every
+  // row before the column and for every org without the setting.
+  durable: boolean('durable').notNull().default(false),
+  // The host whose disk holds the snapshot (snapshots/<sandbox>/<id>). The
+  // sandbox's own host_id moves when it resumes elsewhere; the snapshot does
+  // not. NULL for rows before the column: their sandbox's host is the guess.
+  hostId: text('host_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   sbxIdx: index('snapshots_sandbox_idx').on(t.sandboxId, t.createdAt),
@@ -4165,6 +4270,10 @@ export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
   // ever billed for this sandbox, so a racing sampler cycle cannot re-bill a
   // deleted box.
   finalizedAt:   timestamp('finalized_at', { withTimezone: true }),
+  // A starting browser's sandbox (billingHold.ts): the sampler skips it until the browser is
+  // handed out, when the hold is lifted and billed_through moves to that instant; a create that
+  // never hands it out moves billed_through to its deletion. Null for every other sandbox.
+  held:          boolean('held'),
   updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 
   // ── Accumulators ────────────────────────────────────────────────────────
@@ -5092,22 +5201,30 @@ export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecr
 
 // Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the table.
-export { browsers, browserProfiles, browserSigningKeys } from '../browsers/schema';
+export { browsers, browserProfiles, sealedProfileTombstones, browserSigningKeys, browserRecordings, browserRecordingChunks, browserExtensions, browserCredentials, browserCaptchaSolves, browserSiteRoutes } from '../browsers/schema';
 
 // Runners (GitHub Actions jobs on sandboxes). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the tables.
 export {
   runnerInstallations, runnerRepos, runnerRuns, runnerJobs, runnerVms,
   runnerWebhookDeliveries, runnerSpawnFailures, runnerAbuseFlags, runnerStickyDisks, runnerStickyLeases,
-  runnerMetricPoints, runnerImages, runnerImageRequests,
+  runnerMetricPoints, runnerImages, runnerImageRequests, runnerTraceSpans,
 } from '../runners/schema';
 export { runnerTestTokens, runnerTestUploads, runnerTestCases, runnerTestResults, runnerTestSettings } from '../runners/tests/schema';
 export { runnerIncidents, runnerIncidentUpdates } from '../runners/ops/schema';
 export { runnerCacheEntries, runnerCacheRepoStats, runnerCachePolicies, runnerCacheSweeps } from '../runners/sharedcache/schema';
 
+// Browser lifecycle events (browsers/events.ts). Its own file beside browsers/schema.ts; the
+// re-export is what makes drizzle-kit and the migrator see the table.
+export { browserEvents } from '../browsers/eventSchema';
+
 // Volume caches (/v1/caches). Same self-contained shape; the re-export is what
 // makes drizzle-kit and the migrator see the table.
 export { volumeCacheEntries } from '../volcache/schema';
+
+// OIDC trusts (POST /v1/auth/oidc/exchange). Same self-contained shape; the
+// re-export is what makes drizzle-kit and the migrator see the table.
+export { oidcTrusts } from '../oidc/schema';
 
 // Append-only record of every sandbox tombstone, written by the
 // trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code

@@ -1,3 +1,4 @@
+import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { Hono } from 'hono';
 import { publicTemplate } from './publicShape';
 import type { Context } from 'hono';
@@ -17,7 +18,7 @@ import {
 } from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
-import { cellRuntimeEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
+import { cellRuntimeEnabled, inlineStatefulEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { rateCheck, rateRefund } from '../rateLimit';
 import { cellTemplateAllowlist, cellTemplateRefusal } from '../cellStorage';
 import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
@@ -583,6 +584,17 @@ export function hashImageSpec(spec: ImageSpec): string {
  *   - POST /v1/sandboxes when body.image is present (inline build+boot)
  *   Could be used by future SDK calls that want fire-and-wait semantics.
  */
+/** An inline template's capture condition: its spec's ready_cmd when it has one (the warm image is taken once the
+ *  image's own service answers), else none (taken as soon as the guest answers). */
+export function inlineCaptureCondition(spec: ImageSpec): { cmd: string } | null {
+  return spec.ready_cmd ? { cmd: spec.ready_cmd } : null;
+}
+
+/** The seed baker's give-up (seedBaker.ts): after 3 unmet captures it sets capture back to none and says so in the
+ *  build log. Such a template is never made stateful again here, or a doomed capture would be retried forever. */
+export const BAKER_GAVE_UP = 'stateful capture unmet';
+
+
 export async function resolveImageSpecToTemplate(
   spec: ImageSpec,
   auth: AuthCtx,
@@ -604,7 +616,19 @@ export async function resolveImageSpecToTemplate(
   const [existing] = await db.select().from(templates).where(and(eq(templates.name, name), scope)).limit(1);
 
   const waitMs = opts?.waitTimeoutMs ?? 300_000;
-  if (existing?.state === 'ready') return { templateId: existing.id, built: false, hash };
+  if (existing?.state === 'ready') {
+    // A granted org's inline template built before its grant (capture none) is made stateful in place, off the
+    // create's path: the seed baker then captures its warm image, and later creates restore it.
+    if (existing.capture === 'none' && !(existing.buildLogs ?? '').includes(BAKER_GAVE_UP) && inlineStatefulEnabled(orgScope)) {
+      // The catalogue is global (db/ownership.ts): written through dbGlobal, as admission writes it. Never over the
+      // baker's give-up (BAKER_GAVE_UP), re-checked in the statement.
+      void dbGlobal.update(templates).set({ capture: 'stateful', captureCondition: inlineCaptureCondition(spec) as never })
+        .where(and(eq(templates.id, existing.id), eq(templates.capture, 'none'),
+          sqlExpr`position(${BAKER_GAVE_UP} in coalesce(${templates.buildLogs}, '')) = 0`))
+        .catch((e) => console.warn(`[templates] ${existing.id}: making the inline template stateful: ${(e as Error).message}`));
+    }
+    return { templateId: existing.id, built: false, hash };
+  }
 
   // A contract bump must not make a create wait a build (66 s p50, 146 s p90 for
   // a default-image build on prod, 2026-10). Serve the newest ready build of an
@@ -632,7 +656,7 @@ export async function resolveImageSpecToTemplate(
     if (existing.state === 'building') {
       const ok = await waitForTemplateReady(existing.id, waitMs, auth);
       if (ok) return { templateId: existing.id, built: true, hash };
-      throw new Error(`Template ${existing.id} did not reach ready within ${waitMs}ms`);
+      throw new InlineBuildPendingError(existing.id, waitMs);
     }
     if (existing.state === 'failed') {
       // Transient build failures (mirror outage, podman flake) shouldn't trap
@@ -665,7 +689,7 @@ async function buildInlineTemplate(
     if (waitMs === 0) return { templateId: id, built: true, hash };
     const ok = await waitForTemplateReady(id, waitMs, auth);
     if (ok) return { templateId: id, built: true, hash };
-    throw new Error(`Template ${id} did not reach ready within ${waitMs}ms`);
+    throw new InlineBuildPendingError(id, waitMs);
   };
   const hostOrErr = await pickBuildHost(auth, {
     name, version: '1.0.0', image: spec.base_image,
@@ -727,6 +751,8 @@ async function buildInlineTemplate(
     readyCmd: spec.ready_cmd ?? null,
     buildSpec: spec as unknown,
     buildLogs: '',
+    // A granted org's inline image captures a warm memory image (inlineStatefulEnabled); else none, as before.
+    ...(inlineStatefulEnabled(orgScope) ? { capture: 'stateful', captureCondition: inlineCaptureCondition(spec) } : {}),
   });
   if (admission.kind === 'existing') {
     const existing = admission.template;
@@ -786,6 +812,20 @@ export const INLINE_BUILD_LOG_TAIL_CHARS = 4000;
  * hostLost: the reconciler failed it because its build host or build command
  * was lost (RECONCILE_LOST_BUILD), so the image itself may be fine.
  */
+/**
+ * The build a create waited for had not finished when the wait ran out (or its
+ * row went away mid-wait). Nothing failed: a retry of the create resolves the
+ * same spec, joins the build if it is still running, or starts it again. The
+ * create answers this as a retryable 503 so the caller's SDK retries, instead of
+ * the 502 it used to be, whose body Cloudflare replaces with its own page.
+ */
+export class InlineBuildPendingError extends Error {
+  constructor(readonly templateId: string, readonly waitedMs: number) {
+    super(`Template ${templateId} did not reach ready within ${waitedMs}ms`);
+    this.name = 'InlineBuildPendingError';
+  }
+}
+
 export class InlineBuildFailedError extends Error {
   constructor(readonly templateId: string, readonly buildLogs: string | null, readonly hostLost = false) {
     super(`Template ${templateId} build failed`);
@@ -1033,6 +1073,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (parent.state !== 'ready') {
       return c.json({ error: `parent template is ${parent.state}, not ready` }, 409);
+    }
+    // A global live browser template (browsers/liveImage.ts) holds a running Chromium in its image
+    // and is the browsers service's alone; the keeper deletes it within a day, which would take a
+    // child derived from it along (deprecated with its parent). Admins included.
+    if (isLiveBrowserTemplate(parent)) {
+      return c.json({ error: 'this template is reserved for Platinum Browsers and cannot be derived from', code: 'template_reserved' }, 403);
     }
     // Name collision: callers use content-addressed names (seed-<proj>-<sha>),
     // so an existing ready row under the same name IS the answer — return it.
@@ -2161,6 +2207,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ('deny' in scope) return scope.deny;
     const [snap] = await db.select().from(snapshots).where(eq(snapshots.id, body.snapshot_id)).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
+    // A snapshot of a sealed browser's sandbox holds that profile's state (browsers/sealedSandbox.ts).
+    const { browserSandboxSealed, sealedRefusal } = await import('../browsers/sealedSandbox');
+    if (snap.sandboxId && await browserSandboxSealed(snap.sandboxId)) {
+      const refusal = sealedRefusal('making a template from its snapshot');
+      return c.json(refusal.body, refusal.status);
+    }
     // The snapshot's manifest_key is the on-disk path; rootfs lives next to it.
     const tplId = `tpl_${ulid()}`;
     const rootfsPath = (snap as any).manifestKey ?? `/var/platinum/data/snapshots/${snap.sandboxId}/${snap.id}/rootfs-template.ext4`;

@@ -1485,6 +1485,202 @@
       "when": 1796383627141,
       "tag": "0221_sandbox_expires_at",
       "breakpoints": true
+    },
+    {
+      "idx": 222,
+      "version": "7",
+      "when": 1796492681235,
+      "tag": "0222_browser_chromium_answered",
+      "breakpoints": true
+    },
+    {
+      "idx": 223,
+      "version": "7",
+      "when": 1796492681236,
+      "tag": "0223_browser_profile_exit_zones",
+      "breakpoints": true
+    },
+    {
+      "idx": 224,
+      "version": "7",
+      "when": 1796492681237,
+      "tag": "0224_browser_sealed_taint",
+      "breakpoints": true
+    },
+    {
+      "idx": 225,
+      "version": "7",
+      "when": 1796492681238,
+      "tag": "0225_browser_full_profiles",
+      "breakpoints": true
+    },
+    {
+      "idx": 226,
+      "version": "7",
+      "when": 1796492681239,
+      "tag": "0226_browser_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 227,
+      "version": "7",
+      "when": 1796492681240,
+      "tag": "0227_browser_solve_captchas",
+      "breakpoints": true
+    },
+    {
+      "idx": 228,
+      "version": "7",
+      "when": 1796492681241,
+      "tag": "0228_browser_pinned_machine",
+      "breakpoints": true
+    },
+    {
+      "idx": 229,
+      "version": "7",
+      "when": 1796492681242,
+      "tag": "0229_browser_recordings",
+      "breakpoints": true
+    },
+    {
+      "idx": 230,
+      "version": "7",
+      "when": 1796492681243,
+      "tag": "0230_browser_extensions",
+      "breakpoints": true
+    },
+    {
+      "idx": 231,
+      "version": "7",
+      "when": 1796492768087,
+      "tag": "0231_browser_restricted_cdp_version",
+      "breakpoints": true
+    },
+    {
+      "idx": 232,
+      "version": "7",
+      "when": 1796492768088,
+      "tag": "0232_browser_credentials",
+      "breakpoints": true
+    },
+    {
+      "idx": 233,
+      "version": "7",
+      "when": 1796496450683,
+      "tag": "0233_browser_profile_accounts",
+      "breakpoints": true
+    },
+    {
+      "idx": 234,
+      "version": "7",
+      "when": 1796496450684,
+      "tag": "0234_browser_captcha_solving",
+      "breakpoints": true
+    },
+    {
+      "idx": 235,
+      "version": "7",
+      "when": 1796496538462,
+      "tag": "0235_browser_profile_persist",
+      "breakpoints": true
+    },
+    {
+      "idx": 236,
+      "version": "7",
+      "when": 1796496538463,
+      "tag": "0236_browser_pristine",
+      "breakpoints": true
+    },
+    {
+      "idx": 237,
+      "version": "7",
+      "when": 1796500054620,
+      "tag": "0237_browser_auto_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1796522232644,
+      "tag": "0238_snapshot_durable",
+      "breakpoints": true
+    },
+    {
+      "idx": 239,
+      "version": "7",
+      "when": 1796575550783,
+      "tag": "0239_browser_warm_pool",
+      "breakpoints": true
+    },
+    {
+      "idx": 240,
+      "version": "7",
+      "when": 1796579000652,
+      "tag": "0240_upload_base_check",
+      "breakpoints": true
+    },
+    {
+      "idx": 241,
+      "version": "7",
+      "when": 1796579114842,
+      "tag": "0241_volume_retention",
+      "breakpoints": true
+    },
+    {
+      "idx": 242,
+      "version": "7",
+      "when": 1796579233824,
+      "tag": "0242_volume_commit_redactions",
+      "breakpoints": true
+    },
+    {
+      "idx": 243,
+      "version": "7",
+      "when": 1796579293824,
+      "tag": "0243_billing_watermark_held",
+      "breakpoints": true
+    },
+    {
+      "idx": 244,
+      "version": "7",
+      "when": 1796588014468,
+      "tag": "0244_runner_start_trace",
+      "breakpoints": true
+    },
+    {
+      "idx": 245,
+      "version": "7",
+      "when": 1796593657792,
+      "tag": "0245_oidc_trusts",
+      "breakpoints": true
+    },
+    {
+      "idx": 246,
+      "version": "7",
+      "when": 1796593657793,
+      "tag": "0246_runner_named_caches",
+      "breakpoints": true
+    },
+    {
+      "idx": 247,
+      "version": "7",
+      "when": 1796605255866,
+      "tag": "0247_volume_commit_meta_hold",
+      "breakpoints": true
+    },
+    {
+      "idx": 248,
+      "version": "7",
+      "when": 1796610213973,
+      "tag": "0248_process_idempotency_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 249,
+      "version": "7",
+      "when": 1796654581174,
+      "tag": "0249_sealed_profile_tombstones",
+      "breakpoints": true
     }
   ]
 }

@@ -374,7 +374,11 @@ func runVoldChild() {
 		DataDir: volDataDir(),
 		// Backpressure's usable floor is a quarter of the guest disk's rate
 		// when that is more than 64 MiB/s (vold backpressure.go bpUsable).
-		GuestDiskBps:     int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
+		GuestDiskBps: int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
+		// A sandbox whose org has its own disk limits (vm_disklimits.go): this
+		// is the vold child, so it reads them from the agent's store
+		// (<data>/disk-limits/<id>.json, outside every jail).
+		GuestDiskBpsFor:  voldGuestDiskBps,
 		L1Dir:            filepath.Join(dataRoot, "vol-blocks"),
 		L1MaxBytes:       l1Fixed,
 		L1MaxFn:          l1Derive,
@@ -1269,21 +1273,30 @@ func volRefreshCapability() {
 // until the next full beat.
 func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
+	// Not a volume field, but it rides with volV on purpose: the control plane
+	// drops templatePageCacheV from a beat that carries volV without it
+	// (api/hosts.ts), so every beat that sends volV must send it too.
+	body["templatePageCacheV"] = templatePageCacheV
 	// sandbox.stop keepForkMemory is honoured (stop_discard_memory.go). Here, not in the main loop
 	// only: every beat that carries volV must carry it, or the control plane reads a short beat
 	// (the orphan sweep's, the secrets beat at start) as an agent that predates it and drops it.
 	// The giga check reads it to tell an old host from a fork stop that degraded.
 	body["forkKeepMemoryV"] = forkKeepMemoryWireVersion
+	// sandbox.delete keeps durable snapshots (snapshot_durable.go). The same rule: on every beat
+	// that carries volV, so the CP marks a snapshot durable only on a host that will keep it.
+	body["durableSnapshotsV"] = durableSnapshotsWireVersion
 	if volCapable.Load() {
 		body["volPrewarmV"] = volPrewarmV
 		body["volChunkV"] = vold.VolChunkV
 		body["volConvertV"] = volConvertV
+		body["volRedactV"] = volRedactV
 		body["volRecipeSpansV"] = vold.VolRecipeSpansV
 	} else {
 		body["volRecipeSpansV"] = 0
 		body["volPrewarmV"] = 0
 		body["volChunkV"] = 0
 		body["volConvertV"] = 0
+		body["volRedactV"] = 0
 	}
 	if fp := volConfigFingerprint(); fp != "" {
 		body["volConfigFingerprint"] = fp

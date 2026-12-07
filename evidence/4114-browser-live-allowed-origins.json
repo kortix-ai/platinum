@@ -1,0 +1,118 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-live-allowed-origins",
+  "pr": 4114,
+  "commit": "c3e5994556e68b8295fbf5ee93b260987a3bd360",
+  "claim": "A live link limited to origins stops 8 of 8 page-started navigations to another origin before any request leaves, with 0 requests reaching it, and an unlimited link's guest path is unchanged.",
+  "metrics": [
+    {
+      "name": "requests reaching the other origin while a limited link was connected",
+      "unit": "requests",
+      "after": 0,
+      "n": 8,
+      "where": "local",
+      "source": "cd apps/api && bun test src/browsers/live.origins.e2e.test.ts (bun 1.4.2, Chromium 1255, real guest cdp-proxy.cjs and origin-guard.cjs behind liveRelay.ts); n = 8 attempts: link click, target=_blank, window.open, noopener, script, meta refresh, form post, download; the test site logs every request: 'requests that reached it: 0'"
+    },
+    {
+      "name": "guest CDP proxy WebSocket open, unlimited connection, main vs this branch, p50",
+      "unit": "ms",
+      "before": 2.33,
+      "after": 2.63,
+      "n_before": 40,
+      "n_after": 40,
+      "where": "local",
+      "source": "bun ab.ts (session scratchpad) over the guest dir of gh/main 5cfc6826f and of this branch: two real Chromium + proxy pairs, samples alternating, 40 each, open to first answer"
+    },
+    {
+      "name": "guest CDP proxy Page.navigate to load event, unlimited connection, main vs this branch, p50",
+      "unit": "ms",
+      "before": 18.88,
+      "after": 18.86,
+      "n_before": 40,
+      "n_after": 40,
+      "where": "local",
+      "source": "the same bun ab.ts run"
+    },
+    {
+      "name": "POST /v1/browsers/:id/live-url without allowed_origins on Dev (main), managed US proxy, p50",
+      "unit": "ms",
+      "before": 206.5,
+      "n_before": 24,
+      "where": "dev",
+      "source": "bun devbase.ts 24 (session scratchpad) against https://api-dev.platinum.dev 2026-12-05: 24 browsers with the managed US proxy, one live-url each, every browser deleted after; the branch cannot run on Dev, so this is the main baseline of the call the field leaves unchanged"
+    },
+    {
+      "name": "live-page navigation inside the allowed origin, limited vs unlimited link, p50",
+      "unit": "ms",
+      "before": 5.6,
+      "after": 7.7,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "the 'live-view latency' test of live.origins.e2e.test.ts: 10 links, 10 navigations each, unlimited (before) vs limited (after)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/live.origins.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/live.origins.e2e.test.ts (11 pass, 0 fail, real Chromium 1255)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With guest/cdp-proxy.cjs from #3923's head (no guard): 0 pass, 11 fail; the first waits 5 s for the Platinum.originGuard message the old proxy never sends and the relay closes the link."
+    },
+    {
+      "id": "apps/api/src/browsers/live.origins.e2e.test.ts (the #4056 security review's R1, R3 and R4; the #4114 re-verify's A4/A5) and apps/api/src/api/browserLive.int.test.ts (M2)",
+      "kind": "e2e",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/live.origins.e2e.test.ts (14 pass, 0 fail, real Chromium 159.0.8154.6); DATABASE_URL=<private Postgres 18, migrated> bun test src/api/browserLive.int.test.ts (10 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before the fixes: -t review 0 pass, 2 fail (R1: a click after the agent's same-URL history step reached the other origin; R4: an agent-navigated tab kept a prefetched other-origin page); the int test failed (a limited control link had a screen_url); before 260e5addb, -t 'review r2' 0 pass, 1 fail (A5: the click was not refused)."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/origin-guard.test.ts and liveOrigins.test.ts and liveScope.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- scripts/test-files.sh over 72 unit files, 3 wide (70 pass; extensions.test.ts and liveImage.test.ts fail locally; this PR does not touch them)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_live_origins.py::browsers.live_allowed_origins",
+      "kind": "giga",
+      "command": "python3 -m pytest -q verify/giga/test_browsers_live_origins.py (3 passed); the check itself needs a host that runs this branch's guest",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the check on a Dev or lane host running this branch's guest files",
+      "why": "Dev runs main; a host picks the guest files up at the next browser create after this merges"
+    },
+    {
+      "what": "the pre-prod gate and the lane's heavy giga",
+      "why": "they run on the bench after the PR is queued"
+    }
+  ],
+  "rollback": "Revert the PR on main and promote the revert: allowed_origins becomes an unknown key (400); nothing is stored; new browsers get the previous guest files.",
+  "links": [
+    "docs/browsers-manage.md",
+    "apps/api/src/browsers/guest/origin-guard.cjs"
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "c3e5994556e68b8295fbf5ee93b260987a3bd360",
+      "result": "pass",
+      "detail": "Dev baseline of the calls the field leaves unchanged, 24 browsers with the managed US proxy: create p50 3505 ms, CDP open p50 70.6 ms, first answer p50 17.1 ms, live-url without the field p50 206.5 ms; all 24 browsers deleted. The branch itself runs on no Dev host: Dev serves main.",
+      "source": "bun devbase.ts 24 (session scratchpad) against https://api-dev.platinum.dev, 2026-12-05"
+    },
+    {
+      "kind": "ci",
+      "commit": "c3e5994556e68b8295fbf5ee93b260987a3bd360",
+      "result": "pass",
+      "detail": "Local at this commit (bun 1.4.2): live.origins.e2e 11 pass 0 fail on real Chromium; 72 API unit files 70 pass (extensions.test.ts and liveImage.test.ts fail locally; this PR does not touch them); web 722 pass, eslint 0 errors, tsc clean; sdk-ts 261 pass; mcp 297 pass; sdk-py live 3 pass; giga oracle 3 pass.",
+      "source": "apps/api scripts/test-files.sh 3-wide; apps/web bun run test, bun run lint; bun test in packages/sdk-ts and packages/mcp; python3 -m pytest verify/giga/test_browsers_live_origins.py"
+    }
+  ]
+}

@@ -71,6 +71,24 @@ sbx = dn.sandboxes.create(image=image, wait_for_running=True, wait_timeout_ms=60
 | `api_url` / `PT_API_URL` | `https://api.platinum.dev` | Control-plane URL (`PLATINUM_API_URL` also works) |
 | `timeout` | `60.0` | Per-request timeout in seconds (file transfer calls override per call) |
 | `transport` | — | httpx transport override (e.g. `httpx.MockTransport` in tests) |
+| `regional_routing` / `PLATINUM_REGIONAL_ROUTING` | on for `https://api.platinum.dev` | Send calls about a resource to its region's API host (below); `False` or `PLATINUM_REGIONAL_ROUTING=0` turns it off |
+
+## Regional routing
+
+`api.platinum.dev` is served from eu-west and forwards every call about a us-east sandbox or browser to the
+us-east control plane. With the default `api_url`, the client skips that hop:
+
+- a create that names a region with its own API host (`sandboxes.create(region="us-east")`,
+  `browsers.create(region="us-east")`) goes straight to it (`https://us-east.api.platinum.dev`);
+- every later call about that sandbox or browser by id (`get`, `delete`, `exec`, files, `cdp_url`, `live_url`, …)
+  goes there too, in any client of the same process, once an answer (a create, get or list) has named its region;
+- a create that names no region, lists, templates, profiles, keys and everything else stay on `api_url`.
+
+Each region's host comes from the API (`api_url` on `regions.list()` rows and on sandbox rows), seeded with
+`platinum.KNOWN_REGIONAL_HOSTS`; only the default host and names under it are used. If the regional host cannot be
+reached, its edge answers a read with a 5xx, or it does not have the resource (404), the call goes to `api_url` once. A custom `api_url` turns routing off unless you pass
+`regional_routing=True`; `regional_routing=False` or `PLATINUM_REGIONAL_ROUTING=0` keeps every call on `api_url`
+(a sandbox handle still pins to the sandbox's own `api_url`, as before). The async client takes the same option.
 
 ## Errors
 
@@ -111,6 +129,8 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Networking | `expose(port, public=, ttl_seconds=)` · `unexpose` · `exposed_url` · `revoke_expose_token` · `set_egress_policy` · `add_ssh_keys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) · `events(limit=, before=)` (failed starts, retries, disk pressure) |
 | Browsers | `browsers.create/list/get/pause/resume/delete` · `cdp_url(id, ttl_seconds=, rotate=)` — connect Playwright or Puppeteer to the `cdp_url` (a credential) |
+| Runners | `runners.create(size=, image=, caches=, ttl_seconds=)` (returns a `Runner` with a sandbox handle) · `finish(id, success=)` · `delete` · `caches.list/delete` |
+| Auth | `auth.oidc_exchange(jwt)` · `Platinum.from_oidc(jwt)` — a short-lived key from a CI job's OIDC token |
 | Volumes | `volumes.create/get/list/open/delete/rename` · per volume: `fork` · `tag`/`tags`/`untag` · `history` · `restore` · `diff` |
 | Secrets | `secrets.create/list/get/update/rotate/delete/bind/unbind` — the egress proxy spends them for a sandbox; the sandbox never sees the value |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `regions.list()` · `me()` · `health.check()` |

@@ -217,6 +217,7 @@ async function retireVm(auth: AuthCtx, sbxId: string | null | undefined): Promis
   if (!sbxId) return;
   try {
     const { sandboxesRoute } = await import('../api/sandboxes');
+    // DESTROY(app-retire-vm): the owner's deploy replaces the app's VM (blue-green).
     await loopback(sandboxesRoute, auth, 'DELETE', `/${sbxId}`);
   } catch (e: any) {
     console.warn(`[apps] retireVm ${sbxId} failed: ${e?.message ?? e}`);

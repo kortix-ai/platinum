@@ -319,6 +319,7 @@ class VolumeUploader:
         self._files: List[_Planned] = []
         self._dirs: List[str] = []
         self._removes: List[str] = []
+        self._base_id: Optional[str] = None
 
     def file(self, src: Union[str, "os.PathLike[str]", bytes, bytearray, memoryview], dst: str, *,
              mode: Optional[int] = None, mtime: Optional[int] = None) -> "VolumeUploader":
@@ -462,6 +463,36 @@ def _confirm_removes(body: Dict[str, Any], plan: Dict[str, Any]) -> None:
         raise ConflictError(409, {"code": "removes_unsupported", "removes": n},
                             "this API does not take removes in an upload; nothing was planned or changed",
                             "removes_unsupported")
+
+
+def _upload_batches(up: "VolumeUploader") -> List[List[_Planned]]:
+    """The upload's plans. base_id needs one: a second plan would be built
+    on the first one's commit, not on base_id."""
+    out = _batches(up._files)
+    b = up._base_id
+    if b is not None:
+        if not isinstance(b, str) or not b:
+            raise _bad("base_id must be a commit id", "base_id")
+        if len(out) > 1:
+            raise _bad(f"base_id needs an upload that is one commit: at most {_PLAN_MAX_FILES} files", "base_id")
+    return out
+
+
+def _with_base_id(up: "VolumeUploader", body: Dict[str, Any]) -> Dict[str, Any]:
+    if up._base_id is not None:
+        body["base_id"] = up._base_id
+    return body
+
+
+def _confirm_base_id(body: Dict[str, Any], plan: Dict[str, Any]) -> None:
+    """An API that does not echo base_id did not check it, and its commit could
+    merge with another write: refuse it, so the plan is cancelled, never
+    committed."""
+    b = body.get("base_id")
+    if b is not None and plan.get("base_id") != b:
+        raise ConflictError(409, {"code": "base_id_unsupported", "base_id": b},
+                            "this API does not check base_id on an upload; nothing was planned or changed",
+                            "base_id_unsupported")
 
 
 def _missing_from(e: PlatinumError) -> List[str]:
@@ -653,6 +684,13 @@ class _VolumeBase:
         return self._data.get("type") or "block"
 
     @property
+    def retention(self) -> Optional[Dict[str, Any]]:
+        """The block volume's own history retention: ``{"mode": "never_expire"}`` (optionally with
+        ``max_stored_bytes``) or ``{"mode": "window", "days": D, "keep_last": K}``. ``None``: the
+        default policy (also from an older control plane, which names none)."""
+        return self._data.get("retention")
+
+    @property
     def file_count(self) -> Optional[int]:
         return self._data.get("file_count")
 
@@ -690,6 +728,15 @@ class _VolumeBase:
 
 
 # ───────────────────────── sync ─────────────────────────
+
+
+def _redact_body(commits: List[str], reason: str, dry_run: bool, confirm_data_loss: bool) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"commits": list(commits), "reason": reason}
+    if dry_run:
+        body["dry_run"] = True
+    if confirm_data_loss:
+        body["confirm_data_loss"] = True
+    return body
 
 
 class Volume(_VolumeBase):
@@ -765,6 +812,24 @@ class Volume(_VolumeBase):
         c = self._c.request("POST", f"{self._base}/restore", json={"to": ref})
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
+
+    def redact(self, commits: List[str], *, reason: str, dry_run: bool = False,
+               confirm_data_loss: bool = False) -> Dict[str, Any]:
+        """Remove the content the versions ``commits`` added or changed, for good.
+        Every other version reads as before. ``dry_run=True`` returns the plan and
+        changes nothing; otherwise ``confirm_data_loss=True`` is required. Refusals
+        raise with their code: 409 ``content_still_live`` (a kept version serves the
+        content), ``content_in_fork``, ``redaction_blocked``, ``redaction_in_progress``,
+        ``volume_changed``, 410 ``version_redacted``, 422 ``not_redactable``,
+        ``nothing_to_redact`` (a named version changed only content its base already
+        serves: add its ``added_by`` to ``commits``), ``redaction_too_large``. A
+        redaction still running after 10 minutes comes back with
+        ``state == "running"``: poll ``redaction(id)``."""
+        return dict(self._c.request("POST", f"{self._base}/redactions", json=_redact_body(commits, reason, dry_run, confirm_data_loss)))
+
+    def redaction(self, redaction_id: str) -> Dict[str, Any]:
+        """A redaction of this volume by id."""
+        return dict(self._c.request("GET", f"{self._base}/redactions/{quote(redaction_id, safe='')}"))
 
     def fork(self, name: str, *, at: Optional[str] = None) -> "Volume":
         """A new volume starting at ``at`` (default head). Zero bytes are copied."""
@@ -976,7 +1041,7 @@ class _VolumeFiles:
             timeout=timeout if timeout is not None else _LONG_CALL_S))
 
     def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
-               concurrency: int = _BLOCK_PUT_CONCURRENCY) -> Any:
+               concurrency: int = _BLOCK_PUT_CONCURRENCY, base_id: Optional[str] = None) -> Any:
         """Upload many files, one commit per 10,000, sending only the 1 MiB
         blocks the org does not already hold::
 
@@ -993,10 +1058,20 @@ class _VolumeFiles:
         and 5xx), and fewer go at once on a slow link. A plan refused because
         the org's upload slots are all taken waits for one (up to 10 minutes).
         If the upload fails or is interrupted (Ctrl-C), its plan is cancelled
-        so it holds no slot and reserves no bytes."""
+        so it holds no slot and reserves no bytes.
+
+        ``base_id`` (a commit id): the upload lands only with that commit as its
+        parent, on the volume's head, never merged with another write. When the
+        head is another commit it raises ``ConflictError`` with code
+        ``head_moved`` and nothing changes: read the head and upload again. An
+        API that does not check it raises ``base_id_unsupported`` and its plan
+        is cancelled. It needs an upload that fits one plan (10,000 files)."""
         if fill is None:
-            return _VolumeUpload(self, overwrite, concurrency)
+            u = _VolumeUpload(self, overwrite, concurrency)
+            u._base_id = base_id
+            return u
         up = VolumeUploader()
+        up._base_id = base_id
         fill(up)
         return self._run_upload(up, overwrite, concurrency)
 
@@ -1010,10 +1085,11 @@ class _VolumeFiles:
         pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
         interrupted = False
         try:
-            for i, batch in enumerate(_batches(up._files)):
+            for i, batch in enumerate(_upload_batches(up)):
                 hashes = list(pool.map(_hash_blocks, batch))
                 body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite,
                                          up._removes if i == 0 else [])
+                _with_base_id(up, body)
 
                 def put(uid: str, sha: str) -> None:
                     if sha not in where:
@@ -1078,11 +1154,13 @@ class _VolumeFiles:
                     left = n_left
                     try:
                         _confirm_removes(body, plan)
+                        _confirm_base_id(body, plan)
                         put_all(uid, plan.get("missing") or [])
                         attempt = 0
                         while True:
                             try:
-                                commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit"))
+                                commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit",
+                                                                   _with_base_id(up, {})))
                                 break
                             except PlatinumError as e:
                                 missing = _missing_from(e)
@@ -1121,9 +1199,9 @@ class _VolumeFiles:
         except Exception:
             pass
 
-    def _commit_upload(self, route: str) -> Dict[str, Any]:
+    def _commit_upload(self, route: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return dict(_sync_commit_retry(lambda: _sync_while_refused(
-            lambda: self._c._request_once("POST", route, json={}, timeout=_LONG_CALL_S),
+            lambda: self._c._request_once("POST", route, json=body or {}, timeout=_LONG_CALL_S),
             _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
 
     def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
@@ -1252,18 +1330,23 @@ def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
     return {} if sync_mode is None else {"sync_mode": sync_mode}
 
 
+def _retention_body(retention: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    # The server validates the shape and bounds (a bad one is a ValidationError).
+    return {} if retention is None else {"retention": retention}
+
+
 def _type_body(type: Optional[str], sync_mode: Optional[str]) -> Dict[str, Any]:
     return {**({} if type is None else {"type": type}), **_sync_body(sync_mode)}
 
 
-def _create_body(name: str, type: Optional[str], sync_mode: Optional[str]) -> Dict[str, Any]:
-    return {"name": name, **_type_body(type, sync_mode)}
+def _create_body(name: str, type: Optional[str], sync_mode: Optional[str], retention: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    return {"name": name, **_type_body(type, sync_mode), **_retention_body(retention)}
 
 class _Volumes:
     def __init__(self, client: Any):
         self._c = client
 
-    def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> Volume:
+    def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
         """The volume called ``name``, created if it does not exist.
 
         A new volume is ``"sharedfs"`` unless ``type`` is ``"block"`` or ``sync_mode`` is ``"git"``
@@ -1274,23 +1357,38 @@ class _Volumes:
         An existing volume opens as it is: ``type`` is ignored, so a volume of the other type comes
         back without an error (check :attr:`Volume.type`). With ``sync_mode``, an existing volume in
         the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where
-        the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored."""
+        the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored.
+
+        ``retention`` is the new volume's history retention (see :meth:`create`), for a ``"block"``
+        volume: with no ``type`` it makes the new volume ``"block"``, and with ``type="sharedfs"`` it is a
+        400. An open never changes it: it compares the mode, a window's ``days`` and ``keep_last``, and
+        ``max_stored_bytes`` only when you name it. Another setting is a 409 ``retention_mismatch``
+        (change it with :meth:`set_retention`); an existing shared volume is a 400."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
-        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_type_body(type, sync_mode)))
+        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={**_type_body(type, sync_mode), **_retention_body(retention)}))
 
-    def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> Volume:
+    def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
         """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
         ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` (``"drive"``
         or ``"git"``) asks for a block volume; a block volume without one is ``"drive"``. Where the
         operator has turned on one sync mode for your organization, its value is ignored.
-        Raises :class:`VolumeExistsError` when the name is taken."""
+        ``retention`` (a block volume's own history retention, see :meth:`set_retention`) asks for a
+        block volume. Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
-        return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode)))
+        return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
     def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
         """Switch a volume between ``"drive"`` and ``"git"``. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing."""
         return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
+
+    def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> Volume:
+        """Change a block volume's history retention; ``None`` goes back to the default policy (the
+        newest 50 commits and every commit of the last 7 days). ``{"mode": "never_expire"}`` keeps every
+        commit (optional ``max_stored_bytes``); ``{"mode": "window", "days": D, "keep_last": K}`` keeps
+        the newest ``K`` and every commit of the last ``D`` days. It applies at the next retention run
+        (hourly): from ``never_expire`` to a window, that run expires the history outside it."""
+        return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"retention": retention}))
 
     def get(self, name_or_id: str) -> Volume:
         return Volume(self._c, self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))
@@ -1536,6 +1634,13 @@ class AsyncVolume(_VolumeBase):
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
 
+    async def redact(self, commits: List[str], *, reason: str, dry_run: bool = False,
+                     confirm_data_loss: bool = False) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", f"{self._base}/redactions", json=_redact_body(commits, reason, dry_run, confirm_data_loss)))
+
+    async def redaction(self, redaction_id: str) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._base}/redactions/{quote(redaction_id, safe='')}"))
+
     async def fork(self, name: str, *, at: Optional[str] = None) -> "AsyncVolume":
         _volume_segment(name)
         body: Dict[str, Any] = {"name": name}
@@ -1737,14 +1842,19 @@ class _AsyncVolumeFiles:
             pass
 
     def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
-               concurrency: int = _BLOCK_PUT_CONCURRENCY) -> _AsyncVolumeUpload:
+               concurrency: int = _BLOCK_PUT_CONCURRENCY, base_id: Optional[str] = None) -> _AsyncVolumeUpload:
         """``await vol.files.upload(lambda up: up.dir("./d", "/d"))``, or::
 
             async with vol.files.upload(overwrite=True) as up:
                 up.file("./a.bin", "/a.bin")
             print(up.result)
+
+        ``base_id``: as for the sync client, the upload lands only on that
+        commit, on the head, or raises ``head_moved``.
         """
-        return _AsyncVolumeUpload(self, fill, overwrite, concurrency)
+        u = _AsyncVolumeUpload(self, fill, overwrite, concurrency)
+        u._base_id = base_id
+        return u
 
     async def _run_upload(self, up: VolumeUploader, overwrite: bool, concurrency: int) -> Dict[str, Any]:
         base = self._v._base
@@ -1752,10 +1862,11 @@ class _AsyncVolumeFiles:
         counts = [0, 0]
         pacer = _AsyncPacer(concurrency)
         width = asyncio.Semaphore(max(1, concurrency))
-        for i, batch in enumerate(_batches(up._files)):
+        for i, batch in enumerate(_upload_batches(up)):
             hashes = await asyncio.gather(*(asyncio.to_thread(_hash_blocks, f) for f in batch))
             body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite,
                                      up._removes if i == 0 else [])
+            _with_base_id(up, body)
             failed: List[BaseException] = []
 
             async def put(uid: str, sha: str, where: _Where = where, failed: List[BaseException] = failed) -> None:
@@ -1815,12 +1926,13 @@ class _AsyncVolumeFiles:
                 left = n_left
                 try:
                     _confirm_removes(body, plan)
+                    _confirm_base_id(body, plan)
                     await put_all(uid, plan.get("missing") or [])
                     attempt = 0
                     while True:
                         try:
                             commits.append(await _async_commit_retry(lambda: _async_while_refused(
-                                lambda: self._c._request_once("POST", route, json={}, timeout=_LONG_CALL_S),
+                                lambda: self._c._request_once("POST", route, json=_with_base_id(up, {}), timeout=_LONG_CALL_S),
                                 _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
                             break
                         except PlatinumError as e:
@@ -1910,17 +2022,20 @@ class _AsyncVolumes:
     def __init__(self, client: Any):
         self._c = client
 
-    async def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> AsyncVolume:
+    async def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> AsyncVolume:
         if _VOLUME_ID.match(str(name or "")):
             return await self.get(name)
-        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_type_body(type, sync_mode)))
+        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={**_type_body(type, sync_mode), **_retention_body(retention)}))
 
-    async def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> AsyncVolume:
+    async def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> AsyncVolume:
         _volume_segment(name)
-        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode)))
+        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
     async def set_sync_mode(self, name_or_id: str, sync_mode: str) -> AsyncVolume:
         return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
+
+    async def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> AsyncVolume:
+        return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"retention": retention}))
 
     async def get(self, name_or_id: str) -> AsyncVolume:
         return AsyncVolume(self._c, await self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))

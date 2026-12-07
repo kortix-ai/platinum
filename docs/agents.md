@@ -52,16 +52,47 @@ For any other MCP client, run `pt mcp config` and paste the output into the clie
 
 A client that cannot read the credentials file needs `pt mcp config --with-token`. That puts your key in the config as plain text.
 
+### Connect over HTTP
+
+Connect a client that cannot start a local process to the hosted server at `https://api.platinum.dev/mcp`. Send an [API key](api-keys.md) in the `Authorization` header.
+
+```bash
+claude mcp add --transport http platinum https://api.platinum.dev/mcp --header "Authorization: Bearer $PT_TOKEN"
+```
+
+For another client, put the URL and the header in its config.
+
+```json
+{
+  "mcpServers": {
+    "platinum": {
+      "type": "http",
+      "url": "https://api.platinum.dev/mcp",
+      "headers": { "Authorization": "Bearer <your API key>" }
+    }
+  }
+}
+```
+
+| Behavior | Hosted server |
+| --- | --- |
+| Tools | The same tools as `pt mcp start` with the default `read,exec,write` grant |
+| Access | The key's scopes. A call outside them returns `403 insufficient_scope` as a tool error |
+| Default sandbox | `run_code` and `run_command` without a `sandbox_id` reuse or create a small [default sandbox](#use-the-default-sandbox) |
+| Transport | Streamable HTTP, one `POST` per message, no session kept between calls |
+
+The client's config holds the key, so mint one with only the scopes the agent needs.
+
 ## Choose the tools
 
-The server registers tools in four groups. A tool outside the granted groups is not registered, so the model never sees it. The default grant is `read,exec,write`, which gives 23 tools.
+The server registers tools in four groups. A tool outside the granted groups is not registered, so the model never sees it. The default grant is `read,exec,write`, which gives 25 tools.
 
 | Group | Granted by default | Tools |
 | --- | --- | --- |
-| `read` | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history` |
-| `exec` | yes | `run_command`, `run_code` |
+| `read` | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `runner_caches_list` |
+| `exec` | yes | `run_command`, `run_code`, `runner_run` |
 | `write` | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull` |
-| `manage` | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork` |
+| `manage` | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `runner_create`, `runner_finish` |
 
 Change the grant with flags on the `pt mcp start` line in the agent's config.
 
@@ -70,7 +101,7 @@ Change the grant with flags on the `pt mcp start` line in the agent's config.
 | `--permissions read,exec,write,manage` | `PT_MCP_PERMISSIONS` | Grants these groups |
 | `--readonly` | | Grants `read` only |
 | `--sandbox <id>` | `PT_MCP_SANDBOX` | Uses this sandbox when a tool gets no `sandbox_id`. The server never creates one |
-| `--confine-sandbox <id>` | `PT_MCP_CONFINE_SANDBOX` | Refuses any other sandbox id. It also drops `sandbox_create`, `sandbox_delete`, `secret_delete` and every volume tool |
+| `--confine-sandbox <id>` | `PT_MCP_CONFINE_SANDBOX` | Refuses any other sandbox id. It also drops `sandbox_create`, `sandbox_delete`, `secret_delete`, every volume tool and every runner tool |
 | `--allow-public-expose` | `PT_MCP_ALLOW_PUBLIC_EXPOSE` | Lets `sandbox_expose` make a public URL. Without it, URLs carry a token |
 
 ### Use the default sandbox
@@ -80,6 +111,21 @@ Change the grant with flags on the `pt mcp start` line in the agent's config.
 The default sandbox stops after 15 idle minutes, and the next command starts it again. It deletes itself 30 days after it last stopped.
 
 `run_code` runs `python`, `node`, `bash` or `sh`, and the interpreter must exist in the template. To use another template, grant `manage` so the agent can call `template_list` and `sandbox_create`. See [Templates](templates.md).
+
+### Run CI work on a runner VM
+
+A runner is a CI VM that an agent builds and tests on. Grant `manage` and `exec` so the agent can use one.
+
+| Tool | Group | What it does |
+| --- | --- | --- |
+| `runner_create` | `manage` | Creates a runner. It takes a `size` (`2vcpu` to `32vcpu`), an optional `image` (`ubuntu-2404` or `ubuntu-2204`), optional named `caches` (`{tag, path}`) and a `ttl_seconds` (default 3600, max 86400). The VM is deleted at its `expires_at` |
+| `runner_run` | `exec` | Runs a shell command as a managed process and waits up to `timeout_ms` (max 1 hour) for it to exit. It returns the exit code and the tail of stdout and stderr. Cancelling the call kills the command |
+| `runner_finish` | `manage` | Deletes the VM. With `success: true` the VM's cache writes become the next version of each cache. With `success: false` they are dropped |
+| `runner_caches_list` | `read` | Lists the organization's caches |
+
+`runner_finish` reports each cache's `outcome`, `promoting` or `discarding`, with a `reason`. A cache that did not stop cleanly is discarded even with `success: true`. `deleted: false` means only the delete failed, and the VM's TTL still deletes it.
+
+`sandbox_create` also takes `pool`, `ssh_keys` and `ttl_seconds`. A sandbox with `ttl_seconds` is deleted at the end of that lifetime, not stopped.
 
 ## Install the agent skill
 

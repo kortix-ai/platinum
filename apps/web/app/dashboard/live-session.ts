@@ -16,8 +16,27 @@
 import { addKnown, agentOf, applyEvent, isNewTabPage, seedEntries, type Entry, type Tab } from './browser-tabs';
 
 export const SHOT = { format: 'jpeg', quality: 72, maxWidth: 1600, maxHeight: 1000, everyNthFrame: 1 } as const;
+/** A tab's first frames: small and coarse, so the first picture comes sooner (Dev, 12-05: 98 ms and 25 KB
+ *  against 167 ms and 137 KB at SHOT's size), then the screencast steps up to the asked size (`full`). */
+export const FIRST_SHOT = { quality: 40, maxWidth: 800, maxHeight: 500 } as const;
 export const TRAIL_MAX = 60;
-export const PROBE_MS = 2500;
+/** How long the connect waits for the tabs' ages (probe) before it picks the agent's tab without them. A
+ *  crashed tab never answers its probe (Dev, 12-05): the whole wait went on the first frame. */
+export const PROBE_MS = 1500;
+/** A shown tab with no frame and no word of its visibility by then gets one still. */
+export const STILL_AFTER_MS = 500;
+/** A tab behind another is pictured by stills: a new one when it moves, at most this often. */
+export const STILL_EVERY_MS = 2000;
+/** A still not answered by then is given up (another may be asked). */
+export const STILL_TIMEOUT_MS = 5000;
+/** A tab that never drew is said not to draw (`crashed`) only after this many failed stills, spread over at
+ *  least STILL_EVERY_MS each: the relay refuses a tab's stills for up to a second after it left a page the
+ *  link does not show (apps/api liveRelay.ts holdMs, FRAME_WAIT_MS), and that is not a crash. */
+export const STILLS_BEFORE_BLANK = 3;
+/** Input unanswered this long: the page is not responding (`input: 'stalled'`). */
+export const STALL_MS = 3000;
+/** Input unanswered this long: it waits (a busy page, or a handoff whose input has not opened yet). */
+export const WAIT_MS = 500;
 /** Chromium reports a tab's URL change at commit but not the title the page sets afterwards. */
 export const REREAD_MS = [1500, 5000];
 
@@ -43,7 +62,29 @@ export type LiveSnapshot = {
   navError: string;
   /** The link's mode (view, control, drive) as Platinum.getLiveInfo says; null until it answers. */
   mode: string | null;
+  /** What the shown tab's picture is (Screen). */
+  screen: Screen;
+  /** When the still on screen was taken (a tab in the background), else null. */
+  stillAt: number | null;
+  /** Whether the shown page takes the person's input (InputState). */
+  input: InputState;
 };
+
+/**
+ * What the shown tab's picture is. Chromium screencasts only what it draws: a page that does not change
+ * sends no frame and stays `ok`, its last frame on screen.
+ *   ok          the page as it is, frames as it changes
+ *   background  the tab is behind another in the browser's window, which Chromium does not draw: the
+ *               picture is a still (stillAt), taken again when the tab moves (headless and headful alike)
+ *   crashed     the tab's page crashed, or sends no picture at all: nothing draws until it reloads
+ */
+export type Screen = 'ok' | 'background' | 'crashed';
+/**
+ *   ok        the person's input is answered
+ *   waiting   some has waited WAIT_MS: a busy page, or a handoff that has not opened its input yet
+ *   stalled   some has waited STALL_MS: the page is not responding (a script that does not end)
+ */
+export type InputState = 'ok' | 'waiting' | 'stalled';
 
 /** A screencast's frame size limits (Page.startScreencast maxWidth and maxHeight). */
 export type Shot = { maxWidth: number; maxHeight: number };
@@ -81,6 +122,14 @@ export type SessionDeps = {
   owner?: OwnerChannel;
   /** Whether to keep showing the agent's tab (read on every tab event). */
   following: () => boolean;
+  /** Whether the watched tab is screencast (read at each attach; default yes). Off while a
+   *  headful browser's display stream is shown instead (screen-view.tsx): a screencast costs the
+   *  browser its own frame rate (13 against 40 frames a second on Dev). The view still takes one
+   *  still of each tab it attaches to, so it knows the tab is there. */
+  screencast?: () => boolean;
+  /** Bring each tab the view attaches to to the front (read at each attach; default no): a
+   *  display stream shows only the front tab, so showing a tab means bringing it forward. */
+  front?: () => boolean;
   now?: () => number;
   setTimeout?: (fn: () => void, ms: number) => unknown;
   random?: () => number;
@@ -91,7 +140,8 @@ export type LiveSession = {
   watch(targetId: string): void;
   /** Show the agent's tab, as inferred. */
   followAgent(): void;
-  /** A command on the watched page's session; dropped when none is attached. */
+  /** A command on the watched page's session; dropped when none is attached. An Input.* command's answer
+   *  says the page took it (`input`, InputState). */
   cmd(method: string, params?: object): void;
   /** A browser-level call that waits for its answer (Platinum.getLiveInfo, Platinum.completeHandoff). */
   call(method: string, params?: object): Promise<Msg>;
@@ -101,6 +151,9 @@ export type LiveSession = {
    *  shown or the shown one is Chromium's New Tab page (a live link takes no command there).
    *  Resolves false when the address is refused or the browser refused the navigation. */
   navigate(input: string): Promise<boolean>;
+  /** Go to what the user typed in tab `targetId` (shown first), the tab it was typed for: a tab gone since, or
+   *  none, opens it in a tab of its own (a reconnect may show another tab by then). */
+  navigateIn(targetId: string | null, input: string): Promise<boolean>;
   /** One step back (-1) or forward (+1) in the watched tab's history; nothing at either end. */
   history(delta: -1 | 1): void;
   /** Reload the watched tab. */
@@ -118,6 +171,11 @@ export type LiveSession = {
   screenshot(): Promise<string | null>;
   /** The caller painted a frame of `sessionId`: the view is live once the watched tab has painted. */
   painted(sessionId: string): void;
+  /** Start or stop the watched tab's screencast (deps.screencast says which at the next attach). */
+  setScreencast(on: boolean): void;
+  /** The watched page's viewport in CSS pixels (Page.getLayoutMetrics), or null with no page: a
+   *  display stream's view maps the person's input onto the page with it. */
+  metrics(): Promise<{ w: number; h: number } | null>;
   /** Whether a frame of `sessionId` would still be shown (a slow decode must not paint the old tab). */
   current(sessionId: string): boolean;
   /** The watched page's CSS viewport, from the screencast's metadata. */
@@ -134,9 +192,30 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   const own = new Set<string>();                      // targets this view attaches to itself
   const early: Entry[] = [];                          // activity before the seed lines are in
   const cbs = new Map<number, (m: Msg) => void>();
-  const sess = { sid: null as string | null, viewport: { w: 1920, h: 1080 } };
+  // The watched tab's session. `full`: the screencast runs at `shot` (it starts at FIRST_SHOT's size);
+  // `framed`: a frame of it came; `visible`: Chromium's last word on whether it draws the tab (null: none
+  // yet); `stills`: stills asked and not answered (a still shows a tab in the background for a moment, so
+  // what Chromium says of its visibility meanwhile is not the tab's); `stillAt`: when the last still was
+  // asked (STILL_EVERY_MS); `again`: a still is due once one may be asked.
+  const sess = {
+    sid: null as string | null, viewport: { w: 1920, h: 1080 },
+    full: false, framed: false, visible: null as boolean | null, stills: 0, stillAt: 0, again: false, failed: 0,
+  };
+  // Callers waiting for a tab to be shown with a session (navigateIn): targetId -> resolvers.
+  const shownWaiters = new Map<string, Array<(ok: boolean) => void>>();
+  const settleShown = (targetId: string, ok: boolean) => {
+    const w = shownWaiters.get(targetId);
+    if (!w) return;
+    shownWaiters.delete(targetId);
+    for (const f of w) f(ok);
+  };
   let seq = 0, want: string | null = null, discovered = false, ready = false, closed = false;
   let shot: { format: string; quality: number; maxWidth: number; maxHeight: number; everyNthFrame: number } = { ...SHOT };
+  let screen: Screen = 'ok';
+  const crashed = new Set<string>();                  // tabs whose page crashed, until they draw again
+  // The person's input not answered yet (command id -> when it was sent), and what that says (InputState).
+  const pendingInput = new Map<number, number>();
+  let input: InputState = 'ok', inputCheck = false;
   // Whether the view's own link takes OWNER_METHODS. A control link refuses the METHOD (-32601, its
   // scope has no navigation): from then on they go to the owner's connection. A drive link takes them;
   // when it refuses one it refuses the PARAMETERS (-32602: an address off the public web) or the tab
@@ -151,11 +230,71 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   // The New Tab page shown without a session (watch), until it goes to a web page and is attached.
   let bare: string | null = null;
 
-  const send = (method: string, params?: object, sessionId?: string, cb?: (m: Msg) => void) => {
-    if (ws.readyState !== 1) return;
+  const send = (method: string, params?: object, sessionId?: string, cb?: (m: Msg) => void): number => {
+    if (ws.readyState !== 1) return 0;
     const id = ++seq;
     if (cb) cbs.set(id, cb);
     ws.send(JSON.stringify({ id, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
+    return id;
+  };
+  const setScreen = (s: Screen) => {
+    if (s === screen) return;
+    screen = s;
+    deps.onChange({ screen: s, ...(s === 'background' ? {} : { stillAt: null }) });
+  };
+  // What the shown tab's picture is once nothing is wrong with it: the tab may still be behind another.
+  const settled = (): Screen => (want && crashed.has(want) ? 'crashed' : sess.visible === false ? 'background' : 'ok');
+  // One still of the watched tab: the picture of a tab Chromium does not draw (behind another, or one that
+  // sent no frame). Given up after STILL_TIMEOUT_MS. A tab that never drew and whose stills Chromium itself
+  // fails STILLS_BEFORE_BLANK times draws nothing (a tab that crashed before the view connected sends no crash
+  // event to a new session: Dev, 12-05); the relay's own refusal of a still (a tab just back from a page the
+  // link does not show) never counts, nor does a timeout. A crash event says so at once (below).
+  const still = (sid: string) => {
+    if (sid !== sess.sid) return;
+    if (sess.stills || now() - sess.stillAt < STILL_EVERY_MS) {
+      if (!sess.again) { sess.again = true; later(() => { sess.again = false; still(sid); }, STILL_EVERY_MS); }
+      return;
+    }
+    sess.stills++; sess.stillAt = now();
+    let done = false;
+    const finish = () => { if (done) return false; done = true; if (sid === sess.sid) sess.stills = Math.max(0, sess.stills - 1); return sid === sess.sid; };
+    later(() => { finish(); }, STILL_TIMEOUT_MS);
+    send('Page.captureScreenshot', { format: 'jpeg', quality: SHOT.quality }, sid, (s) => {
+      if (!finish()) return;
+      if (typeof s.result?.data === 'string') {
+        sess.framed = true; sess.failed = 0;
+        deps.onFrame(s.result.data, sid);
+        if (sess.visible === false) deps.onChange({ stillAt: now() });
+        return;
+      }
+      if (sess.framed || !want || scopeRefused(s) || /live link/.test(String(s.error?.message || ''))) return;
+      if (++sess.failed >= STILLS_BEFORE_BLANK) { crashed.add(want); setScreen('crashed'); return; }
+      still(sid);   // again, at most every STILL_EVERY_MS
+    });
+  };
+  // The first frames are small (FIRST_SHOT); once one came, the screencast goes on at the asked size.
+  const firstShot = () => ({
+    ...shot, quality: Math.min(shot.quality, FIRST_SHOT.quality),
+    maxWidth: Math.min(shot.maxWidth, FIRST_SHOT.maxWidth), maxHeight: Math.min(shot.maxHeight, FIRST_SHOT.maxHeight),
+  });
+  const stepUp = (sid: string) => {
+    if (sess.full || sid !== sess.sid) return;
+    sess.full = true;
+    send('Page.stopScreencast', {}, sid);
+    send('Page.startScreencast', shot, sid);
+  };
+  // Input: what has waited longest says whether the page takes it (InputState). Checked on a timer while
+  // some waits, and on each answer; the view hears only a change.
+  const setInput = (s: InputState) => { if (s !== input) { input = s; deps.onChange({ input: s }); } };
+  const judgeInput = () => {
+    let oldest = Infinity;
+    for (const t of pendingInput.values()) oldest = Math.min(oldest, t);
+    const waited = pendingInput.size ? now() - oldest : 0;
+    setInput(waited >= STALL_MS ? 'stalled' : waited >= WAIT_MS ? 'waiting' : 'ok');
+    if (pendingInput.size && !inputCheck && !closed) {
+      inputCheck = true;
+      later(() => { inputCheck = false; judgeInput(); }, waited < WAIT_MS ? WAIT_MS - waited : Math.max(1, STALL_MS - waited));
+    }
   };
   const sync = () => deps.onChange({ tabs: Array.from(map.values()), agent: agentOf(map.values())?.id || null });
   const row = (e: Entry): Row => ({ ...e, k: random() });
@@ -176,6 +315,10 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     const had = want;
     if (want) own.delete(want);
     sess.sid = null; want = targetId; bare = null;
+    sess.full = false; sess.framed = false; sess.visible = null; sess.stills = 0; sess.stillAt = 0; sess.failed = 0;
+    for (const id of [...shownWaiters.keys()]) if (id !== targetId) settleShown(id, false);
+    setScreen(crashed.has(targetId) ? 'crashed' : 'ok');
+    pendingInput.clear(); setInput('ok');
     // Chromium's New Tab page (a headful browser's first tab): listed, but never attached, since a live
     // link takes no command on Chromium's own pages, and nothing to paint. It is shown at once as an
     // empty New Tab (live), and an address typed there opens in a new tab (navigate). Should the tab go
@@ -195,11 +338,17 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       if (!sid) { if (want === targetId) deps.onChange({ note: 'could not attach to the tab' }); return; }
       if (want !== targetId) { send('Target.detachFromTarget', { sessionId: sid }); return; }
       sess.sid = sid;
+      settleShown(targetId, true);
       if (fronting?.id === targetId) { const f = fronting; fronting = null; send('Page.bringToFront', {}, sid, (r) => f.done(!r.error)); }
-      send('Page.startScreencast', shot, sid);
+      else if (deps.front?.()) send('Page.bringToFront', {}, sid);
+      // Small first frames, then the asked size (stepUp). Chromium sends a frame when the screencast starts
+      // on a tab it draws, changed or not; on a tab behind another it says so (Page.screencastVisibilityChanged
+      // false) and sends none, and that tab gets a still. A tab that gave neither by STILL_AFTER_MS gets one too.
+      const first = firstShot();
+      sess.full = first.quality === shot.quality && first.maxWidth === shot.maxWidth && first.maxHeight === shot.maxHeight;
+      if (deps.screencast?.() !== false) send('Page.startScreencast', first, sid);
       readHistory();
-      // Idle pages emit no screencast frames: grab one still so the canvas is never blank.
-      send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, sid, (s) => { if (s.result?.data && sid === sess.sid) deps.onFrame(s.result.data, sid); });
+      later(() => { if (sid === sess.sid && !sess.framed && !sess.stills) still(sid); }, STILL_AFTER_MS);
     });
   };
   // OWNER_METHODS go on the view's own socket first: a link that may navigate takes them, and a
@@ -230,7 +379,9 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   // browser's own reason.
   const failed = (what: string, m: Msg | null, err?: unknown) => {
     const kind = m ? refusal(m, linkMode) : null;
-    const why = kind === 'params' ? `${what} is not on the public web: this view opens only public web pages`
+    const why = kind === 'params' && /allowed origins/.test(String(m?.error?.message))
+      ? `${what} was blocked: this link opens only its allowed sites`
+      : kind === 'params' ? `${what} is not on the public web: this view opens only public web pages`
       : kind === 'tab' ? `${what}: this tab is on a page the live view does not act in; open a new tab`
       : `could not open ${what}: ${m?.error?.message || m?.result?.errorText || (err as Error)?.message || err || 'refused'}`;
     deps.onChange({ note: why, navError: why });
@@ -274,14 +425,16 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     if (!ready) return;
     const a = agentOf(map.values());
     if (a) watch(a.id);
-    else { want = null; sess.sid = null; deps.onChange({ watched: null, state: 'empty', note: '', switching: false }); clear(); }
+    else { want = null; sess.sid = null; setScreen('ok'); deps.onChange({ watched: null, state: 'empty', note: '', switching: false }); clear(); }
   };
+  // The tabs a probe dates: web pages (a blank page or the New Tab page has no navigation to date).
+  const probed = () => Array.from(map.values()).filter((t) => t.url && t.url !== 'about:blank' && !isNewTabPage(t.url));
 
   // Dates each page open before the view connected by its navigation start, clamped to before
   // now so a skewed remote clock never outranks a live event.
   const probe = (done: () => void) => {
     const t0 = now();
-    const left = new Set(Array.from(map.values()).filter((t) => t.url && t.url !== 'about:blank' && !isNewTabPage(t.url)).map((t) => t.id));
+    const left = new Set(probed().map((t) => t.id));
     let fin = false;
     const finish = () => { if (!fin) { fin = true; done(); } };
     if (!left.size) return finish();
@@ -323,29 +476,37 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     // The New Tab shown without a session went to a web page: attach it now.
     if (id === bare && map.has(id) && !isNewTabPage(map.get(id)!.url)) { want = null; watch(id); }
     if (id === want && e?.kind === 'nav') for (const ms of [0, ...REREAD_MS]) later(() => { if (!closed && id === want) readHistory(); }, ms);
+    // A tab behind another is drawn only by stills: a new one when it moves (at most every STILL_EVERY_MS).
+    if (id === want && sess.sid && screen === 'background' && (e?.kind === 'nav' || e?.kind === 'title')) still(sess.sid);
+    // A crashed tab that goes somewhere else has a new page: judged again by what it draws.
+    if (id === want && e?.kind === 'nav' && crashed.delete(id)) setScreen(settled());
     if (ready && (deps.following() || !want)) followAgent();
   };
 
   ws.onopen = () => {
     deps.onOpen?.();
     // Discovery replays a targetCreated for every existing target before it answers; those
-    // are the open tabs, not new ones.
-    send('Target.setDiscoverTargets', { discover: true }, undefined, () => {
+    // are the open tabs, not new ones. The tab list is asked for at once, not after the answer:
+    // the answers come in order, so discovery is on by the time the list is in (one round trip, not two).
+    send('Target.setDiscoverTargets', { discover: true }, undefined, () => { discovered = true; });
+    send('Target.getTargets', {}, undefined, (m) => {
       discovered = true;
-      send('Target.getTargets', {}, undefined, (m) => {
-        for (const t of m.result?.targetInfos || []) addKnown(map, t);
-        sync();
-        probe(() => {
-          if (closed || ready) return;
-          ready = true; sync();
-          // What this link may do (a drive link takes the tab strip's calls itself); answered by the relay.
-          send('Platinum.getLiveInfo', {}, undefined, (r) => {
-            if (typeof r.result?.mode === 'string') { linkMode = r.result.mode; deps.onChange({ mode: linkMode }); }
-          });
-          trail = [...early, ...seedEntries(map.values())].map(row).slice(0, TRAIL_MAX);
-          deps.onChange({ trail });
-          followAgent();
+      for (const t of m.result?.targetInfos || []) addKnown(map, t);
+      sync();
+      // One web page is the agent's tab once its probe dates it (a blank tab has no date to beat it): it is
+      // shown at once, not after the probe. With several, the probe picks (followAgent once it is in).
+      const only = probed();
+      if (only.length === 1 && deps.following()) watch(only[0].id);
+      probe(() => {
+        if (closed || ready) return;
+        ready = true; sync();
+        // What this link may do (a drive link takes the tab strip's calls itself); answered by the relay.
+        send('Platinum.getLiveInfo', {}, undefined, (r) => {
+          if (typeof r.result?.mode === 'string') { linkMode = r.result.mode; deps.onChange({ mode: linkMode }); }
         });
+        trail = [...early, ...seedEntries(map.values())].map(row).slice(0, TRAIL_MAX);
+        deps.onChange({ trail });
+        followAgent();
       });
     });
   };
@@ -363,11 +524,42 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
         break;
       case 'Page.screencastFrame': {
         if (!m.sessionId || m.sessionId !== sess.sid) break;
+        // Acked on arrival, before it is decoded: Chromium sends the next one as soon as it may.
         send('Page.screencastFrameAck', { sessionId: p.sessionId }, sess.sid);
         if (p.metadata?.deviceWidth) sess.viewport = { w: p.metadata.deviceWidth, h: p.metadata.deviceHeight };
+        sess.framed = true; sess.failed = 0;
+        // A screencast frame while no still is taken: Chromium draws the tab (it sends none of a tab behind
+        // another but while a still shows it), whatever it said of its visibility during a still.
+        if (!sess.stills) sess.visible = true;
+        // A frame of a crashed tab is its reload drawing.
+        if (want) crashed.delete(want);
+        if (screen !== 'ok' || sess.visible !== false) setScreen(settled());
         deps.onFrame(p.data, m.sessionId);
+        // A tab behind another sends frames only while a still shows it: it steps up once it is in front.
+        if (sess.visible !== false) stepUp(m.sessionId);
         break;
       }
+      case 'Page.screencastVisibilityChanged': {
+        // Whether Chromium draws the shown tab: only the front tab of its window, headless or not. While a
+        // still is taken the tab is shown for a moment; that is not the tab's own move.
+        if (!m.sessionId || m.sessionId !== sess.sid || sess.stills) break;
+        sess.visible = p.visible === true;
+        // Drawn: Chromium says so as the screencast starts on a front tab, before its first (small) frame, which
+        // steps it up; a tab that comes to the front after its stills steps up now.
+        if (sess.visible) { if (sess.framed) stepUp(m.sessionId); if (screen === 'background') setScreen(settled()); }
+        else {
+          // Moved behind another tab: its last frame is what it shows. One never drawn yet gets a still.
+          if (screen === 'ok') setScreen('background');
+          if (!sess.framed) still(m.sessionId);
+        }
+        break;
+      }
+      case 'Inspector.targetCrashed':
+        if (m.sessionId && m.sessionId === sess.sid && want) { crashed.add(want); setScreen('crashed'); }
+        break;
+      case 'Target.targetCrashed':
+        if (typeof p.targetId === 'string') { crashed.add(p.targetId); if (p.targetId === want) setScreen('crashed'); }
+        break;
       default:
         if (m.method?.startsWith('Platinum.')) deps.onPlatinum?.(m.method, p);
     }
@@ -381,13 +573,35 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   };
   ws.onerror = () => {};
 
-  return {
+  const self: LiveSession = {
     watch,
     followAgent,
     cmd(method, params) {
-      if (sess.sid) send(method, params, sess.sid);
+      if (!sess.sid) return;
+      if (!method.startsWith('Input.')) { send(method, params, sess.sid); return; }
+      // The person's input: Chromium answers it once the page took it, so an answer that does not come says
+      // the page is busy or hung (InputState). A frame says nothing here: the compositor draws on while a
+      // script runs (Dev, 12-05: frames during a 20 s loop, the click answered after it).
+      const sid = sess.sid;
+      const id = send(method, params, sid, () => { pendingInput.delete(id); if (sid === sess.sid) judgeInput(); });
+      if (id) { pendingInput.set(id, now()); judgeInput(); }
     },
     openTab,
+    navigateIn(targetId, input) {
+      // The tab the address was typed for, shown first; gone, or none (or Chromium's New Tab page): a tab of
+      // its own. Never whichever tab is shown now: after a reconnect that can be the agent's.
+      const url = normalizeAddress(input);
+      if (!url) return Promise.resolve(false);
+      const t = targetId ? map.get(targetId) : undefined;
+      if (!targetId || !t || isNewTabPage(t.url)) return openTab(url).then((id) => !!id);
+      if (targetId === want && sess.sid) return self.navigate(input);
+      return new Promise<boolean>((resolve) => {
+        const w = shownWaiters.get(targetId) ?? [];
+        w.push(resolve); shownWaiters.set(targetId, w);
+        later(() => settleShown(targetId, false), OWNER_CALL_MS);
+        watch(targetId);
+      }).then((ok) => (ok && want === targetId ? self.navigate(input) : openTab(url).then((id) => !!id)));
+    },
     navigate(input) {
       const url = normalizeAddress(input);
       if (!url) return Promise.resolve(false);
@@ -450,7 +664,8 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     screencast(next) {
       shot = { ...SHOT, maxWidth: Math.round(next.maxWidth), maxHeight: Math.round(next.maxHeight) };
       const sid = sess.sid;
-      if (!sid) return;
+      // Before the first frame the screencast is at FIRST_SHOT's size, and steps up to this one then.
+      if (!sid || !sess.full) return;
       send('Page.stopScreencast', {}, sid);
       send('Page.startScreencast', shot, sid);
     },
@@ -459,6 +674,18 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
         if (ws.readyState !== 1) return resolve({ error: { message: 'not connected' } });
         send(method, params, undefined, resolve);
       });
+    },
+    metrics() {
+      return new Promise((resolve) => {
+        if (!sess.sid || ws.readyState !== 1) return resolve(null);
+        send('Page.getLayoutMetrics', {}, sess.sid, (r) => {
+          const v = r.result?.cssLayoutViewport;
+          resolve(v && v.clientWidth > 0 && v.clientHeight > 0 ? { w: v.clientWidth, h: v.clientHeight } : null);
+        });
+      });
+    },
+    setScreencast(on) {
+      if (sess.sid) send(on ? 'Page.startScreencast' : 'Page.stopScreencast', on ? shot : {}, sess.sid);
     },
     painted(sessionId) {
       if (sessionId === sess.sid && !closed) deps.onChange({ state: 'live', note: '', switching: false });
@@ -472,6 +699,7 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       try { ws.close(); } catch { /* already closed */ }
     },
   };
+  return self;
 }
 
 /** What a live link's scope answers a method it does not take (apps/api liveScope.ts POLICIES): a
@@ -558,6 +786,43 @@ export function ownerChannel(mint: () => Promise<{ url: string; exp?: string | n
         new Promise<never>((_, reject) => later(() => reject(new Error('timed out')), OWNER_CALL_MS)),
       ]);
     } finally { finish(); }
+  };
+}
+
+// ── actions across a reconnect ──────────────────────────────────────────────
+
+/** How many tab actions (open a tab, go to an address) wait for a reconnect at most; more answer at once. */
+export const QUEUE_MAX = 4;
+
+/**
+ * The tab strip's and the address bar's actions while the live view (re)connects: each waits for the session
+ * to be up (`open`), then runs on it, in order; without one it gets `none`. The view keeps "+" and the
+ * address bar usable through a drop (a reconnect takes a second or two) instead of disabling them.
+ */
+export function actionQueue(max = QUEUE_MAX) {
+  let up: LiveSession | null = null;
+  let waiting: Array<(s: LiveSession | null) => void> = [];
+  const same = new Map<string, Promise<unknown>>();   // waiting actions by key: "+" pressed twice opens one tab
+  return {
+    /** Runs `run` on the session now when it is up, else once it is; `none` when it never is (or too many wait).
+     *  An action with a `key` already waiting is that one (its promise), not a second. */
+    run<T>(run: (s: LiveSession) => Promise<T>, none: T, key?: string): Promise<T> {
+      if (up) return run(up);
+      if (key && same.has(key)) return same.get(key) as Promise<T>;
+      if (waiting.length >= max) return Promise.resolve(none);
+      const p = new Promise<T>((resolve) => {
+        waiting.push((s) => { if (key) same.delete(key); if (s) run(s).then(resolve, () => resolve(none)); else resolve(none); });
+      });
+      if (key) same.set(key, p);
+      return p;
+    },
+    /** The session is up (live or empty): what waits runs on it, in order. */
+    open(s: LiveSession) { up = s; const w = waiting; waiting = []; for (const f of w) f(s); },
+    /** It is down (connecting, closed): actions wait from now on. */
+    down() { up = null; },
+    /** It will not come back (another browser, not running): what waits gets `none`. */
+    drop() { up = null; const w = waiting; waiting = []; for (const f of w) f(null); },
+    get waiting() { return waiting.length; },
   };
 }
 

@@ -377,6 +377,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'volume.index') return true;
   // A conversion that failed is reported to whoever asked for it, and started again by them.
   if (op === 'volume.gateway.convert') return true;
+  // A redaction that failed is recorded on the redaction and answered to its caller (vol/redact.ts).
+  if (op === 'volume.gateway.redact') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 
@@ -571,8 +573,22 @@ export function isVanishedJailResume(op?: string | null, errorMessage?: string |
 }
 
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
-  return op === 'sandbox.delete'
-    && /deferred: another command is still executing/i.test(errorMessage ?? '');
+  return (op === 'sandbox.delete'
+    && /deferred: another command is still executing/i.test(errorMessage ?? ''))
+    || (op === 'template.evict' && (errorMessage ?? '').includes('template.evict deferred: materialize in flight'));
+}
+
+/**
+ * A template.evict the host reports done after waiting for a CAS materialization
+ * that was writing its directory (flags.template_eviction_serialized, KRTX-4556):
+ * how long it waited and the template dir. null for any other command, or for an
+ * eviction whose directory was idle (the host reports no deferredMs then).
+ */
+export function templateEvictDeferral(op?: string | null, result?: unknown): { deferredMs: number; name: string } | null {
+  if (op !== 'template.evict' || !result || typeof result !== 'object') return null;
+  const { deferredMs, evicted } = result as { deferredMs?: unknown; evicted?: unknown };
+  if (typeof deferredMs !== 'number' || !Number.isFinite(deferredMs) || deferredMs <= 0) return null;
+  return { deferredMs: Math.max(1, Math.round(deferredMs)), name: typeof evicted === 'string' ? evicted : '' };
 }
 
 /**

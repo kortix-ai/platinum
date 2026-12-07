@@ -24,7 +24,9 @@
 //                                   {"ok":true,"status":n,"body":{...}|null} or
 //                                   {"ok":false,"code":"proxy_auth_failed"|"proxy_unreachable"|"proxy_refused","error":"..."}
 //
-// Nothing it prints or logs carries the credentials.
+// Nothing it prints or logs carries the credentials. Its probe sends curl's User-Agent: a
+// distinct one would mark every residential exit it is run through as Platinum's to the lookup
+// services (ipinfo.io and the rest), and nothing keys on it.
 
 export const PROXY_FORWARDER_JS = String.raw`
 'use strict';
@@ -33,6 +35,8 @@ const [mode, confPath, probeUrl] = process.argv.slice(2);
 // 'direct': no upstream (a probe of a managed proxy, which the host applies outside the guest).
 const up = confPath === 'direct' ? { s: 'direct' } : JSON.parse(fs.readFileSync(confPath, 'utf8'));
 const STEP_MS = 15000;
+// What curl sends: the lookup services see a common client, not one that labels the exit as ours.
+const PROBE_UA = 'curl/8.5.0';
 const basic = up.u != null ? 'Basic ' + Buffer.from(up.u + ':' + (up.w || '')).toString('base64') : null;
 
 class ProxyErr extends Error { constructor(code, msg) { super(msg); this.code = code; } }
@@ -168,7 +172,7 @@ async function probe() {
   s.resume();
   const timer = setTimeout(() => { t.destroy(); say({ ok: true, status: 0, body: null }); }, STEP_MS);
   let raw = Buffer.alloc(0);
-  t.on('secureConnect', () => t.write('GET ' + u.pathname + u.search + ' HTTP/1.1\r\nHost: ' + u.host + '\r\nAccept: application/json\r\nUser-Agent: pt-browser-geo\r\nConnection: close\r\n\r\n'));
+  t.on('secureConnect', () => t.write('GET ' + u.pathname + u.search + ' HTTP/1.1\r\nHost: ' + u.host + '\r\nAccept: application/json\r\nUser-Agent: ' + PROBE_UA + '\r\nConnection: close\r\n\r\n'));
   t.on('data', (d) => { if (raw.length < 65536) raw = Buffer.concat([raw, d]); });
   t.on('error', () => { clearTimeout(timer); say({ ok: true, status: 0, body: null }); });
   t.on('end', () => {

@@ -11,7 +11,7 @@ never publish — this README included). Sidebar order lives in `meta.json`.
 - **[Quickstart](quickstart.md)** — product intro + first sandbox
 - **Sandboxes** — [sandboxes](sandboxes.md) · [snapshots](snapshots.md) · [regions](regions.md) · [networking](networking.md)
 - **Inside a sandbox** — [exec](exec.md) · [processes](processes.md) · [filesystem](filesystem.md) · [terminal](terminal.md)
-- **Templates & volumes** — [templates](templates.md) · [declarative-builder](declarative-builder.md) · [volumes](volumes.md)
+- **Templates & volumes** — [templates](templates.md) · [volumes](volumes.md)
 - **SDKs & tools** — [sdk/typescript](sdk/typescript.md) · [sdk/python](sdk/python.md) · [cli](cli.md) · [agents](agents.md)
 - **Agent frameworks** — [frameworks/adk](frameworks/adk.md) · [frameworks/deepagents](frameworks/deepagents.md) · [frameworks/mastra](frameworks/mastra.md) · [frameworks/openai-agents](frameworks/openai-agents.md) · [frameworks/pydantic-ai](frameworks/pydantic-ai.md)
 - **Organization** — [api-keys](api-keys.md) · [secrets](secrets.md) · [webhooks](webhooks.md) · [audit](audit.md) · [billing](billing.md) · [referrals](referrals.md)

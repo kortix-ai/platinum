@@ -1495,7 +1495,7 @@ func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
 		return err
 	}
 	// The same per-disk speed limit a cold boot gives this volume (vm_ratelimit.go).
-	body, err := json.Marshal(volDiskConfig(d, volHotplugQueues(sandboxID), vmRateLimitsFromEnv()))
+	body, err := json.Marshal(volDiskConfig(d, volHotplugQueues(sandboxID), vmRateLimitsFor(sandboxID)))
 	if err != nil {
 		return err
 	}
@@ -2901,6 +2901,8 @@ func volHoldForTeardown(sandboxID string) {
 // (volUnflushed), so the CP marks those rows unflushed before it ends the
 // sandbox's mounts even when the report below was lost.
 func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
+	// The runner cache relay socket goes with the VM (runner_cache_relay.go).
+	rcRelayStop(sandboxID)
 	// Node shares: the VM is down, so its socket goes. A stopped or paused
 	// sandbox keeps its sessions (a memory resume here resumes them); a gone
 	// one ends them and leaves the registry.

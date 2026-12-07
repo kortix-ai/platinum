@@ -29,6 +29,16 @@ asyncio.run(main())
 
 Leaving the block deletes the browser. Pass `on_exit="pause"` to pause it instead.
 
+## Keep a signed-in profile
+
+Start from a [saved profile](../browsers-profiles.md) with `profile_id`, and pass `save_profile=True` to save the browser back into it when the block ends without an error. Add `save_require_origins` (and `save_min_cookies`) to [guard that save](../browsers-profiles.md#guard-a-save): a browser that was signed out during the run is not saved, the profile keeps its login, and the refusal is raised after the browser is deleted or paused.
+
+```python
+async with PlatinumBrowser(profile_id="bpf_01...", save_profile=True,
+                           save_require_origins=["https://accounts.example.com"], save_min_cookies=2) as browser:
+    ...
+```
+
 ## See also
 
 - [Browsers](../browsers.md), for the options `PlatinumBrowser` takes

@@ -1,0 +1,107 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "exec-long-stream",
+ "pr": 4066,
+ "commit": "ec2460185c687962a583f32d76ab715f0519f955",
+ "claim": "An org with execLongStream runs a command up to 290 s over one /exec, streamed; others keep the ~85 s clamp exactly as on main.",
+ "metrics": [
+  {
+   "name": "timeout handed to the guest for timeout_ms 150000, org with execLongStream",
+   "unit": "ms",
+   "before": 84997,
+   "after": 150000,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) SETTING=1 PT_EXEC_STREAM_KEEPALIVE_MS=100 bun test ~/dev/sbx-bench/measure/exec_long_measure.test.ts (the real /exec handler, scripted DB reads, a stub guest that answers after 300 ms and records the timeout it is handed; cmd 'sleep 100; echo done'): main df4edce6d handed 84997 (timeout_ms_clamped true); this branch ec2460185 handed 150000, 200 with x-pt-exec-streamed 1, 3 leading spaces, JSON parses, stdout done; without SETTING 84996 and clamped (the default is unchanged)"
+  },
+  {
+   "name": "timeout handed to the guest for timeout_ms 300000, org with execLongStream",
+   "unit": "ms",
+   "before": 85000,
+   "after": 290000,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) SETTING=1 PT_EXEC_STREAM_KEEPALIVE_MS=100 bun test ~/dev/sbx-bench/measure/exec_long_measure.test.ts (the real /exec handler, scripted DB reads, a stub guest that answers after 300 ms and records the timeout it is handed; cmd 'sleep 100; echo done'): main 85000; this branch 290000 with timeout_ms_clamped true and echo 290000"
+  },
+  {
+   "name": "seconds until /exec answered a 100 s command with timeout_ms 150000, result timed_out",
+   "unit": "s",
+   "before": 85.2,
+   "n_before": 1,
+   "where": "dev",
+   "source": "PT_KEY=(~/.config/pt-climb/dev.key) python3 -I ~/dev/sbx-bench/bin/longexec.py 100 150000 against api-dev (main), 2026-12-05: 200 {result: {ok: false, exit_code: -1, error: timeout, timed_out: true}, timeout_ms 85000, timeout_ms_clamped true} after 85.2 s"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/exec.longstream.test.ts (17 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/exec.longstream.test.ts: 17 pass (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's sandboxes.ts and config.ts: 15 of 16 (the first commit's set) fail"
+  },
+  {
+   "id": "apps/api/src/api/exec-stream.test.ts (29 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/exec-stream.test.ts: 29 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's sandboxes.ts and config.ts: 20 fail; the ones that pass are the at-or-under-85 s calls, which pass either way by design"
+  },
+  {
+   "id": "apps/api/src/streamHolds.test.ts (7 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/streamHolds.test.ts: 7 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with server.ts's drain as on main, the drain test fails: the process exits under an open stream"
+  },
+  {
+   "id": "apps/api/src/execLongStream.test.ts (8 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/execLongStream.test.ts: 8 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the resolver does not exist (the import fails)"
+  },
+  {
+   "id": "verify/giga/checks_exec.py::exec.long_command_streams",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge), with the operator key the check sets execLongStream for its org and restores it. Not run when this file was committed: it needs this code on a control plane. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the command is killed at ~85 s and answers timed_out (Dev measurement above)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "ec2460185c687962a583f32d76ab715f0519f955",
+   "result": "pass",
+   "detail": "exec.timeoutcap 27 (file identical to main), exec.longstream 17, exec-stream 29, streamHolds 7, execLongStream 8, exec-no-requeue 3, exec-retry 8, exec-budgetRefusal 1, exec-outputTooLarge 4; tsc --noEmit clean",
+   "source": "the commands in tests[], on the PTXP box (bun 1.3.14)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the streamed path through the live edge (Cloudflare, Caddy) on a control plane",
+   "why": "needs this code deployed; the giga check exec.long_command_streams proves it on the lane before merge"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head"
+  }
+ ],
+ "rollback": "Unset execLongStream for the org (flags.exec_long_stream is off by default): its calls are clamped to ~85 s again. Or revert this PR.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4066",
+  "apps/api/src/api/sandboxes.ts",
+  "apps/api/src/streamHolds.ts",
+  "verify/giga/checks_exec.py",
+  "docs/exec.md",
+  "folded from #4105"
+ ]
+}

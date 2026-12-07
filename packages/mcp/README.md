@@ -48,10 +48,17 @@ Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (40 tools)
 `secret_bind`, `secret_unbind`, `secret_delete`
 
 **browsers** (when the server has browsers on) — read: `browser_list`, `browser_get`;
-exec: `browser_navigate`, `browser_read_page` (text / links / html, paged), `browser_screenshot` (JPEG ≤ 1 MB),
+write: `browser_upload` (and, with `selector` and exec granted too, onto a file input);
+exec: `browser_downloads`, `browser_download_read` (text, or base64 for a binary file, paged), `browser_navigate`, `browser_read_page` (text / links / html, paged), `browser_screenshot` (JPEG ≤ 1 MB),
 `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`,
 `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`,
-`browser_captcha_detect`; manage: `browser_create`, `browser_delete`; solve (opt-in): `browser_captcha_solve`
+`browser_captcha_detect`; manage: `browser_create`, `browser_delete`, `browser_load_profile`, `browser_live_url` (a link for a person, optionally
+limited to `allowed_origins`); solve (opt-in): `browser_captcha_solve`
+
+**runners** — read: `runner_caches_list`; exec: `runner_run` (a managed process, waited to its exit, the output's tail
+returned; cancelling kills it); manage: `runner_create` (`size`, `image`, `caches`, `ttl_seconds`), `runner_finish`
+(`success` keeps or drops the cache writes, then deletes the VM; each cache's own `outcome` is reported). `sandbox_create` also takes `pool`, `ssh_keys` and
+`ttl_seconds`.
 
 ### Browsers: CAPTCHAs
 
