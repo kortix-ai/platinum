@@ -6308,6 +6308,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // find anything the first did not, and an unbounded loop under a spawn flood
     // is its own outage.
     let reconcileRetriesLeft = 1;
+    // One more admission after pooled browsers made room (browsers/service.ts evictPooledFor), below.
+    let poolEvictionsLeft = 1;
 
     const inflightExceeded = (inflight: number, cap: number) =>
       c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
@@ -7594,6 +7596,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await reconcileHostCapacity(null).catch(() => {});
       deferral = newCapacityReconcileDeferral();
       continue;
+    }
+    // NO ROOM, BUT POOLED BROWSERS HOLD SOME. A warm-pool browser (browsers/warmPool.ts) is platform
+    // inventory, no one's until a create claims it, so a create comes first: the fewest pooled browsers
+    // on one host are retired, the hosts' allocation is recomputed from the rows (their deleted_at is
+    // set), and the admission runs once more. Never for a warm-pool fill itself.
+    // Not for a GPU create either: no browser runs on a GPU host.
+    if (outcome?.kind === 'no_capacity' && poolEvictionsLeft > 0 && !serviceMetadataOf(c)?.pool && !(body.gpus > 0)) {
+      poolEvictionsLeft--;
+      const pinned = outcome.pinnedHostId;
+      const evicted = await import('../browsers/service')
+        .then(({ evictPooledFor }) => evictPooledFor({ cpu: body.cpu, ramMb: body.ram_mb, pool: reqPool, region: effectiveRegion, hostId: pinned }))
+        .catch((e) => { console.warn(`[sandboxes] pooled browsers could not be evicted for a create: ${(e as Error).message}`); return 0; });
+      if (evicted > 0) {
+        await reconcileHostCapacity(null).catch(() => {});
+        deferral = newCapacityReconcileDeferral();
+        continue;
+      }
     }
     break;
     }
