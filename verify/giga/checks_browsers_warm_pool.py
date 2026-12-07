@@ -21,7 +21,10 @@ its managed exit checked, Chromium answering. A plain create of the org then cla
   (browsers.default_platform) is claimed (warm_pool_claim_create_fingerprint); one with the built-in
   CAPTCHA solving (`captcha`) is claimed too, its row answering the solving it asked for, the agent
   installed at the claim (warm_pool_claim_create_captcha). No solver on this API: that half is skipped
-  and said so.
+  and said so;
+- a viewport at the claim: a create with a viewport is claimed and its windows sized before it is
+  handed out: the page open at the claim and a new tab both read the viewport (innerWidth,
+  innerHeight), timed as warm_pool_claim_create_viewport.
 
 A create that asks for anything a pooled browser lacks (here a fingerprint `timezone`) takes the regular
 path: its sandbox is made after its create began. No operator credential: Skip. No managed proxy for
@@ -167,6 +170,23 @@ def _claim_captcha(ctx, made):
         time.sleep(5)
 
 
+def _page_sizes(url):
+    """[innerWidth, innerHeight] of the page open at the claim and of a new tab, over CDP."""
+    expr = "[innerWidth, innerHeight]"
+    cdp = _Cdp(url)
+    try:
+        out = []
+        pages = [t for t in ((cdp.call("Target.getTargets") or {}).get("targetInfos") or []) if t.get("type") == "page"]
+        new = (cdp.call("Target.createTarget", {"url": "about:blank"}) or {}).get("targetId")
+        for tid in ([pages[0]["targetId"]] if pages else []) + ([new] if new else []):
+            ses = (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
+            r = ses and cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, session=ses)
+            out.append(((r or {}).get("result") or {}).get("value"))
+        return out
+    finally:
+        cdp.close()
+
+
 def _first_commit(url):
     """ms to CDP answering, then to a first navigation committed, on a new tab."""
     t = time.monotonic()
@@ -278,6 +298,17 @@ def browsers_warm_pool(ctx):
                 ctx.time("warm_pool_claim_create_captcha", cms)
                 if (c.get("captcha") or {}).get("solve") != "auto":
                     raise Fail(f"a claimed browser with captcha settings reads captcha={c.get('captcha')!r}")
+
+            # A viewport: the claimed browser's windows are sized to it before the hand-out, the open page's
+            # and every new one's, as a cold create with this viewport opens them.
+            vp = {"width": 1024, "height": 640}
+            w, wms, _ = _claim(ctx, {"viewport": vp}, "giga-warm-pool-viewport", made)
+            ctx.time("warm_pool_claim_create_viewport", wms)
+            if w.get("viewport") != vp:
+                raise Fail(f"a claimed browser with a viewport reads viewport={w.get('viewport')!r}")
+            sizes = _page_sizes(w["cdp_url"])
+            if len(sizes) < 2 or any(x != [vp["width"], vp["height"]] for x in sizes):
+                raise Fail(f"a claimed browser's pages read {sizes} (the open one, a new tab), not the viewport {vp}")
 
             m, mms, _ = _claim(ctx, {"proxy": {"type": "managed", "country": "US"}}, "giga-warm-pool-us", made)
             if m is None:

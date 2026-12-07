@@ -185,6 +185,40 @@ def browsers_captcha_wait_ends_on_checkbox(ctx):
                 ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
 
 
+@check("browsers.captcha_widget_click", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_captcha_widget_click(ctx):
+    """With captchaClick a Turnstile widget in a sign-in form is clicked once it shows its checkbox and passes free: a passed row, $0, no solve."""
+    with browsers_on(ctx), failure_metric(ctx):
+        with _granted(ctx, {"captchaSolving": True, "captchaClick": True}):
+            # A spend cap below one solve: whatever happens, nothing is paid; a pass can only be the click's.
+            bid, sid, cdp = _create_with_click(ctx, True, {"solve": "auto", "max_spend_usd": 0.001})
+            try:
+                _serve(ctx, sid)
+                c = _Cdp(cdp)
+                try:
+                    t = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+                    a = c.call("Target.attachToTarget", {"targetId": t.get("targetId"), "flatten": True}) or {}
+                    if not a.get("sessionId"):
+                        raise Fail(f"no session on a new tab: {t} {a}")
+                    t0 = clock()
+                    c.call("Page.navigate", {"url": f"http://localhost:{PORT}/widget"}, session=a["sessionId"], timeout=30)
+                    rep, passed = {}, []
+                    while not passed and clock() - t0 < 40:
+                        time.sleep(1)
+                        rep = _report(ctx, bid)
+                        passed = [s for s in rep.get("solves", []) if s.get("type") == "turnstile" and s.get("status") == "passed"]
+                finally:
+                    c.close()
+                if not passed:
+                    log = ctx.exec(sid, "grep -a 'captcha' /var/log/pt-app.log | grep -v watching | tail -4")[0].strip()
+                    raise Fail(f"captchaClick: the interactive Turnstile widget did not pass within 40 s: {log[-300:]}")
+                ctx.time("browsers_captcha_widget_click_pass", (clock() - t0) * 1000)
+                if rep.get("totals", {}).get("spend_usd") != 0 or rep.get("totals", {}).get("solved") != 0:
+                    raise Fail(f"the click's pass is not free: {str(rep)[:300]}")
+            finally:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+
+
 def _welcome_ms(ctx, sid, cdp, within_s):
     """The challenge-shaped page served in the guest, opened by a client that never clicks: ms until it is "welcome", or None."""
     _serve(ctx, sid)
