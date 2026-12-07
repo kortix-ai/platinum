@@ -255,6 +255,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // or off for one org, whatever residential.targeting_enabled says (residentialTargetingEnabled).
 // browserAuto grants mode "auto" to one org's browsers (browserAutoEnabled): off for every org
 // that has not been granted it.
+// browserBlockRecovery grants first-page block recovery to one org's browsers (blockRecoveryEnabled,
+// browsers/blockRecovery.ts): off for every org that has not been granted it. browserBlockDirect lets
+// that recovery put a blocked host on the datacenter address (blockRecoveryDirectAllowed): off unless granted.
 // Per-org booleans; each field's resolver (execWaitComingUpEnabled, templateDensifyEnabled,
 // restoreFastNetEnabled, execLongStreamEnabled,
 // schedBurstSpreadEnabled, spawnFewerRoundTripsEnabled, ...) says what it turns on.
@@ -262,7 +265,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browserWarmPool gives one org's browsers a warm pool (browserWarmPoolEnabled, browsers/warmPool.ts):
 // off for every org that has not been granted it, and for every org while browsers.warm_pool_size is 0.
 // browserInstantRelease: one org's DELETE /v1/browsers/:id answers before its sandbox goes (browserInstantReleaseEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -371,6 +374,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'captchaClick',
   // Browsers: mode "auto" for one org (browserAutoEnabled).
   'browserAuto',
+  // Browsers: first-page block recovery for one org (blockRecoveryEnabled), and whether it may put a
+  // blocked host on the datacenter address (blockRecoveryDirectAllowed).
+  'browserBlockRecovery', 'browserBlockDirect',
   // Browsers: a warm pool of ready browsers for one org (browserWarmPoolEnabled, browsers/warmPool.ts),
   // and its own size, in place of browsers.warm_pool_size (browserWarmPoolSizeFor).
   'browserWarmPool', 'browserWarmPoolSize',
@@ -2813,6 +2819,31 @@ export function browserAutoEnabled(orgId: string): boolean {
   try {
     const map = cfgJson<Record<string, { browserAuto?: unknown }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browserAuto === true;
+  } catch { return false; }
+}
+
+/**
+ * Browsers: first-page block recovery for one org (browsers/blockRecovery.ts): a page whose site
+ * refuses the browser's exit gets one exit switch, a 429 right after a solve one wait on the same exit.
+ * Off unless the org's override says browserBlockRecovery: true. Admin credentials are not an
+ * exception: a switch takes a new residential exit, which is billed per byte.
+ */
+export function blockRecoveryEnabled(orgId: string): boolean {
+  try {
+    const map = cfgJson<Record<string, { browserBlockRecovery?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserBlockRecovery === true;
+  } catch { return false; }
+}
+
+/**
+ * Browsers: whether first-page block recovery may put a blocked host on the datacenter address instead
+ * of a new residential exit (browserBlockDirect: true), for an org that has recovery. Off unless granted:
+ * a managed-proxy browser's caller asked for the residential exit.
+ */
+export function blockRecoveryDirectAllowed(orgId: string): boolean {
+  try {
+    const map = cfgJson<Record<string, { browserBlockRecovery?: unknown; browserBlockDirect?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserBlockRecovery === true && map?.[orgId]?.browserBlockDirect === true;
   } catch { return false; }
 }
 

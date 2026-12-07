@@ -1,0 +1,350 @@
+// First-page block recovery (limits.org_overrides[org].browserBlockRecovery, off unless granted).
+//
+// A managed-proxy browser whose first page a site refuses at the edge used to hand the agent a dead
+// page. Measured on Dev, 2026-12-06 (managed US, camouflage, captcha auto; walls.ts): Yelp 0/6 (a
+// DataDome 403 on the first request), eBay 0/12 (an Akamai edge 403, "Something went wrong on our
+// end"), Reddit 3/6 (the CAPTCHA solved, then the form's post answered 429).
+//
+// The guest's page agent (guest/captcha-agent.cjs classifyBlock) gives each top document a class from
+// its main response (status, server, x-datadome, cf-mitigated, Retry-After) and its DOM (DataDome's
+// page parameters and frame), and acts once per site:
+//   - the exit itself refused (DataDome t=bv, an Akamai edge 403; DataDome's challenge too, which no
+//     solve here can pass on a managed exit): it asks this module for one switch (POST
+//     /v1/browser-captcha/recover), drops the old exit's bot-management cookies and loads the page again;
+//   - a 429 right after a solve: Retry-After on the same exit, then the page again, once, and no
+//     second solve there (the guest alone: nothing is asked here);
+//   - Cloudflare's challenge page: the CAPTCHA ladder's, untouched.
+//
+// A switch here is one of two routes:
+//   - residential: a new exit in the browser's country with the page's UTC offset (its fingerprint and
+//     Chromium keep running as they are) and a new address, raced from the control plane through fresh
+//     session keys and checked (CONNECT, TLS, one lookup GET) BEFORE any of the browser's traffic uses
+//     it, then written as the sandbox's exit key (residentialGrants.ts RESIDENTIAL_EXIT_KEY, which every
+//     grant of the sandbox uses, the exit race's or not) and pushed. Only for the browser's FIRST site
+//     (the guest says so: `whole`): a clearance another site gave the old exit is bound to it;
+//   - direct: the blocked host alone goes on the datacenter address (the residential bypass), only
+//     where the org allows it (browserBlockDirect). The rest of the browser keeps its exit.
+// None kept: the browser keeps the exit it had and the page is left as it is.
+//
+// Memory: the guest reports the page after a switch (POST .../recover/result). Per org and host, the
+// route that passed (with the residential exit's session key and provider) or the one that failed is
+// kept for ROUTE_TTL_MS (region_state, pruned with the residential session records). The next browser
+// of the org that meets the same block takes the remembered route at once: the remembered exit first
+// (checked like a raced one), else the other route first after a failure.
+//
+// Bounds: one switch per site and one 429 wait per site per browser (the guest), and the browser's
+// exit moves at most browsers.captcha_max_exit_moves_per_browser (3), counted here in the same counter
+// as the CAPTCHA ladder's moves (captcha.ts moveCaptchaExit), a switch tried counting kept or not. A
+// race is at most SWITCH_CANDIDATES sessions, each one CONNECT, one TLS handshake and one small GET.
+// Billing: nothing new. Residential bytes are metered on the host as ever (a direct host's bytes are
+// no longer residential); a solve is billed as ever, and a 429 after one no longer leads to another.
+// Never for a browser from a saved profile (its exit is its account's identity), one given saved
+// logins, or one in mode "auto" (its own egress ladder, auto.ts): the create does not turn it on.
+
+import { createHash } from 'node:crypto';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { db } from '../db/client';
+import { sandboxes } from '../db/schema';
+import { blockRecoveryDirectAllowed, blockRecoveryEnabled, cfgNumber, K } from '../config';
+import { browserResidential, normalizeDomain, platformApiHost, storedPolicy, type NetworkPolicy } from '../api/network';
+import { EXIT_SESSION_STATE_PREFIX, browserProfileOf, exitRaceCandidates } from '../residentialGrants';
+import { exitRaceSessionKey } from '../residentialProxy';
+import { exitTargetRefusal, targetOf } from '../residentialTargeting';
+import { EXIT_RACE_LOOKUP_TARGET, raceExits, type ExitAnswer, type ExitMiss } from './exitRace';
+import { hostKey, residentialAvailable, setBrowserEgress, type CheckedExit } from './auto';
+import type { CaptchaSettings } from './captchaBody';
+import type { ProxyView } from './proxy';
+
+// ── what the agent sends ────────────────────────────────────────────────────
+
+/** The classes a switch is asked for (guest/captcha-agent.cjs classifyBlock). */
+export const RECOVER_SIGNALS = ['datadome_banned', 'datadome_challenge', 'datadome_interstitial', 'akamai_edge'] as const;
+export type RecoverSignal = (typeof RECOVER_SIGNALS)[number];
+const httpUrl = z.string().max(4096).refine((u) => /^https?:\/\/[^\s]+$/.test(u), 'url must be an http(s) URL');
+/** POST /v1/browser-captcha/recover. `whole`: the blocked page is the browser's first site. */
+export const RecoverBody = z.object({
+  url: httpUrl,
+  signal: z.enum(RECOVER_SIGNALS),
+  status: z.number().int().min(0).max(999).optional(),
+  whole: z.boolean(),
+});
+/** POST /v1/browser-captcha/recover/result: the page after the switch passed (ok) or was blocked again. */
+export const RecoverResultBody = z.object({ url: httpUrl, ok: z.boolean() });
+
+// ── the bounds ──────────────────────────────────────────────────────────────
+
+/** Fresh sessions one residential switch races, and how many start at once (the rest at the hedge). A
+ *  fresh US exit has the page's UTC offset about one time in three (Dev 2026-12-05, 20 exits: 7 Eastern,
+ *  6 Central, 1 Mountain, 6 Pacific), so six find one ~90% of the time (Mountain ~27%). */
+export const SWITCH_CANDIDATES = 6;
+const SWITCH_FIRST_WAVE = 3;
+const SWITCH_HEDGE_MS = 1_200;
+/** The whole race, at most. The page waits for it. */
+export const SWITCH_BUDGET_MS = 5_000;
+/** A remembered exit is looked at alone first, for at most this long. */
+const REMEMBERED_BUDGET_MS = 2_500;
+/** Session keys of switches start here (exitRaceSessionKey's index), past the create race's (0-3) and
+ *  any it may grow to: a switch never asks for an exit the browser already had. */
+const SWITCH_KEY_BASE = 100;
+/** How long the route a host passed (or failed) on is remembered for the org. */
+export const ROUTE_TTL_MS = 60 * 60_000;
+/** Hosts one browser puts on the datacenter address at most (each costs one of its exit moves too). */
+const MAX_DIRECT_HOSTS = 8;
+
+// ── the memory ──────────────────────────────────────────────────────────────
+
+export type Route = 'direct' | 'residential';
+export type RouteMemory = { route: Route; key?: string; provider?: string; ok: boolean; until: number };
+const ROUTE_PREFIX = `${EXIT_SESSION_STATE_PREFIX}route.`;
+const KEY_SHAPE = /^[0-9a-f]{16}$/;
+
+/** The region_state key of one org's host: names neither. Pruned with the exit session records
+ *  (residentialGrants.ts pruneResidentialSessions), read only while `until` is ahead. */
+export function routeStateKey(orgId: string, host: string): string {
+  return ROUTE_PREFIX + createHash('sha256').update(`${orgId}\n${host}`).digest('hex').slice(0, 32);
+}
+
+/** A stored memory for this org and host, or null (another's, malformed, expired). Pure. */
+export function parseRouteMemory(v: unknown, orgId: string, host: string, now: number): RouteMemory | null {
+  const o = (typeof v === 'string' ? (() => { try { return JSON.parse(v); } catch { return null; } })() : v) as Record<string, unknown> | null;
+  if (!o || o.orgId !== orgId || o.host !== host) return null;
+  if (o.route !== 'direct' && o.route !== 'residential') return null;
+  if (typeof o.ok !== 'boolean' || typeof o.until !== 'number' || !(o.until > now)) return null;
+  const key = typeof o.key === 'string' && KEY_SHAPE.test(o.key) && typeof o.provider === 'string' && o.provider ? { key: o.key, provider: o.provider } : {};
+  return { route: o.route, ok: o.ok, until: o.until, ...key };
+}
+
+async function readRoute(orgId: string, host: string, now: number): Promise<RouteMemory | null> {
+  const rows = await db.execute(sql`SELECT value FROM region_state WHERE key = ${routeStateKey(orgId, host)}`) as unknown as Array<{ value: unknown }>;
+  return parseRouteMemory(rows[0]?.value, orgId, host, now);
+}
+
+async function writeRoute(orgId: string, host: string, m: RouteMemory): Promise<void> {
+  const value = JSON.stringify({ orgId, host, ...m });
+  await db.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at)
+    VALUES (${routeStateKey(orgId, host)}, ${value}::jsonb, 'browsers-block-recovery', now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`);
+}
+
+// ── the decision ────────────────────────────────────────────────────────────
+
+export type RouteChoice =
+  | { route: 'direct'; remembered: boolean }
+  | { route: 'residential'; remembered: { key: string; provider: string } | null }
+  | { route: null; code: 'not_first_site' | 'direct_not_allowed' };
+
+/**
+ * The route of one switch. Pure. A route remembered as passing for this host is taken when it may
+ * be (direct: the org allows it; residential: the browser's first site). Else Akamai's edge tries
+ * direct first (it refuses residential pools near-universally; eBay residential 0/21 on Dev, two
+ * providers), DataDome a new residential exit first (it refuses datacenter addresses), and a route
+ * remembered as failing goes last.
+ */
+export function chooseRoute(signal: RecoverSignal, mem: RouteMemory | null, o: { directOk: boolean; whole: boolean }): RouteChoice {
+  const can = (r: Route) => (r === 'direct' ? o.directOk : o.whole);
+  if (mem?.ok && can(mem.route)) {
+    return mem.route === 'direct' ? { route: 'direct', remembered: true }
+      : { route: 'residential', remembered: mem.key && mem.provider ? { key: mem.key, provider: mem.provider } : null };
+  }
+  let order: Route[] = signal === 'akamai_edge' ? ['direct', 'residential'] : ['residential', 'direct'];
+  if (mem && !mem.ok) order = [...order.filter((r) => r !== mem.route), mem.route];
+  const r = order.find(can);
+  if (r === 'direct') return { route: 'direct', remembered: false };
+  if (r === 'residential') return { route: 'residential', remembered: null };
+  return { route: null, code: o.whole ? 'direct_not_allowed' : 'not_first_site' };
+}
+
+/** A zone's UTC offset now ("GMT-05:00"), or null for a name Intl does not know. */
+export function offsetNow(tz: string | null | undefined, at = new Date()): string | null {
+  if (!tz) return null;
+  try { return new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'longOffset' }).formatToParts(at).find((p) => p.type === 'timeZoneName')?.value ?? null; }
+  catch { return null; }
+}
+
+/**
+ * Why an exit a switch looked up is not the browser's (else null). Pure. It must be a new address
+ * with the page's UTC offset (the country is the race's own check), inside the browser's targeting.
+ */
+export function switchRefusal(a: Pick<ExitAnswer, 'ip' | 'timezone' | 'city' | 'region' | 'asn'>, view: Pick<ProxyView, 'exit_ip' | 'timezone'>,
+  target: ReturnType<typeof targetOf>): ExitMiss | null {
+  if (view.exit_ip && a.ip === view.exit_ip) return { code: 'proxy_exit_outside_target', message: `${a.ip} is the exit the page was refused on` };
+  const want = offsetNow(view.timezone);
+  if (want && offsetNow(a.timezone ?? null) !== want) return { code: 'proxy_exit_outside_target', message: `${a.ip} is at ${a.timezone ?? 'an unknown zone'}, not the page's ${want}` };
+  return exitTargetRefusal(target, { city: a.city ?? null, region: a.region ?? null, asn: a.asn ?? null });
+}
+
+/** The residential policy with `host` added to the hosts that leave from the datacenter address. Pure. */
+export function withDirectHost(stored: NetworkPolicy | null, host: string, apiHost: string | null): NetworkPolicy | null {
+  if (!stored?.residential) return stored;
+  const api = apiHost ? normalizeDomain(apiHost) : null;
+  const direct = stored.residential.bypass.filter((h) => h !== api);
+  if (direct.includes(host)) return stored;
+  return browserResidential(stored, apiHost, [...direct, host].slice(-MAX_DIRECT_HOSTS));
+}
+
+// ── the switch ──────────────────────────────────────────────────────────────
+
+/** The browser a guest token names, as far as a switch reads it. */
+export type RecoverBrowser = { id: string; orgId: string; sandboxId: string | null; proxy: ProxyView | null; captcha: CaptchaSettings };
+type Recovery = { host: string; route: Route; key?: string; provider?: string };
+export type RecoverAnswer =
+  | { action: 'reload'; route: Route; exit_ip?: string; remembered: boolean }
+  | { action: 'none'; code: string; error: string };
+
+export type RecoverDeps = {
+  sandbox: (sandboxId: string) => Promise<{ profile: boolean; policy: NetworkPolicy | null } | null>;
+  residentialAvailable: (orgId: string) => Promise<boolean>;
+  readRoute: (orgId: string, host: string, now: number) => Promise<RouteMemory | null>;
+  writeRoute: (orgId: string, host: string, m: RouteMemory) => Promise<void>;
+  /** One of the browser's exit moves, taken in one statement: its number, or null when they are used up. */
+  takeMove: (browserId: string, cap: number) => Promise<number | null>;
+  candidates: typeof exitRaceCandidates;
+  race: typeof raceExits;
+  setEgress: typeof setBrowserEgress;
+  /** The recovery the result is for (and, for a new exit, the browser's exit IP), on the browser's row. */
+  record: (browserId: string, rec: Recovery | null, exitIp?: string) => Promise<void>;
+  emit: (b: RecoverBrowser, payload: Record<string, unknown>) => void;
+  now: () => number;
+};
+
+const defaultDeps: RecoverDeps = {
+  sandbox: async (sandboxId) => {
+    const [r] = await db.select({ orgId: sandboxes.orgId, metadata: sandboxes.metadata }).from(sandboxes)
+      .where(and(eq(sandboxes.id, sandboxId), isNull(sandboxes.deletedAt))).limit(1);
+    if (!r) return null;
+    return { profile: !!browserProfileOf(r), policy: storedPolicy(r) };
+  },
+  residentialAvailable,
+  readRoute,
+  writeRoute,
+  takeMove: async (browserId, cap) => {
+    const rows = await db.execute(sql`
+      UPDATE browsers SET captcha = captcha || jsonb_build_object('exit_moves', COALESCE((captcha ->> 'exit_moves')::int, 0) + 1)
+       WHERE id = ${browserId} AND captcha IS NOT NULL AND COALESCE((captcha ->> 'exit_moves')::int, 0) < ${cap}::int
+      RETURNING (captcha ->> 'exit_moves')::int AS n`) as unknown as Array<{ n: number }>;
+    return rows.length ? Number(rows[0]!.n) : null;
+  },
+  candidates: exitRaceCandidates,
+  race: raceExits,
+  setEgress: setBrowserEgress,
+  record: async (browserId, rec, exitIp) => {
+    const patch = JSON.stringify({ recovery: rec });
+    if (exitIp) {
+      await db.execute(sql`UPDATE browsers SET captcha = captcha || ${patch}::jsonb,
+        proxy = proxy || jsonb_build_object('exit_ip', ${exitIp}::text), updated_at = now() WHERE id = ${browserId}`);
+    } else {
+      await db.execute(sql`UPDATE browsers SET captcha = captcha || ${patch}::jsonb, updated_at = now() WHERE id = ${browserId}`);
+    }
+  },
+  emit: (b, payload) => {
+    import('../webhookEmitter').then((m) => m.fireWebhook(b.orgId, 'browser.egress_changed', { browser_id: b.id, sandbox_id: b.sandboxId, ...payload }))
+      .catch(() => {});
+  },
+  now: () => Date.now(),
+};
+let deps = defaultDeps;
+/** Test-only. */
+export function __setBlockRecoveryDepsForTests(d: Partial<RecoverDeps> | null): void { deps = d ? { ...defaultDeps, ...d } : defaultDeps; }
+
+const none = (code: string, error: string): RecoverAnswer => ({ action: 'none', code, error });
+
+/**
+ * A new residential exit for the browser, checked from the control plane before anything is pushed:
+ * the remembered one alone first (when given and still the provider a new session gets), else
+ * SWITCH_CANDIDATES fresh sessions raced. Null when none keeps the browser's identity (switchRefusal).
+ */
+async function newExit(b: RecoverBrowser & { proxy: ProxyView }, policy: NetworkPolicy | null, move: number,
+  remembered: { key: string; provider: string } | null): Promise<(CheckedExit & { remembered: boolean }) | null> {
+  const country = (b.proxy.country ?? policy?.residential?.country ?? '').toLowerCase() || null;
+  const target = targetOf({ ...(policy?.residential ?? {}), country });
+  const opts = {
+    target: EXIT_RACE_LOOKUP_TARGET, country, hedgeMs: SWITCH_HEDGE_MS,
+    accept: (a: ExitAnswer) => switchRefusal(a, b.proxy, target),
+  };
+  const won = (o: Awaited<ReturnType<typeof raceExits>>, provider: string, keys: Array<{ key: string }>) =>
+    (o.win && !o.win.wrongCountry && o.win.country ? { key: keys[o.win.index]!.key, provider, ip: o.win.ip, country: o.win.country } : null);
+  if (remembered) {
+    const plan = deps.candidates(b.orgId, target, [remembered.key]);
+    if (plan && plan.provider === remembered.provider) {
+      const o = await deps.race(plan.candidates, { ...opts, budgetMs: REMEMBERED_BUDGET_MS, firstWave: 1 });
+      const w = won(o, plan.provider, plan.candidates);
+      if (w) return { ...w, remembered: true };
+      console.log(`[browsers] recover: ${b.id}: the remembered exit is no longer the browser's [${o.seen.join('; ').slice(0, 200)}]`);
+    }
+  }
+  const keys = Array.from({ length: SWITCH_CANDIDATES }, (_, i) => exitRaceSessionKey(b.id, SWITCH_KEY_BASE + move * SWITCH_CANDIDATES + i));
+  const plan = deps.candidates(b.orgId, target, keys);
+  if (!plan) return null;
+  const o = await deps.race(plan.candidates, { ...opts, budgetMs: SWITCH_BUDGET_MS, firstWave: SWITCH_FIRST_WAVE });
+  const w = won(o, plan.provider, plan.candidates);
+  if (!w) console.warn(`[browsers] recover: no exit for ${b.id} kept its identity (${o.tried} tried: ${o.seen.join('; ').slice(0, 300)})`);
+  return w ? { ...w, remembered: false } : null;
+}
+
+/** The agent's report of a page whose site refused the browser's exit (see the file's top). */
+export async function recoverFromBlock(b: RecoverBrowser, body: z.infer<typeof RecoverBody>): Promise<RecoverAnswer> {
+  const host = hostKey(body.url);
+  if (!host) return none('bad_request', 'url names no host');
+  if (!blockRecoveryEnabled(b.orgId)) return none('recovery_off', 'first-page block recovery is not enabled for this organization');
+  if (b.proxy?.type !== 'managed' || !b.sandboxId) return none('exit_not_movable', 'only a browser on a managed proxy has an exit Platinum can switch');
+  const sbx = await deps.sandbox(b.sandboxId);
+  if (!sbx) return none('browser_not_ready', 'the browser\'s sandbox is gone');
+  if (sbx.profile) return none('exit_move_profile', 'a browser from a saved profile keeps its exit');
+  const now = deps.now();
+  const mem = await deps.readRoute(b.orgId, host, now).catch(() => null);
+  const choice = chooseRoute(body.signal, mem, { directOk: blockRecoveryDirectAllowed(b.orgId), whole: body.whole });
+  if (choice.route === null) {
+    return none(choice.code, choice.code === 'not_first_site'
+      ? 'only the browser\'s first site may switch its whole exit (another site\'s clearances are bound to it)'
+      : 'this organization does not let a blocked host leave from the datacenter address');
+  }
+  if (choice.route === 'residential' && !(await deps.residentialAvailable(b.orgId).catch(() => false))) {
+    return none('residential_unavailable', 'no new residential exit may be taken for this organization now');
+  }
+  const cap = cfgNumber(K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER);
+  const move = await deps.takeMove(b.id, cap);
+  if (move === null) return none('exit_move_limit', `this browser's exit moves (${cap}) are used up`);
+  const t0 = deps.now();
+  const view = b.proxy;
+  if (choice.route === 'direct') {
+    const applied = await deps.setEgress(b.sandboxId, (stored) => withDirectHost(stored, host, platformApiHost()), null).catch(() => false);
+    if (!applied) return none('egress_apply_failed', 'the browser\'s network could not be changed; it keeps its exit');
+    await deps.record(b.id, { host, route: 'direct' }).catch(() => {});
+    deps.emit(b, { host, signal: body.signal, from: 'residential', to: 'direct', scope: 'host', trigger: 'block_recovery', remembered: choice.remembered, ms: deps.now() - t0 });
+    return { action: 'reload', route: 'direct', remembered: choice.remembered };
+  }
+  const exit = await newExit({ ...b, proxy: view }, sbx.policy, move, choice.remembered).catch((e) => {
+    console.warn(`[browsers] recover: ${b.id}: ${(e as Error).message}`);
+    return null;
+  });
+  if (!exit) return none('no_matching_exit', `no other exit in ${view.country ?? 'the browser\'s country'} with the page's timezone answered; the browser keeps its exit`);
+  // The policy as it is, with the checked exit's key: every grant of the sandbox from now on is for it.
+  const applied = await deps.setEgress(b.sandboxId, (stored) => stored, { key: exit.key, provider: exit.provider, ip: exit.ip, country: exit.country })
+    .catch(() => false);
+  if (!applied) return none('egress_apply_failed', 'the browser\'s network could not be changed; it keeps its exit');
+  await deps.record(b.id, { host, route: 'residential', key: exit.key, provider: exit.provider }, exit.ip).catch(() => {});
+  deps.emit(b, { host, signal: body.signal, from: 'residential', to: 'residential', scope: 'browser', trigger: 'block_recovery', exit_ip: exit.ip, remembered: exit.remembered, ms: deps.now() - t0 });
+  return { action: 'reload', route: 'residential', exit_ip: exit.ip, remembered: exit.remembered };
+}
+
+/**
+ * The agent's report of the page after a switch: the route is remembered for the org and host, as
+ * passing or failing, for ROUTE_TTL_MS. Only for the host this browser switched for (the row's own
+ * record, never a page's say-so), once. True when written.
+ */
+export async function recoveryResult(b: RecoverBrowser, url: string, ok: boolean): Promise<boolean> {
+  const host = hostKey(url);
+  const rec = b.captcha.recovery;
+  if (!host || !rec || rec.host !== host || !blockRecoveryEnabled(b.orgId)) return false;
+  const m: RouteMemory = { route: rec.route, ok, until: deps.now() + ROUTE_TTL_MS, ...(rec.key && rec.provider ? { key: rec.key, provider: rec.provider } : {}) };
+  try {
+    await deps.writeRoute(b.orgId, host, m);
+    await deps.record(b.id, null);
+    return true;
+  } catch (e) {
+    console.warn(`[browsers] recover: remembering ${host}: ${(e as Error).message}`);
+    return false;
+  }
+}
