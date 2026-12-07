@@ -2,7 +2,7 @@ import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, noFlag, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
+import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -246,6 +246,7 @@ const create = defineCommand({
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     pool: { type: 'string', description: "Host pool to place on (e.g. fast); default: the general fleet" },
     'pool-fallback': { type: 'string', description: "With --pool: 'any' (default) falls back to the general fleet when the pool is full, 'none' fails instead" },
+    ttl: { type: 'string', description: 'Hard lifetime: deleted (not stopped) after this long. Seconds or 30m, 1h, 1d (max 24h)' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id; name=ENV_VAR for a placeholder-mode secret). Repeatable; comma-separated also works' },
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
@@ -272,6 +273,7 @@ const create = defineCommand({
     if (args.parent) body.parent_id = args.parent;
     if (args.pool) body.pool = args.pool;
     if (args['pool-fallback']) body.pool_fallback = args['pool-fallback'];
+    if (args.ttl !== undefined) body.ttl_seconds = parseTtl(args.ttl);
     if (args.env) {
       const env: Record<string, string> = {};
       for (const kv of String(args.env).split(',')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
@@ -453,6 +455,21 @@ const rename = defineCommand({
     const r = await ctx.client.patch(`/v1/sandboxes/${args.id}`, { name: args.clear ? null : String(args.name) });
     note(ctx, paint.green('✓') + ` renamed ${args.id}${args.clear ? ' (cleared)' : ` → ${args.name}`}`);
     render(r, ctx.output);
+  }),
+});
+
+const ttl = defineCommand({
+  meta: { name: 'ttl', description: 'Set a hard lifetime counted from now: the sandbox (or runner) is deleted after it. Extends or shortens.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Sandbox id' },
+    lifetime: { type: 'positional', required: true, description: 'Seconds or 30m, 1h, 1d (max 24h)' },
+  },
+  run: handler(async (ctx, args) => {
+    const ttlSeconds = parseTtl(args.lifetime, 'lifetime');
+    const r = await viaSdk(() => sdk(ctx).sandboxes.update(String(args.id), { ttl_seconds: ttlSeconds }));
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    note(ctx, paint.green('✓') + ` ${termSafe(String(args.id))} is deleted at ${termSafe(String(r.expires_at ?? `${ttlSeconds}s from now`))}`);
   }),
 });
 
@@ -1265,7 +1282,7 @@ export const shellCommand = defineCommand({
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
-    list, ls: list, get, children, create, rename, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
+    list, ls: list, get, children, create, rename, ttl, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,

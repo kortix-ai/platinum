@@ -682,13 +682,186 @@ Watch for:
 
 ---
 
-## 6c. Residential proxy traffic (IPRoyal)
+## 6c. Residential proxy providers and traffic
 
 A residential sandbox (`network.residential_proxy`, `docs/networking.md`) exits
-through IPRoyal with this deployment's credential. That credential is an IPRoyal
-**sub-user**, one per environment (`IPROYAL_PROXY_USERNAME` /
-`IPROYAL_PROXY_PASSWORD`, dotenvx in `apps/api/.env.<env>`). A sub-user with no
-traffic left answers `407`, and every residential connection fails closed.
+through a residential proxy provider with this deployment's credential. The host
+only ever gets an `http://user:pass@host:port` CONNECT URL for one sandbox
+(`POST /internal/hosts/:id/residential-proxy`), so a provider is a control-plane
+setting; hosts do not change.
+
+| Provider | Env keys (dotenvx in `apps/api/.env.<env>`) | Endpoint | Session |
+|---|---|---|---|
+| `iproyal` | `IPROYAL_PROXY_USERNAME`, `IPROYAL_PROXY_PASSWORD` (a sub-user); `IPROYAL_API_TOKEN` for the refill below | `geo.iproyal.com:12321` | 8 characters, 7 days |
+| `brightdata` | `BRIGHTDATA_CUSTOMER_ID` (after `brd-customer-`), `BRIGHTDATA_ZONE`, `BRIGHTDATA_ZONE_PASSWORD` | `brd.superproxy.io:44445` | `-session-glob_<key>`; a new peer after 5 idle minutes |
+| `massive` | `MASSIVE_PROXY_USERNAME`, `MASSIVE_API_KEY` | `network.joinmassive.com:65534` | `-session-<key>`, flex mode, 24 hours at most |
+
+**Targeting beyond the country** (`state`, `city`, `asn`, `network: mobile`;
+`apps/api/src/residentialTargeting.ts`). IPRoyal: US state (by name) or city,
+not both; no ASN; no mobile pool. Bright Data residential zone: state, city,
+ASN (ASN not with a state or city); no mobile pool. Massive: state
+(subdivision), city, ASN up to 65536, and the mobile pool (`-type-mobile`).
+A request no listed provider serves is refused with 400
+`residential_targeting_unsupported`; a grant only ever goes to a provider that
+serves its session's targeting, so removing Massive from the list refuses the
+grants of running mobile sessions (fail closed) rather than moving them.
+
+`residential.targeting_enabled` (off by default) gates NEW targeted requests.
+One org's `limits.org_overrides[org].residentialTargeting` (true or false)
+decides for that org alone: `PATCH /internal/admin/org-overrides/<org>`
+`{"set":{"residentialTargeting":true}}`, and `{"unset":["residentialTargeting"]}`
+to hand it back to the flag. Turn the flag on only after the deploy that ships
+targeting has reached every control-plane node (an older node builds a grant
+from the country alone, so a targeted sandbox it served would leave
+untargeted), AND after the giga check `browsers.proxy_targeting` has passed on
+that deployment: it turns targeting on for its own org through the override,
+never the flag, and asserts `exit_in_target` per provider for a city, a state
+and an ASN. Not before.
+
+Rolling back past that release: turn the flag off first (and unset any org's
+`residentialTargeting`), then keep every targeted sandbox off the older
+release, STOPPED ONES INCLUDED: a browser's sandbox has `auto_resume` on, so a
+stopped one resumes on the older release with an untargeted exit at its next
+request. Take `auto_resume` away from all of them, which lists them:
+
+    UPDATE sandboxes SET auto_resume = false
+     WHERE deleted_at IS NULL
+       AND metadata->'network'->'residential' ?| array['state','city','asn','network']
+    RETURNING id, org_id, state;
+
+then stop the ones it lists as running. A resume asked for by hand on the older
+release still leaves untargeted: where that is not acceptable, delete the listed
+sandboxes through the API instead (`DELETE /v1/sandboxes/<id>`; a browser's
+through `DELETE /v1/browsers/<id>`). `residentialTargeting.int.test.ts` runs
+this statement against Postgres with a stopped targeted sandbox.
+Sandboxes created while the flag was on keep their targeting on this release
+whatever the flag says.
+
+**Exit checks.** A managed browser looks its exit up in its guest; a sandbox's
+targeted `network.residential_proxy` is looked up by the control plane, through
+the sandbox's own session, before the create or `POST /network` applies it
+(`apps/api/src/residentialExit.ts`: one ~2 KB request to ipinfo.io through the
+platform's provider account, not metered to the org; up to 8 s on a targeted
+create). An exit in another AS than asked is refused with 502
+`proxy_exit_asn_mismatch`; with `strict_target`, one placed outside the state or
+city with 502 `proxy_exit_outside_target`; otherwise a city or state is
+reported (`exit_in_target`, `residential_exit`), not enforced.
+IPRoyal's city names of more than one word: its docs give single-word examples
+only (`_city-berlin`); a multi-word name is sent with spaces and punctuation
+removed, and lands (Dev 2026-12-06, IPRoyal alone: "Los Angeles" as
+`_city-losangeles`, exit_in_target true). Its list names some cities otherwise
+than people do: New York is "New York City", and `_city-newyork` is refused
+with 503 on every session (0/10 creates), so "New York" is sent as
+`_city-newyorkcity` (`residentialTargeting.ts` IPROYAL_CITY_CODES). A city
+whose every race try the provider refuses at once is reported as such in the
+create's error. Bright Data and Massive document multi-word names.
+
+Bright Data residential is for KYC-verified companies only. Port 44445 goes
+with Bright Data's current certificate; 22225 and 33335 went with the
+certificates that expired on 2026-09-25. Sources and the username grammar of
+each provider: the comments in `apps/api/src/residentialProxy.ts`.
+
+**Where each credential goes.** A grant URL carries the provider's proxy
+credential to the host of every sandbox it serves. For IPRoyal and Bright Data
+that is a proxy-only credential (a sub-user, a zone password). For Massive it is
+`MASSIVE_API_KEY` itself: Massive's residential docs use the account API key as
+the proxy password and document no proxy-only credential (its subaccounts are a
+username suffix on the same key, for invoicing). So listing `massive` puts the
+account API key on every host that runs a Massive session. Rotate it at Massive
+after any host compromise, not only the env profile.
+
+**Which providers.** `RESIDENTIAL_PROXY_PROVIDERS=brightdata,iproyal` lists
+them in order of preference. `RESIDENTIAL_PROXY_PROVIDER=<one>` is the older
+spelling of a list of one; with neither set the list is `iproyal`. A listed
+provider without all of its keys is skipped, so a provider can be added by
+setting its keys and its name in the same deploy. Adding or reordering
+providers changes where new sessions go; a session that already has a provider
+keeps it. Removing a provider from the list moves its sessions on their next
+grant.
+
+**Which provider serves a session** (`residentialGrants.ts`, every grant, so
+within 5 minutes of a change). A session is one exit IP: a browser started from
+a saved profile shares the profile's session (org, profile, country); any other
+sandbox is its own session.
+
+1. A session that has a provider keeps it. A grant refresh never moves it, and
+   neither a provider that recovers nor the org's override pulls it back: a new
+   provider is a new exit IP. It moves only when its provider is **down** on the
+   node serving the grant (failing on probe passes at least a minute apart with
+   no success between, not one bad pass), and not within 10 minutes of its last
+   move, to the first provider in the list that is healthy and not exhausted.
+2. A session's first grant: `limits.org_overrides[orgId].residentialProvider`,
+   while it is configured and healthy (set it with
+   `PATCH /internal/admin/org-overrides/<orgId> {"set":{"residentialProvider":"brightdata"}}`;
+   a name this deployment does not configure is ignored), else the first
+   healthy provider in the list, else the first in the list.
+3. An **exhausted** provider (below) refuses instead: a session on it, or a
+   first grant whose turn lands on it, gets no grant
+   (`residential_provider_exhausted`) and the host fails its connections closed.
+   It never moves to the next provider unless
+   `residential.failover_past_cap` is on.
+
+The record: a profile's session in `region_state` under
+`residential.session.<key>` (value `{provider, movedAt, orgId}`, written with a
+compare-and-set, touched daily while in use, pruned 30 days idle by the region
+leader); a sandbox's own session in `sandboxes.metadata.residentialProvider` and
+`residentialProviderMovedAt`. Every residential sandbox row also carries
+`residentialProvider` for attribution. `region_state` is per region, so a profile
+used in two regions has a record in each; they differ only after one region
+failed over alone. A running sandbox with no record that already sent
+residential traffic (one granted before the provider list existed) is recorded
+on IPRoyal, where it already is.
+
+**Spend ceiling and refusals.** `residential.monthly_cap_gb` (default 100) is
+the GB (10^9 bytes) this deployment may move through residential providers in
+the current UTC month, **every provider together**, from the bytes the hosts
+metered (`sandbox_egress_hourly.residential_bytes`, `residentialBudget.ts`, read
+at most once a minute per node). At the cap every grant is refused and a new
+residential request answers `503`. Each control-plane database counts its own
+sandboxes, so a region with its own database has its own ceiling; with
+`billing.mode` disabled nothing is metered and the ceiling sees nothing.
+
+| Refusal code | When | Lifted by |
+|---|---|---|
+| `residential_proxy_budget_exhausted` | This month's metered residential bytes reached `residential.monthly_cap_gb` | `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}` (or `0`, no cap), or the next month |
+| `residential_provider_exhausted` | The session's provider is out of traffic: the IPRoyal sub-user is empty because its refill hit the cap or the pool is empty | Refill traffic (raise the cap, fix the auto top-up), or `PUT /internal/admin/config/residential.failover_past_cap {"value":true}` to move those sessions to the next provider, each with a new IP |
+
+The host is told only "no grant"; the code is in the control-plane log
+(`grep 'grant refused'`) and in the pages below.
+
+**Health.** While two or more providers are configured, every control-plane
+node sends one CONNECT through each provider every minute
+(`residentialHealth.ts`). Anything but `200`, twice in a row (a `407`, a
+`5xx`/`47x`, a refused dial), skips that provider for NEW sessions for 10
+minutes on that node, and each later failure restarts the 10 minutes; a failure
+that persists to the next pass makes it down, which moves sessions. A `407` from
+IPRoyal whose sub-user holds no traffic (read with `IPROYAL_API_TOKEN`) is not a
+failure: it marks IPRoyal **exhausted**, which refuses its sessions, and the
+next `200` clears it. Without the token the probe cannot tell, and the `407`
+counts as a failure. The probe needs the provider to accept the control plane's
+address; a provider zone limited to host IPs reads as unhealthy.
+
+Pages (`alertKey`), once per incident:
+
+| `alertKey` | Meaning |
+|---|---|
+| `residential.provider_unhealthy.<name>` | A healthy provider failed two probes in a row |
+| `residential.provider_exhausted.<name>` | The provider is out of traffic; its sessions are refused, not moved |
+| `residential.budget_exhausted` | The month's metered residential bytes reached `residential.monthly_cap_gb`; every grant is refused |
+
+```bash
+journalctl -u platinum-control-plane | grep residential-health
+# Which provider serves which sandboxes (attribution):
+psql "$DATABASE_URL" -c "SELECT metadata->>'residentialProvider' AS provider, count(*) FROM sandboxes WHERE state = 'running' AND metadata->'network' ? 'residential' GROUP BY 1"
+# Residential GB metered this UTC month, against residential.monthly_cap_gb:
+psql "$DATABASE_URL" -c "SELECT round(sum(residential_bytes) / 1e9, 3) AS gb FROM sandbox_egress_hourly WHERE hour >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+```
+
+### IPRoyal traffic
+
+The IPRoyal credential is an IPRoyal **sub-user**, one per environment. A
+sub-user with no traffic left answers `407`, and every residential connection
+that uses it fails closed. The refill runs whenever `iproyal` is in the list.
 
 Traffic is bought on demand and moved where it is used:
 
@@ -701,14 +874,17 @@ Traffic is bought on demand and moved where it is used:
    nothing.
 3. **The cap.** Once the account's orders this UTC month (every environment
    together) reach `residential.monthly_cap_gb` (default 100), the leader stops
-   moving traffic. The most a month can spend is the cap plus one top-up.
+   moving traffic. The most a month can spend is the cap plus one top-up. The
+   sub-user then drains, and IPRoyal turns exhausted: its sessions are refused
+   (`residential_provider_exhausted`), not moved to another provider. The same
+   number is also the ceiling on every provider together (above).
 
 Pages (`alertKey`), once per condition until it clears:
 
 | `alertKey` | Meaning | Action |
 |---|---|---|
 | `residential.pool_empty` | The pool is empty and the sub-user is below `keep_gb` | Check the auto top-up switch and its card in the IPRoyal dashboard |
-| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month |
+| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month. Until then IPRoyal sessions are refused once the sub-user is empty |
 | `residential.failing` | Three passes in a row failed (token revoked, API down) | `journalctl -u platinum-control-plane \| grep residential-refill` |
 
 ```bash
@@ -716,6 +892,58 @@ Pages (`alertKey`), once per condition until it clears:
 curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" https://resi-api.iproyal.com/v1/me
 curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" "https://resi-api.iproyal.com/v1/residential-subusers?per_page=50"
 ```
+
+## 6d. Restricted CDP after a deploy
+
+A restricted browser's guest runs the CDP filter and managed policy its create wrote, and its CDP
+proxy keeps the filter it loaded for its life. When a deploy raises the filter generation
+(`apps/api/src/browsers/guest/cdp-filter.cjs` `GENERATION`), browsers created before it still run
+the older rules until each is brought up to date: the next CDP URL, live link or resume does that
+in place (`browsers/service.ts keepRestrictedCurrent`), and a stale browser is never woken by a
+connection (`browsers/restrictedGate.ts wakeRefused`). CDP URLs and live links minted before the
+deploy (up to 24 hours) would still reach the older guest. So, once such a deploy is done, in each
+region, run the sweep below.
+
+Only after `deploy-cp` is green on EVERY control-plane node of the region: a node still on the
+older code mints a CDP URL without the check and exposes the port again, undoing the sweep for that
+browser. Run it again if a node was rolled after it.
+
+```bash
+# Count first: restricted browsers not recorded at this generation, running and not.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$PT_API_URL/internal/admin/browsers/restricted-revoke-stale"
+# Then act: their CDP ports are unexposed (every earlier URL and live link stops working; nothing
+# is resumed or billed), and running ones restart their CDP proxy, so open WebSockets drop.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$PT_API_URL/internal/admin/browsers/restricted-revoke-stale?dry_run=false"
+```
+
+The answer counts `stale`, `running`, `not_running`, `revoked`, `proxies_restarted` and
+`proxies_upgrading` (an upgrade held that guest's lock, and restarts its proxy itself), and lists
+any that `failed`. Run it again until `failed` is empty. Owners get their browsers back with a new
+CDP URL or a resume, which upgrades them first. An upgrade that fails answers 503 (ask for the CDP
+URL again); three failures within an hour answer `409 browser_cdp_restrict_stale`, and the
+browser has to be recreated. An upgrade that waited too long for another one's lock, or whose exec
+never answered, is not counted.
+
+**Generation 5 (#4281, 2026-12-07).** The restricted policy stops filling saved passwords, addresses
+and cards into pages (`PasswordManagerBlocklist`), and blocks the File System Access API. Every
+restricted browser created before it moves to generation 5 once:
+
+- **Running:** at its next CDP URL, live link or resume, or at the sweep. Its Chromium restarts
+  once, so its open tabs close and its CDP connections drop. The client connects again with the new
+  URL.
+- **Paused:** it is never woken by a connection while stale. Its owner resumes it explicitly
+  (`POST /v1/browsers/{id}/resume`, which upgrades it), then asks for a CDP URL. A `cdp-url` for it
+  answers 409 `browser_not_running` until then.
+- **Active hand-offs:** roll it, and run the sweep, outside them. The restart takes the page the
+  person is on, and the hand-off's links stop working with the sweep.
+
+Then run the sweep above in each region (dry run first).
+
+**Sealed browsers with full CDP (#4282).** A browser that holds a sealed profile's state but whose
+CDP is not restricted gets no new CDP URL, live link or resume. `POST
+/internal/admin/browsers/sealed-full-cdp-revoke` (a dry run unless `?dry_run=false`) cuts off the
+URLs of the ones still live and restarts a running one's CDP proxy. Production had none on
+2026-12-07.
 
 ---
 

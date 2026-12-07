@@ -75,7 +75,15 @@ export type Progress = { copied?: number; copiedBytes?: number; unchanged?: numb
 /** Called as the run goes. Throwing stops it (its lease was lost, or the source was disconnected). */
 export type ProgressSink = (p: Progress) => Promise<void>;
 
-export type MoverDeps = { bucket: BucketSide; volume: VolumeSide; records: RecordStore; prefix: string; progress: ProgressSink };
+/**
+ * Throws when the run must stop (its lease was lost, or the source was
+ * disconnected). Called before each write to the bucket or the volume, so a
+ * disconnect stops new writes at once; a write already in flight finishes,
+ * and the record store refuses to record it.
+ */
+export type LiveCheck = () => Promise<void>;
+
+export type MoverDeps = { bucket: BucketSide; volume: VolumeSide; records: RecordStore; prefix: string; progress: ProgressSink; live?: LiveCheck };
 
 type Pair = { key: string; path: string; obj: ObjectState | null; listed: ListedObject | null; file: VolEntry | null };
 
@@ -322,6 +330,7 @@ async function importOnce(d: MoverDeps, replan: number): Promise<'done' | 'repla
       b += copies[i]!.obj!.size;
       batch.push(copies[i++]!);
     }
+    await d.live?.();
     const hold = { left: HELD_MAX_BYTES };
     const items: Array<{ p: Pair; item: WriteItem }> = [];
     await pool(batch, CONCURRENCY, async (p) => {
@@ -400,6 +409,7 @@ export async function runExport(d: MoverDeps): Promise<void> {
   await pool(copies, CONCURRENCY, async (p) => {
     const f = fileState(p.file)!;
     const rec = records.get(p.key) ?? null;
+    await d.live?.(); // outside the try: a stopped run is not one failed copy
     try {
       const body = await d.volume.read(head, p.path);
       const r = await d.bucket.put(p.key, body, {

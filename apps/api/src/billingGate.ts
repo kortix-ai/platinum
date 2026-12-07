@@ -120,6 +120,19 @@ export async function creditGateBlockReason(
   ex: Executor = db,
   flags: GateFlags = liveFlags(),
 ): Promise<GateBlockReason | null> {
+  return (await creditGateAnswer(orgId, ex, flags)).reason;
+}
+
+/**
+ * creditGateBlockReason's answer, plus whether it came from the lookup (`looked`)
+ * or from the fail-open catch. Only creditGateCached needs the difference: a
+ * fail-open null is not an admit it may keep.
+ */
+export async function creditGateAnswer(
+  orgId: string,
+  ex: Executor = db,
+  flags: GateFlags = liveFlags(),
+): Promise<{ reason: GateBlockReason | null; looked: boolean }> {
   let tombstoned = false;
   let suspended = false;
   let balance = 0;
@@ -156,22 +169,23 @@ export async function creditGateBlockReason(
     // actual risk, which is a short, recoverable window where a just-deleted
     // org (or an underfunded one) can still spawn. Never fail closed here.
     console.warn(`[billing] tombstone/balance lookup failed for ${orgId} (fail-open): ${e?.message ?? e}`);
-    return null;
+    return { reason: null, looked: false };
   }
   // Absolute override: a soft-deleted org can never start new compute,
   // regardless of the enforcement flag, allowlist scoping, the internal-org
   // bypass, or a positive balance it still happens to carry.
-  if (tombstoned) return 'org_deleted';
+  const answer = (reason: GateBlockReason | null) => ({ reason, looked: true });
+  if (tombstoned) return answer('org_deleted');
   // Same absolute-override placement as the tombstone: a suspended org starts no
   // new compute regardless of flag, allowlist, internal bypass, or balance.
-  if (suspended) return 'org_suspended';
+  if (suspended) return answer('org_suspended');
   // billingEnforcedFor, answered from the row above.
-  if (!flags.enforced) return null;
-  if (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(orgId)) return null;
-  if (internal) return null;
+  if (!flags.enforced) return answer(null);
+  if (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(orgId)) return answer(null);
+  if (internal) return answer(null);
   // Postpaid: the balance is what it owes, never a reason to refuse it.
-  if (postpaid) return null;
-  return balance <= 0 ? 'insufficient_credits' : null;
+  if (postpaid) return answer(null);
+  return answer(balance <= 0 ? 'insufficient_credits' : null);
 }
 
 // True when the org must be refused new spend: either it is soft-deleted

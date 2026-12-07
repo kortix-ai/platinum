@@ -1,0 +1,162 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "images-sticky-docker-builds",
+  "pr": 4022,
+  "commit": "b5230f6ad35b9b935954b4a2e89271e206f8e45a",
+  "claim": "Image builds on a runner with a sticky disk build in dockerd and keep their layers: Build api + Build web went from 79.9 s to 11.5 s on a no-change commit on the rig (medians of 3).",
+  "rollback": "Revert this PR: images.yml goes back to the docker-container builder with the type=gha cache, run-job.sticky.sh commits every non-fork copy again, and sticky.ts promotes the last copy to finish. Nothing is migrated.",
+  "metrics": [
+    {
+      "name": "images build, new commit with no relevant change (strategy G today vs DF this PR)",
+      "unit": "s",
+      "before": 79.9,
+      "after": 11.5,
+      "n": 3,
+      "where": "bench",
+      "source": "python3 /home/agent/ci-wf/wf/docker-build-cache/summarize.py over the res-*.txt files of campaign.sh (ci-replay of images.yml Build api + Build web, 4 vCPU / 8 GiB iolab VM on rig host platinum-jang, kortix-ai/platinum @ 9ae94c6053f7; caps 500 Mb/s, 200 MB/s, 10k IOPS); seconds of builder + build-api + build-web + post, median; before = G (docker-container builder, type=gha cache served by apps/runner-cache on the host), after = DF (docker driver on a sticky-disk fork + this PR's Dockerfile ARG fix, dfix.patch = commit 8aa3547b3); runs [81, 80, 79] vs [10, 14, 12]"
+    },
+    {
+      "name": "images build, source change in api, host-agent and web (G vs DF)",
+      "unit": "s",
+      "before": 173.6,
+      "after": 92.3,
+      "n": 3,
+      "where": "bench",
+      "source": "python3 /home/agent/ci-wf/wf/docker-build-cache/summarize.py over the res-*.txt files of campaign.sh (ci-replay of images.yml Build api + Build web, 4 vCPU / 8 GiB iolab VM on rig host platinum-jang, kortix-ai/platinum @ 9ae94c6053f7; caps 500 Mb/s, 200 MB/s, 10k IOPS); seconds of builder + build-api + build-web + post, median; runs [186, 168, 174] vs [92, 92, 93]"
+    },
+    {
+      "name": "images build, dependency change in both package.json (G vs DF)",
+      "unit": "s",
+      "before": 192.7,
+      "after": 111.3,
+      "n": 3,
+      "where": "bench",
+      "source": "python3 /home/agent/ci-wf/wf/docker-build-cache/summarize.py over the res-*.txt files of campaign.sh (ci-replay of images.yml Build api + Build web, 4 vCPU / 8 GiB iolab VM on rig host platinum-jang, kortix-ai/platinum @ 9ae94c6053f7; caps 500 Mb/s, 200 MB/s, 10k IOPS); seconds of builder + build-api + build-web + post, median; runs [204, 193, 190] vs [102, 114, 111]"
+    },
+    {
+      "name": "Dockerfile ARG VERSION fix alone on today's gha path, source change (G vs GF)",
+      "unit": "s",
+      "before": 173.6,
+      "after": 164.4,
+      "n": 3,
+      "where": "bench",
+      "source": "python3 /home/agent/ci-wf/wf/docker-build-cache/summarize.py over the res-*.txt files of campaign.sh (ci-replay of images.yml Build api + Build web, 4 vCPU / 8 GiB iolab VM on rig host platinum-jang, kortix-ai/platinum @ 9ae94c6053f7; caps 500 Mb/s, 200 MB/s, 10k IOPS); seconds of builder + build-api + build-web + post, median; GF = G plus dfix.patch; warm 79.9 -> 78.6, dep 192.7 -> 188.3"
+    },
+    {
+      "name": "unkept-job cases ci_sticky_never_kept skips in a rig runner VM (pull request, other branch, fork)",
+      "unit": "count",
+      "before": 1,
+      "after": 3,
+      "n": 1,
+      "where": "bench",
+      "source": "/home/agent/rig-ci/bin/ci-replay --pool iolab --vcpu 2 --label ev4022-sticky-skip with the runners.sticky_skip_unkept command, template tpl_01M8YV7G1J2V46ZPYHMW3TZNP3 (main image) then this branch's run-job.sticky.sh; log /home/agent/rig-ci/runs/ev4022-sticky-skip.log"
+    },
+    {
+      "name": "distinct ports handed to 4 parallel test processes claiming 20 pairs each from one start port",
+      "unit": "count",
+      "before": 40,
+      "after": 160,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/test/ports.test.ts, 'parallel test files starting from one port' (Expected 160, Received 40 with the e2e files' old per-file counter in place of claimPorts)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "infra/ci/image-builder.test.ts",
+      "kind": "unit",
+      "command": "bun test infra/ci/image-builder.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's .github/workflows/images.yml in place, 0 pass and 5 fail: images.yml has no Builder step, so the step's outputs (driver, cache-from, cache-to) never exist."
+    },
+    {
+      "id": "apps/api/src/runners/images/run-job.sticky.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.sticky.test.ts src/runners/stickyRules.test.ts (41 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's run-job.sticky.sh and sticky.ts, 32 pass and 4 fail: a pull request from the repository's own branch and a push to another branch were committed, not skipped."
+    },
+    {
+      "id": "apps/api/src/runners/sticky.int.test.ts",
+      "kind": "integration",
+      "command": "CI api-int on b5230f6ad (Tests run 47332661589): ok src/runners/sticky.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/test/ports.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/test/ports.test.ts (4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With claimPorts replaced by the e2e files' old scheme (own counter from a base, nothing claimed or checked), 1 pass and 3 fail: a port another program listened on was handed out, and 4 processes from one start got 40 distinct ports of 160."
+    },
+    {
+      "id": "apps/api/src/browsers/live.e2e.test.ts",
+      "kind": "e2e",
+      "command": "bun test --preload randfix.ts on restricted.e2e (PT_RAND=0.2498) and live.e2e (PT_RAND=0) at once, so both files start at port 23000: live 15 pass, restricted 11 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With both files' old port counters, the same run gave live.e2e 8 pass and 7 fail (a handoff test timed out at 5000 ms, six more failed), as on CI run 47332661589 where both files collided."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.sticky_skip_unkept",
+      "kind": "giga",
+      "command": "The check's command (STICKY_NEVER_KEPT) as root in a rig runner VM over ci-replay, with this branch's run-job.sticky.sh: pr, branch and fork skipped, main committed; the lane runs the check itself on this head",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "In the same VM against main's runner image /opt/ci/run-job.sticky.sh, pr= and branch= printed nothing (the copy would be committed), so the check raises Fail on those two cases."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "b5230f6ad35b9b935954b4a2e89271e206f8e45a",
+      "result": "pass",
+      "detail": "The images workflow built and published the api and web images on this head with the new Builder step; off a sticky disk it chose the docker-container builder with the gha cache, as before.",
+      "source": "gh run view 47332661532 (images, conclusion success, headSha b5230f6ad)"
+    },
+    {
+      "kind": "ci",
+      "commit": "b5230f6ad35b9b935954b4a2e89271e206f8e45a",
+      "result": "pass",
+      "detail": "api-int ran sticky.int.test.ts against Postgres on this head and passed, with infra-sh and runner-cache green in the same run.",
+      "source": "gh run view 47332661589 --job 145040776425 --log: ok src/runners/sticky.int.test.ts"
+    },
+    {
+      "kind": "bench",
+      "commit": "b5230f6ad35b9b935954b4a2e89271e206f8e45a",
+      "result": "pass",
+      "detail": "In a rig runner VM (jang, iolab), this head's run-job.sticky.sh skipped the pull request, other-branch and fork cases and committed the default-branch push; main's image skipped only the fork.",
+      "source": "/home/agent/rig-ci/runs/ev4022-sticky-skip.log and .json (sandbox sbx_01M91R6CC1CE78PEHDMKQ8ZJ78, deleted after)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "build times on prod runners",
+      "why": "The prod effect needs runner_repos.sticky_disk on for kortix-ai/platinum, and the NIC cap (PT_VM_NET_MBPS) and runner-cache speed on prod are not verified; the rig-to-prod numbers in PROJECTIONS.md are projections, so none are listed here."
+    },
+    {
+      "what": "a gha cache round trip on a real Actions runner with a sticky disk",
+      "why": "This PR's own CI runs on runners without a sticky disk (its Builder log says docker-container builder); only the rig VM import and export with the docker driver were checked."
+    },
+    {
+      "what": "runners.sticky_skip_unkept through giga.py on the rig",
+      "why": "It builds this branch's runner image from the spec, and the rig has no general-pool host to build templates on; its exact command ran in a rig runner VM instead."
+    },
+    {
+      "what": "sticky.int.test.ts without the change, rerun here",
+      "why": "Not rerun in this pass; the PR's review records it failing on 5777c597e and df3b395ac and passing on this head (CI api-int above)."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the bench lane runs runners.sticky_skip_unkept on this head."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4022",
+    "https://github.com/kortix-ai/platinum/actions/runs/47332661532"
+  ]
+}

@@ -146,8 +146,33 @@ type Safety =
   | 'user-requested'
   /** A CP-owned row (probe / snapshot builder). Never a customer's, never backed up. */
   | 'never-customer-data'
+  /**
+   * Never handed out: the service that made the sandbox gives a caller access
+   * to it (a URL, an endpoint) only after it sets a marker, and the destroying
+   * statement reads that marker unset, so nobody was given the box and nothing
+   * in it is anyone's work. The browsers service hands a CDP URL out only after
+   * ready_at is set; its proof is `ready_at IS NULL` in the statement (PROOFS in
+   * destructivePaths.guard.test.ts).
+   */
+  | 'never-handed-out'
+  /**
+   * A sandbox its automation created for one job and nothing else, with backups
+   * off (backup_interval_min: 0) and auto_delete_days: 1: it never holds a
+   * backup a restore could use, and the sandbox layer deletes it within a day
+   * regardless. What the job produced leaves through the job, not the box.
+   */
+  | 'single-use'
   /** Not a sandbox at all — some other table's soft delete. */
   | 'not-a-sandbox'
+  /**
+   * A browser's sandbox whose browser was never made ready: the browser is failed through
+   * browsers/service.ts failNeverReady(), one UPDATE that requires its row's ready_at to be NULL,
+   * and the sandbox is deleted only when it returned the row; or a later retry of that delete picks
+   * it through failedNeverReady(), which requires failed_at set and ready_at NULL
+   * (exitStep.guard.test.ts holds both to that). No client was ever handed the browser ready, so it
+   * holds nothing a caller made in it.
+   */
+  | 'never-handed-out'
   /** Destroys restorable rows TODAY. Tracked, not excused. */
   | 'UNSAFE';
 
@@ -177,10 +202,119 @@ export const DESTROY_SITES = {
     file: 'api/sandboxes.ts', sites: 2, safety: 'user-requested',
     why: 'DELETE /v1/sandboxes/:id — the owner asking to destroy their own box is the one case that needs no proof.',
   },
+  // In-process calls into DELETE /v1/sandboxes/:id: the route's tombstone above,
+  // reached from code that is not the route. Each caller is its own entry, because
+  // 'user-delete-sandbox' is only honest for a request the owner sent to the route.
+  'api-runner-finish': {
+    file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
+    why: 'POST /v1/sandboxes/:id/runner/finish: the owner ends the runner VM it names (metadata runner=api); its cache forks '
+       + 'are promoted or discarded first, then the sandbox goes through DELETE /v1/sandboxes/:id in-process as the same caller.',
+  },
+  'api-runner-over-cap': {
+    file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
+    why: 'inside the owner\'s own POST /v1/sandboxes { runner } request: the sandbox that request created seconds earlier put '
+       + 'the org over a runner cap on the recheck, or its cache copies could not be bound to it, so it is deleted through '
+       + 'DELETE /v1/sandboxes/:id as the same caller before the create answers with the refusal (and deleted: true); its id is '
+       + 'never handed out as a created runner.',
+  },
+  'api-runner-stop': {
+    file: 'runners/apiRunners.ts', sites: 1, safety: 'single-use',
+    why: 'deleteApiRunner: an API runner VM (metadata runner=api) stopped by the platform, for abuse, its job time limit (abuseResponse.ts, '
+       + 'apiAbuse.ts) or org suspension, through DELETE /v1/sandboxes/:id in-process as the org. The create forces '
+       + 'backup_interval_min 0 (runners/apiRunner.ts planRunner), so the VM never holds a backup a restore could use; '
+       + 'it also has a hard ttl_seconds lifetime. What its job produced leaves through the job, not the box.',
+  },
+  'sandbox-ttl-expiry': {
+    file: 'sandboxTtl.ts', sites: 1, safety: 'user-requested',
+    why: 'the expiry sweep: DELETE /v1/sandboxes/:id in-process for a sandbox whose owner gave it a hard lifetime at create '
+       + '(ttl_seconds, #4043), admitted by the route only while expires_at is still the value the sweep read and past.',
+  },
+  'browser-sandbox-delete': {
+    file: 'browsers/service.ts', sites: 1, safety: 'user-requested',
+    why: 'deleteSandboxes: the browser\'s own sandbox, inside its owner\'s request: DELETE /v1/browsers/:id, the '
+       + 'owner\'s create failing (before it hands the browser out, or after browser.ready only when the sandbox is '
+       + 'already gone or failed) or finding its browser deleted meanwhile, the owner\'s retry with the same Idempotency-Key.',
+  },
+  'browser-lost-release': {
+    file: 'browsers/service.ts', sites: 1, safety: 'user-requested',
+    why: 'retryLostReleases (region leader, every 5 min): the sandbox of a browser its owner already deleted (deleted_at set, '
+       + 'never failed, never pooled), still live a minute after that DELETE: an instant release whose background sandbox '
+       + 'delete did not land, or a DELETE that landed during a create that then died. Deleted through deleteSandboxes, '
+       + 'exactly as the DELETE would have; only rows deleted within the last day, never-ready ones only once their create '
+       + 'can no longer be running (STARTING_STALE_MS).',
+  },
+  'browser-never-ready-sandbox': {
+    file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
+    why: 'deleteNeverReadySandboxes, from the region leader\'s stale-start sweep (failStaleStarts, cleanFailedStarts): '
+       + 'nobody asked. The browser row, read again in the statement, failed with ready_at IS NULL, and a create hands '
+       + 'its CDP URL out only after ready_at is set. The sandbox is the one the row records, else the one tagged '
+       + 'with its browser_id, which only the browsers service can set.',
+  },
+  'app-delete-vm': {
+    file: 'api/apps.ts', sites: 1, safety: 'user-requested',
+    why: 'DELETE /v1/apps/:id tears down the app\'s live VM through the sandbox route; the owner asked.',
+  },
+  'app-retire-vm': {
+    file: 'apps/rollout.ts', sites: 1, safety: 'user-requested',
+    why: 'retireVm, inside the owner\'s deploy of their app: blue-green replaces the VM by design, the new one when '
+       + 'its health check fails and the old one after the flip. An app VM boots from its deployment\'s template; '
+       + 'the deploy keeps nothing written inside one (apps/rollout.ts).',
+  },
+  'compat-delete-sandbox': {
+    file: 'compat/core/sandboxService.ts', sites: 1, safety: 'user-requested',
+    why: 'the compat APIs\' delete-sandbox call, forwarded to DELETE /v1/sandboxes/:id as the caller; the owner asked.',
+  },
+  'compat-delete-browser': {
+    file: 'compat/browsers/core/native.ts', sites: 1, safety: 'user-requested',
+    why: 'the cloud-browser compat APIs\' release or delete call (Browserbase, Steel), forwarded to DELETE /v1/browsers/:id as the caller; the owner asked.',
+  },
+  'runner-vm-delete': {
+    file: 'runners/controller.ts', sites: 1, safety: 'UNSAFE',
+    why: 'deleteSandboxes in the runner controller, one site for two callers. A judged runner VM is single-use: one '
+       + 'just-in-time GitHub runner the controller started for one job (runners/image.ts sandboxSpec: '
+       + 'backup_interval_min 0, auto_delete_days 1), removed once its job is done or it is judged dead. sweepOrphans '
+       + 'is not: it deletes any live sandbox of the org whose metadata.runner_name matches one of the org\'s runner '
+       + 'rows, and runner_name is not reserved (api/sandboxes.ts stripReservedMetadata), so a sandbox the org tagged '
+       + 'by hand, with backups of its own, is in reach. Reserving the key needs the controller to pass it on the '
+       + 'service channel, as browser_id is (serviceMetadataOf), because its create goes through the same route. '
+       + 'Tracked on #3925\'s review: UNOWNED, it needs its own runners branch.',
+  },
+  'runner-image-smoke-vm': {
+    file: 'runners/images/pipeline.ts', sites: 1, safety: 'single-use',
+    why: 'the boot check of a runner image build: a VM the pipeline started from the image seconds earlier to run '
+       + 'the smoke script (backup_interval_min 0, auto_delete_days 1), deleted when the check ends.',
+  },
   'user-delete-schedule': {
     file: 'sandboxSchedules.ts', sites: 1, safety: 'user-requested',
     why: 'DELETE /v1/sandboxes/:id/schedules/:scheduleId soft-deletes ONE schedule row of a sandbox the caller owns; '
        + 'no sandbox, disk or backup is touched, and a run in progress finishes.',
+  },
+  'browser-expired-delete': {
+    file: 'browsers/expiry.ts', sites: 1, safety: 'user-requested',
+    why: 'the expiry sweep deletes a browser the owner created with on_expire "delete", once it has run past max_duration_minutes. '
+       + 'Proof that the owner asked: the policy is metadata.browser_lifetime on the browser\'s own recorded sandbox, which only the '
+       + 'browsers service can write (browsers/lifetimeKey.ts: a caller\'s is dropped on create, fork and clone, and a copy never '
+       + 'carries it). It acts only on ready, undeleted, unfailed browsers whose recorded sandbox runs past that policy, or which it '
+       + 'paused itself while a delete waited on a child (that retry first takes a mark, atomically, only on a sandbox still stopped '
+       + 'or archived and still pending, and the start claims refuse while it holds, so an owner\'s resume always wins or loses whole). '
+       + 'It deletes through deleteBrowser, exactly as DELETE /v1/browsers/:id: the sandbox through DELETE /v1/sandboxes/:id first '
+       + '(deleteSandboxes; #3925 registers that in-process call as browser-sandbox-delete), the row marked only once that answered. '
+       + 'A sandbox with a live child (409 sandbox_has_children) is paused instead, memory and disk kept.',
+  },
+  'browser-compat-idle-end': {
+    file: 'compat/browsers/idleEnd.ts', sites: 1, safety: 'user-requested',
+    why: 'the compat idle sweep ends a Kernel or Anchor session left idle past the inactivity timeout its create asked for '
+       + '(Kernel timeout_seconds, Anchor session.timeout.idle_timeout: in both vendors\' contracts the session is terminated then). '
+       + 'Proof that the owner asked: the minutes are pt.compat.idle_end_minutes in the browser\'s own metadata, a reserved key only '
+       + 'the compat layer\'s in-process create can write (api/browsers.ts refuses pt.compat. keys from any other caller), beside '
+       + 'pt.compat.vendor kernel or anchor. It acts only on ready, undeleted, unfailed browsers of its own region whose sandbox has had no '
+       + 'activity for that long (the auto-stop idle clock, with a fresh start\'s grace; an open CDP or live-view socket refreshes it, '
+       + 'compat/browsers/heldActivity.ts), never on one a person holds (an active handoff) nor on a paused one whose profile this layer saves. '
+       + 'It claims each, atomically with that condition, by taking the browser delete mark the start and resume claims refuse '
+       + '(browsers/lifetimeKey.ts deletingSql), re-checks the mark, the state and the absence of activity since the claim before the profile '
+       + 'save and again before the delete (any doubt gives the mark back), checks it still leads before each browser, and deletes through '
+       + 'deleteBrowser, exactly as DELETE /v1/browsers/:id (the sandbox through DELETE /v1/sandboxes/:id first; a live child refuses it, the '
+       + 'mark goes back and the browser is retried after 10 minutes).',
   },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
@@ -214,6 +348,37 @@ export const DESTROY_SITES = {
     file: 'scratchDisk.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'marks sandbox_scratch_disks rows of sandboxes already deleted as deleted (billing bookkeeping); touches no sandbox row, and a scratch disk is never saved or backed up (ptxp-v2: rebuildable data).',
   },
+  'browser-pool-retire': {
+    file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
+    why: 'retirePoolBrowser, from the region leader\'s warm-pool keeper (browsers/warmPool.ts): deletes a browser its org\'s warm pool '
+       + 'made ahead and no create claimed (it waited past browsers.warm_pool_ttl_minutes, its org lost the grant or changed the '
+       + 'settings its pool is keyed on, its bucket is above its size or had no claim in browsers.warm_pool_idle_minutes, its '
+       + 'sandbox stopped running, or its fill did not finish), and its sandbox. The mark is one '
+       + 'UPDATE that requires pool_key still set: the claim clears it in the transaction that hands the browser to a caller, and '
+       + 'mints its first CDP URL only after, so a retired browser was never anyone\'s and holds nothing a caller made. A create '
+       + 'that finds no host with room retires the fewest pooled browsers on one host for it the same way (api/sandboxes.ts, '
+       + 'service.ts evictPooledFor).',
+  },
+  'browser-stranded-start': {
+    file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
+    why: 'reapStrandedStarts (region leader, every 5 min) deletes the sandbox of a browser still starting 5 min after its create '
+       + 'began, left by a control plane that died mid-create. Only when its guest answers held (with no exit its check recorded), '
+       + 'refused or never-held, or its sandbox is already gone; a guest that says released, or held with a recorded exit, is '
+       + 'marked ready instead, and a silent guest or a sandbox not running is left for the next pass. The fail mark is one guarded '
+       + 'UPDATE (ready_at, failed_at and deleted_at all NULL) returning the row, and only a returned row is cleaned up and audited.',
+  },
+  'browser-stranded-cleanup-retry': {
+    file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
+    why: 'retryStrandedCleanups (region leader, every 5 min) deletes again the sandbox of a browser that failed and was never '
+       + 'made ready, when the stranded-start reaper or a failed early-answer check marked it for cleanup (sandbox metadata '
+       + 'browser_cleanup) and its first delete did not land. At most 5 tries in all, counted on the sandbox by a guarded UPDATE '
+       + 'before each; one audit row when it lands, one when it gives up.',
+  },
+  'browser-orphan-row-deleted': {
+    file: 'browsers/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'marks browsers rows deleted whose sandbox row already says deleted (reapOrphanedBrowsers); the flagged line is the '
+       + 'read of that sandbox state, used as proof. It writes no sandbox row and enqueues nothing; the browser row stays readable by id.',
+  },
   'org-tombstone-upsert': {
     file: 'auth/index.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'writes org_tombstones.deleted_at; touches no sandbox row.',
@@ -235,6 +400,11 @@ export const DESTROY_SITES = {
        + 'catalogue lives elsewhere cannot erase inside the regional transaction. One site is '
        + 'the single-database path, the other the global-database half that follows the '
        + 'regional revoke.',
+  },
+  'oidc-trust-delete': {
+    file: 'oidc/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/auth/oidc/trusts/:id soft-deletes an oidc_trusts row the org owner/admin named and '
+       + 'revokes the short-lived API keys it minted. No sandbox, volume or backup is touched.',
   },
 
   // ── UNSAFE TODAY — being fixed on sibling branches ────────────────────────

@@ -29,6 +29,7 @@
 
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
+import { currentBrowserTemplates } from "./browsers/currentTemplates";
 import { runSandboxSchedules } from './sandboxScheduleRunner';
 import { billingReadDb } from './billingReadDb';
 import { dbControl as db } from './db/client';
@@ -55,6 +56,7 @@ import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
 import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
@@ -1061,6 +1063,12 @@ const PAST_PURGE_DAYS = sql`(
   deleted_at IS NOT NULL
   AND deleted_at < NOW() - make_interval(days => ${PURGE_DAYS}))`;
 
+/** A deleted sandbox that still anchors a durable snapshot (snapshotsDurable.ts)
+ *  is never purged: snapshots.sandbox_id cascades, so the purge would delete the
+ *  snapshot's row, and then the orphan sweep (hosts.ts reapSnapshots) its disk.
+ *  The row goes once the last durable snapshot is deleted. */
+const HOLDS_DURABLE_SNAPSHOT = sql`EXISTS (SELECT 1 FROM snapshots ds WHERE ds.sandbox_id = sandboxes.id AND ds.durable)`;
+
 /** Past retention: past 30 days, and past 90 when the exemption covers the row.
  *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
  *  half-written snap ref, and the old CASE sent a NULL to its ELSE
@@ -1068,7 +1076,8 @@ const PAST_PURGE_DAYS = sql`(
 const PURGE_ELIGIBLE = sql`(
   ${PAST_PURGE_DAYS}
   AND (deleted_at < NOW() - make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
-       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE))`;
+       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE)
+  AND NOT ${HOLDS_DURABLE_SNAPSHOT})`;
 
 /** The legacy JuiceFS records that hold a sandbox row through ON DELETE
  *  RESTRICT, directly or through the volume_attachments rows its delete
@@ -1147,6 +1156,7 @@ export async function purgeSoftDeletedSandboxes(
     DELETE FROM ${sandboxes}
      WHERE id IN (${ids})
        AND ${PAST_PURGE_DAYS}
+       AND NOT ${HOLDS_DURABLE_SNAPSHOT}
      RETURNING id,
                archive_s3_key, archive_s3_bucket,
                backup_s3_key, backup_s3_bucket,
@@ -2396,6 +2406,7 @@ async function cycle(): Promise<void> {
        WHERE state = 'failed-start'
          AND ${NEVER_HELD_DATA_SQL}
          AND COALESCE(deleted_at, stopped_at, created_at) < NOW() - (${failedStartTTL} || ' hours')::INTERVAL
+         AND NOT ${HOLDS_DURABLE_SNAPSHOT}
        RETURNING id
     `);
     if ((reapedFailedStart as any[]).length > 0) {
@@ -2422,6 +2433,7 @@ async function cycle(): Promise<void> {
                     ORDER BY COALESCE(deleted_at, stopped_at, created_at) DESC
                     LIMIT ${FAILED_START_KEEP_MAX}))
        )
+         AND NOT ${HOLDS_DURABLE_SNAPSHOT}
        RETURNING id, org_id, backup_s3_key, archive_s3_key, snap_refs_rootfs_key
     `) as any[];
     for (const r of reapedWithData) {
@@ -2452,6 +2464,19 @@ async function cycle(): Promise<void> {
         `);
         if ((reapedKeys as any[]).length > 0) {
           console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
+        }
+        // The process start keys (procIdempotency.ts): the same 24 h.
+        const reapedProc = await db.execute(sql`
+          DELETE FROM sandbox_process_idempotency_keys
+           WHERE ctid IN (
+             SELECT ctid FROM sandbox_process_idempotency_keys
+              WHERE created_at < NOW() - INTERVAL '24 hours'
+              LIMIT 5000
+           )
+           RETURNING key
+        `);
+        if ((reapedProc as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedProc as any[]).length} process idempotency keys (>24h)`);
         }
       } catch (e: any) {
         console.warn(`[reconciler] idempotency-key purge err: ${e?.message ?? e}`);
@@ -3942,6 +3967,20 @@ export async function reapTombstonedOrgs(): Promise<void> {
 const sandboxRegionScope = () =>
   sql`(region IS NULL OR region = '' OR ${regionScope(sql`region`)})`;
 
+// The auto-stop predicate (see enforceIdleStop's comment for the two conditions), over an
+// unqualified sandboxes row. Exported for the persist browsers' idle stop (browsers/persist.ts),
+// which applies it to exactly the sandboxes this sweep leaves out, so an idle box is stopped by
+// one of the two and never by neither.
+export const idleStopEligibleSql = (): SQL => sql`
+       state = 'running'
+     AND deleted_at IS NULL
+     AND auto_stop_minutes > 0
+     AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+     AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+     AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+     AND ${sandboxRegionScope()}
+`;
+
 // Auto-stop. Extracted from cycle() so the exact idle-clock predicates are
 // directly fence-testable — this is where a subtle started_at /
 // last_activity_at interaction (see below) let idle boxes run for weeks.
@@ -3973,15 +4012,9 @@ export async function enforceIdleStop(): Promise<void> {
   //      repeatedly-resumed-but-idle box stops one window after its LAST resume
   //      instead of running forever. COALESCE(started_at, created_at) covers
   //      legacy rows that never recorded a started_at.
-  const stopEligible = sql`
-         state = 'running'
-       AND deleted_at IS NULL
-       AND auto_stop_minutes > 0
-       AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       AND ${sandboxRegionScope()}
-  `;
+  // A live persist browser's sandbox saves into its profile before it stops: browsers/persist.ts
+  // stops it, with this predicate, after the save. Everything else stops here.
+  const stopEligible = sql`${idleStopEligibleSql()} AND NOT ${persistBrowserSandboxSql(sql`${sandboxes}.id`)}`;
   const stopRows = await db.execute(sql`
     SELECT id, host_id FROM ${sandboxes} WHERE ${stopEligible}
   `);
@@ -5085,6 +5118,10 @@ export async function enforceAutoDelete(): Promise<void> {
 // retry churn. 20 per tick drains a large backlog within minutes at a 10 s cycle
 // while never handing the hosts more eviction than they can absorb.
 export async function reapNeverUsedTemplates(): Promise<void> {
+  // The current global browser templates are never "unused": every browser create starts from
+  // one (browsers/currentTemplates.ts). Reaping a quiet one made the next create in that region
+  // wait for a rebuild.
+  const pinned = await currentBrowserTemplates();
   const rows = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'deprecated',
@@ -5095,6 +5132,7 @@ export async function reapNeverUsedTemplates(): Promise<void> {
           AND last_used_at IS NULL
           AND created_at < NOW() - INTERVAL '7 days'
           AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = templates.id)
+          ${pinned.length ? sql`AND NOT (templates.org_id IS NULL AND templates.name IN (${sql.join(pinned.map((n) => sql`${n}`), sql`, `)}))` : sql``}
         ORDER BY created_at ASC
         LIMIT 20)
     RETURNING t.id, t.name, t.org_id`) as any[];

@@ -1,0 +1,86 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "admit-pool-index",
+  "pr": 4267,
+  "commit": "1bc44b807f7d30b5d06631a8d942e649a8e0e33f",
+  "claim": "A create's admission counts and sums the org's live sandboxes from a covering partial index under the org lock, instead of each row's heap tuple and TOASTed metadata.",
+  "metrics": [
+    {
+      "name": "admission_call_buffers",
+      "unit": "shared buffers",
+      "before": 981,
+      "after": 35,
+      "n": 2,
+      "where": "local",
+      "source": "apps/api/src/sandboxAdmitPoolIndex.int.test.ts on PG16 migrated as CI: EXPLAIN (ANALYZE, BUFFERS) of one warm sandbox_spawn_check_pool call, 308 counted rows with TOASTed metadata, 20k other rows, vacuumed. Before = index dropped (main)."
+    },
+    {
+      "name": "admission_scan_buffers",
+      "unit": "shared buffers",
+      "before": 951,
+      "after": 5,
+      "n": 2,
+      "where": "local",
+      "source": "Same test: EXPLAIN (ANALYZE, BUFFERS) of the function's scan. Before Index Scan sandboxes_live_disk_org_idx with a metadata filter; after Index Only Scan sandboxes_admit_pool_idx."
+    },
+    {
+      "name": "burst_100_admissions_wall_ms",
+      "unit": "ms",
+      "before": 205,
+      "after": 87,
+      "n": 2,
+      "where": "local",
+      "source": "Same test: 100 sandbox_spawn_check_pool calls on one org at once through 10 connections (warmed; CI's Postgres caps connections, the org lock serializes them either way). Before 205 and 208 ms; after 87 and 90 ms."
+    },
+    {
+      "name": "prod_create_reserve_p50_ms",
+      "unit": "ms",
+      "before": 1070,
+      "after": null,
+      "n": 101,
+      "where": "prod",
+      "source": "Prod CP journal 2026-12-07 00:24:30-00:25:00 UTC, [create-timing] of a 100-wide create burst in one org: reserve p50 1070, p95 1688, max 4296 ms. After: measured once deployed (not_measured)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxAdmitPoolIndex.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55497/pt_admitidx /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/sandboxAdmitPoolIndex.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Index dropped (main): 2 pass, 1 fail. The scan used sandboxes_live_disk_org_idx, not sandboxes_admit_pool_idx, and one warm call read 981 blocks against a bound of 400."
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.create_wait_running",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check lifecycle.create_wait_running (runs in every pre-prod gate's light suite)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run without the change: every create passes this admission, and the check pins that a create is admitted and reaches running; the read reduction is proven by the integration test."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "1bc44b807f7d30b5d06631a8d942e649a8e0e33f",
+      "result": "pass",
+      "detail": "Local CI-equivalent run on this commit: fresh PG16 with both migration lanes (the new file applied twice, idempotent), sandboxAdmitPoolIndex.int 3 pass, lint-migrations clean (346 files).",
+      "source": "cd apps/api && bun src/db/lint-migrations.ts && bun test src/sandboxAdmitPoolIndex.int.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod create reserve latency after deploy",
+      "why": "Not deployed yet. After release, read [create-timing] reserve for a create burst in the bench org at night, as in the before measurement."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the change reaches Dev on merge, and the gate runs on the release candidate."
+    }
+  ],
+  "rollback": "DROP INDEX CONCURRENTLY sandboxes_admit_pool_idx; the function falls back to its previous plan. No code depends on the index.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4267"
+  ]
+}

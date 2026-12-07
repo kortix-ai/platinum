@@ -4,6 +4,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { attributeUniqueBytes, computeRetained, loopDue, sweepCandidates, sweepRetryMs, trashAction, type Listed, type RetentionCommit } from './gc';
+import { retentionOpts } from './retention';
 
 const H = 3_600_000;
 const NOW = Date.UTC(2026, 8, 24, 12, 0, 0);
@@ -41,6 +42,63 @@ describe('computeRetained', () => {
       expect([...got].sort()).toEqual([...t.keep].sort());
     });
   }
+});
+
+describe('computeRetained: the volume\'s own retention (volumes.retention)', () => {
+  // One history for the three settings: 60 head commits a day apart (the
+  // newest 2 h old, so past the hour), two thinned candidates in one
+  // 10-minute bucket 2 h old, a side commit 9 days old, and one pinned 40 days old.
+  const DAY = 24 * H;
+  const history: RetentionCommit[] = [
+    ...Array.from({ length: 60 }, (_, i) => c(`d${i}`, i + 1, (60 - i) * DAY, 'fast')),
+    c('b1', 61, 2 * H + 4 * 60_000, 'merge'), c('b2', 62, 2 * H + 2 * 60_000, 'merge'),
+    c('side', null, 9 * DAY),
+  ];
+  const keep = (o: Parameters<typeof computeRetained>[3], pinned: string[] = []) => computeRetained(history, new Set(pinned), NOW, o);
+
+  test('null is the default policy: the newest 50 head commits and the last 7 days, thinned after an hour', () => {
+    const got = keep(retentionOpts(null, { retentionCommits: 50, retentionDays: 7 }));
+    expect(got.has('d11')).toBe(false);         // 49 days old, the 51st newest head commit
+    expect(got.has('d12')).toBe(true);          // the 50th newest (b2, b1 and d59..d12)
+    expect(got.has('side')).toBe(false);        // a side commit past 7 days
+    expect(got.has('b2')).toBe(true);           // the newest of its bucket
+    expect(got.has('b1')).toBe(true);           // inside the newest 50
+  });
+
+  test('never_expire keeps every commit, whatever its age, kind or bucket', () => {
+    const o = retentionOpts({ mode: 'never_expire' }, { retentionCommits: 50, retentionDays: 7 });
+    expect(o).toEqual({ keepLast: 50, days: 7, neverExpire: true });
+    const got = keep({ ...o, keepLast: 1 });
+    expect([...got].sort()).toEqual(history.map((x) => x.id).sort());
+  });
+
+  test('a window applies its own numbers: days and keep_last', () => {
+    const o = retentionOpts({ mode: 'window', days: 30, keep_last: 2 }, { retentionCommits: 50, retentionDays: 7 });
+    expect(o).toEqual({ keepLast: 2, days: 30 });
+    const got = keep(o);
+    // keep_last 2: b2 and b1; 30 days: d31..d59 (60-i <= 30), thinned commits a day apart each own a bucket.
+    expect(got.has('d29')).toBe(false);
+    expect(got.has('d30')).toBe(true);
+    expect(got.has('side')).toBe(true);         // 9 days < 30
+    expect(got.size).toBe(30 + 2 + 1);
+  });
+
+  test('a named merge commit older than an hour, outside keep_last, is never thinned; an unnamed one is', () => {
+    const merges: RetentionCommit[] = [
+      c('m-unnamed-old', 1, 2 * H + 5 * 60_000, 'merge'), c('m-unnamed-new', 2, 2 * H + 3 * 60_000, 'merge'),
+      { ...c('m-named', 3, 2 * H + 4 * 60_000, 'merge'), named: true },
+      c('h1', 10, 3 * DAY), c('h2', 11, 3 * DAY), c('h3', 12, 3 * DAY),
+    ].map((x) => ({ ...x, seq: x.seq }));
+    // keepLast 3: h1..h3 (by seq). The three merges share one 10-minute bucket 2 h back.
+    const got = computeRetained(merges, new Set(), NOW, { keepLast: 3, days: 7 });
+    expect(got.has('m-named')).toBe(true);
+    expect(got.has('m-unnamed-new')).toBe(true);   // the newest of the bucket
+    expect(got.has('m-unnamed-old')).toBe(false);  // thinned
+    // Named does not outlive the day window unless the volume never expires.
+    const old = [{ ...c('m-named-old', 1, 8 * DAY, 'merge'), named: true }, c('n1', 2, H), c('n2', 3, H), c('n3', 4, H)];
+    expect(computeRetained(old, new Set(), NOW, { keepLast: 3, days: 7 }).has('m-named-old')).toBe(false);
+    expect(computeRetained(old, new Set(), NOW, { keepLast: 3, days: 7, neverExpire: true }).has('m-named-old')).toBe(true);
+  });
 });
 
 describe('sweepCandidates', () => {

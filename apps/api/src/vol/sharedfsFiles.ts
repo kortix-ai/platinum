@@ -12,13 +12,14 @@
 //   PT_SHAREDFS_FILES_TOKEN  the secret metad was started with (its
 //                            SFS_FILES_TOKEN): sent as the bearer, and the
 //                            key of the per-volume credential each call
-//                            carries (sharedfsAccess.ts)
+//                            carries (sharedfsAccess.ts); a comma list
+//                            (rotation) sends and signs with its first entry
 //
 // Unset: every call answers 503 sharedfs_files_unavailable.
 
 import { createConnection } from 'node:net';
 import { VolConflict } from './volConflict';
-import { mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
+import { activeSharedfsSecret, mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
 
 /** One file, folder or link of a shared volume. `mtime` is unix ms. */
 export type SfsEntry = {
@@ -26,7 +27,16 @@ export type SfsEntry = {
   ino: number; ver: number; fp: string; symlink_target?: string;
 };
 export type SfsList = { stamp: string | null; entries: SfsEntry[]; next_cursor: string | null };
-export type PutOpts = {
+/**
+ * signal: the caller's stop. Aborting it aborts the attempt in flight and
+ * every later one, moves on to no other file API address and marks none
+ * down. metad can still apply an aborted call: a request it received in
+ * full; and an aborted streaming put without a declared `size`, which metad
+ * publishes with the bytes it received, possibly none (an empty or truncated
+ * file). With `size`, metad refuses the short body and publishes nothing.
+ */
+export type CallOpts = { signal?: AbortSignal };
+export type PutOpts = CallOpts & {
   /** 'absent' = only when nothing has the name; a fingerprint = only while the file still has it. */
   if?: string; mtimeMs?: number; mode?: number; mkdirs?: boolean; size?: number;
 };
@@ -39,11 +49,11 @@ export interface SfsFiles {
   read(vol: string, path: string, q?: { at?: string; off?: number; len?: number }): Promise<Response>;
   put(vol: string, path: string, body: ReadableStream<Uint8Array> | Uint8Array, o?: PutOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
   /** mkdir -p; `attrs` sets the last folder's mode and mtime (unix ms). */
-  mkdir(vol: string, path: string, attrs?: { mode?: number; mtimeMs?: number }): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  mkdir(vol: string, path: string, attrs?: { mode?: number; mtimeMs?: number }, o?: CallOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
   /** Make path a link to target (a link already there is replaced). */
-  symlink(vol: string, path: string, target: string, mtimeMs?: number): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  symlink(vol: string, path: string, target: string, mtimeMs?: number, o?: CallOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
   move(vol: string, src: string, dst: string, overwrite: boolean): Promise<{ entry: SfsEntry; stamp: string | null }>;
-  remove(vol: string, path: string, recursive: boolean): Promise<{ stamp: string | null }>;
+  remove(vol: string, path: string, recursive: boolean, o?: CallOpts): Promise<{ stamp: string | null }>;
 }
 
 export const STAMP_RE = /^[0-9a-f]{20}$/;
@@ -59,7 +69,8 @@ export function __setSharedfsFilesForTests(c: { url: string; token: string } | n
 
 function conf(): Conf | null {
   const url = override ? override.url : process.env.PT_SHAREDFS_FILES_URL?.trim();
-  const token = override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN?.trim();
+  // a comma list (key rotation) sends only its active entry: metad compares the bearer with each entry
+  const token = activeSharedfsSecret(override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN);
   const urls = (url ?? '').split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
   return urls.length > 0 && token ? { urls, token } : null;
 }
@@ -121,7 +132,7 @@ function connectFailed(e: unknown): boolean {
  * says whether this call's body can still be sent again (a stream that has
  * not been read). Throws the last error when no address answered.
  */
-async function withFailover(c: Conf, idempotent: boolean, canResend: () => boolean, go: (base: string) => Promise<Response>): Promise<Response> {
+async function withFailover(c: Conf, idempotent: boolean, canResend: () => boolean, go: (base: string) => Promise<Response>, stopped: () => boolean = () => false): Promise<Response> {
   const many = c.urls.length > 1;
   const order = sfsTryOrder(c.urls);
   let last: unknown = new Error('no address');
@@ -140,7 +151,8 @@ async function withFailover(c: Conf, idempotent: boolean, canResend: () => boole
       return res;
     } catch (e) {
       last = e;
-      if (!many) throw e;
+      // The caller stopped it: not this address's fault, and no other address is tried.
+      if (!many || stopped()) throw e;
       downUntil.set(base, Date.now() + SFS_DOWN_MS);
       if (final || !canResend() || !(connectFailed(e) || idempotent)) throw e;
       console.warn(`[sharedfs-files] ${base} failed (${(e as Error)?.message ?? e}); trying the next file API address`);
@@ -152,7 +164,8 @@ async function withFailover(c: Conf, idempotent: boolean, canResend: () => boole
 /**
  * A request body that can be offered to several addresses: each attempt gets
  * its own stream over one reader of `src`, and the body can be resent while
- * no attempt has read from it (Bun reads it only once connected).
+ * no attempt has read from it (Bun reads it only once connected, and each attempt
+ * connects afresh: call() never offers it a pooled connection).
  */
 function resendable(src: ReadableStream<Uint8Array>) {
   const reader = src.getReader();
@@ -211,6 +224,8 @@ type CallInit = {
    * socket's idle timeout (server.ts idleTimeout), which cancels this fetch.
    */
   streamAnswer?: boolean;
+  /** The caller's stop (CallOpts.signal). */
+  signal?: AbortSignal;
 };
 
 /** A timer that aborts `ctl` after `ms` without a touch(). stop() ends it. */
@@ -240,18 +255,29 @@ export async function call(method: string, vol: string, op: string, q: Record<st
       const ctl = new AbortController();
       const attempt = progressDeadline(ctl, init.timeoutMs ?? 60_000);
       cur.d = attempt;
+      const stop = () => ctl.abort();
+      if (init.signal?.aborted) stop();
+      init.signal?.addEventListener('abort', stop, { once: true });
       const body = stream ? stream.stream(attempt) : init.body as Uint8Array | undefined;
       return fetch(`${base}/v1/volumes/${encodeURIComponent(vol)}/${op}?${qs}`, {
         method, body,
         headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
         signal: ctl.signal,
+        // A streamed upload rides a connection of its own. Reusing a pooled one is how an upload
+        // lost its failover: a socket left from an earlier call to an address that has since gone
+        // away takes the body, then resets, which reads as a write that address may have received
+        // (not resent). A fresh connect to that address is refused before any byte, and the upload
+        // goes to the next one.
+        ...(stream ? { keepalive: false } : {}),
         // a streamed request body
         ...(stream ? { duplex: 'half' } : {}),
-      } as RequestInit).catch((e) => { attempt.stop(); throw e; });
-    });
+      } as RequestInit).catch((e) => { attempt.stop(); throw e; })
+        .finally(() => init.signal?.removeEventListener('abort', stop));
+    }, () => init.signal?.aborted === true);
   } catch {
     cur.d?.stop();
     stream?.release();
+    if (init.signal?.aborted) throw new VolConflict(503, 'unavailable', 'the call was stopped by its caller');
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
   }
   // A JSON answer is read under the same timer, started again at its headers.
@@ -290,18 +316,18 @@ export const sfsFiles: SfsFiles = {
   read(vol, path, q = {}) { return call('GET', vol, 'read', { path, at: q.at, off: q.off, len: q.len }, { timeoutMs: 600_000, streamAnswer: true }); },
   put(vol, path, body, o = {}) {
     return json(call('PUT', vol, 'file', { path, if: o.if, mtime_ms: o.mtimeMs && o.mtimeMs > 0 ? Math.floor(o.mtimeMs) : undefined, mode: o.mode !== undefined ? o.mode.toString(8) : undefined, mkdirs: o.mkdirs }, {
-      body, timeoutMs: 600_000,
+      body, timeoutMs: 600_000, signal: o.signal,
       headers: { 'content-type': 'application/octet-stream', ...(o.size !== undefined ? { 'content-length': String(o.size) } : {}) },
     }));
   },
-  mkdir(vol, path, a = {}) {
-    return json(call('POST', vol, 'mkdir', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }));
+  mkdir(vol, path, a = {}, o = {}) {
+    return json(call('POST', vol, 'mkdir', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }, { signal: o.signal }));
   },
-  symlink(vol, path, target, mtimeMs) {
-    return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }));
+  symlink(vol, path, target, mtimeMs, o = {}) {
+    return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }, { signal: o.signal }));
   },
   move(vol, src, dst, overwrite) { return json(call('POST', vol, 'move', { src, dst, overwrite })); },
-  remove(vol, path, recursive) { return json(call('DELETE', vol, 'file', { path, recursive })); },
+  remove(vol, path, recursive, o = {}) { return json(call('DELETE', vol, 'file', { path, recursive }, { signal: o.signal })); },
 };
 
 /**
@@ -339,11 +365,11 @@ export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter
 
 /**
  * Set each named volume's byte quota (max_bytes; omitted = left as it is, 0 =
- * none) and org (whose store of the block volumes holds its chunks; a
+ * no room; no_limit = none) and org (whose store of the block volumes holds its chunks; a
  * volume's org never changes) and read every volume's counters, in one call. A volume the service
  * could not answer for is in `errors`.
  */
-export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
+export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; no_limit?: boolean; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
   const r = await usageFetch('/v1/usage', { method: 'POST', body: JSON.stringify({ volumes: items }) }, 60_000);
   return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
 }

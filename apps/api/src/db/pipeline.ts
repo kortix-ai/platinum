@@ -58,8 +58,20 @@ export type PipelinedTx = {
    * With `commit`, COMMIT goes behind them and the transaction ends with the
    * batch. A statement that fails rejects with its own error, and nothing the
    * batch ran is kept.
+   *
+   * With `check`, the answers are judged before any failure is: `check` gets
+   * the answers of the statements that ran before the first one that failed
+   * (all of them when none did), and what it throws is what `send` rejects
+   * with. A batch that sends a write behind the reads that decide whether it
+   * may run then refuses as those reads would have, one awaited after the
+   * other: a statement the refusal would have kept from running cannot
+   * replace the refusal with its own error. `check` also gets that first
+   * failure (undefined when none of `queries` failed), so a check statement
+   * that refuses by failing (refuseWhen) can be judged: that is what lets a
+   * batch carry its COMMIT behind its checks, since a failed statement makes
+   * the COMMIT a rollback.
    */
-  send(queries: ReadonlyArray<SQL | Builder>, opts?: { commit?: boolean }): Promise<any[]>;
+  send(queries: ReadonlyArray<SQL | Builder>, opts?: { commit?: boolean; check?: (answers: any[], failed?: unknown) => void }): Promise<any[]>;
   /** Guarded autocommit SQL, after the terminal COMMIT on its owned checkout.
    * No transaction work is permitted after registration. The result cannot
    * reject an acknowledged COMMIT; the caller judges/falls back after success. */
@@ -67,6 +79,35 @@ export type PipelinedTx = {
 };
 
 const COMMIT = orm.sql`COMMIT`;
+
+const REFUSED = 'pt_refused ';
+
+/**
+ * SQL (an int column, null when `cond` is false) that fails the statement it
+ * is in when `cond` holds: a refusal decided in the same statement, on the
+ * same snapshot, as the rows it reads. A batch can then carry its writes and
+ * its COMMIT behind the check: the failed statement aborts the transaction,
+ * so the COMMIT rolls back, and `check` (PipelinedTx.send) judges the failure
+ * with refusalDetail.
+ *
+ * It fails by casting text to int (SQLSTATE 22P02): plain SQL has no RAISE.
+ * `detail` must read the row (a column), never only literals or parameters:
+ * the planner folds a cast of a constant while planning, inside a CASE arm
+ * that never runs too, and the statement would always fail.
+ */
+export function refuseWhen(cond: SQL, detail: SQL): SQL {
+  return orm.sql`CASE WHEN ${cond} THEN (${REFUSED} || (${detail})::text)::int END`;
+}
+
+/** The detail of a refuseWhen failure (the text after the marker), or null for any other error. */
+export function refusalDetail(e: unknown): string | null {
+  const err = e as { code?: string; message?: string } | null | undefined;
+  if (err?.code !== '22P02' || typeof err.message !== 'string') return null;
+  const at = err.message.indexOf(`"${REFUSED}`);
+  if (at < 0) return null;
+  const rest = err.message.slice(at + REFUSED.length + 1);
+  return rest.endsWith('"') ? rest.slice(0, -1) : rest;
+}
 
 /**
  * `db.transaction` whose COMMIT goes out with its last batch of statements
@@ -132,8 +173,13 @@ export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promi
         promises = inOrder(tx, [...queries, ...(opts.commit ? [COMMIT] : [])]);
       }
       const settled = await Promise.allSettled(promises);
-      const failed = settled.find((s) => s.status === 'rejected') as PromiseRejectedResult | undefined;
-      if (failed) throw failed.reason;
+      const firstFailed = settled.findIndex((s) => s.status === 'rejected');
+      if (opts.check) {
+        const ran = (firstFailed < 0 ? settled.slice(0, queries.length) : settled.slice(0, Math.min(firstFailed, queries.length)));
+        const failed = firstFailed >= 0 && firstFailed < queries.length ? (settled[firstFailed] as PromiseRejectedResult).reason : undefined;
+        opts.check(ran.map((s) => (s as PromiseFulfilledResult<any>).value), failed);
+      }
+      if (firstFailed >= 0) throw (settled[firstFailed] as PromiseRejectedResult).reason;
       const rows = settled.map((s) => (s as PromiseFulfilledResult<any>).value);
       if (opts.commit && rows[rows.length - 1]?.command !== 'COMMIT') throw new Error('the transaction did not commit');
       return opts.commit ? rows.slice(0, tail ? -2 : -1) : rows;

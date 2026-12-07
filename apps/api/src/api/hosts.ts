@@ -7,6 +7,7 @@ import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { db } from '../db/client';
+import { pipelinedTransaction } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
@@ -20,7 +21,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
@@ -70,12 +71,13 @@ import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNod
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
-import { cfgNumber, K } from '../config';
+import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled } from '../config';
+import type { ExecRoutePrime } from './sandboxes';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
-import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, mountLandedStatements, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
@@ -85,6 +87,16 @@ import { gitMirrorSource } from '../runners/caches';
 // command-completion path locks and reads one sandbox row per lifecycle
 // completion across the fleet and never uses the environment.
 const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
+// flags.exec_route_prime: the running row's host address and region, for the
+// transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
+// columns vsockProxyURLFor and readHostRegion read, at the same commit.
+// The outer row is named in full: drizzle writes a column interpolated into an
+// UPDATE's RETURNING without its table, and inside `FROM hosts h` a bare
+// "region" would be the host's.
+const EXEC_ROUTE_OF_SANDBOX = sql<ExecRoutePrime['route']>`(SELECT json_build_object(
+  'public_ip', h.public_ip, 'internal_ip', h.internal_ip, 'region', h.region, 'proxy_via', h.proxy_via,
+  'host_alive', h.last_heartbeat > now() - interval '60 seconds',
+  'host_region', COALESCE(h.region, "sandboxes"."region")) FROM "hosts" h WHERE h.id = "sandboxes"."host_id")`;
 type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
@@ -406,6 +418,9 @@ const HeartbeatBody = z.object({
   // failed-starts. Cheap (stat + readdir), sent every 30 s.
   snapshotTemplates: z.array(z.object({
     name: z.string(),
+    // Baked with the guest page cache kept (template.snapshot keepPageCache).
+    // seedBaker.ts pageCacheRebakeStep re-bakes a browser snapshot without it.
+    pageCacheKept: z.boolean().optional(),
   })).optional(),
   // Per-host storage breakdown for the dashboard's macOS-style storage
   // panel. Categories list is fixed by the host-agent (templates /
@@ -631,6 +646,9 @@ const HeartbeatBody = z.object({
   // volume.gateway.convert (vol/convert.ts): 1 once the host runs the format 1
   // to 2 converter. Heartbeat-owned like volPrewarmV.
   volConvertV: z.number().int().min(0).max(1_000_000).optional(),
+  // volume.gateway.redact (vol/redact.ts): 1 once the host computes and
+  // scrubs a redaction's units (host-agent volgw/redact.go). 0 or absent: no.
+  volRedactV: z.number().int().min(0).max(1_000_000).optional(),
   // Recipes above 4096 spans (vol/denseRecipes.ts): 1 once the host reads them.
   // Heartbeat-owned: the control plane lets mounts write them only while every host has it.
   volRecipeSpansV: z.number().int().min(0).max(1_000_000).optional(),
@@ -651,9 +669,18 @@ const HeartbeatBody = z.object({
   volSave: z.array(z.unknown()).max(VOL_SAVE_MAX).nullable().optional(),
   volSaveAll: z.boolean().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
+  // The agent honours sandbox.stop keepForkMemory (host stop_discard_memory.go). Sent on every
+  // beat, so absent = an older agent; verify/giga browsers.pause_keeps_tabs reads it.
+  forkKeepMemoryV: z.number().int().min(0).max(1000).optional(),
+  // sandbox.delete keeps durable snapshots (snapshotsDurable.ts); absent = an older agent.
+  durableSnapshotsV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
   chPrefaultHoleAware: z.boolean().optional(),
+  // 1 once the host honours template.snapshot keepPageCache and reports which
+  // snapshots kept the cache (snapshotTemplates[].pageCacheKept). Sent with volV
+  // on every beat; a beat with volV and without it drops it (a rolled-back agent).
+  templatePageCacheV: z.number().int().min(0).max(1_000_000).optional(),
   // Whether this host forwards guest IPv6 (host-agent guestip6.go): on, the
   // uplink it leaves by, or why it is off. Observability only.
   guestIPv6: z.object({
@@ -676,6 +703,21 @@ const HeartbeatBody = z.object({
     skipped: z.array(z.string().max(256)).max(64).nullish(),
     error: z.string().max(512).nullish(),
     counters: z.record(z.string(), z.number()).nullish(),
+  }).passthrough().nullable().optional().catch(undefined),
+  // The per-sandbox flood guard (host-agent floodguard.go floodStatus): on or
+  // off, the configured mode, and whether drop mode really drops: only for
+  // sources the bridge's anti-spoof pins to one TAP (pinned); every other
+  // running sandbox is log-only (logOnly), and reason says why drop is not
+  // armed. Observability only, as tolerant as guestInput above.
+  floodGuard: z.object({
+    on: z.boolean().nullish(),
+    mode: z.string().max(16).nullish(),
+    pinned: z.number().nullish(),
+    logOnly: z.number().nullish(),
+    reason: z.string().max(512).nullish(),
+    overPackets: z.number().nullish(),
+    droppedPackets: z.number().nullish(),
+    removePending: z.boolean().nullish(),
   }).passthrough().nullable().optional().catch(undefined),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.
@@ -2041,7 +2083,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2070,6 +2112,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       else if (body.volV !== undefined) delete md.volChunkV;
       if (body.volConvertV !== undefined) md.volConvertV = body.volConvertV;
       else if (body.volV !== undefined) delete md.volConvertV;
+      if (body.volRedactV !== undefined) md.volRedactV = body.volRedactV;
+      else if (body.volV !== undefined) delete md.volRedactV;
       if (body.volRecipeSpansV !== undefined) md.volRecipeSpansV = body.volRecipeSpansV;
       else if (body.volV !== undefined) delete md.volRecipeSpansV;
       // Heartbeat-owned, and it must be able to go DOWN as well as up: a host
@@ -2083,7 +2127,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       // Host can re-push a stopped sandbox's memory image on request (snapRepush.ts).
       if (body.snapRepushV !== undefined) md.snapRepushV = body.snapRepushV;
+      // Able to go down like volPrewarmV: an agent rolled back past keepForkMemory omits it.
+      if (body.forkKeepMemoryV !== undefined) md.forkKeepMemoryV = body.forkKeepMemoryV;
+      else if (body.volV !== undefined) delete md.forkKeepMemoryV;
+      // The same rule: an agent rolled back past durable snapshots omits it, and must stop getting them.
+      if (body.durableSnapshotsV !== undefined) md.durableSnapshotsV = body.durableSnapshotsV;
+      else if (body.volV !== undefined) delete md.durableSnapshotsV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
+      // Heartbeat-owned and able to go down, like volPrewarmV: the seed baker
+      // re-bakes a browser snapshot lacking the page-cache mark only on a host
+      // that has it (seedBaker.ts pageCacheRebakeStep).
+      if (body.templatePageCacheV !== undefined) md.templatePageCacheV = body.templatePageCacheV;
+      else if (body.volV !== undefined) delete md.templatePageCacheV;
       if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
       // Absent (an older agent) leaves the last value alone; null clears it.
       if (body.guestInput !== undefined) {
@@ -2091,6 +2146,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         else {
           md.guestInput = body.guestInput;
           md.guestInputAt = new Date().toISOString();
+        }
+      }
+      if (body.floodGuard !== undefined) {
+        if (body.floodGuard === null) { delete md.floodGuard; delete md.floodGuardAt; }
+        else {
+          md.floodGuard = body.floodGuard;
+          md.floodGuardAt = new Date().toISOString();
         }
       }
       if (body.volUnflushed !== undefined) {
@@ -2656,7 +2718,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            WHERE sandbox_id = ANY(${arrLit}::text[])
         `);
         const hasSnapshotRows = new Set((snapRows as any[]).map(r => r.id));
-        reapSnapshots = reapDisk.filter(d => !hasSnapshotRows.has(d));
+        // Filtered BEFORE the batch, not after: a dir kept for its rows (a durable
+        // snapshot of a deleted sandbox, snapshotsDurable.ts, is reapable as a
+        // jaildir for as long as it lives) would otherwise hold a batch slot on
+        // every beat, and five of them at the head would stop the sweep for good.
+        reapSnapshots = reapBatch(reapable.filter(d => !hasSnapshotRows.has(d)));
       }
     }
     // Scratch disks (scratchDisk.ts): record what this host holds and offer it
@@ -2926,6 +2992,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
+      serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED),
       // Sandbox ids whose scratch file this host should delete; absent when it
       // did not report or the reconcile failed (absent = no opinion).
       ...(scratchDrop === undefined ? {} : { scratchDrop }),
@@ -3863,6 +3930,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const r = (body.result ?? {}) as any;
         const { sign: sigSign } = await import('../snapshotSig');
         const { snapshotMeterFields } = await import('../snapshotMetering');
+        const { snapshotPlacementFields } = await import('../snapshotsDurable');
         const manifestHash = String(r.manifestHash ?? '');
         const sizeBytes = r.sizeBytes ?? 0;
         const envelope = manifestHash
@@ -3881,14 +3949,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // Only POST /:id/snapshot marks its command; a fork's source
           // snapshot runs the same op unmarked and is never billed.
           ...snapshotMeterFields(r, payload.snapshotKind === 'user'),
+          // The host that took it holds it; durable as POST decided (snapshotsDurable.ts).
+          ...snapshotPlacementFields(origCmd.hostId, payload.snapshotKind === 'user' && payload.durable === true),
         };
       }
     }
+    // One instant for the finalize, so a statement behind it can tell that
+    // this completion's finalize, not another's, wrote the row (landed below).
+    const finishedAt = new Date();
     const finalize = (h: Pick<typeof db, 'update'>) => h.update(hostCommands).set({
       status: body.status,
       result: body.result,
       errorMessage: body.errorMessage,
-      finishedAt: new Date(),
+      finishedAt,
       attempts: attemptsAfter,
     }).where(and(
       eq(hostCommands.id, body.commandId),
@@ -3900,7 +3973,33 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // one statement, which needs no transaction around it, and a transaction
     // costs two more round trips (BEGIN, COMMIT) before the waiter hears.
     const finalizeOnly = !!origCmd?.op.startsWith('volume.') && !body.sandboxStateUpdate && !lateStop;
-    if (finalizeOnly) {
+    // A done attach's mount writes (vol/hostApi.ts mountLandedStatements) go
+    // out with the finalize and its COMMIT, one round trip instead of three
+    // before the attach waiting on this command hears: the command reads
+    // done and its mount mounted in the same commit. Each write runs only
+    // if this finalize wrote the row (its finished_at is this completion's).
+    // Lock order is the finalize's command row, then the mount row; nothing
+    // takes them the other way round (nothing that holds a mount row writes
+    // an attach's command row).
+    const landedIf = sql`EXISTS (SELECT 1 FROM ${hostCommands} WHERE ${and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId), eq(hostCommands.finishedAt, finishedAt))})`;
+    const landed = finalizeOnly ? mountLandedStatements(db, origCmd, body, landedIf) : null;
+    let landedAnswers: any[] | null = null;
+    // flags.exec_route_prime (api/sandboxes.ts armExecRoutePrime): armed before
+    // the transaction whose UPDATE may record this sandbox running, settled once
+    // it has committed with what that UPDATE returned, so a lifecycle write in
+    // between wins. Not armed at all while no org has the setting.
+    const primeId = !finalizeOnly && body.sandboxStateUpdate?.state === 'running' && execRoutePrimeAnyOrg()
+      ? body.sandboxStateUpdate.sandboxId : null;
+    const settlePrime = primeId ? (await import('./sandboxes')).armExecRoutePrime(primeId) : null;
+    let primed: ExecRoutePrime | undefined;
+    if (landed) {
+      const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
+        const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
+        return tx.send([finalize(tx), ...again.queries], { commit: true });
+      });
+      if (finalized.length) { finalizedRow = finalized[0]; landedAnswers = answers; }
+      else duplicateRace = true;
+    } else if (finalizeOnly) {
       const finalized = await finalize(db);
       if (finalized.length) finalizedRow = finalized[0];
       else duplicateRace = true;
@@ -3914,6 +4013,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // duplicate completion locks the row for a moment and returns; the
       // transaction ends and releases it.
       snapshotInserted = false;   // a re-run transaction reports its own insert
+      primed = undefined;         // and its own prime
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -4492,11 +4592,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Mirrors the transition check in sandboxStateUpdateCausallyOwned.
         conds.push(inArray(sandboxes.state, hostReportFromStates(u.state) ?? []));
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
+        // The org's first exec needs this row and its host: returned by this
+        // statement, stored after COMMIT (flags.exec_route_prime).
+        const prime = !!settlePrime && u.state === 'running' && execRoutePrimeEnabled(lockedSandboxRow?.orgId);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
-          .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
+          .returning({ ...(prime ? { ...SANDBOX_NO_ENV, __route: EXEC_ROUTE_OF_SANDBOX } : {}),
+            id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
             // A policy stored while the box was stopped (POST /:id/network,
             // applied_at: null) is settled once it is running: below, after COMMIT.
             pendingPolicy: sql<boolean>`coalesce(jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null', false)`,
+            // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's yet:
+            // its org hears nothing of it until a create claims it.
+            pooled: sql<boolean>`coalesce(${sandboxes.metadata}->>'pool' = 'true', false)`,
             // Carried host mount reports were applied before this transaction.
             // Reuse its snapshot and flight, never the preboot command payload.
             ...(origCmd?.op === 'sandbox.create' && Array.isArray((origCmd.payload as any)?.volMounts)
@@ -4504,6 +4611,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? { createMounts: sandboxMountsEventProjection(u.sandboxId) } : {}),
           });
         appliedStateRow = appliedState[0];
+        if (prime && appliedState[0]) {
+          // The waiters' event carries what it always did; the row goes to the prime.
+          const { __route, pendingPolicy, pooled, createMounts, ...row } = appliedState[0] as any;
+          primed = { row, route: __route ?? null };
+          appliedStateRow = { id: row.id, orgId: row.orgId, state: row.state, pendingPolicy, pooled,
+            ...(createMounts !== undefined ? { createMounts } : {}) } as typeof appliedStateRow;
+        }
         if (!appliedState.length) supersededTarball = null;
         // The command row is still finalized above, but every effect below
         // (capacity release, billing flush, attachment replay, webhooks) belongs
@@ -4515,9 +4629,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // needs only its org. One round trip less between "host says running"
         // and "state = running" — at 14 ms to Frankfurt that is the whole
         // budget of a warm exec, and the same row was just locked and written.
-        webhookSbxRow = { orgId: appliedState[0].orgId };
+        webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
-    });
+    }).then(
+      // Committed: the prime may store. Rolled back: it stores nothing.
+      (v) => { settlePrime?.(primed); return v; },
+      (e) => { settlePrime?.(undefined); throw e; },
+    );
+    // A branch above that never ran the transaction settles with nothing.
+    settlePrime?.(undefined);
     if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });
     // (Assigned inside the transaction callback, which narrowing cannot see.)
     const superseded = supersededTarball as { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null;
@@ -4527,13 +4647,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // command re-reads it, or the caller is answered a pending mount. A
     // conversion's completion flips the volume's format the same way: an
     // admin convert that waited on it read vol_format 1 before the flip.
-    const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert';
-    if (volFirst) await onVolCommandComplete(origCmd, body, null);
+    const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert' || origCmd?.op === 'volume.gateway.redact' || !!landedAnswers;
+    if (landed && landedAnswers) {
+      await landed.after(landedAnswers);
+      // The mount row this commit wrote goes to the attach with the command row.
+      const mount = landed.mount(landedAnswers);
+      if (mount && finalizedRow) handLandedMount(finalizedRow, mount);
+    } else if (volFirst) await onVolCommandComplete(origCmd, body, null);
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
     notifyCommand(body.commandId, finalizedRow);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
+    // flags.exec_route_prime: a report that moved the sandbox off running drops
+    // what an earlier prime stored for it (its row, its host address).
+    if (changedSandboxId && appliedStateRow && appliedStateRow.state !== 'running'
+      && execRoutePrimeEnabled(lockedSandboxRow?.orgId)) {
+      (await import('./sandboxes')).dropExecRoute(changedSandboxId);
+    }
     if (changedSandboxId) {
       notifySandbox(changedSandboxId, appliedStateRow && {
         ...appliedStateRow,
@@ -4595,6 +4726,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId, sandboxId: restored.sandboxId, kind: 'start_ram_not_restored', severity: 'warn',
         message: `started by cold-booting the kept disk (restore=${restored.info.restore}): files are intact, processes and memory from before the stop are gone`,
         context: { commandId: body.commandId, restore: restored.info.restore },
+      });
+    }
+
+    // A serialized template eviction that waited for a CAS writer before it
+    // removed the dir (KRTX-4556). info: the fence working, never a page. The
+    // giga check template.delete_during_materialize reads it as its proof that
+    // the eviction met a writer.
+    const evictDeferral = origCmd && body.status === 'done' ? templateEvictDeferral(origCmd.op, body.result) : null;
+    if (origCmd && evictDeferral) {
+      const { recordHostEvent } = await import('../hostEvents');
+      recordHostEvent({
+        hostId, sandboxId: null, kind: 'template_evict_deferred', severity: 'info',
+        message: `template.evict ${evictDeferral.name || '(unnamed)'}: waited ${evictDeferral.deferredMs} ms for a materialization writing it, then removed it`,
+        context: { commandId: origCmd.id, op: origCmd.op, deferredMs: evictDeferral.deferredMs, name: evictDeferral.name },
       });
     }
 
@@ -4787,6 +4932,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (snapshotInserted && snapshotRow && origCmd) {
       const created = {
         snapshotId: snapshotRow.id, sandboxId: snapshotRow.sandboxId, sizeBytes: snapshotRow.sizeBytes,
+        durable: snapshotRow.durable === true,
       };
       const payload = origCmd.payload;
       import('../snapshotWebhooks').then(({ fireSnapshotCreated, snapshotViaFromPayload }) =>

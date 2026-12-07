@@ -679,7 +679,7 @@ func (c *txc) read() (any, error) {
 		q := c.tx.SnapGet(quotaKey(c.v.srv.cfg.Prefix, c.v.name))
 		// never below 0: a volume's xattrs written before they were counted
 		// take off bytes that were never put on when removed (xattr.go)
-		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: max(0, leInt(must(b))), Max: leInt(must(q))}}, nil
+		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: max(0, leInt(must(b))), Max: max(0, quotaOf(must(q)))}}, nil
 	}
 	return nil, fail(wire2.EINVAL, "op %s", r.Op)
 }
@@ -754,7 +754,7 @@ func (c *txc) create() (*wire2.Resp, error) {
 	if r.Mtime != 0 {
 		mt = r.Mtime
 	}
-	in := &wire2.Inode{Ino: r.NewIno, Mode: r.Mode & 0o7777, Uid: r.Uid, Gid: r.Gid, Mtime: mt, Ctime: c.now, Nlink: 1}
+	in := &wire2.Inode{Ino: r.NewIno, Mode: r.Mode & 0o7777, Uid: r.Uid, Gid: r.Gid, Mtime: mt, Ctime: writeTime(c.now, r.Mtime), Nlink: 1}
 	ev := &wire2.Event{Parent: r.Parent, Name: r.Name, Ino: in.Ino, Inode: in}
 	switch r.Op {
 	case wire2.OCreate:
@@ -961,6 +961,16 @@ func (c *txc) rename() (*wire2.Resp, error) {
 		return nil, err
 	}
 	dIno, dTyp, dOk := c.dent(dF)
+	if r.IfDest != "" {
+		if !dOk {
+			return nil, fail(wire2.ESTALE, "%d/%s does not exist", r.Parent2, r.Name2)
+		}
+		if r.IfDest != "*" {
+			if in := c.inode(dIno); in == nil || fmt.Sprintf("%d.%d", in.Ino, in.Ver) != r.IfDest {
+				return nil, fail(wire2.ESTALE, "%d/%s is not at %s", r.Parent2, r.Name2, r.IfDest)
+			}
+		}
+	}
 	if r.Parent == r.Parent2 && r.Name == r.Name2 {
 		return nil, noop(&wire2.Resp{})
 	}
@@ -1250,7 +1260,13 @@ func (c *txc) publish() (*wire2.Resp, error) {
 	} else {
 		in.Mtime = c.now
 	}
-	in.Ctime = c.now
+	// The write's time, as the writer showed it while the file was open:
+	// the publish itself changes no attribute (never back in time).
+	if ct := writeTime(c.now, r.Mtime); ct > in.Ctime {
+		in.Ctime = ct
+	} else if r.Mtime == 0 {
+		in.Ctime = c.now
+	}
 	if len(r.Chunks) == 0 && r.BaseRoot == "" {
 		in.Inline, in.NChunks, in.C1, in.LR = append([]byte(nil), r.Data...), 0, "", ""
 		if sha := c.smallChunk(r.Data); sha != "" {
@@ -1277,7 +1293,7 @@ func (c *txc) withBytes(in *wire2.Inode) *wire2.Inode {
 	cp := *in
 	if c1Only(in) && in.Size <= wire2.InlineMax {
 		if raw, err := hex.DecodeString(in.C1); err == nil && len(raw) == 32 {
-			if b := must(c.tx.SnapGet(c.v.srv.blobKey(raw))); b != nil {
+			if b := c.blobSnap(raw); b != nil {
 				if data, err := dedupe.Verify(in.C1, b); err == nil && int64(len(data)) == in.Size {
 					cp.Inline = data
 				}
@@ -1368,4 +1384,19 @@ func Wipe(kv KV, prefix, vol string) error {
 		return nil, nil
 	})
 	return err
+}
+
+// writeTimeSkew bounds how far a client's time may be from metad's to be
+// taken as a change time.
+const writeTimeSkew = int64(10 * time.Second)
+
+// writeTime is the change time of a create or publish that carries the
+// client's time t (its Mtime: when it wrote): t, the time the client
+// showed for the file while it wrote, unless it is unset or far from now
+// (a set mtime, a skewed clock, a batch held for long), then now.
+func writeTime(now, t int64) int64 {
+	if t == 0 || t-now > writeTimeSkew || now-t > writeTimeSkew {
+		return now
+	}
+	return t
 }

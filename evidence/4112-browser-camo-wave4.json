@@ -1,0 +1,154 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-camo-wave4",
+ "pr": 4112,
+ "commit": "1a89612ccfbca7eab9d7359569f192989fc1acad",
+ "claim": "Behind browsers.camo_wave4 / camoWave4 (off = wave 3 or main): Dev Linux passes 19 and 20 of 23 detectors (wave 3: 17, 16) at about 0 ms per action",
+ "metrics": [
+  {
+   "name": "Detectors passed of 23, Linux headless, wave 3 vs wave 4",
+   "unit": "detectors",
+   "before": 17,
+   "after": 19,
+   "n": 1,
+   "where": "dev",
+   "source": "node verify/stealth/matrix.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --phases asbuilt,w3,w4 (run 202612051323-blaz; one browser per cell L-HL, W-HL, L-HF, W-HF, managed US exit; phase w4 = this checkout's guest files with PT_BROWSER_CAMO=4 and a restart); raw: ~/.cache/camo-wave4/runs/final1/matrix.json; browsers deleted, sweep 0 left"
+  },
+  {
+   "name": "Detectors passed of 23, Linux headful, wave 3 vs wave 4",
+   "unit": "detectors",
+   "before": 16,
+   "after": 20,
+   "n": 1,
+   "where": "dev",
+   "source": "node verify/stealth/matrix.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --phases asbuilt,w3,w4 (run 202612051323-blaz; one browser per cell L-HL, W-HL, L-HF, W-HF, managed US exit; phase w4 = this checkout's guest files with PT_BROWSER_CAMO=4 and a restart); raw: ~/.cache/camo-wave4/runs/final1/matrix.json; browsers deleted, sweep 0 left"
+  },
+  {
+   "name": "fingerprint-scan.com bot score, Linux headless, wave 3 vs wave 4 (lower is better)",
+   "unit": "score/100",
+   "before": 89,
+   "after": 74,
+   "n": 1,
+   "where": "dev",
+   "source": "node verify/stealth/matrix.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --phases asbuilt,w3,w4 (run 202612051323-blaz; one browser per cell L-HL, W-HL, L-HF, W-HF, managed US exit; phase w4 = this checkout's guest files with PT_BROWSER_CAMO=4 and a restart); raw: ~/.cache/camo-wave4/runs/final1/matrix.json; browsers deleted, sweep 0 left"
+  },
+  {
+   "name": "rebrowser bot detector failures, Linux headless and headful, as built vs wave 4",
+   "unit": "browsers failing",
+   "before": 2,
+   "after": 0,
+   "n": 2,
+   "where": "dev",
+   "source": "node verify/stealth/matrix.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --phases asbuilt,w3,w4 (run 202612051323-blaz; one browser per cell L-HL, W-HL, L-HF, W-HF, managed US exit; phase w4 = this checkout's guest files with PT_BROWSER_CAMO=4 and a restart); raw: ~/.cache/camo-wave4/runs/final1/matrix.json; browsers deleted, sweep 0 left"
+  },
+  {
+   "name": "CDP round trip median, headless, wave 4 off vs on",
+   "unit": "ms",
+   "before": 21,
+   "after": 21,
+   "n": 40,
+   "where": "dev",
+   "source": "node verify/stealth/overhead.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --n 20 --wave 4 (run 202612051403-62ij; headless and headful, managed US exit; same browser as built then wave 4 applied); raw: ~/.cache/camo-wave4/runs/overhead2/overhead.json"
+  },
+  {
+   "name": "CDP round trip median, headful, wave 4 off vs on",
+   "unit": "ms",
+   "before": 20,
+   "after": 16,
+   "n": 40,
+   "where": "dev",
+   "source": "node verify/stealth/overhead.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --n 20 --wave 4 (run 202612051403-62ij; headless and headful, managed US exit; same browser as built then wave 4 applied); raw: ~/.cache/camo-wave4/runs/overhead2/overhead.json"
+  },
+  {
+   "name": "Page load of en.wikipedia.org median, headless, wave 4 off vs on",
+   "unit": "ms",
+   "before": 1766,
+   "after": 1795,
+   "n": 20,
+   "where": "dev",
+   "source": "node verify/stealth/overhead.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --n 20 --wave 4 (run 202612051403-62ij; headless and headful, managed US exit; same browser as built then wave 4 applied); raw: ~/.cache/camo-wave4/runs/overhead2/overhead.json"
+  },
+  {
+   "name": "Page load of news.ycombinator.com median, headless, wave 4 off vs on",
+   "unit": "ms",
+   "before": 1391,
+   "after": 1337,
+   "n": 20,
+   "where": "dev",
+   "source": "node verify/stealth/overhead.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --n 20 --wave 4 (run 202612051403-62ij; headless and headful, managed US exit; same browser as built then wave 4 applied); raw: ~/.cache/camo-wave4/runs/overhead2/overhead.json"
+  },
+  {
+   "name": "Page load of en.wikipedia.org median, headful, wave 4 off vs on",
+   "unit": "ms",
+   "before": 1857,
+   "after": 1940,
+   "n": 20,
+   "where": "dev",
+   "source": "node verify/stealth/overhead.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --n 20 --wave 4 (run 202612051403-62ij; headless and headful, managed US exit; same browser as built then wave 4 applied); raw: ~/.cache/camo-wave4/runs/overhead2/overhead.json"
+  },
+  {
+   "name": "Page load of news.ycombinator.com median, headful, wave 4 off vs on",
+   "unit": "ms",
+   "before": 1620,
+   "after": 1551,
+   "n": 20,
+   "where": "dev",
+   "source": "node verify/stealth/overhead.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key --n 20 --wave 4 (run 202612051403-62ij; headless and headful, managed US exit; same browser as built then wave 4 applied); raw: ~/.cache/camo-wave4/runs/overhead2/overhead.json"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts::wave 4: Playwright's UtilityScript gets a name of the proxy's and Puppeteer's pptr: script URLs go, only in code sent to run",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With camoWave4() forced to false in guest/cdp-proxy.cjs the test failed (17 pass, 1 fail): the client's UtilityScript and pptr: names reach the page"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/stealth-lies.test.ts::wave 4: the wave-3 script plus gzipOs (Windows 10, macOS 19, none on Linux); wave 3 unchanged",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/stealth-lies.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without the gzipOs field scriptFor3 gives a Windows fingerprint wave 3's script, so the test's Windows and macOS expectations fail"
+  },
+  {
+   "id": "verify/giga/checks_browsers_camouflage.py::browsers.camouflage_wave4",
+   "kind": "giga",
+   "command": "scratch harness: the check's own probe4() and problems4() against a Dev Windows-fingerprint headless browser (managed US exit) as built, then with this commit's guest applied (matrix.ts applyWave, PT_BROWSER_CAMO=4); Dev runs gh/main, where the registered check skips by design. On the lane it runs at this head",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "The same flow on the Dev browser as built: FAIL, gzip OS byte 3 under Win32, and the stacks name 'at UtilityScript.run' and 'pptr:evaluate'. With wave 4: gzipOs 10, the stacks read 'at Ud6b914c7f5.run' and an anonymous frame, problems None. (An earlier head missed a Python client's spaced JSON; found by this flow and fixed.)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "1a89612ccfbca7eab9d7359569f192989fc1acad",
+   "result": "pass",
+   "detail": "23 detectors on 4 Dev browsers (Linux and Windows, headless and headful) as built, wave 3 and wave 4; and per-action cost n=20 per row on 2 modes: every median delta within the run-to-run spread (CDP round trip 0 and -4 ms, page loads +28/-55 and +83/-69 ms)",
+   "source": "verify/stealth/matrix.ts run 202612051323-blaz (23 detectors, 4 browsers) and verify/stealth/overhead.ts run 202612051403-62ij (n=20 per row), Dev, managed US exit; raw in ~/.cache/camo-wave4/runs/final1 and overhead2"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate on this head",
+   "why": "not run by this change's author"
+  },
+  {
+   "what": "Windows coherence end to end",
+   "why": "fonts (2 of 14 Windows fonts) and the Linux CSS system-color palette (ActiveText red) stay the guest's: fingerprint-scan.com Windows stays 100/100 and the coherence probe FAILs on both Windows cells with wave 4"
+  },
+  {
+   "what": "create to first page with the flag on",
+   "why": "Dev runs main, which cannot create a browser with the grant; the create path differs by one env var and a switch list, flag off measured as built (n=18 headless, n=20 headful)"
+  }
+ ],
+ "rollback": "Turn the flag or the org's camoWave4 grant off (new browsers only), or revert the PR; browsers keep what they were created with.",
+ "links": [
+  "verify/stealth/overhead.ts",
+  "verify/stealth/matrix.ts",
+  "https://github.com/kortix-ai/platinum/pull/4112"
+ ]
+}

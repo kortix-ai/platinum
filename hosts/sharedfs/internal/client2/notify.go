@@ -133,6 +133,12 @@ func (c *Client) afterEvent(e *wire2.Event, own bool) {
 		c.xc.drop(ino) // xattr changes log EvAttr
 	}
 	switch e.Kind {
+	case wire2.EvCreate, wire2.EvMkdir, wire2.EvSymlink:
+		if e.By != wire2.LandBy && e.Ino != 0 {
+			c.xc.put(nil, e.Ino) // a new inode: none yet (a later set logs EvAttr after this)
+		}
+	}
+	switch e.Kind {
 	case wire2.EvCreate, wire2.EvMkdir, wire2.EvSymlink, wire2.EvLink, wire2.EvUnlink, wire2.EvRmdir:
 		c.dirChangedAt(e.Parent, e.WallNs)
 		if e.Kind != wire2.EvUnlink && e.Kind != wire2.EvRmdir {

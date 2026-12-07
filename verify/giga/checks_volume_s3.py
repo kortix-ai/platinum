@@ -149,3 +149,56 @@ def s3_roundtrip(ctx):
             vols.cleanup()
     if bad:
         raise Fail("; ".join(bad))
+
+
+@check("volume.s3.block_rehash_past_one_put", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def s3_block_rehash_past_one_put(ctx):
+    """Past one single PUT (64 MiB) on a block volume, a write whose block hashes the server must
+    compute itself: a CompleteMultipartUpload of unaligned parts, then a CopyObject of that object
+    into another volume. Both read back exactly. Before: the second read of the hashed source
+    reopened itself without end, the call never answered and the control plane's event loop stalled."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    bad = []
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            a, _ = vols.make("s3rh")
+            b, _ = vols.make("s3rh2")
+            # Every part but the last is not a whole number of 1 MiB blocks: the parts' own
+            # hashes are not the file's, so the server hashes the file, then reads it again.
+            parts = [os.urandom(33 * MIB + 1), os.urandom(33 * MIB), os.urandom(MIB)]
+            code, body, _ = s3("POST", f"/{a}/big.bin?uploads")
+            m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
+            if code != 200 or not m:
+                raise Fail(f"CreateMultipartUpload -> {code} {body[:160]!r}")
+            uid = m.group(1).decode()
+            etags = []
+            for n, p in enumerate(parts, 1):
+                code, body, h = s3("PUT", f"/{a}/big.bin?partNumber={n}&uploadId={uid}", p)
+                if code != 200 or not h.get("etag"):
+                    raise Fail(f"UploadPart {n} -> {code} {_code(body)}")
+                etags.append(h["etag"])
+            done = "".join(f"<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>" for n, e in enumerate(etags, 1))
+            code, body, _ = s3("POST", f"/{a}/big.bin?uploadId={uid}", f"<CompleteMultipartUpload>{done}</CompleteMultipartUpload>".encode())
+            data = b"".join(parts)
+            del parts
+            if code != 200 or _code(body):
+                raise Fail(f"an unaligned {len(data) // MIB} MiB CompleteMultipartUpload -> {code} {body[:200]!r}")
+            if s3("GET", f"/{a}/big.bin")[1] != data:
+                bad.append("the unaligned multipart object does not read back as its parts")
+            code, body, _ = s3("PUT", f"/{b}/copy.bin", headers={"x-amz-copy-source": f"/{a}/big.bin"})
+            if code != 200 or _code(body):
+                bad.append(f"a {len(data) // MIB} MiB CopyObject into another volume -> {code} {_code(body)}")
+            elif s3("GET", f"/{b}/copy.bin")[1] != data:
+                bad.append("the copy in the other volume does not read back as its source")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))

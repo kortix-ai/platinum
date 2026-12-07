@@ -131,6 +131,9 @@ func (c *Client) leaseLost(l *lease, why string, fromFlusher bool) {
 			ents = append(ents, lostEntry{l.seqs[i], op})
 		}
 	}
+	if l.active {
+		l.subRecalled()
+	}
 	l.lost, l.active = true, false
 	l.inflight, l.inflightSeq = nil, nil
 	l.ops, l.seqs, l.bytes = nil, nil, 0
@@ -144,12 +147,13 @@ func (c *Client) leaseLost(l *lease, why string, fromFlusher bool) {
 	touched := l.touched
 	l.touched = nil
 	ups := l.waitUp
-	l.waitUp = map[int]chan error{}
+	l.waitUp, l.waitNeeds = map[int]chan error{}, map[int][]string{}
 	j := l.j
 	l.j = nil
 	l.cond.Broadcast()
 	l.mu.Unlock()
-	_ = ups // the uploads finish on their own (unreferenced chunks)
+	_ = ups                    // the uploads finish on their own (unreferenced chunks)
+	c.endDeleg(l, true, false) // the locks served under it are lost (dlocks.go)
 
 	for _, e := range ents {
 		switch e.op.Op {

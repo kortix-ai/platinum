@@ -1,0 +1,197 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-full-profiles",
+  "pr": 3923,
+  "commit": "b5a9a157e651092f4c96b72da37ec8ee949157c4",
+  "claim": "A full browser profile carries 4 of 4 login stores into a fresh Chromium (cookie, localStorage, IndexedDB, saved password); a storage-state profile carries 2 of 4.",
+  "metrics": [
+    {
+      "name": "login stores read back in a fresh Chromium after a profile round trip (cookie, localStorage, IndexedDB, saved password)",
+      "unit": "stores of 4",
+      "before": 2,
+      "after": 4,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && bun test src/browsers/guest/fullProfile.e2e.test.ts: real Chromium 159.0.8154.6 under a supervisor-like loop with the guest's CHROMIUM_FLAGS and scripts. Stores: a persistent httpOnly cookie (/me signs in), localStorage, an IndexedDB record, a saved password (a Login Data row opening with the v10 key). Before: storage-state capture and load (profileGuest.ts) keep cookie and localStorage. After: archive-capture, ArchiveInspector, seal, archive-load into a fresh browser keep all 4. 6 runs, same result."
+    },
+    {
+      "name": "crafted archives the checker accepted (the reviewer's tar, pax, dot-path and zstd cases)",
+      "unit": "archives of 13",
+      "before": 13,
+      "after": 0,
+      "n": 13,
+      "where": "local",
+      "source": "bun insp.ts over review-b/out: dirsize, symsize, paxthenL, global, sparse, bomb27, bomb3, trail3, trail27, v3-malformed, v4-hexsize, v6-dotend, infile3. Accepted at the reviewed heads (the first 7 at 0990aa470, v3/v4/v6 and infile3 at b38825633, the 2 trail files refused there already but by the window or padding rule); all 13 refused at this commit. v8 (an xattr pax record, ignored by tar without --xattrs) is accepted."
+    },
+    {
+      "name": "memory held by 4 open uploads of a 27 KB zstd --long=27 archive (tar plus 900 MB of zeros)",
+      "unit": "MiB",
+      "before": 536,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "bun rss.ts bomb27.tar.zst 4: RSS growth with 4 ArchiveInspectors fed all but the last 16 bytes and held 8 s. Before: 536 MiB and 2363 ms CPU each (cpu.ts). After: the first write is refused (window over 8 MiB) after 4 ms of CPU, so nothing is held."
+    },
+    {
+      "name": "CPU to refuse a 28 KB archive holding 900 MB of zeros in one regular file",
+      "unit": "ms",
+      "before": 1799,
+      "after": 159,
+      "n": 1,
+      "where": "local",
+      "source": "bun cpu.ts review-b/out/infile3.tar.zst: inspectArchive at b38825633 decoded all 900 MB (1799 ms user CPU, wall 2731 ms); at this commit the ratio cap (200x past 64 MiB) refuses it after 159 ms. infile19 (zstd -19): 1716 ms to 149 ms."
+    },
+    {
+      "name": "IndexedDB record read back in a fresh sandbox of the pinned browser image after a round trip",
+      "unit": "records",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "api-dev.platinum.dev, Chromium 155.0.8059.84: org template fullprof-probe built from BROWSER_TEMPLATE_BUILD's image and supervisor (no capture), three sandboxes. The committed guest scripts at 1d53b823a run through POST /v1/sandboxes/:id/exec: a page served by CDP Fetch stores a cookie, localStorage and an IndexedDB record in A. Before: profileGuest.ts storage-state capture of A loaded into fresh C read cookie and localStorage, IndexedDB null. After: archive-capture of A, the file read through GET /files and written to fresh B, archive-load in B read all three."
+    },
+    {
+      "name": "giga browsers.full_profile_archive passing against a local API",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.full_profile_archive, the API from bun src/server.ts on a throwaway Postgres 18 with every migration and a moto S3 endpoint as PT_S3_*. Before: API at c0282ed1e (#3912 head) with only the check, run 20261202T204253-7f6c95 FAIL (create a full profile -> 400 Unrecognized key \"format\"). After: API at 1d53b823a, runs 20261202T204050-7b6e51 and 20261203T004033-91d6f7 PASS; the bucket held 0 objects after the deletes."
+    },
+    {
+      "name": "in-guest capture (graceful close, tar, zstd, Chromium restarted) of a signed-in profile, median",
+      "unit": "ms",
+      "after": 271,
+      "n": 6,
+      "where": "local",
+      "source": "the capture_ms field of the [full-profile-e2e] line over 6 runs of src/browsers/guest/fullProfile.e2e.test.ts: 266, 270, 270, 272, 273, 282; archive 292-295 KB from a 1,587,200-byte tar"
+    },
+    {
+      "name": "in-guest load (unpack, stop, swap, Chromium restarted) of that profile, median",
+      "unit": "ms",
+      "after": 300,
+      "n": 6,
+      "where": "local",
+      "source": "the load_ms field of the [full-profile-e2e] line over 6 runs: 281, 284, 298, 302, 322, 334"
+    },
+    {
+      "name": "capture and load exec round trips through the API on the real browser image",
+      "unit": "ms",
+      "after": 1004,
+      "n": 1,
+      "where": "dev",
+      "source": "the Dev run above: archive-capture exec round trip 1004 ms (260,624-byte archive of a 1,505,280-byte tar), archive-load exec round trip 664 ms, timed by the client around POST /v1/sandboxes/:id/exec"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.fullprofiles.int.test.ts (11 tests: versions, sealed, capture and load, downgrade, upload checks, formats, no storage, concurrency, capture release, per-org cap, load budget)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_fullprof bun test src/api/browsers.fullprofiles.int.test.ts: 11 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the #3912 profiles.ts and routes: 0 pass, 8 fail (format create 400; /archive and /versions 404). Before the first review fix: 7 pass, 3 fail (no release exec, no 429, no maxEntries). Before the load budget: 10 pass, 1 fail; the create on a 0.9 s guest write under a 1 s budget answered 201, expected 502 browser_profile_load_failed."
+    },
+    {
+      "id": "verify/giga/checks_browsers_full_profile.py::browsers.full_profile_archive",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.full_profile_archive against bun src/server.ts at 1d53b823a with a moto S3 endpoint: PASS, runs 20261202T204050-7b6e51, 20261203T004033-91d6f7, 20261203T014141-49eedf (after the first review fix) and 20261203T015931-53a71c (after the second)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same run against an API at c0282ed1e with only the check copied in (run 20261202T204253-7f6c95): FAIL, create a full profile -> 400 body: Unrecognized key \"format\"."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/fullProfile.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && bun test src/browsers/guest/fullProfile.e2e.test.ts: 1 pass, 9 runs (3 after the review fix)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With verifyTree(fresh) commented out of the guest load, an archive holding a symbolic link Default/evil staged past the checker loaded: expect(refusedLink.ok).toBe(false) received true."
+    },
+    {
+      "id": "apps/api/src/browsers/profileArchive.test.ts (traversal, links, devices, caps, pruning, downgrade, seal and AAD, giga archives, tar differentials, bombs, strict pax, dot parts, ratio)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/profileArchive.test.ts: 29 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before the first review fix: 16 pass, 9 fail (the five GNU tar differentials, trailing-slash file, second long name, window over 8 MiB, padding, Singleton link accepted). Before the second: 26 pass, 3 fail (a pax record without =, size=0x0400, a length mismatch and a repeated key, Default/d/., and the 200x ratio accepted)."
+    },
+    {
+      "id": "apps/api/src/browsers/profileArchiveGuest.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/profileArchiveGuest.test.ts: 3 pass (stand-in processes: release continues a stopped supervisor and ends a capture; a stale watchdog is a no-op; release ends a watchdog)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the b38825633 watchdog (sleep; kill -CONT, no hold file) and release (no watchdog kill): 1 pass, 2 fail. The stale watchdog continued the supervisor (expected T, received S), and the release left the watchdog sleeping."
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts, browsers.tenancy.int.test.ts, browsers/image.test.ts, browsers/metadataFanout.test.ts, openapi tests",
+      "kind": "integration",
+      "command": "cd apps/api && bun test each file on the same Postgres: browsers.int 24 pass, tenancy 7 pass, image 18 pass, metadataFanout 1 pass, src/openapi 13 pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts, packages/sdk-py/tests/test_unit.py, packages/cli/test/browser-full-profile.test.ts with browser-tenancy and browser-profile",
+      "kind": "unit",
+      "command": "sdk-ts: bun test test/unit.test.ts 107 pass; sdk-py: python -m pytest -q tests/test_unit.py 156 pass; cli: bun test of the 3 browser files 13 pass; verify/sdk-parity.sh 137 of 137",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "1d53b823a1b481349d43b63fc0571dd4efe852da",
+      "result": "pass",
+      "detail": "The committed in-guest scripts on the real browser image: a fresh sandbox loaded with the full archive read back cookie, localStorage and IndexedDB; the storage-state load read IndexedDB null; a load claiming Chromium 999.0.0.0 was refused with profile_chromium_newer. After the load the profile dir was kernel:kernel 700 and Cookies 600, the staging dir was empty, and no old profile dir was left. Not run through /v1/browsers: Development serves main.",
+      "source": "a probe script against api-dev.platinum.dev with the Dev key read from its file: template fullprof-probe (the pinned image and BROWSER_SUPERVISOR), POST /v1/sandboxes, POST /v1/sandboxes/:id/exec with archiveCaptureCmd/archiveLoadCmd/captureCmd/loadCmd argv from this commit, GET and PUT /files; every sandbox deleted after"
+    },
+    {
+      "kind": "giga",
+      "commit": "2f4a11bc7e4b005dc448b4815d3214b95bef2096",
+      "result": "pass",
+      "detail": "browsers.full_profile_archive PASS on a local API (run 20261203T015931-53a71c, after both review fixes). Versions 1 and 2 kept and downloaded byte for byte, rollback, traversal and gzip refused with no version added, state refused on a full profile, and a sealed full profile refused its archive to the run's key and the operator credential. Objects went through Bun's S3 client to a moto endpoint and were gone after delete.",
+      "source": "verify/giga/giga.py run --target local --check browsers.full_profile_archive, API from bun src/server.ts on Postgres 18 with every migration and PT_S3_* pointed at moto_server"
+    },
+    {
+      "kind": "ci",
+      "commit": "b5a9a157e651092f4c96b72da37ec8ee949157c4",
+      "result": "pass",
+      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api; profileArchive 29, profileArchiveGuest 3, browsers.fullprofiles.int 11, browsers.int 24, tenancy 7, image 18, the Chromium e2e 1 pass. Pairwise merge-tree with every open browser branch and gh/main 67773114f: hand-written files clean.",
+      "source": "bun x tsc --noEmit -p .; bun test of each file; git merge-tree --write-tree --name-only HEAD against each open browser branch and gh/main"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga browsers.full_profile (heavy) on the lane",
+      "why": "It saves a running browser and starts a second one from the profile, which needs a browser host and template; none runs locally and Development serves main. The bench lane runs it on this head once ready-for-test is on; no pass is claimed here."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs when the lane takes the PR. The change adds no work to a create without a full profile and none to the sandbox path."
+    },
+    {
+      "what": "live-dev eval through /v1/browsers",
+      "why": "The PR is not merged, so Development serves main; the Dev run above drove the guest scripts through the sandbox API instead."
+    },
+    {
+      "what": "capture and load time of a large profile and a load from the other region",
+      "why": "Measured on profiles of 0.26-0.29 MB only. A 100 MB archive and a cross-region read of the home bucket were not timed."
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert. Migration 0225 is expand-only and stays: an older build never reads the new columns. Full-profile objects stay in the home bucket under browser-profiles/, sealed, keys in their rows; delete those profiles first if the objects should go.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3923",
+    "apps/api/src/browsers/profileArchive.ts",
+    "apps/api/src/browsers/profileArchiveGuest.ts",
+    "apps/api/src/browsers/profileArchiveStore.ts",
+    "apps/api/src/browsers/profiles.ts",
+    "apps/api/drizzle/migrations/0225_browser_full_profiles.sql",
+    "apps/api/src/api/browsers.fullprofiles.int.test.ts",
+    "apps/api/src/browsers/guest/fullProfile.e2e.test.ts",
+    "verify/giga/checks_browsers_full_profile.py",
+    "docs/browsers-profiles.md"
+  ]
+}

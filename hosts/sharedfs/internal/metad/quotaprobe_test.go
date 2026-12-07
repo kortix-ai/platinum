@@ -61,7 +61,7 @@ func TestQuotaProbeWithoutQuotaCommitsNothing(t *testing.T) {
 	if q := a.ok(wire2.Req{Op: wire2.OQuota, QWant: mib}).Quota; q.Max != 8*mib || q.Grant < mib {
 		t.Fatalf("after the quota was set: %+v", q)
 	}
-	SetQuota(ckv, cfg.Prefix, "pv", 0)
+	SetQuota(ckv, cfg.Prefix, "pv", -1)
 	if q := ask(); q.Max != 0 {
 		t.Fatalf("after clearing: %+v", q)
 	}

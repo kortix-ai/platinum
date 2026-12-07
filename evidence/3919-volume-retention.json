@@ -1,0 +1,170 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-retention",
+  "pr": 3919,
+  "commit": "c5b77123a8c6dedd65a4e487864d11f9da433a95",
+  "claim": "A block volume with retention never_expire keeps a commit 10 days old through a retention run (55 -> 56 of 56 kept), and a named merge commit is no longer thinned (0 -> 1 of 1).",
+  "metrics": [
+    {
+      "name": "commits of a 56-commit history a retention run keeps on a never_expire volume",
+      "unit": "commits",
+      "before": 55,
+      "after": 56,
+      "n": 56,
+      "where": "local",
+      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = 1e2df7e78743: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
+    },
+    {
+      "name": "a named merge commit older than 1 h, outside the newest 50, kept by a retention run",
+      "unit": "commits",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = 1e2df7e78743: kept (52 of 53), the unnamed one still expires"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/volumeRetention.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/volumeRetention.int.test.ts (Postgres 16, bun run db:migrate): 20 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on afe757b6d4 (the previous head): 19 pass, 1 fail: a never_expire volume that stored 401 GiB with a 8 GiB max_stored_bytes was told to remove max_stored_bytes with PATCH, although the budget without it is 400 GiB. The edge case kills mutations S5-edge and S5-helps"
+    },
+    {
+      "id": "apps/api/src/api/volumes.retention.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumes.retention.int.test.ts (Postgres 16): 6 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on a0f5acf9b1 (the previous head): 4 pass, 2 fail: after the operator lowered the setting to 100 GiB, a stored 300 GiB max_stored_bytes stayed the budget; a 200 GiB volume at its 400 GiB max_stored_bytes was told a PATCH cannot raise its budget. The shared rename kills mutation R3"
+    },
+    {
+      "id": "apps/api/src/vol/driveToShared.retention.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/driveToShared.retention.int.test.ts (Postgres 16): 5 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on afe757b6d4 (the previous head): 4 pass, 1 fail: {volumes:[a,b], max:1} with a blocked and smaller listed only a, so b was never tried"
+    },
+    {
+      "id": "apps/api/src/vol/driveToShared.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/driveToShared.test.ts: 13 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the test file of 66a8dbd9f533 on 1b33eb1e49: 12 pass, 1 fail (driveBlocker answered null for a drive with never_expire and with a window)"
+    },
+    {
+      "id": "apps/api/src/vol/driveHistory.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 34 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on 2eea567215 (the previous head): 33 pass, 1 fail: a put refused for good as the lease was lost reported the put's error, not the lease. The other new tests kill mutations Y1b, Y1c, Y6, Y7 and the dropped declared size; e76e9f12d6 failed 8"
+    },
+    {
+      "id": "apps/api/src/vol/purgeRevive.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/purgeRevive.int.test.ts (Postgres 16, in-process S3): 9 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on e76e9f12d6 (the previous head): 8 pass, 1 fail: with a store that answers 404 for a missing key, the purge took back its claim on a commit with no boot trace and the reaper kept a purged row for good"
+    },
+    {
+      "id": "apps/api/src/vol/retention.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/retention.test.ts: 26 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on a0f5acf9b1 (the previous head): 24 pass, 2 fail: after the operator lowered limits.vol_never_expire_stored_bytes to 100 GiB, a stored 300 GiB max_stored_bytes stayed the budget. The third case gives the same number on both heads and kills N2"
+    },
+    {
+      "id": "apps/api/src/vol/gc.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/gc.test.ts: 30 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "gc.ts, service.ts, limits.ts, sharedfs.ts and api/volumes.ts from 25fe7548ebe0: 28 pass, 2 fail (a never_expire setting was thinned and expired; a named merge commit older than 1 h was thinned)"
+    },
+    {
+      "id": "apps/api/src/vol/sharedfs.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/sharedfs.test.ts: 12 pass, 0 fail (an untyped create that names a retention is block)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-py/tests/test_volumes.py::test_retention",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_volumes.py (Python 3.12): 35 passed",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the test file of 66a8dbd9f533 against the client of 1b33eb1e49: 1 failed, 34 passed (create() got an unexpected keyword argument retention)"
+    },
+    {
+      "id": "packages/sdk-ts/test/volumes.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/volumes.test.ts: 34 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on afe757b6d4 (the previous head): 33 pass, 1 fail: QuotaExceededError.maxWithoutMaxStoredBytes was undefined for a body with max_without_max_stored_bytes 400 GiB"
+    },
+    {
+      "id": "verify/giga/checks_volume_retention.py::volume.retention.setting",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic on the isolated load lane. Not run when this entry was committed: no environment was called from the developer machine. python3 -c 'import giga; giga.load_checks()' in verify/giga registers it (472 checks)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "1e2df7e7874320e7255a3d2ceae7adb7dcfb150e",
+      "result": "pass",
+      "detail": "one runRetention(now) pass over 3 synthetic volumes on local Postgres 16, base 25fe7548ebe0 against 1e2df7e78743: never_expire kept 56 of 56 (base 55 of 56), the default volume 55 of 56 on both, the named merge kept (base expired it)",
+      "source": "scratch probe, not in the repo, run with ROOT set to the apps/api folder of each tree; DATABASE_URL on a local postgres:16 container; the probe deletes its rows after the run. The committed tests volumeRetention.int.test.ts and gc.test.ts assert the same outcomes"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test verify/giga/checks_volume_retention.py::volume.retention.setting",
+      "why": "not run: it runs against a live API on the load lane (Benchmaxxer / dynamic), and no run exists for this pull request. It is not listed under tests[] because it has no result"
+    },
+    {
+      "what": "a Tests run with the lanes on this PR",
+      "why": "the PR is a draft without ready-for-test, as the stack requires: tests.yml skips every lane on a draft and its gate reads red. Runs 46947440721 (c42370679641) and 46949263499 (1b33eb1e4903): lanes skipped, gate failure"
+    },
+    {
+      "what": "live-dev eval on Platinum Development",
+      "why": "not run: no deployed environment was called for this evidence. After the merge deploys migration 0241 and the named-commit index: POST a volume with retention never_expire, PUT it with a window (409), PATCH to a window, GET it"
+    },
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from a developer machine; the release's own giga run on the load lane runs the new check at promotion"
+    },
+    {
+      "what": "stored bytes per config version after the daily sweep",
+      "why": "the 400 GiB default assumes 3 to 7 MiB per version (58,514 to 136,533 versions). The sweep dedups blocks across commits, so the real cost per version is lower; no volume was measured"
+    },
+    {
+      "what": "the hourly retention loop on a running API",
+      "why": "the tests call runRetention(now) directly; startVolumeLoops calls the same function every hour. No API process ran the loop for this evidence"
+    }
+  ],
+  "rollback": "git revert of this PR. Migration 0241 only adds two nullable columns (volumes.retention, volume_retention_marks.retention) and the index is partial; the reverted code reads none of them. A never_expire volume then gets the default policy: its next run expires history outside 7 days and 50 commits.",
+  "links": [
+    "apps/api/drizzle/migrations/0241_volume_retention.sql",
+    "apps/api/migrations/2026-12-02-volume-commits-named-idx.sql",
+    "apps/api/src/api/volumes.retention.int.test.ts",
+    "apps/api/src/vol/driveToShared.retention.int.test.ts",
+    "apps/api/src/vol/volumeRetention.int.test.ts",
+    "docs/volumes.md",
+    "verify/giga/checks_volume_retention.py",
+    "apps/api/src/vol/purgeRevive.int.test.ts",
+    "apps/api/src/vol/driveHistory.int.test.ts"
+  ]
+}

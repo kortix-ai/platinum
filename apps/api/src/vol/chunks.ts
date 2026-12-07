@@ -12,11 +12,7 @@
 //
 // The writer reports each pack it stored (chunksStored), and the first report
 // of a chunk wins. A claim writes nothing: a chunk the catalog does not store
-// is answered mine, and its row is inserted, stored, by the report. Rows
-// claimed pending by an earlier control plane (one claim inserted a pending
-// row, the report updated it to stored: two tuples and a dead one per chunk)
-// are still answered pending until their claim goes stale, resolved by the
-// report, and reaped after PENDING_REAP_MS.
+// is answered mine, and its row is inserted, stored, by the report.
 //
 // Concurrent sessions committing the same new files store them once when
 // their claims reach the same process: it remembers which upload a hook was
@@ -38,19 +34,10 @@
 // A duplicate with no hook or anchor near it is stored again: dedup, never
 // data.
 //
-// Two tables hold the catalog. volume_chunk_refs is the one written: a report
-// inserts its sample there (binary shas and only the ref: no state, owner or
-// updated_at) ON CONFLICT DO NOTHING, and a row is never updated, only deleted
-// with its pack. volume_chunks is the table before it: a text row per chunk
-// until the sample (2026-11-22), 159 M rows and 89 GB on prod (2026-11-25),
-// whose sweep deletes (every chunk row of each swept pack) and their vacuums
-// over a 32 GB random-key PK were most of the catalog's WAL. Nothing inserts
-// into it any more. Until it is retired (docs/internal/chunk-catalog-refs.md)
-// a claim looks it up beside the new table, through a filter of its own, a
-// gone or swept pack drops its rows from both, and vol/chunkCatalogCopy.ts
-// copies its sample into the new table. Once it is renamed away, calls find
-// it gone (to_regclass, or a statement failing 42P01) and use the new table
-// alone.
+// The catalog is one table, volume_chunk_refs: a report inserts its sample
+// there (binary shas and only the ref: no state, owner or updated_at) ON
+// CONFLICT DO NOTHING, and a row is never updated, only deleted with its pack
+// (docs/internal/chunk-catalog-refs.md).
 //
 // The catalog is only a hint. A recipe names its own packs and GC follows
 // recipes, never this table, so a stale row can cost a writer an extra
@@ -82,12 +69,11 @@
 // that no claim of this process answered mine is already in the table (or a
 // writer that was never told so stored it again), so its report is not written.
 
-import { and, eq, inArray, lt, sql as dsql } from 'drizzle-orm';
+import { sql as dsql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { catalogDb } from './catalogDb';
 import { pipelinedTransaction } from '../db/pipeline';
-import { volumeChunks } from '../db/schema';
 import { ChunkFilters, type FilterSource } from './chunkFilter';
 import { fileSnapshotStore } from './chunkFilterStore';
 import { ReportQueue } from './chunkReportQueue';
@@ -99,10 +85,8 @@ const MAX_FRAME_RAW = (256 << 10) + MAX_CHUNK_RAW;
 const MAX_STORED = 16 << 20;
 /** volimg.catalogClaimMax: chunks per claim or report. */
 const CHUNK_BATCH_MAX = 4096;
-/** A pending claim not reported stored for this long is taken over by the next writer that needs the chunk. */
+/** A hook claimed mine and not reported stored for this long is taken over by the next writer that needs it. */
 export const PENDING_TAKEOVER_MS = 2 * 60_000;
-/** Pending claims older than this are dropped by the GC pass. */
-export const PENDING_REAP_MS = 24 * 3_600_000;
 /** One catalog call's database time (statement_timeout) and, plus a second, its wall-clock bound. */
 const CATALOG_CALL_MS = 3_000;
 /**
@@ -357,35 +341,15 @@ export const ChunkStoredBody = z.object({
 type ChunkRef = z.infer<typeof ChunkRefBody>;
 type ChunkAnswer = { sha: string; state: 'stored' | 'mine' | 'pending'; ref?: ChunkRef };
 
-type Row = typeof volumeChunks.$inferSelect;
-
-/** A refs-table row as a claim reads it: hex shas, numbers. */
+/** A catalog row as a claim reads it: hex shas, numbers. */
 type RefRow = { sha: string; pack: string; off: string | number; stored: number; frameRaw: number; at: number; raw: number; createdAt: Date | string };
 const REF_COLUMNS = dsql.raw(`encode(sha, 'hex') AS sha, encode(pack_sha, 'hex') AS pack, frame_off AS off, frame_stored AS stored,
   frame_raw AS "frameRaw", frame_at AS at, raw_len AS raw, created_at AS "createdAt"`);
-/** A refs-table row in the legacy row's shape: always stored. */
-function rowOfRef(r: RefRow): Row {
-  const at = r.createdAt instanceof Date ? r.createdAt : new Date(r.createdAt);
-  return {
-    orgId: '', sha: r.sha, state: 'stored', owner: '', rawLen: Number(r.raw), packSha: r.pack, frameOff: Number(r.off),
-    frameStored: Number(r.stored), frameRaw: Number(r.frameRaw), frameAt: Number(r.at), createdAt: at, updatedAt: at,
-  };
+
+function refOf(r: RefRow): ChunkRef {
+  return { sha: r.sha, pack: r.pack, off: Number(r.off), stored: Number(r.stored), frameRaw: Number(r.frameRaw), at: Number(r.at), raw: Number(r.raw) };
 }
 
-function refOf(r: Row): ChunkRef | null {
-  if (r.state !== 'stored' || !r.packSha || r.frameOff == null || r.frameStored == null || r.frameRaw == null || r.frameAt == null) return null;
-  return { sha: r.sha, pack: r.packSha, off: Number(r.frameOff), stored: r.frameStored, frameRaw: r.frameRaw, at: r.frameAt, raw: r.rawLen };
-}
-
-/**
- * The shas of a catalog table, by physical page range: a pass reads the heap in
- * order (a TID range scan), on the control pool, for every org it reads at
- * once, so it never takes a request connection and costs one read of the
- * heap whatever the number of orgs. The legacy table's pending rows are read
- * too: a claim looks them up and waits on a live one, as before.
- * The pool is imported on use, so a unit test's mock of the client need not
- * carry it.
- */
 /** A text[] literal whose elements are quoted, so an org id with a comma or brace is one element. */
 const textArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/[\\"]/g, '\\$&')}"`).join(',')}}`;
 const ctl = async () => (await import('../db/client')).sqlControl;
@@ -395,13 +359,16 @@ const ctl = async () => (await import('../db/client')).sqlControl;
 // reads the table as before.
 const snapshotDir = process.env.PT_CHUNK_FILTER_DIR || process.env.STATE_DIRECTORY?.split(':')[0] || '';
 
-/** The catalog tables (see the header): the one written, and the one before it. */
+/** The catalog table (see the header). */
 export const REFS_TABLE = 'volume_chunk_refs';
-export const LEGACY_TABLE = 'volume_chunks';
 
 /**
- * A filter's reads of one table. `prefix` is the SQL of a row's first 10 hex
- * digits: the legacy table keeps hex text, the refs table bytes.
+ * The filter's reads of the catalog: its shas, by physical page range. A pass
+ * reads the heap in order (a TID range scan), on the control pool, for every
+ * org it reads at once, so it never takes a request connection and costs one
+ * read of the heap whatever the number of orgs. `prefix` is the SQL of a row's
+ * first 10 hex digits. The pool is imported on use, so a unit test's mock of
+ * the client need not carry it.
  */
 function filterSource(table: string, prefix: string): FilterSource {
   return {
@@ -440,73 +407,11 @@ function filterSource(table: string, prefix: string): FilterSource {
     },
   };
 }
-/** The filter's reads of the refs table; exported so a test can read what a pass reads. */
+/** The filter's reads of the catalog; exported so a test can read what a pass reads. */
 export const chunkFilterSource: FilterSource = filterSource(REFS_TABLE, `encode(substring(sha from 1 for 5), 'hex')`);
-/** The same of the legacy table. */
-export const legacyFilterSource: FilterSource = filterSource(LEGACY_TABLE, `rpad(substr(sha, 1, 10), 10, '0')`);
-/** Which chunks the refs table probably holds. */
+/** Which chunks the catalog probably holds. */
 export const chunkFilter = new ChunkFilters(chunkFilterSource,
   { store: snapshotDir ? fileSnapshotStore(snapshotDir, process.env.DATABASE_URL ?? '', undefined, 'chunk-refs-filter') : null });
-/** Which chunks the legacy table probably holds (its snapshot keeps the file name it had when it was the only one). */
-export const legacyFilter = new ChunkFilters(legacyFilterSource,
-  { store: snapshotDir ? fileSnapshotStore(snapshotDir, process.env.DATABASE_URL ?? '') : null });
-
-/** How long a process trusts what it last learned of the legacy table. */
-const LEGACY_CHECK_MS = 60_000;
-/** Present until a check or a statement says it is gone. */
-let legacy = { present: true, at: 0 };
-let legacyChecking: Promise<void> | null = null;
-const isUndefinedTable = (e: unknown) => {
-  const x = e as { code?: string; cause?: { code?: string } } | null;
-  return x?.code === '42P01' || x?.cause?.code === '42P01';
-};
-
-/**
- * Whether the legacy table is still there, as this process last learned it:
- * a call never waits for the check, which runs behind it at most once a
- * LEGACY_CHECK_MS. Retired, its filter is let go. Renamed back (a rollback of
- * the runbook), it is used again from the next check.
- */
-export function legacyPresent(now = Date.now()): boolean {
-  if (now - legacy.at >= LEGACY_CHECK_MS && !legacyChecking) {
-    legacyChecking = (async () => {
-      try {
-        const [r] = await db.execute(dsql`SELECT to_regclass(${LEGACY_TABLE}) IS NOT NULL AS ok`) as unknown as Array<{ ok: boolean }>;
-        setLegacy(!!r?.ok);
-      } catch { legacy = { ...legacy, at: Date.now() }; } finally { legacyChecking = null; }
-    })();
-  }
-  return legacy.present;
-}
-
-function setLegacy(present: boolean): void {
-  if (legacy.present && !present) {
-    legacyFilter.reset();
-    console.log(`[vol] chunk catalog: ${LEGACY_TABLE} is gone; claims ask ${REFS_TABLE} alone`);
-  }
-  legacy = { present, at: Date.now() };
-}
-
-/** Tests: what the next call takes the legacy table to be, checked again after LEGACY_CHECK_MS. */
-export function setLegacyPresent(present: boolean | null): void {
-  legacy = { present: present ?? true, at: present == null ? 0 : Date.now() };
-}
-
-/**
- * Run `fn` with the legacy table if it is there: a statement that finds it
- * gone (renamed between checks) marks it so, and `fn` runs again without it.
- */
-async function withLegacy<T>(fn: (legacy: boolean) => Promise<T>): Promise<T> {
-  const present = legacyPresent();
-  if (!present) return fn(false);
-  try {
-    return await fn(true);
-  } catch (e) {
-    if (!isUndefinedTable(e)) throw e;
-    setLegacy(false);
-    return fn(false);
-  }
-}
 
 /** Catalog calls counted since the last catalog line. */
 const tally = {
@@ -568,102 +473,69 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
   for (const s of shas) { const q = reports.ref(orgId, s); if (q && q.raw === byS.get(s)) queued.set(s, q); }
   const hits = chunkFilter.probable(orgId, shas);
   const probe = (hits ? shas.filter((s) => hits.has(s)) : shas).filter((s) => !queued.has(s));
-  const stale = Date.now() - PENDING_TAKEOVER_MS;
-  return withLegacy(async (withOld) => {
-    const oldHits = withOld ? legacyFilter.probable(orgId, shas) : new Set<string>();
-    const oldProbe = (oldHits ? shas.filter((s) => oldHits.has(s)) : shas).filter((s) => !queued.has(s));
-    const asks = probe.length + oldProbe.length;
-    // Out of budget (or out of time): nothing is answered, so every chunk is
-    // the writer's to store. A hint lost, never data.
-    if (serves && !goneSet.length && !asks) await assertServed(orgId, serves); // no statement to carry the check
-    const got = !goneSet.length && !asks ? { rows: [], dropped: [] } : await withinBudget<{ rows: Row[]; dropped: string[] } | null>(upload, null, async (tx, send) => {
-      // The deletes, then the lookups behind them, in one batch.
-      // The standing of the host first, then the statements it guards.
-      const served = serves ? [servedSql(orgId, serves)] : [];
-      const guard = serves ? dsql` AND ${servedSql(orgId, serves)}` : dsql``;
-      const queries: any[] = serves ? [standingSql(serves)] : [];
-      const goneHex = textArray(goneSet);
-      if (goneSet.length) {
-        queries.push(dsql`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}
-          AND pack_sha = ANY(ARRAY(SELECT decode(p, 'hex') FROM unnest(${goneHex}::text[]) p))${guard}
-          RETURNING encode(sha, 'hex') AS sha`);
-        if (withOld) {
-          queries.push(tx.delete(volumeChunks)
-            .where(and(eq(volumeChunks.orgId, orgId), eq(volumeChunks.state, 'stored'), inArray(volumeChunks.packSha, goneSet), ...served))
-            .returning({ sha: volumeChunks.sha }));
-        }
-      }
-      if (probe.length) {
-        queries.push(dsql`SELECT ${REF_COLUMNS} FROM volume_chunk_refs WHERE org_id = ${orgId}
-          AND sha = ANY(ARRAY(SELECT decode(s, 'hex') FROM unnest(${textArray(probe)}::text[]) s))${guard}`);
-      }
-      if (oldProbe.length) queries.push(tx.select().from(volumeChunks).where(and(eq(volumeChunks.orgId, orgId), inArray(volumeChunks.sha, oldProbe), ...served)));
-      const answers = await send(queries);
-      if (serves) judgeServed(orgId, answers.shift());
-      const dropped: string[] = [];
-      if (goneSet.length) {
-        for (const r of answers.shift() as Array<{ sha: string }>) dropped.push(r.sha);
-        if (withOld) for (const r of answers.shift() as Array<{ sha: string }>) dropped.push(r.sha);
-      }
-      const fresh = probe.length ? (answers.shift() as RefRow[]).map(rowOfRef) : [];
-      const old = oldProbe.length ? answers.shift() as Row[] : [];
-      // A chunk in both tables is answered from the refs table.
-      return { rows: [...old, ...fresh], dropped };
-    }, { callMs: opts.callMs, waitMs: opts.waitMs ?? CATALOG_WAIT_MS });
-    const filtered = hits != null && oldHits != null;
-    if (!got) {
-      if (serves) await assertServed(orgId, serves); // out of time: no statement of it answered
-      count({ claims: 1, chunks: shas.length, unfiltered: filtered ? 0 : 1, unanswered: 1 });
-      return [];
+  // Out of budget (or out of time): nothing is answered, so every chunk is
+  // the writer's to store. A hint lost, never data.
+  if (serves && !goneSet.length && !probe.length) await assertServed(orgId, serves); // no statement to carry the check
+  const got = !goneSet.length && !probe.length ? { rows: [], dropped: [] } : await withinBudget<{ rows: RefRow[]; dropped: string[] } | null>(upload, null, async (_tx, send) => {
+    // The deletes, then the lookups behind them, in one batch.
+    // The standing of the host first, then the statements it guards.
+    const guard = serves ? dsql` AND ${servedSql(orgId, serves)}` : dsql``;
+    const queries: any[] = serves ? [standingSql(serves)] : [];
+    if (goneSet.length) {
+      queries.push(dsql`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}
+        AND pack_sha = ANY(ARRAY(SELECT decode(p, 'hex') FROM unnest(${textArray(goneSet)}::text[]) p))${guard}
+        RETURNING encode(sha, 'hex') AS sha`);
     }
-    chunkFilter.forgot(orgId, got.dropped);
-    if (withOld) legacyFilter.forgot(orgId, got.dropped);
-    const found = new Map(got.rows.map((r) => [r.sha, r]));
-    const out: ChunkAnswer[] = [];
-    let stored = 0, pending = 0;
-    const now = Date.now();
-    const ages = { hit1d: 0, hit3d: 0, hit7d: 0, hit14d: 0, hitOld: 0 };
-    // Only a hook is held for its first claimer: a report records every hook
-    // (catalogKeep), so its report ends the wait. Any other chunk is recorded
-    // only if it lands first in its pack, which a claim cannot know; a claim
-    // held on one the report then left out answered every other writer
-    // pending until PENDING_TAKEOVER_MS, and each waited its whole PendingWait
-    // (30 s) to store it anyway (a root disk's stop missed its 4 s
-    // freeze-commit and its start answered 409 root_volume_flushing,
-    // release gate 2026-11-29). Both store it: one extra copy, never data.
-    const mine = (s: string) => {
-      if (isCatalogHook(s) && claimedByAnother(orgId, s, upload, now)) { out.push({ sha: s, state: 'pending' }); pending++; }
-      else out.push({ sha: s, state: 'mine' });
-    };
-    for (const s of shas) {
-      const q = queued.get(s);
-      if (q) { out.push({ sha: s, state: 'stored', ref: q }); stored++; continue; }
-      const r = found.get(s);
-      const ref = r && refOf(r);
-      if (!r) mine(s);
-      else if (ref) {
-        // A stored row of another length is not this chunk: the writer stores
-        // its own copy (left out = mine) and its report does not replace the row.
-        if (ref.raw === byS.get(s)) {
-          out.push({ sha: s, state: 'stored', ref });
-          stored++;
-          const at = r.createdAt instanceof Date ? r.createdAt.getTime() : Number.NaN;
-          if (Number.isFinite(at)) ages[hitAgeBucket(now - at)]++;
-        }
-      } else if (r.state === 'pending' && r.owner !== upload && r.updatedAt.getTime() >= stale) {
-        // Another upload claimed it under an earlier control plane and is
-        // storing it now: the writer waits for its report.
-        out.push({ sha: s, state: 'pending' });
-        pending++;
-      } else if (r.state === 'pending') {
-        // Its own claim, or a stale one: the writer stores it, its report
-        // records it in the refs table, and the reaper drops the old row.
-        mine(s);
-      }
+    if (probe.length) {
+      queries.push(dsql`SELECT ${REF_COLUMNS} FROM volume_chunk_refs WHERE org_id = ${orgId}
+        AND sha = ANY(ARRAY(SELECT decode(s, 'hex') FROM unnest(${textArray(probe)}::text[]) s))${guard}`);
     }
-    count({ claims: 1, chunks: shas.length, probed: asks, stored, pending, unfiltered: filtered ? 0 : 1, ...ages });
-    return out;
-  });
+    const answers = await send(queries);
+    if (serves) judgeServed(orgId, answers.shift());
+    const dropped = goneSet.length ? (answers.shift() as Array<{ sha: string }>).map((r) => r.sha) : [];
+    const rows = probe.length ? answers.shift() as RefRow[] : [];
+    return { rows, dropped };
+  }, { callMs: opts.callMs, waitMs: opts.waitMs ?? CATALOG_WAIT_MS });
+  const filtered = hits != null;
+  if (!got) {
+    if (serves) await assertServed(orgId, serves); // out of time: no statement of it answered
+    count({ claims: 1, chunks: shas.length, unfiltered: filtered ? 0 : 1, unanswered: 1 });
+    return [];
+  }
+  chunkFilter.forgot(orgId, got.dropped);
+  const found = new Map(got.rows.map((r) => [r.sha, r]));
+  const out: ChunkAnswer[] = [];
+  let stored = 0, pending = 0;
+  const now = Date.now();
+  const ages = { hit1d: 0, hit3d: 0, hit7d: 0, hit14d: 0, hitOld: 0 };
+  // Only a hook is held for its first claimer: a report records every hook
+  // (catalogKeep), so its report ends the wait. Any other chunk is recorded
+  // only if it lands first in its pack, which a claim cannot know; a claim
+  // held on one the report then left out answered every other writer
+  // pending until PENDING_TAKEOVER_MS, and each waited its whole PendingWait
+  // (30 s) to store it anyway (a root disk's stop missed its 4 s
+  // freeze-commit and its start answered 409 root_volume_flushing,
+  // release gate 2026-11-29). Both store it: one extra copy, never data.
+  const mine = (s: string) => {
+    if (isCatalogHook(s) && claimedByAnother(orgId, s, upload, now)) { out.push({ sha: s, state: 'pending' }); pending++; }
+    else out.push({ sha: s, state: 'mine' });
+  };
+  for (const s of shas) {
+    const q = queued.get(s);
+    if (q) { out.push({ sha: s, state: 'stored', ref: q }); stored++; continue; }
+    const r = found.get(s);
+    if (!r) { mine(s); continue; }
+    const ref = refOf(r);
+    // A stored row of another length is not this chunk: the writer stores
+    // its own copy (left out = mine) and its report does not replace the row.
+    if (ref.raw !== byS.get(s)) continue;
+    out.push({ sha: s, state: 'stored', ref });
+    stored++;
+    const at = (r.createdAt instanceof Date ? r.createdAt : new Date(r.createdAt)).getTime();
+    if (Number.isFinite(at)) ages[hitAgeBucket(now - at)]++;
+  }
+  count({ claims: 1, chunks: shas.length, probed: probe.length, stored, pending, unfiltered: filtered ? 0 : 1, ...ages });
+  return out;
 }
 
 /** Chunks claimed mine on this process and not yet recorded: `${org}/${sha}` -> who and when. */
@@ -774,12 +646,10 @@ export function catalogKeep(refs: ChunkRef[]): ChunkRef[] {
 
 /**
  * Take note of where an upload stored chunks: they are recorded behind this
- * call, and the first report of a chunk wins. A chunk the refs table's filter
- * holds that no claim on this process answered mine is in that table already
- * (or the writer was never told it is) and is not written; a chunk answered
- * mine is. The legacy table's filter has no say: a chunk only it holds is
- * written to the refs table, which outlives it. Returns how many chunks were
- * queued.
+ * call, and the first report of a chunk wins. A chunk the filter holds that
+ * no claim on this process answered mine is in the catalog already (or the
+ * writer was never told it is) and is not written; a chunk answered mine is.
+ * Returns how many chunks were queued.
  */
 export async function chunksStored(orgId: string, upload: string, refs: ChunkRef[], opts: { serves?: ChunkServes } = {}): Promise<number> {
   if (opts.serves && !(await standsToReport(orgId, opts.serves))) {
@@ -799,38 +669,12 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
   return accepted;
 }
 
-/**
- * The copy of the legacy table's sample (vol/chunkCatalogCopy.ts) holds this
- * lock over each batch, and forgetPacks holds it shared while the legacy table
- * is there: a batch that read a pack's legacy rows before the sweep deleted
- * them commits before forgetPacks deletes the pack's refs rows, which then
- * include the copies. Without it the copies would outlive the pack (a stale
- * hint: the writer it sends there finds the pack gone, never data).
- */
-export const CATALOG_COPY_LOCK = 'vol-chunk-catalog-copy';
-
 /** The sweep deleted these packs for good: their rows name nothing. */
 export async function forgetPacks(orgId: string, packs: string[]): Promise<number> {
   if (!packs.length) return 0;
-  const hex = textArray(packs);
-  const dropped = await withLegacy((withOld) => db.transaction(async (tx) => {
-    if (withOld) await tx.execute(dsql`SELECT pg_advisory_xact_lock_shared(hashtext(${CATALOG_COPY_LOCK}))`);
-    const old = withOld ? await tx.delete(volumeChunks).where(and(eq(volumeChunks.orgId, orgId), inArray(volumeChunks.packSha, packs))).returning({ sha: volumeChunks.sha }) : [];
-    const fresh = await tx.execute(dsql`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}
-      AND pack_sha = ANY(ARRAY(SELECT decode(p, 'hex') FROM unnest(${hex}::text[]) p)) RETURNING encode(sha, 'hex') AS sha`) as unknown as Array<{ sha: string }>;
-    return [...old.map((r) => r.sha), ...fresh.map((r) => r.sha)];
-  }));
+  const rows = await db.execute(dsql`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}
+    AND pack_sha = ANY(ARRAY(SELECT decode(p, 'hex') FROM unnest(${textArray(packs)}::text[]) p)) RETURNING encode(sha, 'hex') AS sha`) as unknown as Array<{ sha: string }>;
+  const dropped = rows.map((r) => r.sha);
   chunkFilter.forgot(orgId, dropped);
-  legacyFilter.forgot(orgId, dropped);
   return dropped.length;
-}
-
-/** Legacy claims nobody reported stored within PENDING_REAP_MS: their uploads died. The refs table has none. */
-export async function reapPendingChunks(now = Date.now()): Promise<number> {
-  return withLegacy(async (withOld) => {
-    if (!withOld) return 0;
-    const rows = await db.delete(volumeChunks).where(and(eq(volumeChunks.state, 'pending'), lt(volumeChunks.updatedAt, new Date(now - PENDING_REAP_MS))))
-      .returning({ sha: volumeChunks.sha });
-    return rows.length;
-  });
 }

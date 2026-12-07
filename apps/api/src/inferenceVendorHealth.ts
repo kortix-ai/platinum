@@ -163,6 +163,7 @@ const VENDOR_FIX: Partial<Record<UpstreamName, string>> = {
   zen: 'top up OpenCode Zen or rotate PT_INFERENCE_ZEN_API_KEY',
   morph: 'top up Morph or rotate PT_INFERENCE_MORPH_API_KEY',
   google: 'check the Google AI Studio project and PT_INFERENCE_GOOGLE_API_KEY',
+  bedrock: 'check the Bedrock API key (IAM user platinum-inference-<lane>) and PT_INFERENCE_BEDROCK_API_KEY',
   inworld: 'check the Inworld workspace and PT_INFERENCE_INWORLD_API_KEY',
   openrouter: 'renew the OpenRouter account or remove PT_INFERENCE_OPENROUTER_API_KEY',
   groq: 'remove PT_INFERENCE_GROQ_API_KEY (Groq is not a vendor)',

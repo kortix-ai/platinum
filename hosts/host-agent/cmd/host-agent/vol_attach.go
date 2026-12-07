@@ -681,16 +681,17 @@ const volTemplateLacksShare = "template_lacks_shared_volume_support"
 // answers with the vol1 capability. An agent that cannot answer the caps
 // probe at all is no evidence either way (err != nil); the mount is tried.
 func volGuestSupport(ctx context.Context, sandboxID string) (bool, []string, error) {
+	return guestHasCap(ctx, sandboxID, vold.GuestCap)
+}
+
+// guestHasCap reports whether the guest's agent answers with cap, and the
+// caps it answered with.
+func guestHasCap(ctx context.Context, sandboxID, cap string) (bool, []string, error) {
 	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
 	if err != nil {
 		return false, nil, err
 	}
-	for _, c := range caps {
-		if c == vold.GuestCap {
-			return true, caps, nil
-		}
-	}
-	return false, caps, nil
+	return slices.Contains(caps, cap), caps, nil
 }
 
 func volUnsupportedErr() *vold.CodedError {
@@ -1028,7 +1029,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 	// Node shares: no device; the guest mounts its shared volume over nodefs.
 	shareErrs := make([]error, len(shares))
 	for i, a := range shares {
-		shareErrs[i] = volShareGuestMount(ctx, sandboxID, a)
+		shareErrs[i] = volShareGuestMount(ctx, sandboxID, a, false)
 		steps.mark("shareMount")
 		if shareErrs[i] != nil && a.Optional {
 			log.Printf("[host-agent] %s: optional node share %s at %s: %v", sandboxID, a.AttachmentID, a.MountPath, shareErrs[i])
@@ -1494,7 +1495,7 @@ func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
 		return err
 	}
 	// The same per-disk speed limit a cold boot gives this volume (vm_ratelimit.go).
-	body, err := json.Marshal(volDiskConfig(d, volHotplugQueues(sandboxID), vmRateLimitsFromEnv()))
+	body, err := json.Marshal(volDiskConfig(d, volHotplugQueues(sandboxID), vmRateLimitsFor(sandboxID)))
 	if err != nil {
 		return err
 	}
@@ -2900,6 +2901,8 @@ func volHoldForTeardown(sandboxID string) {
 // (volUnflushed), so the CP marks those rows unflushed before it ends the
 // sandbox's mounts even when the report below was lost.
 func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
+	// The runner cache relay socket goes with the VM (runner_cache_relay.go).
+	rcRelayStop(sandboxID)
 	// Node shares: the VM is down, so its socket goes. A stopped or paused
 	// sandbox keeps its sessions (a memory resume here resumes them); a gone
 	// one ends them and leaves the registry.

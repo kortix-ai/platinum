@@ -28,13 +28,28 @@ import { apiOnError } from '../../apiOnError';
 type Vars = { auth: AuthCtx };
 /**
  * Reserved sandbox metadata an in-process service sets on a create it sends
- * here (the browsers service's `browser_id`). The create strips the same keys
- * from the caller's metadata (sandboxes.ts stripReservedMetadata) and adds
+ * here (the browsers service's `browser_id`, and `browser_profile_id` for a
+ * browser started from a saved profile, or `residentialExitRaceUntil` for one
+ * whose exit is being raced, browsers/exitRace.ts). The create strips the same
+ * keys from the caller's metadata (sandboxes.ts stripReservedMetadata) and adds
  * these back (serviceMetadataOf). Only this dispatcher can put them in a
  * request's env: an HTTP request's env is the Bun server.
  */
-export type ServiceMetadata = { browser_id: string };
-type Env = { Bindings: { __auth: AuthCtx; __serviceMetadata?: ServiceMetadata }; Variables: Vars };
+/** `browserBillingHeld`: a starting browser's sandbox, not billed until its browser is handed out
+ *  (billingHold.ts). `pool`: a browser made ahead for its org's warm pool (browsers/warmPool.ts). Its sandbox carries
+ *  metadata.pool = true, the mark billing and the reconciler already read as platform inventory, until
+ *  the create that claims it takes the mark off. */
+export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; residentialSession?: number; residentialExitRaceUntil?: number; pool?: true; browserBillingHeld?: true;
+  /** A warm-pool fill keeping its bucket's floor off the preferred hosts (browsers/preferHosts.ts wantsFloorFill). */
+  hostFloor?: true };
+/**
+ * A delete the expiry sweep sends (sandboxTtl.ts): admitted only while the
+ * sandbox's expires_at is still this value (ISO text, full precision) and past.
+ * Only this dispatcher can put it in a request's env, like ServiceMetadata.
+ */
+export type DeleteIfExpiresAt = string;
+type Bindings = { __auth: AuthCtx; __serviceMetadata?: ServiceMetadata; __deleteIfExpiresAt?: DeleteIfExpiresAt };
+type Env = { Bindings: Bindings; Variables: Vars };
 
 const dispatcher = new Hono<Env>();
 
@@ -165,6 +180,7 @@ export async function internalRequest<T = unknown>(
   body?: unknown,
   query?: Record<string, string | number | undefined>,
   service?: ServiceMetadata,
+  extra?: { deleteIfExpiresAt?: DeleteIfExpiresAt },
 ): Promise<InternalResponse<T>> {
   const qs = query
     ? '?' + Object.entries(query)
@@ -177,7 +193,11 @@ export async function internalRequest<T = unknown>(
     init.body = JSON.stringify(body);
     init.headers = { 'content-type': 'application/json' };
   }
-  const res = await dispatcher.request(path + qs, init, { __auth: auth, ...(service ? { __serviceMetadata: service } : {}) });
+  const res = await dispatcher.request(path + qs, init, {
+    __auth: auth,
+    ...(service ? { __serviceMetadata: service } : {}),
+    ...(extra?.deleteIfExpiresAt ? { __deleteIfExpiresAt: extra.deleteIfExpiresAt } : {}),
+  });
   const text = await res.text();
   let parsed: unknown = null;
   try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }

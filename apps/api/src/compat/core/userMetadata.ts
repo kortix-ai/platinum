@@ -37,6 +37,9 @@ const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'snapshotId',          // fork / clone provenance
   'forkedFrom',
   'clonedFrom',
+  'residentialProvider', // the residential provider a grant came from (residentialGrants.ts)
+  'residentialProviderMovedAt',
+  'residentialSession',  // which exit of its residential session a sandbox has (residentialGrants.ts)
 ]);
 
 /** The caller's metadata as Dict[str, str]: platform keys dropped, any

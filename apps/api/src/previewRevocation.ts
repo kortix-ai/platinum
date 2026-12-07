@@ -13,6 +13,42 @@ import { sql } from './db/client';
 import { extractPreviewToken, previewTokenSignedFor } from '../../edge/src/previewToken';
 import { previewTokenSecret } from './hmac';
 
+// replica-local: concurrent lookups of one token share one query. A Kortix App
+// page sends ~200 requests at once with the same token, and each ran its own
+// SELECT on the shared pool: the pool queued them past the 2 s deadline and
+// prod answered 503 revocation-unavailable to up to half of a page load
+// (2026-12-03). An entry lives only while its query runs and no answer is kept,
+// so a request that starts after a lookup finished runs a fresh one ("no stale
+// allow caching", sandboxProxy.revocation.test.ts).
+const lookups = new Map<string, Promise<boolean>>();
+
+function tokenRevoked(token: string): Promise<boolean> {
+  const running = lookups.get(token);
+  if (running) return running;
+  const lookup = (async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const query = sql`SELECT true AS revoked FROM token_revocations WHERE token = ${token} LIMIT 1`;
+      const rows = await Promise.race([
+        query,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('preview revocation lookup timed out'));
+            try { void Promise.resolve(query.cancel?.()).catch(() => {}); } catch {}
+          }, 2000);
+        }),
+      ]);
+      return rows.some((row: any) => row.revoked === true);
+    } finally {
+      clearTimeout(timer);
+    }
+  })().finally(() => {
+    if (lookups.get(token) === lookup) lookups.delete(token);
+  });
+  lookups.set(token, lookup);
+  return lookup;
+}
+
 export async function previewRevocationDenial(req: Request, isPublic: boolean, sandboxId: string): Promise<Response | null> {
   if (isPublic) return null;
   const token = extractPreviewToken(req.headers, new URL(req.url));
@@ -23,23 +59,10 @@ export async function previewRevocationDenial(req: Request, isPublic: boolean, s
   if (token.length > 8192) return denied(404, 'bad-token');
   const secret = previewTokenSecret();
   if (!secret || !(await previewTokenSignedFor(token, secret, sandboxId))) return null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const query = sql`SELECT true AS revoked FROM token_revocations WHERE token = ${token} LIMIT 1`;
-    const rows = await Promise.race([
-      query,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error('preview revocation lookup timed out'));
-          try { void Promise.resolve(query.cancel?.()).catch(() => {}); } catch {}
-        }, 2000);
-      }),
-    ]);
-    return rows.some((row: any) => row.revoked === true) ? denied(404, 'bad-token') : null;
+    return (await tokenRevoked(token)) ? denied(404, 'bad-token') : null;
   } catch {
     // Never turn an unavailable revocation catalogue into authorized traffic.
     return denied(503, 'revocation-unavailable');
-  } finally {
-    clearTimeout(timer);
   }
 }

@@ -58,8 +58,19 @@ export const WEBHOOK_EVENTS = [
   // Auto top-up stopped charging the saved card (decline, authentication, or the
   // daily limit). Sent once per pause, deduped in billing_notifications.
   'billing.auto_topup_paused',
+  // A browser's CAPTCHA agent (browsers/captcha.ts): one found on a page, passed (by waiting, free;
+  // or by a solve, billed), not passed (free), a solve/spend cap reached, or the browser moved to
+  // another exit (or kept its own) because a site kept challenging it.
+  'browser.captcha_detected', 'browser.captcha_solved', 'browser.captcha_failed', 'browser.captcha_limit_reached',
+  'browser.captcha_exit_moved',
+  // An auto browser (browsers/auto.ts) changed egress because a site blocked it: moved to the
+  // residential exit, or put one host back on the datacenter address.
+  'browser.egress_changed',
+  // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
+  // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
+  'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
 ] as const;
-type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
+export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 // One delivery's whole deadline: DNS, connect, request and the reply sample.
@@ -453,6 +464,18 @@ export const RETRY_CYCLE_MAX = 100;
 export const RETRY_PER_ORG_PER_CYCLE = 5;
 export const RETRY_CONCURRENCY = 16;
 
+// A manual retry (POST /v1/webhooks/:id/deliveries/:did/retry) is a row whose
+// error_message ends with this tag. Only that route appends it, and every
+// outcome of the attempt that claims the row rewrites error_message (null on
+// success), so the tag lasts from the press to that outcome. `attempt = 0` is
+// no marker: a first failure and an orphan re-arm are attempt 0 too.
+export const MANUAL_RETRY_TAG = ' [manual retry]';
+// The claim serves those first, within the org's share and in the cycle's cap.
+// The route sets next_retry_at = now(), the NEWEST due time of its org, so
+// oldest-first alone put a person's retry behind the org's whole automatic
+// backlog, 5 rows per 30 s (951 rows on the release lane, 2026-12-07).
+const MANUAL_FIRST = sql.raw(`(error_message LIKE '%${MANUAL_RETRY_TAG}') IS TRUE DESC`);
+
 type ClaimedDelivery = { id: string; webhook_id: string; org_id: string; event: string; payload: unknown; attempt: number | null; lease: string };
 
 async function retryDueOnce(): Promise<void> {
@@ -474,10 +497,10 @@ async function retryDueOnce(): Promise<void> {
   // outcome. If we crash mid-delivery the lease expires and it retries. Hard cap
   // per cycle so a backlog doesn't pin the DB.
   //
-  // Fair share: the innermost read ranks each org's due rows oldest first and
-  // keeps the first RETRY_PER_ORG_PER_CYCLE; the locking SELECT around it
-  // re-checks that each row is still due and takes the oldest RETRY_CYCLE_MAX
-  // of those. The ranking sits in its own subquery because Postgres refuses
+  // Fair share: the innermost read ranks each org's due rows, manual retries
+  // first and then oldest first, and keeps the first RETRY_PER_ORG_PER_CYCLE;
+  // the locking SELECT around it re-checks that each row is still due and takes
+  // RETRY_CYCLE_MAX of those in the same order. The ranking sits in its own subquery because Postgres refuses
   // FOR UPDATE on a query level with a window function; the lock and the due
   // re-check stay on the same level as before, so a row another claimer locked
   // is skipped and one it already leased is no longer due.
@@ -488,14 +511,14 @@ async function retryDueOnce(): Promise<void> {
        SELECT id FROM ${webhookDeliveries}
         WHERE id IN (
                 SELECT ranked.id FROM (
-                  SELECT id, row_number() OVER (PARTITION BY org_id ORDER BY next_retry_at ASC, id ASC) AS org_rank
+                  SELECT id, row_number() OVER (PARTITION BY org_id ORDER BY ${MANUAL_FIRST}, next_retry_at ASC, id ASC) AS org_rank
                     FROM ${webhookDeliveries}
                    WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
                 ) ranked
                  WHERE ranked.org_rank <= ${sql.raw(String(RETRY_PER_ORG_PER_CYCLE))}
               )
           AND status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
-        ORDER BY next_retry_at ASC
+        ORDER BY ${MANUAL_FIRST}, next_retry_at ASC
         LIMIT ${sql.raw(String(RETRY_CYCLE_MAX))}
         FOR UPDATE SKIP LOCKED
      )

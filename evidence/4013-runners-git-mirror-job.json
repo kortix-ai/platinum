@@ -1,0 +1,136 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-git-mirror-job",
+  "pr": 4013,
+  "commit": "de8309a345f5cd5287723f729c1b489ecd9cd12a",
+  "claim": "Organization runners now get the git warm cache for their job's repository; on the rig a depth-1 checkout took 6.46 s with the mirror against 9.70 s cold.",
+  "rollback": "Revert this PR. The git warm cache stays off unless runners.caches git.on is set, and setting it off again stops every mirror request at the next VM spawn without a deploy.",
+  "metrics": [
+    {
+      "name": "rig runner VM checkout of a kortix-ai/platinum PR merge commit, cold against the job-mode mirror",
+      "unit": "s",
+      "before": 9.70,
+      "after": 6.46,
+      "n_before": 5,
+      "n_after": 6,
+      "where": "bench",
+      "source": "rig run (platinum-jang, pool iolab, 4 vCPU VM, guest NIC capped at 500 Mb/s) of ~/ci-wf/wf/git-mirror/arms.steps, arms in rotated order, medians; cold runs 9.54 9.54 9.70 10.20 10.31 s; mirror = hook download 4.16 s (297 MiB) + checkout 2.29 s; recorded in ~/ci-wf/FINAL.md (git-mirror) and the PR body. Taken with the job-started hook design, before the review fixes moved the download into the checkout's fetch"
+    },
+    {
+      "name": "rig checkout of a Platinum-size repository (298 MiB mirror), cold against the mirror over the vsock relay",
+      "unit": "s",
+      "before": 6.06,
+      "after": 1.78,
+      "n": 3,
+      "where": "bench",
+      "source": "allen-metal, pool fast, 4 vCPU VM, PT_VM_NET_MBPS=500, disk 200 MB/s, local unpushed merge of this branch at 893e1e269 with #4001 (host agent vgit:8d2f57ca967f), git daemon on the host bridge as the source, medians; recorded in ~/ci-wf/STATUS.md (#4013 relay + 4096 MB DONE) and the PR body table"
+    },
+    {
+      "name": "rig checkout of a Platinum-size repository, cold against the mirror over the bridge (HTTP, without #4001)",
+      "unit": "s",
+      "before": 6.06,
+      "after": 5.20,
+      "n": 3,
+      "where": "bench",
+      "source": "same allen-metal run as the relay metric, relay switched off so the mirror came over the guest NIC; wait 4.01 s + checkout 1.18 s; PR body table"
+    },
+    {
+      "name": "rig checkout of a CompanyOS-size synthetic repository (1134 MiB mirror), cold against the mirror over the relay",
+      "unit": "s",
+      "before": 8.13,
+      "after": 6.51,
+      "n": 3,
+      "where": "bench",
+      "source": "same allen-metal run as the relay metric; wait 5.00 s of the 30 s CI_GIT_JOB_WAIT_S + checkout 1.52 s; ~/ci-wf/STATUS.md and the PR body table"
+    },
+    {
+      "name": "host-level fetch on the rig host without the NIC cap, cold against the mirror as alternate",
+      "unit": "s",
+      "before": 8.39,
+      "after": 0.73,
+      "n": 3,
+      "where": "bench",
+      "source": "~/ci-wf/wf/git-mirror/host-ab.sh on platinum-jang, medians; recorded in ~/ci-wf/FINAL.md (git-mirror)"
+    },
+    {
+      "name": "runners.git_mirror_checkout on the rig: the checkout fetch that pulls the mirror from a loopback cache",
+      "unit": "ms",
+      "after": 38,
+      "n": 5,
+      "where": "bench",
+      "source": "python3 verify/giga/giga.py run --target rig --check runners.git_mirror_checkout --cost heavy against the rig CP (dev org key, sandboxes pinned to pool iolab), 5 runs 2026-12-04T23:55Z, metric git_mirror_checkout_ms 40 47 39 37 38, median 38; 5 of 5 pass"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.git_mirror_checkout",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check runners.git_mirror_checkout --cost heavy (rig CP :3700, dev org, runner template platinum-runner-2404-falcondev-2.338.2-22.23.5-2203292a, pool iolab): 5 of 5 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Same rig run with origin/main's run-job.git.sh in the VM (run 20261204T235538-8f804c): fail, \"the runner's .env names no git template\": main's script sets nothing up for CI_GIT_MIRROR=job, so an organization runner's checkout gets no mirror."
+    },
+    {
+      "id": "apps/api/src/runners/images/run-job.git.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.git.test.ts (11 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With run-job.git.sh from origin/main, 9 of 11 fail, among them 'the checkout asks for the mirror, borrows it, and ends up self-contained' and 'finding 2: nothing reaches the VM at job start; only a checkout of the job's repository, with its token, asks the cache'."
+    },
+    {
+      "id": "apps/runner-cache/test/git.test.ts",
+      "kind": "unit",
+      "command": "cd apps/runner-cache && bun test test/git.test.ts (16 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With auth.ts, gitmirror.ts, main.ts and server.ts from origin/main, 11 of 16 fail, among them 'an organization's runner: nothing before its job, then only its job's repository' and 'finding 3: a job of another repository on the same VM (or host) gets neither repository'."
+    },
+    {
+      "id": "apps/api/src/runners/caches.int.test.ts",
+      "kind": "integration",
+      "command": "CI api-int on de8309a34 (Tests run 47330881611, attempt 2): caches.int.test.ts and cacheBinding.int.test.ts against a migrated Postgres",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "de8309a345f5cd5287723f729c1b489ecd9cd12a",
+      "result": "pass",
+      "detail": "Tests run 47330881611 attempt 2 on this head: api-unit, api-int, runner-cache, infra-sh, edge, test-guards, sdk, mcp, cli, mastra, native-runtime and web-unit all succeeded; gate failed only on the missing evidence file and bench run.",
+      "source": "gh run view 47330881611 --json jobs"
+    },
+    {
+      "kind": "bench",
+      "commit": "de8309a345f5cd5287723f729c1b489ecd9cd12a",
+      "result": "pass",
+      "detail": "This commit's run-job.git.sh in a rig runner VM: nothing asked at boot, 0 requests from another repository's fetch, and the job's checkout pulled the mirror with its token and ended self-contained, 5 of 5 runs.",
+      "source": "giga runs 20261204T235528-2eeb67, 20261204T235546-74e035, 20261204T235548-0290fc, 20261204T235550-9c3cf9, 20261204T235552-e5b416 on the rig CP"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "rig checkout timings of the current design, with the download inside the checkout's fetch",
+      "why": "The review fixes moved the download from the job-started hook into the checkout's fetch after the rig runs; the rig's runner template is built from main, and rebuilding one from this branch was out of this track's scope."
+    },
+    {
+      "what": "an end-to-end job with a real GitHub webhook binding and checkout token",
+      "why": "The rig has no runner GitHub App and no tokens go into rig VMs, so the binding wait and GitHub's contents:read answer were only tested against stand-ins."
+    },
+    {
+      "what": "prod effect on checkout time and on the p90 checkout tail (98 s)",
+      "why": "The git cache is off by default and has not run in prod; prod PT_VM_NET_MBPS is not verified, so the rig-to-prod numbers in PROJECTIONS.md are projections, not measurements."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the lane runs runners.git_mirror_checkout on this head."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4013",
+    "docs/internal/runner-cache.md",
+    "verify/giga/runner_git_mirror_probe.sh"
+  ]
+}

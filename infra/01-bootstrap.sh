@@ -142,6 +142,9 @@ else
   # pin the NVMe default `none` scheduler makes every host-agent ionice a no-op.
   log "3b/10 NVMe I/O scheduler = mq-deadline (makes ionice load-bearing)"
   bash "$(dirname "$0")/scripts/pin-io-scheduler.sh" || warn "could not pin the NVMe I/O scheduler"
+  # The CPU governor host.env asks for (PT_CPU_GOVERNOR, unset = the kernel's: off by default), now and at each boot.
+  log "3c/10 CPU frequency governor boot unit (infra/scripts/pin-cpu-performance.sh, PT_CPU_GOVERNOR)"
+  sh "$(dirname "$0")/scripts/pin-cpu-performance.sh" || warn "could not pin the CPU frequency governor"
 fi
 
 log "4/10 GRUB cmdline (SMT off, IOMMU on, lockdown, mitigations)"

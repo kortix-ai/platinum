@@ -10,6 +10,7 @@ import { Hono } from 'hono';
 import { evict, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { revokeKeyChain } from '../sandboxKeys';
+import { isOidcMintedKey } from '../oidc/service';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -35,8 +36,9 @@ import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
+import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 // Count an org's owners behind a row lock on every owner row, inside the
 // caller's transaction. Shared with better-auth's own organization routes
@@ -284,6 +286,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.
       residentialProxyEnabled: residentialProxyConfigured() && cfgBool(K.RESIDENTIAL_PROXY),
+      // The residential bytes saver for this org's managed-proxy browsers (flags.browser_proxy_saver
+      // / the org's `proxySaver` override): the same answer a create reads (browsers/service.ts).
+      browserProxySaver: browserProxySaver(auth.orgId),
+      // Its ad and tracker sub-flag (flags.browser_proxy_saver_ads / `proxySaverAds`).
+      browserProxySaverAds: browserProxySaverAds(auth.orgId),
+      // Residential targeting (residential.targeting_enabled, or the org's residentialTargeting
+      // override): the browser panel offers a state, city, ASN and the mobile pool only then, by the
+      // same rule, so it never offers what create refuses.
+      residentialTargetingEnabled: residentialProxyConfigured() && cfgBool(K.RESIDENTIAL_PROXY) && residentialTargetingEnabled(auth.orgId),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a
@@ -1307,6 +1318,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.impersonatedBy) {
       return c.json({ error: 'an impersonation session cannot mint API keys', code: 'impersonated_session' }, 403);
     }
+    // A short-lived key from a CI token must not mint a key that outlives it.
+    if (await isOidcMintedKey(auth.apiKeyId)) {
+      return c.json({ error: 'a key minted by an OIDC exchange cannot mint API keys', code: 'oidc_key_forbidden' }, 403);
+    }
     const body = z.object({
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),
@@ -1375,7 +1390,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND (expires_at IS NULL OR expires_at > now())
            -- Delegated sandbox keys have their own caps (sandboxKeys.ts), so an
            -- agent tree minting them never uses up the keys its owner mints.
-           AND sandbox_id IS NULL`);
+           AND sandbox_id IS NULL
+           -- OIDC-minted keys too (oidc/service.ts): one per running CI job.
+           AND oidc_trust_id IS NULL`);
       const used = Number((live as any[])[0]?.n ?? 0);
       if (used >= keyCap) return { used };
       await tx.insert(apiKeys).values({

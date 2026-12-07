@@ -237,6 +237,7 @@ func (f *file) Write(ctx context.Context, data []byte, off int64) (uint32, sysca
 	if f.n.s.opts.ReadOnly {
 		return 0, syscall.EROFS
 	}
+	defer f.n.s.touchKid(f.n)()
 	h, done, errno := f.use()
 	defer done()
 	if errno != 0 {
@@ -380,6 +381,7 @@ func (f *file) Allocate(ctx context.Context, off uint64, size uint64, mode uint3
 	if f.n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
+	defer f.n.s.touchKid(f.n)()
 	h, done, errno := f.use()
 	defer done()
 	if errno != 0 {

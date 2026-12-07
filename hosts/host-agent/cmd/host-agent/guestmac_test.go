@@ -1,6 +1,12 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // The MAC is the only piece of a guest's addressing that travels inside the
 // snapshot, so it is the only one a restored VM still carries. network.go mints
@@ -93,4 +99,69 @@ func TestChRestoreSourceDirHandlesEveryRestoreSite(t *testing.T) {
 	if got := chRestoreSourceDir([]string{"/usr/local/bin/cloud-hypervisor", "--restore"}); got != "" {
 		t.Errorf("truncated argv: got %q, want \"\"", got)
 	}
+}
+
+// setGuestMACScript on a fake guest root, with an `ip` that records each call
+// and what eth0's accept_dad read at that moment. The bounce re-adds the IPv6
+// link-local address; with DAD on it stays tentative for 1-2 s and its later
+// flag change reached a Chromium the restore had already started, which failed
+// navigations with net::ERR_NETWORK_CHANGED (10 of 90 first navigations of
+// bare Dev browsers, 2026-12-04). So DAD must be off before the link goes down.
+func TestSetGuestMACTurnsDADOffBeforeTheLinkBounce(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	run := func(t *testing.T, cur, want string) (calls []string, dad, out string) {
+		root, bin := t.TempDir(), t.TempDir()
+		write := func(p, s string, mode os.FileMode) {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(s), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		addr := filepath.Join(root, "sys/class/net/eth0/address")
+		dadFile := filepath.Join(root, "proc/sys/net/ipv6/conf/eth0/accept_dad")
+		log := filepath.Join(root, "ip.log")
+		write(addr, cur+"\n", 0o644)
+		write(dadFile, "1\n", 0o644) // the kernel's default for an interface
+		// The fake ip: logs its argv with accept_dad as it reads then, and applies an address change.
+		write(filepath.Join(bin, "ip"), `#!/bin/sh
+echo "$* dad=$(cat "$PT_SETMAC_ROOT/proc/sys/net/ipv6/conf/eth0/accept_dad")" >>"$PT_SETMAC_ROOT/ip.log"
+[ "$3 $4" = "eth0 address" ] && echo "$5" >"$PT_SETMAC_ROOT/sys/class/net/eth0/address"
+exit 0
+`, 0o755)
+		cmd := exec.Command("sh", "-c", setGuestMACScript(want))
+		cmd.Env = append(os.Environ(), "PT_SETMAC_ROOT="+root, "PATH="+bin+":"+os.Getenv("PATH"))
+		b, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("script: %v\n%s", err, b)
+		}
+		l, _ := os.ReadFile(log)
+		d, _ := os.ReadFile(dadFile)
+		return strings.Split(strings.TrimSpace(string(l)), "\n"), strings.TrimSpace(string(d)), string(b)
+	}
+
+	t.Run("a clone on the template's MAC gets the new one with DAD already off", func(t *testing.T) {
+		calls, dad, out := run(t, "02:42:00:00:00:07", "02:42:00:00:32:af")
+		want := []string{
+			"link set eth0 down dad=0",
+			"link set eth0 address 02:42:00:00:32:af dad=0",
+			"link set eth0 up dad=0",
+		}
+		if strings.Join(calls, "|") != strings.Join(want, "|") {
+			t.Errorf("ip calls:\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(want, "\n"))
+		}
+		if dad != "0" || out != "02:42:00:00:32:af" {
+			t.Errorf("accept_dad %q, reported MAC %q", dad, out)
+		}
+	})
+
+	t.Run("a guest already on its MAC is not bounced", func(t *testing.T) {
+		calls, _, out := run(t, "02:42:00:00:32:af", "02:42:00:00:32:af")
+		if len(calls) != 1 || calls[0] != "" || out != "02:42:00:00:32:af" {
+			t.Errorf("ip calls %q, reported MAC %q", calls, out)
+		}
+	})
 }
