@@ -26,7 +26,6 @@
     "terminal",
     "---Templates & builds---",
     "templates",
-    "declarative-builder",
     "---Volumes---",
     "volumes",
     "volumes-files",

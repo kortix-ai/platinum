@@ -816,7 +816,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     const why = unavailable(l, limits, templatesReady.has(l.image));
     if (why) { refused.set(p.label, why); continue; }
     if ((cooldown.get(`${orgId}|${k}`)?.until ?? 0) > now) continue;
-    demand.push({ pool: k, label: p.label, queued: p.n, unbound: unbound.get(k)?.length ?? 0, oldestQueuedAt: p.oldest });
+    demand.push({ pool: k, label: p.label, queued: p.n, unbound: unbound.get(k)?.length ?? 0, oldestQueuedAt: p.oldest, priority: l.priority });
   }
   await recordRefusals(orgId, enabled.map((r) => r.fullName), refused, now);
   // Room: this process's spawn cap, and the spawn rate limits (abuseResponse.ts:

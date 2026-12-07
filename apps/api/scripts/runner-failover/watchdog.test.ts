@@ -414,7 +414,7 @@ describe('config', () => {
     expect(c.repos).toEqual(['acme/app', 'acme/web']);
     expect(c.healthUrl).toBe('https://api.platinum.dev/v1/runners/readyz');
     expect(c.failAfter).toBe(2);
-    expect(Object.keys(c.variables)).toEqual(['CI_RUNNER_S', 'CI_RUNNER_M', 'CI_RUNNER_L', 'CI_RUNNER_XL', 'CI_RUNNER_M_2204', 'CI_RUNNER_L_2204', 'CI_RUNNER_DEPLOY']);
+    expect(Object.keys(c.variables)).toEqual(['CI_RUNNER_S', 'CI_RUNNER_M', 'CI_RUNNER_L', 'CI_RUNNER_XL', 'CI_RUNNER_M_2204', 'CI_RUNNER_L_2204', 'CI_RUNNER_DEPLOY', 'CI_RUNNER_GATE']);
     const drill = loadConfig({ RUNNERS_FAILOVER_CONFIG: `${import.meta.dir}/../../../../.github/runner-failover.json`, RUNNERS_FAILOVER_HEALTH_URL: 'https://httpstat.us/503' });
     expect(drill.healthUrl).toBe('https://httpstat.us/503');
     expect(() => loadConfig({ RUNNERS_FAILOVER_CONFIG: `${import.meta.dir}/../../../../.github/runner-failover.json`, RUNNERS_FAILOVER_REPOS: 'bad repo;rm' })).toThrow();

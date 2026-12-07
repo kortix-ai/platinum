@@ -12,7 +12,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql, type SQL } from
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeTags } from '../db/schema';
-import { K, oneSyncMode, retiredBool, VOL_EAGER_EMPTY_MAX_GIB, volLimits, volStoredBytesFactor } from '../config';
+import { K, oneSyncMode, retiredBool, VOL_EAGER_EMPTY_MAX_GIB, VOL_GROW_MAX_GIB, VOL_SIZE_CLASSES_GIB, volLimits, volStoredBytesFactor } from '../config';
 import { maxTags } from './policy';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -445,6 +445,12 @@ export async function createVolume(orgId: string, opts: {
   fsType?: FsType;
   /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
   legacyHandoff?: LegacyHandoff;
+  /**
+   * The size class (GiB) to make it at, for a caller that knows how much its
+   * first mount will write (a runner cache's size_gb, runners/apiCaches.ts).
+   * Absent = the org's new-volume class. Never past the org's per-volume limit.
+   */
+  sizeGiB?: number;
   /** The volume's own history retention (vol/retention.ts parseRetention); absent or null: the default policy. Block only. */
   retention?: VolumeRetention | null;
 }): Promise<VolumeRecord> {
@@ -458,6 +464,14 @@ export async function createVolume(orgId: string, opts: {
     if (opts.retention) throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
     return createSharedfsVolume(orgId, name!, temporary, opts.author, t0);
   }
+  // Made at the org's new-volume class, not its ceiling: it grows on demand
+  // (growOnDemand), and a mount's host costs scale with the image size. A
+  // caller's own class (opts.sizeGiB) is one the org may have.
+  const ceilingGiB = volLimits(orgId).volMaxGiB;
+  const sizeGiB = opts.sizeGiB ?? volLimits(orgId).volNewGiB;
+  if (opts.sizeGiB !== undefined && (!(VOL_SIZE_CLASSES_GIB as readonly number[]).includes(sizeGiB) || sizeGiB > ceilingGiB)) {
+    throw new VolConflict(400, 'bad_request', `a volume is made at a size class within the organization's limit (${ceilingGiB} GiB), not ${sizeGiB} GiB`);
+  }
   const s3 = requireS3();
   // The empty-image receipt belongs to the host's object store, but the CP
   // performs the copy. Both must name the SAME store and namespace; accepting
@@ -468,9 +482,6 @@ export async function createVolume(orgId: string, opts: {
   // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
   const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
   if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
-  // Made at the org's new-volume class, not its ceiling: it grows on demand
-  // (growOnDemand), and a mount's host costs scale with the image size.
-  const sizeGiB = volLimits(orgId).volNewGiB;
   const empty = await emptyImage(gw.fingerprint, sizeGiB);
   if (!empty) {
     await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
@@ -586,7 +597,7 @@ export async function assertNameFree(orgId: string, name: string): Promise<void>
  * org's cache budget bounds it), and never grown (no sandbox mounts it; a
  * restore's fork of it grows as any fork does).
  */
-export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean; cache?: boolean } = {}): Promise<VolumeRecord> {
+export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean; cache?: boolean; sizeGiB?: number } = {}): Promise<VolumeRecord> {
   const t0 = Date.now();
   const nameProblem = volumeNameProblem(name);
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
@@ -611,8 +622,12 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   // does not stretch to the classes an override reaches past VOL_GROW_MAX_GIB
   // (past about 64 TiB its inode count overflows); a larger class is reached
   // by a create at that class, whose empty image is made for it. A root disk
-  // keeps its sandbox's size: that is /resize's to change.
-  const growTo = opts.root || opts.cache || !retiredBool(K.VOL_FORK_GROW, true) ? 0 : Math.min(volLimits(src.orgId).volNewGiB, VOL_EAGER_EMPTY_MAX_GIB) * GIB;
+  // keeps its sandbox's size: that is /resize's to change. A caller's own
+  // class (opts.sizeGiB, a runner cache's size_gb) can take it further, as
+  // far as a volume grows on demand (VOL_GROW_MAX_GIB) within the org's limit.
+  const eager = Math.min(volLimits(src.orgId).volNewGiB, VOL_EAGER_EMPTY_MAX_GIB);
+  const asked = opts.sizeGiB ? Math.min(opts.sizeGiB, volLimits(src.orgId).volMaxGiB, VOL_GROW_MAX_GIB) : 0;
+  const growTo = opts.root || opts.cache || !retiredBool(K.VOL_FORK_GROW, true) ? 0 : Math.max(eager, asked) * GIB;
   const grown = growTo > Number(at.sizeBytes) ? await growCommitFiles(s3, src.orgId, at, srcDir, dstDir, growTo) : null;
   if (!grown) await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at), true);
   const ref = { ...refOf(at), ...(grown ?? {}) };

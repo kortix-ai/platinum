@@ -249,6 +249,14 @@ export function requiredScope(method: string, path: string): { resource: Resourc
     if (placed) return { resource: placed, action: 'read' };
   }
   if (resource === 'sandboxes' && /\/terminal$/.test(path)) return { resource, action: 'write' };
+  // Named runner caches (api/runnerCaches.ts) are written only by runner VMs,
+  // which are sandboxes: graded as sandboxes, so a key that creates runners can
+  // list and drop their caches without '*'. So are the live runner counts
+  // (GET /v1/runners/live), which another region's runner create asks with
+  // the creating key itself (runners/runnerPeers.ts).
+  if (resource === null && /^\/v1\/runners\/(?:caches(?:\/[^/]+)?|live)$/.test(path)) {
+    return { resource: 'sandboxes', action: method === 'GET' || method === 'HEAD' ? 'read' : 'write' };
+  }
   // Browser credentials (browsers/credentials.ts) are login secrets: storing, listing, changing and
   // deleting them is a secrets capability, never a browsers one. A browsers:write key attaches one
   // to a browser and signs in with it (/v1/browsers/:id/credentials, /v1/browsers/:id/login, graded

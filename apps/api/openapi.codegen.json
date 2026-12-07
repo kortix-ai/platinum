@@ -17,6 +17,309 @@
       }
     },
     "schemas": {
+      "RunnerSpec": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "size"
+        ],
+        "description": "Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = \"api\". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed.",
+        "properties": {
+          "size": {
+            "type": "string",
+            "enum": [
+              "2vcpu",
+              "4vcpu",
+              "8vcpu",
+              "16vcpu",
+              "32vcpu"
+            ],
+            "description": "4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused."
+          },
+          "image": {
+            "type": "string",
+            "enum": [
+              "ubuntu-2404",
+              "ubuntu-2204"
+            ],
+            "default": "ubuntu-2404"
+          },
+          "caches": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/RunnerCacheRequest"
+            },
+            "description": "Named caches: each VM mounts its own copy of the cache at path. POST /v1/sandboxes/{id}/runner/finish with success true makes the copies the caches' next versions (last finish wins); anything else discards them."
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 86400,
+            "default": 3600,
+            "description": "Hard lifetime: the VM is deleted past it. Same as the top-level ttl_seconds; send one."
+          }
+        }
+      },
+      "RunnerCacheRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag",
+          "path"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$",
+            "description": "The cache, per organization. Made on first use (empty)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts)."
+          },
+          "size_gb": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "The room this VM's copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization's per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs."
+          }
+        }
+      },
+      "RunnerCache": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "volume_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The cache version this VM's copy started from; null when the cache had none (first use)."
+          },
+          "fork_volume_id": {
+            "type": "string",
+            "description": "This VM's own copy, mounted at path."
+          }
+        },
+        "required": [
+          "tag",
+          "path",
+          "volume_id",
+          "fork_volume_id"
+        ]
+      },
+      "RunnerInfo": {
+        "type": "object",
+        "properties": {
+          "size": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "caches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunnerCache"
+            }
+          }
+        },
+        "required": [
+          "size",
+          "image",
+          "expires_at",
+          "caches"
+        ]
+      },
+      "RunnerFinished": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "finished_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "caches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "tag": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "fork_volume_id": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "type": "string",
+                  "enum": [
+                    "promoting",
+                    "discarding"
+                  ],
+                  "description": "promoting: becomes the cache's next version once the VM's mount has saved, unless a later finish already won."
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "description": "delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it."
+          }
+        },
+        "required": [
+          "id",
+          "success",
+          "deleted",
+          "caches"
+        ]
+      },
+      "RunnerLive": {
+        "type": "object",
+        "description": "The organization's live runner VMs and its runner limits. This region's by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer.",
+        "properties": {
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The region that answered."
+          },
+          "api_runners": {
+            "type": "integer",
+            "description": "Live runner VMs made through POST /v1/sandboxes with `runner`."
+          },
+          "runners": {
+            "type": "integer",
+            "description": "Those plus the organization's live GitHub runner VMs."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/RunnerLimits"
+          },
+          "regions": {
+            "$ref": "#/components/schemas/RunnerLiveRegions"
+          }
+        },
+        "required": [
+          "region",
+          "api_runners",
+          "runners",
+          "limits"
+        ]
+      },
+      "RunnerLimits": {
+        "type": "object",
+        "properties": {
+          "api_runners": {
+            "type": "integer",
+            "description": "The most API runner VMs live at once (429 runner_limit_reached past it)."
+          },
+          "api_runner_vcpus": {
+            "type": "integer",
+            "description": "The most vCPUs one API runner VM may have (403 runner_size_over_cap)."
+          },
+          "runners": {
+            "type": "integer",
+            "description": "The most runner VMs of every kind live at once (429 runner_limit)."
+          }
+        },
+        "required": [
+          "api_runners",
+          "api_runner_vcpus",
+          "runners"
+        ]
+      },
+      "RunnerLiveRegions": {
+        "type": "object",
+        "description": "With ?regions=all: the regions that did not answer (their runners are not in the counts).",
+        "properties": {
+          "unavailable": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "unavailable"
+        ]
+      },
+      "RunnerCacheEntry": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "volume_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The current version; null before a first successful finish."
+          },
+          "size_gb": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "used_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "versions": {
+            "type": "integer",
+            "description": "Versions promoted so far."
+          },
+          "open_copies": {
+            "type": "integer",
+            "description": "Copies held by runner VMs, not yet settled."
+          },
+          "last_used_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "committed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "BlockedProtocol": {
         "type": "string",
         "enum": [
@@ -4149,7 +4452,10 @@
           "expires_at": {
             "type": "string",
             "format": "date-time",
-            "description": "Present when the create set ttl_seconds: the sandbox is deleted at this time."
+            "description": "Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time."
+          },
+          "runner": {
+            "$ref": "#/components/schemas/RunnerInfo"
           },
           "exposed": {
             "type": "array",
@@ -6814,10 +7120,157 @@
           "used",
           "cap"
         ]
+      },
+      "OidcTrust": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "audience": {
+            "type": "string"
+          },
+          "subject_pattern": {
+            "type": "string"
+          },
+          "claims": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ttl_seconds": {
+            "type": "integer"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "issuer",
+          "audience",
+          "subject_pattern",
+          "claims",
+          "scopes",
+          "ttl_seconds",
+          "created_at"
+        ]
       }
     }
   },
   "paths": {
+    "/v1/auth/oidc/trusts/{id}": {
+      "delete": {
+        "operationId": "deleteV1AuthOidcTrustsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "keys_revoked": {
+                      "type": "integer",
+                      "description": "Live keys revoked: those the trust minted that had not expired, and the keys minted from them."
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "keys_revoked"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1AuthOidcTrustsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcTrust"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/credentials/{id}": {
       "delete": {
         "operationId": "deleteV1BrowsersCredentialsId",
@@ -7841,6 +8294,53 @@
                   "required": [
                     "name",
                     "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/runners/caches/{tag}": {
+      "delete": {
+        "operationId": "deleteV1RunnersCachesTag",
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "tag": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "tag"
                   ]
                 }
               }
@@ -9863,6 +10363,128 @@
         }
       }
     },
+    "/v1/auth/oidc/trusts": {
+      "get": {
+        "operationId": "getV1AuthOidcTrusts",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "trusts": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/OidcTrust"
+                      }
+                    }
+                  },
+                  "required": [
+                    "trusts"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1AuthOidcTrusts",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "issuer",
+                  "audience",
+                  "subject_pattern",
+                  "scopes"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "issuer": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "description": "https issuer URL: https://token.actions.githubusercontent.com, https://gitlab.com (or a self-managed GitLab), https://agent.buildkite.com, or any OIDC issuer with a discovery document."
+                  },
+                  "audience": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "description": "The aud the CI job requests its token for; must match exactly."
+                  },
+                  "subject_pattern": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "description": "Glob on the token's sub (* any run of characters, ? one). On GitHub Actions, gitlab.com and Buildkite it must pin your tenant: repo:<owner>/..., project_path:<group>/..., organization:<slug>:..., or an exact-value tenant claim."
+                  },
+                  "claims": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "maxLength": 512
+                    },
+                    "maxProperties": 16,
+                    "description": "More claims that must match: claim name to glob."
+                  },
+                  "scopes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "description": "Scopes of each minted key, as for API keys."
+                  },
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 86400,
+                    "default": 3600,
+                    "description": "Lifetime of each minted key."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcTrust"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/billing/events": {
       "get": {
         "operationId": "getV1BillingEvents",
@@ -11752,6 +12374,78 @@
         }
       }
     },
+    "/v1/runners/caches": {
+      "get": {
+        "operationId": "getV1RunnersCaches",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "caches": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/RunnerCacheEntry"
+                      }
+                    }
+                  },
+                  "required": [
+                    "caches"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/runners/live": {
+      "get": {
+        "operationId": "getV1RunnersLive",
+        "parameters": [
+          {
+            "name": "regions",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`all` counts every region the organization may use; without it, this region only."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerLive"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes": {
       "get": {
         "operationId": "getV1Sandboxes",
@@ -12140,11 +12834,15 @@
                     "type": "integer",
                     "minimum": 60,
                     "maximum": 86400,
-                    "description": "Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime."
+                    "description": "Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime (3600 for a runner)."
+                  },
+                  "runner": {
+                    "$ref": "#/components/schemas/RunnerSpec"
                   },
                   "metadata": {
                     "type": "object",
-                    "additionalProperties": true
+                    "additionalProperties": true,
+                    "description": "The key `runner` is reserved (set only on runner VMs) and dropped from a caller's metadata."
                   },
                   "expose": {
                     "type": "array",
@@ -15463,6 +16161,88 @@
         }
       }
     },
+    "/v1/auth/oidc/exchange": {
+      "post": {
+        "operationId": "postV1AuthOidcExchange",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "token"
+                ],
+                "properties": {
+                  "token": {
+                    "type": "string",
+                    "maxLength": 16384,
+                    "description": "The CI job's OIDC identity token (a JWT)."
+                  },
+                  "org_id": {
+                    "type": "string",
+                    "description": "Which organization, when the token matches trusts of more than one."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "api_key": {
+                      "type": "string",
+                      "description": "A pt_live_ key, shown once."
+                    },
+                    "key_id": {
+                      "type": "string"
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "org_id": {
+                      "type": "string"
+                    },
+                    "scopes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "trust_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "api_key",
+                    "key_id",
+                    "expires_at",
+                    "org_id",
+                    "scopes",
+                    "trust_id"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/profiles/{id}/rollback": {
       "post": {
         "operationId": "postV1BrowsersProfilesIdRollback",
@@ -17250,6 +18030,70 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/runner/finish": {
+      "post": {
+        "operationId": "postV1SandboxesIdRunnerFinish",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "success"
+                ],
+                "description": "End a runner VM (one made with `runner`): with success true its cache copies stop cleanly and become the caches' next versions; otherwise they are discarded. Then the VM is deleted.",
+                "properties": {
+                  "success": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerFinished"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerFinished"
+                }
+              }
+            }
           }
         }
       }

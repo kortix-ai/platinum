@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import gutil as g
 from core import Fail, Skip, check
 
 WEB = {
@@ -135,8 +136,8 @@ def _web_key(src: pathlib.Path) -> str:
 
 
 def _bun() -> str:
-    b = shutil.which("bun") or "/usr/local/bin/bun"
-    if not os.path.exists(b):
+    b = g.find_tool("bun")
+    if not b:
         raise Skip("no bun to serve the web app locally")
     return b
 

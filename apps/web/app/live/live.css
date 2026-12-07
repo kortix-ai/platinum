@@ -1,7 +1,7 @@
 /* The embeddable live view (live-page.tsx). Self-contained: it sits inside another site's iframe, so it takes
    nothing from the dashboard's or the landing's styles. Its frame (notices, tab strip, toolbar, footer) is drawn
    as a default desktop Chrome window (owner, 12-06): neutral greys, the system font, light or dark by the colour
-   scheme (in an iframe, the embedding element's), and none of Platinum's colours. The screen stays black. */
+   scheme (in an iframe, the embedding element's), and none of Platinum's colours, the page's letterbox included. */
 .lv-root {
   --lv-frame: #dee1e6; --lv-toolbar: #ffffff; --lv-text: #202124; --lv-dim: #5f6368; --lv-icon: #5f6368;
   --lv-sep: #a8abb0; --lv-tab-hover: #ebedf0; --lv-omni: #f1f3f4; --lv-omni-hover: #e8eaed; --lv-omni-focus: #ffffff;
@@ -84,8 +84,9 @@
 .lv-take.on:hover:not(:disabled) { background: color-mix(in srgb, var(--lv-blue-soft) 86%, var(--lv-blue)); }
 .lv-btn-quiet { color: var(--lv-blue-text); }
 
-.lv-screen { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; }
-.lv-screen.driving { box-shadow: inset 0 0 0 2px #a78bfa; }
+/* the page's letterbox is the frame's grey, light or dark (never black); the ring while the person drives is the frame's blue */
+.lv-screen { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: var(--lv-frame); }
+.lv-screen.driving { box-shadow: inset 0 0 0 2px var(--lv-blue); }
 .lv-canvas { display: block; max-width: 100%; max-height: 100%; outline: none; }
 .lv-msg-over { position: absolute; display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-radius: 8px; background: var(--lv-toolbar);
   color: var(--lv-text); box-shadow: var(--lv-shadow); }
