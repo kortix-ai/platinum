@@ -37,3 +37,12 @@ export const IDEM_KEY_MAX = 255;
 export function idemKeyInvalid(key: string): boolean {
   return key.length < IDEM_KEY_MIN || key.length > IDEM_KEY_MAX;
 }
+
+/**
+ * Whose key it is: apiKeyId ?? userId ?? 'org'. Keys are per ACTOR, never
+ * org-wide (the sandboxIdempotencyKeys comment in db/schema.ts). The create
+ * and the runner wrapper's replay check (runners/apiRunner.ts) both use this.
+ */
+export function idemActorKey(auth: { apiKeyId?: string | null; userId?: string | null }): string {
+  return auth.apiKeyId ?? auth.userId ?? 'org';
+}

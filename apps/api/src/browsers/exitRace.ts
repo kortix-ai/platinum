@@ -28,7 +28,9 @@
 // unknown. One guest lookup through the exit (ipinfo.io) waited out its 15 s, then the check URL
 // took the rest; the host's CONNECT through the provider may take 15 s and be tried once more.
 // With the race on, a create that gets no exit from the asked country, nor any, within the budget
-// fails at once with 502 proxy_exit_unreachable naming the country and what each try saw.
+// gives the race up for one fresh session of the sandbox's own, checked in the guest (service.ts
+// exitStep); with that one dead too it fails with proxy_exit_unreachable naming the country and what
+// each try saw.
 //
 // The race runs beside the restore, so the create waits only for what is left of it once the
 // guest is up; the host's first grant of the sandbox waits for the winner
