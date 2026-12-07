@@ -131,6 +131,22 @@ class World:
         mode = self.mode()
         if mat is None:
             pass
+        elif mode == "evict_retried" and self.flag_on():  # the first wait timed out; the retry deferred
+            first, ev["id"] = ev["id"], self._id("cmd")
+            mat.update(status="done", finishedAt=iso(now + 2.0))
+            ev.update(attempts=1, finishedAt=iso(now + 2.05))
+            self.events.append({"ts": iso(now + 1.0), "kind": "cmd_retry", "severity": "warn",
+                                "context": {"commandId": ev["id"], "retriedFrom": first, "op": "template.evict",
+                                            "reason": "template.evict deferred: materialize in flight: context deadline exceeded"}})
+            self.events.append({"ts": iso(now + 2.06), "kind": "template_evict_deferred", "severity": "info",
+                                "context": {"commandId": ev["id"], "op": "template.evict", "deferredMs": 950}})
+        elif mode == "evict_lost":  # main's unlink met a file the writer had just published: retried
+            first, ev["id"] = ev["id"], self._id("cmd")
+            mat.update(status="done", finishedAt=iso(now + 1.0))
+            ev.update(attempts=1, finishedAt=iso(now + 1.5))
+            self.events.append({"ts": iso(now + 0.5), "kind": "cmd_retry", "severity": "warn",
+                                "context": {"commandId": ev["id"], "retriedFrom": first, "op": "template.evict",
+                                            "reason": "unlinkat /data/templates/org__giga: directory not empty"}})
         elif mode == "serialized" and self.flag_on():
             mat.update(status="done", finishedAt=iso(now + 2.0))
             ev.update(finishedAt=iso(now + 2.05))
@@ -235,6 +251,31 @@ class DeleteDuringMaterialize(unittest.TestCase):
         self.assertIn("no attempt met a writer", str(err))
         self.assertEqual(w.templates, 4)
         self.assertNotIn("exercised_attempt", ctx.metrics)
+
+    def test_an_eviction_retried_under_a_new_id_is_still_the_deletes(self):
+        w = World(["evict_retried"])
+        ctx, _, err = run(w)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.timings.get("evict_deferred"), [950.0])
+        w = World(["evict_lost"])
+        _, _, err = run(w)
+        self.assertIsInstance(err, Fail)
+        self.assertIn("directory not empty", str(err))
+
+    def test_a_delete_that_beat_the_enqueue_sends_the_next_delete_later(self):
+        w = World(["serialized"])
+        real = w.materialize
+
+        def late_enqueue(tid):
+            if w.attempt == 0:
+                w.release.setdefault(tid, threading.Event()).wait(5)
+                return 409, {"code": "template_deprecated"}, 1.0
+            return real(tid)
+        w.materialize = late_enqueue
+        ctx, _, err = run(w, first=0.05)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics.get("delete_after_s"), 0.1)
+        self.assertIn("nothing was queued", ctx.notes[0])
 
     def test_an_early_eviction_sends_the_next_delete_later_then_passes(self):
         w = World(["early", "serialized"])

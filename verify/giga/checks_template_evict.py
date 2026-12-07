@@ -320,7 +320,7 @@ def attempt(ctx, admin, settings, src, name, delay_s):
     code, b = seen["materialize"]
     host, cmd = (b or {}).get("host_id"), (b or {}).get("command_id")
     if seen["delete"] is not None and (not host or not cmd):  # the DELETE reached the API before the enqueue
-        return {"exercised": False, "why": f"materialize answered {code} {str(b)[:120]} after the delete: nothing was queued", "dir": -1}
+        return {"exercised": False, "why": f"materialize answered {code} {str(b)[:120]} after the delete: nothing was queued", "dir": 1}
     if seen["delete"] is None:
         why, d = miss(seen, None, [])
         return {"exercised": False, "why": why, "dir": d}
@@ -330,9 +330,12 @@ def attempt(ctx, admin, settings, src, name, delay_s):
         mat_ids = lineage({cmd}, events)
         mat = newest(_rows(ctx, admin, "template.materialize"), mat_ids)
         ev_rows = _rows(ctx, admin, "template.evict")
-        first = [r for r in ev_rows if r.get("id") in seen["evicts"] and r.get("hostId") == host]
-        ev_ids = lineage({r.get("id") for r in first}, events)
-        evicts = [r for r in (newest(ev_rows, lineage({r.get("id")}, events)) for r in first) if r]
+        # Each eviction the DELETE queued, followed through its retries first (a retry rewrites the row under a
+        # new id), then kept when its row is on the materializing host.
+        mine = [(c, newest(ev_rows, c)) for c in (lineage({i}, events) for i in seen["evicts"])]
+        mine = [(c, r) for c, r in mine if r and r.get("hostId") == host]
+        ev_ids = set().union(*(c for c, _ in mine))
+        evicts = [r for _, r in mine]
         if settled([mat] + evicts) or time.time() > end:
             break
         time.sleep(3)
