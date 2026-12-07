@@ -154,19 +154,30 @@ async function runningTree(rootId: string): Promise<{ id: string; hostId: string
 }
 
 /**
- * Stops the running members of every tree whose spend reached its cap. A capped sandbox is
- * looked at while it runs or has children (a stopped parent's running children still spend).
- * Returns how many stops it enqueued.
+ * The capped sandboxes the reap looks at: live, with a cap, and running or
+ * the parent of a live child. `deleted_at IS NULL AND max_cost_micros IS NOT
+ * NULL` is sandboxes_live_budget_idx's predicate, so the ORDER BY id walk reads
+ * that small index alone. Prod 2026-12-07, before the index: the walk went over
+ * sandboxes_live_state_idx and fetched every live row (~80k, of which a few
+ * dozen have a cap), 25 s every 30 s. Exported so the tests plan this exact
+ * statement.
  */
-export async function reapSandboxBudgets(): Promise<number> {
-  const rows = await db.execute(sql`
+export const budgetCandidatesSql = (limit: number) => sql`
     SELECT c.id, c.org_id, c.created_at, c.max_cost_micros
       FROM ${sandboxes} c
      WHERE c.deleted_at IS NULL AND c.max_cost_micros IS NOT NULL
        AND (c.state = 'running' OR EXISTS (SELECT 1 FROM ${sandboxes} k WHERE k.parent_id = c.id AND k.deleted_at IS NULL))
      ORDER BY c.id
-     LIMIT ${REAP_BATCH}
-  `) as any[];
+     LIMIT ${limit}
+  `;
+
+/**
+ * Stops the running members of every tree whose spend reached its cap. A capped sandbox is
+ * looked at while it runs or has children (a stopped parent's running children still spend).
+ * Returns how many stops it enqueued.
+ */
+export async function reapSandboxBudgets(): Promise<number> {
+  const rows = await db.execute(budgetCandidatesSql(REAP_BATCH)) as any[];
   let stopped = 0;
   for (const r of rows) {
     try {
