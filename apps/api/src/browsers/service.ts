@@ -1749,7 +1749,9 @@ async function claimFromPool(
   if (input.captcha) {
     try {
       if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
-      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null);
+      // First-page block recovery (blockRecovery.ts) as a cold create decides it: the org's grant, read now. A
+      // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
+      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover: blockRecoveryEnabled(auth.orgId) });
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
       throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
