@@ -330,7 +330,7 @@ export async function liveSandboxesOn(template: string, orgId: string | null): P
 }
 
 const DAY = 86_400_000;
-/** A build is up to 100 minutes and the boot check up to 10; a row untouched for longer belongs to a leader that is gone. */
+/** A build is up to 100 minutes and the boot check up to about 13 (a 5 min boot, then SMOKE_JOB_MS); a row untouched for longer belongs to a leader that is gone. */
 export const STALE_MS = 2 * 60 * 60_000 + 30 * 60_000;
 /** A failed build is retried after this, not at the next request. An interrupted one does not wait. */
 export const FAILED_RETRY_MS = 6 * 3600_000;
