@@ -60,6 +60,12 @@ mock.module('../browsers/proxy', () => ({
   checkProxy: () => { calls.checks++; },
 }));
 mock.module('../audit', () => ({ ...real.audit, audit: async (_c: any, action: string) => { calls.audits.push(action); } }));
+// An in-process create (the vendor compat layers) is marked by internalAuth; here, by a test header.
+const realInternal = await import('../internalRequest');
+mock.module('../internalRequest', () => ({
+  ...realInternal,
+  internalAuth: (req: Request) => (req.headers.get('x-test-in-process') ? { orgId: 'org_fixture', role: 'member' } : undefined),
+}));
 mock.module('../config', () => ({
   ...real.config, browsersEnabled: () => true,
   browserRegionFor: (orgId: string) => (orgId === 'org_fixture' ? org.preset : null),
@@ -146,6 +152,17 @@ test('a region the create names wins over the org default', async () => {
 test('an org default the org may no longer use is no default: the create lands as before', async () => {
   org.preset = 'us-east'; org.granted = false;
   const r = await create({ name: 'plain' });
+  expect(r.status).toBe(201);
+  expect(calls.regional).toEqual([]);
+  expect(calls.regions).toEqual([undefined]);
+});
+
+test('an in-process create (a vendor compat layer) never takes the org default: it lands as before', async () => {
+  org.preset = 'us-east';
+  const r = await app.request('/v1/browsers', {
+    method: 'POST', body: JSON.stringify({ name: 'compat' }),
+    headers: { authorization: 'Bearer pt_live_fixture', 'content-type': 'application/json', 'x-test-in-process': '1' },
+  });
   expect(r.status).toBe(201);
   expect(calls.regional).toEqual([]);
   expect(calls.regions).toEqual([undefined]);
