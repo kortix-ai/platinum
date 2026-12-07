@@ -231,9 +231,9 @@ function declaredChecksum(req: Request, trailers: Map<string, string>): Declared
  * mismatch errors the stream with a SigV4BodyError, and the last chunk is
  * held back until they match, so nothing reading it can take an altered body
  * for a whole one. `checksum()` is the declared checksum, once the body has
- * ended and matched it.
+ * ended and matched it; `algo`, its algorithm, is known before the body is read.
  */
-export function verifiedBody(req: Request, p: SigV4Request, signingKey: Buffer): { body: ReadableStream<Uint8Array>; length: number | null; checksum: () => { algo: ChecksumAlgo; value: string } | null } {
+export function verifiedBody(req: Request, p: SigV4Request, signingKey: Buffer): { body: ReadableStream<Uint8Array>; length: number | null; algo: ChecksumAlgo | null; checksum: () => { algo: ChecksumAlgo; value: string } | null } {
   const raw = req.body ?? new ReadableStream<Uint8Array>({ start(c) { c.close(); } });
   const md5 = req.headers.get('content-md5')?.trim() ?? null;
   if (md5 !== null && !/^[A-Za-z0-9+/]{22}==$/.test(md5)) throw new SigV4BodyError('InvalidDigest', 'The Content-MD5 you specified is not valid.');
@@ -242,16 +242,17 @@ export function verifiedBody(req: Request, p: SigV4Request, signingKey: Buffer):
   let verified: { algo: ChecksumAlgo; value: string } | null = null;
   const ck = declared ? { d: declared, done: (value: string) => { verified = { algo: declared.algo, value }; } } : null;
   const checksum = () => verified;
+  const algo = declared?.algo ?? null;
   if (STREAMING.has(p.payload)) {
     const decoded = req.headers.get('x-amz-decoded-content-length');
     const length = decoded !== null && /^\d+$/.test(decoded) ? Number(decoded) : null;
     if (length === null) throw new SigV4BodyError('InvalidRequest', 'an aws-chunked body needs x-amz-decoded-content-length');
     const signed = p.payload !== STREAMING_UNSIGNED_TRAILER;
-    return { body: checkDigests(unchunk(raw, signed ? { key: signingKey, p } : null, length, trailers), null, md5, length, ck), length, checksum };
+    return { body: checkDigests(unchunk(raw, signed ? { key: signingKey, p } : null, length, trailers), null, md5, length, ck), length, algo, checksum };
   }
   const cl = req.headers.get('content-length');
   const length = cl !== null && /^\d+$/.test(cl) ? Number(cl) : null;
-  return { body: checkDigests(raw, /^[0-9a-f]{64}$/.test(p.payload) ? p.payload : null, md5, length, ck), length, checksum };
+  return { body: checkDigests(raw, /^[0-9a-f]{64}$/.test(p.payload) ? p.payload : null, md5, length, ck), length, algo, checksum };
 }
 
 function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md5b64: string | null, length: number | null, ck: { d: DeclaredChecksum; done: (v: string) => void } | null): ReadableStream<Uint8Array> {

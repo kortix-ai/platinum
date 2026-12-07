@@ -11,7 +11,7 @@ import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { hostCommands, hosts, sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
+import { apiKeys, hostCommands, hosts, sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
@@ -84,6 +84,9 @@ import {
 } from '../vol/source/service';
 import { openSourceKeys } from '../vol/source/keys';
 import { VOLUME_S3_PATH, volumeS3Credential } from './volumeS3';
+import { S3ConfigError, parseS3Config, withSection, type S3Config } from '../vol/s3Config';
+import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential } from '../vol/s3Credentials';
+import { scopeAllows } from '../scopes';
 import { publicApiUrl } from '../publicUrl';
 
 
@@ -487,15 +490,67 @@ export const volumesRoute = new Hono<Env>()
   // (api/volumeS3.ts): the key's public prefix and a secret derived from it.
   // The same answer every time, and it lives and dies with the key. A read
   // key makes a read-only credential (scopes.ts).
+  //
+  // With a `volume`, a SCOPED credential instead (vol/s3Credentials.ts): that
+  // one bucket, keys under `prefix`, `access` read or read-write, expiring
+  // after `ttl_seconds` (default 1 h, at most 7 days), and optionally the
+  // largest object and the Content-Types a write may have. Nothing is stored;
+  // it is the calling key narrowed, and dies with it or with the volume.
   .post('/s3-credentials', wrap(async (c) => {
     const auth = c.get('auth');
     if (!auth.apiKeyId?.startsWith('key_')) {
       return err(c, 400, 'bad_request', 'S3 credentials act as an API key: call this with the API key they should act as');
     }
-    const cred = await volumeS3Credential(auth.apiKeyId);
-    if (!cred) return err(c, 404, 'not_found', 'the API key is not live');
-    await audit(c, 'volume.s3_credentials', { resourceType: 'api_key', resourceId: auth.apiKeyId });
-    return c.json({ ...cred, endpoint: `${publicApiUrl(new URL(c.req.url).origin)}${VOLUME_S3_PATH}`, region: 'auto' });
+    const body = await jsonObjectBody(c.req);
+    const endpoint = `${publicApiUrl(new URL(c.req.url).origin)}${VOLUME_S3_PATH}`;
+    if (body.volume === undefined || body.volume === null) {
+      for (const k of ['prefix', 'access', 'ttl_seconds', 'max_object_bytes', 'content_types']) {
+        if (body[k] !== undefined) return err(c, 400, 'bad_request', `${k} scopes a credential to one volume: send volume too`);
+      }
+      const cred = await volumeS3Credential(auth.apiKeyId);
+      if (!cred) return err(c, 404, 'not_found', 'the API key is not live');
+      await audit(c, 'volume.s3_credentials', { resourceType: 'api_key', resourceId: auth.apiKeyId });
+      return c.json({ ...cred, endpoint, region: 'auto' });
+    }
+    if (typeof body.volume !== 'string' || !body.volume) return err(c, 400, 'bad_request', 'volume is a volume name or id');
+    const prefix = body.prefix ?? '';
+    if (typeof prefix !== 'string' || Buffer.byteLength(prefix) > 1024 || prefix.startsWith('/')) return err(c, 400, 'bad_request', 'prefix is a key prefix of at most 1024 bytes, without a leading "/"');
+    const access = body.access ?? 'read';
+    if (access !== 'read' && access !== 'read-write') return err(c, 400, 'bad_request', 'access is "read" or "read-write"');
+    if (access === 'read-write' && Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'volumes', 'write')) {
+      return err(c, 403, 'forbidden', 'this API key may not write volumes, so it cannot mint a read-write credential');
+    }
+    const ttl = body.ttl_seconds ?? SCOPED_TTL_DEFAULT_S;
+    if (!Number.isInteger(ttl) || ttl < 60 || ttl > SCOPED_TTL_MAX_S) return err(c, 400, 'bad_request', `ttl_seconds is 60 to ${SCOPED_TTL_MAX_S}`);
+    let limits: S3Config['upload'] | undefined;
+    try {
+      limits = parseS3Config({ upload: { max_object_bytes: body.max_object_bytes, content_types: body.content_types } })?.upload;
+    } catch (e) {
+      if (e instanceof S3ConfigError) return err(c, 400, 'bad_request', e.message.replace(/^upload\./, ''));
+      throw e;
+    }
+    const vol = await resolveVolume(auth.orgId, body.volume);
+    if (!vol) {
+      await throwIfElsewhere(auth.orgId, body.volume);
+      return err(c, 404, 'volume_not_found', 'volume not found');
+    }
+    const [key] = await db.select({ prefix: apiKeys.prefix }).from(apiKeys).where(and(eq(apiKeys.id, auth.apiKeyId), isNull(apiKeys.revokedAt))).limit(1);
+    if (!key) return err(c, 404, 'not_found', 'the API key is not live');
+    const now = Date.now();
+    const expiresAt = Math.floor(now / 1000) + ttl;
+    const cred = mintVolumeS3Credential({
+      orgId: auth.orgId, volumeId: vol.id, bucket: vol.name ?? body.volume, prefix, access, expiresAt,
+      apiKeyId: auth.apiKeyId, apiKeyPrefix: key.prefix, userId: auth.userId ?? null, issuedAt: now,
+      ...(limits?.max_object_bytes !== undefined ? { maxObjectBytes: limits.max_object_bytes } : {}),
+      ...(limits?.content_types ? { contentTypes: limits.content_types } : {}),
+    });
+    await audit(c, 'volume.s3_credentials', { resourceType: 'volume', resourceId: vol.id, metadata: { scoped: true, prefix, access, ttl_seconds: ttl, ...(limits ?? {}) } });
+    return c.json({
+      access_key_id: cred.accessKeyId, secret_access_key: cred.secretAccessKey, endpoint, region: 'auto',
+      bucket: vol.name, prefix, access, expires_at: new Date(expiresAt * 1000).toISOString(),
+      ...(limits?.max_object_bytes !== undefined ? { max_object_bytes: limits.max_object_bytes } : {}),
+      ...(limits?.content_types ? { content_types: limits.content_types } : {}),
+    });
   }))
 
   // Test connection before a volume exists (the create dialog).
@@ -741,6 +796,33 @@ export const volumesRoute = new Hono<Env>()
     }
     await audit(c, 'volume.delete', { resourceType: 'volume', resourceId: vol.id });
     return c.body(null, 204);
+  }))
+
+  // ── the volume as an S3 bucket (vol/s3Config.ts) ─────────────────────────
+  // Its CORS rules, lifecycle rules and upload limits. PUT replaces the whole
+  // configuration ({} or null clears it); PATCH replaces only the sections it
+  // names (null removes one), which is what the S3 ?cors and ?lifecycle calls
+  // send.
+  .get('/:v/s3-config', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return c.json(vol.s3Config ?? {});
+  }))
+
+  .put('/:v/s3-config', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const cfg = parseS3ConfigOr400(await jsonObjectBody(c.req));
+    return saveS3Config(c, vol, cfg);
+  }))
+
+  .patch('/:v/s3-config', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const body = await jsonObjectBody(c.req, { allowEmpty: false });
+    const parsed = parseS3ConfigOr400(Object.fromEntries(Object.entries(body).filter(([, v]) => v !== null)));
+    let cfg = (vol.s3Config ?? null) as S3Config | null;
+    for (const k of ['cors', 'lifecycle', 'upload'] as const) {
+      if (k in body) cfg = withSection(cfg, k, parsed?.[k] ?? null);
+    }
+    return saveS3Config(c, vol, cfg);
   }))
 
   // ── a connected bucket (vol/source) ──────────────────────────────────────
@@ -1493,6 +1575,21 @@ export const volumesRoute = new Hono<Env>()
  * bytes or the new ones. overwrite=false refuses an existing file (409
  * path_exists); If-Match names the version (ETag) the file must still have.
  */
+function parseS3ConfigOr400(v: unknown): S3Config | null {
+  try {
+    return parseS3Config(v);
+  } catch (e) {
+    if (e instanceof S3ConfigError) throw new VolConflict(400, 'bad_request', e.message);
+    throw e;
+  }
+}
+
+async function saveS3Config(c: any, vol: VolumeRecord, cfg: S3Config | null): Promise<Response> {
+  await db.update(volumes).set({ s3Config: cfg }).where(eq(volumes.id, vol.id));
+  await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
+  return c.json(cfg ?? {});
+}
+
 async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Response> {
   const declared = c.req.header('content-length');
   const len = declared === undefined ? undefined : Number(declared);
