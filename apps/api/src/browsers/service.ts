@@ -42,10 +42,10 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
-  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
+  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, claimViewportCmd,
 } from './image';
 import {
-  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, withViewport,
+  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
   type Fingerprint, type FingerprintInput, type Machine, type Viewport,
 } from './fingerprint';
 import type { Geo } from './geo';
@@ -70,7 +70,7 @@ import type { RecorderSettings } from './recordingGuest';
 import type { ProfileStep } from './profiles';
 import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
-import { claimPooled, kickWarmPool, poolAdmits, poolBucketOf, poolClass, type PoolBucket } from './warmPool';
+import { claimPooled, kickWarmPool, poolAdmits, poolBucketOf, poolClass, pooledMachines, type PoolBucket } from './warmPool';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -1752,10 +1752,25 @@ async function initializeSteps(
  * failed before anything was taken: the caller takes the regular path. Past the claim the browser is
  * the caller's, and a failure is a regular create's after browser.ready (notHandedOut).
  */
+/** How long a claim waits for the CDP proxy to have sized the browser's windows to the viewport (a few ms). */
+const CLAIM_VIEWPORT_WAIT_MS = 3_000;
+
 async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
 ): Promise<{ status: 200 | 201; body: any } | null> {
+  // A viewport: only a pooled browser whose own screen holds its window (its screen is drawn from its
+  // machine alone, fingerprint.ts fingerprintFor), so the claim changes nothing but the window, which
+  // a cold create with this viewport would have drawn the same. None: the regular path.
+  let ids: string[] | undefined;
+  if (input.viewport) {
+    const vp = input.viewport;
+    ids = (await pooledMachines(auth.orgId, key)).filter((r) => {
+      const m = parseMachine(r.machine);
+      return !!m && viewportFitsScreen(fingerprintFor(m.seed ?? r.id, { platform: m.platform }), vp);
+    }).map((r) => r.id);
+    if (!ids.length) return null;
+  }
   let got: { id: string; sandboxId: string; captchaToken?: string } | null;
   try {
     got = await claimPooled(auth.orgId, key, {
@@ -1765,6 +1780,7 @@ async function claimFromPool(
       sandboxMetadata: lifetimeCreateBody(input).metadata ?? {}, createdAt: new Date(t0),
       // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
       ...(input.captcha ? { captcha: { settings: input.captcha, mint: mintCaptchaToken } } : {}),
+      ...(input.viewport ? { viewport: input.viewport, ids } : {}),
     });
   } catch (e: any) {
     // A concurrent create with the same key won: as on the regular path.
@@ -1787,6 +1803,24 @@ async function claimFromPool(
   // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
   // in_progress, and an agent that cannot start fails the create with its own code and deletes the
   // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
+  // The viewport first: its windows sized, and its fingerprint and Chromium's switch rewritten, before
+  // anything else runs in it (claimViewportCmd). One that cannot be applied is no browser for this
+  // create: it goes, unbilled and never handed out, and the create takes the regular path. Its key is
+  // given up first, so that path can take it.
+  if (input.viewport) {
+    const t1 = Date.now();
+    const nonce = id.slice(-12) + Date.now().toString(36);
+    const r = await execInvm(sandboxId, claimViewportCmd(viewportWindow(input.viewport), nonce, CLAIM_VIEWPORT_WAIT_MS),
+      CLAIM_VIEWPORT_WAIT_MS + 5_000).catch((e) => ({ exit_code: -1, stdout: '', stderr: (e as Error).message }));
+    if ((r?.exit_code ?? 1) !== 0) {
+      const why = `the warm pool's browser could not take the viewport (exit ${r?.exit_code ?? 'none'}): ${String((r as any)?.stderr ?? '').slice(0, 160)}`;
+      console.warn(`[browsers] ${id}: ${why}; the regular path`);
+      await db.update(browsers).set({ idempotencyKey: null, actorKey: null }).where(eq(browsers.id, id));
+      await failAndClean(auth, id, why);
+      return null;
+    }
+    console.log(`[browsers] ${id}: warm pool claim sized to the viewport ${input.viewport.width}x${input.viewport.height} in ${Date.now() - t1} ms`);
+  }
   let ready = true;
   if (input.captcha) {
     try {
@@ -1796,6 +1830,9 @@ async function claimFromPool(
       await failAndClean(auth, id, (e as Error).message);
       throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
     }
+  }
+  // Applied and proven: handed out now, and billed from now, as a cold create from its ready mark.
+  if (input.captcha || input.viewport) {
     const now = new Date();
     const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });

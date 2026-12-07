@@ -21,7 +21,10 @@ its managed exit checked, Chromium answering. A plain create of the org then cla
   (browsers.default_platform) is claimed (warm_pool_claim_create_fingerprint); one with the built-in
   CAPTCHA solving (`captcha`) is claimed too, its row answering the solving it asked for, the agent
   installed at the claim (warm_pool_claim_create_captcha). No solver on this API: that half is skipped
-  and said so.
+  and said so;
+- a viewport at the claim: a create with a viewport is claimed and its windows sized before it is
+  handed out: the page open at the claim and a new tab both read the viewport (innerWidth,
+  innerHeight), timed as warm_pool_claim_create_viewport.
 
 A create that asks for anything a pooled browser lacks (here a fingerprint `timezone`) takes the regular
 path: its sandbox is made after its create began. No operator credential: Skip. No managed proxy for
@@ -35,6 +38,8 @@ from checks_browsers import _Cdp, _operator_key, _resolves, browsers_on, failure
 
 SIZE_KEY, BUCKETS_KEY = "browsers.warm_pool_size", "browsers.warm_pool_buckets"
 PLATFORM_KEY = "browsers.default_platform"
+# One org's own size in its override entry, 0 to 64 (config.ts browserWarmPoolSizeFor).
+OWN_SIZE_FIELD = "browserWarmPoolSize"
 BUCKETS = "headless,headless:US,headless:restricted"
 WAIT_S = 240
 _ENV = "grep -E '^PT_BROWSER_' /etc/pt-env | LC_ALL=C sort"
@@ -165,6 +170,23 @@ def _claim_captcha(ctx, made):
         time.sleep(5)
 
 
+def _page_sizes(url):
+    """[innerWidth, innerHeight] of the page open at the claim and of a new tab, over CDP."""
+    expr = "[innerWidth, innerHeight]"
+    cdp = _Cdp(url)
+    try:
+        out = []
+        pages = [t for t in ((cdp.call("Target.getTargets") or {}).get("targetInfos") or []) if t.get("type") == "page"]
+        new = (cdp.call("Target.createTarget", {"url": "about:blank"}) or {}).get("targetId")
+        for tid in ([pages[0]["targetId"]] if pages else []) + ([new] if new else []):
+            ses = (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
+            r = ses and cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, session=ses)
+            out.append(((r or {}).get("result") or {}).get("value"))
+        return out
+    finally:
+        cdp.close()
+
+
 def _first_commit(url):
     """ms to CDP answering, then to a first navigation committed, on a new tab."""
     t = time.monotonic()
@@ -277,6 +299,17 @@ def browsers_warm_pool(ctx):
                 if (c.get("captcha") or {}).get("solve") != "auto":
                     raise Fail(f"a claimed browser with captcha settings reads captcha={c.get('captcha')!r}")
 
+            # A viewport: the claimed browser's windows are sized to it before the hand-out, the open page's
+            # and every new one's, as a cold create with this viewport opens them.
+            vp = {"width": 1024, "height": 640}
+            w, wms, _ = _claim(ctx, {"viewport": vp}, "giga-warm-pool-viewport", made)
+            ctx.time("warm_pool_claim_create_viewport", wms)
+            if w.get("viewport") != vp:
+                raise Fail(f"a claimed browser with a viewport reads viewport={w.get('viewport')!r}")
+            sizes = _page_sizes(w["cdp_url"])
+            if len(sizes) < 2 or any(x != [vp["width"], vp["height"]] for x in sizes):
+                raise Fail(f"a claimed browser's pages read {sizes} (the open one, a new tab), not the viewport {vp}")
+
             m, mms, _ = _claim(ctx, {"proxy": {"type": "managed", "country": "US"}}, "giga-warm-pool-us", made)
             if m is None:
                 ctx.note("no managed proxy for this org here: the managed bucket is not checked")
@@ -307,7 +340,7 @@ def browsers_warm_pool(ctx):
 
 @check("browsers.warm_pool_switch", "browsers", kind="correctness", cost="light", serial=True)
 def browsers_warm_pool_switch(ctx):
-    """The warm pool's two switches: the org grant browserWarmPool and browsers.warm_pool_size, each validated and put back."""
+    """The warm pool's switches: the org grant browserWarmPool, browsers.warm_pool_size and the org's own browserWarmPoolSize, each validated and put back."""
     admin = _operator_key(ctx)
     if not admin:
         raise Skip("no operator credential for this target: the warm pool is turned on per org by an override")
@@ -319,6 +352,8 @@ def browsers_warm_pool_switch(ctx):
     r = _override(ctx, admin, org, {"set": {"browserWarmPool": True}})
     old_grant = (r.get("old") or {}).get("browserWarmPool")
     old = None
+    # Whether the check set the org's own size, and what the org had before.
+    own_set = [False, None]
     try:
         old = _config(ctx, admin)
         if (r.get("entry") or {}).get("browserWarmPool") is not True:
@@ -337,10 +372,28 @@ def browsers_warm_pool_switch(ctx):
         _put(ctx, admin, SIZE_KEY, 2)
         if _config(ctx, admin).get(SIZE_KEY) != 2:
             raise Fail(f"{SIZE_KEY} does not read 2 after it was set")
+        # The org's own size (an org that creates in bursts): 0 to 64, above the platform key's 8.
+        for bad_own in (65, 2.5, -1, "26"):
+            code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", {"set": {OWN_SIZE_FIELD: bad_own}},
+                                 retry_503=False, headers=_as(admin))
+            if code != 400:
+                raise Fail(f"{OWN_SIZE_FIELD} = {bad_own!r} was not refused: {code} {str(b)[:160]}")
+        own = _override(ctx, admin, org, {"set": {OWN_SIZE_FIELD: 26}})
+        own_set[:] = [True, (own.get("old") or {}).get(OWN_SIZE_FIELD)]
+        if (own.get("entry") or {}).get(OWN_SIZE_FIELD) != 26:
+            raise Fail(f"the org's override entry does not read {OWN_SIZE_FIELD} 26 after the PATCH: {str(own.get('entry'))[:200]}")
     finally:
         if old is not None:
             _put(ctx, admin, SIZE_KEY, old.get(SIZE_KEY, 0))
         patch = {"set": {"browserWarmPool": old_grant}} if isinstance(old_grant, bool) else {"unset": ["browserWarmPool"]}
+        if own_set[0]:
+            # Whatever the org had before this check, or nothing.
+            if isinstance(own_set[1], int):
+                patch.setdefault("set", {})[OWN_SIZE_FIELD] = own_set[1]
+            else:
+                patch.setdefault("unset", []).append(OWN_SIZE_FIELD)
         back = _override(ctx, admin, org, patch)
+        if own_set[0] and (back.get("entry") or {}).get(OWN_SIZE_FIELD) != (own_set[1] if isinstance(own_set[1], int) else None):
+            raise Fail(f"after the restore the org reads {OWN_SIZE_FIELD}={(back.get('entry') or {}).get(OWN_SIZE_FIELD)!r}, not {own_set[1]!r}")
         if (back.get("entry") or {}).get("browserWarmPool") != (old_grant if isinstance(old_grant, bool) else None):
             raise Fail(f"after the restore the org reads browserWarmPool={(back.get('entry') or {}).get('browserWarmPool')!r}, not {old_grant!r}")

@@ -27,10 +27,11 @@
 // The escalation ladder for each CAPTCHA it finds (docs/browsers-captcha.md):
 //   (a) the browser's identity alone: many widgets pass without asking anything;
 //   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it;
-//   (b2) Cloudflare's challenge page only, where the control plane turned the click on (config.click,
-//       captchaClickEnabled, off by default): the page's own checkbox, clicked as a person clicks it once it
-//       shows (an interactive challenge shows it 10 to 25 s in and then waits for the click forever:
-//       Glassdoor on Dev, 2026-12-06). A headful browser clicks with its display's pointer (X11 XTest,
+//   (b2) where the control plane turned the click on (config.click, captchaClickEnabled, off by default):
+//       Cloudflare's challenge page's own checkbox, clicked as a person clicks it once it shows (an
+//       interactive challenge shows it 10 to 25 s in and then waits for the click forever: Glassdoor on Dev,
+//       2026-12-06); a Turnstile widget's, when it shows within the widget's wait (click-first; the field
+//       that had the focus gets it back). A headful browser clicks with its display's pointer (X11 XTest,
 //       xdotool: the window system's own input), a headless one with Chromium's input along a human path.
 //       Free, as the wait is; at most CLICKS_PER_PAGE clicks a page and CLICK_HOUR an hour, none while a
 //       person has the browser (HOLD_FILE);
@@ -590,6 +591,15 @@ const WAIT_STEP_MS = 500;
 const CAPTCHA_FRAME = /^https:\/\/((www\.)?(google\.com|recaptcha\.net)\/recaptcha\/(api2|enterprise)\/(anchor|bframe)|challenges\.cloudflare\.com\/cdn-cgi\/challenge-platform\/|([\w-]+\.)*hcaptcha\.com\/)/;
 /** How soon after that signal the host document is looked at. */
 const FRAME_SIGNAL_MS = 50;
+/** Click-first for a Turnstile widget (where the click is on): its checkbox is clicked no sooner than this after the
+ *  detection (a person sees it first), and only when it shows within the widget's own wait (wait.turnstile): a managed
+ *  widget whose checkbox comes later (peet.ws's, 8 to 13 s in through a residential exit on Dev, 2026-12-06) goes to
+ *  the solver at the wait's end, as it did, rather than wait for it. */
+const WIDGET_CLICK_AFTER_MS = 700;
+/** Run on the element that had the focus before a widget's click: an editable field gets it back, so a client typing
+ *  there keeps typing into it (a person's click would leave it in the widget). */
+const REFOCUS = 'function () { if (this && this.isConnected && (/^(INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || this.isContentEditable) && document.activeElement !== this) this.focus({ preventScroll: true }); }';
+
 /** Types drawn in Cloudflare's challenge platform frame, whose checkbox (challengeBox) ends the wait. */
 const CHECKBOX_TYPES = new Set(['turnstile', 'cloudflare_challenge']);
 /** Types whose solve is a cookie bound to the exit: a page that comes back after one rejected it. */
@@ -959,6 +969,46 @@ class Agent {
     }
   }
 
+  /**
+   * Click-first for a Turnstile widget (where the click is on): its checkbox, clicked as a person clicks it, once it shows
+   * within the widget's wait (from WIDGET_CLICK_AFTER_MS after the detection at t0), at most CLICKS_PER_PAGE clicks
+   * CLICK_SETTLE_MS apart. A checkbox not shown by the wait's end: no click, the solver as before. A pass is the widget's
+   * token in the page (or the widget gone: the page moved on), read twice. The hour's budget and a handoff's hold apply
+   * as on a challenge page. { passed, clicks }.
+   */
+  async clickWidget(sessionId, cap, t0) {
+    const site = siteOf(cap.url), waitMs = this.wait[cap.type] ?? 0;
+    let clicks = 0, last = 0;
+    const gone = async () => {
+      if (await stillOpen(this.c, sessionId, cap)) return false;
+      await sleep(GONE_GAP_MS / 2);
+      return !await stillOpen(this.c, sessionId, cap);
+    };
+    for (;;) {
+      if (this.stopped || !this.targets.has(sessionId)) return { passed: false, clicks };
+      // The wait is over and no checkbox showed in it: the solver now (the wait has just looked for a pass).
+      if (!clicks && Date.now() - t0 >= waitMs) return { passed: false, clicks };
+      if (await gone()) return { passed: true, clicks };
+      const now = Date.now();
+      if (last && now - last < CLICK_SETTLE_MS) { await sleep(300); continue; }
+      if (clicks >= CLICKS_PER_PAGE) return { passed: false, clicks };
+      const box = now - t0 >= WIDGET_CLICK_AFTER_MS && !held(now, this.holdFile) ? await this.challengeBox(sessionId) : null;
+      if (!box) { await sleep(300); continue; }
+      const slot = this.takeClick(site);
+      if (!slot) { this.log(`captcha click on ${hostOf(cap.url)}: the hour's clicks are used up`); return { passed: false, clicks }; }
+      const r = await this.oneAtATime(() => this.press(sessionId, box, { refocus: true }).catch((e) => ({ ok: false, why: e.message })));
+      this.log(`captcha click on ${hostOf(cap.url)} (${cap.type}): ${r.ok ? `clicked (${r.via})` : `none (${r.why})`}`);
+      if (!r.ok) {
+        this.clicks = this.clicks.filter((c) => c !== slot);
+        if (r.stop) return { passed: false, clicks };
+        await sleep(500);
+        continue;
+      }
+      clicks++;
+      last = Date.now();
+    }
+  }
+
   /** Runs fn once no other press of this browser is under way. */
   oneAtATime(fn) {
     const run = (this.pressing || Promise.resolve()).then(fn, fn);
@@ -968,8 +1018,9 @@ class Agent {
 
   /** One click on the checkbox: with the display's own pointer where there is one (headful), else with Chromium's
    *  input. { ok, via } or { ok: false, why, stop } (stop: no more tries on this page). */
-  async press(sessionId, box) {
+  async press(sessionId, box, opts = {}) {
     const c = this.c;
+    let focused = null;
     try {
       const owner = await c.send('DOM.getFrameOwner', { frameId: box.targetId }, sessionId);
       await c.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.backendNodeId }, sessionId).catch(() => {});
@@ -986,14 +1037,22 @@ class Agent {
       };
       // A tab in the background takes no input.
       if (await ev('document.visibilityState') !== 'visible') return { ok: false, why: 'the tab is not in front' };
+      // A widget in a page someone may be typing into: the field with the focus gets it back after the click.
+      if (opts.refocus) focused = ((await c.send('Runtime.evaluate', { expression: 'document.activeElement', contextId: world, silent: true }, sessionId).catch(() => null)) || {}).result || null;
       const at = { sessionId, box, owner, fb, cb, to, ev };
+      let r = null;
       if (this.display && await this.hasX()) {
-        const r = await this.pressX(at).catch((e) => ({ ok: false, why: `display input: ${e.message}` }));
-        if (r.ok || r.stop) return r;
-        this.log(`captcha click: ${r.why}; Chromium input instead`);
+        r = await this.pressX(at).catch((e) => ({ ok: false, why: `display input: ${e.message}` }));
+        if (!r.ok && !r.stop) { this.log(`captcha click: ${r.why}; Chromium input instead`); r = null; }
       }
-      return await this.pressCdp(at);
+      if (!r) r = await this.pressCdp(at);
+      if (r.ok && focused && focused.objectId) {
+        await sleep(120);
+        await c.send('Runtime.callFunctionOn', { objectId: focused.objectId, functionDeclaration: REFOCUS, silent: true }, sessionId).catch(() => {});
+      }
+      return r;
     } finally {
+      if (focused && focused.objectId) await c.send('Runtime.releaseObject', { objectId: focused.objectId }, sessionId).catch(() => {});
       await c.send('DOM.disable', {}, box.session).catch(() => {});
       await c.send('DOM.disable', {}, sessionId).catch(() => {});
     }
@@ -1101,6 +1160,8 @@ class Agent {
     };
     // (b2) is on: a challenge page that shows its checkbox (Cloudflare's interactive challenge waits for a click).
     const clicking = !opts.manual && this.click && cap.type === 'cloudflare_challenge';
+    // Click-first for a Turnstile widget whose checkbox shows within its wait (clickWidget).
+    const widgetClicking = !opts.manual && this.click && cap.type === 'turnstile';
     // (b) the pass the identity may earn by itself, given its time; a checkbox shown cuts it short.
     const waitMs = opts.manual ? 0 : this.wait[cap.type] ?? 0;
     for (const end = t0 + waitMs; Date.now() < end;) {
@@ -1112,6 +1173,9 @@ class Agent {
     // (b2) the page's own checkbox, clicked as a person clicks it: free, as the wait is.
     if (clicking) {
       const k = await this.clickRung(sessionId, cap, t0);
+      if (k.passed) return passed(k.clicks);
+    } else if (widgetClicking) {
+      const k = await this.clickWidget(sessionId, cap, t0);
       if (k.passed) return passed(k.clicks);
     }
     // Left alone after it kept rejecting the browser.

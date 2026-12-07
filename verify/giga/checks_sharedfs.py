@@ -614,6 +614,7 @@ p = "{m}/fsync/db.dat"
 os.makedirs(os.path.dirname(p), exist_ok=True)
 fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
 rng = random.Random({seed})
+page = lambda: rng.getrandbits(4096 * 8).to_bytes(4096, "little")   # Random.randbytes is 3.9+: the lane's guest is older
 buf = bytearray()
 lat = []
 def put(off, b):
@@ -626,9 +627,9 @@ def put(off, b):
     os.fsync(fd)
     lat.append((time.perf_counter() - t) * 1000)
 for i in range({appends}):                      # a log: each record appended, then fsync
-    put(i * 4096, rng.randbytes(4096))
+    put(i * 4096, page())
 for i in range({pages}):                        # a database: pages rewritten in place, then fsync
-    put(rng.randrange(len(buf) // 4096) * 4096, rng.randbytes(4096))
+    put(rng.randrange(len(buf) // 4096) * 4096, page())
 os.close(fd)
 print(round(statistics.median(lat), 3), len(buf), hashlib.sha256(bytes(buf)).hexdigest())"""
 
