@@ -7,17 +7,23 @@
 // transaction, and marks the commit meta_flushed=false. The same bytes then
 // reach S3 twice over: the host flushes them right after the ack and reports
 // POST /vol/commits/:id/meta-flushed, and the CP flushes whatever is still in
-// Postgres 30 s after the commit. Only then is commit.json written and the
-// bodies deleted. Until then every reader falls back to Postgres on an S3 miss
-// (GET /vol/meta/:kind/:sha for hosts, loadMetaBody here for GC), so the S3
-// byte formats never change and, once flushed, S3 alone rebuilds everything.
+// Postgres 30 s after the commit. Only then is commit.json written. Every
+// reader falls back to Postgres on an S3 miss (GET /vol/meta/:kind/:sha for
+// hosts, loadMetaBody here for GC), so the S3 byte formats never change.
+//
+// The bodies outlive the flush: an acknowledged write is not proof that the
+// bucket keeps it (2026-12-03 it lost 16 acknowledged map segments, and this
+// table had dropped them at the flush). verifyHeldMeta reads every stored
+// object back and rehashes it about 1 h and 24 h after the flush, writes the
+// held bytes back when it is missing or wrong, and drops the row 48 h after
+// the flush.
 
 import { createHash } from 'node:crypto';
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeCommitMeta, volumeCommits } from '../db/schema';
 import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
-import { volS3, commitDir, objKey, getObject, putObject, statObject, withS3Retry, type VolS3 } from './s3';
+import { volS3, commitDir, decodeEnvelope, objKey, getObject, putObject, statObject, withS3Retry, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 
 /** The host vol capability version that sends inline metadata, pending blocks and serves volume.flush_l2. */
@@ -94,6 +100,26 @@ export const META_INLINE_MAX_ENTRIES = 64;
 const META_FLUSH_AFTER_MS = 30_000;
 /** Unflushed metadata older than this stops the block sweep (fail closed). */
 export const META_UNFLUSHED_SWEEP_BLOCK_MS = 3_600_000;
+/**
+ * When a flushed body's stored object is read back and rehashed, as ages
+ * after the flush. The first catches a write the bucket acknowledged and
+ * lost within the hour (2026-12-03: writes of 18:57-20:28 IST gone by the
+ * next read); the second, a later rollback.
+ */
+export const META_VERIFY_AFTER_MS = [3_600_000, 86_400_000] as const;
+/** A body is dropped this long after its flush, once every check passed. */
+export const META_HOLD_MS = 48 * 3_600_000;
+/** A check that found the object missing or wrong looks again this soon. */
+const META_RECHECK_MS = 10 * 60_000;
+/** A check the bucket did not answer (throttled, 5xx) looks again this soon. */
+const META_RETRY_MS = 5 * 60_000;
+/**
+ * The held bodies' ceiling (their stored bytes). Past it the oldest bodies
+ * that passed at least one check go first, before their 48 h. Prod
+ * 2026-12-07: about 48 kB stored per commit at ~136k commits a day, so a
+ * 48 h hold is about 13 GB.
+ */
+export const META_HOLD_MAX_BYTES = 24 * 2 ** 30;
 
 export type MetaKind = 'image' | 'index' | 'maps' | 'idx';
 export const META_KINDS: readonly MetaKind[] = ['image', 'index', 'maps', 'idx'];
@@ -193,15 +219,16 @@ export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string
 type CommitMetaRef = { id: string; volumeId: string; orgId: string };
 
 /**
- * Write a commit's held metadata to S3, then mark it flushed and drop the
- * bodies, in that order. Idempotent: a commit already flushed is a no-op,
- * and the same bytes written twice (the host's flush and this one) are the
- * same object. Returns true once the commit is flushed.
+ * Write a commit's unflushed metadata to S3, then mark it flushed, in that
+ * order. Idempotent: a commit already flushed is a no-op, and the same bytes
+ * written twice (the host's flush and this one) are the same object. Returns
+ * true once the commit is flushed. Bodies flushed before stay out of it: a
+ * redaction holds a commit's new image.json beside the old one, flushed.
  */
 export async function flushCommitMeta(c: CommitMetaRef): Promise<boolean> {
   const s3 = volS3();
   if (!s3) return false;
-  const rows = await db.select().from(volumeCommitMeta).where(eq(volumeCommitMeta.commitId, c.id));
+  const rows = await db.select().from(volumeCommitMeta).where(and(eq(volumeCommitMeta.commitId, c.id), isNull(volumeCommitMeta.flushedAt)));
   const ref = { orgId: c.orgId, volumeId: c.volumeId, commitId: c.id };
   // Objects first, image.json and index.bin last: a reader that finds the
   // commit's root in S3 finds everything it names there too.
@@ -214,15 +241,18 @@ export async function flushCommitMeta(c: CommitMetaRef): Promise<boolean> {
 }
 
 /**
- * Mark a commit's metadata flushed and delete its bodies, then write the
- * commit.json that was waiting for it. The caller has put (or verified)
- * every object in S3.
+ * Mark a commit's metadata flushed and its bodies due for their first check,
+ * then write the commit.json that was waiting for it. The caller has put (or
+ * stat'ed) every object in S3. The bodies stay: verifyHeldMeta drops them
+ * once the bucket has shown them back.
  */
 async function markMetaFlushed(c: CommitMetaRef): Promise<boolean> {
   const flipped = await db.transaction(async (tx: any) => {
     const r = await tx.update(volumeCommits).set({ metaFlushed: true })
       .where(and(eq(volumeCommits.id, c.id), eq(volumeCommits.metaFlushed, false))).returning({ id: volumeCommits.id });
-    await tx.delete(volumeCommitMeta).where(eq(volumeCommitMeta.commitId, c.id));
+    await tx.update(volumeCommitMeta)
+      .set({ flushedAt: sql`now()`, checkAt: sql`now() + make_interval(secs => ${META_VERIFY_AFTER_MS[0] / 1000})` })
+      .where(and(eq(volumeCommitMeta.commitId, c.id), isNull(volumeCommitMeta.flushedAt)));
     return r.length > 0;
   });
   if (flipped) {
@@ -247,7 +277,7 @@ export async function hostReportedMetaFlushed(c: CommitMetaRef): Promise<boolean
   const s3 = volS3();
   if (!s3) return false;
   const rows = await db.select({ kind: volumeCommitMeta.kind, sha: volumeCommitMeta.sha }).from(volumeCommitMeta)
-    .where(eq(volumeCommitMeta.commitId, c.id));
+    .where(and(eq(volumeCommitMeta.commitId, c.id), isNull(volumeCommitMeta.flushedAt)));
   const ref = { orgId: c.orgId, volumeId: c.volumeId, commitId: c.id };
   const present = await Promise.all(rows.map((r) => r.kind === 'index' || r.kind === 'image'
     ? getObject(s3, metaKey(s3, ref, r.kind, r.sha)).then((b) => !!b && sha256(b) === r.sha)
@@ -306,14 +336,169 @@ export async function flushVolumeMeta(volumeId: string): Promise<void> {
   for (const c of rows) await flushCommitMeta(c);
 }
 
-/** Shas of map segments and index pages still held in Postgres for an org (the sweep's live set). */
+/**
+ * Shas of map segments and index pages of an org not yet in S3 (the sweep's
+ * live set). Flushed bodies are not in it: their commits' roots in S3 name
+ * them, and the 48 h of them would be most of an org's sweep memory.
+ */
 export async function heldMetaShas(orgId: string): Promise<{ shas: Set<string>; maps: Uint8Array[] }> {
   const rows = await db.select({ kind: volumeCommitMeta.kind, sha: volumeCommitMeta.sha }).from(volumeCommitMeta)
-    .where(and(eq(volumeCommitMeta.orgId, orgId), inArray(volumeCommitMeta.kind, ['maps', 'idx'])));
+    .where(and(eq(volumeCommitMeta.orgId, orgId), inArray(volumeCommitMeta.kind, ['maps', 'idx']), isNull(volumeCommitMeta.flushedAt)));
   const shas = new Set(rows.map((r) => r.sha));
   const mapRows = rows.some((r) => r.kind === 'maps')
     ? await db.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta)
-      .where(and(eq(volumeCommitMeta.orgId, orgId), eq(volumeCommitMeta.kind, 'maps')))
+      .where(and(eq(volumeCommitMeta.orgId, orgId), eq(volumeCommitMeta.kind, 'maps'), isNull(volumeCommitMeta.flushedAt)))
     : [];
   return { shas, maps: mapRows.map((r) => new Uint8Array(r.body)) };
+}
+
+// ── holding until proven ─────────────────────────────────────────────────
+
+/** True when `stored` is `sha`'s bytes, as written raw or in the codec envelope. */
+export function storedHolds(stored: Uint8Array, sha: string): boolean {
+  if (sha256(stored) === sha) return true;
+  try { return sha256(decodeEnvelope(stored)) === sha; } catch { return false; }
+}
+
+export type HeldCheck = { checked: number; passed: number; lost: number; healed: number; dropped: number; retried: number; pruned: number };
+
+type DueRow = {
+  commit_id: string; volume_id: string; org_id: string; kind: MetaKind; sha: string; checks: number; flushed_at: Date | string;
+  c_image: string | null; c_index: string | null; c_gone: boolean;
+};
+
+/**
+ * Checks the flushed bodies that are due, oldest due first. Each one's object
+ * is read whole and rehashed: a HEAD answers for objects whose bytes are gone
+ * (s3.ts objectBytesLost). Then:
+ *
+ * - it holds the bytes: one more check passed. After the last one the row is
+ *   due again at 48 h after its flush, and then dropped.
+ * - it is missing or holds other bytes: the held bytes are written back (the
+ *   same bytes under their own name, never anything else), the row is marked
+ *   lost_at and looked at again in 10 minutes, and it pages
+ *   (vol_meta_lost). A row that keeps failing is never dropped.
+ * - the bucket does not answer: tried again in 5 minutes.
+ *
+ * Rows that no longer guard anything are dropped unread: the commit is gone,
+ * expired or purged (purge deletes its files, and its retention already let
+ * them go), or the row is an image.json or index.bin the commit no longer
+ * names (a redaction or an index repair moved it on: writing it back would
+ * undo them).
+ */
+export async function verifyHeldMeta(o: { limit?: number; parallel?: number; maxBytes?: number } = {}): Promise<HeldCheck> {
+  const out: HeldCheck = { checked: 0, passed: 0, lost: 0, healed: 0, dropped: 0, retried: 0, pruned: 0 };
+  const s3 = volS3();
+  if (!s3) return out;
+  const rows = await db.execute(sql`
+    SELECT m.commit_id, m.volume_id, m.org_id, m.kind, m.sha, m.checks, m.flushed_at,
+           c.image_sha AS c_image, c.index_sha AS c_index,
+           (c.id IS NULL OR c.expired_at IS NOT NULL OR c.purged_at IS NOT NULL) AS c_gone
+      FROM volume_commit_meta m
+      LEFT JOIN volume_commits c ON c.id = m.commit_id
+     WHERE m.check_at <= now()
+     ORDER BY m.check_at
+     LIMIT ${o.limit ?? 400}`) as unknown as DueRow[];
+  const where = (r: DueRow) => and(eq(volumeCommitMeta.commitId, r.commit_id), eq(volumeCommitMeta.kind, r.kind), eq(volumeCommitMeta.sha, r.sha));
+  const drop = (r: DueRow) => db.delete(volumeCommitMeta).where(where(r));
+  const after = (r: DueRow, ms: number) => sql`${new Date(r.flushed_at).toISOString()}::timestamptz + make_interval(secs => ${ms / 1000})`;
+  const lostRows: Array<{ r: DueRow; healed: boolean; why: string }> = [];
+  let next = 0;
+  const one = async (r: DueRow) => {
+    const stale = r.c_gone || (r.kind === 'image' && r.c_image !== r.sha) || (r.kind === 'index' && r.c_index !== r.sha);
+    if (stale) { await drop(r); out.dropped++; return; }
+    if (r.checks >= META_VERIFY_AFTER_MS.length) { await drop(r); out.pruned++; return; }
+    out.checked++;
+    const key = metaKey(s3, { orgId: r.org_id, volumeId: r.volume_id, commitId: r.commit_id }, r.kind, r.sha);
+    let stored: Uint8Array | null;
+    try { stored = await getObject(s3, key); } catch (e: any) {
+      out.retried++;
+      console.warn(`[vol] held metadata check ${key}: ${e?.message ?? e} (again in ${META_RETRY_MS / 60_000} min)`);
+      await db.update(volumeCommitMeta).set({ checkAt: sql`now() + make_interval(secs => ${META_RETRY_MS / 1000})` }).where(where(r));
+      return;
+    }
+    if (stored && storedHolds(stored, r.sha)) {
+      out.passed++;
+      const checks = r.checks + 1;
+      const due = checks < META_VERIFY_AFTER_MS.length ? META_VERIFY_AFTER_MS[checks]! : META_HOLD_MS;
+      await db.update(volumeCommitMeta).set({ checks, checkAt: after(r, due) }).where(where(r));
+      return;
+    }
+    // Gone or wrong. Read the commit and the held row again first: a purge,
+    // a redaction or an index repair since the batch was read means the
+    // object is meant to be gone or different, and writing it back would
+    // undo that.
+    const [now] = (await db.execute(sql`
+      SELECT m.body, c.image_sha AS c_image, c.index_sha AS c_index,
+             (c.id IS NULL OR c.expired_at IS NOT NULL OR c.purged_at IS NOT NULL) AS c_gone
+        FROM volume_commit_meta m LEFT JOIN volume_commits c ON c.id = m.commit_id
+       WHERE m.commit_id = ${r.commit_id} AND m.kind = ${r.kind} AND m.sha = ${r.sha}`)) as unknown as Array<{ body: Uint8Array; c_image: string | null; c_index: string | null; c_gone: boolean }>;
+    if (!now || now.c_gone || (r.kind === 'image' && now.c_image !== r.sha) || (r.kind === 'index' && now.c_index !== r.sha)) {
+      if (now) await drop(r);
+      out.dropped++;
+      return;
+    }
+    // Put the held bytes back. They hash to the row's sha (checked on the
+    // way in), so this writes nothing but the object's own bytes under its
+    // own name.
+    out.lost++;
+    const why = stored ? `holds ${stored.length} bytes that do not hash to it` : 'is missing';
+    let healed = false;
+    try {
+      await withS3Retry(() => putObject(s3, key, new Uint8Array(now.body)));
+      const back = await getObject(s3, key);
+      healed = !!back && storedHolds(back, r.sha);
+    } catch (e: any) {
+      console.error(`[vol] held metadata ${key}: writing the held copy back failed: ${e?.message ?? e}`);
+    }
+    if (healed) out.healed++;
+    lostRows.push({ r, healed, why });
+    console.error(`[vol] held metadata LOST in object storage: ${key} ${why} (${r.checks} check(s) had passed, flushed ${new Date(r.flushed_at).toISOString()}); ${healed ? 'the held copy was written back' : 'the held copy could not be written back'}`);
+    await db.update(volumeCommitMeta).set({ lostAt: sql`now()`, checkAt: sql`now() + make_interval(secs => ${META_RECHECK_MS / 1000})` }).where(where(r));
+  };
+  await Promise.all(Array.from({ length: Math.min(o.parallel ?? 16, rows.length) }, async () => {
+    while (next < rows.length) {
+      const r = rows[next++]!;
+      try { await one(r); } catch (e: any) { out.retried++; console.warn(`[vol] held metadata check ${r.commit_id} ${r.kind}/${r.sha}: ${e?.message ?? e}`); }
+    }
+  }));
+  if (lostRows.length) {
+    const first = lostRows[0]!;
+    captureMessage('volume metadata lost in object storage', 'error', {
+      alertKey: 'vol_meta_lost', lost: lostRows.length, healed: lostRows.filter((x) => x.healed).length,
+      orgId: first.r.org_id, volumeId: first.r.volume_id, commitId: first.r.commit_id, kind: first.r.kind, sha: first.r.sha, why: first.why,
+      objects: lostRows.slice(0, 20).map((x) => `${x.r.org_id}/${x.r.kind}/${x.r.sha}${x.healed ? '' : ' (NOT restored)'}`),
+    });
+  }
+  out.pruned += await pruneHeldMetaOverCap(o.maxBytes ?? META_HOLD_MAX_BYTES, o.maxBytes !== undefined);
+  return out;
+}
+
+/** When the held bytes were last measured (pruneHeldMetaOverCap). */
+let lastSizeCheck = 0;
+const SIZE_CHECK_MS = 10 * 60_000;
+
+/**
+ * Past the ceiling, drop the oldest bodies that passed at least one check,
+ * and say so: the hold is shorter than it should be. A body that never
+ * passed one stays whatever the size. The live bytes are summed (the stored
+ * size of each body, read from the row without its TOAST data), not the
+ * table's file size: a delete never shrinks the file, so measured that way
+ * the prune would go on until no checked row was left. Every 10 minutes.
+ */
+async function pruneHeldMetaOverCap(maxBytes: number, force = false): Promise<number> {
+  if (!force && Date.now() - lastSizeCheck < SIZE_CHECK_MS) return 0;
+  lastSizeCheck = Date.now();
+  const [size] = await db.execute(sql`SELECT COALESCE(sum(pg_column_size(body)), 0)::bigint AS b FROM volume_commit_meta`) as unknown as Array<{ b: string | number }>;
+  const bytes = Number(size?.b ?? 0);
+  if (bytes <= maxBytes) return 0;
+  const gone = await db.execute(sql`
+    DELETE FROM volume_commit_meta m USING (
+      SELECT commit_id, kind, sha FROM volume_commit_meta
+       WHERE flushed_at IS NOT NULL AND checks >= 1 AND lost_at IS NULL
+       ORDER BY flushed_at LIMIT 20000) d
+     WHERE m.commit_id = d.commit_id AND m.kind = d.kind AND m.sha = d.sha
+    RETURNING 1`) as unknown as unknown[];
+  captureMessage('volume held metadata past its ceiling', 'warning', { alertKey: 'vol_meta_hold_over_cap', bytes, maxBytes, dropped: gone.length });
+  return gone.length;
 }

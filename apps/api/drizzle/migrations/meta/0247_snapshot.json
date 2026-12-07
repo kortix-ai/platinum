@@ -1,5 +1,5 @@
 {
-  "id": "dacb3eb2-3268-4b2a-988a-e9511f838b12",
+  "id": "9103e509-a50d-4ce6-b5f8-c451cf14d605",
   "prevId": "7a46a1c8-033c-41e4-bead-d53299244313",
   "version": "7",
   "dialect": "postgresql",
@@ -20013,94 +20013,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.sandbox_process_idempotency_keys": {
-      "name": "sandbox_process_idempotency_keys",
-      "schema": "",
-      "columns": {
-        "sandbox_id": {
-          "name": "sandbox_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "actor_key": {
-          "name": "actor_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "key": {
-          "name": "key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "request_hash": {
-          "name": "request_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "handle": {
-          "name": "handle",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "pid": {
-          "name": "pid",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "pty": {
-          "name": "pty",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "sbx_proc_idem_created_at_idx": {
-          "name": "sbx_proc_idem_created_at_idx",
-          "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {
-        "sandbox_process_idempotency_keys_pkey": {
-          "name": "sandbox_process_idempotency_keys_pkey",
-          "columns": [
-            "sandbox_id",
-            "actor_key",
-            "key"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.sandbox_replicas": {
       "name": "sandbox_replicas",
       "schema": "",
@@ -26072,6 +25984,31 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "flushed_at": {
+          "name": "flushed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "check_at": {
+          "name": "check_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "checks": {
+          "name": "checks",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "lost_at": {
+          "name": "lost_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -26098,6 +26035,38 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "volume_commit_meta_check_idx": {
+          "name": "volume_commit_meta_check_idx",
+          "columns": [
+            {
+              "expression": "check_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volume_commit_meta\".\"check_at\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "volume_commit_meta_lost_idx": {
+          "name": "volume_commit_meta_lost_idx",
+          "columns": [
+            {
+              "expression": "lost_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volume_commit_meta\".\"lost_at\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

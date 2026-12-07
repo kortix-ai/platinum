@@ -15,8 +15,11 @@ export type CaptchaSettings = {
   share_custom_proxy?: boolean;
   /** A POST .../captcha/solve is running until then (epoch ms): the agent's manual pass may solve. */
   manual_until?: number;
-  /** Exit moves the auto ladder asked for (captcha.ts moveCaptchaExit), kept or not. */
+  /** Exit moves the auto ladder asked for (captcha.ts moveCaptchaExit), kept or not, and first-page
+   *  block recovery's switches (blockRecovery.ts). */
   exit_moves?: number;
+  /** The last switch first-page block recovery made, until the agent reports the page after it. */
+  recovery?: { host: string; route: 'direct' | 'residential'; key?: string; provider?: string } | null;
   /** The auto ladder clicks a Cloudflare challenge page's checkbox (guest/captcha-agent.cjs, the click rung):
    *  set at create from captchaClickEnabled, never from a request, and never shown in a read. */
   click?: boolean;
