@@ -258,7 +258,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // durableSnapshots: one org's user snapshots outlive their sandbox (durableSnapshotsEnabled).
 // browserWarmPool gives one org's browsers a warm pool (browserWarmPoolEnabled, browsers/warmPool.ts):
 // off for every org that has not been granted it, and for every org while browsers.warm_pool_size is 0.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool']);
+// browserInstantRelease: one org's DELETE /v1/browsers/:id answers before its sandbox goes (browserInstantReleaseEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -309,6 +310,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialTargeting',
   // Browser action speed for one org's new browsers: flags.browser_action_speed, browserActionSpeedEnabled().
   'browserActionSpeed',
+  // Instant release for one org's browsers: flags.browser_instant_release, browserInstantReleaseEnabled().
+  'browserInstantRelease',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
   // /exec waits for a sandbox on its way to running: execWaitComingUpEnabled().
@@ -1255,6 +1258,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.browser_human_like': { type: 'boolean', default: false, category: 'flags', description: 'Browsers that read like a person\'s (#4094): a create passes PT_BROWSER_HUMAN=1 and the guest\'s CDP proxy gives the page Chromium starts with the keyboard focus (Page.bringToFront once per Chromium; a page loaded in the start tab read document.hasFocus() false), gives a client\'s Input.dispatchMouseEvent with no force a mouse\'s 0.5 (pointerdown read pressure 0), and a headful Chromium starts with no fork on its display wait. Off: the guest runs as before. Per-org: limits.org_overrides[orgId].browserHumanLike = true enables one org while this is off, false disables one org while it is on. Read at create.' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'flags.browser_action_speed': { type: 'boolean', default: false, category: 'flags', description: 'Browser action speed for new browsers (browsers/guest/cdp-proxy.cjs part 9, cdp-filter.cjs answerPassesAsIs; the create puts PT_BROWSER_ACTION_SPEED in the guest env). On: a client\'s Page.captureScreenshot that asks for PNG (or names no format) and names no optimizeForSpeed gets optimizeForSpeed, so Chromium encodes it with its fast zlib setting: the same pixels in a larger file, captured in about 40% less time (Dev 2026-12-05, Chromium alone in the guest: a Wikipedia viewport 251 -> 150 ms, a full page 1380 -> 857 ms). A restricted browser\'s filter passes a data-only answer (a screenshot\'s base64) on without parsing it; every other message is read as before. Nothing a page can see changes. Off (the default): every browser as before. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].browserActionSpeed = true turns one org on while this is off, false turns one org off while it is on.' },
+  'flags.browser_instant_release': { type: 'boolean', default: false, category: 'flags', description: 'Instant release (browsers/service.ts deleteBrowser): DELETE /v1/browsers/:id marks the browser deleted and answers 200 {status: "deleting"} at once, and its sandbox is deleted right after, in the background, through DELETE /v1/sandboxes/:id as before (so its billing ends when it did before: the sandbox delete starts at the same point). A read shows "deleting" until the sandbox is gone, then "deleted"; browser.deleted is recorded once it is. A teardown that did not land (the process stopped, the sandbox delete refused) is retried by the region leader\'s 5-minute browser sweep (retryLostReleases). A persist, recorded or failed browser, a repeated DELETE, and the expiry sweep keep the synchronous delete. Off (the default): every DELETE waits for the sandbox delete and answers "deleted", as before. Per-org: limits.org_overrides[orgId].browserInstantRelease = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.captcha_solving_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Browsers: CAPTCHA solving (browsers/captcha.ts) for the orgs granted it with limits.org_overrides[org].captchaSolving = true; no org has it otherwise. Off: a create that asks for captcha answers 403 captcha_solving_not_enabled, POST /v1/browsers/:id/captcha/solve answers the same, and every agent already running is refused its solves (captcha.failed, solver_unavailable), leaving its pages alone. Needs PT_CAPTCHA_SOLVER_KEY and PT_CAPTCHA_SOLVER_URL.' },
   'flags.browser_auto_mode_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Browsers: mode "auto" (browsers/auto.ts) for the orgs granted it with limits.org_overrides[org].browserAuto = true; no org has it otherwise, and never a browser from a saved profile (400 auto_mode_profile: a profile keeps its egress for life). An auto browser starts on its datacenter address; when a site blocks it (the guest agent\'s verdict from the page\'s status and its bot manager\'s markers) it moves to a residential exit checked from the control plane to answer from its country (the exit race; none: it stays direct), keeps hosts that load directly off the exit, puts a host blocked twice on the exit back direct (capped), goes back direct after clean loads of sites that never needed the exit, solves CAPTCHAs when the org also has captchaSolving, and remembers per host what a move cured (browser_site_routes). At most 6 changes per browser, failed ones included. Off: a create with mode "auto" answers 403 auto_mode_not_enabled, running auto browsers keep the egress they have (their agents are refused further changes), and nothing more is remembered.' },
   'browsers.captcha_max_solves_per_browser': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves (pending and solved) one browser may ask for in its life, unless its create sets a lower captcha.max_solves. Over it: no solve, captcha.limit_reached (scope browser), the page left alone.' },
@@ -1812,6 +1816,7 @@ export const K = {
   RUNNERS_SPAWNS_PER_MIN_GLOBAL:     'runners.spawns_per_min_global',
   RUNNERS_CACHES:                    'runners.caches',
   BROWSER_ACTION_SPEED: 'flags.browser_action_speed',
+  BROWSER_INSTANT_RELEASE: 'flags.browser_instant_release',
   APPS_ENABLED:     'flags.apps_enabled',
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
@@ -2988,6 +2993,21 @@ export function browserActionSpeedEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.BROWSER_ACTION_SPEED); } catch { return false; }
+}
+
+/**
+ * Instant release (flags.browser_instant_release, default off) for one org's browsers: the org's
+ * explicit browserInstantRelease override, else the flag. `true` turns one org on while the flag is
+ * off; `false` turns one org off while it is on. Never throws: a broken map reads as the flag, a
+ * broken flag as off.
+ */
+export function browserInstantReleaseEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserInstantRelease?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserInstantRelease; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.BROWSER_INSTANT_RELEASE); } catch { return false; }
 }
 
 /**
