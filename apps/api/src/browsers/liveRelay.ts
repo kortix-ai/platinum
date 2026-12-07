@@ -114,6 +114,15 @@
 //     minutes. Acks the check cannot read (a stall, a standby) hold the input until input_at.
 // Input sent through a link whose process has not read the handoff yet is not the handoff's: a page
 // sends the person's input once Platinum.getLiveInfo or Platinum.handoffStarted shows the handoff.
+//
+// A person's window (Platinum.fitWindow, flags.browser_fit_window, fitWindow.ts): the person in control
+// sends the size of the area they see, and the browser's window is resized to it in the guest. Only the
+// handoff's own link may, or a drive link that names the active handoff (drive links are minted only with
+// the org's own credentials: the dashboard holds one); never a view link, whatever it sends. It waits for
+// the handoff's input to open, as the person's input does, and is marked on the handoff's row before every
+// fit (live.ts markHandoffFitted, which matches only an active handoff before its end: whichever process ends it puts the
+// window back first, and a fit after the end, on any process, is refused). Fits run one at a time per
+// handoff on this process, FIT_GAP_MS apart at least, and per link the latest replaces one still waiting.
 // Revoked links are closed by the same poll on every process (at once on the one that revoked).
 
 import { randomBytes } from 'node:crypto';
@@ -126,7 +135,7 @@ import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { createWsBudget, rateLimitedBudgetLog } from '../../../edge/src/wsBudget';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { isCurrent, restrictedRecord } from './restrictedGate';
-import { browserDisplayStreamEnabled } from '../config';
+import { browserDisplayStreamEnabled, browserFitWindowEnabled } from '../config';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
 import { dropHeldBeat, heldActivity, sandboxesEndingOnIdle, touchHeld, writeHeldBeat } from '../compat/browsers/heldActivity';
 import { captureMessage } from '../observability';
@@ -136,7 +145,7 @@ import { sandboxes, templates } from '../db/schema';
 import { RfbSession, bytesOf, concatBytes } from './rfbScope';
 import {
   asRecord, DB_TIME, endHandoff, expireHandoffs, HANDOFF_CLOCK_MARGIN_MS, HANDOFF_FENCE_AFTER_MS, HANDOFF_POLL_MS, handoffInputAt, handoffKey,
-  isLiveToken, keysIn, onHandoffChange, pollHandoffs, readLiveToken, revocationKey, rowsOf, screenFor,
+  isLiveToken, keysIn, markHandoffFitted, onHandoffChange, pollHandoffs, readLiveToken, revocationKey, rowsOf, screenFor,
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
@@ -145,6 +154,7 @@ import {
   type FilterState, type Gate, type GateState, type HandoffBlock, type LiveMode, type Policy, type RefusedContext,
 } from './liveScope';
 import { originGuard } from './liveOrigins';
+import { fitWindow } from './fitWindow';
 
 const POLL_MS = HANDOFF_POLL_MS;
 /** After a tab was last seen on a page a link does not show, how long its frames and stills stay
@@ -221,6 +231,10 @@ type LiveState = {
   discoverTimer?: ReturnType<typeof setTimeout>;
   /** The browser is headful: the same link opens its display stream (Platinum.getLiveInfo). */
   screen: boolean;
+  /** The browser is headful (whether or not it streams its display): its window fills the display, and is never fitted. */
+  headful: boolean;
+  /** Platinum.fitWindow: one runs at a time, and the latest asked waits behind it (one it replaced is answered so). */
+  fit?: { busy: boolean; next?: FitCall };
   /** Image commands sent on (Page.captureScreenshot and the like): stillKey(session, id) -> CDP session. */
   stills: Map<string, string>;
   /** Targets last seen on a page this link does not show, and until when their pictures are held. */
@@ -237,6 +251,8 @@ type LiveState = {
   inputMoves: number;
   lastMove: boolean;
 };
+/** One Platinum.fitWindow: its id, the tab and the size, and the handoff it was asked under. */
+type FitCall = { id: number; targetId: string; width: number; height: number; handoff: string };
 /** A display stream's connection: its link and the session that filters it (rfbScope.ts). */
 /** A display stream: its link, its RFB session, and the next turn of parsing the display's bytes, when
  *  one call left some (RfbOut.more). */
@@ -402,6 +418,7 @@ function ended(r: HandoffRecord) {
     if (link.h === r.id && !answering.has(ws)) closeWs(ws, 1000, `handoff ${r.status}`);
   }
   holds.delete(r.id);
+  fitTurns.delete(r.id);
 }
 
 function revoked(sandboxId: string, linkId: string) {
@@ -743,7 +760,7 @@ export function screenRefusal(req: Request): Response | null {
  * link, which is refused (screenRefusal). Every refusal is a 404 that names its reason only in
  * x-pt-edge-verdict.
  */
-export async function liveUpgrade(req: Request): Promise<{ req: Request; link: LiveClaims; screen: boolean; display: boolean } | Response | null> {
+export async function liveUpgrade(req: Request): Promise<{ req: Request; link: LiveClaims; screen: boolean; display: boolean; headful: boolean } | Response | null> {
   const url = new URL(req.url);
   const token = url.searchParams.get('t');
   if (!isLiveToken(token)) return screenRefusal(req);
@@ -796,7 +813,7 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     limitUpstream(url, link);
     const headers = new Headers(req.headers);
     for (const h of ['x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) headers.delete(h);
-    return { req: new Request(url.toString(), { method: req.method, headers }), link, screen, display };
+    return { req: new Request(url.toString(), { method: req.method, headers }), link, screen, display, headful };
   } catch (e) {
     console.warn('[browsers] live: link check failed:', (e as Error).message);
     return refused('unavailable', 503);
@@ -807,7 +824,7 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
  *  a fresh read of the handoffs (ensureFresh), and opens fenced if none lands. A socket this process
  *  cannot list in the held-socket registry is refused instead (fencedRefusal): the Response to answer.
  *  `opts` is liveUpgrade's: whether the link opened the display stream, and whether the browser has one. */
-export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, opts: { screen?: boolean; display?: boolean } = {}): Promise<Response | undefined> {
+export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, opts: { screen?: boolean; display?: boolean; headful?: boolean } = {}): Promise<Response | undefined> {
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
   if (link || data.previewPort === BROWSER_PORT) {
     const refused = await fencedRefusal(data);
@@ -834,7 +851,7 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, 
       link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false,
       policy: policyFor(link.m, link.a), ...(link.a ? { guard: { want: link.a.join(','), acked: false } } : {}),
       stills: new Map(), heldUntil: new Map(), frameWait: new Map(), input: [], inputBytes: 0, inputMoves: 0, lastMove: false,
-      screen: !!opts.display,
+      screen: !!opts.display, headful: !!opts.headful,
     };
     const own: Own = { next: -1, pending: new Set(), remap: new Map() };
     d.cdp = { live, own };
@@ -1552,7 +1569,7 @@ function armInput(ws: Ws, live: LiveState) {
   if (mine) watchAcks(live.link.s, mine.id);
 }
 
-const waitsFor = (id: string) => [...sockets].some((ws) => { const l = tagOf(ws)?.live; return !!l && l.inputFor === id && l.input.length > 0; });
+const waitsFor = (id: string) => fitWaits.has(id) || [...sockets].some((ws) => { const l = tagOf(ws)?.live; return !!l && l.inputFor === id && l.input.length > 0; });
 let ackCheckWarnedAt = 0;
 
 /**
@@ -1652,6 +1669,8 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
       result: {
         mode: link.m, link_id: link.k, browser_id: link.b, expires_at: new Date(link.x * 1000).toISOString(), origin_rules: link.a ?? null,
         handoff: handoffInfo(gate), own_handoff: !!link.h && gate?.id === link.h, screen: live.screen,
+        // Whether Platinum.fitWindow may be asked here (it is still judged when asked: the handoff, the tab).
+        fit_window: link.m !== 'view' && !live.headful && browserFitWindowEnabled(link.o),
       },
     });
     return true;
@@ -1673,8 +1692,101 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
     });
     return true;
   }
+  if (m.method === 'Platinum.fitWindow') { fitWindowCall(ws, live, id, m.params); return true; }
   reply({ error: { code: -32601, message: `${m.method} is not a Platinum method` } });
   return true;
+}
+
+// ── a person's window ───────────────────────────────────────────────────────
+
+/** The least time between two fits of one handoff's window (a window being dragged asks at most this often). */
+const FIT_GAP_MS = 400;
+/** By handoff: the fit running or last run (one at a time), and when the last one ended. */
+const fitTurns = new Map<string, { chain: Promise<unknown>; endedAt: number }>();
+/** Handoffs a Platinum.fitWindow waits on, for their input to open: their acks are read meanwhile (watchAcks). */
+const fitWaits = new Set<string>();
+const fitRefused = (message: string, code = -32000) => ({ error: { code, message: `Platinum.fitWindow is refused: ${message}` } });
+
+/**
+ * Platinum.fitWindow {targetId, width, height, handoff?}: the window of tab `targetId` sized so its page's
+ * viewport is width x height CSS pixels (the area the person sees), within fitWindow.ts's bounds. Answered
+ * {viewport, window} as the guest applied them, or refused with why; the page keeps scaling to fit then.
+ * Judged here, whatever the page shows: a view link never (-32601); the org's flag; no headful browser; a
+ * tab this link shows; an active handoff that is the link's own (a handoff's link), or that a drive link
+ * names (`handoff`; a drive link is minted only with the org's own credentials, and the dashboard holds one).
+ */
+function fitWindowCall(ws: Ws, live: LiveState, id: number, p: any) {
+  const no = (message: string, code?: number) => send(ws, { id, ...fitRefused(message, code) });
+  const { link } = live;
+  if (link.m === 'view') return no('this live link is view only', -32601);
+  if (!browserFitWindowEnabled(link.o)) return no('window fitting is off for this browser\'s org');
+  if (live.headful) return no('a headful browser\'s window fills its display');
+  const targetId = p?.targetId, width = p?.width, height = p?.height;
+  const size = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 1 && (n as number) <= 10_000;
+  if (typeof targetId !== 'string' || !/^[\w-]{1,64}$/.test(targetId) || !size(width) || !size(height)) {
+    return no('it takes {targetId, width, height}: a tab, and the area to fit in CSS pixels', -32602);
+  }
+  const t = live.infos.get(targetId);
+  if (t?.type !== 'page' || !(live.policy?.webTarget ?? filter.webTarget)({ type: t.type, url: t.url })) return no('this live link shows no tab with that id');
+  const gate = activeGate(link.s);
+  if (!gate) return no('only a person in control fits the window, and this browser has no handoff');
+  if (link.h ? link.h !== gate.id : !(link.m === 'drive' && p?.handoff === gate.id)) {
+    return no(link.h ? `this link's handoff (${link.h}) is not the active one` : 'only the handoff\'s own link, or a drive link naming the active handoff (handoff), fits the window');
+  }
+  const q = live.fit ??= { busy: false };
+  if (q.next) send(ws, { id: q.next.id, ...fitRefused('a later Platinum.fitWindow replaced it') });
+  q.next = { id, targetId, width, height, handoff: gate.id };
+  if (!q.busy) void runFits(ws, live);
+}
+
+/** A link's fits, one at a time, each answered as it ends. */
+async function runFits(ws: Ws, live: LiveState) {
+  const q = live.fit!;
+  q.busy = true;
+  try {
+    while (q.next && ws.readyState === 1) {
+      const c = q.next;
+      q.next = undefined;
+      const answer = await fitOnce(ws, live, c).catch((e) => fitRefused(`the window could not be fitted: ${(e as Error).message}`));
+      send(ws, { id: c.id, ...answer });
+    }
+  } finally { q.busy = false; }
+}
+
+async function fitOnce(ws: Ws, live: LiveState, c: FitCall): Promise<object> {
+  const sbx = live.link.s;
+  // The person's input opens first: until every control plane holds the agent, a window that moves could
+  // move under an agent still acting (holdInput). The acks are read meanwhile, as for held input.
+  fitWaits.add(c.handoff);
+  let g: HandoffRecord | undefined;
+  try {
+    for (;;) {
+      g = activeGate(sbx);
+      if (!g || g.id !== c.handoff || ws.readyState !== 1) return fitRefused(`the handoff (${c.handoff}) ended before its input opened`);
+      if (inputOpen(g)) break;
+      watchAcks(sbx, g.id);
+      await sleep(ACK_CHECK_MS);
+    }
+  } finally { fitWaits.delete(c.handoff); }
+  // One at a time per handoff, FIT_GAP_MS apart at least (two links of one person, a window being dragged).
+  const handoff = g.id;
+  const turn = fitTurns.get(handoff) ?? { chain: Promise.resolve(), endedAt: 0 };
+  const run = turn.chain.then(async () => {
+    const wait = turn.endedAt + FIT_GAP_MS - Date.now();
+    if (wait > 0) await sleep(wait);
+    // On the handoff's row before every fit, on whichever process: markHandoffFitted matches only an active
+    // handoff, so a fit that comes after the end (read here or not yet) is refused, and whichever process ends
+    // it puts the window back first.
+    if (ws.readyState !== 1) return fitRefused('the link closed');
+    if (!(await markHandoffFitted(sbx, handoff))) return fitRefused(`the handoff (${handoff}) has ended`);
+    const gate = activeGate(sbx);
+    const out = await fitWindow(sbx, { handoff, ms: Date.parse((gate?.id === handoff ? gate : g!).expires_at) - Date.now(), targetId: c.targetId, width: c.width, height: c.height });
+    return 'refused' in out ? fitRefused(out.refused) : { result: out };
+  }).finally(() => { turn.endedAt = Date.now(); });
+  turn.chain = run.catch(() => undefined);
+  fitTurns.set(handoff, turn);
+  if (fitTurns.size > 4096) fitTurns.delete(fitTurns.keys().next().value!);
+  return run;
 }
 
 /** Tests: what this process knows, and a way to start clean. */
@@ -1713,7 +1825,7 @@ export const _test = {
   setPolling(on: boolean) { pollingOn = on; },
   reset() {
     for (const s of sockets) releaseContexts(tagOf(s)?.agent);
-    gates.clear(); sockets.clear(); opened.clear(); watching.clear(); holds.clear();
+    gates.clear(); sockets.clear(); opened.clear(); watching.clear(); holds.clear(); fitTurns.clear(); fitWaits.clear();
     lastReadAt = 0; ackedAt = null; ackSentAt = -Infinity; wroteRow = false; gcAt = 0; steps = Promise.resolve(); retired = false;
     pollSeq = 0; seenIn.clear(); redo = false;
     pollingOn = true; discoveryStartMs = 10_000; screenGreetingMs = 10_000; holdMs = 300; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;

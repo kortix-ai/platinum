@@ -109,7 +109,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit } from '../config';
+import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -118,7 +118,7 @@ import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poo
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { scopeAllows, workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
-import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
+import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest, resolveOrgDefaultTemplate } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate, lookupTemplateAhead } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
@@ -141,6 +141,7 @@ const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
 import type { ServiceMetadata } from '../compat/core/dispatch';
+import { browserPreferHostIds } from '../browsers/preferHosts';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
 import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
@@ -792,9 +793,9 @@ const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
  * browser without one.
  */
 export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): ServiceMetadata | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown } } | undefined)?.__serviceMetadata;
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown; hostFloor?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held } = s;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held, hostFloor } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
   const hasProfile = typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile);
   const race = !hasProfile && typeof until === 'number' && Number.isSafeInteger(until) && until > now && until <= now + EXIT_RACE_UNTIL_MAX_AHEAD_MS;
@@ -808,6 +809,8 @@ export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): Servi
     ...(pool === true && !hasProfile ? { pool: true as const } : {}),
     // A starting browser's sandbox, not billed until the browser is handed out (billingHold.ts).
     ...(held === true ? { browserBillingHeld: true as const } : {}),
+    // A warm-pool fill keeping its bucket's floor off the preferred hosts (browsers/preferHosts.ts).
+    ...(hostFloor === true && pool === true && !hasProfile ? { hostFloor: true as const } : {}),
   };
 }
 
@@ -5088,6 +5091,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
     const billingHeld = serviceMeta?.browserBillingHeld === true;
     if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
+    // A placement hint (browsers/preferHosts.ts), never the sandbox's own metadata.
+    if (serviceMeta?.hostFloor) delete (raw.metadata as Record<string, unknown>).hostFloor;
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
@@ -5551,7 +5556,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
       platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
-      const registered = await lookupTpl(defaultTemplateName())
+      // One org's own default (its defaultTemplate setting; none = exactly as
+      // before): the same lookup, its own row first, then a global one, never
+      // another org's. A name with nothing usable behind it falls through to
+      // the environment's default. A bare ADMIN_TOKEN create has no org of its own.
+      const orgOwn = isCrossOrgActor(auth) ? null
+        : await resolveOrgDefaultTemplate(auth.orgId, orgDefaultTemplate(auth.orgId), lookupTpl);
+      // The org's own template stays an org template for a sandbox-scoped key
+      // (the confinement below the parent check), whoever made it the default.
+      if (orgOwn?.orgId) platformTemplate = false;
+      const registered = orgOwn ?? await lookupTpl(defaultTemplateName())
         ?? (named !== defaultTemplateName() ? await lookupTpl(named) : null);
       // A registered default that is still building answers as before (409
       // not ready); only a missing or dead one falls back to the image.
@@ -6391,6 +6405,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // ramOvercommitOf). Decided once per create, so the early reservation, the
     // in-transaction placement and the refusal's diagnosis judge the same line.
     const ramOvercommit = orgRamOvercommit(auth.orgId);
+    // BROWSERS PREFER HOSTS (browsers.prefer_hosts, browsers/preferHosts.ts): a browser create or a
+    // warm-pool fill of an org with preferred hosts ranks them first (a fill keeping its bucket's floor
+    // ranks the other hosts first instead). Only a ranking: the hosts placement may take are the same,
+    // so a full, cordoned, draining or unhealthy preferred host is simply not one. Not over a volume's
+    // own locality, nor for a Worker's cells. Unset (the default): nothing changes.
+    const browserPrefer = serviceMeta && worker === null && !mountNeeds.preferHostIds?.length
+      ? await browserPreferHostIds(auth.orgId, { floor: serviceMeta.hostFloor === true, region: effectiveRegion })
+        .catch((e) => { console.warn(`[browsers] prefer hosts: ${(e as Error).message}; placing without it`); return null; })
+      : null;
     // The unpinned placement request. ONE builder for the early reservation
     // below and the in-transaction schedule(), so the two can never ask for
     // different hosts.
@@ -6404,6 +6427,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       guestKernel: tpl.guestKernel,
       preferSnapshotName, minSecretPolicyV, runtime,
       ...mountNeeds,
+      ...(browserPrefer ? { preferHostIds: browserPrefer } : {}),
       pool: reqPool, poolFallback: reqPoolFallback,
       deferCapacityReconcile: defer,
       burstSpread,

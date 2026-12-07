@@ -57,6 +57,25 @@ function item(r: Row): BrowserEvent {
   };
 }
 
+/** An event row as a statement returns it (json_agg of browser_events): warmPool.ts claimPooled records a
+ *  claim's events with the claim itself. */
+export type RawBrowserEvent = {
+  id: string; org_id: string; browser_id: string; seq: number; type: string; status: string;
+  sandbox_id: string | null; region: string | null; reason: string | null; occurred_at: string;
+};
+
+/** Events another statement recorded (committed), sent to the org's webhooks as recordBrowserEvent sends its own. */
+export function announceBrowserEvents(rows: RawBrowserEvent[]): BrowserEvent[] {
+  return rows.map((r) => {
+    const ev = item({
+      id: r.id, orgId: r.org_id, browserId: r.browser_id, seq: Number(r.seq), type: r.type, status: r.status,
+      sandboxId: r.sandbox_id, region: r.region, reason: r.reason, occurredAt: new Date(r.occurred_at),
+    } as Row);
+    fireWebhook(ev.org_id, ev.type, ev);
+    return ev;
+  });
+}
+
 /** How often a writer retries after losing the (browser_id, seq) key to a concurrent one. */
 const SEQ_ATTEMPTS = 5;
 

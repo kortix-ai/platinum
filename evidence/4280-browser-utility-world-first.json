@@ -1,0 +1,143 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-utility-world-first",
+ "pr": 4280,
+ "commit": "fd98b435e82c796c5663eacb0dafbacb9aa03485",
+ "claim": "With action speed, the throughput benchmark's three waits for the heading take 167 ms less per loop (median of 39 pairs on Dev), actions/s 3.22 -> 3.43.",
+ "metrics": [
+  {
+   "name": "browser-throughput.bench.ts: the three waitForSelector actions per session, summed, median",
+   "unit": "ms",
+   "before": 1409,
+   "after": 1256,
+   "n": 39,
+   "where": "dev",
+   "source": "THROUGHPUT_URLS (articles 52-91 of the harness's browser-playwright-urls.json) bench run benchmarks/browser/browser-throughput.bench.ts --provider platinum-a,platinum-b --iterations 20 --stagger-delay-ms 6000 --no-ingest, twice (arms swapped the second time) from a Dev runner sandbox in eu-west (tp ab2.sh ctxA40); each arm's browser gets its guest prep after create: 2 online vCPUs (the Prod size), the arm's cdp-proxy.cjs (gh/main 174e6b2c2's or this commit's), proxy and Chromium restarted; paired by article"
+  },
+  {
+   "name": "bench three waits, paired delta per article (this minus gh/main), median; lower in 31 of 39, sign p=0.0003",
+   "unit": "ms",
+   "after": -167,
+   "n": 39,
+   "where": "dev",
+   "source": "THROUGHPUT_URLS (articles 52-91 of the harness's browser-playwright-urls.json) bench run benchmarks/browser/browser-throughput.bench.ts --provider platinum-a,platinum-b --iterations 20 --stagger-delay-ms 6000 --no-ingest, twice (arms swapped the second time) from a Dev runner sandbox in eu-west (tp ab2.sh ctxA40); each arm's browser gets its guest prep after create: 2 online vCPUs (the Prod size), the arm's cdp-proxy.cjs (gh/main 174e6b2c2's or this commit's), proxy and Chromium restarted; paired by article"
+  },
+  {
+   "name": "browser-throughput.bench.ts: actions/s per session, median (paired ratio median 1.06, faster in 25 of 39)",
+   "unit": "actions/s",
+   "before": 3.22,
+   "after": 3.43,
+   "n": 39,
+   "where": "dev",
+   "source": "THROUGHPUT_URLS (articles 52-91 of the harness's browser-playwright-urls.json) bench run benchmarks/browser/browser-throughput.bench.ts --provider platinum-a,platinum-b --iterations 20 --stagger-delay-ms 6000 --no-ingest, twice (arms swapped the second time) from a Dev runner sandbox in eu-west (tp ab2.sh ctxA40); each arm's browser gets its guest prep after create: 2 online vCPUs (the Prod size), the arm's cdp-proxy.cjs (gh/main 174e6b2c2's or this commit's), proxy and Chromium restarted; paired by article"
+  },
+  {
+   "name": "browser-throughput.bench.ts: action loop (taskMs), median",
+   "unit": "ms",
+   "before": 3102,
+   "after": 2917,
+   "n": 39,
+   "where": "dev",
+   "source": "THROUGHPUT_URLS (articles 52-91 of the harness's browser-playwright-urls.json) bench run benchmarks/browser/browser-throughput.bench.ts --provider platinum-a,platinum-b --iterations 20 --stagger-delay-ms 6000 --no-ingest, twice (arms swapped the second time) from a Dev runner sandbox in eu-west (tp ab2.sh ctxA40); each arm's browser gets its guest prep after create: 2 online vCPUs (the Prod size), the arm's cdp-proxy.cjs (gh/main 174e6b2c2's or this commit's), proxy and Chromium restarted; paired by article"
+  },
+  {
+   "name": "same browser, the benchmark's loop: the three waits summed, median (paired delta median -166 ms, lower in 10 of 10)",
+   "unit": "ms",
+   "before": 952,
+   "after": 826,
+   "n": 10,
+   "where": "dev",
+   "source": "tp-screen.ts brw_01M98GVT6E4YG8KT6GB6P965WR 10 70 (one Dev browser, E3-1231 v3 host, 2 online vCPUs, arms alternating first, the benchmark's 10 actions on the same article per round, Chromium restarted before each loop; run proxyA)"
+  },
+  {
+   "name": "same browser, the benchmark's loop: actions/s, median (paired ratio median 1.039, faster in 7 of 10)",
+   "unit": "actions/s",
+   "before": 4.44,
+   "after": 4.93,
+   "n": 10,
+   "where": "dev",
+   "source": "tp-screen.ts brw_01M98GVT6E4YG8KT6GB6P965WR 10 70 (one Dev browser, E3-1231 v3 host, 2 online vCPUs, arms alternating first, the benchmark's 10 actions on the same article per round, Chromium restarted before each loop; run proxyA)"
+  },
+  {
+   "name": "giga check page (main thread busy in 40 ms tasks): the named world told, after Page.navigate is sent",
+   "unit": "ms",
+   "before": 228,
+   "after": 79,
+   "n_before": 2,
+   "n_after": 2,
+   "where": "dev",
+   "source": "contexts_order() of verify/giga/checks_browsers_action_speed.py against one Dev browser with the proxy swapped (scratch ctxrun.py ctl gated ctl gated): gh/main told at 228 and 244 ms, this commit at 79 and 115 ms; the main world at 228/244 and 219/221 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts::action speed: a new document's named world is told once Chromium names it, while the main world's reads still wait on a busy page",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts (bun 1.4.2): 22 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's cdp-proxy.cjs: 21 pass, 1 fail; this test: Expected true, Received false (no named world told within 300 ms while DOM.describeNode was held 400 ms)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts::without action speed a new document's worlds are all told after the main world's reads, the main world first",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts::action speed: a named world is not told for a document already gone when Chromium names it",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_action_speed.py::browsers.action_speed_contexts",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check browsers.action_speed_contexts (Dev ships gh/main's proxy) and the check's contexts_order()/contexts_verdict() against a Dev browser with this commit's proxy swapped in: PASS twice (told [giga_util, false, 79 ms], ['', true, 219 ms] and 115/221 ms). Lane: giga.py run --check browsers.action_speed_contexts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "giga.py on Dev as deployed: FAIL browsers.action_speed_contexts 2.1s with action speed the client hears of ['', 'giga_util'], want ['giga_util', '']"
+  },
+  {
+   "id": "verify/giga/test_browsers_action_speed.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_action_speed: Ran 10 tests, OK",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.e2e.test.ts",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.e2e.test.ts (bun 1.4.2, Chromium 1255): 3 pass",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "fd98b435e82c796c5663eacb0dafbacb9aa03485",
+   "result": "pass",
+   "detail": "the third-party benchmark's own throughput test on Dev, 39 article-paired sessions per arm on fresh browsers (gh/main's proxy vs this commit's, swapped into each browser after create), plus a 10-round same-browser A/B and the giga check's functions against a swapped Dev browser; every session completed but one of this commit's arm (create answered 503 capacity)",
+   "source": "THROUGHPUT_URLS (articles 52-91 of the harness's browser-playwright-urls.json) bench run benchmarks/browser/browser-throughput.bench.ts --provider platinum-a,platinum-b --iterations 20 --stagger-delay-ms 6000 --no-ingest, twice (arms swapped the second time) from a Dev runner sandbox in eu-west (tp ab2.sh ctxA40); each arm's browser gets its guest prep after create: 2 online vCPUs (the Prod size), the arm's cdp-proxy.cjs (gh/main 174e6b2c2's or this commit's), proxy and Chromium restarted; paired by article"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate and browsers.action_speed_contexts on this PR head's lane",
+   "why": "Not run by hand: the bench lane runs the head with the release's verify/giga, which includes the new check, before merge."
+  },
+  {
+   "what": "Prod, us-east, from the US runner",
+   "why": "No deploy: Dev runs main, so the arms swapped this commit's proxy file into Dev browsers; Prod is measured after a release reaches it."
+  }
+ ],
+ "rollback": "Unset limits.org_overrides[org].browserActionSpeed (PATCH /internal/admin/org-overrides/:org {\"unset\":[\"browserActionSpeed\"]}) or keep flags.browser_action_speed off (the default): new browsers report contexts as before; running ones keep what they were created with. Or revert the PR; no migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4280",
+  "apps/api/src/browsers/guest/cdp-proxy.cjs",
+  "verify/giga/checks_browsers_action_speed.py"
+ ]
+}

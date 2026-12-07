@@ -14,19 +14,21 @@
 //
 // The page is drawn as Chrome draws one under its toolbar (page-fill.ts): as large as the screen allows at the
 // page's own aspect, against the toolbar, never cropped, with the area it leaves painted the colour of the page's
-// edge beside it. The browser's viewport is never changed from here: the frames are asked at the picture's size.
+// edge beside it. Watching never changes the browser's viewport: the frames are asked at the picture's size. Only a
+// handoff's own link, while its person drives, has the browser's window take the screen's size (fitAsk,
+// Platinum.fitWindow; flags.browser_fit_window): the page then fills the screen 1:1. The handoff's end puts it back.
 //
 // The parent window gets `{ type: 'platinum.live', event }` messages: connected, disconnected,
 // handoff_ended (with status). They carry no link and no page content.
 
 import { useEffect, useRef, useState } from 'react';
-import { Globe, Info, LockSimple } from '@phosphor-icons/react';
+import { Crosshair, Globe, Info, LockSimple } from '@phosphor-icons/react';
 import { useLiveView } from '../dashboard/use-live';
 import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
 import { ScreenInput, ScreenView } from '../dashboard/screen-view';
 import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
-import { isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
+import { FIT_DEBOUNCE_MS, fitAsk, isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
 import type { Shot } from '../dashboard/live-session';
 import { afterRead, bandsOf, edgeLines, fillStyle, fittedShot, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
 
@@ -35,6 +37,8 @@ const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',
 
 type Info = {
   mode: 'view' | 'control' | 'drive'; expires_at: string; own_handoff: boolean; screen?: boolean;
+  /** Platinum.fitWindow may be asked on this link (a person in control: the window takes the screen's size). */
+  fit_window?: boolean;
   handoff: { id: string; instructions: string | null; expires_at: string } | null;
   /** The link's allowed origins as enforced (https://*.example.com: the site and its subdomains), or null. */
   origin_rules?: string[] | null;
@@ -198,6 +202,16 @@ function Viewer({ url }: { url: string }) {
   const rect = pageRect(box.w, box.h, page.w, page.h);
   const bands = bandsOf(box.w, box.h, rect);
 
+  // The handoff's own person, driving: the browser's window takes the screen's size (the frame resized, the tab
+  // shown), so the page fills it 1:1. A refusal changes nothing: the page stays scaled to fit.
+  const fit = fitAsk({ on: !!info?.fit_window && !screenLive && !ended, driving: interact && control && !!info?.own_handoff, targetId: live.watched, box });
+  const fitKey = fit ? JSON.stringify(fit) : '';
+  useEffect(() => {
+    if (!fit) return;
+    const t = setTimeout(() => { void live.call('Platinum.fitWindow', fit); }, FIT_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [fitKey]);
+
   // Frames as big as the screen is on this display (browser-view.ts screencastSize): Chromium fits the page inside,
   // so a frame is the picture's own size. A new ask restarts the screencast only when the frame it gives differs
   // (fittedShot), so a band that grows or shrinks restarts nothing. Small frames in a narrow panel; on a high-DPI
@@ -302,10 +316,10 @@ function Viewer({ url }: { url: string }) {
 
       <nav className="lv-tabs" aria-label="Tabs">
         {live.tabs.map((t) => (
-          <button key={t.id} className={'lv-tab' + (t.id === live.watched ? ' on' : '')} title={tabName(t) + '\n' + t.url}
+          <button key={t.id} className={'lv-tab' + (t.id === live.watched ? ' on' : '')} title={tabName(t) + '\n' + t.url + (t.id === live.agent ? '\nThe agent is using this tab' : '')}
             aria-current={t.id === live.watched ? 'true' : undefined} onClick={() => live.show(t.id)}>
-            {t.id === live.agent && <span className="lv-agent-line" title="the agent is here" />}
-            <Fav url={t.url} /><span className="lv-trunc">{tabName(t)}</span>
+            <span className="lv-tab-ic"><Fav url={t.url} />{t.id === live.agent && <span className="lv-tab-mark" aria-hidden />}</span>
+            <span className="lv-trunc">{tabName(t)}{t.id === live.agent && <span className="lv-sr">, the agent is using this tab</span>}</span>
           </button>
         ))}
       </nav>
@@ -323,12 +337,15 @@ function Viewer({ url }: { url: string }) {
             </form>
           ) : <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>}
         </div>
-        <button className={'lv-btn lv-seg' + (live.follow ? ' on' : '')} aria-pressed={live.follow} title="Show whichever tab the agent is using"
-          onClick={() => live.setFollow(!live.follow)}>Follow agent</button>
+        <button className={'lv-btn lv-seg lv-icon-btn' + (live.follow ? ' on' : '')} aria-pressed={live.follow} aria-label="Follow agent"
+          title="Follow agent: show whichever tab the agent is using" onClick={() => live.setFollow(!live.follow)}><Crosshair size={18} aria-hidden /></button>
         {info && !control && <span className="lv-badge" title="This link can watch but not act">View only</span>}
         {control && (
           <button className={'lv-btn lv-seg lv-take' + (interact ? ' on' : '')} aria-pressed={interact} disabled={!isLive}
-            title="Send your mouse and keyboard to the page" onClick={() => setInteract(!interact)}>Take control</button>
+            title={interact ? 'Stop sending your mouse and keyboard (Esc)' : 'Send your mouse and keyboard to the page'} onClick={() => setInteract(!interact)}>
+            {/* Both labels in one cell (live.css .lv-take), only the current one shown and named: the button never changes width. */}
+            <span aria-hidden={interact || undefined}>Take control</span><span aria-hidden={!interact || undefined}>Release</span>
+          </button>
         )}
       </div>
       <div ref={screenRef} className={'lv-screen' + (interact ? ' driving' : '') + (screenLive ? ' lv-display' : '')} style={fillStyle(bands, edges)}>

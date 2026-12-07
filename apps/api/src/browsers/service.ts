@@ -38,9 +38,9 @@ import { requestResidency, residencyFor } from '../templateResidency';
 import { cpuAllocRatio, hostHealthGate, ramAllocRatioFor } from '../scheduler';
 import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { recordBrowserEvent } from './events';
+import { announceBrowserEvents, recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -52,7 +52,7 @@ import {
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
 import {
-  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
+  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, onViewportScreen, parseMachine, pooledScreen, SUPPORTED_COUNTRIES, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
   type Fingerprint, type FingerprintInput, type Machine, type Viewport,
 } from './fingerprint';
 import type { Geo } from './geo';
@@ -67,6 +67,7 @@ import { freshResidentialExit, profileExitState, recordProfileExitSession, recor
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
+import { platformAutoConfig, type PlatformAutoConfig } from './platformAuto';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
@@ -78,7 +79,9 @@ import type { RecorderSettings } from './recordingGuest';
 import type { ProfileStep } from './profiles';
 import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
-import { claimPooled, kickWarmPool, poolAdmits, poolBucketOf, poolClass, pooledMachines, type PoolBucket } from './warmPool';
+import { notePlace, usualPlace } from './poolPlace';
+import { wantsFloorFill } from './preferHosts';
+import { claimPooled, kickWarmPool, noteViewport, poolAdmits, poolBucketOf, poolClass, pooledMachines, usualViewport, type PoolBucket } from './warmPool';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -951,7 +954,18 @@ type CreateInput = {
   /** Set only by the warm pool's fill (fillPoolBrowser): this create makes a pooled browser of the
    *  bucket, for a later create of the org to claim (warmPool.ts). Never from a request. */
   pool?: PoolBucket;
+  /** With `pool`: the viewport the org's creates ask for (warmPool.ts usualViewport). The fill draws the
+   *  screen a create with it would (fingerprint.ts onViewportScreen), so such a create can claim it. */
+  poolViewport?: Viewport;
 };
+
+/** The viewport a fill draws its screen for: its pool's usual one, when its machine's own screen would not
+ *  hold it (a headless fill with a machine only); else null, its machine's own screen. Kept on the pooled
+ *  row (browsers.viewport, until a claim writes its own) so a claim knows the screen (warmPool.ts pooledMachines). */
+function poolScreenViewport(input: CreateInput, kind: BrowserKind, machine: Required<Machine> | null): Viewport | null {
+  if (!input.pool || !input.poolViewport || kind !== 'headless' || !machine) return null;
+  return viewportFitsScreen(fingerprintFor(machine.seed, { platform: machine.platform }), input.poolViewport) ? null : input.poolViewport;
+}
 
 /** mode "auto" at create (auto.ts autoCreateFields): fills only what the caller left out. */
 async function withAuto(auth: AuthCtx, input: CreateInput): Promise<CreateInput> {
@@ -1014,6 +1028,11 @@ export async function createBrowser(
   if (input.captcha?.solve === 'auto' && captchaSlideEnabled(auth.orgId)) {
     input = { ...input, captcha: { ...input.captcha, slide: true } };
   }
+  // The platform rung (browserPlatformAutoEnabled, platformAuto.ts), fixed for the browser's life: a browser with a
+  // fingerprint, never one from a saved profile (its platform is its account's identity) or given saved logins.
+  if (input.captcha && input.fingerprint !== false && !input.profileId && !input.credentialIds?.length && browserPlatformAutoEnabled(auth.orgId)) {
+    input = { ...input, captcha: { ...input.captcha, platform_auto: true } };
+  }
   if (input.viewport) {
     if (input.headful) throw new BrowserError(400, 'bad_request', 'viewport is for headless browsers: a headful browser\'s window fills its 1920x1080 display');
     const why = viewportError(input.viewport);
@@ -1038,6 +1057,12 @@ export async function createBrowser(
   // org's settings as they are now (the key). None ready, or any other create: the path below, as before.
   // A fill (input.pool) makes one for the pool with the same key.
   const bucket = input.pool ?? (browserWarmPoolEnabled(auth.orgId) ? poolBucketOf(input) : null);
+  // A viewport create its pool could serve (a headless bucket's, never a restricted one's): its pool's fills
+  // draw their screens for it (warmPool.ts usualViewport). Noted off this create's path.
+  if (input.viewport && !input.pool && bucket?.kind === 'headless' && !bucket.restricted) noteViewport(auth.orgId, input.viewport);
+  // The place its fingerprint names with no proxy (poolPlace.ts): its pool's no-proxy buckets are keyed and
+  // filled for it. Noted off this create's path.
+  if (!input.pool && bucket?.place) notePlace(auth.orgId, bucket.place);
   const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
   // A fill is this region's (poolRegion: fillPoolBrowser names it), made here and never forwarded: the
   // in-process sandbox create has no caller's credential to forward. One that would land elsewhere
@@ -1050,7 +1075,7 @@ export async function createBrowser(
   const poolKey = bucket && template.name === kindSpec(kind, template.vcpu).template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
   // A claim meets the admission a cold create's sandbox create would (warmPool.ts poolAdmits): refused,
   // the create takes the regular path, which answers with its own code (402, 403, 429...).
-  if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin')) {
+  if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin', true)) {
     const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal);
     if (claimed) return claimed;
   }
@@ -1074,7 +1099,7 @@ export async function createBrowser(
     ...(cap ? { captcha: input.captcha!, captchaTokenHash: cap.hash } : {}),
     ...(input.auto ? { auto: input.auto } : {}),
     metadata: input.metadata ?? null, profileId: input.profileId ?? null, persist: !!input.persist,
-    solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? null,
+    solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? poolScreenViewport(input, kind, machine),
     fingerprint: machine ?? { platform: 'linux' },
     ...(input.recorder ? { recordingLimits: { maxSegmentMs: input.recorder.maxSegmentMs, maxSegmentBytes: input.recorder.maxSegmentBytes } } : {}),
     ...(input.extensions?.length ? { extensions: input.extensions.map(attachedView) } : {}),
@@ -1502,9 +1527,10 @@ async function initializeSteps(
     const human = browserHumanLikeEnabled(auth.orgId);
     // Headful: the screen is the virtual display's and the window is maximized in its work area
     // (drawFingerprint); headless with a viewport: the page's viewport the create asked for.
+    const poolVp = poolScreenViewport(input, kind, machine);
     const draw = (fin: FingerprintInput): Fingerprint => {
       const drawn = drawFingerprint(machine?.seed ?? id, kind, fin, camo >= 3);
-      return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : drawn;
+      return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : poolVp ? onViewportScreen(drawn, poolVp) : drawn;
     };
     const fp = machine ? draw(fpIn) : null;
     // No place named by the caller: the exit's, once the check finds it. A proxy's country picks
@@ -1622,6 +1648,9 @@ async function initializeSteps(
       guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
+    // A warm-pool fill whose bucket has fewer than its floor off the org's preferred hosts keeps that floor
+    // there (preferHosts.ts): its create ranks the other hosts first, so a create that falls back is warm too.
+    const hostFloor = input.pool ? await wantsFloorFill(auth.orgId, id).catch(() => false) : false;
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
       template: tpl.id,
       envVars: Object.keys(env).length ? env : undefined,
@@ -1645,6 +1674,7 @@ async function initializeSteps(
       ...(race ? { residentialExitRaceUntil: race.until } : {}),
       // A warm-pool fill's sandbox is platform inventory until a create claims it (warmPool.ts).
       ...(input.pool ? { pool: true as const } : {}),
+      ...(hostFloor ? { hostFloor: true as const } : {}),
       // Not billed until the browser is handed out (billingHold.ts): a create that fails costs nothing.
       browserBillingHeld: true,
     });
@@ -1800,9 +1830,13 @@ async function initializeSteps(
       // (its exit is its account's identity), one given saved logins, or auto's own egress ladder.
       const recover = blockRecoveryEnabled(auth.orgId) && !input.profileId && !input.credentialIds?.length
         && (!input.auto || input.auto.egress === 'fixed');
+      // The platform rung's identities, drawn from this browser's own seed, and the org's remembered hosts.
+      const platformAuto = input.captcha?.platform_auto && machine && fp
+        ? await platformAutoConfig(auth.orgId, fp.platform, (p) => drawFingerprint(machine.seed, kind, { ...fpIn, platform: p }, camo >= 3)).catch(() => null)
+        : null;
       // Its exit ladder (browserBlockLadder): up to three checked exits for the browser's first site.
       const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder }); }
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder, platformAuto }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1904,6 +1938,16 @@ async function initializeSteps(
 /** How long a claim waits for the CDP proxy to have sized the browser's windows to the viewport (a few ms). */
 const CLAIM_VIEWPORT_WAIT_MS = 3_000;
 
+/** The platform rung's config for a claimed pooled browser: its stored machine, drawn as a create of its kind draws it. */
+async function claimPlatformAuto(auth: AuthCtx, id: string, input: CreateInput): Promise<PlatformAutoConfig | null> {
+  const [r] = await db.select({ fingerprint: browsers.fingerprint }).from(browsers).where(eq(browsers.id, id));
+  const m = parseMachine(r?.fingerprint);
+  if (!m) return null;
+  const kind: BrowserKind = input.headful ? 'headful' : 'headless';
+  const fin: FingerprintInput = { ...(input.fingerprint || {}) };
+  return platformAutoConfig(auth.orgId, m.platform, (p) => drawFingerprint(m.seed ?? id, kind, { ...fin, platform: p }, browserCamoWave(auth.orgId) >= 3));
+}
+
 async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
@@ -1916,17 +1960,27 @@ async function claimFromPool(
     const vp = input.viewport;
     ids = (await pooledMachines(auth.orgId, key)).filter((r) => {
       const m = parseMachine(r.machine);
-      return !!m && viewportFitsScreen(fingerprintFor(m.seed ?? r.id, { platform: m.platform }), vp);
+      if (!m) return false;
+      // Its screen (its machine's own, or the one its fill drew for the org's usual viewport) is the one a
+      // create with this viewport draws for that machine.
+      const natural = fingerprintFor(m.seed ?? r.id, { platform: m.platform });
+      const has = pooledScreen(natural, r.viewport), wants = withViewport(natural, vp).screen;
+      return has.width === wants.width && has.height === wants.height;
     }).map((r) => r.id);
     if (!ids.length) return null;
   }
-  let got: { id: string; sandboxId: string; captchaToken?: string } | null;
+  let got: Awaited<ReturnType<typeof claimPooled>>;
   try {
     got = await claimPooled(auth.orgId, key, {
       name: input.name ?? null, metadata: input.metadata ?? null, idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
       idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
       // The region the caller asked for, as its create would have written it (the fill named its own).
       region: input.region ?? null,
+      // The credit gate, in the claim's transaction (poolAdmits read none for it), unless the org's creates
+      // take its recent admit or the caller is an admin.
+      creditGate: auth.role !== 'admin' && !spawnFewerRoundTripsEnabled(auth.orgId),
+      // browser.ready only once the ad hosts are written (below), as before.
+      ...(input.block_ads ? { readyEventLater: true } : {}),
       // Its run-time limit counts from the claim (limits.ts CLOCK): the claim is this browser's start.
       sandboxMetadata: lifetimeCreateBody(input).metadata ?? {}, createdAt: new Date(t0),
       // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
@@ -1968,7 +2022,10 @@ async function claimFromPool(
     }
     console.log(`[browsers] ${id}: warm pool claim sized to the viewport ${input.viewport.width}x${input.viewport.height} in ${Date.now() - t1} ms`);
   }
-  await recordBrowserEvent(id, 'browser.created', 'starting');
+  // browser.created: recorded with the claim (warmPool.ts claimPooled), and with browser.ready when the claim
+  // handed it out; a viewport's only now that the claim is this create's browser.
+  if (input.viewport) await recordBrowserEvent(id, 'browser.created', 'starting');
+  else announceBrowserEvents(got.events);
   // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
   // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
   // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
@@ -1985,8 +2042,9 @@ async function claimFromPool(
       // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
       // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
       const t1 = Date.now();
-      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder });
-      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder });
+      const platformAuto = input.captcha.platform_auto ? await claimPlatformAuto(auth, id, input).catch(() => null) : null;
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder, platformAuto });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder, platformAuto });
       console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
@@ -2006,14 +2064,15 @@ async function claimFromPool(
     const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
     ready = readied.length > 0;
-    if (ready) await billFromHandOut(id, sandboxId, now);
-  }
-  if (ready) await recordBrowserEvent(id, 'browser.ready', 'running');
+    if (ready) await Promise.all([billFromHandOut(id, sandboxId, now), recordBrowserEvent(id, 'browser.ready', 'running')]);
+  } else if (input.block_ads) await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
-    const { row, sbx } = await load(auth, id);
+    // The row as the caller sees it, and its first URL: the claim exposed the port, so the URL is only
+    // minted (mintCdp's read finds the exposure), beside the read.
+    const [{ row, sbx }, cdp] = await Promise.all([load(auth, id), mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)]);
     const v = view(row, sbx);
     if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);
-    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false, block_ads: !!input.block_ads };
+    const body = { ...withCdp(v, cdp), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false, block_ads: !!input.block_ads };
     // As on the regular path: a client gone before the answer (no Idempotency-Key) never gets it, so it goes.
     if (gone?.aborted) throw new Error(ABANDONED);
     return { status: 201, body };
@@ -2066,7 +2125,15 @@ export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string |
   if (t?.state !== 'ready') return null;
   const region = poolRegion(t.region);
   if (!await templateCopiedHere(t.id, region)) return null;
-  return poolClass(orgId, b, t.id, region);
+  return poolClass(orgId, await withUsualPlace(orgId, b), t.id, region);
+}
+
+/** A no-proxy bucket with the place its org's creates name (poolPlace.ts usualPlace), as its fills draw it
+ *  and its claims key it; any other bucket as it is. */
+async function withUsualPlace(orgId: string, b: PoolBucket): Promise<PoolBucket> {
+  if (b.country || b.place) return b;
+  const place = await usualPlace(orgId).catch(() => null);
+  return place ? { ...b, place } : b;
 }
 
 /** Templates with a ready copy in a region (`<template> <region>` to when that was read): a minute, so a
@@ -2110,7 +2177,15 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
   // This control plane's own region (poolRegion), named, so the sandbox create places it here; never
   // the template's (the home region's), which on another region's control plane was a forward that failed.
   const region = ownRegion();
+  // A headless bucket's fill draws its screen for the viewport the org's creates ask for (usualViewport): a
+  // restricted one's is never claimed with a viewport.
+  const poolViewport = b.kind === 'headless' && !b.restricted ? await usualViewport(orgId).catch(() => null) : null;
+  // A no-proxy bucket's fill names the place its org's creates name (poolPlace.ts), as their fingerprint:
+  // drawn as their cold creates are, and keyed so only they claim it.
+  b = await withUsualPlace(orgId, b);
   const out = await createBrowser(auth, {
+    ...(b.place ? { fingerprint: { ...b.place } } : {}),
+    ...(poolViewport ? { poolViewport } : {}),
     headful: b.kind === 'headful', idle_timeout_minutes: 0, ...(region ? { region } : {}),
     ...(b.country ? { proxy: { type: 'managed', country: b.country } as ProxyRequest } : {}),
     // Restricted: the create's own restricted path writes the filter and proves it (restrictCdp).

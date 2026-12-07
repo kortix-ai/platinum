@@ -1,12 +1,17 @@
 /* The embeddable live view (live-page.tsx). Self-contained: it sits inside another site's iframe, so it takes
    nothing from the dashboard's or the landing's styles. Its frame (notices, tab strip, toolbar, footer) is drawn
-   as a default desktop Chrome window (owner, 12-06): neutral greys, the system font, light or dark by the colour
-   scheme (in an iframe, the embedding element's), and none of Platinum's colours, the page's letterbox included. */
+   as a default desktop Chrome window (owner, 12-06, 12-07): Chrome 159's own colours and sizes (the same as the
+   dashboard's view, globals.css .bv, measured from Chrome for Testing 159), the system font, light or dark by the
+   colour scheme (in an iframe, the embedding element's), and none of Platinum's colours, the page's letterbox included.
+   Blue only where Chrome uses it (a keyboard focus ring, the hand-off's Done); the take-control button is Chrome's
+   tonal chip (--lv-tonal), the agent's tab a small dot, and nothing is drawn around the page. */
 .lv-root {
-  --lv-frame: #dee1e6; --lv-toolbar: #ffffff; --lv-text: #202124; --lv-dim: #5f6368; --lv-icon: #5f6368;
-  --lv-sep: #a8abb0; --lv-tab-hover: #ebedf0; --lv-omni: #f1f3f4; --lv-omni-hover: #e8eaed; --lv-omni-focus: #ffffff;
-  --lv-hover: rgba(60, 64, 67, .08); --lv-press: rgba(60, 64, 67, .16); --lv-line: #dadce0; --lv-chip: #e8eaed;
-  --lv-blue: #1a73e8; --lv-blue-text: #1967d2; --lv-blue-soft: #e8f0fe; --lv-on-blue: #ffffff;
+  --lv-frame: #d3e3fd; --lv-toolbar: #ffffff; --lv-text: #1f1f1f; --lv-dim: #474747; --lv-icon: #474747;
+  --lv-sep: #a8c7fa; --lv-tab-hover: #e4edfd; --lv-omni: #edf2fa; --lv-omni-hover: #e5eaf1; --lv-omni-focus: #ffffff;
+  --lv-hover: rgba(31, 31, 31, .08); --lv-press: rgba(31, 31, 31, .12); --lv-line: #e1e3e1; --lv-chip: #edf2fa;
+  --lv-tonal: #d3e3fd; --lv-tonal-text: #041e49; --lv-tonal-hover: #c2d7fa;
+  --lv-lift: 0 1px 2px rgba(0, 0, 0, .3), 0 1px 3px 1px rgba(0, 0, 0, .15);
+  --lv-blue: #0b57d0; --lv-blue-text: #0b57d0; --lv-blue-soft: #d3e3fd; --lv-on-blue: #ffffff;
   --lv-on: #1e8e3e; --lv-warn: #f9ab00; --lv-amber-bg: #fef7e0; --lv-amber-line: #f9e4a7;
   --lv-shadow: 0 4px 12px rgba(60, 64, 67, .18), 0 1px 3px rgba(60, 64, 67, .3);
   position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--lv-toolbar); color: var(--lv-text); color-scheme: light;
@@ -14,10 +19,12 @@
 }
 @media (prefers-color-scheme: dark) {
   .lv-root {
-    --lv-frame: #202124; --lv-toolbar: #35363a; --lv-text: #e8eaed; --lv-dim: #9aa0a6; --lv-icon: #e8eaed;
-    --lv-sep: #5f6368; --lv-tab-hover: #2b2c2f; --lv-omni: #202124; --lv-omni-hover: #292a2d; --lv-omni-focus: #202124;
-    --lv-hover: rgba(232, 234, 237, .1); --lv-press: rgba(232, 234, 237, .16); --lv-line: #1b1c1e; --lv-chip: #4a4c50;
-    --lv-blue: #8ab4f8; --lv-blue-text: #8ab4f8; --lv-blue-soft: #394457; --lv-on-blue: #202124;
+    --lv-frame: #1c1e22; --lv-toolbar: #363840; --lv-text: #dadbe5; --lv-dim: #c2c3cc; --lv-icon: #c2c3cc;
+    --lv-sep: #44474e; --lv-tab-hover: #262830; --lv-omni: #22242a; --lv-omni-hover: #2a2c33; --lv-omni-focus: #363840;
+    --lv-hover: rgba(218, 219, 229, .08); --lv-press: rgba(218, 219, 229, .12); --lv-line: #44474e; --lv-chip: #22242a;
+    --lv-tonal: #004a77; --lv-tonal-text: #c2e7ff; --lv-tonal-hover: #0d5784;
+    --lv-lift: 0 1px 2px rgba(0, 0, 0, .6), 0 1px 3px 1px rgba(0, 0, 0, .3);
+    --lv-blue: #a8c7fa; --lv-blue-text: #a8c7fa; --lv-blue-soft: #004a77; --lv-on-blue: #062e6f;
     --lv-on: #81c995; --lv-warn: #fdd663; --lv-amber-bg: #42381f; --lv-amber-line: #5c4d24;
     --lv-shadow: 0 4px 12px rgba(0, 0, 0, .4), 0 1px 3px rgba(0, 0, 0, .5);
     color-scheme: dark;
@@ -35,7 +42,7 @@
 .lv-handoff-act { display: flex; gap: 8px; }
 
 /* the tab strip: rounded tabs, hairlines between them, the shown one joined to the toolbar by two inside curves */
-.lv-tabs { height: 42px; flex: none; display: flex; align-items: flex-end; padding: 0 8px 0 10px; overflow-x: auto; overflow-y: hidden;
+.lv-tabs { height: 40px; flex: none; display: flex; align-items: flex-end; padding: 0 8px 0 10px; overflow-x: auto; overflow-y: hidden;
   background: var(--lv-frame); scrollbar-width: none; }
 .lv-tabs::-webkit-scrollbar { display: none; }
 .lv-tab { position: relative; flex: 0 1 240px; min-width: 56px; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 12px;
@@ -49,16 +56,22 @@
 .lv-tab.on::after { right: -8px; background: radial-gradient(circle at 100% 0, transparent 7.5px, var(--lv-toolbar) 8px); }
 .lv-tab .lv-trunc { flex: 1 1 auto; text-overflow: clip;
   -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent); }
-.lv-agent-line { position: absolute; left: 10px; right: 10px; top: 0; height: 2px; background: var(--lv-blue); border-radius: 0 0 2px 2px; }
+/* the agent's tab: a small dot at its favicon's corner (owner, 12-07: no blue bar), ringed in the tab's colour */
+.lv-tab-ic { position: relative; display: inline-flex; flex: none; }
+.lv-tab-mark { position: absolute; right: -3px; bottom: -2px; width: 7px; height: 7px; border-radius: 50%; background: var(--lv-dim);
+  box-shadow: 0 0 0 2px var(--lv-frame); pointer-events: none; }
+.lv-tab.on .lv-tab-mark { box-shadow: 0 0 0 2px var(--lv-toolbar); }
+.lv-tab:not(.on):hover .lv-tab-mark { box-shadow: 0 0 0 2px var(--lv-tab-hover); }
 .lv-fav { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; border-radius: 50%; background: var(--lv-chip); color: var(--lv-dim);
   font-size: 9px; font-weight: 600; }
 
 /* the toolbar: the connection dot, a pill address bar, then the toolbar's buttons */
-.lv-bar { flex: none; display: flex; align-items: center; gap: 6px; height: 44px; padding: 0 8px 0 12px; background: var(--lv-toolbar); border-bottom: 1px solid var(--lv-line); }
+.lv-bar { flex: none; display: flex; align-items: center; gap: 6px; height: 46px; padding: 0 8px 0 12px; background: var(--lv-toolbar); border-bottom: 1px solid var(--lv-line); }
 .lv-omni { flex: 1; min-width: 0; height: 34px; display: flex; align-items: center; gap: 10px; margin: 0 4px; padding: 0 16px 0 13px;
   border-radius: 17px; background: var(--lv-omni); color: var(--lv-text); font-size: 14px; transition: background-color .12s; }
 .lv-omni:hover { background: var(--lv-omni-hover); }
-.lv-omni:focus-within { background: var(--lv-omni-focus); box-shadow: 0 0 0 2px var(--lv-blue); }
+/* focused, as a click on Chrome's own bar: lifted to the toolbar's colour, no ring (owner, 12-07) */
+.lv-omni:focus-within { background: var(--lv-omni-focus); box-shadow: var(--lv-lift); }
 .lv-omni-ic { display: inline-flex; flex: none; color: var(--lv-icon); }
 .lv-url { flex: 1; color: var(--lv-text); }
 .lv-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--lv-dim); }
@@ -75,27 +88,31 @@
 .lv-btn:disabled { opacity: .38; }
 .lv-btn:focus-visible, .lv-tab:focus-visible { outline: 2px solid var(--lv-blue); outline-offset: -2px; }
 .lv-seg { color: var(--lv-icon); font-weight: 400; }
-.lv-seg.on { background: var(--lv-blue-soft); color: var(--lv-blue-text); }
-.lv-seg.on:hover:not(:disabled) { background: color-mix(in srgb, var(--lv-blue-soft) 86%, var(--lv-blue)); }
-.lv-take, .lv-btn-accent { background: var(--lv-blue); color: var(--lv-on-blue); font-weight: 500; }
-.lv-take:hover:not(:disabled), .lv-btn-accent:hover:not(:disabled) { background: color-mix(in srgb, var(--lv-blue) 88%, var(--lv-text)); }
-.lv-take.on { background: var(--lv-blue-soft); color: var(--lv-blue-text); }
-.lv-take.on:hover:not(:disabled) { background: color-mix(in srgb, var(--lv-blue-soft) 86%, var(--lv-blue)); }
+/* Follow agent: an icon toggle, as Chrome's toolbar buttons (pressed: its tonal circle) */
+.lv-icon-btn { width: 34px; height: 34px; min-height: 34px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; flex: none; }
+.lv-seg.on { background: var(--lv-tonal); color: var(--lv-tonal-text); }
+.lv-seg.on:hover:not(:disabled) { background: var(--lv-tonal-hover); }
+/* Take control: the toolbar's one text button, Chrome's tonal chip (its profile chip). Driving, it reads Release: both
+   labels sit in one grid cell and only the current one is visible, so it never changes width. */
+.lv-take { display: inline-grid; align-items: center; background: var(--lv-tonal); color: var(--lv-tonal-text); font-weight: 500; }
+.lv-take > span { grid-area: 1 / 1; text-align: center; }
+.lv-take > span[aria-hidden='true'] { visibility: hidden; }
+.lv-take:hover:not(:disabled) { background: var(--lv-tonal-hover); }
+/* read by a screen reader, not drawn */
+.lv-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.lv-btn-accent { background: var(--lv-blue); color: var(--lv-on-blue); font-weight: 500; }
+.lv-btn-accent:hover:not(:disabled) { background: color-mix(in srgb, var(--lv-blue) 88%, var(--lv-text)); }
 .lv-btn-quiet { color: var(--lv-blue-text); }
 
 /* the page, as Chrome draws it: from the toolbar down, as large as fits at its own aspect (live-page.tsx places the
    canvas, page-fill.ts). The area it leaves takes the page's edge colour inline; this, a blank page's colour (the
    toolbar's, light or dark), is for an edge of many colours and before the first frame. A headful browser's display
-   stream is a picture of a whole display, so around it is the frame's grey (never black). The ring while the person
-   drives is the frame's blue, drawn over the page so the page cannot cover it, and takes no pointer. */
+   stream is a picture of a whole display, so around it is the frame's grey (never black). Nothing is drawn around the
+   page, driving or focused (owner, 12-07: Chrome draws no outline around its page); the button and the footer say who
+   drives. */
 .lv-screen { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden;
   background: var(--lv-toolbar); transition: background-color .2s; }
 .lv-screen.lv-display { background: var(--lv-frame); }
-.lv-screen.driving::after { content: ''; position: absolute; inset: 0; z-index: 2; pointer-events: none; box-shadow: inset 0 0 0 2px var(--lv-blue); }
-/* The canvas's keyboard focus is the same ring around the whole screen: an outline on the canvas itself would draw
-   the page's bottom edge as a line across the screen. A rule of its own, so a browser without :has keeps the one above. */
-.lv-screen:has(> .lv-canvas:focus-visible)::after { content: ''; position: absolute; inset: 0; z-index: 2; pointer-events: none;
-  box-shadow: inset 0 0 0 2px var(--lv-blue); }
 .lv-canvas { position: absolute; display: block; outline: none; }
 /* the message's place: the picture (inline), else the whole screen; it takes no pointer, the message itself does */
 .lv-msg-at { position: absolute; inset: 0; z-index: 1; box-sizing: border-box; display: flex; align-items: center; justify-content: center; padding: 0 12px;
@@ -105,7 +122,9 @@
 .lv-msg-over .lv-btn { color: var(--lv-blue-text); }
 .lv-blocked { color: var(--lv-text); background: var(--lv-amber-bg); border-bottom-color: var(--lv-amber-line); }
 .lv-go { flex: 1; min-width: 0; display: flex; }
-.lv-address { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; background: transparent; color: var(--lv-text); font: inherit; outline: none; }
+/* nothing of its own when focused: the site-wide input:focus halo would draw two bars inside the pill */
+.lv-address, .lv-address:focus { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; background: transparent; color: var(--lv-text); font: inherit;
+  outline: none; box-shadow: none; }
 .lv-address::placeholder { color: var(--lv-text); opacity: 1; }
 .lv-address:focus::placeholder { color: var(--lv-dim); }
 .lv-address:disabled { color: var(--lv-dim); }
@@ -116,4 +135,7 @@
   .lv-bar { padding: 0 6px 0 10px; gap: 4px; }
   .lv-omni { margin: 0 2px; padding: 0 12px 0 11px; gap: 8px; }
   .lv-btn { padding: 0 10px; }
+  .lv-btn.lv-icon-btn { padding: 0; }
 }
+/* forced colours drop shadows: the focused address bar keeps an outline there */
+@media (forced-colors: active) { .lv-omni:focus-within { outline: 2px solid CanvasText; } }

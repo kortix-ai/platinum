@@ -1381,8 +1381,9 @@ test('what a poll does after its ack is off its path: expiry, ends and revokes t
     await Promise.race([_test.pollOnce(), Bun.sleep(500).then(() => { throw new Error('the poll waited for what comes after it'); })]);
     expect(_test.lastReadAt()).toBeGreaterThan(before);
   }
-  // One round, stuck on its first statement: one expiry for every handoff, nothing more.
-  expect(fake.log.filter((k) => k === 'expire')).toEqual(['expire']);
+  // One round, stuck on its first statement (the read of the fitted ones, whose windows go back before the
+  // expiry): once for every handoff, nothing more.
+  expect(fake.log.filter((k) => k.startsWith('expire'))).toEqual(['expire-fitted']);
   expect(fake.log.filter((k) => k === 'ended' || k === 'revoked').length).toBe(0);
 });
 

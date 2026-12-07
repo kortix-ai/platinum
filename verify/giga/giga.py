@@ -355,6 +355,7 @@ def serial_pool(checks, target, run_id, width, walls_path=None):
 SERIAL_CHAINS = {
     "browsers": frozenset({
         "browsers.resume_twice", "browsers.pause_keeps_tabs", "browsers.proxy_targeting", "browsers.action_speed",
+        "browsers.action_speed_contexts",
         "browsers.proxy_saver", "browsers.block_ads", "browsers.captcha_challenge_click", "browsers.captcha_widget_click",
         "browsers.captcha_turnstile_render", "browsers.cost_guardrails", "browsers.exit_race", "mcp.browser_tools",
         "mcp.browser_captcha", "browsers.warm_pool",

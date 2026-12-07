@@ -1,10 +1,11 @@
 // How soon the CAPTCHA agent looks, and how long it waits (guest/captcha-agent.cjs): a CAPTCHA provider's frame that
-// commits makes its host document be looked at at once, not at the next scan; reCAPTCHA v2 gets no wait. And how
+// commits makes its host document be looked at at once, not at the next scan; reCAPTCHA v2 and Turnstile get no wait
+// (a Turnstile widget a click can pass free keeps the click window). And how
 // often the control plane asks the solver about a task (browsers/captcha.ts pollDelayMs).
 import { describe, expect, test } from 'bun:test';
 import { pollDelayMs } from '../captcha';
 
-const { Agent, CAPTCHA_FRAME, DEFAULT_WAIT } = require('./captcha-agent.cjs');
+const { Agent, CAPTCHA_FRAME, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS } = require('./captcha-agent.cjs');
 
 /** An agent with a page session P (target T1) and an out-of-process frame session F (target T2) it attached through P. */
 function agent() {
@@ -54,8 +55,24 @@ describe('a CAPTCHA frame that commits is the signal to look at its host documen
 });
 
 describe('how long the agent waits, and how often the solver is asked', () => {
-  test('reCAPTCHA v2 gets no wait (it never passes by itself); the others keep theirs', () => {
-    expect(DEFAULT_WAIT).toMatchObject({ recaptcha_v2: 0, recaptcha_v3: 0, turnstile: 6000, cloudflare_challenge: 10000 });
+  test('reCAPTCHA v2 and Turnstile get no wait (no pass comes before a solve answers); the others keep theirs', () => {
+    expect(DEFAULT_WAIT).toMatchObject({ recaptcha_v2: 0, recaptcha_v3: 0, turnstile: 0, turnstile_click: 6000, cloudflare_challenge: 10000 });
+  });
+
+  test('a Turnstile widget is solved from its detection, unless a click can pass it free: then the click window first', () => {
+    const plain = new Agent({ url: 'ws://unused', solve: async () => ({}) });
+    expect(plain.waitFor('turnstile')).toBe(0);
+    expect(plain.waitFor('recaptcha_v2')).toBe(0);
+    expect(plain.waitFor('cloudflare_challenge')).toBe(10000);
+    const clicking = new Agent({ url: 'ws://unused', solve: async () => ({}), click: true });
+    expect(WIDGET_CLICK_WAIT_MS).toBe(6000);
+    expect(clicking.waitFor('turnstile')).toBe(6000);
+    expect(clicking.waitFor('recaptcha_v2')).toBe(0);
+    // The control plane's config sets both: the wait (any browser) and the click window (a clicking one), the longer holding.
+    expect(new Agent({ url: 'ws://unused', solve: async () => ({}), click: true, wait: { turnstile: 9000 } }).waitFor('turnstile')).toBe(9000);
+    expect(new Agent({ url: 'ws://unused', solve: async () => ({}), click: true, wait: { turnstile_click: 1000 } }).waitFor('turnstile')).toBe(1000);
+    expect(new Agent({ url: 'ws://unused', solve: async () => ({}), wait: { turnstile: 6000 } }).waitFor('turnstile')).toBe(6000);
+    expect(new Agent({ url: 'ws://unused', solve: async () => ({}), wait: { turnstile_click: 9000 } }).waitFor('turnstile')).toBe(0);
   });
 
   test('asks start every 0.5 s for a task\'s first 10 s, every second to 30 s, then every 3.5 s: at most 120 over the 5 minutes a result is kept', () => {
