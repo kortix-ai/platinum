@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import math
 import os
 import re
 import threading
@@ -37,11 +38,16 @@ OVERRIDES = "limits.org_overrides"
 PREWARM = "templatePublishPrewarm"
 CONFIG_REFRESH_S = 25   # config.ts REFRESH_MS is 20 s: every control-plane process has read a change after it
 PATCH_MB = 128          # random bytes patched in: chunks only object storage holds, so the host fetches them
+# The host holds the directory only while it writes (tens of ms for 128 MiB on the lane, gates of 2026-12-07). A miss
+# whose materialization ran shorter than MIN_WINDOW_S makes the next template's patch larger, up to MAX_PATCH_MB, so
+# the next window is wide enough to aim at.
+MIN_WINDOW_S, MAX_PATCH_MB = 0.3, 512
 # Seconds from the materialize request to the DELETE. The host registers its writer after it takes its
 # heavy-op slot and checks the cache, and holds the directory until the publication rename; an attempt that
-# came too late halves the delay, one that came too early doubles it.
-FIRST_DELAY_S, MIN_DELAY_S, MAX_DELAY_S = 0.5, 0.05, 8.0
-ATTEMPTS = 4
+# came too late halves the delay, one that came too early doubles it. A miss with the host's own times aims the next
+# DELETE instead (next_delay).
+FIRST_DELAY_S, MIN_DELAY_S, MAX_DELAY_S = 0.5, 0.01, 8.0
+ATTEMPTS = 8
 BUDGET_S = 1500         # no attempt starts after this; the whole check stays well under a run's wall cap
 BUILD_S = 600
 SETTLE_S = 240          # both commands end: a deferred eviction waits up to 100 s per attempt, 2 attempts
@@ -150,9 +156,9 @@ class _Settings:
             raise Fail(f"PATCH /internal/admin/org-overrides/{self.org} {body} -> {code}: {str(b)[:200]}")
 
 
-def patched_template(ctx, src, name):
+def patched_template(ctx, src, name, patch_mb=None):
     """A ready from-patch template of src that no host holds yet; its id. Deleted on every other end."""
-    blob = os.urandom(PATCH_MB * 1048576)
+    blob = os.urandom((PATCH_MB if patch_mb is None else patch_mb) * 1048576)
     key, url = presign(ctx)
     upload_presigned(ctx, url, gzip.compress(blob, compresslevel=1))  # the host gunzips each patch file
     body = {"name": name, "source_template_name": src,
@@ -304,10 +310,42 @@ def miss(seen, mat, evicts):
     return why, (-1 if ev >= (picked + finished) / 2 else 1)
 
 
-def attempt(ctx, admin, settings, src, name, delay_s):
+def aim(mat, evicts):
+    """From the host's own times of a missed attempt: (how far, in s, the eviction was picked after the middle of the
+    materialization; how long the materialization ran). (None, None) without both times."""
+    picked, finished = _ts((mat or {}).get("pickedAt")), _ts((mat or {}).get("finishedAt"))
+    evs = [_ts(r.get("pickedAt")) for r in evicts or []]
+    evs = [e for e in evs if e is not None]
+    if picked is None or finished is None or not evs:
+        return None, None
+    return min(evs) - (picked + finished) / 2, max(0.0, finished - picked)
+
+
+def next_delay(delay_s, got):
+    """Seconds from the next materialize request to its DELETE. A miss with the host's times moves the DELETE by how
+    far its eviction landed from the middle of the materialization; one whose materialization answered before the
+    DELETE goes at half that answer time; any other doubles (too early) or halves (too late)."""
+    if got.get("offset_s") is not None:
+        d = delay_s - got["offset_s"]
+    elif got.get("answer_s") is not None and got["dir"] < 0:
+        d = min(delay_s * 0.5, got["answer_s"] * 0.5)
+    else:
+        d = delay_s * (2.0 if got["dir"] > 0 else 0.5)
+    return round(min(MAX_DELAY_S, max(MIN_DELAY_S, d)), 4)
+
+
+def next_patch_mb(patch_mb, window_s):
+    """The next template's patch size: grown so its materialization lasts MIN_WINDOW_S when the last one ran
+    shorter, never past MAX_PATCH_MB, never shrunk."""
+    if window_s is None or window_s >= MIN_WINDOW_S or patch_mb <= 0:
+        return patch_mb
+    return min(MAX_PATCH_MB, max(patch_mb, math.ceil(round(patch_mb * MIN_WINDOW_S / max(window_s, 0.01), 6))))
+
+
+def attempt(ctx, admin, settings, src, name, delay_s, patch_mb=None):
     """One template: built, materialized, deleted while the host writes it with the flag on for that DELETE,
     both host commands and their events read back."""
-    tid = patched_template(ctx, src, name)
+    tid = patched_template(ctx, src, name, patch_mb)
     seen = None
     try:
         if settings.flag_on():
@@ -325,7 +363,7 @@ def attempt(ctx, admin, settings, src, name, delay_s):
         return {"exercised": False, "why": f"materialize answered {code} {str(b)[:120]} after the delete: nothing was queued", "dir": 1}
     if seen["delete"] is None:
         why, d = miss(seen, None, [])
-        return {"exercised": False, "why": why, "dir": d}
+        return {"exercised": False, "why": why, "dir": d, "answer_s": (seen.get("materialize_ms") or 0) / 1000 or None}
     end = time.time() + SETTLE_S
     while True:
         events = _events(ctx, admin, host)
@@ -360,7 +398,8 @@ def attempt(ctx, admin, settings, src, name, delay_s):
     exercised, problems = judge(seen, mat, evicts, races, deferred)
     if not exercised:
         why, d = miss(seen, mat, evicts)
-        return {"exercised": False, "why": why, "dir": d}
+        offset_s, window_s = aim(mat, evicts)
+        return {"exercised": False, "why": why, "dir": d, "offset_s": offset_s, "window_s": window_s}
     return {"exercised": True, "problems": problems, "host": host}
 
 
@@ -384,20 +423,22 @@ def delete_during_materialize(ctx):
         if settings.prewarm_off():
             core.request_pause(ctx, CONFIG_REFRESH_S)
         _, src = shared_template(ctx)
-        whys, delay_s = [], FIRST_DELAY_S
+        whys, delay_s, patch_mb = [], FIRST_DELAY_S, PATCH_MB
         for i in range(ATTEMPTS):
             if time.time() - t0 > BUDGET_S:
                 whys.append(f"budget of {BUDGET_S}s spent")
                 break
-            got = attempt(ctx, admin, settings, src, f"giga-evict-{ctx.run_id.lower()}"[:58] + f"-{i}", delay_s)
+            got = attempt(ctx, admin, settings, src, f"giga-evict-{ctx.run_id.lower()}"[:58] + f"-{i}", delay_s, patch_mb)
             if got["exercised"]:
                 ctx.metric("exercised_attempt", i + 1)
                 ctx.metric("delete_after_s", delay_s)
+                ctx.metric("patch_mb", patch_mb)
                 raise_bad(got["problems"], f"host {got['host']}: ")
                 return
             whys.append(f"{delay_s:g}s: {got['why']}")
             ctx.note(f"attempt {i + 1}, DELETE after {delay_s:g}s: {got['why']}")
-            delay_s = min(MAX_DELAY_S, max(MIN_DELAY_S, delay_s * (2.0 if got["dir"] > 0 else 0.5)))
+            delay_s = next_delay(delay_s, got)
+            patch_mb = next_patch_mb(patch_mb, got.get("window_s"))
         raise Fail(f"no attempt met a writer (no deferral, no race reported): {'; '.join(whys)[:900]}")
     except BaseException as e:
         err = e
