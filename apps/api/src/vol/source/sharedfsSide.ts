@@ -233,8 +233,23 @@ export function sharedfsVolumeSide(volumeId: string, check: () => Promise<void> 
       const written = new Map<string, VolEntry>();
       const failed: Array<{ path: string; error: unknown }> = [];
       const queue = [...items];
-      await Promise.all(Array.from({ length: Math.min(width, queue.length) }, async () => {
-        for (let it = queue.shift(); it !== undefined && !moved; it = queue.shift()) {
+      // The first failure stops every worker taking another file, and the
+      // write returns only once each has finished the one it holds: nothing
+      // keeps writing behind a run that stopped.
+      let stop = false;
+      const runs = await Promise.allSettled(Array.from({ length: Math.min(width, queue.length) }, async () => {
+        for (let it = queue.shift(); it !== undefined && !moved && !stop; it = queue.shift()) {
+          try {
+            await one(it);
+          } catch (e) {
+            stop = true;
+            throw e;
+          }
+        }
+      }));
+      const bad = runs.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (bad) throw bad.reason;
+      async function one(it: WriteItem): Promise<void> {
           const was = await before(it);
           if (was && was.type !== 'file') { moved = true; return; }
           let body: ReadableStream<Uint8Array>;
@@ -242,7 +257,7 @@ export function sharedfsVolumeSide(volumeId: string, check: () => Promise<void> 
             body = it.open ? await it.open() : blockStream(it);
           } catch (e) {
             // the bucket's object changed or is gone: that item, not the run
-            if (e instanceof SourceError && (e.code === 'source_changed' || e.code === 'source_object_gone')) { failed.push({ path: it.path, error: e }); continue; }
+            if (e instanceof SourceError && (e.code === 'source_changed' || e.code === 'source_object_gone')) { failed.push({ path: it.path, error: e }); return; }
             throw e;
           }
           try {
@@ -253,12 +268,11 @@ export function sharedfsVolumeSide(volumeId: string, check: () => Promise<void> 
           } catch (e) {
             // The source failed the stream mid-put: with `size` declared,
             // metad refused the short body and published nothing.
-            if (it.failure) { failed.push({ path: it.path, error: it.failure }); continue; }
+            if (it.failure) { failed.push({ path: it.path, error: it.failure }); return; }
             if (isMoved(e)) { moved = true; return; }
             throw e;
           }
-        }
-      }));
+      }
       if (moved) return 'head_moved';
       if (!written.size) return { commitId: baseAt, files: written, failed };
       const stamp = await files.head(volumeId);

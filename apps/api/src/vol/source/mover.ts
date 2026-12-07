@@ -372,11 +372,13 @@ async function hashObject(bucket: BucketSide, p: Pair, hold: { left: number }, h
  * (If-Match), and failed (item.failure) when it ends short of or runs past
  * its listed size, so the volume refuses the put and publishes nothing.
  */
-function streamItem(bucket: BucketSide, p: Pair, h: Headers2): WriteItem {
+function streamItem(bucket: BucketSide, p: Pair, h: Headers2, live: () => Promise<void>): WriteItem {
   const size = p.obj!.size;
   const it: WriteItem = {
     path: p.path, size, mtime: p.obj!.mtimeMs ?? Date.now(), was: p.file?.type === 'file' ? (p.file.fp ?? undefined) : null,
     open: async () => {
+      // A streaming side writes each file as it goes: a stopped run starts no further file.
+      await live();
       const res = await bucket.get(p.key, { ifMatch: p.obj!.etag });
       Object.assign(h, headersOf(res));
       const reader = res.body!.getReader();
@@ -404,6 +406,18 @@ function streamItem(bucket: BucketSide, p: Pair, h: Headers2): WriteItem {
     },
   };
   return it;
+}
+
+/** `fn` at most once per `ms` (callers in between share the last answer's promise). */
+function throttled(fn: (() => Promise<void>) | undefined, ms: number): () => Promise<void> {
+  if (!fn) return async () => {};
+  let last = 0;
+  let cur: Promise<void> = Promise.resolve();
+  return () => {
+    const now = Date.now();
+    if (now - last >= ms) { last = now; cur = fn(); }
+    return cur;
+  };
 }
 
 const recordOf = (p: Pair, file: FileState, commitId: string | null, h?: Headers2): StoredRecord => ({
@@ -524,7 +538,8 @@ async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number)
     const hdrs = new Map<string, Headers2>(batch.map((p) => [p.path, { contentType: null, contentDisposition: null }]));
     const items: Array<{ p: Pair; item: WriteItem }> = [];
     if (d.volume.streams) {
-      for (const p of batch) items.push({ p, item: streamItem(d.bucket, p, hdrs.get(p.path)!) });
+      const live = throttled(d.live, 1000);
+      for (const p of batch) items.push({ p, item: streamItem(d.bucket, p, hdrs.get(p.path)!, live) });
     } else {
       const hold = { left: HELD_MAX_BYTES };
       await pool(batch, width(d), async (p) => {

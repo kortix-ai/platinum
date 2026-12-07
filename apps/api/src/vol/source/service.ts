@@ -426,17 +426,19 @@ async function volumeSideOf(s: SourceRow, concurrency: number): Promise<VolumeSi
 
 /** Test seam: the org's credit answer while a run goes. Production: the billing gate. */
 let creditCheck: (orgId: string) => Promise<string | null> = (orgId) => creditGateBlockReason(orgId);
-export function __setRunCreditCheckForTests(f: ((orgId: string) => Promise<string | null>) | null): void {
+let creditEveryMs = CREDIT_CHECK_MS;
+export function __setRunCreditCheckForTests(f: ((orgId: string) => Promise<string | null>) | null, everyMs?: number): void {
   creditCheck = f ?? ((orgId) => creditGateBlockReason(orgId));
+  creditEveryMs = everyMs ?? CREDIT_CHECK_MS;
 }
 
 /** A run's live check: its lease and source (assertLive), and for an import the org's credit, every CREDIT_CHECK_MS. */
 function liveCheck(run: RunRow): () => Promise<void> {
-  let next = Date.now() + CREDIT_CHECK_MS;
+  let next = Date.now() + creditEveryMs;
   return async () => {
     await assertLive(run.id);
     if (run.direction !== 'import' || Date.now() < next) return;
-    next = Date.now() + CREDIT_CHECK_MS;
+    next = Date.now() + creditEveryMs;
     const reason = await creditCheck(run.orgId);
     if (reason === 'insufficient_credits') throw new SourceError(402, 'insufficient_credits', 'the organization ran out of credits; add credits and resume the import');
     if (reason) throw new SourceError(403, reason, 'the organization can no longer add stored bytes');
