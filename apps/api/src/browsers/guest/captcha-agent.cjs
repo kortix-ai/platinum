@@ -1102,20 +1102,20 @@ class Agent {
       const body = { url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole,
         ...(ladder ? { attempt: s.n, budget_ms: Math.max(0, Math.round(this.recoverBudgetMs - s.spent)) } : {}) };
       const ask = () => this.reportRecover(body).catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
-      let t0 = Date.now();
+      const t0 = Date.now();
+      let waited = 0;
       ans = await ask();
       // The switch's own push re-registers the sandbox's egress proxy, which ends every connection through
       // it: this very call among them, after the control plane made the switch (Dev 2026-12-07: every switch
       // made, every answer lost, the page left blocked). Asked again once the push is in, the control plane
       // answers the switch it made for this host (this rung), without making another. The ladder's budget
-      // counts the answer's own time: a call the push cut (it may hang to its timeout) and the wait are not
-      // the switch's.
+      // counts both calls (the cut one carried the race), not the wait between them.
       if (!ans || !ans.action || ans.code === 'recover_unreachable') {
         await sleep(RECOVER_ASK_AGAIN_MS);
-        t0 = Date.now();
+        waited = RECOVER_ASK_AGAIN_MS;
         ans = await ask();
       }
-      s.spent += Math.max(0, Date.now() - t0);
+      s.spent += Math.max(0, Date.now() - t0 - waited);
       this.log(`recover: ${host} ${c.signal}${c.t ? ` (t=${c.t})` : ''}${ladder ? ` [exit ${s.n} of ${this.recoverSwitches}, ${Math.round(s.spent)} ms]` : ''}:`,
         ans && ans.action === 'reload' ? `switched (${ans.route}${ans.exit_ip ? ` ${ans.exit_ip}` : ''})` : `kept (${ans && ans.code})`);
       if (ans && ans.action === 'reload') break;
