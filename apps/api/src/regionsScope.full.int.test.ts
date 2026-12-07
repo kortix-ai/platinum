@@ -77,6 +77,19 @@ dbTest('a full-access key lists the placeable region (the control)', async () =>
   expect(body).toContainEqual(expect.objectContaining({ region: 'eu-west' }));
 }, 30_000);
 
+// The SDKs route a create naming a region, and every later call about a
+// resource there, to the region's API host. Each row names it: the same origin
+// a sandbox row in that region carries (apiOriginForRegion).
+dbTest('each region names the API host that serves it (api_url)', async () => {
+  const { apiOriginForRegion } = await import('./regions');
+  const r = await regions(tokens.sandboxes!);
+  const body = await r.json() as any[];
+  expect(r.status, JSON.stringify(body)).toBe(200);
+  expect(body.length).toBeGreaterThan(0);
+  for (const row of body) expect(row.api_url).toBe(apiOriginForRegion(row.region));
+  expect(body.find((x) => x.region === 'eu-west')?.api_url).toMatch(/^https?:\/\/[^/]+$/);
+}, 30_000);
+
 dbTest('a sandboxes:* key, and a sandboxes:read key, list the same regions', async () => {
   const want = await (await regions(tokens.full!)).json();
   for (const k of ['sandboxes', 'sandboxesRead'] as const) {

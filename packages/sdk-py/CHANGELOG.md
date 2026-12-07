@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Added
+- Regional routing: with the default `api_url` (`https://api.platinum.dev`), a create that names a region with its own
+  API host (`us-east`) goes straight to it, and every later call about that sandbox or browser by id goes there too,
+  instead of through the default host, which forwards it (+180 ms per create, +390 ms per delete, ~70 ms per other
+  call for a US caller). Hosts come from the API (`api_url` on `regions.list()` rows and on sandbox rows), seeded with
+  `KNOWN_REGIONAL_HOSTS`; resources are remembered per process (from creates, lists and GET/PATCH of the resource),
+  so a client made per call routes them too. A regional host that cannot be reached, an edge 5xx on an idempotent
+  call, or a 404 for the resource sends the call to the default host once. `regional_routing=False` or `PLATINUM_REGIONAL_ROUTING=0` turns it off; a custom `api_url` turns it off
+  unless `regional_routing=True`. `Platinum` and `AsyncPlatinum`.
 - `runners.create(size=, image=, caches=, ttl_seconds=)` creates a CI runner VM and returns a `Runner` (id, deadline,
   cache forks and a sandbox handle); `idempotency_key=` makes a retried create return the first runner (`replayed`
   True). `runners.finish(id, success=)` keeps or drops its cache writes, deletes it and returns each cache's `outcome`;

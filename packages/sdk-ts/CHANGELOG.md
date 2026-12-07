@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- Regional routing: with the default URL (`https://api.platinum.dev`), a create that names a region with its own API
+  host goes to that host (`us-east` → `https://us-east.api.platinum.dev`), and every later call about that sandbox or
+  browser, by handle or by bare id, from any client in the process, goes to the host of the region it lives in
+  instead of through the default host, which forwards it. A call that host cannot serve goes to the default host once.
+  Off for any other `apiUrl`; `regionalRouting: false` or `PLATINUM_REGIONAL_ROUTING=0` turns it off,
+  `regionalRouting: true` turns it on for another URL. `RegionInfo.api_url` (from `GET /v1/regions`) names each
+  region's host; `KNOWN_REGIONAL_HOSTS` is the map the client starts from.
 - `runners.create({ size, image?, caches?, ttl_seconds? })` creates a CI runner VM and returns its id, deadline, cache
   forks and a sandbox handle to run commands with; `{ idempotencyKey }` makes a retried create return the first runner
   (`replayed: true`). `runners.finish(id, { success })` keeps or drops its cache writes, deletes it and returns each
