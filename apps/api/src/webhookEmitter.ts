@@ -497,10 +497,15 @@ async function retryDueOnce(): Promise<void> {
   // outcome. If we crash mid-delivery the lease expires and it retries. Hard cap
   // per cycle so a backlog doesn't pin the DB.
   //
-  // Fair share: the innermost read ranks each org's due rows, manual retries
-  // first and then oldest first, and keeps the first RETRY_PER_ORG_PER_CYCLE;
-  // the locking SELECT around it re-checks that each row is still due and takes
-  // RETRY_CYCLE_MAX of those in the same order. The ranking sits in its own subquery because Postgres refuses
+  // Fair share: the innermost read ranks each org's due rows manual retries
+  // first, then round robin across the org's hooks (every hook's oldest due
+  // row, then every hook's second, ...), and keeps the first
+  // RETRY_PER_ORG_PER_CYCLE. Ranked oldest first across the whole org, one hook
+  // whose endpoint fails every event builds a backlog that takes all of the
+  // org's automatic slots each cycle, and a sibling hook's retries wait until
+  // that backlog drains: about an hour behind 500 due rows at 5 per 30 s cycle.
+  // The locking SELECT around it re-checks that each row is still due and takes
+  // RETRY_CYCLE_MAX of those, manual retries first. The ranking sits in its own subquery because Postgres refuses
   // FOR UPDATE on a query level with a window function; the lock and the due
   // re-check stay on the same level as before, so a row another claimer locked
   // is skipped and one it already leased is no longer due.
@@ -511,9 +516,13 @@ async function retryDueOnce(): Promise<void> {
        SELECT id FROM ${webhookDeliveries}
         WHERE id IN (
                 SELECT ranked.id FROM (
-                  SELECT id, row_number() OVER (PARTITION BY org_id ORDER BY ${MANUAL_FIRST}, next_retry_at ASC, id ASC) AS org_rank
-                    FROM ${webhookDeliveries}
-                   WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
+                  SELECT id, row_number() OVER (PARTITION BY org_id ORDER BY ${MANUAL_FIRST}, hook_rank ASC, next_retry_at ASC, id ASC) AS org_rank
+                    FROM (
+                      SELECT id, org_id, next_retry_at, error_message,
+                             row_number() OVER (PARTITION BY webhook_id ORDER BY next_retry_at ASC, id ASC) AS hook_rank
+                        FROM ${webhookDeliveries}
+                       WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
+                    ) per_hook
                 ) ranked
                  WHERE ranked.org_rank <= ${sql.raw(String(RETRY_PER_ORG_PER_CYCLE))}
               )
