@@ -6,14 +6,14 @@ import { expect, test } from 'bun:test';
 
 process.env.PT_BAUTH_SECRET = 'vector-secret';
 const { mintWorkerStorageCredential, parseWorkerStorageAccessKey } = await import('./workerStorage');
-const { mintVolumeS3Credential, parseVolumeS3AccessKey, scopedVolumeS3Secret } = await import('./vol/s3Credentials');
+const { mintVolumeS3Credential, parseVolumeS3AccessKey, scopedVolumeS3Secret } = await import('./vol/s3Credentials'); // gitleaks:allow (an import name, not a secret)
 
 test('a Worker storage credential is unchanged by the shared module', () => {
   const g = { orgId: 'org_vec1', worker: 'my-worker', expiresAt: 1900000000, apiKeyId: 'key_abc', userId: 'usr_1', issuedAt: 1800000000123 };
   const c = mintWorkerStorageCredential(g);
   expect(c).toEqual({
     accessKeyId: 'PTW1FCH6Y8HT49QQ4STZESJP6C925GH7E8HT49PQJBBQDXS6PSBJ48P24Y1278RKJC1G60R30C1G60P24TS278H6PSBSBXGP4RS25GH7A8HT49TQ6WJZ64H2R8K948X32E1G60R30C1G60R32CHKFM',
-    secretAccessKey: '5556a9aa77919239604754c72732bad31c83af6d009961c2dc7a97ea4dad02ba',
+    secretAccessKey: '5556a9aa77919239604754c72732bad31c83af6d009961c2dc7a97ea4dad02ba', // gitleaks:allow (derived from the dummy PT_BAUTH_SECRET 'vector-secret' above)
   });
   expect(parseWorkerStorageAccessKey(c.accessKeyId)).toEqual(g);
 });
