@@ -1,7 +1,6 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
-import { directTwinFor } from '../directUrl';
 import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
@@ -13643,7 +13642,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A private http port's URL on the sandbox's own host, when its org holds direct routing and the
     // host serves it (directUrl.ts). The org is known: one without the grant costs no read.
     if (out.protocol === 'http' && !out.public && out.token) {
-      const direct = (await directTwinFor(id, auth.orgId ?? undefined).catch(() => null))?.(out.url) ?? null;
+      const direct = (await import('../directUrl').then(({ directTwinFor }) => directTwinFor(id, auth.orgId ?? undefined)).catch(() => null))?.(out.url) ?? null;
       if (direct) out = { ...out, url_direct: direct };
     }
     return c.json({ ...out, sandbox_id: id });

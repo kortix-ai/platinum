@@ -30,7 +30,7 @@ async function expose(sbx: string, port: number, isPublic = false): Promise<any>
   return r.json();
 }
 const setCert = (rec: Record<string, unknown> | null) => rec
-  ? pg!`INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${CERT_KEY_PREFIX + HOST}, ${pg!.json(rec)}, 'test', now())
+  ? pg!`INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${CERT_KEY_PREFIX + HOST}, ${pg!.json(rec as any)}, 'test', now())
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`
   : pg!`DELETE FROM region_state WHERE key = ${CERT_KEY_PREFIX + HOST}`;
 const serving = () => ({ name: `*.${LABEL}.h.sbx-int.platinum.dev`, status: 'issued', spki: 'x', ip: '203.0.113.97', certificate: '-----BEGIN CERTIFICATE-----',

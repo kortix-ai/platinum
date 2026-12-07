@@ -7,7 +7,6 @@
 // top: the template pin, waiting until Chromium's CDP endpoint answers, the
 // CDP URL, and a status read off the sandbox's state.
 
-import { directTwinFor } from '../directUrl';
 import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
@@ -780,7 +779,7 @@ async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<
   const cdp_url = wsScheme(minted.url);
   // The same URL on the browser's own host, when its org holds direct routing and that host serves
   // it (directUrl.ts); the control-plane URL stays the one every client can use.
-  const direct = (await directTwinFor(sandboxId, auth.orgId ?? undefined).catch(() => null))?.(cdp_url) ?? null;
+  const direct = (await import('../directUrl').then(({ directTwinFor }) => directTwinFor(sandboxId, auth.orgId ?? undefined)).catch(() => null))?.(cdp_url) ?? null;
   return { cdp_url, expires_at: minted.expiresAt.toISOString(), ...(direct ? { cdp_url_direct: direct } : {}) };
 }
 
