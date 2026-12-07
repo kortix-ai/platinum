@@ -811,7 +811,9 @@ export const volumesRoute = new Hono<Env>()
   .put('/:v/s3-config', wrap(async (c) => {
     const vol = await loadVolume(c);
     const cfg = parseS3ConfigOr400(await jsonObjectBody(c.req));
-    return saveS3Config(c, vol, cfg);
+    await db.update(volumes).set({ s3Config: cfg }).where(eq(volumes.id, vol.id));
+    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
+    return c.json(cfg ?? {});
   }))
 
   .patch('/:v/s3-config', wrap(async (c) => {
@@ -1591,12 +1593,6 @@ function parseS3ConfigOr400(v: unknown): S3Config | null {
     if (e instanceof S3ConfigError) throw new VolConflict(400, 'bad_request', e.message);
     throw e;
   }
-}
-
-async function saveS3Config(c: any, vol: VolumeRecord, cfg: S3Config | null): Promise<Response> {
-  await db.update(volumes).set({ s3Config: cfg }).where(eq(volumes.id, vol.id));
-  await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
-  return c.json(cfg ?? {});
 }
 
 async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Response> {
