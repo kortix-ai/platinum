@@ -67,6 +67,10 @@ on:
         required: false
         default: false
 
+# CI_RUNNER_GATE: the label of the three short jobs every run starts and ends on (changes, feature-evidence, gate).
+# Each ran on CI_RUNNER_S and waited behind every other queued 2-vCPU job, twice per PR and per deploy: on
+# 2026-12-06 a Dev deploy's gate job waited about 8 min for a minute of work behind 48 others. Unset = CI_RUNNER_S,
+# as before. Set it to a `-priority` label (runners/labels.ts, #4207) only once the prod controller parses it.
 concurrency:
   # github.workflow is the CALLER's name on workflow_call runs, so a
   # standalone push run and a deploy-gating run never share a group.
@@ -92,7 +96,7 @@ jobs:
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
-    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER_GATE || vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -257,7 +261,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'feature')
-    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER_GATE || vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1225,7 +1229,7 @@ jobs:
     # draft head a482d2ee1 read mergeable_state=clean with no `Benchmaxxer / dynamic` status, and
     # the skipped gate stayed the newest until a ready_for_review run's gate replaced it.
     if: ${{ always() }}
-    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER_GATE || vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       MIN_COVERAGE: '0' # raise to ratchet total apps/api line coverage % (the coverage steps)

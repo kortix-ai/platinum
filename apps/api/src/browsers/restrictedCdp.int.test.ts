@@ -12,6 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
+import { fingerprintFor, HEADLESS_FRAME_HEIGHT, viewportFitsScreen } from './fingerprint';
 import { BROWSER_TEMPLATE, CAMO_ENV, CAPTCHA_AGENT_FILE, CAPTCHA_CONFIG, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -27,6 +28,8 @@ let writeFails = false;
 // The CAPTCHA agent's install (image.ts captchaAgentInstallCmd): what it exits, and a gate it waits on first.
 let captchaExit = 0;
 let captchaGate: Promise<void> | null = null;
+// A warm-pool claim's viewport (image.ts claimViewportCmd): what it exits.
+let viewportExit = 0;
 // The create's install of the guest's network rules (image.ts restrictedNetCmd) fails.
 let netFails = false;
 let markFails = false;
@@ -84,6 +87,10 @@ const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async (_sandboxId: string, cmd: string[]) => {
+    if (cmd[0] === 'sh' && cmd[2]?.includes('kill -USR2 $p')) {
+      steps.push({ op: 'claim-viewport', body: cmd[2] });
+      return { ok: true, exit_code: viewportExit, stdout: '' };
+    }
     if (cmd[0] === 'sh' && cmd[2]?.includes(`mv -f ${CAPTCHA_AGENT_FILE}.new ${CAPTCHA_AGENT_FILE}`)) {
       steps.push({ op: 'captcha-install' });
       if (captchaGate) await captchaGate;
@@ -165,7 +172,7 @@ afterAll(async () => {
 const reset = () => {
   creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; netFails = false; markFails = false; via = 'cold-boot';
   stateExit = 0; stateGen = String(RESTRICTED_GENERATION); upgradeExit = 0; upgradeSays = `upgraded ${RESTRICTED_GENERATION}`;
-  upgradeThrows = false; sweepExit = 0; captchaExit = 0; captchaGate = null;
+  upgradeThrows = false; sweepExit = 0; captchaExit = 0; captchaGate = null; viewportExit = 0;
 };
 
 dbTest('restricted: the filter goes in before Chromium is first asked, and is proven before a profile loads', async () => {
@@ -631,7 +638,7 @@ dbTest('a plain create claims the browser a real fill pooled', async () => {
 // Dev 2026-12-06: every create with CAPTCHA settings or a fingerprint missed the pool. A create asking for
 // the built-in CAPTCHA solving and the pool's own platform now claims a pooled browser; the claim writes the
 // solving with the claim and installs its agent before the hand-out, as a cold create does.
-async function withCaptchaPool(run: (pooled: { id: string; sandboxId: string }) => Promise<void>) {
+async function withPool(run: (pooled: { id: string; sandboxId: string }) => Promise<void>) {
   const { fillPoolBrowser } = await import('./service');
   const { __setConfigValueForTest } = await import('../config');
   const env = { key: process.env.PT_CAPTCHA_SOLVER_KEY, url: process.env.PT_CAPTCHA_SOLVER_URL };
@@ -666,7 +673,7 @@ async function withCaptchaPool(run: (pooled: { id: string; sandboxId: string }) 
 const eventsOf = async (id: string) => (await pg`SELECT type FROM browser_events WHERE browser_id = ${id} ORDER BY seq`).map((e: any) => e.type);
 
 dbTest('a create with captcha settings and the pool\'s platform claims a pooled browser, its CAPTCHA agent installed at the claim', async () => {
-  await withCaptchaPool(async ({ id, sandboxId }) => {
+  await withPool(async ({ id, sandboxId }) => {
     const t = Date.now();
     const r = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' }, fingerprint: { platform: 'linux' } });
     expect(r.status).toBe(201);
@@ -694,7 +701,7 @@ dbTest('a create with captcha settings and the pool\'s platform claims a pooled 
 // that failed left it running and billed (failAndClean refuses a ready browser), a retry with its key got it,
 // and the install was billed. Now as a cold create: unready and held till the proof.
 dbTest('a claim whose CAPTCHA agent cannot start fails the create: the browser deleted, browser.failed sent, nothing billed', async () => {
-  await withCaptchaPool(async ({ id, sandboxId }) => {
+  await withPool(async ({ id, sandboxId }) => {
     captchaExit = 4;
     const r = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' } }, { 'idempotency-key': `cap-fail-${Date.now()}` });
     expect([r.status, r.body.code]).toEqual([500, 'browser_captcha_failed']);
@@ -715,7 +722,7 @@ dbTest('a claim whose CAPTCHA agent cannot start fails the create: the browser d
 });
 
 dbTest('a retry with the same Idempotency-Key while the claimed browser\'s agent goes in answers 409 in_progress, then the browser', async () => {
-  await withCaptchaPool(async ({ id, sandboxId }) => {
+  await withPool(async ({ id, sandboxId }) => {
     let open!: () => void;
     captchaGate = new Promise<void>((r) => { open = r; });
     const key = `cap-retry-${Date.now()}`;
@@ -734,5 +741,73 @@ dbTest('a retry with the same Idempotency-Key while the claimed browser\'s agent
     // Once proven, the same key replays the browser.
     const replay = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' } }, { 'idempotency-key': key });
     expect([replay.status, replay.body.id]).toEqual([200, id]);
+  });
+});
+
+// A viewport: the claim sizes the running browser's windows (image.ts claimViewportCmd, proven by
+// guest/cdp-proxy-refit.test.ts) when the pooled browser's own screen holds the window; else, or when
+// that cannot be applied, the regular path.
+const pooledScreen = async (id: string) => {
+  const [{ fingerprint: m }] = await pg`SELECT fingerprint FROM browsers WHERE id = ${id}`;
+  return fingerprintFor(m.seed ?? id, { platform: m.platform });
+};
+
+dbTest('a create with a viewport the pooled browser\'s screen holds claims it, its windows sized before the hand-out', async () => {
+  await withPool(async ({ id, sandboxId }) => {
+    const vp = { width: 800, height: 400 };
+    expect(viewportFitsScreen(await pooledScreen(id), vp)).toBe(true);
+    const t = Date.now();
+    const r = await call('POST', '/v1/browsers', { viewport: vp });
+    expect([r.status, r.body.id, r.body.sandbox_id]).toEqual([201, id, sandboxId]);
+    const sizing = steps.filter((x) => x.op === 'claim-viewport');
+    expect(sizing.length).toBe(1);
+    // The window the viewport needs: the viewport and the headless frame.
+    expect(sizing[0].body).toContain(`--window-size=${vp.width},${vp.height + HEADLESS_FRAME_HEIGHT}\\n`);
+    const [row] = await pg`SELECT pool_key, viewport, ready_at FROM browsers WHERE id = ${id}`;
+    expect([row.pool_key, row.viewport]).toEqual([null, vp]);
+    expect(new Date(row.ready_at).getTime()).toBeGreaterThanOrEqual(t);
+    // Billed from the hand-out, after the sizing.
+    const [w] = await pg`SELECT held, billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`;
+    expect(w.held).toBeNull();
+    expect(new Date(w.billed_through).getTime()).toBeGreaterThanOrEqual(new Date(row.ready_at).getTime() - 1);
+    expect(await eventsOf(id)).toEqual(['browser.created', 'browser.ready']);
+    const read = await call('GET', `/v1/browsers/${id}`);
+    expect(read.body.viewport).toEqual(vp);
+  });
+});
+
+dbTest('a viewport the pooled browser\'s screen does not hold is the regular path; the pooled browser stays pooled', async () => {
+  await withPool(async ({ id }) => {
+    const fp = await pooledScreen(id);
+    // The largest viewport there is; a screen that holds even that (a 2560x1440 draw) leaves nothing to refuse.
+    const vp = { width: 1920, height: 1080 };
+    if (viewportFitsScreen(fp, vp)) return;
+    const r = await call('POST', '/v1/browsers', { viewport: vp });
+    expect(r.status).toBe(201);
+    expect(r.body.id).not.toBe(id);
+    expect(steps.some((x) => x.op === 'claim-viewport')).toBe(false);
+    expect((await pg`SELECT pool_key FROM browsers WHERE id = ${id}`)[0].pool_key).not.toBeNull();
+    await call('DELETE', `/v1/browsers/${r.body.id}`);
+  });
+});
+
+dbTest('a viewport the claimed browser cannot take: that browser goes, unbilled, and the create takes the regular path with its key', async () => {
+  await withPool(async ({ id, sandboxId }) => {
+    viewportExit = 8;
+    const key = `vp-fail-${Date.now()}`;
+    const r = await call('POST', '/v1/browsers', { viewport: { width: 800, height: 400 } }, { 'idempotency-key': key });
+    expect(r.status).toBe(201);
+    expect(r.body.id).not.toBe(id);
+    const [claimed] = await pg`SELECT ready_at, failed_at, deleted_at, idempotency_key FROM browsers WHERE id = ${id}`;
+    expect(claimed.ready_at).toBeNull();
+    expect(claimed.failed_at).not.toBeNull();
+    expect(claimed.deleted_at).not.toBeNull();
+    expect(claimed.idempotency_key).toBeNull();
+    expect((await pg`SELECT held FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`)[0].held).toBe(true);
+    expect(await eventsOf(id)).toEqual(['browser.created', 'browser.failed']);
+    // The key now names the regular path's browser.
+    const again = await call('POST', '/v1/browsers', { viewport: { width: 800, height: 400 } }, { 'idempotency-key': key });
+    expect([again.status, again.body.id]).toEqual([200, r.body.id]);
+    await call('DELETE', `/v1/browsers/${r.body.id}`);
   });
 });

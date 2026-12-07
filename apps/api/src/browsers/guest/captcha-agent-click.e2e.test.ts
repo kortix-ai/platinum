@@ -65,11 +65,14 @@ const site = Bun.serve({
   fetch: (req: Request): Response => {
     const u = new URL(req.url);
     const html = (b: string, status = 200) => new Response(b, { status, headers: { 'content-type': 'text/html' } });
-    if (u.pathname === '/frame') return html(FRAME);
+    // ?after=<ms>: the checkbox shows that long after the frame loads (1.5 s otherwise).
+    if (u.pathname === '/frame') return html(FRAME.replace('}, 1500);', `}, ${Number(u.searchParams.get('after')) || 1500});`));
     if (u.pathname.startsWith('/cdn-cgi/challenge-platform/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
     if (u.pathname === '/widget') {
       // A Turnstile widget in a sign-in form: its frame (Cloudflare's, here this site's other origin) shows its checkbox.
-      return html(`<!doctype html><title>Sign in</title><body><form><input name="user"><div class="cf-turnstile" data-sitekey="0x4AAAAAAAwidgetwidget00"><iframe src="http://localhost:${site.port}/frame" style="width:300px;height:65px;border:0"></iframe></div></form></body>`);
+      // A pass fills its response field; the user field has the focus, as for someone typing.
+      return html(`<!doctype html><title>Sign in</title><body><form><input name="user" id="user"><div class="cf-turnstile" data-sitekey="0x4AAAAAAAwidgetwidget00"><iframe src="http://localhost:${site.port}/frame${u.searchParams.has('late') ? '?after=4000' : ''}" style="width:300px;height:65px;border:0"></iframe></div></form>
+        <script>document.getElementById('user').focus(); addEventListener('message', (e) => { if (e.data.cleared) { const i = document.createElement('input'); i.type = 'hidden'; i.name = 'cf-turnstile-response'; i.value = 'WIDGET-TOKEN-0123456789abcdef'; document.querySelector('.cf-turnstile').appendChild(i); document.title = 'widget passed'; } });</script></body>`);
     }
     if (u.pathname === '/plain') {
       // A normal page of a site behind Cloudflare: its bot-management script, no challenge.
@@ -229,10 +232,41 @@ suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with 
     } finally { c.close(); }
   }, 60_000);
 
+  test('click-first, a Turnstile widget: its checkbox, shown within the wait, is clicked and passes free in about 2 s; the field being typed into keeps the focus', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: true, wait: { turnstile: 6000 } });
+      const v = await visit(c, '/widget', 'widget passed', 15_000);
+      expect(v.title, JSON.stringify(seen.log)).toBe('widget passed');
+      expect(v.ms).toBeLessThan(6000);
+      expect(seen.solves).toEqual([]);
+      expect(await passEvent(seen)).toMatchObject({ type: 'turnstile', method: 'waited', rung: 'click', clicks: 1 });
+      expect((await c.send('Runtime.evaluate', { expression: 'document.activeElement && document.activeElement.id', returnByValue: true }, v.sessionId)).result.value).toBe('user');
+    } finally { c.close(); }
+  }, 60_000);
+
+  test('click-first, a Turnstile widget whose checkbox comes after its wait: no click, the solver at the wait\'s end, as before', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      // The checkbox shows 4 s after the frame loads; the wait is 1 s.
+      const { seen } = await agentOn(ws, { click: true, wait: { turnstile: 1000 } });
+      await visit(c, '/widget?late', 'never', 6000);
+      expect(seen.solves.map((x) => x.type), JSON.stringify({ log: seen.log, events: seen.events })).toEqual(['turnstile']);
+      expect(seen.log.some((l) => /captcha click/.test(l))).toBe(false);
+    } finally { c.close(); }
+  }, 60_000);
+
   test.skipIf(!x11)('headful: the display\'s own pointer clicks, the press carries real screen coordinates, the page passes', async () => {
-    const disp = `:${80 + Math.floor(Math.random() * 9)}`;
-    procs.push(Bun.spawn(['Xvfb', disp, '-screen', '0', '1600x1000x24', '-nolisten', 'tcp'], { stdout: 'ignore', stderr: 'ignore' }));
-    await Bun.sleep(800);
+    // Xvfb picks a free display itself and says which (-displayfd): a fixed or random number can be another test's.
+    const xv = Bun.spawn(['Xvfb', '-displayfd', '1', '-screen', '0', '1600x1000x24', '-nolisten', 'tcp'], { stdout: 'pipe', stderr: 'ignore' });
+    procs.push(xv);
+    const reader = xv.stdout.getReader();
+    let got = '';
+    while (!/\n/.test(got)) { const { value, done } = await reader.read(); if (done) break; got += new TextDecoder().decode(value); }
+    reader.releaseLock();
+    const disp = `:${got.trim()}`;
     const ws = await launch(disp);
     const c = await cdp(ws);
     try {
