@@ -1,0 +1,123 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "direct-routing-edge",
+  "pr": 4305,
+  "commit": "e5734c494f1da7cb873e6d89c853b323cb64e936",
+  "claim": "A CDP round trip sent straight to the browser's host edge instead of through the region CP: Dev p50 15.83 ms to 14.91 ms, 1200 samples per path, one client.",
+  "metrics": [
+    {
+      "name": "cdp_round_trip_p50",
+      "unit": "ms",
+      "before": 15.831,
+      "after": 14.907,
+      "n_before": 1200,
+      "n_after": 1200,
+      "where": "dev",
+      "source": "scratchpad rttpool.ts 30 40: 30 fresh connection pairs, 40 Browser.getVersion round trips per path per pair, alternating every request; before = wss://3000-sandbox.eu-west.sbx-dev.platinum.dev (CP path), after = wss://51.159.110.159:443 with the direct Host, this commit's apps/edge on Dev host h3 (2026-12-07T20:55Z)"
+    },
+    {
+      "name": "cdp_round_trip_p99",
+      "unit": "ms",
+      "before": 22.681,
+      "after": 20.967,
+      "n_before": 1200,
+      "n_after": 1200,
+      "where": "dev",
+      "source": "same run as cdp_round_trip_p50 (rttpool.ts 30 40, 2026-12-07T20:55Z), 99th percentile of each path's 1200 samples"
+    },
+    {
+      "name": "cdp_round_trip_p50_single_run",
+      "unit": "ms",
+      "before": 15.579,
+      "after": 14.686,
+      "n_before": 300,
+      "n_after": 300,
+      "where": "dev",
+      "source": "rtt.ts 300 10: one connection per path, blocks of 10 alternating, same browser and token (2026-12-07T20:49Z)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/edge/src/server.directtls.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/edge && bun test src/server.directtls.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the spawned edge never prints [edge-direct] listening on: beforeAll times out after 5000 ms and the file fails (0 pass, 1 fail)."
+    },
+    {
+      "id": "apps/api/src/directRouting.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres 16, migrated, bun test src/directRouting.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main POST /internal/hosts/self/direct-admit and direct-sync are not routes: the router answers 404 with a non-JSON body, 6 of 6 tests fail."
+    },
+    {
+      "id": "apps/api/src/directClose.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/directClose.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main startHandoff has no closeDirectForHandoff call: the order test fails on that needle (1 of 3 fail)."
+    },
+    {
+      "id": "apps/edge/src/directListener.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun test src/directListener.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/edge/src/directRouting.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun test src/directRouting.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_direct_routing.py::network.direct_routing",
+      "kind": "giga",
+      "command": "GIGA_DEV_KEY_FILE=dev.key python3 pt-climb/bin/giga-dev-one . network.direct_routing out.json (run 20261207T205726-a9314d, mode off)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "e5734c494f1da7cb873e6d89c853b323cb64e936",
+      "result": "pass",
+      "detail": "This commit's apps/edge ran on Dev host h3 as a transient unit on :443 with the host's real EDGE_HMAC_SECRET; a local stand-in answered direct-admit with the browser's real route; the same Dev browser answered the same Browser.getVersion on both paths (same_browser true) for 1200 round trips each.",
+      "source": "scratchpad meas/setup.sh (systemd-run pt-direct-measure-edge) and rttpool.ts 30 40; teardown.sh removed both units and files"
+    },
+    {
+      "kind": "giga",
+      "commit": "5a39ce6414eefa2f78f274dafcee369e14f669ef",
+      "result": "pass",
+      "detail": "network.direct_routing on Dev in off mode: a browser create answered no direct URL, the control-plane CDP URL served Browser.getVersion, a handoff started and completed.",
+      "source": "giga-dev-one network.direct_routing, run 20261207T205726-a9314d, Dev at git:bf5c26392026"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the control plane's admission and sync endpoints on Dev",
+      "why": "they ship in this PR, and Dev runs main: the Dev measurement used a stand-in for direct-admit, which is called once per connection and is not on the per-round-trip path."
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "PR heads no longer run on the load lane (12-06); the lane cannot serve direct routing until a host has a certificate and its org the grant, so the gate runs the check's off contract."
+    },
+    {
+      "what": "the round trip saved for a host 7 ms from its control plane",
+      "why": "Dev's CP and hosts share one datacenter, so the hop is 0.3 ms there; the OVH fast host needs PR 2 and PR 3 to be enabled before it can be measured."
+    }
+  ],
+  "rollback": "Remove the org grant (limits.org_overrides directRouting, or flags.direct_routing): admissions are refused and open direct sockets close at the next sync, within 2 s. Or unset EDGE_DIRECT_PORT on a host and restart its edge. Or git revert this PR; it has no migration.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4305",
+    "apps/edge/src/directRouting.ts",
+    "apps/api/src/directRouting.ts",
+    "apps/api/src/directClose.ts"
+  ]
+}
