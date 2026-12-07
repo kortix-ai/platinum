@@ -44,7 +44,7 @@ import {
 } from '../config';
 import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
-import type { CaptchaMode, CaptchaSettings, ManualSolveBody } from './captchaBody';
+import { RECOVER_LADDER, type CaptchaMode, type CaptchaSettings, type ManualSolveBody } from './captchaBody';
 import type { PlatformAutoConfig } from './platformAuto';
 import {
   CAPTCHA_TYPES, IP_BOUND_TYPES, NEEDS_PROXY, SolverError, createTask, priceKey, solverBalance, solverConfigured, taskResult,
@@ -837,7 +837,7 @@ const AGENT_READY_WAIT_S = 20;
 
 /** The agent's config (guest/captcha-agent.cjs): where it asks, its token, how it solves; `nonce`, a
  *  warm-pool claim's, which the agent names in its start line (startPreinstalledCaptchaAgent). */
-function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
+function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; ladder?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
   let wait: Record<string, unknown> = {};
   try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
   // `egress`: an auto browser's egress at start; the agent then watches every page for blocks
@@ -847,10 +847,14 @@ function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState |
   // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
   // `slide`: the auto ladder's slide rung on DataDome's "slide right" CAPTCHA (captchaSlideEnabled at create).
   const recover = !!opts.recover && !!s && !egress;
+  // `recover_switches`, `recover_budget_ms`: recovery's exit ladder (browserBlockLadder, blockRecovery.ts); absent,
+  // the agent takes one exit per site, as before.
+  const ladder = recover && !!opts.ladder;
   return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
     ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(s?.slide && s.solve === 'auto' ? { slide: true } : {}),
     ...(egress ? { egress, reset_sockets: true } : {}),
-    ...(recover ? { recover: true } : {}), ...(opts.nonce ? { nonce: opts.nonce } : {}),
+    ...(recover ? { recover: true } : {}), ...(ladder ? { recover_switches: RECOVER_LADDER.switches, recover_budget_ms: RECOVER_LADDER.budgetMs } : {}),
+    ...(opts.nonce ? { nonce: opts.nonce } : {}),
     // `platform_auto`: the platform rung (browsers/platformAuto.ts), for a browser created with it.
     ...(s?.platform_auto && opts.platformAuto ? { platform_auto: opts.platformAuto } : {}) });
 }
@@ -887,11 +891,11 @@ export async function preinstallCaptchaAgent(sandboxId: string): Promise<boolean
  * agent that does not start is the regular install's failure: browser_captcha_failed.
  */
 export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId: string, token: string, s: CaptchaSettings,
-  opts: { recover?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
+  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
   const nonce = browserId.slice(-12) + Date.now().toString(36);
   let code = -1;
   try {
-    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, ladder: opts.ladder, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
     const r = await execInvm(sandboxId, captchaAgentClaimCmd(nonce, AGENT_CLAIM_WAIT_MS), AGENT_CLAIM_WAIT_MS + 15_000);
     code = r?.exit_code ?? -1;
   } catch { /* reported below */ }
@@ -906,8 +910,8 @@ export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId
  * The agent goes first, so the supervisor's loop never starts the config without it.
  */
 export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null,
-  opts: { recover?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
-  const config = agentConfig(token, s, auto, { recover: opts.recover, platformAuto: opts.platformAuto });
+  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
+  const config = agentConfig(token, s, auto, { recover: opts.recover, ladder: opts.ladder, platformAuto: opts.platformAuto });
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);
