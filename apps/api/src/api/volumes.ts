@@ -1445,6 +1445,45 @@ export const volumesRoute = new Hono<Env>()
     }
   }))
 
+  // A symbolic link. Shared volumes only: a block volume's files change by
+  // commits, and its upload plan carries no links.
+  .post('/:v/files/symlink', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    if (!isSharedfs(vol)) return err(c, 422, 'block_unsupported', SHAREDFS_ONLY);
+    const b = await jsonObjectBody(cappedText(c.req.raw), { allowEmpty: false });
+    const path = normalizeVolPath(b.path);
+    if (!path) return err(c, 400, 'bad_request', 'path must name the link, not the root');
+    assertNotLostFound(path);
+    assertNoSharedAttribution(attributionFromBody(b));
+    if (typeof b.target !== 'string' || b.target.length === 0 || Buffer.byteLength(b.target) > 4095 || b.target.includes('\0')) {
+      return err(c, 400, 'bad_request', 'target must be 1 to 4095 bytes');
+    }
+    const mtimeMs = b.mtime_ms !== undefined ? parseMtimeValue(b.mtime_ms, 'mtime_ms') : undefined;
+    const r = await sfsFiles.symlink(vol.id, `/${path}`, b.target, mtimeMs);
+    await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 0 });
+    await audit(c, 'volume.file.symlink', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
+    return c.json({ outcome: 'created', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` }, 201);
+  }))
+
+  // chmod and/or set the modification time of an existing file, folder or
+  // link, without rewriting it. Shared volumes only (a block volume would
+  // need a commit of the whole file).
+  .patch('/:v/files', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    if (!isSharedfs(vol)) return err(c, 422, 'block_unsupported', SHAREDFS_ONLY);
+    const b = await jsonObjectBody(cappedText(c.req.raw), { allowEmpty: false });
+    const path = normalizeVolPath(b.path);
+    assertNotLostFound(path);
+    assertNoSharedAttribution(attributionFromBody(b));
+    const mode = b.mode !== undefined ? parseModeValue(b.mode, 'mode') : undefined;
+    const mtimeMs = b.mtime_ms !== undefined ? parseMtimeValue(b.mtime_ms, 'mtime_ms') : undefined;
+    if (!mode && !mtimeMs) return err(c, 400, 'bad_request', 'send mode (not 0) and/or mtime_ms');
+    const r = await sfsFiles.setattr(vol.id, `/${path}`, { mode, mtimeMs });
+    await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 0 });
+    await audit(c, 'volume.file.attributes', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
+    return c.json({ ...sfsEntryOut(r.entry), outcome: 'updated', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` });
+  }))
+
   .post('/:v/files/move', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
@@ -1563,6 +1602,9 @@ async function assertSharedfsRoom(vol: VolumeRecord, size: number): Promise<void
 
 /** Routes a shared volume answers 422 on: they work on block commits. */
 const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';
+
+/** Routes a block volume answers 422 on: they change a shared volume's files in place. */
+const SHAREDFS_ONLY = 'this works on shared volumes only; a block volume changes by commits (PUT /files/content, the upload protocol)';
 
 /**
  * Commit, pull, tag, restore and fork on a shared volume. The host's volume

@@ -385,7 +385,7 @@ export interface paths {
         delete: operations["deleteV1VolumesVFiles"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["patchV1VolumesVFiles"];
         trace?: never;
     };
     "/v1/volumes/{v}/files/upload/{uploadId}": {
@@ -2030,6 +2030,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1VolumesVFilesMove"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/files/symlink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVFilesSymlink"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3813,6 +3829,8 @@ export interface components {
             size: number;
             /** @description Unix milliseconds. */
             mtime: number;
+            /** @description Shared volumes: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes. */
+            version?: string;
         };
         VolumeStat: components["schemas"]["FileEntry"] & {
             mode?: number;
@@ -3947,10 +3965,10 @@ export interface components {
             overwritten_count?: number;
             duration_ms?: number;
         };
-        /** @description A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it. */
+        /** @description A shared volume's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume's version that holds it. */
         SharedfsFileWrite: {
             /** @enum {string} */
-            outcome: "created" | "moved" | "removed";
+            outcome: "created" | "moved" | "removed" | "updated";
             /** @description The same value as stamp. */
             commit_id: string;
             stamp: string;
@@ -6114,6 +6132,51 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1VolumesVFiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                    /** @description Permission bits (an integer, or an octal string such as "755"). */
+                    mode?: number;
+                    /** @description Modification time, unix ms. */
+                    mtime_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedfsFileWrite"] & {
+                        type?: string;
+                        size?: number;
+                        mtime?: number;
+                        mode?: number;
+                        version?: string;
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -11642,6 +11705,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesVFilesSymlink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The link. */
+                    path: string;
+                    /** @description What the link points to, 1 to 4095 bytes, kept as given. */
+                    target: string;
+                    /** @description The link's modification time, unix ms. */
+                    mtime_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
