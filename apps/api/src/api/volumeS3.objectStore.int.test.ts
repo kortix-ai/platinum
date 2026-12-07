@@ -152,6 +152,15 @@ dbTest('If-None-Match: * publishes once (412 on the repeat), and HEAD with x-amz
   const wrong = await call(o.s3, 'PUT', `/${b}/cas/bad`, { body, headers: { 'x-amz-checksum-sha256': checksumOf('sha256', Buffer.from('other')) } });
   expect([wrong.status, await code(wrong)]).toEqual([400, 'BadDigest']);
   expect((await call(o.s3, 'HEAD', `/${b}/cas/bad`)).status).toBe(404);
+  // Presigned URLs as S3 SDKs make them (v3 from 3.729): x-amz-checksum-mode and the
+  // checksum headers hoisted into the query. Before: 501 NotImplemented for the unknown parameter.
+  const pget = await app.fetch(await o.s3.sign(`${S3}/${b}/cas/obj?x-id=GetObject&x-amz-checksum-mode=ENABLED`, { method: 'GET', aws: { signQuery: true } }));
+  expect([pget.status, pget.headers.get('x-amz-checksum-sha256')]).toEqual([200, sha]);
+  const pputUrl = (crc: string) => o.s3.sign(`${S3}/${b}/cas/presigned?x-id=PutObject&x-amz-sdk-checksum-algorithm=CRC32&x-amz-checksum-crc32=${encodeURIComponent(crc)}`, { method: 'PUT', aws: { signQuery: true } });
+  const emptyCrc = await app.fetch(new Request((await pputUrl('AAAAAA==')).url, { method: 'PUT', body: 'real bytes', headers: { 'content-length': '10' } }));
+  expect([emptyCrc.status, await code(emptyCrc)]).toEqual([400, 'BadDigest']);
+  const rightCrc = await app.fetch(new Request((await pputUrl(checksumOf('crc32', Buffer.from('real bytes')))).url, { method: 'PUT', body: 'real bytes', headers: { 'content-length': '10' } }));
+  expect(rightCrc.status, await rightCrc.clone().text()).toBe(200);
   // A ranged GET carries no whole-object checksum.
   const ranged = await call(o.s3, 'GET', `/${b}/cas/obj`, { headers: { 'x-amz-checksum-mode': 'ENABLED', range: 'bytes=100-' } });
   expect([ranged.status, ranged.headers.get('x-amz-checksum-sha256'), (await ranged.arrayBuffer()).byteLength]).toEqual([206, null, 4900]);

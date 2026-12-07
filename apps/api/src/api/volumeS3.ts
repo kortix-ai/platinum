@@ -247,6 +247,11 @@ const SUBRESOURCES_SERVED = new Set([
   'response-content-type', 'response-content-disposition', 'response-content-encoding', 'response-content-language',
   'response-cache-control', 'response-expires',
   'X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires', 'X-Amz-SignedHeaders', 'X-Amz-Signature', 'X-Amz-Security-Token',
+  // What S3 clients (AWS SDK for JavaScript v3 from 3.729) put on a presigned
+  // URL: the payload mode, and the checksum headers hoisted into the query.
+  // A query checksum is a declared checksum, verified as a header's is (sigv4.ts).
+  'X-Amz-Content-Sha256', 'x-amz-checksum-mode', 'x-amz-sdk-checksum-algorithm',
+  'x-amz-checksum-crc32', 'x-amz-checksum-crc32c', 'x-amz-checksum-sha1', 'x-amz-checksum-sha256', 'x-amz-checksum-crc64nvme',
 ]);
 
 /** Hono middleware: an S3 request is answered here; any other passes on. */
@@ -811,7 +816,8 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   headers['content-length'] = String(len);
   if (range) headers['content-range'] = `bytes ${range.start}-${range.end}/${size}`;
   // The whole object's checksum, asked for: a part of it has none.
-  if (meta?.checksum && !range && ctx.req.headers.get('x-amz-checksum-mode')?.toUpperCase() === 'ENABLED') Object.assign(headers, checksumHeaders(meta.checksum));
+  const mode = ctx.req.headers.get('x-amz-checksum-mode') ?? (ctx.sig.presigned ? ctx.q.get('x-amz-checksum-mode') : null);
+  if (meta?.checksum && !range && mode?.toUpperCase() === 'ENABLED') Object.assign(headers, checksumHeaders(meta.checksum));
   if (head || o.folder || len === 0) return new Response(head ? null : '', { status: range ? 206 : 200, headers });
   const res = await api(ctx, 'GET', '/files/content', { path: o.path, at: o.st.at }, range ? { headers: { range: `bytes=${range.start}-${range.end}` } } : {});
   if (!res.ok) throw await fromApi(res);

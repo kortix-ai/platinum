@@ -199,10 +199,13 @@ type DeclaredChecksum = { algo: ChecksumAlgo; value: () => string | undefined };
  * not compute (crc64nvme: not checked, not stored). Two at once, or a header
  * value that is not the algorithm's digest, is refused.
  */
-function declaredChecksum(req: Request, trailers: Map<string, string>): DeclaredChecksum | null {
+function declaredChecksum(req: Request, trailers: Map<string, string>, presigned: boolean): DeclaredChecksum | null {
   const found: DeclaredChecksum[] = [];
   let named = 0;
-  for (const [k, v] of req.headers) {
+  // A presigned URL carries its checksum in the query (the SDK hoists the
+  // header there, and the signature covers it): the same declaration.
+  const query: Array<[string, string]> = presigned ? [...new URL(req.url).searchParams].filter(([k]) => k.toLowerCase() === k && k.startsWith('x-amz-checksum-')) : [];
+  for (const [k, v] of [...req.headers, ...query]) {
     const m = /^x-amz-checksum-([a-z0-9]+)$/.exec(k);
     if (!m || m[1] === 'mode' || m[1] === 'type' || m[1] === 'algorithm') continue;
     named++;
@@ -238,7 +241,7 @@ export function verifiedBody(req: Request, p: SigV4Request, signingKey: Buffer):
   const md5 = req.headers.get('content-md5')?.trim() ?? null;
   if (md5 !== null && !/^[A-Za-z0-9+/]{22}==$/.test(md5)) throw new SigV4BodyError('InvalidDigest', 'The Content-MD5 you specified is not valid.');
   const trailers = new Map<string, string>();
-  const declared = declaredChecksum(req, trailers);
+  const declared = declaredChecksum(req, trailers, p.presigned);
   let verified: { algo: ChecksumAlgo; value: string } | null = null;
   const ck = declared ? { d: declared, done: (value: string) => { verified = { algo: declared.algo, value }; } } : null;
   const checksum = () => verified;
