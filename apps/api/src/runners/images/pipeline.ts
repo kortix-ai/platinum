@@ -46,8 +46,27 @@ export interface ImageBackend {
 export const SMOKE_OK = 'RUNNER-IMAGE-SMOKE-OK';
 /** The vCPU count of the boot-check VM: the smallest runner, so the tightest disk. */
 export const SMOKE_VCPU: Vcpu = 2;
-/** The boot check's budget, boot excluded. */
-export const SMOKE_JOB_MS = 5 * 60_000;
+/** The boot check's budget, boot excluded: room for DOCKERD_WAIT_S on a cold first boot (the 2404 checks of
+ *  2026-12-06/07 ran 140-196 s of script with a 60 s Docker wait). */
+export const SMOKE_JOB_MS = 8 * 60_000;
+/**
+ * How long the boot check waits for dockerd to answer. A job's run-job.sh allows 60 s (ci_dockerd_wait) on a VM
+ * restored from a warm template; the check boots the template's first VM, whose disk is still read cold (boots of
+ * 29-98 s on Dev), and 60 s failed it about one build in four with no other fault: 2404 on 12-06 and 12-07, 2204
+ * on 12-02, while the same templates and the same script pass on a warm boot in 41 s.
+ */
+export const DOCKERD_WAIT_S = 180;
+
+/**
+ * dockerd started as a job's run-job.sh starts it, given `waitS` to answer. One that never does fails the check
+ * with what decides the fix: whether it is still starting or exited, and its log's tail.
+ */
+export const dockerdCheck = (waitS: number) => `if ! docker info >/dev/null 2>&1; then
+  (dockerd >/var/log/dockerd.log 2>&1 & echo $! >/var/log/dockerd.smoke.pid)
+  for _ in $(seq ${waitS * 2}); do docker info >/dev/null 2>&1 && break; sleep 0.5; done
+fi
+docker info >/dev/null 2>&1 || { echo "smoke: dockerd did not answer within ${waitS} s ($(kill -0 "$(cat /var/log/dockerd.smoke.pid 2>/dev/null)" 2>/dev/null && echo still starting || echo exited)); its log's tail:" >&2; tail -n 40 /var/log/dockerd.log >&2 || true; exit 1; }
+`;
 /** How much of each output stream a boot check reads back: more than smokeOutput keeps. */
 const SMOKE_TAIL_BYTES = 64 * 1024;
 
@@ -128,11 +147,7 @@ for v in $(jq -r '.toolchain.python[]' ${IMAGE_JSON}); do test -f /opt/hostedtoo
 while read -r p; do test -f "$p/INSTALLATION_COMPLETE"; echo "playwright $p"; done < /opt/ci/playwright-browsers.txt
 for pm in $(jq -r '.toolchain.packageManagers[]' ${IMAGE_JSON}); do (cd /tmp && sudo -u runner -H env COREPACK_ENABLE_NETWORK=0 corepack "$pm" --version); done
 test "$(sudo -u runner -H /home/runner/.bun/bin/bun --version)" = "$(bun --version)"
-if ! docker info >/dev/null 2>&1; then
-  (dockerd >/var/log/dockerd.log 2>&1 &)
-  for _ in $(seq 120); do docker info >/dev/null 2>&1 && break; sleep 0.5; done
-fi
-docker info --format 'dockerd {{.ServerVersion}}'
+${dockerdCheck(DOCKERD_WAIT_S)}docker info --format 'dockerd {{.ServerVersion}}'
 docker buildx version; docker compose version
 d=$(mktemp -d); cd "$d"
 printf 'package main\\nimport "fmt"\\nfunc main() { fmt.Println("hello from go") }\\n' > main.go

@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { specSteps } from '../../api/templateSpecSteps';
-import { runSmokeJob, SMOKE_OK, smokeOutput, smokeScript } from './pipeline';
+import { DOCKERD_WAIT_S, dockerdCheck, runSmokeJob, SMOKE_OK, smokeOutput, smokeScript } from './pipeline';
 import { recipe } from './recipe';
 import { PINNED } from './versions';
 import { WARM_SMOKE, warmName, warmRecipe } from './warm';
@@ -32,6 +32,33 @@ describe('the boot check', () => {
       expect(r.exitCode).toBe(0);
       expect(s.trimEnd().endsWith(`echo ${SMOKE_OK}`)).toBe(true);
     }
+  });
+
+  test('the Docker step waits DOCKERD_WAIT_S for a cold first boot and, failing, says whether dockerd exited and why', () => {
+    expect(smokeScript('x64')).toContain(dockerdCheck(DOCKERD_WAIT_S));
+    expect(DOCKERD_WAIT_S).toBeGreaterThan(60);
+    // Stub docker and dockerd on PATH, /var/log redirected into a temporary directory.
+    const run = (dockerd: string, docker: string) => {
+      const d = Bun.spawnSync(['mktemp', '-d']).stdout.toString().trim();
+      Bun.spawnSync(['bash', '-c', `mkdir -p "$1/bin" "$1/log" && printf '%s\\n' '#!/bin/sh' "$2" > "$1/bin/dockerd" && printf '%s\\n' '#!/bin/sh' "$3" > "$1/bin/docker" && chmod +x "$1/bin/dockerd" "$1/bin/docker"`, '_', d, dockerd, docker]);
+      const r = Bun.spawnSync(['sh', '-c', `set -eu\n${dockerdCheck(1).replaceAll('/var/log/', `${d}/log/`)}echo passed`],
+        { env: { PATH: `${d}/bin:/usr/bin:/bin`, D: d } });
+      Bun.spawnSync(['rm', '-rf', d]);
+      return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+    };
+    // A daemon that dies at its start: the check fails, naming it exited, with the reason from its log.
+    const died = run('echo "failed to start daemon: Error initializing network controller"; exit 1', 'exit 1');
+    expect(died.code).toBe(1);
+    expect(died.err).toContain('dockerd did not answer within 1 s (exited)');
+    expect(died.err).toContain('Error initializing network controller');
+    // One still starting when the wait ends: named so, not exited.
+    const slow = run('sleep 5', 'exit 1');
+    expect(slow.code).toBe(1);
+    expect(slow.err).toContain('dockerd did not answer within 1 s (still starting)');
+    // A daemon that answers once started: the check goes on.
+    const up = run('touch "$D/up"; sleep 5', '[ -e "$D/up" ]');
+    expect(up.code).toBe(0);
+    expect(up.out).toContain('passed');
   });
 
   test('the /tmp check runs run-job.sh\'s own setup, then wants /tmp on / with room', () => {
