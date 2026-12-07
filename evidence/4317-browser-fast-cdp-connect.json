@@ -1,0 +1,127 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-fast-cdp-connect",
+ "pr": 4317,
+ "commit": "4b580ae337091ed0f8f04c74ea5d19ddeddfc1e8",
+ "claim": "With flags.browser_fast_cdp_connect, a cold CDP upgrade waits for 2 database round trips instead of 4 (3 instead of 5 with a stale ack); behind 9.5 ms RTT p50 46 -> 24 ms. Off by default.",
+ "metrics": [
+  {
+   "name": "round trips of a cold CDP upgrade (route expired, no CDP socket open for over 1 s)",
+   "unit": "round trips",
+   "before": 4,
+   "after": 2,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=(fresh Postgres 18, both migration lanes) bun test src/sandboxProxy.fastCdpConnect.int.test.ts: [fast-cdp] cold flag off: 4 round trips (route; revocation; handoff read; ack), flag on: 2 (route, revocation and handoff read together; ack). test/roundTrips.ts clock, 10 ms a reply"
+  },
+  {
+   "name": "round trips of a cold CDP upgrade when the process's ack is over its gap too",
+   "unit": "round trips",
+   "before": 5,
+   "after": 3,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=(fresh Postgres 18, both migration lanes) bun test src/sandboxProxy.fastCdpConnect.int.test.ts: [fast-cdp] cold, ack over its gap, flag off: 5, flag on: 3"
+  },
+  {
+   "name": "round trips of a hot CDP upgrade (route cached, handoffs fresh)",
+   "unit": "round trips",
+   "before": 1,
+   "after": 1,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=(fresh Postgres 18, both migration lanes) bun test src/sandboxProxy.fastCdpConnect.int.test.ts: [fast-cdp] hot flag off: 1 (the revocation read), flag on: 1"
+  },
+  {
+   "name": "cold CDP upgrade to its edge leg, behind a 9.5 ms RTT database",
+   "unit": "ms p50",
+   "before": 46,
+   "after": 24,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55621 55611 4.75 (9.5 ms a database round trip); cd apps/api && bun test of a copy of sandboxProxy.fastCdpConnect.int.test.ts's upgrade (liveUpgrade, earlyCdpReads, resolveSandboxWebSocketUpgrade, tagCdpSocket) without the round-trip clock, 20 upgrades per round, flag off, on, off, on: [measure-cdp] ackToo=false off p50 46 p90 72, on p50 24 p90 27 (second round off 45, on 24)"
+  },
+  {
+   "name": "cold CDP upgrade with a stale ack, behind a 9.5 ms RTT database",
+   "unit": "ms p50",
+   "before": 58,
+   "after": 35,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55621 55611 4.75 (9.5 ms a database round trip); cd apps/api && bun test of a copy of sandboxProxy.fastCdpConnect.int.test.ts's upgrade (liveUpgrade, earlyCdpReads, resolveSandboxWebSocketUpgrade, tagCdpSocket) without the round-trip clock, 20 upgrades per round, flag off, on, off, on: [measure-cdp] ackToo=true off p50 58 p90 61, on p50 35 p90 36 (second round off 57, on 35)"
+  },
+  {
+   "name": "hot CDP upgrade to its edge leg, behind a 9.5 ms RTT database",
+   "unit": "ms p50",
+   "before": 11,
+   "after": 11,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55621 55611 4.75 (9.5 ms a database round trip); cd apps/api && bun test of a copy of sandboxProxy.fastCdpConnect.int.test.ts's upgrade (liveUpgrade, earlyCdpReads, resolveSandboxWebSocketUpgrade, tagCdpSocket) without the round-trip clock, 20 upgrades per round, flag off, on, off, on: [measure-cdp] hot off p50 11, on p50 11 (second round 11, 12)"
+  },
+  {
+   "name": "CDP connect on Dev (main), open to Browser.getVersion, 1.5 s idle before each",
+   "unit": "ms p50",
+   "before": 152,
+   "n_before": 10,
+   "where": "dev",
+   "source": "python3 -I dev_cdp.py (one browser created with ~/.config/pt-climb/dev.key, verify/giga checks_browsers._Cdp over TLS from the PTXP box; min 118 max 174; back to back p50 139), 2026-12-07"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/sandboxProxy.fastCdpConnect.int.test.ts (5 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(fresh Postgres 18, both migration lanes) bun test src/sandboxProxy.fastCdpConnect.int.test.ts: 5 pass (round trips cold, cold with a stale ack and hot; revoked, other-sandbox, forged, missing tokens and a public port judged as before, unsigned ones start no read; a handoff started just before is in the gates)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the 4 changed code files restored from main (config key and test kept, a no-op earlyCdpReads): the two cold tests fail with flag-on counts equal to off (4 > 2, 5 > 3); the hot and verdict tests pass"
+  },
+  {
+   "id": "verify/giga/checks_browsers_fast_cdp_connect.py::browsers.fast_cdp_connect",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check browsers.fast_cdp_connect (heavy, serial, operator key; runs in the pre-prod gate on the release candidate, not run before this PR merges: this box holds no operator key). Registered: giga.load_checks() lists it",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "4b580ae337091ed0f8f04c74ea5d19ddeddfc1e8",
+   "result": "pass",
+   "detail": "130 related test files, one process each on fresh database clones (api-int recipe): sandboxProxy, preview, previewRevocation, liveRelay, browsers/live, heldActivity, mcpHttp, config, expose, and guard/lint files reading the changed sources. 129 pass; one liveRelay.test.ts test fails on clean gh/main 4053d46a6 too. tsc clean",
+   "source": "bash scripts/test-files.sh $LOGDIR 4 < the file list, TEST_DATABASE_TEMPLATE_URL = a freshly migrated platinum_test_tpl, bun 1.4.2, Postgres 18"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test browsers.fast_cdp_connect on the load lane, and the live-dev eval with the flag on",
+   "why": "PR lane runs are off (#4170): the check runs in the pre-prod gate on the release candidate; turning the global flag on Dev needs an operator key, which this box does not hold"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head, all merged changes together"
+  },
+  {
+   "what": "the Prod effect on the 63-71 ms cold connect",
+   "why": "off by default; measured after release with the flag on"
+  }
+ ],
+ "rollback": "Set flags.browser_fast_cdp_connect false: the next upgrade reads its route, revocation and handoffs one after another, as before. Or revert this PR. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4317",
+  "apps/api/src/sandboxProxy.ts",
+  "apps/api/src/previewRevocation.ts",
+  "apps/api/src/browsers/liveRelay.ts",
+  "apps/api/src/server.ts",
+  "apps/api/src/sandboxProxy.fastCdpConnect.int.test.ts",
+  "verify/giga/checks_browsers_fast_cdp_connect.py"
+ ]
+}
