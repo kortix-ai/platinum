@@ -9,7 +9,10 @@
 // Control: watching, a click on the page (or "Take control") takes it. Taking control starts a handoff
 // (#3924, POST /handoff, block "input"), so the agent's own CDP connection cannot send input or move the
 // page while a person drives; "Release", Esc, or leaving the view completes it. Someone else's active
-// handoff (a person on a shared live link) shows as theirs, and taking over asks first.
+// handoff (a person on a shared live link) shows as theirs, and taking over asks first. While you drive under
+// your own handoff, the browser's window takes the stage's size (browser-view.ts fitAsk, Platinum.fitWindow on
+// the drive link; flags.browser_fit_window), so the page is drawn 1:1; Release puts it back (the API's end of the
+// handoff). Watching never changes the browser's size.
 //
 // What the screen shows is browser-view.ts phaseOf; who drives is controllerOf; the frame's size, its
 // screencast resolution and the address bar's rules are there too, tested without React.
@@ -37,7 +40,7 @@ import { ScreenInput, ScreenView } from './screen-view';
 import { DISPLAY, showScreen } from './screen';
 import { hostOf, isEmptyTab, isNewTabPage, tabName } from './browser-tabs';
 import {
-  activeHandoff, addressTarget, canQueue, controllerOf, displayUrl, endOwnHandoff, expiryFact, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
+  activeHandoff, addressTarget, canQueue, controllerOf, displayUrl, endOwnHandoff, expiryFact, FIT_DEBOUNCE_MS, fitAsk, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
   phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, screenNote, slowHint, TAKING_MS, timeLeft, uaSummary, uptime,
   CAPTCHA_AFTER_MOVE_MS, CAPTCHA_CHIP_TEXT, CAPTCHA_PENDING_READ_MS, captchaChip, captchaReadable, newestSolve,
 } from './browser-view';
@@ -105,6 +108,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const [enteredAt, setEnteredAt] = useState(() => Date.now());
   const [tookAt, setTookAt] = useState(0);          // when this page last took control (its clock)
   const [cap, setCap] = useState(null);             // the newest CAPTCHA solve, and when this page first saw it so
+  const [fitOn, setFitOn] = useState(false);        // the link fits the browser's window to a person in control (getLiveInfo fit_window)
   const rootRef = useRef(null);
   const cvRef = useRef(null);
   const stageRef = useRef(null);
@@ -145,7 +149,10 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const live = useBrowserLive(api, b || { id, status: 'starting' }, {
     // The socket's own facts: the handoff as the relay knows it, and the agent string a page reads.
     onOpen: (call) => {
-      void call('Platinum.getLiveInfo').then((m) => { if (m?.result && 'handoff' in m.result) setHandoff((cur) => (m.result.handoff ? heard({ ...m.result.handoff, status: 'active' }) : cur?.status === 'active' ? null : cur)); });
+      void call('Platinum.getLiveInfo').then((m) => {
+        if (m?.result) setFitOn(m.result.fit_window === true);
+        if (m?.result && 'handoff' in m.result) setHandoff((cur) => (m.result.handoff ? heard({ ...m.result.handoff, status: 'active' }) : cur?.status === 'active' ? null : cur));
+      });
       void call('Browser.getVersion').then((m) => { if (m?.result?.userAgent) setUa(m.result.userAgent); });
     },
     onPlatinum: (method, p) => {
@@ -286,6 +293,15 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     return () => clearInterval(t);
   }, [live.last, live.sess]);
   const rect = screenLive ? fitRect(box.w, box.h, DISPLAY.w, DISPLAY.h) : fitRect(box.w, box.h, vp.w, vp.h);
+  // While you drive under your own handoff, the browser's window is the stage's size (the drawer, the window and
+  // the tab shown change it): the page is drawn 1:1. A refusal changes nothing: the page stays scaled to fit.
+  const fit = fitAsk({ on: fitOn && !screenLive, driving: controller === 'you' && !!mine && handoff?.id === mine, targetId: live.watched, box, handoff: mine });
+  const fitKey = fit ? JSON.stringify(fit) : '';
+  useEffect(() => {
+    if (!fit) return;
+    const t = setTimeout(() => { void liveRef.current?.call('Platinum.fitWindow', fit); }, FIT_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [fitKey]);
   const shotRef = useRef(null);
   useEffect(() => {
     if (!rect.width) return;

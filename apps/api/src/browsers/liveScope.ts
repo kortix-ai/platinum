@@ -95,7 +95,7 @@ const PROBE = (p: any) => {
 /** What the relay answers a live link itself (liveRelay.ts), never Chromium: target discovery,
  *  which the relay keeps on for the link's whole life, and the page's own Platinum.* calls. Not in
  *  either scope, so no spelling of these reaches Chromium from a link. */
-export const RELAY_ANSWERS = ['Target.setDiscoverTargets', 'Platinum.getLiveInfo', 'Platinum.completeHandoff'];
+export const RELAY_ANSWERS = ['Target.setDiscoverTargets', 'Platinum.getLiveInfo', 'Platinum.completeHandoff', 'Platinum.fitWindow'];
 
 export const VIEW_METHODS = names(`
   Browser.getVersion

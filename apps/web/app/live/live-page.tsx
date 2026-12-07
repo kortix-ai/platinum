@@ -14,7 +14,9 @@
 //
 // The page is drawn as Chrome draws one under its toolbar (page-fill.ts): as large as the screen allows at the
 // page's own aspect, against the toolbar, never cropped, with the area it leaves painted the colour of the page's
-// edge beside it. The browser's viewport is never changed from here: the frames are asked at the picture's size.
+// edge beside it. Watching never changes the browser's viewport: the frames are asked at the picture's size. Only a
+// handoff's own link, while its person drives, has the browser's window take the screen's size (fitAsk,
+// Platinum.fitWindow; flags.browser_fit_window): the page then fills the screen 1:1. The handoff's end puts it back.
 //
 // The parent window gets `{ type: 'platinum.live', event }` messages: connected, disconnected,
 // handoff_ended (with status). They carry no link and no page content.
@@ -26,7 +28,7 @@ import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashbo
 import { ScreenInput, ScreenView } from '../dashboard/screen-view';
 import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
-import { isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
+import { FIT_DEBOUNCE_MS, fitAsk, isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
 import type { Shot } from '../dashboard/live-session';
 import { afterRead, bandsOf, edgeLines, fillStyle, fittedShot, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
 
@@ -35,6 +37,8 @@ const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',
 
 type Info = {
   mode: 'view' | 'control' | 'drive'; expires_at: string; own_handoff: boolean; screen?: boolean;
+  /** Platinum.fitWindow may be asked on this link (a person in control: the window takes the screen's size). */
+  fit_window?: boolean;
   handoff: { id: string; instructions: string | null; expires_at: string } | null;
   /** The link's allowed origins as enforced (https://*.example.com: the site and its subdomains), or null. */
   origin_rules?: string[] | null;
@@ -197,6 +201,16 @@ function Viewer({ url }: { url: string }) {
   }, []);
   const rect = pageRect(box.w, box.h, page.w, page.h);
   const bands = bandsOf(box.w, box.h, rect);
+
+  // The handoff's own person, driving: the browser's window takes the screen's size (the frame resized, the tab
+  // shown), so the page fills it 1:1. A refusal changes nothing: the page stays scaled to fit.
+  const fit = fitAsk({ on: !!info?.fit_window && !screenLive && !ended, driving: interact && control && !!info?.own_handoff, targetId: live.watched, box });
+  const fitKey = fit ? JSON.stringify(fit) : '';
+  useEffect(() => {
+    if (!fit) return;
+    const t = setTimeout(() => { void live.call('Platinum.fitWindow', fit); }, FIT_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [fitKey]);
 
   // Frames as big as the screen is on this display (browser-view.ts screencastSize): Chromium fits the page inside,
   // so a frame is the picture's own size. A new ask restarts the screencast only when the frame it gives differs

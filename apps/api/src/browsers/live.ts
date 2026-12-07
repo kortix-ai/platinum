@@ -49,6 +49,7 @@ import { BrowserError, cdpUrl, resumeBrowser } from './service';
 import { execInvm } from '../invmAgent';
 import { captchaHoldClearCmd, captchaHoldCmd, kindOfTemplate, SCREEN_PATH } from './image';
 import { holdRecorder, releaseRecorder } from './recordingCollect';
+import { restoreFittedWindows } from './fitWindow';
 import { HANDOFF_HOLD_MARGIN_MS } from './recordingGuest';
 import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
 import { originGuard, type OriginLimit } from './liveOrigins';
@@ -227,9 +228,12 @@ export type HandoffRecord = {
   /** The handoff this one took the row from, as it ended (insertHandoff): a process that never read
    *  that end tells its pages from here (liveRelay.ts started). */
   previous?: { id: string; status: HandoffStatus; note: string | null; ended_at: string | null };
+  /** A person's window was fitted in this handoff (liveRelay.ts Platinum.fitWindow, markHandoffFitted):
+   *  whichever process ends it puts the window back first (endHandoff). */
+  fitted?: boolean;
 };
 /** What a read shows: no link id, no org. */
-export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id' | 'captcha_hold'>;
+export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id' | 'captcha_hold' | 'fitted'>;
 export const handoffView = (r: HandoffRecord): HandoffView => ({
   id: r.id, status: r.status, block: r.block, instructions: r.instructions,
   started_at: r.started_at, expires_at: r.expires_at, ended_at: r.ended_at, note: r.note,
@@ -311,6 +315,9 @@ export async function expireHandoffs(sandboxIds: string[], client: { execute(q: 
     });
     onEnded?.(e);
     if (e.captcha_hold) void captchaHold(e.sandbox_id, e.id, null);
+    // The guest put a fitted window back by itself before this end (cdp-proxy.cjs FIT_EARLY_MS); in case it
+    // could not (its proxy started again since), once more.
+    if (e.fitted) void restoreFittedWindows(e.sandbox_id, e.id);
     void releaseRecording(e).catch(() => {});
   }
   return ended;
@@ -392,6 +399,28 @@ export async function openHandoffInput(sandboxId: string, handoffId: string): Pr
   return typeof r?.input_at === 'string' && typeof r.written_at === 'string' ? { input_at: r.input_at, written_at: r.written_at } : null;
 }
 
+/**
+ * A person's window is about to be fitted in this handoff (liveRelay.ts Platinum.fitWindow): written on its
+ * row before the window first moves, so whichever process ends the handoff knows to put it back first
+ * (endHandoff). False when the handoff is no longer active: no fit then.
+ */
+export async function markHandoffFitted(sandboxId: string, handoffId: string): Promise<boolean> {
+  const r = rowsOf(await db.execute(sql`
+    UPDATE region_state SET value = value || '{"fitted": true}'::jsonb, updated_at = now(), updated_by = 'browsers'
+     WHERE key = ${handoffKey(sandboxId)} AND value->>'id' = ${handoffId} AND value->>'status' = 'active'
+    RETURNING value->>'id' AS id`));
+  return r.length > 0;
+}
+
+/** The active handoff (or only `handoffId`) when a person's window was fitted in it; null otherwise. */
+async function fittedHandoff(sandboxId: string, handoffId: string | null): Promise<string | null> {
+  const r = rowsOf(await db.execute(sql`
+    SELECT value->>'id' AS id FROM region_state
+     WHERE key = ${handoffKey(sandboxId)} AND value->>'status' = 'active' AND value->>'fitted' = 'true'
+       AND (${handoffId}::text IS NULL OR value->>'id' = ${handoffId})`));
+  return typeof r[0]?.id === 'string' ? r[0].id : null;
+}
+
 export type HandoffInput = { instructions?: string; timeout_seconds: number; block: HandoffBlock };
 
 /** A person takes the browser: one active handoff per browser, 409 handoff_active otherwise. */
@@ -465,6 +494,11 @@ export async function endHandoff(
   sandboxId: string, handoffId: string | null, result: HandoffResult, note: string | undefined,
   actor: { orgId?: string; auth?: AuthCtx; via: 'api' | 'live_link' },
 ): Promise<HandoffRecord | null> {
+  // A person's window fitted in this handoff goes back to its own size before the end below lets the agent
+  // act (at most RESTORE_WAIT_MS; one that does not answer is logged, and the guest puts it back by itself
+  // before the handoff's own end). From here on the guest refuses this handoff's fits.
+  const fitted = await fittedHandoff(sandboxId, handoffId);
+  if (fitted) await restoreFittedWindows(sandboxId, fitted);
   const patch = { status: result, ended_at: new Date().toISOString(), note: note?.trim().slice(0, HANDOFF_NOTE_MAX) || null };
   const r = rowsOf(await db.execute(sql`
     UPDATE region_state SET value = value || ${JSON.stringify(patch)}::jsonb, updated_at = now(), updated_by = 'browsers'
@@ -473,6 +507,8 @@ export async function endHandoff(
     RETURNING value`));
   const ended = r[0] ? asRecord(r[0].value) : null;
   if (!ended) return null;
+  // Fitted after the read above (a fit and the end at once): back as soon as it can be.
+  if (ended.fitted && ended.id !== fitted) await restoreFittedWindows(sandboxId, ended.id);
   await auditRaw({
     orgId: ended.org_id, action: 'browser.handoff_complete', resourceType: 'browser', resourceId: ended.browser_id,
     apiKeyId: actor.auth?.apiKeyId ?? null, actorUserId: actor.auth?.userId ?? null,

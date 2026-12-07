@@ -419,6 +419,36 @@ i=0; while :; do
 done`];
 }
 
+/** A person's window (browsers/fitWindow.ts): the requests the control plane writes for the CDP proxy, one
+ *  file per request named by its nonce (guest/cdp-proxy.cjs FIT_DIR). */
+export const FIT_DIR = `${LAUNCH_DIR}/fit`;
+/** A string the CDP proxy carries once it can fit a window (guest/cdp-proxy.cjs FIT_MARK): a proxy of an
+ *  older template has none, and is asked nothing. */
+export const FIT_MARK = 'pt-window-fit/v1';
+/**
+ * One request to the CDP proxy for a person's window, as root (browsers/fitWindow.ts): the request (JSON,
+ * a positional argument, never parsed by the shell) written under its nonce in FIT_DIR, then SIGUSR2 to
+ * the proxy, which answers with a log line naming the nonce (`fit <nonce>: ...`, or `fit <nonce> refused:
+ * <why>`), printed here. Exit 0 with the answer; 7 with the refusal; 8 when the proxy said nothing in
+ * `waitMs`; 9 when the proxy predates fitting (FIT_MARK: nothing is written or signalled); 4 with no
+ * proxy; 3 when the request could not be written. The request file goes either way.
+ */
+export function fitWindowCmd(nonce: string, request: string, waitMs: number): string[] {
+  if (!/^[0-9a-f]{8,64}$/.test(nonce) || !Number.isInteger(waitMs) || waitMs < 0) throw new Error('fitWindowCmd: bad nonce or wait');
+  return ['sh', '-c', `set -f
+d=${FIT_DIR}
+p=$(pgrep -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js' | head -n 1); [ -n "$p" ] || exit 4
+grep -qF '${FIT_MARK}' ${RUN_DIR}/cdp-proxy.js || exit 9
+mkdir -p $d && chmod 755 $d || exit 3
+printf '%s\\n' "$2" >$d/$1.new && chmod 644 $d/$1.new && mv -f $d/$1.new $d/$1 || exit 3
+kill -USR2 $p || { rm -f $d/$1; exit 4; }
+i=0; while :; do
+  l=$(tail -c 65536 ${APP_LOG} | grep -F "fit $1" | tail -n 1)
+  case $l in *"fit $1: "*) rm -f $d/$1; printf '%s\\n' "$l"; exit 0;; *"fit $1 refused: "*) rm -f $d/$1; printf '%s\\n' "$l"; exit 7;; esac
+  i=$((i + 1)); [ $i -gt ${Math.ceil(waitMs / 10)} ] && { rm -f $d/$1; exit 8; }; sleep 0.01
+done`, 'pt-fit-window', nonce, request];
+}
+
 /** One manual pass of the agent (POST /v1/browsers/:id/captcha/solve): its JSON line on stdout. */
 export const captchaOnceCmd = (opts: string): string[] => ['node', CAPTCHA_AGENT_FILE, CAPTCHA_CONFIG, '--once', opts];
 /** Not in the template either: the create of a browser with solve_captchas writes it here, root's,

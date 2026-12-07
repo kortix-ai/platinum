@@ -173,6 +173,24 @@ export function fitRect(boxW: number, boxH: number, pageW: number, pageH: number
   return { width, height, left: Math.floor((boxW - width) / 2), top: Math.floor((boxH - height) / 2) };
 }
 
+/** How long the area a person drives in must keep its size before the browser's window is fitted to it:
+ *  a drag of the window or the drawer's slide asks once, at its end. */
+export const FIT_DEBOUNCE_MS = 150;
+/**
+ * What a person in control asks the browser's window to be (Platinum.fitWindow, apps/api liveRelay.ts), or
+ * null. Only while they drive under a handoff of their own (`driving`), on a link that says fitting is on
+ * (`on`: Platinum.getLiveInfo's fit_window, and the page is the screencast, not a headful display stream),
+ * with a tab shown and an area of some size: the area in whole CSS pixels, which the relay and the browser
+ * clamp. Watching, following the agent and a view-only link never ask: the page is scaled to fit then. A
+ * drive link names its handoff (`handoff`); a handoff's own link needs not.
+ */
+export function fitAsk(o: { on: boolean; driving: boolean; targetId: string | null | undefined; box: { w: number; h: number }; handoff?: string | null }):
+  { targetId: string; width: number; height: number; handoff?: string } | null {
+  const width = Math.floor(o.box.w), height = Math.floor(o.box.h);
+  if (!o.on || !o.driving || !o.targetId || !(width >= 1 && height >= 1)) return null;
+  return { targetId: o.targetId, width, height, ...(o.handoff ? { handoff: o.handoff } : {}) };
+}
+
 /** Screencast frames as big as the box on this screen (device pixels), capped, so text is sharp on a
  *  high-DPI display without asking for more than is shown. Chromium never sends frames larger than the
  *  page itself, so a small page costs no more. */
