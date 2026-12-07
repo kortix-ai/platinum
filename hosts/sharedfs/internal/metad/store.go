@@ -49,6 +49,7 @@ type ChunkStore struct {
 	peer   string
 	client *http.Client
 	auth   func() string // the credential replica requests to the peer carry (Server.peerCred); nil = none
+	link   *peerLink     // the peer's state, shared by this node's stores (peerdown.go); nil: no peer
 	tmp    atomic.Uint64
 
 	s3         *S3
@@ -190,10 +191,14 @@ func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 	if peer != "" {
 		d = "peer"
 	}
-	return &ChunkStore{dir: dir, fsync: fsync, peer: strings.TrimRight(peer, "/"), durability: d,
+	s := &ChunkStore{dir: dir, fsync: fsync, peer: strings.TrimRight(peer, "/"), durability: d,
 		ents: map[string]*centry{}, queued: map[string]bool{}, ups: map[string]*upState{}, waiters: map[string][]chan error{},
-		client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
-			MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}}}, nil
+		client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: peerDialer(),
+			MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}}}
+	if s.peer != "" {
+		s.link = newPeerLink(s.peer)
+	}
+	return s, nil
 }
 
 // EnableS3 turns on the S3 tier: scans the store, re-queues unconfirmed
@@ -223,6 +228,7 @@ func (s *ChunkStore) enableS3(c *S3, durability string, cacheMax int64, quit <-c
 	go s.batcher(quit)
 	go s.housekeeper(quit)
 	if s.peer != "" {
+		s.link.join(s)
 		go s.pairChecker(quit)
 	}
 	return nil
@@ -750,14 +756,25 @@ func (s *ChunkStore) putReplicatedS(sha string, data []byte, inReserve bool, fc 
 	if deferUp {
 		defer s.armPairWait(sha)
 	}
-	if s.peer != "" {
+	solo := s.alone()
+	if s.peer != "" && !solo {
 		if err := s.peerCopy(sha, data, ps); err != nil {
-			return err
+			if !s.canWriteAlone(err) {
+				return err
+			}
+			// the peer is down: this PUT, and the next ones, are
+			// answered by the upload here (peerdown.go)
+			s.peerLost(err)
+			solo = true
 		}
 	}
-	if s.s3 != nil && s.durability == "s3" {
+	if solo || s.s3 != nil && s.durability == "s3" {
+		// a chunk left to the peer to upload is uploaded here (enqueue)
 		if err := s.waitStoredQ(sha, time.Now().Add(60*time.Second), arrived); err != nil {
 			return fmt.Errorf("s3 put: %w", err)
+		}
+		if solo {
+			s.link.soloPuts.Add(1)
 		}
 	}
 	return nil
@@ -820,7 +837,7 @@ func (s *ChunkStore) getAny(sha string) ([]byte, error) {
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return b, err
 	}
-	if s.peer != "" {
+	if s.peer != "" && !s.alone() {
 		if b, err := s.peerGet(sha); err == nil {
 			s.peerGets.Add(1)
 			// the peer has it: its upload, or its copy in S3, is this
@@ -887,6 +904,11 @@ func (s *ChunkStore) Stats() map[string]int64 {
 	s.mu.Lock()
 	used, n, waits := s.used, int64(len(s.ents)), int64(len(s.pairWaits))
 	s.mu.Unlock()
+	solo, soloMs := s.link.soloStats()
+	var switches, backs, soloPuts int64
+	if s.link != nil {
+		switches, backs, soloPuts = s.link.switches.Load(), s.link.backs.Load(), s.link.soloPuts.Load()
+	}
 	low := int64(0)
 	if s.diskLow() { // also refreshes disk free / total
 		low = 1
@@ -905,5 +927,6 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load(), "f2_fill_waits": s.fillWaits.Load(),
 		"delta_puts": s.deltas.Load(), "overlapped_puts": s.overlapped.Load(), "cut_reuse": s.cutReuse.Load(), "batch_need_waits": s.needWaits.Load(), "batch_need_slow": s.needSlow.Load(), "delta_base_hits": s.deltaHits.Load(), "delta_refused": s.deltaRefused.Load(),
 		"pair_deferred": waits, "pair_streamed": s.pairStreamed.Load(), "pair_stream_fails": s.pairStreamFails.Load(), "pair_peer_confirmed": s.pairConfirmed.Load(),
-		"pair_taken_over": s.pairTaken.Load(), "pair_claimed": s.pairClaimed.Load(), "pair_check_errors": s.pairErrs.Load()}
+		"pair_taken_over": s.pairTaken.Load(), "pair_claimed": s.pairClaimed.Load(), "pair_check_errors": s.pairErrs.Load(),
+		"pair_solo": solo, "pair_solo_ms": soloMs, "pair_solo_switches": switches, "pair_solo_backs": backs, "pair_solo_puts": soloPuts}
 }

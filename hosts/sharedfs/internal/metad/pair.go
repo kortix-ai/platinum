@@ -153,7 +153,7 @@ var noPeerStream atomic.Bool
 // known size; the copy then goes after the local store).
 func (s *ChunkStore) startPeerStream(sha string, r *http.Request) *peerStream {
 	n := r.ContentLength
-	if s.peer == "" || n <= 0 || n > dedupe.MaxStored || noPeerStream.Load() {
+	if s.peer == "" || n <= 0 || n > dedupe.MaxStored || noPeerStream.Load() || s.alone() {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -175,11 +175,20 @@ func (s *ChunkStore) startPeerStream(sha string, r *http.Request) *peerStream {
 	return ps
 }
 
-// wait: the streamed copy's result (nil: the peer holds the chunk durably).
-func (ps *peerStream) wait() error {
-	err := <-ps.res
-	ps.cancel()
-	return err
+// wait: the streamed copy's result (nil: the peer holds the chunk durably),
+// errPeerSlow when there is none within d (the copy is cut off).
+func (ps *peerStream) wait(d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case err := <-ps.res:
+		ps.cancel()
+		return err
+	case <-t.C:
+		ps.sb.fail(errPeerSlow)
+		ps.cancel()
+		return errPeerSlow
+	}
 }
 
 // stop ends a stream the PUT did not wait for (it failed here first).
@@ -207,9 +216,12 @@ func (s *ChunkStore) peerDo(req *http.Request) error {
 	return nil
 }
 
-// peerPut stores the chunk's stored form on the peer, after the local copy.
+// peerPut stores the chunk's stored form on the peer, after the local copy
+// (within peerWait: peerdown.go).
 func (s *ChunkStore) peerPut(sha string, data []byte) error {
-	req, _ := http.NewRequest(http.MethodPut, s.peerURL(sha, ""), bytes.NewReader(data))
+	ctx, cancel := context.WithTimeout(context.Background(), peerWait.get())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, s.peerURL(sha, ""), bytes.NewReader(data))
 	req.Header.Set("X-Sfs-Replica", replicaStored)
 	s.setAuth(req)
 	if err := s.peerDo(req); err != nil {
@@ -224,14 +236,16 @@ func (s *ChunkStore) peerPut(sha string, data []byte) error {
 // nil: none) or else by a PUT of its stored form now.
 func (s *ChunkStore) peerCopy(sha string, data []byte, ps *peerStream) error {
 	if ps != nil {
-		err := ps.wait()
+		err := ps.wait(peerWait.get())
 		if err == nil {
 			s.peerPuts.Add(1)
 			s.pairStreamed.Add(1)
 			return nil
 		}
 		s.pairStreamFails.Add(1)
-		if errors.Is(err, ErrDiskLow) {
+		// full, or not answering at all (a box that is gone): sending the
+		// chunk again would only wait as long again
+		if errors.Is(err, ErrDiskLow) || errors.Is(err, errPeerSlow) {
 			s.peerFails.Add(1)
 			return err
 		}
@@ -281,7 +295,7 @@ type pairWait struct {
 // pairDefers: this node leaves the upload of a chunk it stores as primary
 // (or as replica) to its peer.
 func (s *ChunkStore) pairDefers(primary bool) bool {
-	if s.s3 == nil || s.peer == "" || noPairDefer.Load() {
+	if s.s3 == nil || s.peer == "" || noPairDefer.Load() || s.alone() {
 		return false
 	}
 	return primary == (s.durability != "s3")

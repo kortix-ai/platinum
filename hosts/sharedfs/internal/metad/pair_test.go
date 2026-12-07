@@ -25,6 +25,10 @@ import (
 type pairEnv struct {
 	s    [2]*Server
 	http [2]string
+	ops  [2]string
+	cfg  [2]Config
+	kv   KV
+	slow [2]time.Duration
 }
 
 type pairOpts struct {
@@ -74,15 +78,46 @@ func newPair(t *testing.T, o pairOpts) *pairEnv {
 			s.chunks.syncDir = func(*os.File) error { time.Sleep(d); return nil }
 		}
 		s.Serve(ols[i], hls[i])
-		e.s[i], e.http[i] = s, hls[i].Addr().String()
+		e.s[i], e.http[i], e.ops[i], e.cfg[i] = s, hls[i].Addr().String(), ols[i].Addr().String(), cfg
 	}
+	e.kv = kv
 	t.Cleanup(func() {
 		for _, s := range e.s {
-			s.Close()
+			if s != nil {
+				s.Close()
+			}
 		}
 		kv.Close()
 	})
 	return e
+}
+
+// restart starts node i again on its addresses and chunk dir (after
+// e.s[i].Close()).
+func (e *pairEnv) restart(t *testing.T, i int) {
+	t.Helper()
+	s, err := New(e.cfg[i], e.kv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ol, hl net.Listener
+	for range 100 { // the closed listeners' ports come free
+		if ol == nil {
+			ol, _ = net.Listen("tcp", e.ops[i])
+		}
+		if hl == nil {
+			hl, _ = net.Listen("tcp", e.http[i])
+		}
+		if ol != nil && hl != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ol == nil || hl == nil {
+		t.Fatalf("node %d: its ports did not come free", i)
+	}
+	s.Serve(ol, hl)
+	e.s[i] = s
 }
 
 func pairPut(t *testing.T, addr, sha string, body []byte, hdr map[string]string) (int, string) {
@@ -310,7 +345,7 @@ func TestPairPeerRequestsCarryOrg(t *testing.T) {
 	r.ContentLength = int64(len(raw))
 	ps := cs.startPeerStream(sha, r)
 	ps.sb.readFrom(bytes.NewReader(raw))
-	if err := ps.wait(); err != nil {
+	if err := ps.wait(peerWait.get()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cs.peerUploaded([]string{sha}); err != nil {

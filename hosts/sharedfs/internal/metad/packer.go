@@ -104,7 +104,7 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 		batch := []string{first}
 		bytes := s.storedSize(first)
 		wait := batchFill
-		ack := s.durability == "s3"
+		ack := s.durability == "s3" || s.alone()
 		if ack {
 			// a client's ack waits on this batch: fill it only as long as
 			// a pack's worth keeps arriving (a writer streams 64 PUTs at
@@ -561,7 +561,7 @@ func allZero(b []byte) bool {
 // sooner.
 func (s *ChunkStore) putRetry(key string, body net.Buffers, bodySha string, createOnly bool) error {
 	hedge := &s3Hedge
-	if s.durability == "s3" {
+	if s.durability == "s3" || s.alone() {
 		hedge = &s3HedgeAck
 	}
 	for i := 0; ; i++ {
