@@ -6,7 +6,10 @@
 // It needs (all local, nothing remote):
 //   DATABASE_URL            a migrated Postgres (bun run db:migrate)
 //   PT_TEST_S3_ENDPOINT     an S3-compatible server on loopback (+ PT_TEST_S3_ACCESS_KEY / _SECRET_KEY)
-//   Go                      to build hosts/sharedfs (metad, memory store, its file API)
+//   Go                      to build hosts/sharedfs (metad and its file API)
+//   BENCH_KV=pg + SFS_PG_DSN  metad on the Postgres store production runs (initialized once with
+//                           `sharedfs metad-init`); default mem, the volatile test store, whose
+//                           writes slow as the volume grows (local: 645 -> 80 files/s from 4k to 20k files)
 //   BENCH_SMALL=50000 BENCH_LARGE=3 BENCH_LARGE_MIB=512 BENCH_CONCURRENCY=16 BENCH_DIR=<scratch>
 //
 // What it does: seeds the bucket (BENCH_SMALL objects of 1-4 KiB, then
@@ -133,7 +136,8 @@ async function run() {
   const [ops, http, files] = [await freePort(), await freePort(), await freePort()];
   const token = `bench-${crypto.randomUUID()}`;
   const chunks = join(DIR, `chunks-${Date.now()}`);
-  const metad = spawn(bin, ['metad', '-kv', 'mem', '-listen', `127.0.0.1:${ops}`, '-http', `127.0.0.1:${http}`, '-files', `127.0.0.1:${files}`, '-chunks', chunks, '-fsync=false'],
+  const kv = process.env.BENCH_KV === 'pg' ? ['-kv', 'pg'] : ['-kv', 'mem'];
+  const metad = spawn(bin, ['metad', ...kv, '-listen', `127.0.0.1:${ops}`, '-http', `127.0.0.1:${http}`, '-files', `127.0.0.1:${files}`, '-chunks', chunks, '-fsync=false'],
     { env: { ...process.env, SFS_FILES_TOKEN: token }, stdio: ['ignore', 'ignore', 'ignore'] });
   const filesUrl = `http://127.0.0.1:${files}`;
   for (let i = 0; i < 100; i++) { try { if ((await fetch(`${filesUrl}/healthz`)).ok) break; } catch { /* starting */ } await Bun.sleep(100); }
@@ -217,7 +221,7 @@ async function run() {
   const s = (ms: number) => ms / 1000;
   const objects = SMALL + LARGE;
   const out = {
-    objects, bytes: totalBytes, concurrency: CONC,
+    objects, bytes: totalBytes, concurrency: CONC, metad_kv: kv[1],
     import: {
       state: done.state, copied: done.copied, copied_bytes: Number(done.copied_bytes), unchanged: done.unchanged, skipped: done.skipped, failed: done.failed,
       scanned: Number(done.scanned), attempts: done.attempts, error: done.error,
