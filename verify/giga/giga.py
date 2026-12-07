@@ -265,7 +265,7 @@ SERIAL_POOL_SAFE = frozenset({
     "browsers.start_url_contract", "browsers.restore_wake_list", "browsers.console_events", "browsers.extensions",
     "browsers.survive", "browsers.profiles", "browsers.tenancy", "browsers.profile_tenancy", "browsers.web_bot_auth",
     "browsers.web_bot_auth_own_key", "browsers.signing_keys", "browsers.camouflage_wave4", "browsers.camouflage_page",
-    "browsers.restored_start",
+    "browsers.restored_start", "browsers.root_no_barrier",
 })
 
 

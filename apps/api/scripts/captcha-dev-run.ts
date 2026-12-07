@@ -73,7 +73,7 @@ try {
     const events: any[] = [];
     const agent = new agentMod.Agent({
       url: b.cdp_url, solve: (ch: any) => plane.solve(ch, !!P.manual), report: (e: any) => { events.push({ event: e.event, type: e.type, outcome: e.outcome, ms: e.ms, code: e.code }); plane.report(e); },
-      log: () => {}, auto: !P.manual, ...(P.manual ? { action: P.manual.action, onlyType: P.type } : {}), wait: P.manual ? {} : { turnstile: 6000, recaptcha_v2: 1500, geetest: 1500 },
+      log: () => {}, auto: !P.manual, ...(P.manual ? { action: P.manual.action, onlyType: P.type } : {}), wait: P.manual ? {} : { turnstile: 6000, recaptcha_v2: 0, geetest: 1500 },
     });
     await agent.start();
     // The scripted client: navigate, then (for a page with a check) do what a person does.

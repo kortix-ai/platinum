@@ -579,7 +579,19 @@ const TRACK = `(() => { if (!window.__ptPtr) { const p = window.__ptPtr = { n: 0
   addEventListener('mousemove', (e) => { if (e.isTrusted) { p.x = e.clientX; p.y = e.clientY; p.n++; } }, true); }
   return JSON.stringify(window.__ptPtr); })()`;
 
-const DEFAULT_WAIT = { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 1500, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 };
+// reCAPTCHA v2 has no wait: it never passes by itself (its checkbox needs a click, the invisible one the site's
+// execute). Turnstile and the challenge page wait for a pass without a checkbox, and stop waiting once one shows:
+// a widget that shows its checkbox waits for the click and passes by itself no more (WAIT_STEP_MS, checkboxShown).
+const DEFAULT_WAIT = { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 0, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 };
+/** How often the wait looks again: a pass, or a checkbox that ends it. */
+const WAIT_STEP_MS = 500;
+/** The frames a CAPTCHA provider draws its widget or its challenge in. One that commits is the signal to look at its
+ *  host document now, not at the next scan (SCAN_EVERY_MS later, SCAN_SLOW_EVERY_MS after the first minute). */
+const CAPTCHA_FRAME = /^https:\/\/((www\.)?(google\.com|recaptcha\.net)\/recaptcha\/(api2|enterprise)\/(anchor|bframe)|challenges\.cloudflare\.com\/cdn-cgi\/challenge-platform\/|([\w-]+\.)*hcaptcha\.com\/)/;
+/** How soon after that signal the host document is looked at. */
+const FRAME_SIGNAL_MS = 50;
+/** Types drawn in Cloudflare's challenge platform frame, whose checkbox (challengeBox) ends the wait. */
+const CHECKBOX_TYPES = new Set(['turnstile', 'cloudflare_challenge']);
 /** Types whose solve is a cookie bound to the exit: a page that comes back after one rejected it. */
 const CLEARANCE = new Set(['cloudflare_challenge', 'aws_waf']);
 /** Hard challenges (no wait passed them) on one site within HARD_WINDOW_MS before the exit moves. */
@@ -690,6 +702,12 @@ class Agent {
     if (!s) return;
     if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) { s.url = p.frame.url; s.navAt = Date.now(); s.nav++; s.done = new Set(); this.schedule(m.sessionId, 300); }
     else if (m.method === 'Page.loadEventFired' || m.method === 'Page.frameStoppedLoading') this.schedule(m.sessionId, 200);
+    // A CAPTCHA's frame committed: its host document now. An out-of-process frame's own root is hosted by the session
+    // that attached it; any other frame by this session's document.
+    if (m.method === 'Page.frameNavigated' && p.frame && CAPTCHA_FRAME.test(p.frame.url || '')) {
+      const root = p.frame.id === s.targetId || !p.frame.parentId;
+      this.schedule(root && s.type === 'iframe' && s.parent ? s.parent : m.sessionId, FRAME_SIGNAL_MS);
+    }
   }
 
   schedule(sessionId, ms) {
@@ -1086,9 +1104,10 @@ class Agent {
     // (b) the pass the identity may earn by itself, given its time; a checkbox shown cuts it short.
     const waitMs = opts.manual ? 0 : this.wait[cap.type] ?? 0;
     for (const end = t0 + waitMs; Date.now() < end;) {
-      await sleep(Math.min(1000, Math.max(0, end - Date.now())));
+      await sleep(Math.min(WAIT_STEP_MS, Math.max(0, end - Date.now())));
       if (clicking ? await challengeGone(this.c, sessionId) : !await stillOpen(this.c, sessionId, cap)) return passed(0);
-      if (clicking && Date.now() - t0 >= CLICK_AFTER_MS && await this.challengeBox(sessionId)) break;
+      // A checkbox shown: no pass is coming by itself; the click (b2) or the solver (c) now.
+      if (CHECKBOX_TYPES.has(cap.type) && (!clicking || Date.now() - t0 >= CLICK_AFTER_MS) && await this.challengeBox(sessionId)) break;
     }
     // (b2) the page's own checkbox, clicked as a person clicks it: free, as the wait is.
     if (clicking) {
@@ -1117,7 +1136,11 @@ class Agent {
     // (c) the solver.
     const { frameId, loaderId, solved, visible, callback, ...challenge } = cap;
     if (opts.action && cap.type === 'recaptcha_v3') challenge.action = opts.action;
+    // When, from the detection, the solver is asked (and how long it took): the ladder's timing in the guest's log.
+    const t1 = Date.now();
+    this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: asking the solver ${t1 - t0} ms after its detection`);
     const ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
+    this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: the solver answered in ${Date.now() - t1} ms (${ans && ans.solution ? 'solved' : (ans && ans.code) || 'no answer'})`);
     if (!ans || !ans.solution) {
       this.markDone(sessionId, key, nav);
       const r = { ...view, outcome: 'failed', code: (ans && ans.code) || 'solver_failed', error: ans && ans.error, ms: Date.now() - t0 };
@@ -1314,5 +1337,5 @@ async function main(argv) {
 }
 
 module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, startLine, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
-  CF_FRAME, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
+  CF_FRAME, CAPTCHA_FRAME, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

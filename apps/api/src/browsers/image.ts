@@ -1099,8 +1099,23 @@ export const LIVE_ZONE = `z=$PT_BROWSER_TZ; case $z in ''|/*|*..*) z=UTC;; esac;
  * on hosts without that fix: 3 of 12 fresh browsers failed their first page load this way).
  */
 export const NO_DAD = 'for f in /proc/sys/net/ipv6/conf/*/accept_dad; do echo 0 >$f; done 2>/dev/null';
+/**
+ * The browser's root disk without journal barriers: an fsync waits for its journal commit to be
+ * written, not for the disk to flush it. Chromium fsyncs its profile files (preferences, cookies,
+ * network state) as a fresh browser starts and as its first page loads, and in a restored guest a
+ * flush waits behind the disk's reads, so a first page's request sat behind those fsyncs: with its
+ * threads in D on jbd2_log_wait_commit, a fresh browser sent its first page's request 0.6 s (median)
+ * and up to 8.2 s after the navigation began, against 0.09 s and at most 0.8 s with this mount (Dev,
+ * 2026-12-06, direct browsers, 12 sites; a later navigation in the same browser: 6 ms). The disk
+ * goes with the browser: a pause keeps the guest's memory with it, a saved profile is an archive
+ * (profileArchive.ts), and nothing reads the disk after a host crash. The runners' VMs mount theirs
+ * the same way (runners/images/run-job.sh). Set before the capture hold, so a restore keeps it.
+ * Nothing a page can read changes. Never fatal: a mount that refuses it leaves the disk as it was.
+ */
+export const ROOT_NO_BARRIER = 'mount -o remount,barrier=0 / 2>/dev/null || echo "[pt-browser] the root disk keeps its journal barriers"';
 const LIVE_SH = `${KILL_CHROMIUM_FN}
 ${NO_DAD}
+${ROOT_NO_BARRIER}
 mkdir -p ${LIVE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(LIVE_POLICY)}' >${LIVE_POLICY_FILE} || exit 1
 sed 's/--metrics-recording-only//' $R/chromium.flags >$R/live.flags || exit 1
 mkdir -m 700 $R/live && chown kernel:kernel $R/live || exit 1
@@ -1255,6 +1270,7 @@ function supervisor(flags: readonly string[], camoFlags: readonly string[], fing
   return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR} L=${LAUNCH_DIR}
 ${NO_DAD}
+${ROOT_NO_BARRIER}
 ${KC}(){ ${KILL_CHROMIUM}; }
 ${DROP_IMAGE_CA}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
