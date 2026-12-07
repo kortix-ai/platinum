@@ -34,7 +34,7 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -53,11 +53,11 @@ import {
   EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
   resolvedTarget, type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
-import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
+import { EXIT_RACE_BUDGET_MS, refusedOutright, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
-import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
-import { targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
+import { freshResidentialExit, profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
+import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
@@ -72,7 +72,7 @@ import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
 import { claimPooled, kickWarmPool, poolAdmits, poolBucketOf, poolClass, type PoolBucket } from './warmPool';
 
-type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
 type Row = typeof browsers.$inferSelect;
 type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null;
   cpu?: number | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
@@ -133,7 +133,12 @@ const stillStarting = (b: Row, now: number) =>
  *  also marked deleted once it is cleaned up (failAndClean), and still reads `failed`, with why. */
 function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { status: BrowserStatus; lastError: string | null } {
   if (b.failedAt) return { status: 'failed', lastError: b.lastError };
-  if (b.deletedAt) return { status: 'deleted', lastError: b.lastError };
+  if (b.deletedAt) {
+    // Instant release (deleteBrowser): deleted, and its sandbox not gone yet. Only for an org that has
+    // it: every other org reads `deleted` as before.
+    const going = !!sbx && !sbx.deletedAt && sbx.state !== 'deleted' && browserInstantReleaseEnabled(b.orgId);
+    return { status: going ? 'deleting' : 'deleted', lastError: b.lastError };
+  }
   if (!b.readyAt) {
     return now - b.createdAt.getTime() > STARTING_STALE_MS
       ? { status: 'failed', lastError: b.lastError ?? INTERRUPTED }
@@ -1053,6 +1058,9 @@ type ExitOptions = {
   readonly rotate?: (sandboxId: string) => Promise<void>;
   /** The exit is a saved profile's sticky session (exitSession.ts): kept unless it is elsewhere. */
   readonly sticky?: boolean;
+  /** A managed proxy without a profile: gives the sandbox's exit up for a fresh one (exitSession.ts
+   *  freshResidentialExit), for exitStep's second exit. */
+  readonly fresh?: (sandboxId: string) => Promise<void>;
   /** The exit race of this create (exitRace.ts), set once the sandbox exists; null without one. */
   readonly race?: { settled: Promise<ExitRaceSettled> | null };
   /** The residential bytes saver (proxy.ts SAVER_SWITCHES) and its ad and tracker sub-flag (adHosts.ts),
@@ -1070,40 +1078,86 @@ type ExitOptions = {
  */
 async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, launch: boolean): Promise<void> {
   const rotate = opts.rotate;
-  // With the exit race on (exitRace.ts), its answer is the exit lookup: the winner's IP and country,
-  // through the session the sandbox now uses. No exit in the asked country within its budget fails
-  // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
-  // its own session first) leaves the lookup to the guest, as with the race off.
-  // A targeted race passed over exits in the country but outside the rest of the target (its ASN, or
-  // with strict_target its state or city): with none left, the create fails with that target's code,
-  // as the guest's check would after the same tries.
-  const r = opts.race?.settled ? await opts.race.settled : null;
-  if (r && !r.win && r.tried > 0) {
-    const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
-    const miss = r.missed[0];
-    if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
-    // 500, as every other proxy_exit_unreachable: the edge swaps a 502's body for its own page.
-    throw new BrowserError(500, 'proxy_exit_unreachable',
-      `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
-      + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
+  // One slow or dead exit never loses a managed create on its own: an exit check that ends in
+  // proxy_exit_unreachable (the race found no exit, or the exit it kept carried nothing or reached
+  // neither DNS-over-HTTPS resolver) gives that exit up for a fresh session of the sandbox's own
+  // (exitSession.ts freshResidentialExit: the race's key dropped, the session number moved on, pushed)
+  // and checks it once more the way a create without the race does, in the guest, within the same
+  // cap (proxy.ts EXIT_ACQUIRE). Once: a second failure fails the create, naming both. Never for a
+  // saved profile's exit (its own rules, exitSession.ts), and never for a target the provider refused
+  // on every session at once: that is a name it does not know, and a fresh session gets the same answer.
+  // Measured on Dev 2026-12-06 (managed US, 50 creates, 5 at a time): 1 of 50 failed, its raced
+  // exit reaching neither resolver, after 14.3 s.
+  let race = opts.race;
+  try {
+    await once();
+  } catch (e) {
+    if (!(e instanceof BrowserError) || e.code !== 'proxy_exit_unreachable' || proxy.type !== 'managed' || opts.sticky || !opts.fresh) throw e;
+    const r0 = race?.settled ? await race.settled : null;
+    const target: ResidentialTarget = { country: proxy.country ? proxy.country.toLowerCase() : null, ...proxy.target };
+    if (r0 && !r0.win && hasTargeting(target) && refusedOutright(r0.seen) !== null) throw e;
+    const t0 = Date.now();
+    try { await opts.fresh(sandboxId); } catch (m) {
+      console.warn(`[browsers] ${id} ${sandboxId}: no second exit (the move failed: ${(m as Error).message}); the first: ${e.message.slice(0, 200)}`);
+      throw e;
+    }
+    console.log(`[browsers] ${id} ${sandboxId}: a second exit after the first gave nothing: ${e.message.slice(0, 200)}`);
+    race = undefined;
+    try {
+      await once();
+    } catch (e2) {
+      if (!(e2 instanceof BrowserError)) throw e2;
+      throw new BrowserError(e2.status, e2.code, `${e2.message.replace(/\.?$/, '')}. A second exit was tried too; the first: ${e.message.replace(/^proxy: /, '').slice(0, 300)}`);
+    }
+    console.log(`[browsers] ${id} ${sandboxId}: the second exit passed in ${Date.now() - t0} ms`);
   }
-  // The exit the race kept is the one used: its IP and country, and for a targeted race its city,
-  // region, AS number and zone too, are what the browser's read records (proxyView: exit_ip, and
-  // exit_city, exit_region, exit_asn, exit_in_target).
-  const exit = r?.win && r.kept
-    ? { ip: r.win.ip, country: r.win.country, timezone: r.win.timezone ?? null,
-      ...(r.win.city ? { city: r.win.city } : {}), ...(r.win.region ? { region: r.win.region } : {}), ...(r.win.asn != null ? { asn: r.win.asn } : {}) }
-    : undefined;
-  const applied = await applyProxy(sandboxId, proxy, {
-    geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
-    saver: opts.saver ?? false, ads: opts.ads ?? false,
-  });
-  // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
-  // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
-  // zone the lookup did not name.
-  const pageZone = opts.fp && !opts.ownPlace ? (applied.fingerprint ?? opts.fp).timezone : null;
-  const shown = pageZone ? { ...applied, geo: { ...applied.geo, timezone: pageZone } } : applied;
-  await db.update(browsers).set({ proxy: proxyView(proxy, shown), updatedAt: new Date() }).where(eq(browsers.id, id));
+
+  async function once(): Promise<void> {
+    // With the exit race on (exitRace.ts), its answer is the exit lookup: the winner's IP and country,
+    // through the session the sandbox now uses. No exit in the asked country within its budget fails
+    // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
+    // its own session first) leaves the lookup to the guest, as with the race off.
+    // A targeted race passed over exits in the country but outside the rest of the target (its ASN, or
+    // with strict_target its state or city): with none left, the create fails with that target's code,
+    // as the guest's check would after the same tries.
+    const r = race?.settled ? await race.settled : null;
+    if (r && !r.win && r.tried > 0) {
+      const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
+      const miss = r.missed[0];
+      if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
+      // A target the provider refused on every session at once is not an exit that was slow: say so,
+      // and what to ask instead.
+      const target: ResidentialTarget | null = proxy.type === 'managed' ? { country: proxy.country ? proxy.country.toLowerCase() : null, ...proxy.target } : null;
+      const refused = target && hasTargeting(target) ? refusedOutright(r.seen) : null;
+      if (refused !== null) {
+        throw new BrowserError(500, 'proxy_exit_unreachable',
+          `proxy: the residential provider refused every session for ${describeTarget(target!)} at once (it answered ${refused} to `
+          + `${r.tried} of ${r.tried}): it has no exit for that target by this name. Ask for another spelling of the city, a nearby city, `
+          + `the state or the country (${r.seen.filter(Boolean).join('; ').slice(0, 300)})`);
+      }
+      // 500, as every other proxy_exit_unreachable: the edge swaps a 502's body for its own page.
+      throw new BrowserError(500, 'proxy_exit_unreachable',
+        `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
+        + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
+    }
+    // The exit the race kept is the one used: its IP and country, and for a targeted race its city,
+    // region, AS number and zone too, are what the browser's read records (proxyView: exit_ip, and
+    // exit_city, exit_region, exit_asn, exit_in_target).
+    const exit = r?.win && r.kept
+      ? { ip: r.win.ip, country: r.win.country, timezone: r.win.timezone ?? null,
+        ...(r.win.city ? { city: r.win.city } : {}), ...(r.win.region ? { region: r.win.region } : {}), ...(r.win.asn != null ? { asn: r.win.asn } : {}) }
+      : undefined;
+    const applied = await applyProxy(sandboxId, proxy, {
+      geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
+      saver: opts.saver ?? false, ads: opts.ads ?? false,
+    });
+    // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
+    // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
+    // zone the lookup did not name.
+    const pageZone = opts.fp && !opts.ownPlace ? (applied.fingerprint ?? opts.fp).timezone : null;
+    const shown = pageZone ? { ...applied, geo: { ...applied.geo, timezone: pageZone } } : applied;
+    await db.update(browsers).set({ proxy: proxyView(proxy, shown), updatedAt: new Date() }).where(eq(browsers.id, id));
+  }
 }
 
 /** One proxy session's remembered exit: its IP, its zone, and when it was last written (epoch seconds). */
@@ -1383,6 +1437,8 @@ async function initializeSteps(
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
       rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky, saver, ads,
+      // A second exit for a create whose first gave nothing (exitStep): never a profile's, which keeps its own.
+      ...(proxy?.type === 'managed' && !sticky ? { fresh: async (sid: string) => { session = await freshResidentialExit(sid); } } : {}),
       race: { settled: null },
     };
     // The exit race (exitRace.ts): beside the sandbox create, so the create waits for none of it.
@@ -1700,13 +1756,15 @@ async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
 ): Promise<{ status: 200 | 201; body: any } | null> {
-  let got: { id: string; sandboxId: string } | null;
+  let got: { id: string; sandboxId: string; captchaToken?: string } | null;
   try {
     got = await claimPooled(auth.orgId, key, {
       name: input.name ?? null, metadata: input.metadata ?? null, idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
       idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
       // Its run-time limit counts from the claim (limits.ts CLOCK): the claim is this browser's start.
       sandboxMetadata: lifetimeCreateBody(input).metadata ?? {}, createdAt: new Date(t0),
+      // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
+      ...(input.captcha ? { captcha: { settings: input.captcha, mint: mintCaptchaToken } } : {}),
     });
   } catch (e: any) {
     // A concurrent create with the same key won: as on the regular path.
@@ -1724,7 +1782,27 @@ async function claimFromPool(
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
   invalidateSbx(sandboxId);
   await recordBrowserEvent(id, 'browser.created', 'starting');
-  await recordBrowserEvent(id, 'browser.ready', 'running');
+  // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
+  // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
+  // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
+  // in_progress, and an agent that cannot start fails the create with its own code and deletes the
+  // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
+  let ready = true;
+  if (input.captcha) {
+    try {
+      if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null);
+    } catch (e) {
+      await failAndClean(auth, id, (e as Error).message);
+      throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
+    }
+    const now = new Date();
+    const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
+      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+    ready = readied.length > 0;
+    if (ready) await billFromHandOut(id, sandboxId, now);
+  }
+  if (ready) await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);
@@ -2318,8 +2396,26 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   return mintCdp(auth, sid, ttlS);
 }
 
-/** `saveBudgetMs`: how long a persist browser's save may hold the delete (a sweep's delete gives it longer). */
-export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: number): Promise<{ id: string; status: 'deleted' }> {
+/** `saveBudgetMs`: how long a persist browser's save may hold the delete (a sweep's delete gives it longer).
+ *  `instant`: the caller's own DELETE /v1/browsers/:id, which may answer before the sandbox goes
+ *  (instant release, browserInstantReleaseEnabled). */
+export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: number, opts: { instant?: boolean } = {}): Promise<{ id: string; status: 'deleted' | 'deleting' }> {
+  // Instant release: one statement marks the caller's own browser deleted and reads it, and the
+  // answer goes now; the sandbox goes right after, in the background (releaseInBackground). Not a
+  // browser whose guest has work to finish first (a persist save, a recording), a failed one (its
+  // cleanup is retried by this DELETE, below), nor one already deleted (a repeated DELETE sweeps,
+  // below): those match nothing here and wait, as before.
+  if (opts.instant && auth.orgId && browserInstantReleaseEnabled(auth.orgId)) {
+    const now = new Date();
+    const [marked] = await db.update(browsers).set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(browsers.id, id), eq(browsers.orgId, auth.orgId), orgScope(auth, browsers), isNull(browsers.poolKey),
+        isNull(browsers.deletedAt), isNull(browsers.failedAt), eq(browsers.persist, false), eq(browsers.record, false)))
+      .returning();
+    if (marked) {
+      releaseInBackground(auth, marked);
+      return { id, status: 'deleting' };
+    }
+  }
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.poolKey))).limit(1);
   if (!row) throw notFound();
   // A running recorded browser's last recording is finished and read out before its guest goes.
@@ -2353,6 +2449,67 @@ export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: nu
   // Its recordings stay (until their retention); one still open ended with it.
   if (row.record) await settleOpen(id).catch((e) => console.warn(`[browsers] recordings of ${id}: ${(e as Error).message}`));
   return { id, status: 'deleted' };
+}
+
+/**
+ * The rest of an instant release, after its answer: the sandbox through DELETE /v1/sandboxes/:id,
+ * started at once, so its billing ends where the synchronous delete's did; then browser.deleted,
+ * then the profile it held. One that does not land is retried by retryLostReleases.
+ */
+function releaseInBackground(auth: AuthCtx, row: Row): void {
+  void (async () => {
+    await deleteSandboxes(auth, row);
+    await recordBrowserEvent(row.id, 'browser.deleted', 'deleted');
+    await releaseProfile(row, auth.role === 'admin');
+  })().catch((e) => console.warn(`[browsers] ${row.id}: release left for the sweep (retryLostReleases): ${(e as Error).message}`));
+}
+
+/** How long an instant release's own teardown has before retryLostReleases takes it over. */
+export const LOST_RELEASE_GRACE_MS = 60_000;
+/** Browsers read per pass; the next pass takes the rest. */
+const LOST_RELEASE_BATCH = 50;
+
+/**
+ * A deleted browser whose own sandbox is still live past LOST_RELEASE_GRACE_MS: an instant release
+ * whose teardown did not land (the process stopped before it, or the sandbox delete was refused),
+ * or a DELETE that landed during a create that then died. Each pass deletes those sandboxes through
+ * DELETE /v1/sandboxes/:id, records browser.deleted once and lets the profile go, as the release
+ * would have. Never a failed browser (retryStrandedCleanups owns those), a pooled one, one deleted
+ * more than a day ago, or one never ready while its create could still be running (that create
+ * owns its cleanup: cleanIfDeleted). A refused delete is tried again on the next pass.
+ */
+export async function retryLostReleases(now = new Date()): Promise<{ released: string[]; failed: string[] }> {
+  const out = { released: [] as string[], failed: [] as string[] };
+  const at = (ms: number) => new Date(now.getTime() - ms).toISOString();
+  const rows = await db.select({ row: browsers }).from(browsers)
+    .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(isNull(sandboxes.deletedAt), ne(sandboxes.state, 'deleted'),
+      isNotNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.poolKey),
+      sql`${browsers.deletedAt} < ${at(LOST_RELEASE_GRACE_MS)}::timestamptz`,
+      sql`${browsers.deletedAt} > ${at(24 * 3600_000)}::timestamptz`,
+      or(isNotNull(browsers.readyAt), sql`${browsers.createdAt} < ${at(STARTING_STALE_MS)}::timestamptz`)))
+    .orderBy(asc(browsers.deletedAt))
+    .limit(LOST_RELEASE_BATCH);
+  for (const { row: b } of rows) {
+    try {
+      // DESTROY(browser-lost-release): the sandbox of a browser already deleted, past the grace.
+      await deleteSandboxes(ownerOf(b.orgId), b);
+    } catch (e) {
+      out.failed.push(b.id);
+      console.warn('[browsers] lost release', b.id, (e as Error).message);
+      continue;
+    }
+    const [had] = await db.execute(sql`SELECT 1 AS one FROM browser_events WHERE browser_id = ${b.id} AND type = 'browser.deleted' LIMIT 1`) as unknown as Record<string, unknown>[];
+    if (!had) await recordBrowserEvent(b.id, 'browser.deleted', 'deleted');
+    await releaseProfile(b);
+    out.released.push(b.id);
+    void auditRaw({
+      orgId: b.orgId, action: 'browser.delete', resourceType: 'browser', resourceId: b.id, actorType: 'system',
+      status: 'ok', metadata: { release_retry: true, sandbox_id: b.sandboxId },
+    });
+  }
+  if (out.released.length || out.failed.length) console.log(`[browsers] lost releases: ${out.released.length} sandbox(es) deleted, ${out.failed.length} refused`);
+  return out;
 }
 
 // ── orphans ─────────────────────────────────────────────────────────────────
@@ -2681,6 +2838,7 @@ export function startBrowserOrphanReaper(isLeader: () => boolean): void {
   setInterval(() => {
     if (!isLeader()) return;
     reapOrphanedBrowsers().catch((e: any) => console.warn(`[browsers] orphan reaper failed: ${e?.message ?? e}`));
+    retryLostReleases().catch((e: any) => console.warn(`[browsers] lost-release retries failed: ${e?.message ?? e}`));
     reapStrandedStarts()
       .catch((e: any) => console.warn(`[browsers] stranded-start reaper failed: ${e?.message ?? e}`))
       .then(() => retryStrandedCleanups())

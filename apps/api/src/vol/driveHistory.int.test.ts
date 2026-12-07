@@ -442,6 +442,36 @@ t('a move whose shared copy changed after the final pass does not flip: the volu
   expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('block');
 }, 180_000);
 
+t('a move whose shared copy only saw the store stamp move after the final pass still flips', async () => {
+  // On a PostgreSQL store every commit to ANY volume takes the next group stamp, so a copy's head stamp moves with
+  // nothing written to it (release gate 861bcd04b, 2026-12-06, refused exactly that). This metad keeps per-volume
+  // stamps, so the move is made by hand: after the final pass the copy's head reads as a later stamp, taken from a
+  // write to another volume, and the copy's own log says nothing changed between the two.
+  const { convertDrive } = await import('./driveToShared');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  const id = await driveOf('stamp-moved', [['cfg.json', '{"s":1}']]);
+  const other = await driveOf('stamp-mover', [['x.txt', 'x']]);
+  expect((await convertDrive(other, { log: () => {} })).result).toBe('converted');
+  const realHead = sfsFiles.head;
+  let later: string | null = null;
+  try {
+    const a = await convertDrive(id, {
+      log: () => {},
+      beforeFlip: async () => {
+        await sfsFiles.put(other, '/y.txt', new TextEncoder().encode('y'), { mkdirs: true });
+        later = await realHead.call(sfsFiles, other);
+        (sfsFiles as any).head = async (v: string) => (v === id ? later : realHead.call(sfsFiles, v));
+      },
+    });
+    expect(later).not.toBeNull();
+    expect(a.result).toBe('converted');
+  } finally {
+    (sfsFiles as any).head = realHead;
+  }
+  expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('sharedfs');
+  expect(await sharedPaths(id)).toEqual(['/cfg.json']);
+}, 180_000);
+
 t('a stopped move empties the whole shared copy of a volume with its own retention, past one listing page', async () => {
   const { convertDrive, __setEmptyPageForTests } = await import('./driveToShared');
   // 7 root entries listed 3 per page: three pages. (With the real 1,000-entry
