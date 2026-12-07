@@ -86,7 +86,7 @@ beforeAll(async () => {
       PT_DIRECT_TCP: '0', AUTO_RESUME_MS: '1000', EDGE_GUEST_RECHECK_MS: '0',
       EDGE_DIRECT_PORT: String(direct), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX,
       EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'),
-      EDGE_DIRECT_SYNC_MS: '200',
+      EDGE_DIRECT_SYNC_MS: '200', EDGE_DIRECT_TLS_FROM_CP: '0',
     },
     stdout: 'pipe', stderr: 'pipe',
   });

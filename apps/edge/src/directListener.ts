@@ -40,6 +40,7 @@ import { isGuestUpstream } from './upstreamPin';
 import { normalizePeerAddress } from './peerGate';
 import { edgeVerdict } from './verdict';
 import { msFromEnv } from './routeLookup';
+import { makeDirectCertManager } from './directCert';
 
 /**
  * One request's way to its guest, judged already (route, port, token and wake): what server.ts's
@@ -101,8 +102,11 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
   const bind = (env.EDGE_DIRECT_HOSTNAME ?? '').trim() || '0.0.0.0';
   const suffix = (env.EDGE_DIRECT_SUFFIX ?? '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
   const label = directHostLabel(deps.hostId);
-  const certFile = (env.EDGE_DIRECT_TLS_CERT_FILE ?? '').trim() || '/etc/platinum/edge-direct/tls.crt';
-  const keyFile = (env.EDGE_DIRECT_TLS_KEY_FILE ?? '').trim() || '/etc/platinum/edge-direct/tls.key';
+  // The edge's own state directory (systemd StateDirectory=platinum-edge, 0700, owned by its user).
+  const certFile = (env.EDGE_DIRECT_TLS_CERT_FILE ?? '').trim() || '/var/lib/platinum-edge/direct/tls.crt';
+  const keyFile = (env.EDGE_DIRECT_TLS_KEY_FILE ?? '').trim() || '/var/lib/platinum-edge/direct/tls.key';
+  // The certificate comes from the control plane (directCert.ts) unless the operator says it brings its own.
+  const certFromCp = (env.EDGE_DIRECT_TLS_FROM_CP ?? '').trim() !== '0';
   const syncMs = msFromEnv(env.EDGE_DIRECT_SYNC_MS, 2_000);
   const leaseMs = msFromEnv(env.EDGE_DIRECT_LEASE_MS, 30_000);
   const reloadMs = msFromEnv(env.EDGE_DIRECT_TLS_RELOAD_MS, 60_000);
@@ -314,11 +318,28 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
     } finally { syncing = false; }
   }
 
+  const certs = certFromCp && enabled ? makeDirectCertManager({
+    certFile, keyFile, name: `*.${label}.${suffix}`, cpBase: deps.cpBase, cpToken: deps.cpToken,
+    fetchImpl: doFetch, log, onInstalled: () => { listen(); },
+  }) : null;
   const timers: ReturnType<typeof setInterval>[] = [];
+  let certTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The certificate's next check: soon while the CP is ordering, rarely while it is current. */
+  async function keepCertificate(): Promise<void> {
+    if (!certs) return;
+    let next = 5 * 60_000;
+    try {
+      const r = await certs.check();
+      next = r === 'current' ? 6 * 3600_000 : r === 'pending' ? 30_000 : r === 'installed' ? 60_000 : 5 * 60_000;
+    } catch (e: any) { console.error(`[edge-direct] certificate check failed: ${e?.message ?? e}`); }
+    certTimer = setTimeout(() => { void keepCertificate(); }, msFromEnv(env.EDGE_DIRECT_CERT_CHECK_MS, next));
+    certTimer.unref?.();
+  }
   function start(): void {
     if (!port) { log('[edge-direct] direct listener off (EDGE_DIRECT_PORT unset)'); return; }
     if (!enabled) { console.error(`[edge-direct] direct listener OFF: ${problems.join('; ')}`); return; }
     listen();
+    void keepCertificate();
     const reload = setInterval(listen, reloadMs); reload.unref?.();
     const tick = setInterval(() => { void sync(); }, syncMs); tick.unref?.();
     timers.push(reload, tick);
@@ -326,13 +347,14 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
   function stop(): void {
     for (const t of timers) clearInterval(t);
     timers.length = 0;
+    if (certTimer) clearTimeout(certTimer);
     server?.stop(true);
     server = null;
   }
 
   return {
     enabled, problems, label, suffix, port,
-    serve, fetch: fetchHandler, websocket, control, start, stop, sync, listen,
+    serve, fetch: fetchHandler, websocket, control, start, stop, sync, listen, certs,
     sockets, admission,
     listeningPort: () => server?.port ?? null,
   };

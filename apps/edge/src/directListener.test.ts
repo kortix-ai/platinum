@@ -62,7 +62,7 @@ function makeRouting(env: Record<string, string> = {}, over: Partial<Parameters<
     env: {
       EDGE_DIRECT_PORT: String(port), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX,
       EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'),
-      EDGE_DIRECT_SYNC_MS: '60000', EDGE_DIRECT_LEASE_MS: '400', ...env,
+      EDGE_DIRECT_SYNC_MS: '60000', EDGE_DIRECT_LEASE_MS: '400', EDGE_DIRECT_TLS_FROM_CP: '0', ...env,
     },
     hostId: HOST_ID, hmacSecret: SECRET, cpBase: 'http://cp.test', cpToken: 'host-key', cpConfigured: true,
     isRevoked: (t) => t === revokedToken,
@@ -308,4 +308,34 @@ test('a new certificate on disk is picked up without dropping the listener; a br
   expect(routing.listen()).toBe(true);
   const t2 = await token(SBX, 8080, { x: Math.floor(Date.now() / 1000) + 1101 });
   expect((await get(HOSTNAME, `/?t=${t2}`)).status).toBe(200);
+});
+
+test('no certificate yet: the edge asks its control plane with a CSR and starts serving on what comes back', async () => {
+  const { makeTestCa } = await import('./testCa.fixture');
+  const ca = makeTestCa();
+  const empty = mkdtempSync(join(tmpdir(), 'edge-direct-cp-cert-'));
+  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+  const p2 = l.port; l.stop(true);
+  let asked = 0;
+  const cpWithCerts: typeof fetch = (async (input: any, init?: any) => {
+    if (String(input).endsWith('/internal/hosts/self/direct-cert')) {
+      asked++;
+      const b = JSON.parse(init.body);
+      expect(b.name).toBe(`*.${LABEL}.${SUFFIX}`);
+      return Response.json({ certificate: ca.sign(new Uint8Array(Buffer.from(b.csr, 'base64url'))) });
+    }
+    return fakeCp(input, init);
+  }) as any;
+  const r = makeRouting({ EDGE_DIRECT_PORT: String(p2), EDGE_DIRECT_TLS_FROM_CP: '1',
+    EDGE_DIRECT_TLS_CERT_FILE: join(empty, 'direct', 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(empty, 'direct', 'tls.key') }, { fetchImpl: cpWithCerts });
+  r.start();
+  for (let i = 0; i < 100 && r.listeningPort() !== p2; i++) await Bun.sleep(20);
+  try {
+    expect(asked).toBe(1);
+    expect(r.listeningPort()).toBe(p2);
+    reset();
+    const t = await token(SBX, 8080, { x: Math.floor(Date.now() / 1000) + 1200 });
+    const res = await fetch(`https://127.0.0.1:${p2}/?t=${t}`, { headers: { host: HOSTNAME }, tls: { rejectUnauthorized: false } } as any);
+    expect(res.status).toBe(200);
+  } finally { r.stop(); }
 });

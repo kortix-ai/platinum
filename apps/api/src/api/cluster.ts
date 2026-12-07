@@ -7,6 +7,7 @@
 // -s -- <TOKEN>` on the new box, host self-registers + appears in the
 // dashboard.
 
+import { forgetDirectHost } from '../directCert';
 import { publicApiUrlForHost } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -913,6 +914,9 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // would keep the revoked key authenticating for the full 30s TTL — the
       // exact window the agent's 1s command poll would land in.
       for (const pfx of outcome.prefixes) evict(authCacheKey.apiKey(pfx));
+      // Its direct-routing name and certificate row go with it (directCert.ts). Logged, never fatal:
+      // the host is already gone, and a name left behind points at an address nothing serves.
+      await forgetDirectHost(id).catch((e) => console.warn(`[direct-cert] ${id}: not forgotten: ${(e as Error).message}`));
       await audit(c, 'host.deleted', { resourceType: 'host', resourceId: id,
         metadata: { revoked_api_keys: outcome.prefixes.length } });
       return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length });

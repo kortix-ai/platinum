@@ -1,0 +1,137 @@
+// THE CONTROL PLANE'S CLOUDFLARE DNS WRITES, FOR DIRECT ROUTING ONLY (directCert.ts).
+//
+// A host's direct name `*.<label>.h.<sandbox domain>` is a DNS-only A record to the host's public
+// address, and its certificate's DNS-01 proof is a TXT record at `_acme-challenge.<label>.h.<…>`.
+// The CP writes both with PT_CLOUDFLARE_DNS_TOKEN (Zone:DNS:Edit); hosts never hold it.
+//
+// The token can edit every record in the zone, which also holds the API's and the dashboard's
+// names, so every write here is fenced: a name must sit strictly under `h.<sandbox domain>`
+// (directSuffix), and a delete removes only a record this module just looked up by that exact
+// name and type. Nothing here can touch another name.
+
+const API = 'https://api.cloudflare.com/client/v4';
+
+export type CfDeps = { token: string; zone: string; suffix: string; fetchImpl?: typeof fetch };
+
+export class DnsRefused extends Error { constructor(m: string) { super(m); this.name = 'DnsRefused'; } }
+
+/** Whether `name` sits strictly under the direct suffix: the only names this module writes. */
+export function underSuffix(name: string, suffix: string): boolean {
+  const n = name.toLowerCase(), s = suffix.toLowerCase().replace(/^\.+/, '');
+  return !!s && n.endsWith(`.${s}`) && n.length > s.length + 1 && /^[a-z0-9*_.-]+$/.test(n) && !n.includes('..');
+}
+
+export function makeCloudflareDns(deps: CfDeps) {
+  const doFetch = deps.fetchImpl ?? fetch;
+  let zoneId: string | null = null;
+
+  async function call(method: string, path: string, body?: unknown): Promise<any> {
+    const r = await doFetch(`${API}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${deps.token}`, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const j = await r.json().catch(() => null) as { success?: boolean; result?: unknown; errors?: { message?: string }[] } | null;
+    if (!r.ok || !j?.success) throw new Error(`Cloudflare ${method} ${path.split('?')[0]}: ${r.status} ${(j?.errors ?? []).map((e) => e.message).join('; ').slice(0, 200)}`);
+    return j.result;
+  }
+
+  async function zone(): Promise<string> {
+    if (zoneId) return zoneId;
+    const z = await call('GET', `/zones?name=${encodeURIComponent(deps.zone)}`) as { id: string; name: string }[];
+    const hit = z.find((x) => x.name === deps.zone);
+    if (!hit) throw new Error(`Cloudflare has no zone ${deps.zone} for this token`);
+    zoneId = hit.id;
+    return zoneId;
+  }
+
+  function fence(name: string): void {
+    if (!underSuffix(name, deps.suffix)) throw new DnsRefused(`refusing a DNS write for ${name}: not under ${deps.suffix}`);
+  }
+
+  async function find(type: 'A' | 'TXT', name: string): Promise<{ id: string; content: string; name: string }[]> {
+    fence(name);
+    const z = await zone();
+    const rows = await call('GET', `/zones/${z}/dns_records?type=${type}&name=${encodeURIComponent(name)}&per_page=50`) as { id: string; content: string; name: string; type: string }[];
+    // Exact name and type only, whatever the API's matching does.
+    return rows.filter((r) => r.name.toLowerCase() === name.toLowerCase() && r.type === type);
+  }
+
+  /** `name` A `ip`, DNS-only: created, or the one record of that name moved to `ip`. */
+  async function upsertA(name: string, ip: string): Promise<'created' | 'updated' | 'unchanged'> {
+    fence(name);
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) throw new DnsRefused(`not an IPv4 address: ${ip}`);
+    const z = await zone();
+    const rows = await find('A', name);
+    const body = { type: 'A', name, content: ip, ttl: 300, proxied: false, comment: 'platinum direct routing (apps/api/src/directCert.ts)' };
+    if (!rows.length) { await call('POST', `/zones/${z}/dns_records`, body); return 'created'; }
+    if (rows.length === 1 && rows[0]!.content === ip) return 'unchanged';
+    await call('PUT', `/zones/${z}/dns_records/${rows[0]!.id}`, body);
+    for (const extra of rows.slice(1)) await call('DELETE', `/zones/${z}/dns_records/${extra.id}`);
+    return 'updated';
+  }
+
+  async function removeA(name: string): Promise<number> {
+    const z = await zone();
+    const rows = await find('A', name);
+    for (const r of rows) await call('DELETE', `/zones/${z}/dns_records/${r.id}`);
+    return rows.length;
+  }
+
+  async function addTxt(name: string, value: string): Promise<void> {
+    fence(name);
+    if (!/^[A-Za-z0-9_-]{20,100}$/.test(value)) throw new DnsRefused('not an ACME DNS-01 value');
+    await call('POST', `/zones/${await zone()}/dns_records`, { type: 'TXT', name, content: value, ttl: 60, proxied: false });
+  }
+
+  /** Remove the TXT records at `name` holding `value` (only those). */
+  async function removeTxt(name: string, value: string): Promise<number> {
+    const z = await zone();
+    const rows = (await find('TXT', name)).filter((r) => r.content.replace(/^"|"$/g, '') === value);
+    for (const r of rows) await call('DELETE', `/zones/${z}/dns_records/${r.id}`);
+    return rows.length;
+  }
+
+  return { upsertA, removeA, addTxt, removeTxt };
+}
+
+/**
+ * Until `value` is served at `name` by the zone's own nameservers, or `maxMs` passes. Asked
+ * directly (their addresses, not a public resolver): a resolver that looked the name up before the
+ * record existed keeps the negative answer for the zone's SOA minimum, and on the first Dev order
+ * (2026-12-07) 1.1.1.1 had not shown the record after 90 s while Let's Encrypt already saw it.
+ */
+export async function waitForTxt(name: string, value: string, opts: { zone?: string; maxMs?: number; firstWaitMs?: number; sleep?: (ms: number) => Promise<void>; resolver?: { resolveTxt(n: string): Promise<string[][]> } } = {}): Promise<boolean> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const end = Date.now() + (opts.maxMs ?? 90_000);
+  let resolver = opts.resolver;
+  if (!resolver) {
+    const { Resolver, promises: dnsp } = await import('node:dns');
+    const zone = opts.zone ?? name.split('.').slice(-2).join('.');
+    const ips: string[] = [];
+    for (const ns of await dnsp.resolveNs(zone)) ips.push(...await dnsp.resolve4(ns).catch(() => [] as string[]));
+    if (!ips.length) throw new Error(`no nameserver address for ${zone}`);
+    const r = new Resolver({ timeout: 3_000, tries: 1 });
+    r.setServers(ips);
+    resolver = { resolveTxt: (n: string) => new Promise((ok, no) => r.resolveTxt(n, (e, v) => (e ? no(e) : ok(v)))) };
+  }
+  // A query made before the record exists is answered NXDOMAIN, and Bun's resolver kept that answer:
+  // the Dev order of 2026-12-07 never saw a record that `dig` against the same server returned. So
+  // the first query waits a moment, and each one asks with the name's letters in a new random case:
+  // DNS names are case-insensitive (RFC 4343) and the nameserver answers it, a cache keyed on the
+  // string does not.
+  await sleep(opts.firstWaitMs ?? 5_000);
+  while (Date.now() < end) {
+    try {
+      if ((await resolver.resolveTxt(randomCase(name))).some((chunks) => chunks.join('') === value)) return true;
+    } catch {}
+    await sleep(2_000);
+  }
+  return false;
+}
+
+/** `name` with each letter upper or lower case at random. */
+export function randomCase(name: string): string {
+  return [...name].map((ch) => (/[a-z]/i.test(ch) && Math.random() < 0.5 ? ch.toUpperCase() : ch.toLowerCase())).join('');
+}
