@@ -4,6 +4,14 @@
 // resumed by any control plane that finds the lease lapsed (the region
 // leader's loop). The partial unique index on active runs per volume is what
 // makes "one run at a time" true across processes.
+//
+// Fairness: a claim takes a run only while its org has fewer than
+// RUNS_PER_ORG running fleet-wide (counted under a per-org advisory lock),
+// and an import or verify yields after its time slice: it goes back to the
+// queue behind the runs that were waiting (ordered by when each was queued
+// or yielded), and resumes at its checkpoint on whichever control plane
+// claims it next. An import's org is asked for credit about every
+// CREDIT_CHECK_MS while it runs, not only when it was queued.
 
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -12,14 +20,16 @@ import { volumeSourceObjects, volumeSourceRuns, volumeSources, volumes } from '.
 import { BucketClient, type Transport } from './bucket';
 import { openSourceKeys, sealSourceKeys } from './keys';
 import { SourceError, normalizeSourceInput, type SourceInput, type SourceSpec } from './providers';
-import { runExport, runImport, type BucketSide, type PendingBatch, type Progress, type RecordStore, type StoredRecord } from './mover';
+import { DEFAULT_CONCURRENCY, DEFAULT_SLICE_MS, clampConcurrency, runExport, runImport, runVerify, type BucketSide, type Checkpoint, type PendingBatch, type Progress, type RecordStore, type RunEnd, type StoredRecord } from './mover';
+import { creditGateBlockReason } from '../../billingGate';
 import { gatewayVolumeSide, type VolumeSide } from './volumeSide';
 import { sharedfsVolumeSide } from './sharedfsSide';
 import { isSharedfs } from '../sharedfs';
 import { VolConflict } from '../commits';
 import { GatewayError } from '../gateway';
 
-export type Direction = 'import' | 'export';
+export type Direction = 'import' | 'export' | 'verify';
+export const DIRECTIONS: readonly Direction[] = ['import', 'export', 'verify'];
 export type SourceRow = typeof volumeSources.$inferSelect;
 export type RunRow = typeof volumeSourceRuns.$inferSelect;
 
@@ -32,6 +42,23 @@ const MAX_ATTEMPTS = 4;
 // bounds the memory (HELD_MAX_BYTES each) and bandwidth one control plane
 // gives to syncs. More wait queued and are picked up as these finish.
 const RUNS_PER_PROCESS = 2;
+/** Runs one org has running at once, fleet-wide; more wait queued. */
+export const RUNS_PER_ORG = 2;
+/** How often a running import asks whether its org may still add stored bytes. */
+const CREDIT_CHECK_MS = 30_000;
+
+/** Objects a run moves at once (config storage.vol_source_concurrency, clamped 1-32). */
+async function runConcurrency(): Promise<number> {
+  try {
+    const { cfgNumber, K } = await import('../../config');
+    return clampConcurrency(cfgNumber(K.VOL_SOURCE_CONCURRENCY));
+  } catch {
+    return DEFAULT_CONCURRENCY;
+  }
+}
+let sliceMs = DEFAULT_SLICE_MS;
+/** Test seam: a run's time slice. */
+export function __setRunSliceForTests(ms: number | null): void { sliceMs = ms ?? DEFAULT_SLICE_MS; }
 
 const OWNER = `${process.env.HOSTNAME ?? 'cp'}:${process.pid}:${ulid().slice(-6)}`;
 
@@ -40,10 +67,16 @@ const isUnique = (e: any) => e?.code === '23505' || e?.cause?.code === '23505';
 // ── the public shapes ─────────────────────────────────────────────────────
 
 export function serializeRun(r: RunRow) {
+  const cp = (r.checkpoint ?? null) as Checkpoint | null;
   return {
     id: r.id, direction: r.direction, state: r.state,
     created_at: r.createdAt.toISOString(), started_at: r.startedAt?.toISOString() ?? null, finished_at: r.finishedAt?.toISOString() ?? null,
     copied: r.copied, copied_bytes: Number(r.copiedBytes), unchanged: r.unchanged, skipped: r.skipped, conflicts: r.conflicts, failed: r.failed,
+    // How far the run is through the bucket's listing (objects and their bytes).
+    scanned: Number(r.scanned ?? 0), scanned_bytes: Number(r.scannedBytes ?? 0),
+    // A stopped import can be resumed from here (POST .../source/sync {"resume": true}).
+    resumable: (r.state === 'failed' || r.state === 'canceled') && r.direction === 'import' && !!cp && !!(cp.token || cp.lastKey),
+    summary: (r.summary ?? {}) as Record<string, number>,
     problems: (r.problems ?? []) as Array<{ path: string; reason: string }>, error: (r.error ?? null) as { code: string; message: string } | null,
   };
 }
@@ -51,7 +84,7 @@ export function serializeRun(r: RunRow) {
 /** The source as every API answer shows it. The keys are never part of it. */
 export function serializeSource(s: SourceRow, last: RunRow | null) {
   const active = last && (last.state === 'queued' || last.state === 'running');
-  const state = active ? (last!.direction === 'export' ? 'exporting' : 'importing') : last?.state === 'failed' ? 'error' : 'ready';
+  const state = active ? (last!.direction === 'export' ? 'exporting' : last!.direction === 'verify' ? 'verifying' : 'importing') : last?.state === 'failed' ? 'error' : 'ready';
   return {
     id: s.id, provider: s.provider, endpoint: s.endpoint, region: s.region, bucket: s.bucket, prefix: s.prefix,
     state, error: state === 'error' ? (last!.error ?? null) : null,
@@ -92,6 +125,7 @@ export async function sourceViews(orgId: string, volumeIds: string[]): Promise<M
     id: r.id, sourceId: r.source_id, orgId: r.org_id, volumeId: r.volume_id, direction: r.direction, state: r.state,
     leaseOwner: null, leaseExpiresAt: null, attempts: r.attempts, copied: r.copied, copiedBytes: Number(r.copied_bytes),
     unchanged: r.unchanged, skipped: r.skipped, conflicts: r.conflicts, failed: r.failed, problems: r.problems, error: r.error,
+    checkpoint: r.checkpoint ?? null, scanned: Number(r.scanned ?? 0), scannedBytes: Number(r.scanned_bytes ?? 0), summary: r.summary ?? {},
     createdBy: r.created_by, createdAt: new Date(r.created_at), startedAt: r.started_at ? new Date(r.started_at) : null,
     finishedAt: r.finished_at ? new Date(r.finished_at) : null,
   }]));
@@ -157,10 +191,25 @@ export async function disconnectSource(orgId: string, volumeId: string) {
 
 // ── runs ──────────────────────────────────────────────────────────────────
 
-export async function enqueueRun(s: SourceRow, direction: Direction, createdBy: string | null): Promise<RunRow> {
+/**
+ * Queue a run. `resume`: an import starts where the source's last import
+ * stopped (failed or cancelled), at its checkpoint, instead of at the
+ * start of the listing; nothing to resume is refused.
+ */
+export async function enqueueRun(s: SourceRow, direction: Direction, createdBy: string | null, opts: { resume?: boolean } = {}): Promise<RunRow> {
+  let checkpoint: Checkpoint | null = null;
+  if (opts.resume) {
+    const last = await lastRun(s.id);
+    const v = last ? serializeRun(last) : null;
+    if (direction !== 'import' || !last || !v?.resumable) throw new SourceError(409, 'nothing_to_resume', 'the last run of this source is not a stopped import; start a new import');
+    checkpoint = last.checkpoint as Checkpoint;
+  }
   let run: RunRow;
   try {
-    [run] = await db.insert(volumeSourceRuns).values({ id: `vsr_${ulid()}`, sourceId: s.id, orgId: s.orgId, volumeId: s.volumeId, direction, createdBy }).returning();
+    [run] = await db.insert(volumeSourceRuns).values({
+      id: `vsr_${ulid()}`, sourceId: s.id, orgId: s.orgId, volumeId: s.volumeId, direction, createdBy,
+      ...(checkpoint ? { checkpoint, scanned: checkpoint.scanned, scannedBytes: checkpoint.scannedBytes } : {}),
+    }).returning();
   } catch (e) {
     if (isUnique(e)) throw new SourceError(409, 'source_busy', 'a sync of this volume is already running; wait for it to finish');
     throw e;
@@ -169,36 +218,68 @@ export async function enqueueRun(s: SourceRow, direction: Direction, createdBy: 
   return run!;
 }
 
+/**
+ * Stop the source's queued or running run. The run's own writes are fenced
+ * on its state (runLive), so it starts no write after this and records
+ * nothing more; a write already in flight finishes unrecorded. An import
+ * cancelled this way can be resumed from its checkpoint.
+ */
+export async function cancelRun(sourceId: string): Promise<RunRow | null> {
+  const [r] = await db.update(volumeSourceRuns).set({ state: 'canceled', finishedAt: new Date(), leaseOwner: null, error: { code: 'canceled', message: 'the run was cancelled' } })
+    .where(and(eq(volumeSourceRuns.sourceId, sourceId), inArray(volumeSourceRuns.state, ['queued', 'running']))).returning();
+  return r ?? null;
+}
+
 let running = 0;
 /** Start a queued run in this process when there is room; the loop picks it up otherwise. */
 export function kickRun(runId: string | null): void {
   if (running >= RUNS_PER_PROCESS) return;
   running++;
   void (async () => {
+    let again = false;
     try {
       const run = await claim(runId);
-      if (run) await drive(run);
+      if (run) again = (await drive(run)) === 'yield';
     } catch (e: any) {
       console.warn(`[vol-source] run ${runId ?? '(any)'} failed to start: ${e?.code ?? e?.name ?? 'error'}`);
     } finally {
       running--;
     }
+    // A run that yielded went back to the queue: take the next one (it may be another org's).
+    if (again) kickRun(null);
   })();
 }
 
-/** Claim one run: `runId`, or any queued one or one whose lease lapsed. */
+/**
+ * Claim one run: `runId`, or the queued run (or the run whose lease lapsed)
+ * that has waited longest, among orgs with fewer than RUNS_PER_ORG running.
+ * The org's count is read under its advisory lock, so two control planes
+ * claiming for one org at once cannot both pass it.
+ */
 async function claim(runId: string | null): Promise<RunRow | null> {
-  const pick = runId ? sql`id = ${runId} AND` : sql``;
-  const rows = await db.execute(sql`
-    UPDATE volume_source_runs SET state = 'running', lease_owner = ${OWNER},
-           lease_expires_at = now() + ${`${LEASE_MS} milliseconds`}::interval,
-           attempts = attempts + 1, started_at = COALESCE(started_at, now())
-     WHERE id = (SELECT id FROM volume_source_runs
-                  WHERE ${pick} (state = 'queued' OR (state = 'running' AND lease_expires_at < now()))
-                  ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-    RETURNING id`) as any[];
-  if (!rows.length) return null;
-  const [r] = await db.select().from(volumeSourceRuns).where(eq(volumeSourceRuns.id, rows[0].id)).limit(1);
+  const pick = runId ? sql`r.id = ${runId} AND` : sql``;
+  const id = await db.transaction(async (tx: any) => {
+    const cand = await tx.execute(sql`
+      SELECT r.id, r.org_id FROM volume_source_runs r
+       WHERE ${pick} (r.state = 'queued' OR (r.state = 'running' AND r.lease_expires_at < now()))
+         AND (SELECT count(*) FROM volume_source_runs o
+               WHERE o.org_id = r.org_id AND o.state = 'running' AND o.lease_expires_at >= now()) < ${RUNS_PER_ORG}
+       ORDER BY COALESCE(r.lease_expires_at, r.created_at), r.created_at
+       LIMIT 1 FOR UPDATE OF r SKIP LOCKED`) as any[];
+    if (!cand.length) return null;
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol-source-org:${cand[0].org_id}`}))`);
+    const [n] = await tx.execute(sql`SELECT count(*)::int AS n FROM volume_source_runs
+       WHERE org_id = ${cand[0].org_id} AND state = 'running' AND lease_expires_at >= now() AND id <> ${cand[0].id}`) as any[];
+    if (Number(n.n) >= RUNS_PER_ORG) return null;
+    await tx.execute(sql`
+      UPDATE volume_source_runs SET state = 'running', lease_owner = ${OWNER},
+             lease_expires_at = now() + ${`${LEASE_MS} milliseconds`}::interval,
+             attempts = attempts + 1, started_at = COALESCE(started_at, now())
+       WHERE id = ${cand[0].id}`);
+    return cand[0].id as string;
+  });
+  if (!id) return null;
+  const [r] = await db.select().from(volumeSourceRuns).where(eq(volumeSourceRuns.id, id)).limit(1);
   return r ?? null;
 }
 
@@ -228,40 +309,73 @@ async function fenced(runId: string, fn: (tx: any) => Promise<void>): Promise<vo
   });
 }
 
-/** Add a run's progress and renew its lease; refused when the lease or the source is gone. */
+/**
+ * Add a run's progress and renew its lease; refused when the lease or the
+ * source is gone. With a checkpoint, the run's place in the listing moves
+ * and its attempts start again at this one (it is making progress).
+ */
 async function report(runId: string, p: Progress): Promise<void> {
   const problems = JSON.stringify(p.problems ?? []);
+  const cp = p.checkpoint
+    ? sql`, checkpoint = ${JSON.stringify(p.checkpoint)}::jsonb, scanned = ${p.checkpoint.scanned}, scanned_bytes = ${p.checkpoint.scannedBytes}, attempts = 1`
+    : sql``;
+  const sum = p.summary && Object.keys(p.summary).length
+    ? sql`, summary = r.summary || (SELECT COALESCE(jsonb_object_agg(k, COALESCE((r.summary->>k)::numeric, 0) + v::numeric), '{}'::jsonb) FROM jsonb_each_text(${JSON.stringify(p.summary)}::jsonb) AS x(k, v))`
+    : sql``;
   const rows = await db.execute(sql`
     UPDATE volume_source_runs r SET
            copied = r.copied + ${p.copied ?? 0}, copied_bytes = r.copied_bytes + ${p.copiedBytes ?? 0},
            unchanged = r.unchanged + ${p.unchanged ?? 0}, skipped = r.skipped + ${p.skipped ?? 0},
            conflicts = r.conflicts + ${p.conflicts ?? 0}, failed = r.failed + ${p.failed ?? 0},
            problems = (SELECT COALESCE(jsonb_agg(x), '[]'::jsonb) FROM (SELECT x FROM jsonb_array_elements(r.problems || ${problems}::jsonb) x LIMIT 100) s),
-           lease_expires_at = now() + ${`${LEASE_MS} milliseconds`}::interval
+           lease_expires_at = now() + ${`${LEASE_MS} milliseconds`}::interval${cp}${sum}
      WHERE ${runLive(runId)}
     RETURNING r.id`) as any[];
   if (!rows.length) throw new LeaseLost('the run is no longer ours');
 }
 
-/** The run's records. Every write is fenced on the run (fenced): a stopped run never writes them again. */
+/** Keys per record query: one page's worth. */
+const RECORD_CHUNK = 1000;
+
+/**
+ * The run's records, read a page of keys at a time (the primary key
+ * (source_id, key) serves each read). Every write is fenced on the run
+ * (fenced): a stopped run never writes them again.
+ */
 function dbRecords(sourceId: string, runId: string): RecordStore {
   return {
-    async load() {
+    async state() {
       const [s] = await db.select({ w: volumeSources.watermarkCommitId, p: volumeSources.pendingBatch }).from(volumeSources).where(eq(volumeSources.id, sourceId)).limit(1);
-      const rows = await db.select().from(volumeSourceObjects).where(eq(volumeSourceObjects.sourceId, sourceId));
-      const records = new Map<string, StoredRecord>(rows.map((r: any) => [r.key, {
-        key: r.key, etag: r.etag, size: r.size === null ? null : Number(r.size), lastModified: r.lastModified ? r.lastModified.getTime() : null,
-        fileSize: r.fileSize === null ? null : Number(r.fileSize), fileMtime: r.fileMtime === null ? null : Number(r.fileMtime), syncedCommitId: r.syncedCommitId,
-      }]));
-      return { records, watermark: s?.w ?? null, pending: (s?.p ?? null) as PendingBatch | null };
+      return { watermark: s?.w ?? null, pending: (s?.p ?? null) as PendingBatch | null };
     },
-    async fold(keys, watermark) {
+    async get(keys) {
+      const out = new Map<string, StoredRecord>();
+      for (let i = 0; i < keys.length; i += RECORD_CHUNK) {
+        const rows = await db.select().from(volumeSourceObjects)
+          .where(and(eq(volumeSourceObjects.sourceId, sourceId), inArray(volumeSourceObjects.key, keys.slice(i, i + RECORD_CHUNK))));
+        for (const r of rows as any[]) {
+          out.set(r.key, {
+            key: r.key, etag: r.etag, size: r.size === null ? null : Number(r.size), lastModified: r.lastModified ? r.lastModified.getTime() : null,
+            fileSize: r.fileSize === null ? null : Number(r.fileSize), fileMtime: r.fileMtime === null ? null : Number(r.fileMtime),
+            fileFp: r.fileFp ?? null, syncedCommitId: r.syncedCommitId, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null,
+          });
+        }
+      }
+      return out;
+    },
+    async hasUnfingerprinted() {
+      const rows = await db.select({ k: volumeSourceObjects.key }).from(volumeSourceObjects)
+        .where(and(eq(volumeSourceObjects.sourceId, sourceId), isNull(volumeSourceObjects.fileFp))).limit(1);
+      return rows.length > 0;
+    },
+    async fold(keys, watermark, opts = {}) {
+      const which = (extra?: any) => and(eq(volumeSourceObjects.sourceId, sourceId), ...(opts.unfingerprintedOnly ? [isNull(volumeSourceObjects.fileFp)] : []), ...(extra ? [extra] : []));
       await fenced(runId, async (tx: any) => {
-        if (keys === null) await tx.update(volumeSourceObjects).set({ fileSize: null, fileMtime: null }).where(eq(volumeSourceObjects.sourceId, sourceId));
+        if (keys === null) await tx.update(volumeSourceObjects).set({ fileSize: null, fileMtime: null }).where(which());
         else if (keys.length) {
-          for (let i = 0; i < keys.length; i += 1000) {
+          for (let i = 0; i < keys.length; i += RECORD_CHUNK) {
             await tx.update(volumeSourceObjects).set({ fileSize: null, fileMtime: null })
-              .where(and(eq(volumeSourceObjects.sourceId, sourceId), inArray(volumeSourceObjects.key, keys.slice(i, i + 1000))));
+              .where(which(inArray(volumeSourceObjects.key, keys.slice(i, i + RECORD_CHUNK))));
           }
         }
         await tx.update(volumeSources).set({ watermarkCommitId: watermark }).where(eq(volumeSources.id, sourceId));
@@ -272,13 +386,17 @@ function dbRecords(sourceId: string, runId: string): RecordStore {
         for (let i = 0; i < rows.length; i += 500) {
           const chunk = rows.slice(i, i + 500).map((r) => ({
             sourceId, key: r.key, etag: r.etag, size: r.size, lastModified: r.lastModified === null ? null : new Date(r.lastModified),
-            fileSize: r.fileSize, fileMtime: r.fileMtime, syncedCommitId: r.syncedCommitId ?? null, updatedAt: new Date(),
+            fileSize: r.fileSize, fileMtime: r.fileMtime, fileFp: r.fileFp ?? null, syncedCommitId: r.syncedCommitId ?? null,
+            contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null, updatedAt: new Date(),
           }));
           await tx.insert(volumeSourceObjects).values(chunk).onConflictDoUpdate({
             target: [volumeSourceObjects.sourceId, volumeSourceObjects.key],
             set: {
               etag: sql`excluded.etag`, size: sql`excluded.size`, lastModified: sql`excluded.last_modified`, fileSize: sql`excluded.file_size`,
-              fileMtime: sql`excluded.file_mtime`, syncedCommitId: sql`excluded.synced_commit_id`, updatedAt: sql`excluded.updated_at`,
+              fileMtime: sql`excluded.file_mtime`, fileFp: sql`excluded.file_fp`, syncedCommitId: sql`excluded.synced_commit_id`, updatedAt: sql`excluded.updated_at`,
+              // An adopt or an export does not read the object's headers: keep what the import read.
+              contentType: sql`COALESCE(excluded.content_type, ${volumeSourceObjects.contentType})`,
+              contentDisposition: sql`COALESCE(excluded.content_disposition, ${volumeSourceObjects.contentDisposition})`,
             },
           });
         }
@@ -297,16 +415,41 @@ let sidesOverride: RunSides | null = null;
 export function __setRunSidesForTests(f: RunSides | null): void { sidesOverride = f; }
 
 /** The volume's side of a run: commits and the file API (block), or the shared volume's file API (sharedfs). */
-async function volumeSideOf(s: SourceRow): Promise<VolumeSide> {
+async function volumeSideOf(s: SourceRow, concurrency: number): Promise<VolumeSide> {
   const [v] = await db.select({ fsType: volumes.fsType }).from(volumes).where(eq(volumes.id, s.volumeId)).limit(1);
   if (!isSharedfs(v)) return gatewayVolumeSide(s.volumeId, s.orgId, { kind: 'system', id: null });
   return sharedfsVolumeSide(s.volumeId, async () => {
     const [cur] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, s.volumeId)).limit(1);
     if (!cur || cur.deletedAt || cur.orgId !== s.orgId) throw new SourceError(404, 'volume_not_found', 'the volume was deleted');
-  });
+  }, undefined, { concurrency });
 }
 
-async function drive(run: RunRow): Promise<void> {
+/** Test seam: the org's credit answer while a run goes. Production: the billing gate. */
+let creditCheck: (orgId: string) => Promise<string | null> = (orgId) => creditGateBlockReason(orgId);
+export function __setRunCreditCheckForTests(f: ((orgId: string) => Promise<string | null>) | null): void {
+  creditCheck = f ?? ((orgId) => creditGateBlockReason(orgId));
+}
+
+/** A run's live check: its lease and source (assertLive), and for an import the org's credit, every CREDIT_CHECK_MS. */
+function liveCheck(run: RunRow): () => Promise<void> {
+  let next = Date.now() + CREDIT_CHECK_MS;
+  return async () => {
+    await assertLive(run.id);
+    if (run.direction !== 'import' || Date.now() < next) return;
+    next = Date.now() + CREDIT_CHECK_MS;
+    const reason = await creditCheck(run.orgId);
+    if (reason === 'insufficient_credits') throw new SourceError(402, 'insufficient_credits', 'the organization ran out of credits; add credits and resume the import');
+    if (reason) throw new SourceError(403, reason, 'the organization can no longer add stored bytes');
+  };
+}
+
+/** Put a run that yielded back in the queue, behind the runs already waiting. */
+async function requeue(runId: string): Promise<void> {
+  await db.update(volumeSourceRuns).set({ state: 'queued', leaseOwner: null, leaseExpiresAt: sql`now()` })
+    .where(and(eq(volumeSourceRuns.id, runId), eq(volumeSourceRuns.leaseOwner, OWNER), eq(volumeSourceRuns.state, 'running')));
+}
+
+async function drive(run: RunRow): Promise<RunEnd | void> {
   const fail = async (code: string, message: string) => {
     await db.update(volumeSourceRuns).set({ state: 'failed', finishedAt: new Date(), error: { code, message }, leaseOwner: null })
       .where(and(eq(volumeSourceRuns.id, run.id), eq(volumeSourceRuns.leaseOwner, OWNER), eq(volumeSourceRuns.state, 'running')));
@@ -314,17 +457,25 @@ async function drive(run: RunRow): Promise<void> {
   if (run.attempts > MAX_ATTEMPTS) return fail('interrupted', 'the run was interrupted too many times; start it again');
   const [s] = await db.select().from(volumeSources).where(eq(volumeSources.id, run.sourceId)).limit(1);
   if (!s || s.disconnectedAt) return fail('disconnected', 'the bucket was disconnected');
+  const concurrency = await runConcurrency();
   const sides = sidesOverride ? sidesOverride(s) : {
-    volume: await volumeSideOf(s),
+    volume: await volumeSideOf(s, concurrency),
     bucket: clientFor(s, openSourceKeys(s)),
   };
   const renew = setInterval(() => { void report(run.id, {}).catch(() => {}); }, RENEW_MS);
   try {
-    const deps = { ...sides, records: dbRecords(s.id, run.id), prefix: s.prefix, progress: (p: Progress) => report(run.id, p), live: () => assertLive(run.id) };
-    if (run.direction === 'export') await runExport(deps); else await runImport(deps);
+    const deps = {
+      ...sides, records: dbRecords(s.id, run.id), prefix: s.prefix, progress: (p: Progress) => report(run.id, p), live: liveCheck(run),
+      concurrency, checkpoint: (run.checkpoint ?? null) as Checkpoint | null, sliceMs,
+    };
+    let end: RunEnd = 'done';
+    if (run.direction === 'export') await runExport(deps);
+    else if (run.direction === 'verify') end = await runVerify(deps);
+    else end = await runImport(deps);
+    if (end === 'yield') { await requeue(run.id); return 'yield'; }
     const done = await db.update(volumeSourceRuns).set({ state: 'done', finishedAt: new Date(), leaseOwner: null })
       .where(and(eq(volumeSourceRuns.id, run.id), eq(volumeSourceRuns.leaseOwner, OWNER), eq(volumeSourceRuns.state, 'running'))).returning({ id: volumeSourceRuns.id });
-    if (done.length) {
+    if (done.length && run.direction !== 'verify') {
       await db.update(volumeSources).set(run.direction === 'export' ? { lastExportAt: new Date() } : { lastImportAt: new Date() }).where(eq(volumeSources.id, s.id));
     }
   } catch (e: any) {

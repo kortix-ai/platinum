@@ -5,8 +5,12 @@
 // against the blocked address ranges on every request, the vetted address
 // dialed, and no redirect ever followed.
 //
+// The endpoint may carry a path (providers.ts): a request goes to
+// <endpoint>/<bucket>/<key>, and SigV4 signs that whole path, as an S3 API
+// served under a path verifies it.
+//
 // Errors carry a public code (source_access_denied, source_bucket_not_found,
-// source_unreachable, ...) and a message built here, never from the response
+// source_object_gone, source_unreachable, ...) and a message built here, never from the response
 // body: an S3 error document can echo the access key id back.
 
 import { AwsV4Signer } from 'aws4fetch';
@@ -76,6 +80,10 @@ export function bucketError(status: number, code: string | null): SourceError {
       return new SourceError(403, 'source_access_denied', 'the bucket refused these keys: check the access key, the secret and the bucket policy');
     case 'NoSuchBucket':
       return new SourceError(404, 'source_bucket_not_found', 'no bucket of that name at this endpoint');
+    case 'NoSuchKey':
+      return new SourceError(404, 'source_object_gone', 'the object is gone from the bucket (deleted or expired since it was listed)');
+    case 'InvalidArgument':
+      return new SourceError(400, 'source_bad_argument', 'the bucket refused an argument of the request');
     case 'AuthorizationHeaderMalformed': case 'PermanentRedirect': case 'IllegalLocationConstraintException':
       return new SourceError(400, 'source_unreachable', 'the bucket is in another region: set the region it was created in');
   }
@@ -99,10 +107,14 @@ async function readCapped(res: Response, max: number): Promise<string> {
   return Buffer.concat(parts).toString('utf8');
 }
 
-async function errorOf(res: Response): Promise<SourceError> {
+async function errorCode(res: Response): Promise<string | null> {
   let code: string | null = null;
   try { code = tag(await readCapped(res, 64 * 1024), 'Code'); } catch { /* the status is enough */ }
-  return bucketError(res.status, code ? code.trim() : null);
+  return code ? code.trim() : null;
+}
+
+async function errorOf(res: Response): Promise<SourceError> {
+  return bucketError(res.status, await errorCode(res));
 }
 
 /** A transport failure, in public words; the address and keys are never in it. */
@@ -132,6 +144,7 @@ export class BucketClient {
     const signed = await new AwsV4Signer({
       method, url: url.toString(), headers, service: 's3', region: this.spec.region,
       accessKeyId: this.keys.accessKeyId, secretAccessKey: this.keys.secretAccessKey,
+      ...(this.keys.sessionToken ? { sessionToken: this.keys.sessionToken } : {}),
     }).sign();
     try {
       return await this.transport(signed.url.toString(), { method, headers: signed.headers, body, timeoutMs });
@@ -140,14 +153,18 @@ export class BucketClient {
     }
   }
 
-  /** One page of keys under `prefix`. */
-  async list(prefix: string, token: string | null, maxKeys = 1000): Promise<{ objects: ListedObject[]; next: string | null }> {
+  /**
+   * One page of keys under `prefix`, in key order: after `token` (a
+   * continuation token), else after `startAfter` (a key), else from the start.
+   */
+  async list(prefix: string, token: string | null, maxKeys = 1000, startAfter?: string | null): Promise<{ objects: ListedObject[]; next: string | null }> {
     const u = this.objectUrl();
     u.searchParams.set('list-type', '2');
     u.searchParams.set('encoding-type', 'url');
     u.searchParams.set('max-keys', String(maxKeys));
     if (prefix) u.searchParams.set('prefix', prefix);
     if (token) u.searchParams.set('continuation-token', token);
+    else if (startAfter) u.searchParams.set('start-after', startAfter);
     const res = await this.send('GET', u, {});
     if (!res.ok) throw await errorOf(res);
     return parseListPage(await readCapped(res, MAX_LIST_BODY_BYTES));
@@ -167,6 +184,9 @@ export class BucketClient {
   /**
    * The object's bytes, streamed. `ifMatch` pins the version: an object
    * replaced since it was listed answers 412 (SourceError 'source_changed').
+   * An object deleted since (a lifecycle rule expired it) is
+   * 'source_object_gone', not a missing bucket: the run reports that key and
+   * goes on.
    */
   async get(key: string, opts: { ifMatch?: string; range?: [number, number] } = {}): Promise<Response> {
     const h: Record<string, string> = {};
@@ -174,7 +194,11 @@ export class BucketClient {
     if (opts.range) h.range = `bytes=${opts.range[0]}-${opts.range[1]}`;
     const res = await this.send('GET', this.objectUrl(key), h, undefined, TRANSFER_TIMEOUT_MS);
     if (res.status === 412) { await res.body?.cancel().catch(() => {}); throw new SourceError(409, 'source_changed', 'the object changed while it was copied'); }
-    if (!res.ok) throw await errorOf(res);
+    if (!res.ok) {
+      const code = await errorCode(res);
+      // A 404 on a key is the key's, unless the answer says it is the bucket.
+      throw bucketError(res.status, res.status === 404 && code !== 'NoSuchBucket' ? 'NoSuchKey' : code);
+    }
     return res;
   }
 

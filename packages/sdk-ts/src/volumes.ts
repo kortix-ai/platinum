@@ -111,24 +111,33 @@ export interface VolumeSourceInput {
   prefix?: string;
   /** Default `us-east-1` for `aws`, `auto` otherwise. */
   region?: string;
-  /** `r2` and `custom` only: an https origin. */
+  /** `r2`: the https account origin. `custom`: an https origin, optionally with the path its S3 API is served under. */
   endpoint?: string;
   accessKeyId: string;
   secretAccessKey: string;
+  /** Temporary credentials' session token. */
+  sessionToken?: string;
 }
 
 /** One sync run: what it copied, left alone and refused. */
 export interface VolumeSourceRun {
   id: string;
-  direction: 'import' | 'export';
-  state: 'queued' | 'running' | 'done' | 'failed';
+  direction: 'import' | 'export' | 'verify';
+  state: 'queued' | 'running' | 'done' | 'failed' | 'canceled';
   created_at: string; started_at: string | null; finished_at: string | null;
   copied: number; copied_bytes: number; unchanged: number;
   /** Keys that cannot be files, and paths on one side only (deletes are never copied). */
   skipped: number;
   /** Changed in both the bucket and the volume since the last sync: neither side was written. */
   conflicts: number;
+  /** Copies that failed; for a verify run, objects missing from the volume or different in size or content. */
   failed: number;
+  /** Objects (and their listed bytes) of the bucket listing an import or verify has gone through. */
+  scanned?: number; scanned_bytes?: number;
+  /** A failed or cancelled import that `syncSource('import', { resume: true })` continues. */
+  resumable?: boolean;
+  /** A verify run's counts (objects, bytes, missing, size_mismatch, content_mismatch, md5_checked, sha256_checked, ...). */
+  summary?: Record<string, number>;
   problems: Array<{ path: string; reason: string }>;
   error: { code: string; message: string } | null;
 }
@@ -138,7 +147,7 @@ export interface VolumeSource {
   id: string;
   provider: VolumeSourceProvider;
   endpoint: string; region: string; bucket: string; prefix: string;
-  state: 'importing' | 'exporting' | 'ready' | 'error';
+  state: 'importing' | 'exporting' | 'verifying' | 'ready' | 'error';
   error: { code: string; message: string } | null;
   last_import_at: string | null; last_export_at: string | null; created_at: string;
   last_run: VolumeSourceRun | null;
@@ -152,6 +161,7 @@ export function sourceBody(s: VolumeSourceInput): Record<string, string> {
     ...(s.region !== undefined ? { region: s.region } : {}),
     ...(s.endpoint !== undefined ? { endpoint: s.endpoint } : {}),
     access_key_id: s.accessKeyId, secret_access_key: s.secretAccessKey,
+    ...(s.sessionToken !== undefined ? { session_token: s.sessionToken } : {}),
   };
 }
 
@@ -1250,10 +1260,17 @@ export class Volume {
   /**
    * Start a sync run: `import` copies objects changed in the bucket into the volume, `export` copies
    * files changed in the volume into the bucket. Changed on both sides is a conflict and neither side
-   * is written; deletes are never copied. One run at a time (409 `source_busy`).
+   * is written; deletes are never copied. `verify` compares the two (count, size, MD5 or SHA-256)
+   * and writes neither. `resume` continues the last failed or cancelled import from where it
+   * stopped. One run at a time (409 `source_busy`).
    */
-  async syncSource(direction: 'import' | 'export' = 'import'): Promise<VolumeSourceRun> {
-    return this.client.request<VolumeSourceRun>('POST', `${this.base}/source/sync`, { direction });
+  async syncSource(direction: 'import' | 'export' | 'verify' = 'import', opts?: { resume?: boolean }): Promise<VolumeSourceRun> {
+    return this.client.request<VolumeSourceRun>('POST', `${this.base}/source/sync`, { direction, ...(opts?.resume ? { resume: true } : {}) });
+  }
+
+  /** Stop the running sync (409 `no_active_run` when none is). A cancelled import can be resumed. */
+  async cancelSourceSync(): Promise<VolumeSourceRun> {
+    return this.client.request<VolumeSourceRun>('POST', `${this.base}/source/cancel`, {});
   }
 
   /** Recent sync runs, newest first. */

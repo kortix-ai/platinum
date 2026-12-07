@@ -1800,6 +1800,13 @@ export const volumeSourceObjects = pgTable('volume_source_objects', {
   // The file as it stood after the sync (null = treat as changed in the volume).
   fileSize: bigint('file_size', { mode: 'number' }),
   fileMtime: bigint('file_mtime', { mode: 'number' }),
+  // The file's fingerprint after the sync, where the volume keeps one (a
+  // shared volume: "<ino>.<ver>"); with it, "changed in the volume" is exact.
+  fileFp: text('file_fp'),
+  // The object's Content-Type and Content-Disposition as the import read
+  // them, for the volume's S3 object store to carry (vol/source/mover.ts ObjectMetaSink).
+  contentType: text('content_type'),
+  contentDisposition: text('content_disposition'),
   syncedCommitId: text('synced_commit_id'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
@@ -1813,8 +1820,8 @@ export const volumeSourceRuns = pgTable('volume_source_runs', {
   sourceId: text('source_id').notNull().references(() => volumeSources.id, { onDelete: 'cascade' }),
   orgId: text('org_id').notNull(),
   volumeId: text('volume_id').notNull(),
-  direction: text('direction').notNull(), // import|export
-  state: text('state').notNull().default('queued'), // queued|running|done|failed
+  direction: text('direction').notNull(), // import|export|verify
+  state: text('state').notNull().default('queued'), // queued|running|done|failed|canceled
   leaseOwner: text('lease_owner'),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
   attempts: integer('attempts').notNull().default(0),
@@ -1826,6 +1833,13 @@ export const volumeSourceRuns = pgTable('volume_source_runs', {
   failed: integer('failed').notNull().default(0),
   // The first problem paths ({path, reason}), bounded by the runner.
   problems: jsonb('problems').notNull().default([]),
+  // Where a paged run (import, verify) is in the bucket's listing:
+  // {token, lastKey, scanned, scannedBytes}. A resumed run starts here.
+  checkpoint: jsonb('checkpoint'),
+  scanned: bigint('scanned', { mode: 'number' }).notNull().default(0),
+  scannedBytes: bigint('scanned_bytes', { mode: 'number' }).notNull().default(0),
+  // Counters beyond the copy tally (a verify run's findings).
+  summary: jsonb('summary').notNull().default({}),
   error: jsonb('error'),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),

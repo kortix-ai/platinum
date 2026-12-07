@@ -4832,7 +4832,8 @@
             "type": "string",
             "enum": [
               "import",
-              "export"
+              "export",
+              "verify"
             ]
           },
           "state": {
@@ -4841,7 +4842,8 @@
               "queued",
               "running",
               "done",
-              "failed"
+              "failed",
+              "canceled"
             ]
           },
           "created_at": {
@@ -4877,7 +4879,27 @@
             "description": "Changed in both the bucket and the volume since the last sync; neither side was written."
           },
           "failed": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Copies that failed; for a verify run, objects missing from the volume or different in size or content."
+          },
+          "scanned": {
+            "type": "integer",
+            "description": "Objects of the bucket listing an import or verify has gone through."
+          },
+          "scanned_bytes": {
+            "type": "integer",
+            "description": "The listed sizes of those objects."
+          },
+          "resumable": {
+            "type": "boolean",
+            "description": "A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped."
+          },
+          "summary": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "A verify run's counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed."
           },
           "problems": {
             "type": "array",
@@ -4958,6 +4980,7 @@
             "enum": [
               "importing",
               "exporting",
+              "verifying",
               "ready",
               "error"
             ]
@@ -5039,7 +5062,7 @@
           },
           "endpoint": {
             "type": "string",
-            "description": "https origin; r2 and custom only."
+            "description": "r2: the https account origin. custom: an https origin, optionally with the path the S3 API is served under (https://host/storage/v1/s3)."
           },
           "access_key_id": {
             "type": "string",
@@ -5048,6 +5071,11 @@
           "secret_access_key": {
             "type": "string",
             "writeOnly": true
+          },
+          "session_token": {
+            "type": "string",
+            "writeOnly": true,
+            "description": "Temporary credentials' session token; sealed with the keys."
           }
         },
         "required": [
@@ -19657,6 +19685,61 @@
         }
       }
     },
+    "/v1/volumes/{v}/source/cancel": {
+      "post": {
+        "operationId": "postV1VolumesVSourceCancel",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeSourceRun"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/source/sync": {
       "post": {
         "operationId": "postV1VolumesVSourceSync",
@@ -19680,9 +19763,15 @@
                     "type": "string",
                     "enum": [
                       "import",
-                      "export"
+                      "export",
+                      "verify"
                     ],
-                    "default": "import"
+                    "default": "import",
+                    "description": "verify compares the bucket with the volume (count, size, MD5 or SHA-256) and writes neither."
+                  },
+                  "resume": {
+                    "type": "boolean",
+                    "description": "import only: continue the last failed or cancelled import from where it stopped."
                   }
                 }
               }

@@ -1448,6 +1448,7 @@ class MountSummary(BaseModel):
 class Direction(Enum):
     import_ = 'import'
     export = 'export'
+    verify = 'verify'
 
 
 class State1(Enum):
@@ -1455,6 +1456,7 @@ class State1(Enum):
     running = 'running'
     done = 'done'
     failed = 'failed'
+    canceled = 'canceled'
 
 
 class Problem(BaseModel):
@@ -1482,7 +1484,11 @@ class VolumeSourceRun(BaseModel):
     unchanged: int | None = None
     skipped: int | None = Field(None, description='Keys that cannot be files, and paths only on one side (deletes are never copied).')
     conflicts: int = Field(..., description='Changed in both the bucket and the volume since the last sync; neither side was written.')
-    failed: int | None = None
+    failed: int | None = Field(None, description='Copies that failed; for a verify run, objects missing from the volume or different in size or content.')
+    scanned: int | None = Field(None, description='Objects of the bucket listing an import or verify has gone through.')
+    scanned_bytes: int | None = Field(None, description='The listed sizes of those objects.')
+    resumable: bool | None = Field(None, description='A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped.')
+    summary: dict[str, float] | None = Field(None, description="A verify run's counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed.")
     problems: list[Problem] | None = Field(None, max_length=100)
     error: Error1 | None = None
 
@@ -1498,6 +1504,7 @@ class Provider(Enum):
 class State2(Enum):
     importing = 'importing'
     exporting = 'exporting'
+    verifying = 'verifying'
     ready = 'ready'
     error = 'error'
 
@@ -1528,9 +1535,10 @@ class VolumeSourceInput(BaseModel):
     bucket: str
     prefix: str | None = None
     region: str | None = Field(None, description='Default us-east-1 for aws, auto otherwise.')
-    endpoint: str | None = Field(None, description='https origin; r2 and custom only.')
+    endpoint: str | None = Field(None, description='r2: the https account origin. custom: an https origin, optionally with the path the S3 API is served under (https://host/storage/v1/s3).')
     access_key_id: str
     secret_access_key: str
+    session_token: str | None = Field(None, description="Temporary credentials' session token; sealed with the keys.")
 
 
 class Legacy(Enum):

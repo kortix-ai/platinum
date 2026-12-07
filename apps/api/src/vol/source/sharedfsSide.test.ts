@@ -20,6 +20,14 @@ class MemSfs implements SfsFiles {
   puts = 0;
   /** Runs right before the next put is checked (another writer). */
   interfere: (() => void) | null = null;
+  /** Runs right after the next put lands (another writer, before the run reads the head). */
+  afterPut: (() => void) | null = null;
+  /** Many files in one new state (a volume that already holds them). */
+  seed(paths: string[], body = 'v') {
+    const m = new Map(this.cur());
+    for (const p of paths) m.set(p, { bytes: enc(body), mtime: 1, ino: this.nextIno++, ver: 1 });
+    this.commit(m);
+  }
 
   private cur(): Map<string, F> { return this.states.length ? this.states[this.states.length - 1]! : new Map(); }
   private at(at?: string): Map<string, F> {
@@ -28,7 +36,13 @@ class MemSfs implements SfsFiles {
     if (!s) throw new VolConflict(409, 'read_point_gone', 'no such stamp');
     return s;
   }
-  private commit(m: Map<string, F>) { this.states.push(m); }
+  /** Keep only the last N states (older stamps read as collected history), to bound a large test's memory. */
+  keep = Infinity;
+  private commit(m: Map<string, F>) {
+    this.states.push(m);
+    const drop = this.states.length - 1 - this.keep;
+    if (drop >= 0) (this.states as any)[drop] = undefined;
+  }
   /** A sandbox edits a file (a new version, or a new file). */
   edit(path: string, body: string, mtime = Date.now()) {
     const m = new Map(this.cur());
@@ -51,12 +65,29 @@ class MemSfs implements SfsFiles {
     return out;
   }
   async head() { return this.states.length ? stampOf(this.states.length) : null; }
-  async list(_vol: string, q: { at?: string; max?: number }) {
-    const es = this.entries(this.at(q.at));
-    if (q.max !== undefined && es.length > q.max) throw new VolConflict(413, 'too_many_entries', 'too many');
-    return { stamp: q.at ?? await this.head(), entries: es, next_cursor: null };
+  lists: Array<{ path: string; recursive: boolean; n: number }> = [];
+  stats = 0;
+  async list(_vol: string, q: { path: string; at?: string; recursive?: boolean; max?: number; limit?: number; cursor?: string }) {
+    const all = this.entries(this.at(q.at));
+    if (q.recursive) {
+      if (q.max !== undefined && all.length > q.max) throw new VolConflict(413, 'too_many_entries', 'too many');
+      this.lists.push({ path: q.path, recursive: true, n: all.length });
+      return { stamp: q.at ?? await this.head(), entries: all, next_cursor: null };
+    }
+    // one folder, its names in byte order, after the cursor (exclusive), `limit` at a time: as metad answers
+    const dir = q.path === '/' ? '' : q.path;
+    if (dir && !all.some((e) => e.path === dir && e.type === 'dir')) {
+      throw all.some((e) => e.path === dir) ? new VolConflict(409, 'not_a_directory', 'not a folder') : new VolConflict(404, 'path_not_found', 'not found');
+    }
+    const kids = all.filter((e) => e.path.startsWith(`${dir}/`) && !e.path.slice(dir.length + 1).includes('/'))
+      .sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)))
+      .filter((e) => q.cursor === undefined || Buffer.compare(Buffer.from(e.path.slice(dir.length + 1)), Buffer.from(q.cursor)) > 0);
+    const page = kids.slice(0, q.limit ?? 1000);
+    this.lists.push({ path: q.path, recursive: false, n: page.length });
+    return { stamp: q.at ?? await this.head(), entries: page, next_cursor: kids.length > page.length ? page.at(-1)!.path.slice(dir.length + 1) : null };
   }
   async stat(_vol: string, path: string, at?: string) {
+    this.stats++;
     const e = this.entries(this.at(at)).find((x) => x.path === path);
     if (!e) throw new VolConflict(404, 'path_not_found', 'not found');
     return { stamp: at ?? null, entry: e };
@@ -80,6 +111,7 @@ class MemSfs implements SfsFiles {
     m.set(p, f);
     this.commit(m);
     this.puts++;
+    if (this.afterPut) { const g = this.afterPut; this.afterPut = null; g(); }
     return { entry: this.entries(m).find((x) => x.path === path)!, stamp: await this.head() };
   }
   async mkdir(): Promise<never> { throw new Error('unused'); }
@@ -93,7 +125,7 @@ function rig(prefix = 'data/') {
   const sfs = new MemSfs();
   const volume = sharedfsVolumeSide('vol_test', async () => {}, sfs);
   const records = new MemRecords();
-  const total: Required<Progress> = { copied: 0, copiedBytes: 0, unchanged: 0, skipped: 0, conflicts: 0, failed: 0, problems: [] };
+  const total: Required<Omit<Progress, 'checkpoint' | 'summary'>> = { copied: 0, copiedBytes: 0, unchanged: 0, skipped: 0, conflicts: 0, failed: 0, problems: [] };
   const deps: MoverDeps = {
     bucket, volume, records, prefix,
     progress: async (p) => {
@@ -214,15 +246,84 @@ describe('sharedfs export', () => {
     expect(r.total).toMatchObject({ copied: 1, conflicts: 1 });
   });
 
-  test('history collected at the watermark: every synced file counts as changed, nothing is lost', async () => {
+  test('history collected at the watermark: a record with the file\'s fingerprint still knows the file is unchanged', async () => {
     const r = rig();
     r.sfs.edit('a.txt', 'alpha');
     await runExport(r.deps);
+    expect(r.records.records.get('data/a.txt')!.fileFp).toBe(r.sfs.file('a.txt') && `${r.sfs.file('a.txt')!.ino}.${r.sfs.file('a.txt')!.ver}`);
     r.records.watermark = 'ffffffffffffffffffff'; // a stamp metad no longer reads
+    r.bucket.set('data/a.txt', 'bucket edit');
+    r.reset();
+    await runImport(r.fresh());
+    expect(r.sfs.text('a.txt')).toBe('bucket edit');
+    expect(r.total).toMatchObject({ copied: 1, conflicts: 0 });
+  });
+
+  test('history collected at the watermark: a record without a fingerprint (written before they were kept) counts as changed, nothing is lost', async () => {
+    const r = rig();
+    r.sfs.edit('a.txt', 'alpha');
+    await runExport(r.deps);
+    r.records.records.get('data/a.txt')!.fileFp = null;
+    r.records.watermark = 'ffffffffffffffffffff';
     r.bucket.set('data/a.txt', 'bucket edit');
     r.reset();
     await runImport(r.fresh());
     expect(r.sfs.text('a.txt')).toBe('alpha');
     expect(r.total.conflicts).toBe(1);
+  });
+});
+
+describe('sharedfs at scale', () => {
+  test('a volume of more than 50,000 entries imports: each page asks only for its own paths, never the whole tree', async () => {
+    const r = rig();
+    r.sfs.keep = 3;
+    r.sfs.seed(Array.from({ length: 50_001 }, (_, i) => `old/${Math.floor(i / 1000)}/f${i}`));
+    r.bucket.pageSize = 100;
+    for (let i = 0; i < 300; i++) r.bucket.set(`data/new/n${String(i).padStart(5, '0')}`, `x${i}`);
+    expect(await runImport(r.deps)).toBe('done');
+    expect(r.total.copied).toBe(300);
+    expect(r.sfs.lists.filter((l) => l.recursive)).toEqual([]);
+    // the old tree is never listed: only the root, data/ and data/new are asked
+    expect(r.sfs.lists.every((l) => !l.path.startsWith('/old'))).toBe(true);
+    expect(r.sfs.lists.reduce((a, l) => a + l.n, 0)).toBeLessThan(4 * 300);
+  }, 120_000);
+
+  test('a page whose folder holds many files only the volume has is answered by ranged listings and stats, correctly', async () => {
+    const r = rig('');
+    // the bucket's keys are spread among 3,000 files that only the volume holds
+    r.sfs.seed(Array.from({ length: 3000 }, (_, i) => `flat/m${String(i).padStart(5, '0')}`));
+    r.bucket.pageSize = 1000;
+    for (let i = 0; i < 30; i++) r.bucket.set(`flat/m${String(i * 100).padStart(5, '0')}x`, `b${i}`);
+    r.bucket.set('flat/m00100', 'same name as a volume file');
+    expect(await runImport(r.deps)).toBe('done');
+    expect(r.total.copied).toBe(30);
+    // the volume's own file of that name is not this object: a conflict, never overwritten
+    expect(r.total.conflicts).toBe(1);
+    expect(r.sfs.text('flat/m00100')).toBe('v');
+  });
+
+  test('each object is read from the bucket once, streamed into its put (no hashing pass, no range re-reads)', async () => {
+    const r = rig();
+    const big = new Uint8Array(5 * 1024 * 1024 + 123).map((_, i) => (i * 7) & 255);
+    r.bucket.set('data/big.bin', big);
+    r.bucket.set('data/small.txt', 'small');
+    await runImport(r.deps);
+    expect(r.bucket.gets).toBe(2);
+    expect(Buffer.compare(Buffer.from(r.sfs.file('big.bin')!.bytes), Buffer.from(big))).toBe(0);
+  });
+
+  test('a change by another writer right after the batch lands (before the run reads the head) is still seen: the record holds the file\'s fingerprint', async () => {
+    const r = rig();
+    r.bucket.set('data/a.txt', 'v1');
+    const mtime = r.bucket.objects.get('data/a.txt')!.lastModified.getTime();
+    // same size and mtime as the import wrote: only the fingerprint tells them apart
+    r.sfs.afterPut = () => r.sfs.edit('a.txt', 'v2', mtime);
+    await runImport(r.deps);
+    expect(r.sfs.text('a.txt')).toBe('v2');
+    r.bucket.set('data/a.txt', 'v3');
+    r.reset();
+    await runImport(r.fresh());
+    expect(r.sfs.text('a.txt')).toBe('v2');
+    expect(r.total).toMatchObject({ copied: 0, conflicts: 1 });
   });
 });

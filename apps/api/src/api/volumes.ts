@@ -80,7 +80,7 @@ import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
 import {
-  connectSource, disconnectSource, enqueueRun, listRuns, normalizeSourceInput, serializeRun, sourceOf, sourceView, sourceViews, testSource, type Direction,
+  DIRECTIONS, cancelRun, connectSource, disconnectSource, enqueueRun, listRuns, normalizeSourceInput, serializeRun, sourceOf, sourceView, sourceViews, testSource, type Direction,
 } from '../vol/source/service';
 import { openSourceKeys } from '../vol/source/keys';
 import { VOLUME_S3_PATH, volumeS3Credential } from './volumeS3';
@@ -793,7 +793,8 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req);
     const direction = (body.direction ?? 'import') as Direction;
-    if (direction !== 'import' && direction !== 'export') return err(c, 400, 'bad_request', 'direction must be "import" or "export"');
+    if (!DIRECTIONS.includes(direction)) return err(c, 400, 'bad_request', 'direction must be "import", "export" or "verify"');
+    if (body.resume !== undefined && typeof body.resume !== 'boolean') return err(c, 400, 'bad_request', 'resume must be true or false');
     // An import adds stored bytes; an export only reads the volume.
     if (direction === 'import') {
       const blocked = await volumeSpendGate(c);
@@ -801,9 +802,20 @@ export const volumesRoute = new Hono<Env>()
     }
     const s = await sourceOf(vol.orgId, vol.id);
     if (!s) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
-    const run = await enqueueRun(s, direction, actorId(auth));
-    await audit(c, 'volume.source.sync', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, run_id: run.id, direction } });
+    const run = await enqueueRun(s, direction, actorId(auth), { resume: body.resume === true });
+    await audit(c, 'volume.source.sync', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, run_id: run.id, direction, ...(body.resume === true ? { resume: true } : {}) } });
     return c.json(serializeRun(run), 202);
+  }))
+
+  // Stop the running (or queued) sync. A cancelled import can be resumed.
+  .post('/:v/source/cancel', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const s = await sourceOf(vol.orgId, vol.id);
+    if (!s) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
+    const run = await cancelRun(s.id);
+    if (!run) return err(c, 409, 'no_active_run', 'no sync of this volume is running');
+    await audit(c, 'volume.source.cancel', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, run_id: run.id } });
+    return c.json(serializeRun(run));
   }))
 
   .get('/:v/source/runs', wrap(async (c) => {

@@ -5,7 +5,10 @@
 // the endpoint) so a customer only types what is theirs: the bucket, a
 // prefix, the keys, and for Cloudflare R2 the account endpoint. A custom
 // endpoint must be https and is resolved and checked against the blocked
-// address ranges on connect and on every request (net/publicEgress.ts).
+// address ranges on connect and on every request (net/publicEgress.ts). It
+// may carry a path (an S3 API served under one, such as
+// https://<project>.<host>/storage/v1/s3): requests go to
+// <endpoint>/<bucket>/<key> and are signed over that whole path.
 
 export const PROVIDERS = ['aws', 'r2', 'gcs', 'tigris', 'custom'] as const;
 export type Provider = typeof PROVIDERS[number];
@@ -19,7 +22,8 @@ export class SourceError extends Error {
 
 /** Where the bucket is, without its keys: what every API answer may show. */
 export type SourceSpec = { provider: Provider; endpoint: string; region: string; bucket: string; prefix: string };
-export type SourceKeys = { accessKeyId: string; secretAccessKey: string };
+/** sessionToken: temporary credentials' token, sent as X-Amz-Security-Token; sealed with the pair. */
+export type SourceKeys = { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
 export type SourceInput = SourceSpec & { keys: SourceKeys };
 
 const bad = (m: string) => new SourceError(400, 'bad_request', m);
@@ -27,9 +31,14 @@ const bad = (m: string) => new SourceError(400, 'bad_request', m);
 // S3 bucket naming, plus the underscore Google Cloud Storage allows.
 const BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$/;
 const REGION_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-// Access key ids are short printable tokens; secrets are base64-ish. Neither
-// may hold whitespace or control bytes, which would only ever be a paste error.
-const KEY_RE = /^[\x21-\x7e]{1,256}$/;
+// Access key ids are short printable tokens; secrets are base64-ish; some
+// S3-compatible providers issue long ones (a signed token as the secret).
+// None may hold whitespace or control bytes, which would only ever be a
+// paste error. A session token (temporary credentials) runs to a few KiB.
+const KEY_RE = /^[\x21-\x7e]{1,1024}$/;
+const SESSION_TOKEN_RE = /^[\x21-\x7e]{1,8192}$/;
+/** Longest path an endpoint may carry. */
+const MAX_ENDPOINT_PATH = 256;
 const R2_HOST_RE = /^[a-f0-9]{32}\.(eu\.|fedramp\.)?r2\.cloudflarestorage\.com$/;
 /** Longest prefix accepted: S3 keys are at most 1024 bytes and files need room. */
 export const MAX_PREFIX_BYTES = 512;
@@ -53,15 +62,30 @@ export function normalizePrefix(raw: unknown): string {
   return p;
 }
 
-/** An https origin (no path, query, fragment or credentials), lowercased host. */
-export function normalizeEndpoint(raw: unknown): string {
+/**
+ * An https origin, lowercased host, plus an optional path (no trailing '/',
+ * no empty, '.' or '..' segments); no query, fragment or credentials.
+ * `allowPath` false: the origin only (the R2 preset).
+ */
+export function normalizeEndpoint(raw: unknown, allowPath = true): string {
   if (typeof raw !== 'string' || !raw.trim()) throw bad('endpoint is required for this provider');
   let u: URL;
   try { u = new URL(raw.trim()); } catch { throw bad('endpoint must be a URL such as https://s3.example.com'); }
   if (u.protocol !== 'https:') throw new SourceError(400, 'source_endpoint_not_allowed', 'endpoint must use https');
   if (u.username || u.password) throw bad('endpoint must not contain credentials');
-  if ((u.pathname && u.pathname !== '/') || u.search || u.hash) throw bad('endpoint must be an origin only, such as https://s3.example.com');
-  return u.origin;
+  if (u.search || u.hash || raw.includes('?') || raw.includes('#')) throw bad('endpoint must not carry a query or a fragment');
+  // Segments as typed: URL would resolve '.' and '..' (and their %2e
+  // spellings) into another path, which must be refused, not rewritten.
+  const typed = /^[a-z]+:\/\/[^/]*(\/.*)?$/i.exec(raw.trim())?.[1] ?? '';
+  for (const seg of typed.replace(/\/+$/, '').split('/').slice(1)) {
+    const plain = seg.replace(/%2e/gi, '.');
+    if (seg === '' || plain === '.' || plain === '..' || /%2f|%5c/i.test(seg)) throw bad('endpoint path must not contain empty, "." or ".." segments');
+  }
+  const path = u.pathname.replace(/\/+$/, '');
+  if (!path) return u.origin;
+  if (!allowPath) throw bad('endpoint must be an origin only, such as https://s3.example.com');
+  if (path.length > MAX_ENDPOINT_PATH) throw bad(`endpoint path is longer than ${MAX_ENDPOINT_PATH} characters`);
+  return `${u.origin}${path}`;
 }
 
 function presetEndpoint(provider: Provider, region: string, endpoint: unknown): string {
@@ -70,7 +94,7 @@ function presetEndpoint(provider: Provider, region: string, endpoint: unknown): 
     case 'gcs': return 'https://storage.googleapis.com';
     case 'tigris': return 'https://t3.storage.dev';
     case 'r2': {
-      const e = normalizeEndpoint(endpoint);
+      const e = normalizeEndpoint(endpoint, false);
       if (!R2_HOST_RE.test(new URL(e).hostname)) throw bad('a Cloudflare R2 endpoint is https://<account id>.r2.cloudflarestorage.com');
       return e;
     }
@@ -94,7 +118,7 @@ export function normalizeSourceInput(body: unknown): SourceInput {
   if (provider !== 'r2' && provider !== 'custom' && b.endpoint !== undefined && b.endpoint !== null && b.endpoint !== '') {
     // The preset owns these endpoints; accepting another would let a typo
     // (or anything else) send the keys somewhere the provider is not.
-    if (normalizeEndpoint(b.endpoint) !== presetEndpoint(provider, region, undefined)) {
+    if (normalizeEndpoint(b.endpoint, false) !== presetEndpoint(provider, region, undefined)) {
       throw bad(`source.endpoint is set by the ${provider} preset; leave it out or use provider "custom"`);
     }
   }
@@ -103,5 +127,10 @@ export function normalizeSourceInput(body: unknown): SourceInput {
   const secretAccessKey = b.secret_access_key;
   if (typeof accessKeyId !== 'string' || !KEY_RE.test(accessKeyId)) throw bad('source.access_key_id is required');
   if (typeof secretAccessKey !== 'string' || !KEY_RE.test(secretAccessKey)) throw bad('source.secret_access_key is required');
-  return { provider, endpoint, region, bucket: b.bucket, prefix: normalizePrefix(b.prefix), keys: { accessKeyId, secretAccessKey } };
+  const st = b.session_token;
+  if (st !== undefined && st !== null && st !== '' && (typeof st !== 'string' || !SESSION_TOKEN_RE.test(st))) {
+    throw bad('source.session_token must be the temporary credentials\' token (printable, at most 8192 characters)');
+  }
+  const keys: SourceKeys = { accessKeyId, secretAccessKey, ...(typeof st === 'string' && st ? { sessionToken: st } : {}) };
+  return { provider, endpoint, region, bucket: b.bucket, prefix: normalizePrefix(b.prefix), keys };
 }
