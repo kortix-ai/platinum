@@ -42,7 +42,15 @@ mock.module('../compat/core/dispatch', () => ({
       log.push(`create ${id}`);
       return { status: 201, body: { id, state: 'running', via: 'cold-boot', exposed: [{ port: 3000, public: false }] } };
     }
-    if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
+    // The port's exposure as the sandbox layer keeps it: an expose puts it back, an unexpose takes it away,
+    // so a mint after an unexpose has to expose again (as mintCdp does).
+    if (method === 'POST' && path.endsWith('/expose')) {
+      const sid = path.split('/')[1];
+      log.push(`expose ${sid}`);
+      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb,
+                 metadata = metadata || ${pg.json({ exposures: { 3000: { public: false, has_token: true, generation: 0 } } })} WHERE id = ${sid}`;
+      return { status: 200, body: {} };
+    }
     if (method === 'POST' && path.endsWith('/pause')) {
       const sid = path.slice(1, -'/pause'.length);
       log.push(`pause ${sid}`);
@@ -57,6 +65,7 @@ mock.module('../compat/core/dispatch', () => ({
     }
     if (method === 'DELETE' && path.endsWith('/expose/3000')) {
       log.push(`unexpose ${path.split('/')[1]}`);
+      await pg`UPDATE sandboxes SET exposed_ports = '[]'::jsonb, metadata = metadata - 'exposures' WHERE id = ${path.split('/')[1]}`;
       return { status: 200, body: {} };
     }
     if (method === 'DELETE' && !path.includes('/expose/')) {
@@ -79,6 +88,8 @@ let captureDelayMs = 0;
 let captureBumpsActivity = false;
 // Runs inside a capture, before it answers; and the most captures that ran at once.
 let duringCapture: ((sandboxId: string) => Promise<void>) | null = null;
+// Runs inside the next CDP probe, before it answers: what happens while a request waits on the guest.
+let duringProbe: ((sandboxId: string) => Promise<void>) | null = null;
 let capturesNow = 0, capturesMax = 0;
 let captureArchive: Uint8Array = profileArchive();
 let loadAnswer: Record<string, unknown> = { ok: true, chromium_version: '155.0.8059.84' };
@@ -115,8 +126,9 @@ mock.module('../invmAgent', () => ({
     if (cmd[3] === 'restricted-sweep-restart') { log.push(`sweep-restart ${sandboxId}`); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'mkdir' || (cmd[0] === 'sh' && cmd[2]?.includes('kill -CONT'))) return { ok: true, exit_code: 0, stdout: '' };
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) return { ok: true, exit_code: 0, stdout: '' };
-    // Every other exec is the CDP probe: Chromium answers.
+    // Every other exec is the CDP probe: Chromium answers (after `duringProbe`, once, when a test sets it).
     log.push(`probe ${sandboxId}`);
+    if (duringProbe) { const f = duringProbe; duringProbe = null; await f(sandboxId); }
     return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/155.0.8059.84"}\n' };
   },
   readFileStream: async (sandboxId: string, path: string) => {
@@ -1066,6 +1078,46 @@ dbTest('a full-CDP browser\'s URLs are cut off the moment it is found to hold se
   expect(unexposed(marked.sandbox_id)).toBe(1);
   for (const x of [full, restricted, b, marked]) await call(org, 'DELETE', `/v1/browsers/${x.id}`);
 }, 30_000);
+
+dbTest('a cdp-url that passed the seal check before the mark, and whose mint puts the cut port back, is refused and cut again', async () => {
+  const { cutSealedFullCdp } = await import('../browsers/service');
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  // While the request waits on its guest probe (after refuseSealedFullCdp passed), the browser is marked
+  // and its URLs cut, as a profile's seal in this region does (the mark commits first).
+  duringProbe = async (sid) => {
+    await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${b.id}`;
+    await cutSealedFullCdp(org, sid);
+  };
+  log.length = 0;
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/cdp-url`, {});
+  expect([r.status, r.body.code, r.body.cdp_url]).toEqual([409, 'sealed_profile_requires_restricted_cdp', undefined]);
+  // The mint put the port back (expose), the re-read found the mark, and the port was taken away again.
+  const seq = ops(b.sandbox_id).filter((o) => o === 'expose' || o === 'unexpose');
+  expect(seq).toEqual(['unexpose', 'expose', 'unexpose']);
+  expect((await pg`SELECT exposed_ports FROM sandboxes WHERE id = ${b.sandbox_id}`)[0].exposed_ports).toEqual([]);
+  duringProbe = null;
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+dbTest('the cut restarts a running browser\'s CDP proxy (its connections through any process drop) and ends its active hand-off as failed', async () => {
+  const { cutSealedFullCdp } = await import('../browsers/service');
+  const { insertHandoff, readHandoff } = await import('../browsers/live');
+  const running = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const paused = (await call(org, 'POST', '/v1/browsers', {})).body;
+  expect((await call(org, 'POST', `/v1/browsers/${paused.id}/pause`)).body.status).toBe('paused');
+  const now = Date.now();
+  expect(await insertHandoff({
+    id: `hnd_${running.id.slice(4)}`, browser_id: running.id, org_id: org, sandbox_id: running.sandbox_id, status: 'active', block: 'input',
+    instructions: null, link_id: 'lvl_cut', started_at: new Date(now).toISOString(), expires_at: new Date(now + 600_000).toISOString(), ended_at: null, note: null,
+  })).toBe(true);
+  log.length = 0;
+  for (const b of [running, paused]) await cutSealedFullCdp(org, b.sandbox_id);
+  expect(ops(running.sandbox_id)).toEqual(['unexpose', 'sweep-restart']);
+  expect(ops(paused.sandbox_id)).toEqual(['unexpose']);
+  const h = await readHandoff(running.sandbox_id, running.id);
+  expect([h?.status, h?.note]).toEqual(['failed', expect.stringContaining('sealed profile')]);
+  for (const b of [running, paused]) await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
 
 // ── extensions and sealed profiles: the create-time rule, kept for every later way in ──────────────
 
