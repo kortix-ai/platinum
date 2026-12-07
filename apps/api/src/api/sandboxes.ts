@@ -109,7 +109,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit } from '../config';
+import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -118,7 +118,7 @@ import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poo
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { scopeAllows, workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
-import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
+import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest, resolveOrgDefaultTemplate } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate, lookupTemplateAhead } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
@@ -5551,7 +5551,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
       platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
-      const registered = await lookupTpl(defaultTemplateName())
+      // One org's own default (its defaultTemplate setting; none = exactly as
+      // before): the same lookup, its own row first, then a global one, never
+      // another org's. A name with nothing usable behind it falls through to
+      // the environment's default. A bare ADMIN_TOKEN create has no org of its own.
+      const orgOwn = isCrossOrgActor(auth) ? null
+        : await resolveOrgDefaultTemplate(auth.orgId, orgDefaultTemplate(auth.orgId), lookupTpl);
+      // The org's own template stays an org template for a sandbox-scoped key
+      // (the confinement below the parent check), whoever made it the default.
+      if (orgOwn?.orgId) platformTemplate = false;
+      const registered = orgOwn ?? await lookupTpl(defaultTemplateName())
         ?? (named !== defaultTemplateName() ? await lookupTpl(named) : null);
       // A registered default that is still building answers as before (409
       // not ready); only a missing or dead one falls back to the image.

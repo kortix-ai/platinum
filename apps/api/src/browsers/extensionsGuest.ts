@@ -38,8 +38,8 @@
 // Chromium refuses to load ANY unpacked extension while the policy blocks '*' (in
 // ExtensionInstallBlocklist or ExtensionSettings), even one whose ID the policy allows by name
 // (measured, Chrome for Testing 159, 2026-12-04: blocked '*' plus the ID allowed loaded nothing;
-// blocked '*' with no ID left out, nothing). A headful browser's policy blocks '*' (open #4018:
-// no extension a live-view user could install). So with extensions attached, this file (sorting
+// blocked '*' with no ID left out, nothing). Every browser's base policy blocks '*' (image.ts
+// basePolicy), and a headful browser's too (open #4018: no extension a live-view user could install). So with extensions attached, this file (sorting
 // after it) allows '*' for the command line, and keeps every way to install one shut instead:
 // Chrome Web Store extensions are blocked by their update URL, no site may serve a CRX
 // (install_sources []), and only extensions, no apps or themes, are allowed. Measured the same

@@ -1,0 +1,51 @@
+"""An org's own default template (limits.org_overrides[org].defaultTemplate).
+
+A create that names no template boots the template the org's setting names (its own row first, then a global one),
+in place of the environment's default (`pt-base`, defaultTemplate.ts). Setting it takes the target's operator
+credential (meta.admin_key_file), like browsers.proxy_targeting; the org's old value is put back afterwards, or
+the field unset when it had none.
+"""
+from core import Fail, Skip, check
+from checks_browsers import _operator_key
+from checks_browser_proxy_targeting import _org, org_override
+
+ENV_DEFAULT = "pt-base"
+
+
+def _template(ctx, name):
+    code, t, _ = ctx.req("GET", f"/v1/templates/{name}")
+    if code != 200 or not isinstance(t, dict) or not t.get("id"):
+        raise Fail(f"GET /v1/templates/{name} -> HTTP {code}: {str(t)[:160]}")
+    return t
+
+
+@check("sandbox.org_default_template", "lifecycle", kind="correctness", cost="light", serial=True)
+def org_default_template(ctx):
+    """With the org's defaultTemplate naming this target's template, a create that names none boots that template."""
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip("this target gives no operator credential (meta.admin_key_file) to set the org setting")
+    name = ctx.t.template
+    if name == ENV_DEFAULT:
+        raise Skip(f"this target's template is the environment default ({ENV_DEFAULT}): a create would boot it either way")
+    want = _template(ctx, name)
+    if want.get("state") not in (None, "ready"):
+        raise Fail(f"template {name} is {want.get('state')!r}, not ready")
+    org = _org(ctx)
+    ctx.reserve()
+    with org_override(ctx, key, org, "defaultTemplate", name):
+        code, b, ms = ctx.req("POST", "/v1/sandboxes", {"cpu": ctx.t.shape[0], "ram_mb": ctx.t.shape[1],
+                                                        "disk_gb": ctx.t.shape[2], "metadata": {"giga_run": ctx.run_id},
+                                                        "wait": True}, timeout=180)
+        if code not in (200, 201) or not isinstance(b, dict) or not b.get("id"):
+            raise Fail(f"create naming no template, with defaultTemplate={name} -> HTTP {code}: {str(b)[:200]}")
+        ctx.adopt(b["id"])
+        ctx.time("create_default_api", ms)
+        code, s, _ = ctx.req("GET", f"/v1/sandboxes/{b['id']}")
+        if code != 200 or not isinstance(s, dict):
+            raise Fail(f"GET /v1/sandboxes/{b['id']} -> HTTP {code}: {str(s)[:160]}")
+        if s.get("templateId") != want["id"]:
+            raise Fail(f"a create naming no template with defaultTemplate={name} booted {s.get('templateId')} "
+                       f"({s.get('templateName')}), not {name} ({want['id']})")
+        if s.get("state") != "running":
+            raise Fail(f"the default create reads {s.get('state')!r}, not running")

@@ -43,5 +43,38 @@ class ActionSpeedCheck(unittest.TestCase):
             self.assertIn("empty", c.verdict(on, "", FAST, SLOW, 0))
 
 
+def told(*order):
+    """contexts_order's result for contexts told in `order` ('' the main world), each running code in the page."""
+    return {"told": [[n, n == "", 10 * i] for i, n in enumerate(order)], "runs": {"main": "pt contexts", c.WORLD: "pt contexts"}}
+
+
+class ActionSpeedContextsCheck(unittest.TestCase):
+    def test_registered(self):
+        self.assertIn("browsers.action_speed_contexts", REGISTRY)
+        self.assertTrue(REGISTRY["browsers.action_speed_contexts"].serial)
+
+    def test_on_the_named_world_comes_first(self):
+        self.assertIsNone(c.contexts_verdict(True, told(c.WORLD, "")))
+        self.assertIn("want ['giga_util', '']", c.contexts_verdict(True, told("", c.WORLD)))
+
+    def test_off_the_main_world_comes_first(self):
+        self.assertIsNone(c.contexts_verdict(False, told("", c.WORLD)))
+        self.assertIn("without action speed", c.contexts_verdict(False, told(c.WORLD, "")))
+
+    def test_each_context_once_and_usable(self):
+        for on in (True, False):
+            self.assertIn("told once each", c.contexts_verdict(on, told(c.WORLD)))
+            self.assertIn("told once each", c.contexts_verdict(on, told(c.WORLD, "", c.WORLD)))
+            bad = told(c.WORLD, "") if on else told("", c.WORLD)
+            bad["runs"]["main"] = None
+            self.assertIn("does not run code", c.contexts_verdict(on, bad))
+
+    def test_the_busy_page_parses_and_names_its_heading(self):
+        import urllib.parse
+        html = urllib.parse.unquote(c.BUSY_PAGE.split(",", 1)[1])
+        self.assertIn("<title>pt contexts</title>", html)
+        self.assertIn("id=h", html)
+
+
 if __name__ == "__main__":
     unittest.main()

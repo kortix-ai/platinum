@@ -182,6 +182,19 @@
 //    a data-only answer (a screenshot's: one base64 string) on without parsing it
 //    (cdp-filter.cjs answerPassesAsIs); every other message is read as before. A live image's
 //    proxy runs with the builder's env, so it reads the create's setting at the release (liveOpts).
+//    And a new document's named worlds (part 4: a client's utility world, from its
+//    Page.addScriptToEvaluateOnNewDocument worldName) are told to the client as soon as Chromium
+//    names them, not after the main world's three reads: during a page load each read waits behind
+//    the page's own work on its main thread. Playwright's waitForSelector finds the element in its
+//    utility world (injecting its script there first) and only then adopts it into the main world,
+//    so that work now runs while the main world is still being read, where before it waited for all
+//    of it (the third-party throughput benchmark's own test on Dev, 2026-12-07, fresh browsers, 39
+//    pairs on the same articles: its three waits for the heading 1409 -> 1256 ms, actions/s
+//    3.22 -> 3.43). The client hears of the main world after its named worlds then. Playwright and
+//    Puppeteer key a context by auxData.isDefault and its name, not by that order; chromium-bidi
+//    (a BiDi client over this CDP) gives an isolated realm the default realm's origin, so a sandbox
+//    realm it learns of first gets the origin '' (it logs "isolated realm created before the
+//    default one"); the realm itself is found as before.
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -1277,20 +1290,29 @@ function hide(c, u, first, guarded) {
     } });
   }
 
-  /** One frame's main world and the client's named worlds, as its current document has them. */
+  /** One frame's main world and the client's named worlds, as its current document has them. With
+   *  action speed (part 9) each named world is told as soon as Chromium answers for it, and the main
+   *  world once its three more reads are answered; without it, all of them then, the main world first.
+   *  Each read is a task on the page's main thread, which during a page load waits behind the page's
+   *  own work: told after them, a client's utility world (Playwright's, where its waitForSelector looks
+   *  for the element before adopting it into the main world) waited for all three. */
   async function readFrame(sessionId, s, f) {
     const g = ++gen;
     s.frames.set(f.id, { parent: f.parentId, origin: f.securityOrigin || '', gen: g });
+    // A later document in this frame, the frame gone or Runtime disabled: this one is stale.
+    const stale = () => !s.on || s.frames.get(f.id)?.gen !== g;
     const names = [...s.worlds];
     const ids = await Promise.all((names.length ? names : [WORLD]).map((worldName) =>
-      call(sessionId, 'Page.createIsolatedWorld', { frameId: f.id, worldName, grantUniveralAccess: true })));
+      call(sessionId, 'Page.createIsolatedWorld', { frameId: f.id, worldName, grantUniveralAccess: true }).then((r) => {
+        if (speed && names.length && !stale()) report(sessionId, s, r?.executionContextId, f.id, worldName, false);
+        return r;
+      })));
     const doc = await call(sessionId, 'Runtime.evaluate', { expression: 'document', contextId: ids[0]?.executionContextId });
     const node = await call(sessionId, 'DOM.describeNode', { objectId: doc?.result?.objectId });
     const main = await call(sessionId, 'DOM.resolveNode', { backendNodeId: node?.node?.backendNodeId });
-    // A later document in this frame, the frame gone or Runtime disabled: this one is stale.
-    if (!s.on || s.frames.get(f.id)?.gen !== g) return;
+    if (stale()) return;
     report(sessionId, s, contextOf(main?.object), f.id, '', true);
-    names.forEach((name, i) => report(sessionId, s, ids[i]?.executionContextId, f.id, name, false));
+    if (!speed) names.forEach((name, i) => report(sessionId, s, ids[i]?.executionContextId, f.id, name, false));
   }
 
   /** The contexts of a frame and of every frame under it end. */
