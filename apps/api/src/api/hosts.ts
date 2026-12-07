@@ -64,8 +64,6 @@ import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
-import { admitDirect, syncDirect } from '../directRouting';
-import { requestDirectCert } from '../directCert';
 import { touchActivity } from '../sandboxProxy';
 import { bumpRequests } from '../requestMeter';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
@@ -6470,6 +6468,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ ok: false, reason: 'rate-limited', cache_ms: 0 }, 429);
     }
+    // Loaded on first use: the host routes' own imports stay as they were (directRouting.ts reads browsers).
+    const { admitDirect } = await import('../directRouting');
     const r = await admitDirect(hostId, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
@@ -6492,6 +6492,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       c.header('Retry-After', String(spreadRetryAfterSeconds(30)));
       return c.json({ reason: 'rate-limited' }, 429);
     }
+    const { requestDirectCert } = await import('../directCert');
     const r = await requestDirectCert(hostId, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
@@ -6509,6 +6510,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }
+    const { syncDirect } = await import('../directRouting');
     const r = await syncDirect(hostId, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
