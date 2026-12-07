@@ -43,7 +43,8 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
   switch (b.status) {
     case 'starting': case 'resuming': case 'pausing': case 'unresponsive': case 'paused': case 'failed':
       return b.status;
-    case 'deleted': return 'gone';
+    // `deleting`: an instant release, deleted with its sandbox still going: gone, to this view.
+    case 'deleted': case 'deleting': return 'gone';
     case 'running':
       if (live.state === 'live') return 'live';
       if (live.state === 'empty') return 'empty';
@@ -57,7 +58,7 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
 /**
  * What the live view does with its socket for a browser read with this status (use-live.ts `active`):
  *   true    connect: running
- *   false   close it: Chromium is gone (paused, deleted, failed, stopped) or going (pausing)
+ *   false   close it: Chromium is gone (paused, deleted, failed, stopped) or going (pausing, deleting)
  *   'keep'  neither: not read yet, or any other read (unresponsive, starting, resuming, one this view does not know) opens no
  *           socket and closes none. A read is one look: a single slow probe of Chromium inside the guest reads
  *           `unresponsive`, and that closed a working socket (Dev, 12-05: closed 26.9 s, open again 29.2 s, "+"
@@ -68,7 +69,7 @@ export function liveWanted(status: string | null | undefined): boolean | 'keep' 
   // waits for a read that says running, while the link itself is minted beside that read (live-prime.ts).
   if (status === 'running') return true;
   if (!status) return 'keep';
-  return ['paused', 'pausing', 'deleted', 'failed', 'stopped'].includes(status) ? false : 'keep';
+  return ['paused', 'pausing', 'deleting', 'deleted', 'failed', 'stopped'].includes(status) ? false : 'keep';
 }
 
 /** A read said Chromium did not answer, while the live socket still shows the page: a hint, not a stop. */
@@ -464,7 +465,7 @@ export const CAPTCHA_PENDING_MAX_MS = 6 * 60_000;
  *  state (BrowserView reads the browser every 2 s then), never faster. */
 export const CAPTCHA_PENDING_READ_MS = 2000;
 /** After the browser's tabs move (a page loads, a title changes), reads this long after: the agent waits up to
- *  10 s for a free pass before it asks for a solve (1.5 s for reCAPTCHA v2, 6 s for Turnstile, docs/browsers-captcha.md),
+ *  10 s for a free pass before it asks for a solve (none for reCAPTCHA v2, 6 s for Turnstile, docs/browsers-captcha.md),
  *  so a solve it asked for is listed by one of them. Never closer than the view's 2 s pace; a new move starts over. */
 export const CAPTCHA_AFTER_MOVE_MS = [2500, 5000, 8000, 11_000] as const;
 

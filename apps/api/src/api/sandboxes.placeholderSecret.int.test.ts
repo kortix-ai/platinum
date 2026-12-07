@@ -11,7 +11,7 @@ const { Hono } = await import('hono');
 const { DB_READY, dbTest, intPg } = await import('../test/integration');
 const { makeOrg, makeHost, makeTemplate, cleanupOrg } = await import('../test/factories');
 const { K, setConfig } = await import('../config');
-const { sandboxesRoute } = await import('./sandboxes');
+const { sandboxesRoute, __primeSbxCacheForTests, __sbxCachedForTests } = await import('./sandboxes');
 const { effectivePolicy } = await import('./network');
 const { db } = await import('../db/client');
 const { flushAudit } = await import('../audit');
@@ -140,4 +140,25 @@ dbTest('PATCH /:id/env refuses a key a placeholder-mode binding owns, and allows
   expect(ok.status, await ok.clone().text()).toBe(200);
   const [row] = await pg`SELECT env_vars FROM sandboxes WHERE id = ${id}`;
   expect(Object.keys(row.env_vars).sort()).toEqual(['OPENAI_API_KEY', 'OTHER']);
+});
+
+dbTest('a detach drops the cached row /exec reads, so the next command no longer sees the variable', async () => {
+  // Release gate on 1fa9ae80b (2026-12-07): a command sent right after DELETE /:id/secrets/:alias still had the
+  // placeholder variable, because /exec reads env_version and metadata.envUnset from loadSbxCached's 1 s row cache
+  // and nothing on the secrets routes invalidated it.
+  const r = await create([{ secret: 'openai-key', env: 'OPENAI_API_KEY' }]);
+  expect(r.status, await r.clone().text()).toBe(201);
+  const id = (await r.json() as any).id;
+  __primeSbxCacheForTests(org, id);
+  expect(__sbxCachedForTests(id)).toBe(true);
+  const d = await app.request(`/v1/sandboxes/${id}/secrets/OPENAI_API_KEY`, { method: 'DELETE' });
+  expect(d.status, await d.clone().text()).toBe(200);
+  const [row] = await pg`SELECT env_vars FROM sandboxes WHERE id = ${id}`;
+  expect(row.env_vars).toEqual({});
+  expect(__sbxCachedForTests(id)).toBe(false);
+  // A refused detach (nothing attached under that name) changes nothing, so it leaves the cache alone.
+  __primeSbxCacheForTests(org, id);
+  const again = await app.request(`/v1/sandboxes/${id}/secrets/OPENAI_API_KEY`, { method: 'DELETE' });
+  expect(again.status).toBe(404);
+  expect(__sbxCachedForTests(id)).toBe(true);
 });

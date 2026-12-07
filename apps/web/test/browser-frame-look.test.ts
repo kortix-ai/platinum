@@ -20,8 +20,10 @@ const BRAND = /--bv-accent|violet|#a78bfa|--color-zinc|--ui-accent|--pt-/i;
 test('the dashboard view\'s frame: Chrome\'s shapes, both colour schemes, none of Platinum\'s colours', () => {
   const frame = between(read('app/globals.css'), "/* the browser's own chrome", '/* the page: fitted to the stage');
   // Light by default, dark when the system says so; its own tokens, not the dashboard's theme.
-  assert.match(frame, /\.bv-chrome \{\n  --cr-frame: #dee1e6; --cr-toolbar: #ffffff;/);
-  assert.match(frame, /@media \(prefers-color-scheme: dark\) \{\n  \.bv-chrome \{\n    --cr-frame: #202124; --cr-toolbar: #35363a;/);
+  // The tokens sit on the whole view (12-07), so what is drawn over the page uses the frame's blue too.
+  assert.match(frame, /\.bv \{\n  --cr-frame: #dee1e6; --cr-toolbar: #ffffff;/);
+  assert.match(frame, /@media \(prefers-color-scheme: dark\) \{\n  \.bv \{\n    --cr-frame: #202124; --cr-toolbar: #35363a;/);
+  assert.match(frame, /\.bv-chrome \{\n  flex-shrink: 0; background: var\(--cr-frame\); color: var\(--cr-text\); color-scheme: light;/);
   assert.doesNotMatch(frame, BRAND);
   assert.match(frame, /font-family: system-ui,/);
   // The shown tab joins the toolbar (its feet are the toolbar's colour), the address bar is a pill, the buttons round.

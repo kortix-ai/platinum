@@ -738,7 +738,7 @@ export function registerBrowserTools(
 
   if (can('read')) server.registerTool('browser_get', {
     title: 'Get browser',
-    description: 'Show one browser: status (starting, running, unresponsive, pausing, paused, resuming, failed, deleted, or a newer one), '
+    description: 'Show one browser: status (starting, running, unresponsive, pausing, paused, resuming, failed, deleting, deleted, or a newer one), '
       + 'idle timeout, and the last error of a failed or unresponsive browser. Unresponsive: the sandbox runs but Chromium '
       + 'is not answering; its server restarts by itself within seconds (open tabs are lost), and page tools wait for it. '
       + 'Also what it has used and about what it has cost so far, and when its maximum run time pauses it.',

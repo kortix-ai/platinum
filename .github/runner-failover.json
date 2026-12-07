@@ -18,7 +18,8 @@
     "CI_RUNNER_XL":     { "runner": "platinum-16vcpu-ubuntu-2404", "github": "ubuntu-24.04" },
     "CI_RUNNER_M_2204": { "runner": "platinum-4vcpu-ubuntu-2204",  "github": "ubuntu-22.04" },
     "CI_RUNNER_L_2204": { "runner": "platinum-8vcpu-ubuntu-2204",  "github": "ubuntu-22.04" },
-    "CI_RUNNER_DEPLOY": { "runner": "platinum-4vcpu-ubuntu-2404",  "github": "ubuntu-24.04" }
+    "CI_RUNNER_DEPLOY": { "runner": "platinum-4vcpu-ubuntu-2404",  "github": "ubuntu-24.04" },
+    "CI_RUNNER_GATE":   { "runner": "platinum-2vcpu-ubuntu-2404",  "github": "ubuntu-24.04" }
   },
   "repoVariables": {}
 }

@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Added
+- `runners.create({ size, image?, caches?, ttl_seconds? })` creates a CI runner VM and returns its id, deadline, cache
+  forks and a sandbox handle to run commands with; `{ idempotencyKey }` makes a retried create return the first runner
+  (`replayed: true`). `runners.finish(id, { success })` keeps or drops its cache writes, deletes it and returns each
+  cache's `outcome`; a finish whose only failure was the delete returns `deleted: false` instead of throwing.
+  `runners.delete(id)`; `runners.caches.list()` / `runners.caches.delete(tag)`. Cache tags, cache counts, `size_gb` and
+  `ttl_seconds` are checked against the API's own limits (`CACHE_TAG_PATTERN`, `MAX_CACHES_PER_RUNNER`,
+  `CACHE_SIZE_GB_MAX`, `TTL_MIN_SECONDS`/`TTL_MAX_SECONDS`) before a request is sent.
+- `auth.oidcExchange(jwt, { org_id? })` trades a CI job's OIDC token for a short-lived key (sent without the client's
+  key), and `Platinum.fromOidc(jwt, { org_id? })` returns a client holding it. `org_id` picks the organization when the
+  token matches trusts of more than one.
+- `SandboxState.expires_at`: the deadline of a sandbox with a hard lifetime.
+- `sandboxes.create({ ttl_seconds })` and `sandboxes.update(id, { ttl_seconds })`: a hard lifetime, after which the
+  sandbox is deleted.
 - `VolumeData.retention` and `VolumeRetention`: a block volume's own history retention, `{ mode: 'never_expire' }` (optional
   `max_stored_bytes`) or `{ mode: 'window', days, keep_last }`, null for the default policy. `volumes.create(name, { retention })`
   and `volumes.open(name, { retention })` set it on a new volume (an open of an existing volume with another one is a 409

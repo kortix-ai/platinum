@@ -97,6 +97,8 @@ Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `Forbidden
 | Networking | `expose(port, {public, ttlSeconds})` · `unexpose` · `exposedUrl` · `revokeExposeToken` · `setEgressPolicy` · `addSshKeys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) · `events({limit, before})` (failed starts, retries, disk pressure) |
 | Browsers | `browsers.create/list/get/pause/resume/delete` · `cdpUrl(id, {ttlSeconds, rotate})` — connect Playwright or Puppeteer to the `cdp_url` (a credential) |
+| Runners | `runners.create({ size, image?, caches?, ttl_seconds? })` (returns a sandbox handle) · `finish(id, { success })` · `delete` · `caches.list/delete` |
+| Auth | `auth.oidcExchange(jwt)` · `Platinum.fromOidc(jwt)` — a short-lived key from a CI job's OIDC token |
 | Volumes | `volumes.create/get/list/open/delete` · per volume: `fork` · `tag`/`tags`/`untag` · `history` · `restore` · `diff` · `share` · `rename` |
 | Secrets | `secrets.create/list/get/update/rotate/delete/bind` — the egress proxy spends them for a sandbox; the sandbox never sees the value |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `regions.list` · `me()` · `health.check` |

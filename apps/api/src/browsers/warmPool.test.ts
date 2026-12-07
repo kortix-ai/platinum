@@ -2,7 +2,7 @@
 // what the keeper retires and fills. The claim itself is warmPool.int.test.ts (a real Postgres).
 import { describe, expect, test } from 'bun:test';
 import {
-  bucketName, bucketOfKey, fillLimits, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
+  bucketName, bucketOfKey, excessRows, fillLimits, fillsNeeded, parseBuckets, poolBucketOf, poolClass, retireReason, type PooledRow, type PoolBucket,
 } from './warmPool';
 import { __setConfigValueForTest } from '../config';
 
@@ -30,9 +30,9 @@ describe('which creates a pool serves', () => {
 
   test('anything that changes the browser itself takes the regular path', () => {
     const refused: Record<string, unknown>[] = [
-      { profileId: 'bpf_x' }, { fingerprint: { country: 'DE' } }, { fingerprint: false }, { viewport: { width: 800, height: 600 } },
+      { profileId: 'bpf_x' }, { fingerprint: { country: 'DE' } }, { fingerprint: false },
       { start_url: 'https://example.com' }, { extensions: [{ id: 'ext' }] }, { credentialIds: ['crd_1'] }, { web_bot_auth: true },
-      { solve_captchas: true }, { captcha: { mode: 'solve' } }, { mode: 'auto' }, { record: true }, { cdp_access: 'restricted' },
+      { solve_captchas: true }, { captcha: { solve: 'auto' }, solve_captchas: true }, { mode: 'auto' }, { record: true }, { cdp_access: 'restricted' },
       { console_events: true }, { persist: true }, { exclusive: true }, { prepare: () => {} }, { loadProfile: () => {} },
       { proxy: { type: 'custom', server: 'http://p:1' } }, { proxy: { type: 'managed' } }, { proxy: { type: 'managed', country: 'US', state: 'CA' } },
       { proxy: { type: 'managed', country: 'US', network: 'mobile' } }, { proxy: { type: 'managed', country: 'DE' } },
@@ -40,6 +40,46 @@ describe('which creates a pool serves', () => {
       { some_new_field: 1 },
     ];
     for (const input of refused) expect([input, poolBucketOf(input, ALL)]).toEqual([input, null]);
+  });
+
+  // Dev 2026-12-06: every create with captcha settings or a fingerprint went cold. What a pooled browser
+  // already is, or what the claim puts in before the hand-out, is served now.
+  test('the built-in CAPTCHA solving (installed at the claim) and a fingerprint the pooled browser already has are served', () => {
+    expect(poolBucketOf({ captcha: { solve: 'auto' } }, ALL)).toEqual({ kind: 'headless', country: null });
+    expect(poolBucketOf({ captcha: { solve: 'auto', max_solves: 3 }, proxy: { type: 'managed', country: 'US' } }, ALL)).toEqual({ kind: 'headless', country: 'US' });
+    // Its platform is the pool's (browsers.default_platform); a country only with that managed proxy's exit.
+    expect(poolBucketOf({ fingerprint: { platform: 'linux' } }, ALL, 'linux')).toEqual({ kind: 'headless', country: null });
+    expect(poolBucketOf({ fingerprint: { platform: 'windows' } }, ALL, 'windows')).toEqual({ kind: 'headless', country: null });
+    expect(poolBucketOf({ fingerprint: { country: 'us', platform: 'linux' }, proxy: { type: 'managed', country: 'US' } }, ALL, 'linux')).toEqual({ kind: 'headless', country: 'US' });
+    expect(poolBucketOf({ fingerprint: {} }, ALL)).toEqual({ kind: 'headless', country: null });
+  });
+
+  test('a fingerprint the pooled browser does not have, or CAPTCHA solving it cannot take, is the regular path', () => {
+    const refused: Array<[Record<string, unknown>, string]> = [
+      [{ fingerprint: { platform: 'mac' } }, 'linux'],
+      [{ fingerprint: { country: 'US' } }, 'linux'],
+      [{ fingerprint: { country: 'DE' }, proxy: { type: 'managed', country: 'US' } }, 'linux'],
+      [{ fingerprint: { timezone: 'Europe/Berlin' } }, 'linux'],
+      [{ fingerprint: { locale: 'de-DE' }, proxy: { type: 'managed', country: 'US' } }, 'linux'],
+      [{ fingerprint: false }, 'linux'],
+      [{ fingerprint: 'linux' }, 'linux'],
+      [{ captcha: 'auto' }, 'linux'],
+      [{ captcha: { solve: 'auto' }, auto: { mode: 'auto' } }, 'linux'],
+    ];
+    for (const [input, platform] of refused) expect([input, poolBucketOf(input, ALL, platform)]).toEqual([input, null]);
+  });
+
+  // A viewport: the claim sizes the running browser's windows (service.ts claimFromPool, which also keeps
+  // only pooled browsers whose screen holds the window). Headless and not restricted only.
+  test('a headless viewport is served; a restricted browser\'s, or one that is not an object, is the regular path', () => {
+    expect(poolBucketOf({ viewport: { width: 1280, height: 720 } }, ALL)).toEqual({ kind: 'headless', country: null });
+    expect(poolBucketOf({ viewport: { width: 1280, height: 720 }, proxy: { type: 'managed', country: 'US' }, captcha: { solve: 'auto' } }, ALL))
+      .toEqual({ kind: 'headless', country: 'US' });
+    const R = parseBuckets('headless,headless:restricted');
+    expect(poolBucketOf({ viewport: { width: 1280, height: 720 }, cdp_access: 'restricted' }, R)).toBeNull();
+    expect(poolBucketOf({ viewport: { width: 1280, height: 720 }, headful: true }, ALL)).toBeNull();
+    expect(poolBucketOf({ viewport: '1280x720' }, ALL)).toBeNull();
+    expect(poolBucketOf({ viewport: null }, ALL)).toEqual({ kind: 'headless', country: null });
   });
 
   test('only the configured buckets are served', () => {
@@ -124,6 +164,33 @@ describe('the keeper', () => {
       { orgId: 'org_a', key: 'headless:US/dddd', bucket: 'headless:US', n: 2 },
     ]);
   });
+  // limits.org_overrides[org].browserWarmPoolSize: an org that creates in bursts holds more than the
+  // platform's size (an org creating 50 at once needs 26 for its median create to be a claim).
+  test('each org fills to its own size', () => {
+    const cur = current({ org_a: { headless: 'headless/aaaa' }, org_b: { headless: 'headless/bbbb' } });
+    const rows = [row({}), row({ id: 'brw_b1', orgId: 'org_b', key: 'headless/bbbb' })];
+    const sizes: Record<string, number> = { org_a: 26, org_b: 2 };
+    expect(fillsNeeded(cur, rows, (o) => sizes[o], new Map([['org_a headless/aaaa', 5]]))).toEqual([
+      { orgId: 'org_a', key: 'headless/aaaa', bucket: 'headless', n: 21 },
+      { orgId: 'org_b', key: 'headless/bbbb', bucket: 'headless', n: 1 },
+    ]);
+  });
+
+  test('a pool above its org\'s size gives back its oldest ready browsers now, not at their TTL', () => {
+    const cur = current({ org_a: { headless: 'headless/aaaa' }, org_b: { headless: 'headless/bbbb' } });
+    const at = (s: number) => new Date(1_000_000 + s * 1000);
+    const rows = [
+      row({ id: 'brw_a3', readyAt: at(3) }), row({ id: 'brw_a1', readyAt: at(1) }), row({ id: 'brw_a2', readyAt: at(2) }),
+      // A fill in flight and a failed one are neither counted nor given back here.
+      row({ id: 'brw_a4', readyAt: null }), row({ id: 'brw_a5', failed: true }),
+      row({ id: 'brw_b1', orgId: 'org_b', key: 'headless/bbbb' }),
+    ];
+    const sizes: Record<string, number> = { org_a: 1, org_b: 4 };
+    expect(excessRows(cur, rows, (o) => sizes[o]).map((r) => r.id)).toEqual(['brw_a1', 'brw_a2']);
+    sizes.org_a = 3;
+    expect(excessRows(cur, rows, (o) => sizes[o])).toEqual([]);
+  });
+
   test('fills at once: 2 per org and 6 in all unless browsers.warm_pool_fills says more', () => {
     __setConfigValueForTest('browsers.warm_pool_fills', undefined);
     try {

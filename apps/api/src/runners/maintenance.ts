@@ -17,6 +17,8 @@
 //                     (images/pipeline.ts)
 //   warm templates    per-repository warm templates rebuilt when their inputs     every minute
 //                     change, retired and pruned (images/warm.ts)
+//   api allowance     API runner VMs' free monthly minutes credited against     every 30 min
+//                     what their usage was charged (allowance.ts)
 //
 // A task running when this process stops leading is told so (its signal
 // aborts): a build in flight is then recorded interrupted, never promoted by
@@ -34,6 +36,7 @@ import { prune } from './tests/ingest';
 import { testsConfig } from './tests/settings';
 import { pruneTokens } from './tests/token';
 import { checkLag } from './sharedcache/policy';
+import { allowancePass } from './allowance';
 import { pruneSpans } from './trace';
 // The image pipeline reaches the whole API (it builds through the templates
 // route); its tasks load it when they run, so reading this table does not.
@@ -59,6 +62,7 @@ export const TASKS = {
   'cache-upload-lag': { everyMs: 60_000, needsApp: false, run: async () => ({ behind: await checkLag() }) },
   'images': { everyMs: 60_000, needsApp: false, run: async (signal) => (await pipeline()).cycle(await imageBackend(), signal) },
   'warm-templates': { everyMs: 60_000, needsApp: true, run: async (signal) => { const w = await warm(); return { built: await w.warmCycle(await imageBackend(), w.githubSource(), signal) }; } },
+  'api-allowance': { everyMs: 30 * 60_000, needsApp: false, run: () => allowancePass() },
 } satisfies Record<string, Task>;
 export type TaskName = keyof typeof TASKS;
 /**

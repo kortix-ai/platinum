@@ -28,9 +28,9 @@ import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
+  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolOrgs, browserWarmPoolSizeFor, browsersEnabled, orgMayUseRegion,
 } from '../config';
-import { BROWSER_SANDBOX, RESTRICTED_GENERATION, type BrowserKind } from './image';
+import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { creditGateBlockReason } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
@@ -64,18 +64,25 @@ export const poolTtlMs = (): number => { try { return Math.max(2, cfgNumber(K.BR
 
 /**
  * What a create may ask for and still be served from the pool: what the claim sets (the row's name and
- * metadata, the sandbox's idle timeout and run time), and the bucket itself (headful, the managed
- * proxy's country, restricted CDP, this region). Anything else a create carries changes the browser
- * itself (a profile, a fingerprint, a viewport, a start page, extensions, credentials, request signing,
- * CAPTCHA solving or mode auto, a recording, console events, a custom or targeted proxy), so it takes
- * the regular path. A field a later change adds is not in this list, so it takes the regular path too.
+ * metadata, the sandbox's idle timeout and run time), what the claim applies before it hands the browser
+ * out (the built-in CAPTCHA solving, `captcha`: its agent goes in at the claim as at a create, after
+ * Chromium and the exit), what a pooled browser already is (a fingerprint whose platform is the pool's
+ * default platform and whose country is its managed proxy's), a headless viewport (the claim sizes the
+ * running browser's windows to it: only a pooled browser whose own screen holds that window is taken,
+ * service.ts claimFromPool), and the bucket itself (headful, the managed proxy's country, restricted
+ * CDP, this region). Anything else a create carries changes the browser itself (a profile, any other
+ * fingerprint, a restricted browser's viewport, a start page, extensions, credentials,
+ * request signing, solve_captchas or mode auto, a recording, console events, a custom or targeted
+ * proxy), so it takes the regular path. A field a later change adds is not in this list, so it takes
+ * the regular path too.
  */
-const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access']);
+const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access', 'captcha', 'fingerprint', 'viewport']);
 
-/** The pool a create can be served from, or null when it asks for anything a pooled browser lacks. */
-export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket[] = poolBuckets()): PoolBucket | null {
-  // fingerprint: false is "no fingerprint", not an absent field.
-  if (input.fingerprint !== undefined) return null;
+/** The pool a create can be served from, or null when it asks for anything a pooled browser lacks.
+ *  `platform`: the platform a pooled browser is drawn with (browsers.default_platform). */
+export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket[] = poolBuckets(), platform: string = browserDefaultPlatform()): PoolBucket | null {
+  // fingerprint: false is "no fingerprint", not an absent field: a pooled browser has one.
+  if (input.fingerprint === false || (input.fingerprint !== undefined && (typeof input.fingerprint !== 'object' || input.fingerprint === null))) return null;
   for (const [k, v] of Object.entries(input)) {
     if (v === undefined || v === null || v === false || (Array.isArray(v) && v.length === 0)) continue;
     if (!CLAIMABLE_FIELDS.has(k)) return null;
@@ -89,6 +96,25 @@ export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket
     if (Object.entries(p).some(([k, v]) => k !== 'type' && k !== 'country' && v !== undefined)) return null;
     country = p.country.toUpperCase();
   }
+  // A fingerprint the pooled browser already has: its platform is the pool's, and a country only where
+  // the managed proxy's exit is in it (the fill drew the place from that country and followed the exit).
+  // A timezone or locale of the caller's, or a country without that proxy, is another browser.
+  if (input.fingerprint !== undefined) {
+    const f = input.fingerprint as Record<string, unknown>;
+    for (const [k, v] of Object.entries(f)) {
+      if (v === undefined) continue;
+      if (k === 'platform') { if (v !== platform) return null; } else if (k === 'country') {
+        if (typeof v !== 'string' || !country || v.toUpperCase() !== country) return null;
+      } else return null;
+    }
+  }
+  // The built-in CAPTCHA solving (captcha.ts), which the claim installs; never with solve_captchas or auto,
+  // which a pooled browser cannot take (the first is in the CDP proxy from its start, the second is a mode).
+  if (input.captcha !== undefined && input.captcha !== null && (typeof input.captcha !== 'object' || input.solve_captchas || input.auto)) return null;
+  // A viewport is a headless browser's (a headful create with one is refused before this). Not a restricted
+  // one's: its windows are sized at its start only.
+  if (input.viewport !== undefined && input.viewport !== null
+    && (typeof input.viewport !== 'object' || input.headful || input.cdp_access === 'restricted')) return null;
   const b: PoolBucket = { kind: input.headful ? 'headful' : 'headless', country, ...(input.cdp_access === 'restricted' ? { restricted: true } : {}) };
   return buckets.some((x) => sameBucket(x, b)) ? b : null;
 }
@@ -106,6 +132,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     b: bucketName(b), t: templateId, r: region ?? '',
     camo: browserCamoWave(orgId), human: browserHumanLikeEnabled(orgId), act: browserActionSpeedEnabled(orgId),
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
+    // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
+    vcpu: browserVcpuFor(orgId),
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
@@ -126,6 +154,20 @@ export type ClaimFields = {
   sandboxMetadata: Record<string, unknown>;
   /** The create request's start: the row's created_at, as a regular create's. */
   createdAt: Date;
+  /** The built-in CAPTCHA solving the create asked for, written on the claimed row with its agent's token
+   *  hash, as a create inserts them (the token names the browser, so it is minted once the claim has
+   *  picked one). The browser is then not handed out yet: the row's ready mark is cleared and the
+   *  sandbox's billing held, as a cold create's are while its agent goes in, and the caller marks it
+   *  ready and starts its billing (billingHold.ts startBilling) once the agent is proven to run. Until
+   *  then a retry with its Idempotency-Key answers 409 in_progress, and an agent that cannot start fails
+   *  the create and deletes the browser, unbilled (forfeitUnbilled), as a cold create's would. */
+  captcha?: { settings: unknown; mint: (browserId: string) => { token: string; hash: string } };
+  /** The headless viewport the create asked for, written on the row as a create writes it. As with the
+   *  CAPTCHA solving, the browser is not handed out yet: the caller sizes its windows (image.ts
+   *  claimViewportCmd), then marks it ready and starts its billing. */
+  viewport?: { width: number; height: number };
+  /** Only these pooled browsers may be taken (a viewport: those whose screen holds its window). */
+  ids?: string[];
 };
 
 /**
@@ -139,11 +181,13 @@ export type ClaimFields = {
 export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false): Promise<boolean> {
   if (region && !orgMayUseRegion(orgId, region)) return false;
   if (b.country && !residentialProxyEnabled()) return false;
+  // The org's browser size (config.ts browserVcpuFor), as its sandbox create will ask.
+  const size = browserSpec(b.kind, browserVcpuFor(orgId)).sandbox;
   const [gate, paid, budget, room] = await Promise.all([
     isAdmin ? null : creditGateBlockReason(orgId),
     b.country ? residentialProxyPaidFor(orgId) : true,
     b.country ? residentialBudgetRefusal() : null,
-    orgPoolViolation(db, orgId, BROWSER_SANDBOX.cpu, BROWSER_SANDBOX.ram_mb, BROWSER_SANDBOX.disk_gb),
+    orgPoolViolation(db, orgId, size.cpu, size.ram_mb, size.disk_gb),
   ]);
   return !gate && paid && !budget && !room;
 }
@@ -157,22 +201,27 @@ export async function poolAdmits(orgId: string, b: PoolBucket, region: string | 
  * waits for the other. Null when none is ready. A unique-key conflict (another create with the same
  * Idempotency-Key) throws, and nothing is claimed.
  */
-export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string } | null> {
+export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string; captchaToken?: string } | null> {
   const caps = effectiveOrgPool(orgId, await regionSupply());
   return db.transaction(async (tx) => {
     // The org's admission lock, the one a cold create's admission takes (sandbox_spawn_check_pool):
     // claims and creates of one org go one at a time, so the room checked below is the room there is.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`);
     const now = new Date();
+    // Handed out by the claim itself, or (an agent to install, a viewport to apply) only once the caller has.
+    const handOut = !f.captcha && !f.viewport;
+    if (f.ids && !f.ids.length) return null;
+    const only = f.ids ? sql` AND p.id IN (${sql.join(f.ids.map((x) => sql`${x}`), sql`, `)})` : sql``;
     const pick = sql`(SELECT p.id FROM ${browsers} p JOIN ${sandboxes} s ON s.id = p.sandbox_id
       WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
         AND p.ready_at IS NOT NULL AND p.chromium_answered_at IS NOT NULL
-        AND s.deleted_at IS NULL AND s.state = 'running' AND s.metadata->>'pool' = 'true'
+        AND s.deleted_at IS NULL AND s.state = 'running' AND s.metadata->>'pool' = 'true'${only}
       ORDER BY p.ready_at, p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED)`;
     const [row] = await tx.update(browsers).set({
       poolKey: null, name: f.name, metadata: f.metadata, idleTimeoutMinutes: f.idleTimeoutMinutes,
       idempotencyKey: f.idempotencyKey, actorKey: f.actorKey, createdBy: f.createdBy,
-      createdAt: f.createdAt, readyAt: now, updatedAt: now, lastError: null,
+      createdAt: f.createdAt, readyAt: handOut ? now : null, updatedAt: now, lastError: null,
+      ...(f.viewport ? { viewport: f.viewport } : {}),
     }).where(and(sql`${browsers.id} = ${pick}`, eq(browsers.orgId, orgId)))
       .returning({ id: browsers.id, sandboxId: browsers.sandboxId });
     if (!row?.sandboxId) return null;
@@ -193,14 +242,31 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
       SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
         ${caps.maxTotalCpu}::bigint, ${caps.maxTotalRamMb}::bigint, ${caps.maxTotalDiskGb}::bigint)`) as unknown as Array<{ admitted: boolean }>;
     if (!room?.admitted) throw new PoolClaimRace();
+    // Not handed out yet: held from here until the caller's ready mark lifts it (the sampler skips a held
+    // watermark), so the agent's install is never billed, and a failed one costs nothing.
     await tx.execute(sql`
       UPDATE sandbox_billing_watermark SET billed_through = ${now.toISOString()}::timestamptz,
-             storage_billed_through = ${now.toISOString()}::timestamptz, updated_at = now()
+             storage_billed_through = ${now.toISOString()}::timestamptz, updated_at = now()${handOut ? sql`` : sql`, held = TRUE`}
        WHERE sandbox_id = ${row.sandboxId}`);
+    // The CAPTCHA solving the create asked for, as a create inserts it: with the claim, never apart from it.
+    if (f.captcha) {
+      const cap = f.captcha.mint(row.id);
+      await tx.update(browsers).set({ captcha: f.captcha.settings as never, captchaTokenHash: cap.hash }).where(eq(browsers.id, row.id));
+      return { id: row.id, sandboxId: row.sandboxId, captchaToken: cap.token };
+    }
     return { id: row.id, sandboxId: row.sandboxId };
   }).catch((e) => { if (e instanceof PoolClaimRace) return null; throw e; });
 }
 class PoolClaimRace extends Error {}
+
+/** The org's claimable pooled browsers of the key (as claimPooled picks them, unlocked) and the machine
+ *  each was drawn from: a viewport's claim keeps those whose screen holds its window. */
+export async function pooledMachines(orgId: string, key: string): Promise<Array<{ id: string; machine: unknown }>> {
+  return db.select({ id: browsers.id, machine: browsers.fingerprint }).from(browsers)
+    .where(and(eq(browsers.orgId, orgId), eq(browsers.poolKey, key), isNull(browsers.deletedAt), isNull(browsers.failedAt),
+      isNotNull(browsers.readyAt), isNotNull(browsers.chromiumAnsweredAt)))
+    .orderBy(asc(browsers.readyAt), asc(browsers.id)).limit(64);
+}
 
 /** A pooled row as the keeper sees it. */
 export type PooledRow = { id: string; orgId: string; key: string; readyAt: Date | null; answered: boolean; createdAt: Date; sandboxRunning: boolean; failed?: boolean };
@@ -238,10 +304,29 @@ export function retireReason(r: PooledRow, current: Map<string, Map<string, stri
   return null;
 }
 
-/** How many fills each (org, key) needs now: size less what it has, ready or filling. */
-export function fillsNeeded(current: Map<string, Map<string, string | null>>, rows: PooledRow[], size: number, inflight: Map<string, number>): Array<{ orgId: string; key: string; bucket: string; n: number }> {
-  const out: Array<{ orgId: string; key: string; bucket: string; n: number }> = [];
+/** The ready pooled browsers above their org's size, oldest first in each (org, key): a size lowered
+ *  (an org's own browserWarmPoolSize, say from 40 to 4) gives them back now rather than at their TTL. */
+export function excessRows(current: Map<string, Map<string, string | null>>, rows: PooledRow[], sizeOf: (orgId: string) => number): PooledRow[] {
+  const out: PooledRow[] = [];
   for (const [orgId, keys] of current) {
+    const size = sizeOf(orgId);
+    for (const key of keys.values()) {
+      if (!key) continue;
+      const ready = rows.filter((r) => r.orgId === orgId && r.key === key && r.readyAt && !r.failed)
+        .sort((a, b) => a.readyAt!.getTime() - b.readyAt!.getTime() || (a.id < b.id ? -1 : 1));
+      out.push(...ready.slice(0, Math.max(0, ready.length - size)));
+    }
+  }
+  return out;
+}
+
+/** How many fills each (org, key) needs now: the org's size (one for all, or each org's own) less what
+ *  it has, ready or filling. */
+export function fillsNeeded(current: Map<string, Map<string, string | null>>, rows: PooledRow[], size: number | ((orgId: string) => number), inflight: Map<string, number>): Array<{ orgId: string; key: string; bucket: string; n: number }> {
+  const out: Array<{ orgId: string; key: string; bucket: string; n: number }> = [];
+  const sizeOf = typeof size === 'number' ? () => size : size;
+  for (const [orgId, keys] of current) {
+    const size = sizeOf(orgId);
     for (const [bucket, key] of keys) {
       if (!key) continue;
       const have = rows.filter((r) => r.orgId === orgId && r.key === key && !r.failed).length;
@@ -286,11 +371,14 @@ async function serviceDeps(): Promise<KeeperDeps> {
 /** One pass: retire what must go, start the fills each granted org's pools need. The fills run on. */
 export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Promise<{ retired: string[]; started: number }> {
   const d = deps ?? await serviceDeps();
-  const size = poolSize();
   const buckets = poolBuckets();
   const current = new Map<string, Map<string, string | null>>();
+  // Each org's own size (limits.org_overrides[org].browserWarmPoolSize, else browsers.warm_pool_size):
+  // read once a pass. Only orgs with one above 0 are here (browserWarmPoolOrgs).
+  const sizes = new Map<string, number>();
   // An org with Browsers off (flags.browsers_enabled, its override) gets no pool: its pooled ones are retired.
-  for (const orgId of size > 0 ? browserWarmPoolOrgs().filter((o) => browsersEnabled(o, false)) : []) {
+  for (const orgId of browserWarmPoolOrgs().filter((o) => browsersEnabled(o, false))) {
+    sizes.set(orgId, browserWarmPoolSizeFor(orgId));
     const keys = new Map<string, string | null>();
     // A bucket the org may not have now (poolAdmits: credit, region, residential, room) is left out:
     // its pooled browsers are retired and none is filled. One bucket's answer never stops another's.
@@ -307,11 +395,14 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
     if (!why) continue;
     if (await d.retire(r.orgId, r.id, why).catch((e) => { console.warn(`[browsers] warm pool: retiring ${r.id}: ${(e as Error).message}`); return false; })) retired.push(r.id);
   }
+  for (const r of excessRows(current, rows.filter((x) => !retired.includes(x.id)), (o) => sizes.get(o) ?? 0)) {
+    if (await d.retire(r.orgId, r.id, 'its org\'s pool is above its size').catch((e) => { console.warn(`[browsers] warm pool: retiring ${r.id}: ${(e as Error).message}`); return false; })) retired.push(r.id);
+  }
   const kept = rows.filter((r) => !retired.includes(r.id));
   let started = 0;
   const limits = fillLimits();
   let total = [...inflight.values()].reduce((a, b) => a + b, 0);
-  for (const need of fillsNeeded(current, kept, size, inflight)) {
+  for (const need of fillsNeeded(current, kept, (o) => sizes.get(o) ?? 0, inflight)) {
     const b = buckets.find((x) => bucketName(x) === need.bucket)!;
     // Backed off per bucket: a failing one (its residential exits down) does not hold the others up.
     const boKey = `${need.orgId} ${need.bucket}`;

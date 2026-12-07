@@ -104,7 +104,8 @@ const CreateBody = CreateFields.extend({ web_bot_auth: WebBotAuthBody.optional()
 // `live`: the live template of that class (browsers/liveImage.ts), baked now when it has none,
 // whatever browsers.live_image says: the giga check browsers.live_image_randomness proves a host's
 // CPU vendor on it before the flag may take effect there.
-const TemplateBody = z.object({ headful: z.boolean().default(false), live: z.enum(['us-en-managed', 'us-en-bare']).optional() }).strict();
+// vcpu: a size's own template (browsers/image.ts browserSpec), 2 (the default) or 4.
+const TemplateBody = z.object({ headful: z.boolean().default(false), live: z.enum(['us-en-managed', 'us-en-bare']).optional(), vcpu: z.union([z.literal(2), z.literal(4)]).default(2) }).strict();
 
 const CdpBody = z.object({
   ttl_seconds: z.number().int().min(60).max(86400).default(DEFAULT_CDP_TTL_S),
@@ -305,7 +306,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!parsed.success) return bad(c, parsed.error);
     const out = parsed.data.live
       ? await (await import('../browsers/liveImage')).liveTemplateNow(parsed.data.live, auth)
-      : await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
+      : await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless', parsed.data.vcpu);
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })
@@ -393,7 +394,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .delete('/:id', async (c) => {
     const id = c.req.param('id');
-    const res = await held(c, () => answer(c, () => deleteBrowser(c.get('auth'), id)));
+    // Instant release (browserInstantReleaseEnabled): an org that has it is answered `deleting`
+    // before its sandbox goes.
+    const res = await held(c, () => answer(c, () => deleteBrowser(c.get('auth'), id, undefined, { instant: true })));
     await audit(c, 'browser.delete', on(id, res.status < 400));
     return res;
   });
