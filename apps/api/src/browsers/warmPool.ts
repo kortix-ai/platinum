@@ -28,9 +28,9 @@ import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browserWarmPoolSizeFor, browsersEnabled, orgMayUseRegion,
+  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolOrgs, browserWarmPoolSizeFor, browsersEnabled, orgMayUseRegion,
 } from '../config';
-import { BROWSER_SANDBOX, RESTRICTED_GENERATION, type BrowserKind } from './image';
+import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { creditGateBlockReason } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
@@ -133,6 +133,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     b: bucketName(b), t: templateId, r: region ?? '',
     camo: browserCamoWave(orgId), human: browserHumanLikeEnabled(orgId), act: browserActionSpeedEnabled(orgId),
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
+    // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
+    vcpu: browserVcpuFor(orgId),
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
@@ -180,11 +182,13 @@ export type ClaimFields = {
 export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false): Promise<boolean> {
   if (region && !orgMayUseRegion(orgId, region)) return false;
   if (b.country && !residentialProxyEnabled()) return false;
+  // The org's browser size (config.ts browserVcpuFor), as its sandbox create will ask.
+  const size = browserSpec(b.kind, browserVcpuFor(orgId)).sandbox;
   const [gate, paid, budget, room] = await Promise.all([
     isAdmin ? null : creditGateBlockReason(orgId),
     b.country ? residentialProxyPaidFor(orgId) : true,
     b.country ? residentialBudgetRefusal() : null,
-    orgPoolViolation(db, orgId, BROWSER_SANDBOX.cpu, BROWSER_SANDBOX.ram_mb, BROWSER_SANDBOX.disk_gb),
+    orgPoolViolation(db, orgId, size.cpu, size.ram_mb, size.disk_gb),
   ]);
   return !gate && paid && !budget && !room;
 }

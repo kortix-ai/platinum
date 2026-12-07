@@ -80,7 +80,7 @@ export class PlatinumClient {
   get baseUrl(): string { return this.o.baseUrl; }
 
   async request<T>(method: string, path: string, opts: {
-    base?: string; body?: unknown; query?: Record<string, string | number>; timeoutMs?: number;
+    base?: string; body?: unknown; query?: Record<string, string | number>; timeoutMs?: number; headers?: Record<string, string>;
   } = {}): Promise<T> {
     // Joined as strings: `new URL('/v1/…', base)` would drop a path prefix on base.
     const url = new URL((opts.base ?? this.o.baseUrl).replace(/\/+$/, '') + path);
@@ -93,6 +93,7 @@ export class PlatinumClient {
           authorization: `Bearer ${this.o.apiKey}`,
           'user-agent': this.o.userAgent ?? 'platinum-buildkite-scaler/0.1',
           ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...(opts.headers ?? {}),
         },
         body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
         signal: AbortSignal.timeout(opts.timeoutMs ?? this.timeoutMs),
@@ -126,10 +127,12 @@ export class PlatinumClient {
     }
   }
 
-  /** Create a runner VM. Not retried: a retried create is a second VM. A
-   *  capacity refusal (429/503) or a cap (402/403) surfaces to the caller,
-   *  which leaves the job scheduled for the next pass. */
-  async createRunner(req: RunnerCreate): Promise<CreatedRunner> {
+  /** Create a runner VM under `idempotencyKey`. Not retried here: the caller
+   *  keeps the key (persisted before this call) and sends it again on a later
+   *  pass, so a create whose answer was lost is answered the VM it made, never
+   *  a second one. A capacity refusal (429/503) or a cap (402/403) surfaces to
+   *  the caller, which leaves the job scheduled for the next pass. */
+  async createRunner(req: RunnerCreate, idempotencyKey: string): Promise<CreatedRunner> {
     const body: Record<string, unknown> = {
       runner: {
         size: req.size,
@@ -147,6 +150,7 @@ export class PlatinumClient {
       body,
       query: { wait_for_state: 'running', wait_timeout_ms: CREATE_WAIT_MS },
       timeoutMs: CREATE_WAIT_MS + 30_000,
+      headers: { 'idempotency-key': idempotencyKey },
     });
     if (!r || typeof r.id !== 'string') throw new PlatinumApiError(0, 'bad_response', 'create returned no sandbox id', r);
     return {

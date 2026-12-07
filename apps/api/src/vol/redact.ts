@@ -68,7 +68,7 @@
 // until the sweep (48 h unreferenced, then 48 h in trash), in shared format 2
 // packs until a repack, and in host block caches until evicted
 // (docs/volumes.md "Redact versions").
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { createHash } from 'node:crypto';
 import { db } from '../db/client';
@@ -561,6 +561,12 @@ export async function finishRedaction(id: string): Promise<RedactionRow | null> 
     }).where(and(inArray(volumeCommits.id, rec.commits), eq(volumeCommits.volumeId, rec.volumeId)));
     const tags = await tx.delete(volumeTags).where(and(eq(volumeTags.volumeId, rec.volumeId), inArray(volumeTags.commitId, rec.commits))).returning({ name: volumeTags.name });
     await tx.delete(volumeCommitMeta).where(inArray(volumeCommitMeta.commitId, rec.commits));
+    // A kept holder's bodies held since its flush describe the content before
+    // the scrub (its old image.json among them): served by sha, or written
+    // back by a check, they would undo it. Its new image.json is unflushed.
+    if (scrubbed.length) {
+      await tx.delete(volumeCommitMeta).where(and(inArray(volumeCommitMeta.commitId, scrubbed.map((h) => h.commitId)), isNotNull(volumeCommitMeta.flushedAt)));
+    }
     const subs = await tx.delete(volumeSubimages).where(and(eq(volumeSubimages.volumeId, rec.volumeId),
       sql`${volumeSubimages.commitId} = ANY(${idArray(changed)})`)).returning({ c: volumeSubimages.commitId, p: volumeSubimages.subPath });
     const pending = {

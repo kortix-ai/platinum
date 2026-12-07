@@ -17,7 +17,7 @@ import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
 import { K, cfgNumber, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
-import { BROWSER_KINDS, BROWSER_TEMPLATE_PREFIXES, HEADFUL_TEMPLATE_PREFIXES } from "./browsers/image";
+import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, browserSpec } from "./browsers/image";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -668,7 +668,7 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
 // that is merely named like one keeps the default.
 export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | null }): boolean {
   return !cfg.ownerOrgId
-    && [...BROWSER_TEMPLATE_PREFIXES, ...HEADFUL_TEMPLATE_PREFIXES].some((p) => cfg.template.startsWith(p));
+    && ALL_BROWSER_TEMPLATE_PREFIXES.some((p) => cfg.template.startsWith(p));
 }
 
 /**
@@ -734,8 +734,9 @@ export function hostSnapshotsFrom(snaps: unknown, pageCacheV: unknown): HostSnap
   };
 }
 
-/** The global templates the current browser recipes build, one per kind. */
-const CURRENT_BROWSER_TEMPLATES: ReadonlySet<string> = new Set(Object.values(BROWSER_KINDS).map((k) => k.template));
+/** The global templates the current browser recipes build, one per kind and size (image.ts browserSpec). */
+const CURRENT_BROWSER_TEMPLATES: ReadonlySet<string> = new Set(
+  (Object.keys(BROWSER_KINDS) as Array<keyof typeof BROWSER_KINDS>).flatMap((k) => BROWSER_VCPUS.map((v) => browserSpec(k, v).template)));
 
 /** A current browser template's snapshot this host baked with the cache dropped, on a host that now keeps it. */
 export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null }, inv?: HostSnapshots): boolean {

@@ -38,6 +38,8 @@ let notResident = false;
 let unexposed = false;
 // The sandbox route refuses a delete (a host that does not answer): a failed create's cleanup fails.
 let sandboxDeleteRefused = false;
+// The sandbox route makes the sandbox, then answers 503 with no id (its database connection lost after the commit).
+let errorAfterCreate = false;
 let templateId = '';
 // Templates a test made besides templateId, removed once their sandboxes are.
 const moreTemplates: string[] = [];
@@ -96,6 +98,7 @@ mock.module('../compat/core/dispatch', () => ({
                WHERE id = ${id}`;
       if (held === true) await pg`UPDATE sandbox_billing_watermark SET held = true WHERE sandbox_id = ${id}`;
       lastSandbox = id;
+      if (errorAfterCreate) return { status: 503, body: { error: 'database connection reset, retry', code: 'unavailable' } };
       // A create whose hold saw the box running exposes the port and says so.
       return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
@@ -2375,6 +2378,62 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
 }, 20_000);
 
 
+dbTest('a release builds its browser templates before it takes traffic: every missing kind is built and waited for; a failed build, the timeout or Browsers off end the wait', async () => {
+  const { prebuildBrowserTemplates } = await import('../browsers/service');
+  // Both kinds' current templates out of the way, as after a release that changed both recipes.
+  const moved = await pg`UPDATE templates SET name = name || '-moved' WHERE org_id IS NULL AND name IN (${BROWSER_TEMPLATE}, ${HEADFUL_TEMPLATE}) RETURNING id`;
+  let clock = 0;
+  const now = () => clock;
+  const drive = (then: () => Promise<void>) => async (ms: number) => { clock += ms; await then(); };
+  await Bun.sleep(300); // a build an earlier test started in the background has landed: not this test's
+  for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+  builds.length = 0;
+  try {
+    await setFlag(false);
+    expect(await prebuildBrowserTemplates({ timeoutMs: 60_000, now, sleep: drive(async () => {}) })).toMatchObject({ outcome: 'skipped', why: 'Browsers are off' });
+    expect(builds).toEqual([]);
+    await setFlag(true);
+    builds.length = 0;
+
+    // Missing: both builds start (the keeper's own request), and the wait ends once both are ready.
+    let polls = 0;
+    const r = await prebuildBrowserTemplates({ timeoutMs: 600_000, pollMs: 5_000, now, sleep: drive(async () => {
+      if (++polls === 2) for (const b of builds) await pg`UPDATE templates SET state = 'ready' WHERE id = ${b.id}`;
+    }) });
+    expect(r.outcome).toBe('ready');
+    expect(r.kinds).toEqual({ headless: 'ready', headful: 'ready' });
+    expect(builds.map((b) => [b.route, b.body.name]).sort()).toEqual([['/from-spec', BROWSER_TEMPLATE], ['/from-spec', HEADFUL_TEMPLATE]].sort());
+    expect(polls).toBe(2);
+    // Ready: nothing built, nothing waited for.
+    const built = builds.length;
+    expect(await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => { throw new Error('waited'); }) })).toMatchObject({ outcome: 'ready' });
+    expect(builds.length).toBe(built);
+
+    // A build that fails ends the wait at once: the release goes out, its keeper retries after the swap.
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    const f = await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => {
+      await pg`UPDATE templates SET state = 'failed' WHERE id = ${builds[0].id}`;
+    }) });
+    expect(f.outcome).toBe('failed');
+    expect(Object.values(f.kinds).some((s) => s!.startsWith('failed'))).toBe(true);
+
+    // Still building at the timeout: the wait ends, and the release goes out.
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    const start = clock;
+    const t = await prebuildBrowserTemplates({ timeoutMs: 30_000, pollMs: 5_000, now, sleep: drive(async () => {}) });
+    expect(t.outcome).toBe('timeout');
+    expect(t.kinds).toEqual({ headless: 'building', headful: 'building' });
+    expect(clock - start).toBe(30_000);
+  } finally {
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    for (const m of moved) await pg`UPDATE templates SET name = regexp_replace(name, '-moved$', '') WHERE id = ${m.id}`;
+    await setFlag(true);
+  }
+}, 30_000);
+
 dbTest('a headful create runs on the headful template alone and reads back headful', async () => {
   await setFlag(true);
   bootState = 'running';
@@ -3282,4 +3341,25 @@ dbTest('instant release: a teardown that did not land is retried by retryLostRel
     sandboxDeleteRefused = false;
     await overrides({}); await loadConfig();
   }
+});
+
+dbTest('a sandbox create that answers 503 after making the sandbox: the browser fails and its sandbox is deleted, never left running without a row', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  calls.length = 0;
+  errorAfterCreate = true;
+  let r: Awaited<ReturnType<typeof call>>;
+  try { r = await call(orgA, 'POST', '/v1/browsers', { name: 'error-after-create' }); }
+  finally { errorAfterCreate = false; }
+  expect(r.status).toBeGreaterThanOrEqual(500);
+  const sid = lastSandbox;
+  const [s] = await pg`SELECT deleted_at, metadata->>'browser_id' AS bid FROM sandboxes WHERE id = ${sid}`;
+  expect(s.bid).toBeTruthy();
+  // The sandbox the create made is deleted through the sandbox route, and the browser row stays, failed.
+  expect(s.deleted_at).not.toBeNull();
+  expect(calls.some((x) => x.method === 'DELETE' && x.path === `/${sid}`)).toBe(true);
+  const [b] = await pg`SELECT failed_at, sandbox_id FROM browsers WHERE id = ${s.bid}`;
+  expect(b).toBeTruthy();
+  expect(b.failed_at).not.toBeNull();
+  expect(b.sandbox_id).toBe(sid);
 });

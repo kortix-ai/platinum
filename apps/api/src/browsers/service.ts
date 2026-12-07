@@ -34,15 +34,16 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
+  browserSpec, DEFAULT_BROWSER_VCPU, type BrowserVcpu,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
-  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, claimViewportCmd,
+  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
 import {
   checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
@@ -59,7 +60,7 @@ import { installExtensions } from './extensionsGuest';
 import { freshResidentialExit, profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
-import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
+import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
 import { solverConfigured } from './captchaSolver';
@@ -255,13 +256,17 @@ const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, qu
 // ── template ────────────────────────────────────────────────────────────────
 
 /** The template a create runs on. Its region is the one a create that names none inherits. */
-type BrowserTemplate = { id: string; name: string; region: string | null };
+type BrowserTemplate = { id: string; name: string; region: string | null; vcpu?: BrowserVcpu };
+
+/** A kind at a size: the default size is BROWSER_KINDS[kind] itself, a bigger one its own template
+ *  (image.ts browserSpec). */
+const kindSpec = (kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) => (vcpu === DEFAULT_BROWSER_VCPU ? BROWSER_KINDS[kind] : browserSpec(kind, vcpu));
 
 // Each kind (image.ts BROWSER_KINDS) has its own template and its own earlier recipes; the
 // prefixes do not overlap, so one kind's template never serves the other's create.
-async function currentTemplate(kind: BrowserKind) {
+async function currentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) {
   const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
-    .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template), inArray(templates.state, ['ready', 'building'])))
+    .where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
 }
@@ -300,7 +305,7 @@ const lastLogLine = (log: string | null) => (log ?? '').trim().split('\n').pop()
 // rows cannot count it: this process does, per kind, until a build is accepted or the template
 // is ready or building. A failed build leaves a failed row, which every control plane can count.
 type Refusals = { count: number; at: number; reason: string };
-const refusals = new Map<BrowserKind, Refusals>();
+const refusals = new Map<string, Refusals>();
 
 // The one way a template gets built without an operator asking: the current template of a kind,
 // on the home region, when it is missing (never built, or a recipe this deploy changed), or when
@@ -310,18 +315,21 @@ const refusals = new Map<BrowserKind, Refusals>();
 // none for a check that waits. The home region leader's keeper calls it at boot and every
 // TEMPLATE_CHECK_MS, switching Browsers on calls it (as the admin who did), and so does a create
 // that finds the current template missing. Resolves once the templates route answered.
-const upgrading = new Map<BrowserKind, Promise<void>>();
-function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx): Promise<void> {
+const upgrading = new Map<string, Promise<void>>();
+/** A kind at a size, as the build state below is kept: "headless", "headless@4". */
+const sizeKey = (kind: BrowserKind, vcpu: BrowserVcpu) => (vcpu === DEFAULT_BROWSER_VCPU ? kind : `${kind}@${vcpu}`);
+function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<void> {
   if (!isHomeRegion()) return Promise.resolve();
-  const running = upgrading.get(kind);
+  const key = sizeKey(kind, vcpu);
+  const running = upgrading.get(key);
   if (running) return running;
-  const name = BROWSER_KINDS[kind].template;
+  const name = kindSpec(kind, vcpu).template;
   const build = (async () => {
     const rows = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
       .from(templates).where(and(isNull(templates.orgId), eq(templates.name, name))).orderBy(desc(templates.createdAt)).limit(FAILED_ROWS_READ);
-    if (rows[0] && rows[0].state !== 'failed') { refusals.delete(kind); return; }
+    if (rows[0] && rows[0].state !== 'failed') { refusals.delete(key); return; }
     const failedRows = rows.findIndex((r) => r.state !== 'failed');
-    const refused = refusals.get(kind);
+    const refused = refusals.get(key);
     const failures = (failedRows === -1 ? rows.length : failedRows) + (refused?.count ?? 0);
     const lastAt = Math.max(rows[0]?.createdAt.getTime() ?? 0, refused?.at ?? 0);
     if (failures > 0 && Date.now() - lastAt < buildRetryMs(failures)) return;
@@ -330,27 +338,30 @@ function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx): Promise<void> {
     let reason: string | null = null;
     try {
       const auth: AuthCtx = { ...(as ?? { apiKeyId: null }), orgId: as?.orgId || await getAdminOrgId(), role: 'admin' };
-      const r = await buildTemplate(auth, kind);
+      const r = await buildTemplate(auth, kind, vcpu);
       if (r.status >= 400) reason = `the templates route refused it (${r.status}: ${String(r.body?.error ?? JSON.stringify(r.body)).slice(0, 200)})`;
     } catch (e) { reason = `the build request failed (${(e as Error).message})`; }
     if (reason) {
-      refusals.set(kind, { count: (refused?.count ?? 0) + 1, at: Date.now(), reason });
+      refusals.set(key, { count: (refused?.count ?? 0) + 1, at: Date.now(), reason });
       console.warn(`[browsers] template ${name}: build attempt ${failures + 1} failed: ${reason}; next attempt in ${minutes(buildRetryMs(failures + 1))}`);
       return;
     }
-    refusals.delete(kind);
+    refusals.delete(key);
     if (failures) console.warn(`[browsers] template ${name}: building it again, attempt ${failures + 1} after ${failures} failed in a row (last: ${last}); if it fails, the next waits ${minutes(buildRetryMs(failures + 1))}`);
     else console.log(`[browsers] template ${name} is not built; building it`);
   })().catch((e) => console.warn(`[browsers] template ${name}: could not read its builds: ${(e as Error).message}`))
-    .finally(() => { upgrading.delete(kind); });
-  upgrading.set(kind, build);
+    .finally(() => { upgrading.delete(key); });
+  upgrading.set(key, build);
   return build;
 }
 
 /** Start the build of every kind's current template that needs one (startUpgradeBuild), as `as`
  *  when given: switching Browsers on passes its admin, so the build's audit row names them. */
 export async function buildBrowserTemplates(as?: AuthCtx): Promise<void> {
-  await Promise.all((Object.keys(BROWSER_KINDS) as BrowserKind[]).map((kind) => startUpgradeBuild(kind, as)));
+  // The 4 vCPU templates (browserSpec) only while an org has 4 vCPU browsers (config.ts browserVcpuFor):
+  // each is a whole template build and a capture on every host.
+  const sizes: BrowserVcpu[] = browserVcpu4Anywhere() ? [DEFAULT_BROWSER_VCPU, 4] : [DEFAULT_BROWSER_VCPU];
+  await Promise.all((Object.keys(BROWSER_KINDS) as BrowserKind[]).flatMap((kind) => sizes.map((v) => startUpgradeBuild(kind, as, v))));
 }
 
 /** One pass of the keeper: every kind's current template is built before any create asks for it.
@@ -363,6 +374,48 @@ export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<b
   // everywhere and none exists.
   await keepLiveTemplates().catch((e) => console.warn(`[browsers] live template keeper failed: ${(e as Error).message}`));
   return true;
+}
+
+/**
+ * A release's browser templates built before the release takes traffic. Until a recipe's template
+ * is ready, a create that needs the current recipe (a proxy, restricted CDP, request signing,
+ * CAPTCHA solving, a recording, a viewport or extensions: readyTemplate's needsCurrent) answers 503
+ * browser_template_unavailable, because the previous recipe's guest may not do what this release's
+ * create asks of it (a restricted filter, the proxy's DNS policy). Built only after the swap, that
+ * was a window of every release that changed a recipe: Prod b3a3f49cb, 2026-12-06, restricted and
+ * proxy creates of the Kortix Dev org refused from 22:54:46 to 22:56:17.
+ *
+ * So infra/deploy-bundle.sh runs this (scripts/prebuild-browser-templates.ts, the new tree, the
+ * node's own env) on every region's first node after the migrations and before any swap. On the
+ * home region it starts each kind's current template the way the leader's keeper would
+ * (startUpgradeBuild: same request, same retry rules) and waits until every kind is ready; the old
+ * release keeps serving meanwhile, on its own templates, which a new name never touches. It never
+ * holds a release for long: a refused or failed build, Browsers off, or `timeoutMs` passed end the
+ * wait, and the release goes out as it did before, its keeper building after the swap. Elsewhere
+ * it does nothing (only the home region builds). What it found, per kind.
+ */
+export type PrebuildOutcome = 'ready' | 'skipped' | 'failed' | 'timeout';
+export async function prebuildBrowserTemplates(opts: {
+  timeoutMs: number; pollMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void>;
+}): Promise<{ outcome: PrebuildOutcome; why: string; kinds: Partial<Record<BrowserKind, string>> }> {
+  if (!isHomeRegion()) return { outcome: 'skipped', why: `not the home region (${PT_HOME_REGION}): it builds the browser templates`, kinds: {} };
+  if (!cfgBool(K.BROWSERS_ENABLED)) return { outcome: 'skipped', why: 'Browsers are off', kinds: {} };
+  const now = opts.now ?? Date.now, sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const kindsAll = Object.keys(BROWSER_KINDS) as BrowserKind[];
+  const t0 = now();
+  for (;;) {
+    const kinds: Partial<Record<BrowserKind, string>> = {};
+    for (const kind of kindsAll) {
+      let t = await currentTemplate(kind);
+      if (t?.state !== 'ready') { await startUpgradeBuild(kind); t = await currentTemplate(kind); }
+      kinds[kind] = t?.state ?? (refusals.get(kind) ? `refused: ${refusals.get(kind)!.reason}` : `failed: ${(await lastFailure(kind))?.reason ?? 'no build'}`);
+    }
+    const states = Object.values(kinds);
+    if (states.every((s) => s === 'ready')) return { outcome: 'ready', why: `ready after ${Math.round((now() - t0) / 1000)} s`, kinds };
+    if (states.some((s) => s !== 'ready' && s !== 'building')) return { outcome: 'failed', why: 'a build was refused or failed: the keeper builds after the swap, as before', kinds };
+    if (now() - t0 >= opts.timeoutMs) return { outcome: 'timeout', why: `still building after ${Math.round(opts.timeoutMs / 1000)} s: the keeper takes over after the swap`, kinds };
+    await sleep(opts.pollMs ?? 5_000);
+  }
 }
 
 /** How often the keeper checks every kind's current template. */
@@ -393,7 +446,7 @@ async function lastFailure(kind: BrowserKind): Promise<{ id: string | null; reas
   const [last] = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
     .from(templates).where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template)))
     .orderBy(desc(templates.createdAt)).limit(1);
-  const refused = refusals.get(kind);
+  const refused = refusals.get(sizeKey(kind, DEFAULT_BROWSER_VCPU));
   if (refused && refused.at >= (last?.createdAt.getTime() ?? 0)) return { id: null, reason: refused.reason };
   return last?.state === 'failed' ? { id: last.id, reason: lastLogLine(last.buildLogs) } : null;
 }
@@ -420,22 +473,31 @@ function templateUnavailable(auth: AuthCtx, kind: BrowserKind, failure: { id: st
 // the home region (its leader normally started it at boot), and a create nothing serves waits.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
-async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<BrowserTemplate> {
+async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<BrowserTemplate> {
+  // A bigger browser (config.ts browserVcpuFor): its own template, whose capture is taken at its size, so
+  // a create restores it. Until that is built (its first minutes for the org, or after a deploy that
+  // changed the recipe), the kind's own template serves it at that size: a cold boot (a capture restores
+  // only at the size it was taken at, sandboxes.ts), so slower to start, never smaller.
+  if (vcpu !== DEFAULT_BROWSER_VCPU) {
+    const sized = await currentTemplate(kind, vcpu);
+    if (sized?.state === 'ready') return { id: sized.id, name: kindSpec(kind, vcpu).template, region: sized.region, vcpu };
+    if (!sized) void startUpgradeBuild(kind, undefined, vcpu);
+  }
   const name = BROWSER_KINDS[kind].template;
   const t = await currentTemplate(kind);
-  if (t?.state === 'ready') return { id: t.id, name, region: t.region };
+  if (t?.state === 'ready') return { id: t.id, name, region: t.region, vcpu };
   if (!t) void startUpgradeBuild(kind);
   const previous = await previousTemplate(kind);
-  if (previous && !needsCurrent) return previous;
+  if (previous && !needsCurrent) return { ...previous, vcpu };
   throw templateUnavailable(auth, kind, t ? null : await lastFailure(kind), !!previous);
 }
 
 /** The operator path: build the pinned global template of a kind through the real templates route
  *  (admin only, checked there too). Optional: the home region builds it by itself. Elsewhere it
  *  only reads it: a build there would pin every create that names no region to that region. */
-export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless'): Promise<{ status: number; body: any }> {
-  const { template: name, build, route } = BROWSER_KINDS[kind];
-  const t = await currentTemplate(kind);
+export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless', vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<{ status: number; body: any }> {
+  const { template: name, build, route } = kindSpec(kind, vcpu);
+  const t = await currentTemplate(kind, vcpu);
   if (t) return { status: 200, body: { id: t.id, name, state: t.state } };
   if (!isHomeRegion()) {
     return { status: 409, body: { error: `browser templates are built by the home region (${PT_HOME_REGION}), which builds this one by itself`, code: 'not_home_region' } };
@@ -728,12 +790,14 @@ async function cleanIfDeleted(auth: AuthCtx, id: string): Promise<boolean> {
 // ready_at IS NULL: a create's ready write that commits first (the deadline firing as Chromium
 // answers) wins, and the browser is kept rather than failed and cleaned up after browser.ready
 // went out. False then, and nothing is deleted.
-async function failAndClean(auth: AuthCtx, id: string, why: string, afterReady = false): Promise<boolean> {
+// `silent`: no browser.failed, for a browser whose id its caller never got nor will (a warm-pool claim that
+// fell back to the regular path, claimFromPool).
+async function failAndClean(auth: AuthCtx, id: string, why: string, afterReady = false, silent = false): Promise<boolean> {
   const now = new Date();
   const failed = await db.update(browsers).set({ failedAt: now, lastError: why, updatedAt: now })
     .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt),
       afterReady ? undefined : isNull(browsers.readyAt))).returning({ id: browsers.id });
-  if (failed.length) await recordBrowserEvent(id, 'browser.failed', 'failed', why);
+  if (failed.length && !silent) await recordBrowserEvent(id, 'browser.failed', 'failed', why);
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
   if (!afterReady && row?.readyAt && !row.failedAt && !row.deletedAt) return false;
   if (!row) return true;
@@ -920,15 +984,20 @@ export async function createBrowser(
   // the control plane holds its recordings to, whatever the config says later.
   if (input.record) input = { ...input, recorder: recorderSettings() };
   // A proxy, request signing, restricted CDP, the CAPTCHA solver, recording, a viewport and extensions all need the current recipe's guest.
+  // The org's browser size (config.ts browserVcpuFor): its template carries it to the sandbox create.
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha || !!input.auto
-    || !!input.record || !!input.viewport || !!input.extensions?.length);
+    || !!input.record || !!input.viewport || !!input.extensions?.length, browserVcpuFor(auth.orgId));
+  // The current recipe's template of the kind, at the default size or at the org's own (its own template).
+  const current = template.name === BROWSER_KINDS[kind].template || template.name === kindSpec(kind, template.vcpu).template;
   // The warm pool (warmPool.ts): a create of a granted org that asks for nothing a pooled browser lacks
   // takes a ready one of its pool, which a fill made ahead on this template, in this region, under the
   // org's settings as they are now (the key). None ready, or any other create: the path below, as before.
   // A fill (input.pool) makes one for the pool with the same key.
   const bucket = input.pool ?? (browserWarmPoolEnabled(auth.orgId) ? poolBucketOf(input) : null);
   const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
-  const poolKey = bucket && template.name === BROWSER_KINDS[kind].template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
+  // Only on the template of the org's size: a bigger browser's pool waits for its own template (a cold-booted
+  // fill at that size would be no faster to claim than to create).
+  const poolKey = bucket && template.name === kindSpec(kind, template.vcpu).template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
   // A claim meets the admission a cold create's sandbox create would (warmPool.ts poolAdmits): refused,
   // the create takes the regular path, which answers with its own code (402, 403, 429...).
   if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin')) {
@@ -946,7 +1015,7 @@ export async function createBrowser(
   // The machine it presents (fingerprint.ts machineFor), drawn only for the current recipe's
   // guest. It goes on the row for a save to pin; a browser without one presents Chromium as it
   // is, on the guest's own OS.
-  let machine = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template
+  let machine = input.fingerprint === false || !current
     ? null : machineFor(input, id, browserDefaultPlatform());
   const insert = (q: Pick<typeof db, 'insert'>) => q.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
@@ -1488,7 +1557,9 @@ async function initializeSteps(
     // Never for a warm-pool fill (warmPool.ts): each pooled browser starts its own Chromium, as a cold
     // create does, so no two claims share a resumed Chromium's state.
     const live = input.pool ? null : await liveTemplateFor(auth.orgId, baseEnv, liveEligible({
-      kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
+      // A live template is captured at the default size: never a bigger browser's.
+      kind, current: template.name === BROWSER_KINDS[kind].template && (template.vcpu ?? DEFAULT_BROWSER_VCPU) === DEFAULT_BROWSER_VCPU,
+      fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
       guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
@@ -1507,7 +1578,8 @@ async function initializeSteps(
       // The maximum run time rides on the sandbox (limits.ts LIFETIME_KEY).
       ...lifetimeCreateBody(input),
       wait: true,
-      ...BROWSER_KINDS[kind].sandbox,
+      // Its size: the kind's at the org's vCPUs (image.ts browserSpec), whichever template serves it.
+      ...kindSpec(kind, template.vcpu).sandbox,
       ...(input.region ? { region: input.region } : {}),
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
@@ -1527,6 +1599,12 @@ async function initializeSteps(
       res = await createOn(template, withEnvSum(baseEnv));
     }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
+    // An error can come after the sandbox was made (the sandbox route lost its database connection
+    // once the create had committed, and answered 503 with no id): its tag still finds it. It is then
+    // this create's sandbox, failed and cleaned up below like any other; never a browser row deleted
+    // as "refused before any sandbox existed" with its sandbox left running and billed, unseen by
+    // every sweep (they all start from the browser row).
+    if (res.status >= 400 && !sandboxId) sandboxId = (await liveSandboxIds({ id, orgId: auth.orgId, sandboxId: null }))[0] ?? null;
     // The winner goes on the sandbox as soon as both exist (its first grant waits for it); the exit
     // step reads the outcome.
     if (race && sandboxId) {
@@ -1660,7 +1738,11 @@ async function initializeSteps(
     // The CAPTCHA agent goes in once the page's identity and proxy are settled, and is proven to run.
     // An auto browser runs it too: its verdict on each page is what moves the egress (auto.ts).
     if (captchaToken && (input.captcha || input.auto)) {
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null); }
+      // First-page block recovery (blockRecovery.ts): the org's grant, never for a saved profile's browser
+      // (its exit is its account's identity), one given saved logins, or auto's own egress ladder.
+      const recover = blockRecoveryEnabled(auth.orgId) && !input.profileId && !input.credentialIds?.length
+        && (!input.auto || input.auto.egress === 'fixed');
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1804,16 +1886,12 @@ async function claimFromPool(
   const { id, sandboxId } = got;
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
   invalidateSbx(sandboxId);
-  await recordBrowserEvent(id, 'browser.created', 'starting');
-  // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
-  // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
-  // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
-  // in_progress, and an agent that cannot start fails the create with its own code and deletes the
-  // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
   // The viewport first: its windows sized, and its fingerprint and Chromium's switch rewritten, before
   // anything else runs in it (claimViewportCmd). One that cannot be applied is no browser for this
   // create: it goes, unbilled and never handed out, and the create takes the regular path. Its key is
-  // given up first, so that path can take it.
+  // given up first, so that path can take it. Its caller never learns its id, so none of its events go
+  // out either: browser.created only once the claim is this create's browser (below), and its cleanup
+  // records no browser.failed (an org's webhooks would see a browser nobody was given).
   if (input.viewport) {
     const t1 = Date.now();
     const nonce = id.slice(-12) + Date.now().toString(36);
@@ -1823,16 +1901,30 @@ async function claimFromPool(
       const why = `the warm pool's browser could not take the viewport (exit ${r?.exit_code ?? 'none'}): ${String((r as any)?.stderr ?? '').slice(0, 160)}`;
       console.warn(`[browsers] ${id}: ${why}; the regular path`);
       await db.update(browsers).set({ idempotencyKey: null, actorKey: null }).where(eq(browsers.id, id));
-      await failAndClean(auth, id, why);
+      await failAndClean(auth, id, why, false, true);
       return null;
     }
     console.log(`[browsers] ${id}: warm pool claim sized to the viewport ${input.viewport.width}x${input.viewport.height} in ${Date.now() - t1} ms`);
   }
+  await recordBrowserEvent(id, 'browser.created', 'starting');
+  // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
+  // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
+  // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
+  // in_progress, and an agent that cannot start fails the create with its own code and deletes the
+  // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
   let ready = true;
   if (input.captcha) {
     try {
       if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
-      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null);
+      // First-page block recovery (blockRecovery.ts) as a cold create decides it: the org's grant, read now. A
+      // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
+      const recover = blockRecoveryEnabled(auth.orgId);
+      // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
+      // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
+      const t1 = Date.now();
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover });
+      console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
       throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1878,14 +1970,15 @@ const poolAuth = (orgId: string): AuthCtx => ({ orgId, apiKeyId: null, role: 'or
 /** Whether the org may have a pooled browser of the bucket now, in the region its fills land in
  *  (warmPool.ts poolAdmits): the keeper's check, the same as a claim's. */
 export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<boolean> {
-  const t = await currentTemplate(b.kind);
+  const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
   return poolAdmits(orgId, b, landingRegionFor(normalizeToPublicRegion(t?.region ?? null), PT_REGION));
 }
 
 /** The key the org's pool of a bucket has now (warmPool.ts poolClass), or null while the bucket's
  *  current template is not ready (no fill then: a pooled browser is always on the current recipe). */
 export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string | null> {
-  const t = await currentTemplate(b.kind);
+  // The org's size's template (a bigger browser's own): none filled until that one is ready.
+  const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
   if (t?.state !== 'ready') return null;
   return poolClass(orgId, b, t.id, landingRegionFor(normalizeToPublicRegion(t.region), PT_REGION));
 }
@@ -1906,7 +1999,17 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
   }, null);
   const id = String(out.body.id), sid = String(out.body.sandbox_id);
   try {
-    await waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS);
+    // An org that may ask for CAPTCHA solving gets the agent idle in its pooled browsers, beside Chromium's
+    // start (captcha.ts preinstallCaptchaAgent): a claim with it then only writes the config. Never a
+    // config or a token here. One that does not idle leaves the browser as any other: no fill fails on it.
+    const [, idle] = await Promise.all([
+      waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS),
+      captchaSolvingEnabled(orgId) ? preinstallCaptchaAgent(sid) : Promise.resolve(null),
+    ]);
+    if (idle === false) console.warn(`[browsers] warm pool: ${id}'s CAPTCHA agent did not idle; a claim with CAPTCHA solving installs it`);
+    // Last: Chromium's own resolver answers a name (image.ts poolNameProbeCmd). A browser claimed 1.2 s
+    // after its restore went out resolving none (lane, 2026-12-07). One that never resolves is retired below.
+    await proveNamesResolve(sid);
     const now = new Date();
     await db.update(browsers).set({ chromiumAnsweredAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNotNull(browsers.poolKey), isNull(browsers.deletedAt)));
@@ -1915,6 +2018,15 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
     throw e;
   }
   return id;
+}
+
+/** A pooled browser's Chromium resolves a name (image.ts poolNameProbeCmd), or the fill fails with why. */
+async function proveNamesResolve(sandboxId: string): Promise<void> {
+  const t0 = Date.now();
+  const r = await execInvm(sandboxId, poolNameProbeCmd(), POOL_NAME_PROBE_WAIT_MS + 10_000).catch((e) => ({ exit_code: -1, stdout: (e as Error).message }));
+  const said = String((r as any)?.stdout ?? '').trim().split('\n').pop() ?? '';
+  if ((r?.exit_code ?? 1) !== 0) throw new Error(`its browser resolved no name (exit ${r?.exit_code ?? 'none'}): ${said.slice(0, 200)}`);
+  if (!/after 1 tries/.test(said)) console.log(`[browsers] warm pool: ${sandboxId} ${said} (${Date.now() - t0} ms)`);
 }
 
 /** Deletes a browser still in its org's pool (never a claimed one: the row must still carry its key),

@@ -1,0 +1,84 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "warm-pool-captcha-preinstall",
+  "pr": 4234,
+  "commit": "00fc1893ce62",
+  "claim": "A warm-pool claim with CAPTCHA solving starts the agent the fill left idle: its start at the claim took 69 ms instead of 1,133 ms (local, real Chromium, n=12 each).",
+  "rollback": "Revert the PR: claims install the agent as before. A pooled browser with no idle agent is already handled (the claim's exit 5 installs it).",
+  "metrics": [
+    {
+      "name": "the CAPTCHA agent's start at a warm-pool claim (mode auto, real Chromium), p50",
+      "unit": "ms",
+      "before": 1133,
+      "after": 69,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "local",
+      "source": "~/.cache/browser-warm-pool/captcha-local.ts (bun) with this branch's apps/api and main's agent: CfT 159 --headless=new, the agent in mode auto on it, the supervisor's loop stood in for by a bash loop of its shape; before = main's agent and loop, the regular install command; after = this branch's agent idle, the claim's command; timed from the command's start to its exit (start line seen); 12 rounds interleaved, 2026-12-07 02:1x UTC; captcha-local.out"
+    },
+    {
+      "name": "warm-pool claim with captcha {solve: auto}: POST /v1/browsers to its answer, p50",
+      "unit": "ms",
+      "before": 796,
+      "after": null,
+      "n_before": 8,
+      "where": "dev",
+      "source": "8 of 8 served from the pool, 370-954 ms; a plain claim in the same pool p50 about 52 ms. ~/.cache/browser-warm-pool/claimset2.mjs with BODIES {captcha:{captcha:{solve:auto}}} against https://api-dev.platinum.dev (Dev ccea5c745, our org, warm pool headless size 6, fills 6), 2026-12-07 02:05-02:08 UTC, creates one at a time, every browser deleted; data-captcha-before2.jsonl"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent-idle.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/guest/captcha-agent-idle.test.ts (6 pass, 0 fail): the real agent and commands in sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's captcha-agent.cjs the fill and claim tests fail: the agent exits with no config, so it never idles and the idle command waits out its time."
+    },
+    {
+      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool6_292150_1796575575 mise exec bun@1.4.2 -- bun test src/browsers/restrictedCdp.int.test.ts (29 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the base's service.ts and captcha.ts five fail: the fill puts no idle agent and the claim installs the agent (no claim command, no nonce)."
+    },
+    {
+      "id": "apps/api/src/browsers/captcha.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool6_292150_1796575575 mise exec bun@1.4.2 -- bun test src/browsers/captcha.int.test.ts (31 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_warm_pool.py::browsers.warm_pool_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=~/.cache/browser-warm-pool/giga/targets.json python3 -I giga.py run --target local --check browsers.warm_pool_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261207T021554-bd48c3",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "ccea5c745c6b",
+      "result": "pass",
+      "detail": "Dev main, our org, warm pool on: 8 captcha creates one at a time, all 8 served from the pool, p50 796 ms (370-954), every browser deleted.",
+      "source": "~/.cache/browser-warm-pool/claimset2.mjs, data-captcha-before2.jsonl, 2026-12-07 02:05-02:08 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.warm_pool (heavy) with the captcha claim on a real guest, on the load lane",
+      "why": "It needs browser hosts and a deployed build, and Dev runs main. It runs on this PR's lane pass (timing warm_pool_claim_create_captcha)."
+    },
+    {
+      "what": "the Dev captcha claim's create time after this change",
+      "why": "Dev deploys main only. Once this is on Dev and the pool has refilled on its template, the same claimset2.mjs run is repeated and posted on the PR."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4234",
+    "evidence/4209-warm-pool-claim-settings.json"
+  ]
+}
