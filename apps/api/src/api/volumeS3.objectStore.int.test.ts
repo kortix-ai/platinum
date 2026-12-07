@@ -1,0 +1,327 @@
+// The volume S3 API as an object store an existing S3 app moves onto: what it
+// writes comes back as written (Content-Type, user metadata, the checksum it
+// was verified against), publish-once holds, a browser may upload straight to
+// a bucket under its CORS rules and upload limits, lifecycle rules expire, and
+// a scoped credential reaches its bucket and prefix and nothing else. The S3
+// front and the real files-API routes, a real `sharedfs metad`, a real
+// Postgres; the control plane's own bucket (multipart staging) is an
+// in-memory S3 server.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { createHash, randomBytes } from 'node:crypto';
+import { startMemS3Server } from '../test/memS3Server';
+
+const staging = startMemS3Server();
+const restoreStaging = staging.use();
+
+const { Hono } = await import('hono');
+const { AwsClient } = await import('aws4fetch');
+const { dbTest, intPg, DB_READY } = await import('../test/integration');
+const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
+const { loadConfig } = await import('../config');
+const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
+const { volumesRoute } = await import('./volumes');
+const { volumeS3Front, volumeS3Credential, sweepS3Lifecycle } = await import('./volumeS3');
+const { internalAuth, internalRequest } = await import('../internalRequest');
+const { checksumOf, compositeChecksum } = await import('../s3Checksum');
+
+const pg = intPg();
+const orgs: string[] = [];
+let hostId = '';
+let metad: Awaited<ReturnType<typeof startTestMetad>> | null = null;
+
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', volumeS3Front((req) => app.fetch(req)));
+app.use('/v1/*', async (c, next) => {
+  const a = internalAuth(c.req.raw);
+  if (!a) return c.json({ error: 'unauthorized' }, 401);
+  c.set('auth', a);
+  await next();
+});
+app.route('/v1/volumes', volumesRoute);
+
+type Org = { org: string; keyId: string; s3: InstanceType<typeof AwsClient>; rest: (method: string, path: string, json?: unknown) => Promise<Response> };
+
+async function orgWithKey(scopes: string[] = ['*']): Promise<Org> {
+  const org = await makeOrg(pg);
+  orgs.push(org);
+  const keyId = `key_s3os${randomBytes(8).toString('hex')}`;
+  const prefix = `pt_live_${randomBytes(6).toString('hex')}`;
+  const token = `${prefix}_${randomBytes(16).toString('hex')}`;
+  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name)
+           VALUES (${keyId}, ${org}, ${prefix}, ${createHash('sha256').update(token).digest('hex')}, ${pg.json(scopes)}, 's3 object store test')`;
+  const cred = (await volumeS3Credential(keyId))!;
+  const auth = { orgId: org, apiKeyId: keyId, role: 'org', scopes };
+  const rest = (method: string, path: string, json?: unknown) => app.fetch(internalRequest(path, {
+    method, ...(json !== undefined ? { body: JSON.stringify(json), headers: { 'content-type': 'application/json' } } : {}),
+  }, auth as any));
+  return { org, keyId, rest, s3: client(cred.access_key_id, cred.secret_access_key) };
+}
+const client = (accessKeyId: string, secretAccessKey: string) => new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto' });
+
+const S3 = 'http://s3.platinum.test';
+async function call(c: InstanceType<typeof AwsClient>, method: string, path: string, init: { body?: string | Uint8Array; headers?: Record<string, string> } = {}) {
+  return app.fetch(withLength(await c.sign(`${S3}${path}`, { method, body: init.body, headers: init.headers }), init.body));
+}
+function withLength(req: Request, body: string | Uint8Array | undefined): Request {
+  if (body === undefined) return req;
+  const h = new Headers(req.headers);
+  h.set('content-length', String(typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength));
+  return new Request(req.url, { method: req.method, headers: h, body });
+}
+const code = async (r: Response) => /<Code>([^<]*)<\/Code>/.exec(await r.text())?.[1];
+const bucketOf = async (o: Org, name: string) => { expect((await call(o.s3, 'PUT', `/${name}`)).status).toBe(200); return name; };
+
+beforeAll(async () => {
+  if (!DB_READY || !hasGo) return;
+  await loadConfig();
+  hostId = await makeHost(pg);
+  await pg`UPDATE hosts SET metadata = jsonb_build_object('sharedfsV', 1), last_heartbeat = now() + interval '1 hour' WHERE id = ${hostId}`;
+  metad = await startTestMetad();
+}, 120_000);
+afterAll(async () => {
+  metad?.stop();
+  if (DB_READY) {
+    for (const o of orgs) {
+      await pg`DELETE FROM api_keys WHERE org_id = ${o}`;
+      await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${o}`;
+      await pg`DELETE FROM volume_s3_objects WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${o})`;
+      await pg`DELETE FROM volumes WHERE org_id = ${o}`;
+      await pg`DELETE FROM volume_org_usage WHERE org_id = ${o}`;
+      await cleanupOrg(pg, o);
+    }
+    if (hostId) await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  }
+  await pg.end();
+  staging.stop();
+  restoreStaging();
+}, 60_000);
+
+dbTest('Content-Type, headers and user metadata are stored and answered on GET and HEAD; a key without an extension keeps its type', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3meta-${process.pid}`);
+  const put = await call(o.s3, 'PUT', `/${b}/att/9f8e7d`, {
+    body: '{"a":1}', headers: { 'content-type': 'application/json', 'x-amz-meta-owner': 'u-42', 'x-amz-meta-sha': 'abc', 'cache-control': 'max-age=60', 'content-disposition': 'inline; filename="a.json"' },
+  });
+  expect(put.status, await put.clone().text()).toBe(200);
+  for (const m of ['GET', 'HEAD']) {
+    const r = await call(o.s3, m, `/${b}/att/9f8e7d`);
+    expect([r.status, r.headers.get('content-type'), r.headers.get('x-amz-meta-owner'), r.headers.get('x-amz-meta-sha'), r.headers.get('cache-control')])
+      .toEqual([200, 'application/json', 'u-42', 'abc', 'max-age=60']);
+  }
+  // Before: every extension-less key answered application/octet-stream whatever it was written as.
+  const img = await call(o.s3, 'PUT', `/${b}/blob1`, { body: 'png', headers: { 'content-type': 'image/png' } });
+  expect(img.status).toBe(200);
+  expect((await call(o.s3, 'HEAD', `/${b}/blob1`)).headers.get('content-type')).toBe('image/png');
+  // A script type stays an attachment (the S3 front's guard holds over a stored type).
+  await call(o.s3, 'PUT', `/${b}/page`, { body: '<p>', headers: { 'content-type': 'text/html' } });
+  const page = await call(o.s3, 'GET', `/${b}/page`);
+  expect([page.headers.get('content-type'), page.headers.get('content-disposition')]).toEqual(['text/html', 'attachment']);
+  // Rewritten without metadata: the old record no longer applies.
+  await call(o.s3, 'PUT', `/${b}/att/9f8e7d`, { body: 'x' });
+  const again = await call(o.s3, 'HEAD', `/${b}/att/9f8e7d`);
+  expect([again.headers.get('content-type'), again.headers.get('x-amz-meta-owner')]).toEqual(['application/octet-stream', null]);
+  // Too much user metadata is S3's MetadataTooLarge.
+  const big = await call(o.s3, 'PUT', `/${b}/m`, { body: 'x', headers: { 'x-amz-meta-big': 'v'.repeat(2100) } });
+  expect([big.status, await code(big)]).toEqual([400, 'MetadataTooLarge']);
+  // CopyObject keeps the source's record (COPY), or takes the request's (REPLACE).
+  await call(o.s3, 'PUT', `/${b}/src`, { body: 'data', headers: { 'content-type': 'text/csv', 'x-amz-meta-k': 'v' } });
+  expect((await call(o.s3, 'PUT', `/${b}/dst1`, { headers: { 'x-amz-copy-source': `/${b}/src` } })).status).toBe(200);
+  const d1 = await call(o.s3, 'HEAD', `/${b}/dst1`);
+  expect([d1.headers.get('content-type'), d1.headers.get('x-amz-meta-k')]).toEqual(['text/csv', 'v']);
+  expect((await call(o.s3, 'PUT', `/${b}/dst2`, { headers: { 'x-amz-copy-source': `/${b}/src`, 'x-amz-metadata-directive': 'REPLACE', 'content-type': 'text/plain' } })).status).toBe(200);
+  const d2 = await call(o.s3, 'HEAD', `/${b}/dst2`);
+  expect([d2.headers.get('content-type'), d2.headers.get('x-amz-meta-k')]).toEqual(['text/plain', null]);
+}, 60_000);
+
+dbTest('If-None-Match: * publishes once (412 on the repeat), and HEAD with x-amz-checksum-mode returns the verified checksum', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3ck-${process.pid}`);
+  const body = randomBytes(5000);
+  const sha = checksumOf('sha256', body);
+  const first = await call(o.s3, 'PUT', `/${b}/cas/obj`, { body, headers: { 'if-none-match': '*', 'x-amz-checksum-sha256': sha } });
+  expect([first.status, first.headers.get('x-amz-checksum-sha256')]).toEqual([200, sha]);
+  const second = await call(o.s3, 'PUT', `/${b}/cas/obj`, { body, headers: { 'if-none-match': '*' } });
+  expect([second.status, await code(second)]).toEqual([412, 'PreconditionFailed']);
+  const plain = await call(o.s3, 'HEAD', `/${b}/cas/obj`);
+  expect(plain.headers.get('x-amz-checksum-sha256')).toBeNull();
+  const head = await call(o.s3, 'HEAD', `/${b}/cas/obj`, { headers: { 'x-amz-checksum-mode': 'ENABLED' } });
+  expect([head.headers.get('x-amz-checksum-sha256'), head.headers.get('x-amz-checksum-type')]).toEqual([sha, 'FULL_OBJECT']);
+  // A wrong checksum is refused, and nothing is written.
+  const wrong = await call(o.s3, 'PUT', `/${b}/cas/bad`, { body, headers: { 'x-amz-checksum-sha256': checksumOf('sha256', Buffer.from('other')) } });
+  expect([wrong.status, await code(wrong)]).toEqual([400, 'BadDigest']);
+  expect((await call(o.s3, 'HEAD', `/${b}/cas/bad`)).status).toBe(404);
+  // A ranged GET carries no whole-object checksum.
+  const ranged = await call(o.s3, 'GET', `/${b}/cas/obj`, { headers: { 'x-amz-checksum-mode': 'ENABLED', range: 'bytes=100-' } });
+  expect([ranged.status, ranged.headers.get('x-amz-checksum-sha256'), (await ranged.arrayBuffer()).byteLength]).toEqual([206, null, 4900]);
+}, 60_000);
+
+dbTest('multipart: per-part checksums, ListParts, AbortMultipartUpload, and a composite checksum on Complete that HEAD returns', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3mp-${process.pid}`);
+  const init = await call(o.s3, 'POST', `/${b}/big/model?uploads`, { headers: { 'x-amz-checksum-algorithm': 'SHA256', 'content-type': 'application/x-model', 'x-amz-meta-run': '7' } });
+  expect(init.status, await init.clone().text()).toBe(200);
+  const id = /<UploadId>([^<]+)</.exec(await init.text())![1]!;
+  const parts = [randomBytes(5 * 1024 * 1024), randomBytes(1234)];
+  const sums = parts.map((p) => checksumOf('sha256', p));
+  const etags: string[] = [];
+  for (const [i, p] of parts.entries()) {
+    const r = await call(o.s3, 'PUT', `/${b}/big/model?partNumber=${i + 1}&uploadId=${id}`, { body: p, headers: { 'x-amz-checksum-sha256': sums[i]! } });
+    expect([r.status, r.headers.get('x-amz-checksum-sha256')]).toEqual([200, sums[i]]);
+    etags.push(r.headers.get('etag')!);
+  }
+  const lp = await (await call(o.s3, 'GET', `/${b}/big/model?uploadId=${id}`)).text();
+  expect([...lp.matchAll(/<ChecksumSHA256>([^<]+)</g)].map((m) => m[1])).toEqual(sums);
+  const xml = `<CompleteMultipartUpload>${etags.map((e, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${e}</ETag><ChecksumSHA256>${sums[i]}</ChecksumSHA256></Part>`).join('')}</CompleteMultipartUpload>`;
+  const done = await call(o.s3, 'POST', `/${b}/big/model?uploadId=${id}`, { body: xml });
+  const doneXml = await done.text();
+  const composite = compositeChecksum('sha256', sums);
+  expect([done.status, /<ChecksumSHA256>([^<]+)</.exec(doneXml)?.[1]]).toEqual([200, composite]);
+  const head = await call(o.s3, 'HEAD', `/${b}/big/model`, { headers: { 'x-amz-checksum-mode': 'ENABLED' } });
+  expect([head.headers.get('x-amz-checksum-sha256'), head.headers.get('x-amz-checksum-type'), head.headers.get('content-type'), head.headers.get('x-amz-meta-run'), head.headers.get('content-length')])
+    .toEqual([composite, 'COMPOSITE', 'application/x-model', '7', String(parts[0]!.byteLength + parts[1]!.byteLength)]);
+  // Abort drops an upload: its parts are gone, and the id names nothing.
+  const init2 = await call(o.s3, 'POST', `/${b}/big/other?uploads`);
+  const id2 = /<UploadId>([^<]+)</.exec(await init2.text())![1]!;
+  expect((await call(o.s3, 'PUT', `/${b}/big/other?partNumber=1&uploadId=${id2}`, { body: 'x' })).status).toBe(200);
+  expect((await call(o.s3, 'DELETE', `/${b}/big/other?uploadId=${id2}`)).status).toBe(204);
+  expect(await code(await call(o.s3, 'GET', `/${b}/big/other?uploadId=${id2}`))).toBe('NoSuchUpload');
+  expect([...staging.objects.keys()].some((k) => k.includes(id2))).toBe(false);
+}, 120_000);
+
+dbTest('CORS: a preflight from an allowed origin is answered before auth by the bucket of the presigned credential; others are refused; real answers carry the headers', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3cors-${process.pid}`);
+  // No rules yet: refused (before: every OPTIONS was a 403 AccessDenied for want of a signature).
+  const url = new URL((await o.s3.sign(`${S3}/${b}/up/file1`, { method: 'PUT', aws: { signQuery: true } })).url);
+  const pre = (origin: string, method = 'PUT', headers = 'content-type') => app.fetch(new Request(url, { method: 'OPTIONS', headers: { origin, 'access-control-request-method': method, 'access-control-request-headers': headers } }));
+  expect((await pre('https://app.example')).status).toBe(403);
+  const cors = `<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example</AllowedOrigin><AllowedOrigin>https://*.preview.example</AllowedOrigin><AllowedMethod>PUT</AllowedMethod><AllowedMethod>GET</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>600</MaxAgeSeconds></CORSRule></CORSConfiguration>`;
+  const set = await call(o.s3, 'PUT', `/${b}?cors`, { body: cors });
+  expect(set.status, await set.clone().text()).toBe(200);
+  expect(await (await call(o.s3, 'GET', `/${b}?cors`)).text()).toContain('<AllowedOrigin>https://*.preview.example</AllowedOrigin>');
+  const ok = await pre('https://pr-1.preview.example');
+  expect([ok.status, ok.headers.get('access-control-allow-origin'), ok.headers.get('access-control-allow-methods'), ok.headers.get('access-control-max-age')])
+    .toEqual([200, 'https://pr-1.preview.example', 'PUT, GET', '600']);
+  expect((await pre('https://evil.example')).status).toBe(403);
+  expect((await pre('https://app.example', 'DELETE')).status).toBe(403);
+  // The presigned PUT itself, from the page: written, and its answer readable by that origin.
+  const put = await app.fetch(new Request(url, { method: 'PUT', body: 'hi', headers: { origin: 'https://app.example', 'content-type': 'text/plain', 'content-length': '2' } }));
+  expect([put.status, put.headers.get('access-control-allow-origin'), put.headers.get('access-control-expose-headers')]).toEqual([200, 'https://app.example', 'ETag']);
+  expect((await call(o.s3, 'HEAD', `/${b}/up/file1`)).headers.get('content-type')).toBe('text/plain');
+  expect((await call(o.s3, 'DELETE', `/${b}?cors`)).status).toBe(204);
+  expect(await code(await call(o.s3, 'GET', `/${b}?cors`))).toBe('NoSuchCORSConfiguration');
+}, 60_000);
+
+dbTest('upload limits: the bucket\'s largest object and Content-Types are enforced on PUT, presigned PUT and multipart', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3lim-${process.pid}`);
+  const cfg = await o.rest('PUT', `/v1/volumes/${b}/s3-config`, { upload: { max_object_bytes: 1000, content_types: ['image/*', 'application/pdf'] } });
+  expect(cfg.status, await cfg.clone().text()).toBe(200);
+  expect((await call(o.s3, 'PUT', `/${b}/a`, { body: 'x'.repeat(10), headers: { 'content-type': 'image/png' } })).status).toBe(200);
+  const big = await call(o.s3, 'PUT', `/${b}/b`, { body: 'x'.repeat(1001), headers: { 'content-type': 'image/png' } });
+  expect([big.status, await code(big)]).toEqual([400, 'EntityTooLarge']);
+  const type = await call(o.s3, 'PUT', `/${b}/c`, { body: 'x', headers: { 'content-type': 'text/html' } });
+  expect([type.status, await code(type)]).toEqual([403, 'AccessDenied']);
+  expect((await call(o.s3, 'PUT', `/${b}/d`, { body: 'x' })).status).toBe(403);   // no type at all
+  const mp = await call(o.s3, 'POST', `/${b}/e?uploads`, { headers: { 'content-type': 'video/mp4' } });
+  expect([mp.status, await code(mp)]).toEqual([403, 'AccessDenied']);
+  const bad = await o.rest('PUT', `/v1/volumes/${b}/s3-config`, { upload: { content_types: ['nonsense'] } });
+  expect(bad.status).toBe(400);
+}, 60_000);
+
+dbTest('lifecycle: a prefix + Expiration.Days rule deletes what is older, only under its prefix, when the sweep runs', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3lc-${process.pid}`);
+  for (const k of ['tmp/a', 'tmp/sub/b', 'keep/c']) expect((await call(o.s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  const lc = `<LifecycleConfiguration><Rule><ID>tmp</ID><Filter><Prefix>tmp/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>30</Days></Expiration><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>`;
+  const set = await call(o.s3, 'PUT', `/${b}?lifecycle`, { body: lc });
+  expect(set.status, await set.clone().text()).toBe(200);
+  expect(await (await call(o.s3, 'GET', `/${b}?lifecycle`)).text()).toContain('<Days>30</Days>');
+  const unsupported = await call(o.s3, 'PUT', `/${b}?lifecycle`, { body: '<LifecycleConfiguration><Rule><Status>Enabled</Status><Expiration><Date>2030-01-01T00:00:00Z</Date></Expiration></Rule></LifecycleConfiguration>' });
+  expect([unsupported.status, await code(unsupported)]).toEqual([501, 'NotImplemented']);
+  // Not yet 30 days old: nothing goes.
+  await sweepS3Lifecycle((req) => app.fetch(req));
+  expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(200);
+  // 31 days later.
+  const run = await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
+  expect(run.deleted).toBeGreaterThanOrEqual(2);
+  expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(404);
+  expect((await call(o.s3, 'HEAD', `/${b}/tmp/sub/b`)).status).toBe(404);
+  expect((await call(o.s3, 'HEAD', `/${b}/keep/c`)).status).toBe(200);
+}, 60_000);
+
+dbTest('a scoped credential reaches its bucket and prefix, read or read-write, until it expires, and nothing else', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3sc-${process.pid}`);
+  const other = await bucketOf(o, `s3sc2-${process.pid}`);
+  for (const k of ['users/1/a', 'users/2/b']) expect((await call(o.s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  const mint = async (body: Record<string, unknown>) => {
+    const r = await o.rest('POST', '/v1/volumes/s3-credentials', body);
+    expect(r.status, await r.clone().text()).toBe(200);
+    const j: any = await r.json();
+    return { j, s3: client(j.access_key_id, j.secret_access_key) };
+  };
+  const { j: rwInfo, s3: rw } = await mint({ volume: b, prefix: 'users/1/', access: 'read-write', ttl_seconds: 600, max_object_bytes: 100, content_types: ['text/plain'] });
+  expect([rwInfo.access_key_id.slice(0, 4), rwInfo.bucket, rwInfo.prefix, rwInfo.access]).toEqual(['PTV1', b, 'users/1/', 'read-write']);
+  expect((await call(rw, 'GET', `/${b}/users/1/a`)).status).toBe(200);
+  expect((await call(rw, 'PUT', `/${b}/users/1/new`, { body: 'x', headers: { 'content-type': 'text/plain' } })).status).toBe(200);
+  const outside = await call(rw, 'GET', `/${b}/users/2/b`);
+  expect([outside.status, await code(outside)]).toEqual([403, 'AccessDenied']);
+  expect((await call(rw, 'GET', `/${other}/x`)).status).toBe(403);
+  expect((await call(rw, 'GET', `/${b}?list-type=2&prefix=users/`)).status).toBe(403);
+  const listed = await (await call(rw, 'GET', `/${b}?list-type=2&prefix=users/1/`)).text();
+  expect([...listed.matchAll(/<Key>([^<]+)</g)].map((m) => m[1])).toEqual(['users/1/a', 'users/1/new']);
+  const buckets = await (await call(rw, 'GET', '/')).text();
+  expect([...buckets.matchAll(/<Name>([^<]+)</g)].map((m) => m[1])).toEqual([b]);
+  expect((await call(rw, 'PUT', `/${b}/users/1/c`, { body: 'x'.repeat(101), headers: { 'content-type': 'text/plain' } })).status).toBe(400);
+  expect((await call(rw, 'PUT', `/${b}/users/1/c`, { body: 'x', headers: { 'content-type': 'image/png' } })).status).toBe(403);
+  expect((await call(rw, 'PUT', `/${b}/users/1/cp`, { headers: { 'x-amz-copy-source': `/${b}/users/2/b` } })).status).toBe(403);
+  expect((await call(rw, 'PUT', `/${b}?cors`, { body: '<CORSConfiguration/>' })).status).toBe(403);
+  expect((await call(rw, 'DELETE', `/${b}`)).status).toBe(403);
+  const del = await (await call(rw, 'POST', `/${b}?delete`, { body: '<Delete><Object><Key>users/1/new</Key></Object><Object><Key>users/2/b</Key></Object></Delete>' })).text();
+  expect(del).toContain('<Deleted><Key>users/1/new</Key></Deleted>');
+  expect(del).toMatch(/<Error><Key>users\/2\/b<\/Key><Code>AccessDenied<\/Code>/);
+  expect((await call(o.s3, 'HEAD', `/${b}/users/2/b`)).status).toBe(200);
+  // Read-only: reads, never writes.
+  const { s3: ro } = await mint({ volume: b, prefix: 'users/2/' });
+  expect((await call(ro, 'GET', `/${b}/users/2/b`)).status).toBe(200);
+  expect((await call(ro, 'PUT', `/${b}/users/2/z`, { body: 'x' })).status).toBe(403);
+  // A tampered grant is another secret: refused.
+  const forged = client(rwInfo.access_key_id.slice(0, -1) + (rwInfo.access_key_id.endsWith('0') ? '1' : '0'), rwInfo.secret_access_key);
+  expect((await call(forged, 'GET', `/${b}/users/1/a`)).status).toBe(403);
+  // Expiry: minted for 60 s, used 61 s later (signed then).
+  const { s3: short } = await mint({ volume: b, ttl_seconds: 60 });
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 61_000;
+    const late = await app.fetch(await short.sign(`${S3}/${b}/users/1/a`, { method: 'GET', headers: { 'x-amz-date': new Date(Date.now()).toISOString().replace(/[-:]|\.\d{3}/g, '') } }));
+    expect([late.status, await code(late)]).toEqual([403, 'ExpiredToken']);
+  } finally { Date.now = realNow; }
+  // Revoking the minting key revokes every credential it minted.
+  await pg`UPDATE api_keys SET revoked_at = now() WHERE id = ${o.keyId}`;
+  (await import('../authCache')).__clearAuthCacheForTests();
+  const revoked = await call(ro, 'GET', `/${b}/users/2/b`);
+  expect(revoked.status).toBe(403);
+  // Bad mint requests.
+  await pg`UPDATE api_keys SET revoked_at = NULL WHERE id = ${o.keyId}`;
+  (await import('../authCache')).__clearAuthCacheForTests();
+  // The volume deleted and made again by name is another id: the credential no longer reaches it.
+  expect((await call(o.s3, 'DELETE', `/${other}`)).status).toBe(204);
+  expect((await call(o.s3, 'PUT', `/${other}`)).status).toBe(200);
+  const { s3: onOther } = await mint({ volume: other });
+  expect((await call(onOther, 'HEAD', `/${other}`)).status).toBe(200);
+  const vid = (await pg`SELECT id FROM volumes WHERE org_id = ${o.org} AND name = ${other} AND deleted_at IS NULL`)[0]!.id;
+  await pg`UPDATE volumes SET deleted_at = now(), name = ${other + '-gone'} WHERE id = ${vid}`;
+  expect((await call(o.s3, 'PUT', `/${other}`)).status).toBe(200);
+  expect((await call(onOther, 'HEAD', `/${other}`)).status).toBe(403);
+  expect((await o.rest('POST', '/v1/volumes/s3-credentials', { prefix: 'x/' })).status).toBe(400);
+  expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: b, ttl_seconds: 10 })).status).toBe(400);
+  expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: 'no-such-volume' })).status).toBe(404);
+}, 90_000);
