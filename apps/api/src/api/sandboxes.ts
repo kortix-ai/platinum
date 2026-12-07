@@ -1,6 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { directTwinFor } from '../directUrl';
 import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
@@ -3068,6 +3069,9 @@ type ExposedPort = {
   /** tcp + direct only: the same port on the sandbox's own host, one hop and no
    *  control plane in the path. It follows the host: re-read it after a move. */
   direct?: boolean; direct_host?: string; direct_url?: string;
+  /** http, private: the same URL on the sandbox's own host (direct routing, directUrl.ts), when its
+   *  org holds the grant and the host serves it. */
+  url_direct?: string;
 };
 /**
  * What exposePorts' unlocked fast path reads: metadata.exposures and
@@ -13636,6 +13640,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (c.get('orgExposeCharged' as any) && auth.orgId) orgExposeRefund(auth.orgId, id);
     } else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
+    // A private http port's URL on the sandbox's own host, when its org holds direct routing and the
+    // host serves it (directUrl.ts). The org is known: one without the grant costs no read.
+    if (out.protocol === 'http' && !out.public && out.token) {
+      const direct = (await directTwinFor(id, auth.orgId ?? undefined).catch(() => null))?.(out.url) ?? null;
+      if (direct) out = { ...out, url_direct: direct };
+    }
     return c.json({ ...out, sandbox_id: id });
   })
 

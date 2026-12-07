@@ -536,6 +536,7 @@ class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
 
 class BrowserCdpUrl(BaseModel):
     cdp_url: str = Field(..., description='wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.')
+    cdp_url_direct: str | None = Field(None, description='Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works.')
     expires_at: str
 
 
@@ -1202,6 +1203,7 @@ class ExposedPort(BaseModel):
     direct: bool | None = Field(None, description='tcp only: the port is also open on the host that runs the sandbox.')
     direct_host: str | None = Field(None, description='tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.')
     direct_url: str | None = Field(None, description='tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.')
+    url_direct: str | None = Field(None, description='http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works.')
 
 
 class ExecResult(BaseModel):
@@ -2323,6 +2325,7 @@ class Browser(BaseModel):
 class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
+    cdp_url_direct: str | None = Field(None, description="Only with direct routing: cdp_url on the browser's own host (see BrowserCdpUrl).")
     cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
     console_events: bool | None = Field(None, description="On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes.")
     block_ads: bool | None = Field(None, description="On the create's answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes.")

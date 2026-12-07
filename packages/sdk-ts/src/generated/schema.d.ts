@@ -2727,11 +2727,15 @@ export interface components {
         BrowserCdpUrl: {
             /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
             cdp_url: string;
+            /** @description Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works. */
+            cdp_url_direct?: string;
             expires_at: string;
         };
         BrowserWithCdpUrl: components["schemas"]["Browser"] & {
             cdp_url: string;
             cdp_url_expires_at: string;
+            /** @description Only with direct routing: cdp_url on the browser's own host (see BrowserCdpUrl). */
+            cdp_url_direct?: string;
             /**
              * @description On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
              * @enum {string}
@@ -3347,6 +3351,8 @@ export interface components {
             direct_host?: string;
             /** @description tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path. */
             direct_url?: string;
+            /** @description http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works. */
+            url_direct?: string;
         };
         ExecResult: {
             stdout: string;

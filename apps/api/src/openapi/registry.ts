@@ -533,6 +533,7 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     properties: {
       cdp_url: { type: 'string', description: 'wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.' },
+      cdp_url_direct: { type: 'string', description: 'Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works.' },
       expires_at: { type: 'string' },
     },
     required: ['cdp_url', 'expires_at'],
@@ -542,6 +543,7 @@ export const COMPONENTS: Record<string, JSON> = {
       type: 'object',
       properties: {
         cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
+        cdp_url_direct: { type: 'string', description: 'Only with direct routing: cdp_url on the browser\'s own host (see BrowserCdpUrl).' },
         cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
         console_events: { type: 'boolean', description: 'On the create\'s answer: whether CDP clients get the page\'s console calls and uncaught errors, as created. It never changes.' },
         block_ads: { type: 'boolean', description: 'On the create\'s answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes.' },
@@ -1155,6 +1157,7 @@ export const COMPONENTS: Record<string, JSON> = {
       direct: { type: 'boolean', description: 'tcp only: the port is also open on the host that runs the sandbox.' },
       direct_host: { type: 'string', description: 'tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.' },
       direct_url: { type: 'string', description: 'tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.' },
+      url_direct: { type: 'string', description: 'http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works.' },
     },
     required: ['port', 'url', 'public'],
   },
