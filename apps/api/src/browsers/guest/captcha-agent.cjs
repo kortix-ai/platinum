@@ -78,6 +78,11 @@
 //     falls through to the one switch; DataDome's device check is given RECOVER_DD_WAIT_MS first;
 //   - a 429 right after a solve on the site: Retry-After (at least RETRY_MIN_MS) on the same exit,
 //     then the page the solve was for, once; and no second solve there for RATE_HOLD_MS.
+// With the exit ladder (config.recover_switches > 1, the org's browserBlockLadder grant) a site that refuses the
+// new exit too gets another, up to recover_switches exits, while the switches' own time stays inside
+// recover_budget_ms (each ask names its rung and what is left of that time, and the page's result is reported
+// before the next ask); a rung that found no exit is followed by the next at once. A PerimeterX block on the
+// first request (its press-and-hold frame, on a 403 or on walmart.com's /blocked) is then a switch too.
 'use strict';
 
 const fs = require('fs');
@@ -239,6 +244,12 @@ function blockFacts() {
     break;
   }
   if (document.body) out.text = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  // PerimeterX's block page: its press-and-hold element and its own script or frame together (an element id alone,
+  // a docs heading "PX Captcha", is never a block).
+  const pxSrc = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
+    try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
+  });
+  out.px = !!document.querySelector('#px-captcha') && pxSrc;
   return out;
 }
 const BLOCK_FACTS = `(${blockFacts.toString()})()`;
@@ -265,9 +276,11 @@ function retryAfterMs(v, now = Date.now()) {
  *     wrong (eBay's) ('switch').
  *   Cloudflare: cf-mitigated: challenge, on every challenge page Cloudflare serves ('solver').
  *   429: rate limited; Retry-After as ms ('retry').
+ *   PerimeterX, only with `opts.px` (the exit ladder): its block page (facts.px) on a 403, or on /blocked whatever
+ *     the status (walmart.com redirects the refused request there and answers 200) ('switch').
  * Returns { signal, action, t?, retryAfterMs? }.
  */
-function classifyBlock(doc, facts) {
+function classifyBlock(doc, facts, opts) {
   const f = facts || {};
   const h = (doc && doc.headers) || {};
   const status = (doc && doc.status) || f.status || 0;
@@ -283,6 +296,10 @@ function classifyBlock(doc, facts) {
   }
   if (status === 403 && server.includes('akamaighost') && /\b(access denied|something went wrong)\b/i.test(`${f.title || ''} ${f.text || ''}`)) {
     return { signal: 'akamai_edge', action: 'switch' };
+  }
+  if (opts && opts.px && f.px) {
+    let path = ''; try { path = new URL(f.url || '').pathname; } catch (e) { path = ''; }
+    if (status === 403 || /^\/blocked\/?$/.test(path)) return { signal: 'perimeterx_block', action: 'switch' };
   }
   if (String(h['cf-mitigated'] || '').toLowerCase() === 'challenge') return { signal: 'cloudflare_challenge', action: 'solver' };
   if (status === 429) return { signal: 'rate_limited', action: 'retry', retryAfterMs: retryAfterMs(h['retry-after']) };
@@ -770,6 +787,8 @@ const RECOVER_DD_WAIT_MS = 15_000;
 /** How long after a switch's answer was cut the agent asks again: the push (at most ~3 s with its waits)
  *  and the control plane's record of the switch are in by then. */
 const RECOVER_ASK_AGAIN_MS = 4_000;
+/** The exit ladder's switching time for one site, by default (the config's recover_budget_ms is the control plane's). */
+const RECOVER_BUDGET_MS = 8_000;
 /** A 429 right after a solve: the wait before the page again, at least (Retry-After is honoured above
  *  it, up to RETRY_MAX_MS). Reddit's 429 says Retry-After: 0; its page loaded again on the same exit 2 of 2
  *  after 3 s and 3 of 3 after 30 s, with the one solve (Dev, 2026-12-06). */
@@ -787,7 +806,7 @@ const RATE_HOLD_MS = 10 * 60_000;
  */
 class Agent {
   constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
-    recover = false, reportRecover, reportRecoverResult,
+    recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS,
     click = false, display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
     // First-page block recovery (never beside mode "auto"'s own egress ladder): reportRecover(body) →
@@ -797,7 +816,10 @@ class Agent {
     this.reportRecover = reportRecover || null;
     this.reportRecoverResult = reportRecoverResult || (() => Promise.resolve());
     this.firstSite = null; // the site of the browser's first web page: the only one a whole-browser switch is for
-    this.switched = new Set(); // sites an exit switch was asked for (once per site)
+    // The exit ladder: at most recoverSwitches exits a site, while the switches' own time stays inside recoverBudgetMs.
+    this.recoverSwitches = Math.max(1, Math.min(10, Number(recoverSwitches) || 1));
+    this.recoverBudgetMs = Math.max(0, Number(recoverBudgetMs) || 0);
+    this.switched = new Map(); // site → { n: exits asked for, spent: ms the switches took }
     this.retried = new Set(); // sites loaded again after a 429 (once per site)
     this.recovering = new Map(); // host → signal: switched for it, its next page's outcome is reported
     this.solvedAt = new Map(); // site → { at, url }: the last solve put into a page of the site
@@ -1017,10 +1039,11 @@ class Agent {
     if (!this.firstSite) this.firstSite = site;
     // The response the agent saw for this very document (a later navigation's may have come in).
     const doc = t.doc && t.doc.loaderId === t.loaderId ? t.doc : null;
-    let c = classifyBlock(doc, facts);
+    const px = { px: this.recoverSwitches > 1 };
+    let c = classifyBlock(doc, facts, px);
     if (c && c.signal.startsWith('datadome_')) {
       const fr = await dataDomeFrame(this.c, t.targetId);
-      if (fr) c = classifyBlock(doc, { ...facts, dd: { ...(facts.dd || {}), frame: fr.frame, t: fr.t || (facts.dd && facts.dd.t) || null } });
+      if (fr) c = classifyBlock(doc, { ...facts, dd: { ...(facts.dd || {}), frame: fr.frame, t: fr.t || (facts.dd && facts.dd.t) || null } }, px);
     }
     const was = this.recovering.get(host);
     if (!c) {
@@ -1034,9 +1057,10 @@ class Agent {
     if (c.action === 'wait' && Date.now() - t.navAt < RECOVER_DD_WAIT_MS) return false;
     t.recovered = nav;
     if (was && c.action !== 'retry') {
-      // Blocked again after the switch: the route did not pass. No second switch for the site.
+      // Blocked again after the switch: the route did not pass, and is reported so before any next rung (the
+      // exit ladder's; without it no second switch for the site).
       this.recovering.delete(host);
-      this.reportRecoverResult({ url: facts.url, ok: false }).catch((e) => this.log('recover: result not sent:', e.message));
+      await this.reportRecoverResult({ url: facts.url, ok: false }).catch((e) => this.log('recover: result not sent:', e.message));
     }
     if (c.action === 'retry') return this.retryAfterSolve(sessionId, t, nav, site, c);
     // A challenge the CAPTCHA ladder works on. DataDome's is not among the types solved here (and a
@@ -1061,26 +1085,43 @@ class Agent {
     return true;
   }
 
-  /** The exit itself refused: one switch, asked of the control plane, then the page again. */
+  /** The exit itself refused: a switch, asked of the control plane, then the page again. One per site, or with the
+   *  exit ladder up to recoverSwitches while the switches' own time stays inside recoverBudgetMs. */
   async switchExit(sessionId, t, facts, doc, site, host, c) {
-    if (!this.reportRecover || this.switched.has(site)) return false;
-    this.switched.add(site);
+    if (!this.reportRecover) return false;
+    const ladder = this.recoverSwitches > 1;
+    const s = this.switched.get(site) || { n: 0, spent: 0 };
+    if (s.n >= this.recoverSwitches || (s.n && s.spent >= this.recoverBudgetMs)) return false;
+    this.switched.set(site, s);
     // A whole-browser switch only for the browser's first site: a clearance another site gave the
     // old exit would not survive it. Elsewhere only the host itself may move (direct).
     const whole = site === this.firstSite;
-    const body = { url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole };
-    const ask = () => this.reportRecover(body).catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
-    let ans = await ask();
-    // The switch's own push re-registers the sandbox's egress proxy, which ends every connection through
-    // it: this very call among them, after the control plane made the switch (Dev 2026-12-07: every switch
-    // made, every answer lost, the page left blocked). Asked again once the push is in, the control plane
-    // answers the switch it made for this host, without making another.
-    if (!ans || !ans.action || ans.code === 'recover_unreachable') {
-      await sleep(RECOVER_ASK_AGAIN_MS);
+    let ans = null;
+    for (;;) {
+      s.n++;
+      const body = { url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole,
+        ...(ladder ? { attempt: s.n, budget_ms: Math.max(0, Math.round(this.recoverBudgetMs - s.spent)) } : {}) };
+      const ask = () => this.reportRecover(body).catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
+      let t0 = Date.now();
       ans = await ask();
+      // The switch's own push re-registers the sandbox's egress proxy, which ends every connection through
+      // it: this very call among them, after the control plane made the switch (Dev 2026-12-07: every switch
+      // made, every answer lost, the page left blocked). Asked again once the push is in, the control plane
+      // answers the switch it made for this host (this rung), without making another. The ladder's budget
+      // counts the answer's own time: a call the push cut (it may hang to its timeout) and the wait are not
+      // the switch's.
+      if (!ans || !ans.action || ans.code === 'recover_unreachable') {
+        await sleep(RECOVER_ASK_AGAIN_MS);
+        t0 = Date.now();
+        ans = await ask();
+      }
+      s.spent += Math.max(0, Date.now() - t0);
+      this.log(`recover: ${host} ${c.signal}${c.t ? ` (t=${c.t})` : ''}${ladder ? ` [exit ${s.n} of ${this.recoverSwitches}, ${Math.round(s.spent)} ms]` : ''}:`,
+        ans && ans.action === 'reload' ? `switched (${ans.route}${ans.exit_ip ? ` ${ans.exit_ip}` : ''})` : `kept (${ans && ans.code})`);
+      if (ans && ans.action === 'reload') break;
+      // A rung that found no exit: the ladder's next, at once, within its bounds.
+      if (!ladder || !ans || ans.code !== 'no_matching_exit' || s.n >= this.recoverSwitches || s.spent >= this.recoverBudgetMs) return false;
     }
-    this.log(`recover: ${host} ${c.signal}${c.t ? ` (t=${c.t})` : ''}:`, ans && ans.action === 'reload' ? `switched (${ans.route}${ans.exit_ip ? ` ${ans.exit_ip}` : ''})` : `kept (${ans && ans.code})`);
-    if (!ans || ans.action !== 'reload') return false;
     this.recovering.set(host, c.signal);
     const dropped = await dropAntiBotCookies(this.c, sessionId, facts.url);
     if (dropped) this.log(`recover: ${host}: ${dropped} bot-management cookie(s) of the old exit dropped`);
@@ -1747,6 +1788,9 @@ async function main(argv) {
     solving: once || cfg.mode === 'auto', egress, reportBlock: (b) => cp.egress(b), reportWorked: (b) => cp.worked(b), reportClean: (b) => cp.clean(b),
     readEgress: () => cp.state(), resetSockets: cfg.reset_sockets === true ? resetChromiumSockets : null,
     recover, reportRecover: (b) => cp.recover(b), reportRecoverResult: (b) => cp.recoverResult(b),
+    // The exit ladder where the control plane turned it on (the org's browserBlockLadder): absent, one exit a site.
+    recoverSwitches: Number.isInteger(cfg.recover_switches) ? cfg.recover_switches : 1,
+    recoverBudgetMs: Number.isInteger(cfg.recover_budget_ms) ? cfg.recover_budget_ms : RECOVER_BUDGET_MS,
     // The click rung where the control plane turned it on; a headful browser's display, when its socket is there.
     click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null });
   await agent.start();
