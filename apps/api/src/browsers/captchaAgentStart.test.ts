@@ -49,6 +49,22 @@ describe('the CAPTCHA agent at create', () => {
     // Written out whole: an agent placed before turnstile_click (a warm pool's) reads only `turnstile`, and keeps the click.
     expect((await config({ solve: 'auto', click: true })).wait).toMatchObject({ turnstile: 6000, turnstile_click: 6000, recaptcha_v2: 0 });
   });
+  test('the exit ladder reaches the agent only with recovery and the ladder (browserBlockLadder); without it the config is as before', async () => {
+    guest.exit = 0;
+    const config = async (opts: { recover?: boolean; ladder?: boolean }, auto: ReturnType<typeof autoStart> | null = null) => {
+      guest.files.clear();
+      await installCaptchaAgent('sbx_test', 'ptc_test', { solve: 'auto' } as never, auto, opts);
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
+    };
+    const on = await config({ recover: true, ladder: true });
+    expect([on.recover, on.recover_switches, on.recover_budget_ms]).toEqual([true, 3, 8000]);
+    const plain = await config({ recover: true });
+    expect(plain.recover).toBe(true);
+    expect('recover_switches' in plain || 'recover_budget_ms' in plain).toBe(false);
+    // The ladder is recovery's: no recovery (or mode "auto"'s own egress ladder), no ladder.
+    expect('recover_switches' in await config({ recover: false, ladder: true })).toBe(false);
+    expect('recover_switches' in await config({ recover: true, ladder: true }, autoStart('US', false))).toBe(false);
+  });
   test('the slide rung reaches the agent only for an auto browser the create turned it on for (captcha.slide)', async () => {
     guest.exit = 0;
     const config = async (settings: Record<string, unknown>) => {

@@ -42,13 +42,15 @@ export const PROFILE_SEALED_CODE = 'profile_sealed';
  * a browser whose CDP is not restricted (409). browsers.cdp_access is fixed at create.
  */
 export const SEALED_NEEDS_RESTRICTED = 'sealed_profile_requires_restricted_cdp';
-export const sealedNeedsRestrictedMessage = (what: 'create' | 'load' | 'save' | 'sealed-since'): string => ({
+export const sealedNeedsRestrictedMessage = (what: 'create' | 'load' | 'save' | 'sealed-since' | 'url'): string => ({
   create: 'a browser created from a sealed profile (exportable: false) has restricted CDP: a full-CDP client can read every cookie of the profile. '
     + 'Leave cdp_access out, or set it to "restricted"',
   load: 'a sealed profile (exportable: false) loads only into a browser with restricted CDP: a full-CDP client of this browser could read every cookie '
     + 'of the profile. Create a browser from the profile instead (its CDP is restricted)',
   save: 'only a browser with restricted CDP saves into a sealed profile (exportable: false): a full-CDP client of this browser could read every cookie '
     + 'the profile would hold. Create a browser with cdp_access "restricted" (or from the profile) and save that one',
+  url: 'this browser holds a sealed profile\'s state (exportable: false) and its CDP is not restricted: a CDP URL or live link to it would hand out '
+    + 'every cookie of the profile, so none is made. Create a browser from the profile instead: its CDP is restricted',
   'sealed-since': 'the profile was sealed (exportable: false) while this browser was being created without restricted CDP, so it was not made. '
     + 'Create it again: a browser from a sealed profile has restricted CDP',
 })[what];

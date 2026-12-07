@@ -47,3 +47,11 @@ test('the stored map types it, and the admin PATCH takes only an integer from 0 
     await expect(patchOrgOverride('org_x', { set: { browserWarmPoolSize: v } }, 'test')).rejects.toThrow('set.browserWarmPoolSize must be an integer from 0 to 64');
   }
 });
+
+// browserWarmPoolSizes: one org's size of single buckets (browserWarmPoolBucketSize; warmPool.test.ts reads them).
+test('browserWarmPoolSizes: the admin PATCH takes only bucket names to an integer from 0 to 64', async () => {
+  for (const v of [{ headless: 65 }, { headless: -1 }, { headless: 2.5 }, { chrome: 2 }, [1], 5, null]) {
+    await expect(patchOrgOverride('org_x', { set: { browserWarmPoolSizes: v } }, 'test')).rejects.toThrow('set.browserWarmPoolSizes');
+  }
+  expect(validateOrgOverrides({ o: { browserWarmPoolSizes: { headless: 50, 'headless:US': 4, headful: 0 } } })).toBeNull();
+});
