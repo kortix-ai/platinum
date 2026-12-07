@@ -34,7 +34,7 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -1653,7 +1653,11 @@ async function initializeSteps(
     // The CAPTCHA agent goes in once the page's identity and proxy are settled, and is proven to run.
     // An auto browser runs it too: its verdict on each page is what moves the egress (auto.ts).
     if (captchaToken && (input.captcha || input.auto)) {
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null); }
+      // First-page block recovery (blockRecovery.ts): the org's grant, never for a saved profile's browser
+      // (its exit is its account's identity), one given saved logins, or auto's own egress ladder.
+      const recover = blockRecoveryEnabled(auth.orgId) && !input.profileId && !input.credentialIds?.length
+        && (!input.auto || input.auto.egress === 'fixed');
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1825,11 +1829,14 @@ async function claimFromPool(
   if (input.captcha) {
     try {
       if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+      // First-page block recovery (blockRecovery.ts) as a cold create decides it: the org's grant, read now. A
+      // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
+      const recover = blockRecoveryEnabled(auth.orgId);
       // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
       // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
       const t1 = Date.now();
-      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha);
-      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null);
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover });
       console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
