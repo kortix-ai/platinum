@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "giga-serial-chains",
  "pr": 4262,
- "commit": "89dd26eb9cf53e5d6a7a9cd1a907cb12130f376e",
+ "commit": "1753a0b5d52c446f453356bcb6ee5c897b251b06",
  "claim": "The release gate's serial giga tail runs a browsers chain beside a storage chain: 1123.2 s replayed one at a time on gh/main, 902.9 s with this change, over gate b0f9aff20's 44 measured walls.",
  "metrics": [
   {
@@ -65,7 +65,7 @@
  "eval": [
   {
    "kind": "bench",
-   "commit": "89dd26eb9cf53e5d6a7a9cd1a907cb12130f376e",
+   "commit": "1753a0b5d52c446f453356bcb6ee5c897b251b06",
    "result": "pass",
    "detail": "local: the 24 serial-pool tests and every giga unit test module pass, and the chain guard fails on each of 5 list mutations; the tail replay through this commit's cmd_run takes 902.9 s against 1123.2 s on gh/main",
    "source": "commands in tests[0], tests[1] and metrics[0]"
