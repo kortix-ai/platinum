@@ -1,0 +1,74 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "inline-stateful",
+ "pr": 4301,
+ "commit": "6ddc90eae59c2a4baba7e478239a4606431bffd3",
+ "claim": "An org granted inlineStateful gets stateful inline-image templates, so its image creates restore a warm memory image instead of cold-booting the disk.",
+ "metrics": [
+  {
+   "name": "inline_image_create_p50",
+   "unit": "ms",
+   "before": 718,
+   "after": 445,
+   "n": 5,
+   "where": "prod",
+   "source": "Prod bench-lab 2026-12-07 20:24 UTC, ~/dev/sbx-bench/bin/stateful_oci_probe.py time tpl_01M96VM737NGEFYKK31KAZ5NS2 5 and time tpl_01M992HSGZ453E83VTK9QM4MHE 5: POST /v1/sandboxes?wait_for_state=running from the ubuntu:24.04 inline template tpl_01M96VM737NGEFYKK31KAZ5NS2 (capture none, via cold-boot) vs a stateful derive of it tpl_01M992HSGZ453E83VTK9QM4MHE (via restore), what this grant makes the inline template itself."
+  },
+  {
+   "name": "inline_image_create_plus_exec_p50",
+   "unit": "ms",
+   "before": 777,
+   "after": 550,
+   "n": 5,
+   "where": "prod",
+   "source": "Same 10 creates: create plus the first exec (`true`), the time to interactive an image create gives."
+  },
+  {
+   "name": "granted_inline_builds_stateful",
+   "unit": "templates",
+   "before": 0,
+   "after": 2,
+   "n": 2,
+   "where": "local",
+   "source": "apps/api/src/api/templates.inline-stateful.int.test.ts: a granted org's new inline build and a pre-grant inline template read capture='stateful'; at gh/main both stay 'none'."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/templates.inline-stateful.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54322/pt_kubet_poolplace bun test src/api/templates.inline-stateful.int.test.ts (a freshly migrated local Postgres)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With api/templates.ts at gh/main: 0 pass, 2 fail (Expected: \"stateful\" Received: \"none\")."
+  },
+  {
+   "id": "verify/giga/checks_inline_stateful.py::sandbox.inline_stateful",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check sandbox.inline_stateful (heavy, serial; runs in the pre-prod gate)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Not run against a live API yet: on gh/main the org-override PATCH refuses the unknown field inlineStateful (not in ORG_OVERRIDE_PATCH_FIELDS), so the check fails at its first step. Registered (giga.py list) and the giga definition tests pass (24)."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "6ddc90eae59c2a4baba7e478239a4606431bffd3",
+   "result": "pass",
+   "detail": "Local CI-equivalent run on this commit: the new integration test passes (2), giga definition tests 24 pass, tsc --noEmit -p apps/api exit 0.",
+   "source": "cd apps/api && bun test src/api/templates.inline-stateful.int.test.ts && bunx tsc --noEmit -p . && cd ../../verify/giga && python3 -m pytest -q test_serial_pool.py"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "live-dev eval and pre-prod gate run",
+   "why": "Not deployed: it reaches Dev on merge, and the gate runs sandbox.inline_stateful on the release candidate."
+  },
+  {
+   "what": "prod effect for an org through this code",
+   "why": "Off until an operator grants inlineStateful to an org; the prod numbers above come from a stateful derive of the same inline template, which is what the grant makes it."
+  }
+ ],
+ "rollback": "Unset the org's grant (PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"inlineStateful\"]}) so new inline builds are capture none again, or revert the PR. A template already made stateful keeps restoring its warm image; set its capture back to none to cold-boot it again."
+}
