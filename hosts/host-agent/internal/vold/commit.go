@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // CommitOpts controls one explicit commit.
@@ -898,14 +899,25 @@ func (m *Mount) onlyShield(e *epoch) bool {
 // writes are held stay bounded whatever the guest left in its journal.
 // Callers hold commitMu, and publish sc only after it returns.
 func (m *Mount) shieldReplay(ctx context.Context, e *epoch, sc *Scratch, pre ImageView) (int, error) {
+	n, _, err := m.settleReplay(ctx, e, sc, pre, true)
+	return n, err
+}
+
+// settleReplay drops every unit of the replay sc that holds what pre (the
+// epoch as the guest wrote it) already has: the commit's image is the same
+// without it, and the commit need not compose it nor the shield copy it. Most
+// of a replay is that: blocks the guest had already checkpointed home. With
+// shield set (a live crash epoch) the rest is kept off the guest's device as
+// shieldReplay says. It returns the units copied up and the units dropped.
+func (m *Mount) settleReplay(ctx context.Context, e *epoch, sc *Scratch, pre ImageView, shield bool) (int, int, error) {
 	units := sc.Units()
 	pb := make([]byte, shieldBatch*UnitSize)
 	rb := make([]byte, UnitSize)
 	keep := make([]int64, 0, shieldBatch)
-	n := 0
+	n, dropped := 0, 0
 	for len(units) > 0 {
 		if err := ctx.Err(); err != nil {
-			return n, err
+			return n, dropped, err
 		}
 		batch := units[:min(len(units), shieldBatch)]
 		units = units[len(batch):]
@@ -913,25 +925,28 @@ func (m *Mount) shieldReplay(ctx context.Context, e *epoch, sc *Scratch, pre Ima
 		for _, u := range batch {
 			b := pb[len(keep)*UnitSize : (len(keep)+1)*UnitSize]
 			if err := pre.ReadAt(ctx, b, u*UnitSize); err != nil {
-				return n, err
+				return n, dropped, err
 			}
 			if err := sc.readUnit(u, 0, rb); err != nil {
-				return n, err
+				return n, dropped, err
 			}
-			if !bytes.Equal(b, rb) {
+			if bytes.Equal(b, rb) {
+				sc.drop(u)
+				dropped++
+			} else {
 				keep = append(keep, u)
 			}
 		}
-		if len(keep) == 0 {
+		if len(keep) == 0 || !shield {
 			continue
 		}
 		k, err := m.copyUpShield(e, keep, pb)
 		n += k
 		if err != nil {
-			return n, err
+			return n, dropped, err
 		}
 	}
-	return n, nil
+	return n, dropped, nil
 }
 
 // shieldBatch is how many units shieldReplay reads, compares and copies at
@@ -2176,18 +2191,50 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		if serr != nil {
 			return failIntent(fmt.Errorf("journal replay: %w", serr))
 		}
-		if rerr := safely(func() error { return m.d.cfg.Journal.Replay(ctx, sc, m.d.cfg.Helper) }); rerr != nil {
+		// From the mark of the image this commit is cut over, when there is
+		// one (replaymark.go): only the transactions since the last replay.
+		var out *volimg.ReplayOutcome
+		var from *volimg.JournalMark
+		tHelper := time.Now()
+		rerr := safely(func() error {
+			jm, ok := m.d.cfg.Journal.(JournalMarker)
+			if !ok {
+				return m.d.cfg.Journal.Replay(ctx, sc, m.d.cfg.Helper)
+			}
+			from = m.loadReplayMark(st.BaseRef.ImageSha)
+			var err error
+			out, err = jm.ReplayFrom(ctx, sc, m.d.cfg.Helper, from)
+			return err
+		})
+		if rerr != nil {
 			sc.Remove()
 			return failIntent(m.replayFailed(e, rerr))
 		}
-		if e.live.Load() && sc.Len() > 0 {
-			n, serr := m.shieldReplay(ctx, e, sc, pv)
-			if serr != nil {
-				sc.Remove()
-				return failIntent(fmt.Errorf("journal replay: %w", serr))
+		dHelper := time.Since(tHelper)
+		rewrote, carried := sc.Len(), 0
+		e.mark = nil
+		if out != nil {
+			if out.FromMark && len(out.Eligible) > 0 {
+				n, cerr := m.layCarry(ctx, e, sc, base, out.Eligible)
+				if cerr != nil {
+					sc.Remove()
+					return failIntent(fmt.Errorf("journal replay: lay back the carried blocks: %w", cerr))
+				}
+				carried = n
 			}
-			log.Printf("[vold] %s commit %s: journal replay rewrote %d units; %d kept off the running guest's device", m.key(), e.commitID, sc.Len(), n)
+			e.mark = out.Next
 		}
+		shielded, dropped, serr := m.settleReplay(ctx, e, sc, pv, e.live.Load())
+		if serr != nil {
+			sc.Remove()
+			return failIntent(fmt.Errorf("journal replay: %w", serr))
+		}
+		how := "the whole log"
+		if out != nil && out.FromMark {
+			how = fmt.Sprintf("from the mark (transactions %d-%d, %d carried blocks still in the log, %d laid back)", from.Seq, out.EndSeq, len(out.Eligible), carried)
+		}
+		log.Printf("[vold] %s commit %s: journal replay of %s rewrote %d units in %s; %d unchanged, %d kept off the running guest's device",
+			m.key(), e.commitID, how, rewrote, dHelper.Round(time.Millisecond), dropped, shielded)
 		if sc.Len() == 0 {
 			sc.Remove()
 		} else {
@@ -2933,6 +2980,10 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	var demoted int
 	if resp.Outcome == "fast" && !e.carrier {
 		demoted = m.d.l1.Demote(org, superseded(base, newMap, dirty))
+	}
+	if resp.Outcome != "noop" && !e.carrier {
+		// The new base's mark, or none: an older one names another image.
+		m.saveReplayMark(ref.ImageSha, e.mark)
 	}
 	now := time.Now().UTC()
 	m.stMu.Lock()

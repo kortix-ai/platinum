@@ -233,7 +233,7 @@ func soakDaemon(t *testing.T, dataDir string, cp *soakCP, g vold.Guest) (*vold.D
 		L1Dir:        filepath.Join(dataDir, "vol-blocks"),
 		CP:           cp, Guest: g, Backend: "ublk",
 		Parallelism: parseEnvInt("PT_VOL_PARALLELISM", 64),
-		Helper:      volHelperPath,
+		Helper:      envOr("PT_RPO_SOAK_HELPER", volHelperPath),
 		Alert: func(err error, tags map[string]string) {
 			log.Printf("[soak] ALERT %s: %v %v", tags["where"], err, tags)
 		},
