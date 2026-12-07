@@ -23,6 +23,7 @@ let quiet = '';
 const tag = `${process.pid}_${Date.now().toString(36)}`;
 const busyHook = `wh_fair_busy_${tag}`;
 const quietHook = `wh_fair_quiet_${tag}`;
+const siblingHook = `wh_fair_sibling_${tag}`;
 const delivered = new Map<string, number>();
 const receiver = Bun.serve({
   hostname: '127.0.0.1', port: 0,
@@ -39,7 +40,7 @@ beforeAll(async () => {
   pg = intPg(2);
   busy = await makeOrg(pg);
   quiet = await makeOrg(pg);
-  for (const [id, org] of [[busyHook, busy], [quietHook, quiet]] as const) {
+  for (const [id, org] of [[busyHook, busy], [quietHook, quiet], [siblingHook, busy]] as const) {
     await pg`INSERT INTO webhooks (id, org_id, url, secret_enc, events)
              VALUES (${id}, ${org}, ${`http://127.0.0.1:${receiver.port}/hook`}, ${pg.json(encrypt('fair-claim-test-secret-01'))}, '["*"]'::jsonb)`;
   }
@@ -48,8 +49,8 @@ beforeAll(async () => {
 afterAll(async () => {
   receiver.stop(true);
   if (!pg) return;
-  await pg`DELETE FROM webhook_deliveries WHERE webhook_id IN (${busyHook}, ${quietHook})`;
-  await pg`DELETE FROM webhooks WHERE id IN (${busyHook}, ${quietHook})`;
+  await pg`DELETE FROM webhook_deliveries WHERE webhook_id IN (${busyHook}, ${quietHook}, ${siblingHook})`;
+  await pg`DELETE FROM webhooks WHERE id IN (${busyHook}, ${quietHook}, ${siblingHook})`;
   await cleanupOrg(pg, busy);
   await cleanupOrg(pg, quiet);
   await pg.end();
@@ -104,4 +105,26 @@ dbTest('two cycles racing claim disjoint rows: none is delivered twice', async (
   for (const id of ids) expect(delivered.get(id)).toBe(1);
   const rows = await pg`SELECT status FROM webhook_deliveries WHERE id IN ${pg(ids)}`;
   expect(rows.map((r) => r.status)).toEqual(['success', 'success', 'success', 'success']);
+}, 30_000);
+
+dbTest("a hook's backlog does not hold a sibling hook's retry in the same org", async () => {
+  delivered.clear();
+  // The busy hook has more due rows than the org's share, all older than the
+  // sibling's one row: a manual retry sets next_retry_at = now(), so it is the
+  // newest due row of the org. Oldest first across the org would hand all 5
+  // slots to the busy hook every cycle until its backlog drained.
+  const backlog = Array.from({ length: 12 }, (_, i) => `whd_fair_bl${i}_${tag}`);
+  for (const [i, id] of backlog.entries()) await due(id, busyHook, busy, 900 - i);
+  const retried = `whd_fair_sib_${tag}`;
+  await due(retried, siblingHook, busy, 0);
+
+  await emitter.__retryDueOnceForTests();
+
+  expect(delivered.get(retried)).toBe(1);
+  const [row] = await pg`SELECT status FROM webhook_deliveries WHERE id = ${retried}`;
+  expect(row?.status).toBe('success');
+  // The org's share is unchanged: 5 this cycle, the busy hook's oldest 4 among them.
+  const took = backlog.filter((id) => delivered.has(id));
+  expect(took).toEqual(backlog.slice(0, emitter.RETRY_PER_ORG_PER_CYCLE - 1));
+  await pg`UPDATE webhook_deliveries SET status = 'success', next_retry_at = NULL WHERE id IN ${pg(backlog)}`;
 }, 30_000);
