@@ -62,6 +62,8 @@ let writeMs = 0;
 const staged = new Map<string, Uint8Array>();
 /** An upload's parts as written, and the part count of each join. */
 const partFiles = new Map<string, Uint8Array>();
+/** Part writes the guest has begun (each reads its whole range first, then takes `writeMs`). */
+let partWritesStarted = 0;
 const joins: number[] = [];
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const answer = (o: object) => ({ ok: true, exit_code: (o as any).ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
@@ -108,6 +110,7 @@ mock.module('../invmAgent', () => ({
     return { size: b.length, mode: 0o644, body: new Blob([b]).stream(), stream: new Blob([b]).stream(), returned: b.length, eof: true };
   },
   writeFileStream: async (sid: string, path: string, body: ReadableStream<Uint8Array>, size: number) => {
+    if (path.startsWith('/var/lib/pt-browser-files/parts/')) partWritesStarted++;
     const b = new Uint8Array(await new Response(body).arrayBuffer());
     await Bun.sleep(writeMs);
     expect(b.length).toBe(size);
@@ -403,16 +406,23 @@ dbTest('a raw upload over one transport write sends its first part to the guest 
   expect(partFiles.size).toBe(0);
 }, 60_000);
 
-dbTest('a raw upload over one transport write whose body ends short is a length mismatch, and the parts it sent are removed', async () => {
+dbTest('a raw upload over one transport write whose body ends short is a length mismatch, and no part is left behind, not even one still being written', async () => {
   const b = await newBrowser({ name: 'files-overlap-short' });
   const one = realInvm.maxWriteFilePayloadBytes();
   const big = noise(one + 3 * 2 ** 20);
-  const body = heldBody(big, one, () => partFiles.size > 0, one + 2 ** 20);
-  const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=short.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
-  expect(res.status).toBe(400);
-  expect((await res.json() as { code: string }).code).toBe('content_length_mismatch');
-  expect(disk(b.sandbox_id).uploads.has('short.bin')).toBe(false);
-  expect(partFiles.size).toBe(0);
+  const started = partWritesStarted;
+  writeMs = 300;
+  try {
+    // The body ends short while the guest is still writing part 0.
+    const body = heldBody(big, one, () => partWritesStarted > started, one + 2 ** 20);
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=short.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
+    expect(res.status).toBe(400);
+    expect((await res.json() as { code: string }).code).toBe('content_length_mismatch');
+    expect(partWritesStarted).toBeGreaterThan(started);
+    await Bun.sleep(400);
+    expect(disk(b.sandbox_id).uploads.has('short.bin')).toBe(false);
+    expect(partFiles.size).toBe(0);
+  } finally { writeMs = 0; }
 }, 60_000);
 
 dbTest('a multipart upload of a file over a few hundred KB completes (its byte range stops before the body ends)', async () => {

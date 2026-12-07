@@ -187,11 +187,14 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // removes them, so the browser never sees a partial file.
       if (!boundary && declared !== null && declared > maxWriteFilePayloadBytes()) {
         const progress = spoolProgress();
+        // The body's failure stops the guest side at once: no lock taken, no further part written.
+        const bodyFailed = new AbortController();
         const spooling = spoolFileUpload(c.req.raw.body, declared, c.req.raw.signal, { orgId: auth.orgId, maxBytes: max, onProgress: progress.progress });
-        spooling.then(() => progress.end(), (error) => progress.fail(error));
+        spooling.then(() => progress.end(), (error) => { progress.fail(error); bodyFailed.abort(error); });
         const sha256 = spooling.then((whole) => sha256Of(fileRange(whole.path, 0, whole.size)));
         sha256.catch(() => {});
-        const writing = files.putUpload(auth, id, asked!, declared, sha256, async (a, b) => fileRange(await progress.waitFor(b), a, b), c.req.raw.signal);
+        const signal = AbortSignal.any([c.req.raw.signal, bodyFailed.signal]);
+        const writing = files.putUpload(auth, id, asked!, declared, sha256, async (a, b) => fileRange(await progress.waitFor(b), a, b), signal);
         const [spooled, written] = await Promise.allSettled([spooling, writing]);
         if (spooled.status === 'fulfilled') spool = spooled.value;
         // The body's own failure (a disconnect, a length mismatch) is the answer, not what it did to the parts.
