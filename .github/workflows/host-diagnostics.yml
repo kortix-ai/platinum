@@ -117,6 +117,12 @@ jobs:
           [ -n "${PT_UNTIL:-}" ] && window+=(--until "$PT_UNTIL")
 
           echo "host_agent_active=$(systemctl is-active platinum-host-agent 2>/dev/null || true)"
+          # The CPU frequency governor, EPP, boost and clocks (infra/scripts/pin-cpu-performance.sh).
+          if [ -f /opt/platinum/infra/scripts/pin-cpu-performance.sh ]; then
+            sh /opt/platinum/infra/scripts/pin-cpu-performance.sh --status 2>/dev/null || echo "cpu_frequency: status failed"
+          else
+            echo "cpu_frequency: driver=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null) governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null) (pin-cpu-performance.sh not on this host yet)"
+          fi
           echo "host_agent_main_pid=$(systemctl show platinum-host-agent -p MainPID --value 2>/dev/null || true)"
           echo "host_agent_unit_state:"
           systemctl show platinum-host-agent \

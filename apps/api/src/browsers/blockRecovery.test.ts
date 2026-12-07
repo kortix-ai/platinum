@@ -8,9 +8,12 @@ import { __setConfigValueForTest, blockRecoveryDirectAllowed, blockRecoveryEnabl
 import { exitRaceSessionKey } from '../residentialProxy';
 import { targetOf } from '../residentialTargeting';
 import {
-  __setBlockRecoveryDepsForTests, chooseRoute, parseRouteMemory, recoverFromBlock, recoveryResult, routeStateKey, switchRefusal, withDirectHost,
-  ROUTE_TTL_MS, SWITCH_CANDIDATES, type RecoverBrowser, type RecoverDeps, type RouteMemory,
+  __setBlockRecoveryDepsForTests, chooseRoute, exitsStateKey, mergeExits, parseExitMemory, parseRouteMemory, recoverFromBlock, recoveryResult, routeStateKey,
+  switchRefusal, withDirectHost, FAILED_KEEP, FAILED_TTL_MS, PASSED_KEEP, ROUTE_TTL_MS, SWITCH_CANDIDATES,
+  type ExitMemory, type ExitNote, type RecoverBrowser, type RecoverDeps, type RouteMemory,
 } from './blockRecovery';
+import { RECOVER_LADDER } from './captchaBody';
+import { blockRecoveryLadderEnabled } from '../config';
 import type { NetworkPolicy } from '../api/network';
 
 afterEach(() => {
@@ -96,6 +99,11 @@ describe('which exit a residential switch keeps', () => {
     // A browser whose zone was never known keeps any zone.
     expect(switchRefusal({ ip: '38.148.86.94', timezone: 'America/Denver' }, { exit_ip: null, timezone: null }, t)).toBeNull();
   });
+  test('with the quality filter, an exit from a hosting or proxy network is passed over; without it, kept', () => {
+    expect(switchRefusal({ ip: '154.6.49.203', timezone: 'America/New_York', asn: 21743 }, view, t, true)?.message).toContain('AS21743 is a hosting or proxy network');
+    expect(switchRefusal({ ip: '154.6.49.203', timezone: 'America/New_York', asn: 21743 }, view, t)).toBeNull();
+    expect(switchRefusal({ ip: '76.89.108.134', timezone: 'America/New_York', asn: 20001 }, view, t, true)).toBeNull();
+  });
   test('a targeted browser\'s exit stays in its network', () => {
     expect(switchRefusal({ ip: '1.2.3.4', timezone: 'America/New_York', asn: 7922 }, view, targetOf({ country: 'us', asn: 701 }))?.code).toBe('proxy_exit_asn_mismatch');
   });
@@ -121,18 +129,27 @@ const BROWSER: RecoverBrowser = {
 };
 const POLICY = { allow: [], domains: [], rules: [], allowDns: [], proxy: true, residential: { country: 'us', bypass: ['api-dev.platinum.dev'], webOnly: true } } as unknown as NetworkPolicy;
 
-function harness(over: Partial<RecoverDeps> = {}, mem: RouteMemory | null = null) {
-  const seen = { moves: 0, raced: [] as string[][], races: 0, pushed: [] as Array<{ policy: NetworkPolicy | null; exit: unknown }>, recorded: [] as unknown[], events: [] as unknown[], written: [] as unknown[] };
+type Seen = ReturnType<typeof harness>;
+function harness(over: Partial<RecoverDeps> | ((seen: Seen) => Partial<RecoverDeps>) = {}, mem: RouteMemory | null = null) {
+  const seen = { moves: 0, raced: [] as string[][], races: 0, pushed: [] as Array<{ policy: NetworkPolicy | null; exit: unknown }>, recorded: [] as unknown[], events: [] as unknown[], written: [] as unknown[],
+    // The exit ladder's memory, per org and host, as the module merges it; and every note it was given.
+    exits: new Map<string, ExitMemory>(), notes: [] as Array<{ orgId: string; host: string; note: ExitNote }>, budgets: [] as number[] };
   __setBlockRecoveryDepsForTests({
     sandbox: async () => ({ profile: false, policy: POLICY }),
     residentialAvailable: async () => true,
     readRoute: async () => mem,
     writeRoute: async (_o, _h, m) => { seen.written.push(m); },
+    readExits: async (orgId, host) => seen.exits.get(`${orgId}|${host}`) ?? { passed: [], failed: [] },
+    noteExits: async (orgId, host, note, now) => {
+      seen.notes.push({ orgId, host, note });
+      seen.exits.set(`${orgId}|${host}`, mergeExits(seen.exits.get(`${orgId}|${host}`) ?? { passed: [], failed: [] }, note, now));
+    },
     takeMove: async (_id, cap) => (seen.moves < cap ? ++seen.moves : null),
     candidates: (_org, _t, keys) => ({ provider: 'brightdata', candidates: keys.map((key) => ({ key, url: `http://u:p@proxy.test:22225#${key}` })) }),
     race: async (cands, opts) => {
       seen.races++;
       seen.raced.push(cands.map((c) => c.key));
+      seen.budgets.push(opts?.budgetMs ?? -1);
       // Exit 1 is the refused one, exit 2 is in another zone, exit 3 keeps the identity.
       const answers = [{ ip: '178.95.180.2', timezone: 'America/New_York' }, { ip: '38.148.86.94', timezone: 'America/Denver' }, { ip: '67.245.179.25', timezone: 'America/Detroit' }];
       for (let i = 0; i < cands.length; i++) {
@@ -145,7 +162,7 @@ function harness(over: Partial<RecoverDeps> = {}, mem: RouteMemory | null = null
     record: async (_id, rec, ip) => { seen.recorded.push({ rec, ip }); },
     emit: (_b, p) => { seen.events.push(p); },
     now: () => NOW,
-    ...over,
+    ...(typeof over === 'function' ? over(seen as Seen) : over),
   });
   return seen;
 }
@@ -284,5 +301,181 @@ describe('the result of a switch', () => {
     const seen = harness();
     expect(await recoveryResult({ ...BROWSER, captcha: { solve: 'auto', recovery: { host: 'www.yelp.com', route: 'direct' } } }, 'https://www.yelp.com/', true)).toBe(false);
     expect(seen.written).toEqual([]);
+  });
+});
+
+// ── the exit ladder (browserBlockLadder) ──
+
+describe('the exit ladder: who has it', () => {
+  test('only with recovery and its own grant; patchable per org, a boolean', () => {
+    grant({ browserBlockLadder: true });
+    expect(blockRecoveryLadderEnabled('org_a')).toBe(false);
+    grant({ browserBlockRecovery: true });
+    expect(blockRecoveryLadderEnabled('org_a')).toBe(false);
+    grant({ browserBlockRecovery: true, browserBlockLadder: true });
+    expect(blockRecoveryLadderEnabled('org_a')).toBe(true);
+    expect(blockRecoveryLadderEnabled('org_b')).toBe(false);
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('browserBlockLadder')).toBe(true);
+    expect(configValidationError(REGISTRY[K.ORG_OVERRIDES], { org_a: { browserBlockLadder: 'on' } })).toContain('browserBlockLadder must be a boolean');
+  });
+});
+
+describe('the exit ladder\'s memory', () => {
+  const key = (c: string) => c.repeat(16);
+  test('one row per org and host, apart from the route memory\'s; another org\'s or host\'s reads as empty; expired entries are gone', () => {
+    expect(exitsStateKey('org_a', 'www.ebay.com')).toMatch(/^residential\.exit\.hostexits\.[0-9a-f]{32}$/);
+    expect(exitsStateKey('org_a', 'www.ebay.com')).not.toBe(exitsStateKey('org_b', 'www.ebay.com'));
+    expect(exitsStateKey('org_a', 'www.ebay.com').slice(-32)).toBe(routeStateKey('org_a', 'www.ebay.com').slice(-32));
+    const v = { orgId: 'org_a', host: 'www.ebay.com', passed: [{ key: key('a'), provider: 'iproyal', ip: '66.117.131.128', until: NOW + 10 }, { key: 'bad', provider: 'iproyal', until: NOW + 10 }],
+      failed: [{ ip: '73.22.115.92', until: NOW + 10 }, { ip: '69.142.61.253', until: NOW - 1 }, { ip: 'not an ip!', until: NOW + 10 }] };
+    expect(parseExitMemory(v, 'org_a', 'www.ebay.com', NOW)).toEqual({ passed: [{ key: key('a'), provider: 'iproyal', ip: '66.117.131.128', until: NOW + 10 }], failed: [{ ip: '73.22.115.92', until: NOW + 10 }] });
+    expect(parseExitMemory(JSON.stringify(v), 'org_a', 'www.ebay.com', NOW).failed).toHaveLength(1);
+    expect(parseExitMemory(v, 'org_b', 'www.ebay.com', NOW)).toEqual({ passed: [], failed: [] });
+    expect(parseExitMemory(v, 'org_a', 'www.yelp.com', NOW)).toEqual({ passed: [], failed: [] });
+    expect(parseExitMemory(null, 'org_a', 'www.ebay.com', NOW)).toEqual({ passed: [], failed: [] });
+  });
+
+  test('newest first and bounded; a failure drops the passed exit with its address or key; a pass clears its address', () => {
+    let m: ExitMemory = { passed: [], failed: [] };
+    for (let i = 0; i < PASSED_KEEP + 2; i++) m = mergeExits(m, { pass: { key: key(String(i)), provider: 'iproyal', ip: `10.0.0.${i}` } }, NOW + i);
+    expect(m.passed.map((p) => p.key)).toEqual([key('4'), key('3'), key('2')]);
+    expect(m.passed[0]!.until).toBe(NOW + 4 + ROUTE_TTL_MS);
+    m = mergeExits(m, { fail: { ip: '10.0.0.3' } }, NOW + 10);
+    expect(m.passed.map((p) => p.key)).toEqual([key('4'), key('2')]);
+    expect(m.failed).toEqual([{ ip: '10.0.0.3', until: NOW + 10 + FAILED_TTL_MS }]);
+    m = mergeExits(m, { fail: { ip: '10.9.9.9', key: key('2') } }, NOW + 11);
+    expect(m.passed.map((p) => p.key)).toEqual([key('4')]);
+    m = mergeExits(m, { pass: { key: key('7'), provider: 'iproyal', ip: '10.0.0.3' } }, NOW + 12);
+    expect(m.failed.map((f) => f.ip)).toEqual(['10.9.9.9']);
+    for (let i = 0; i < FAILED_KEEP + 5; i++) m = mergeExits(m, { fail: { ip: `10.1.0.${i}` } }, NOW + 20 + i);
+    expect(m.failed).toHaveLength(FAILED_KEEP);
+    expect(m.failed[0]!.ip).toBe(`10.1.0.${FAILED_KEEP + 4}`);
+  });
+});
+
+describe('the exit ladder: switches', () => {
+  const ebay = { url: 'https://www.ebay.com/sch/i.html?_nkw=x', signal: 'akamai_edge' as const, status: 403, whole: true };
+  const LADDER = { browserBlockRecovery: true, browserBlockLadder: true };
+  // Each race answers the next address of `ips` for each candidate in turn, in the page's zone.
+  const racing = (seen: { races: number; raced: string[][]; budgets: number[] }, ips: string[]) => async (cands: Array<{ key: string }>, opts?: { accept?: (a: any) => unknown; budgetMs?: number }) => {
+    seen.races++; seen.raced.push(cands.map((c) => c.key)); seen.budgets.push(opts?.budgetMs ?? -1);
+    for (let i = 0; i < cands.length; i++) {
+      const ip = ips.shift();
+      if (!ip) break;
+      const a = { ms: 100, country: 'US', ip, timezone: 'America/New_York' };
+      if (!opts?.accept?.(a)) return { win: { ...a, key: cands[i]!.key, index: i, ms: 100, wrongCountry: false }, tried: i + 1, seen: [], ms: 100, missed: [] };
+    }
+    return { win: null, tried: cands.length, seen: ['no answer'], ms: 100, missed: [] };
+  };
+  // The browser as its row is after each switch the module recorded (its recovery, its exit address).
+  const after = (b: RecoverBrowser, seen: { recorded: unknown[] }): RecoverBrowser => {
+    const last = seen.recorded.at(-1) as { rec: RecoverBrowser['captcha']['recovery']; ip?: string };
+    return { ...b, proxy: { ...b.proxy!, exit_ip: last.ip ?? b.proxy!.exit_ip }, captcha: { ...b.captcha, recovery: last.rec } };
+  };
+
+  test('a PerimeterX block is a switch only with the ladder', async () => {
+    grant({ browserBlockRecovery: true });
+    let seen = harness();
+    const px = { url: 'https://www.walmart.com/blocked?url=x', signal: 'perimeterx_block' as const, status: 200, whole: true };
+    expect(await recoverFromBlock(BROWSER, px)).toMatchObject({ action: 'none', code: 'ladder_off' });
+    expect(seen.moves).toBe(0);
+    grant(LADDER);
+    seen = harness();
+    expect(await recoverFromBlock(BROWSER, px)).toMatchObject({ action: 'reload', route: 'residential' });
+  });
+
+  test('up to three exits for one host, each rung a switch of its own once the one before was refused; a rung\'s own repeat is answered with its switch', async () => {
+    grant(LADDER);
+    __setConfigValueForTest(K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER, 10);
+    const seen2 = harness((x) => ({ race: racing(x, ['24.0.0.1', '24.0.0.2', '24.0.0.3', '24.0.0.4']) }));
+    let b = BROWSER;
+    const a1 = await recoverFromBlock(b, { ...ebay, attempt: 1, budget_ms: 8000 });
+    expect(a1).toEqual({ action: 'reload', route: 'residential', exit_ip: '24.0.0.1', remembered: false });
+    expect(seen2.recorded.at(-1)).toMatchObject({ rec: { host: 'www.ebay.com', route: 'residential', n: 1, open: true, ip: '24.0.0.1' }, ip: '24.0.0.1' });
+    b = after(b, seen2);
+    // The push cut the answer: the same rung again gets the switch it made, no move, race or push.
+    const moves = seen2.moves;
+    expect(await recoverFromBlock(b, { ...ebay, attempt: 1, budget_ms: 6000 })).toEqual({ action: 'reload', route: 'residential', exit_ip: '24.0.0.1', remembered: false });
+    expect(seen2.moves).toBe(moves);
+    // The page was refused again: reported, then the next rung.
+    expect(await recoveryResult(b, ebay.url, false)).toBe(true);
+    b = after(b, seen2);
+    expect(b.captcha.recovery).toMatchObject({ n: 1, open: false });
+    expect(await recoveryResult(b, ebay.url, false)).toBe(false); // the closed record takes no second result
+    expect(await recoverFromBlock(b, { ...ebay, attempt: 2, budget_ms: 6000 })).toMatchObject({ action: 'reload', exit_ip: '24.0.0.2' });
+    b = after(b, seen2);
+    await recoveryResult(b, ebay.url, false); b = after(b, seen2);
+    expect(await recoverFromBlock(b, { ...ebay, attempt: 3, budget_ms: 4000 })).toMatchObject({ action: 'reload', exit_ip: '24.0.0.3' });
+    b = after(b, seen2);
+    expect(b.captcha.recovery).toMatchObject({ n: 3, open: true });
+    await recoveryResult(b, ebay.url, false); b = after(b, seen2);
+    expect(await recoverFromBlock(b, { ...ebay, attempt: 4, budget_ms: 2000 })).toMatchObject({ action: 'none', code: 'switch_limit' });
+    expect(seen2.pushed).toHaveLength(RECOVER_LADDER.switches);
+    // Every address the host refused is remembered as failed for the org and host: the first exit and the three it took.
+    expect(seen2.exits.get('org_a|www.ebay.com')!.failed.map((f) => f.ip).sort()).toEqual(['178.95.180.2', '24.0.0.1', '24.0.0.2', '24.0.0.3']);
+    __setConfigValueForTest(K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER, undefined);
+  });
+
+  test('Akamai\'s edge with direct allowed: the first rung goes direct, later rungs never again (fresh exits instead)', async () => {
+    grant({ ...LADDER, browserBlockDirect: true });
+    const s = harness((x) => ({ race: racing(x, ['24.0.0.1', '24.0.0.2']) }));
+    let b = BROWSER;
+    expect(await recoverFromBlock(b, { ...ebay, attempt: 1, budget_ms: 8000 })).toMatchObject({ action: 'reload', route: 'direct' });
+    b = after(b, s);
+    expect(b.captcha.recovery).toMatchObject({ route: 'direct', n: 1, d: true });
+    await recoveryResult(b, ebay.url, false); b = after(b, s);
+    // The route memory now says direct failed, and the browser's own record that it was tried.
+    expect(await recoverFromBlock(b, { ...ebay, attempt: 2, budget_ms: 8000 })).toMatchObject({ action: 'reload', route: 'residential', exit_ip: '24.0.0.1' });
+    b = after(b, s);
+    await recoveryResult(b, ebay.url, false); b = after(b, s);
+    // Residential failed last: main's single route memory would put it last and go direct again; the ladder does not.
+    const third = await recoverFromBlock(b, { ...ebay, attempt: 3, budget_ms: 8000 });
+    expect(third).toMatchObject({ action: 'reload', route: 'residential', exit_ip: '24.0.0.2' });
+  });
+
+  test('an address the host refused within the hour is passed over at race time; the page\'s own exit too', async () => {
+    grant(LADDER);
+    const s2 = harness((x) => ({ race: racing(x, ['178.95.180.2', '24.0.0.1', '24.0.0.9']) }));
+    s2.exits.set('org_a|www.ebay.com', { passed: [], failed: [{ ip: '24.0.0.1', until: NOW + FAILED_TTL_MS }] });
+    expect(await recoverFromBlock(BROWSER, { ...ebay, attempt: 1, budget_ms: 8000 })).toMatchObject({ action: 'reload', exit_ip: '24.0.0.9' });
+    // Without the ladder the same race keeps the address the host refused: nothing is remembered.
+    grant({ browserBlockRecovery: true });
+    const s3 = harness((x) => ({ race: racing(x, ['24.0.0.1']) }));
+    s3.exits.set('org_a|www.ebay.com', { passed: [], failed: [{ ip: '24.0.0.1', until: NOW + FAILED_TTL_MS }] });
+    expect(await recoverFromBlock(BROWSER, ebay)).toMatchObject({ action: 'reload', exit_ip: '24.0.0.1' });
+    expect(s3.notes).toEqual([]);
+  });
+
+  test('exits that passed for the host are raced first, together, never one the host refused since; only the provider a new session gets', async () => {
+    grant(LADDER);
+    const k = (c: string) => c.repeat(16);
+    const s2 = harness((x) => ({ race: racing(x, ['66.117.131.128']) }));
+    s2.exits.set('org_a|www.ebay.com', { passed: [
+      { key: k('a'), provider: 'brightdata', ip: '66.117.131.128', until: NOW + 1 }, { key: k('b'), provider: 'brightdata', ip: '24.0.0.5', until: NOW + 1 },
+      { key: k('c'), provider: 'iproyal', ip: '24.0.0.6', until: NOW + 1 }], failed: [{ ip: '24.0.0.5', until: NOW + 1 }] });
+    expect(await recoverFromBlock(BROWSER, { ...ebay, attempt: 1, budget_ms: 8000 })).toEqual({ action: 'reload', route: 'residential', exit_ip: '66.117.131.128', remembered: true });
+    expect(s2.raced[0]).toEqual([k('a')]);
+    // The remembered race and the fresh one both fit the ladder's budget.
+    expect(s2.budgets[0]).toBeLessThanOrEqual(4000);
+  });
+
+  test('a rung\'s race fits what is left of the ladder\'s budget; none is asked under a second', async () => {
+    grant(LADDER);
+    const seen = harness();
+    expect(await recoverFromBlock(BROWSER, { ...ebay, attempt: 1, budget_ms: 2500 })).toMatchObject({ action: 'reload' });
+    expect(seen.budgets.every((x) => x <= 2500)).toBe(true);
+    expect(await recoverFromBlock({ ...BROWSER, captcha: { solve: 'auto' } }, { ...ebay, url: 'https://www.yelp.com/', attempt: 2, budget_ms: 400 })).toMatchObject({ action: 'none', code: 'switch_budget' });
+  });
+
+  test('the result of a rung: a pass is remembered for the org and host with its address; the record stays, closed', async () => {
+    grant(LADDER);
+    const seen = harness();
+    const rec = { host: 'www.ebay.com', route: 'residential' as const, key: 'd'.repeat(16), provider: 'brightdata', n: 2, open: true, ip: '24.0.0.7' };
+    expect(await recoveryResult({ ...BROWSER, captcha: { solve: 'auto', recovery: rec } }, 'https://www.ebay.com/sch', true)).toBe(true);
+    expect(seen.notes).toEqual([{ orgId: 'org_a', host: 'www.ebay.com', note: { pass: { key: 'd'.repeat(16), provider: 'brightdata', ip: '24.0.0.7' } } }]);
+    expect(seen.recorded).toEqual([{ rec: { ...rec, open: false }, ip: undefined }]);
+    // Another org's browser never reads it.
+    expect(seen.exits.get('org_b|www.ebay.com')).toBeUndefined();
+    expect(parseExitMemory({ orgId: 'org_a', host: 'www.ebay.com', ...seen.exits.get('org_a|www.ebay.com') }, 'org_b', 'www.ebay.com', NOW)).toEqual({ passed: [], failed: [] });
   });
 });

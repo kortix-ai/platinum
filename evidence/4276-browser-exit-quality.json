@@ -1,0 +1,120 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-exit-quality",
+ "pr": 4276,
+ "commit": "f3d63f5b7ca0dcdce154bee90e16fdf2693da1e3",
+ "claim": "Managed exits from hosting or proxy networks are passed over (off by default): replaying 111 Dev exit lookups, served hosting exits 10 to 0, no create failed.",
+ "metrics": [
+  {
+   "name": "served managed exits from a hosting or proxy network (replay of real Dev lookups)",
+   "unit": "%",
+   "before": 9.01,
+   "after": 0.0,
+   "n": 111,
+   "where": "local",
+   "source": "~/.cache/browser-walls-fp/pr3/replay-exits.tmp.test.ts run from apps/api/src/browsers of this commit: the 111 distinct managed US exits Dev's ipinfo.io lookups returned on 2026-12-07 (~/.cache/browser-walls-fp/out/asn-cache.json), each start offset one create through the real managedExit (EXIT_TRIES 3), a rotate moving to the next exit. Without the filter 10 of 111 served exits were hosting; with it 0 of 111, at 11 extra exit lookups in all, and no create refused (~/.cache/browser-walls-fp/pr3/replay.json)"
+  },
+  {
+   "name": "distinct managed US exits announced from a hosting or proxy network",
+   "unit": "%",
+   "before": 9.01,
+   "n": 111,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/out/asn-cache.json: ipinfo.io org of every distinct managed US exit Dev handed out on 2026-12-07 (IPRoyal pool): AS21743 Atlas Networks 7, AS62816 OCTOPUS WEB SOLUTION 1, AS219329 FLASH EDGE INFORMATION TECHNOLOGY 1, AS20055 Wholesail Networks 1, the other 101 consumer ISPs"
+  },
+  {
+   "name": "Target search served, browser on an exit from a hosting or proxy network",
+   "unit": "%",
+   "before": 0.0,
+   "n": 3,
+   "where": "dev",
+   "source": "site=target rows of ~/.cache/browser-walls-fp/out/{walls-before,walls-after,target-ab}.jsonl (walls.ts and its A/B, managed US, Dev 2026-12-07), the create's exit IP mapped to its network by asn-cache.json: 0 of 3 served (Target's API answered 435)"
+  },
+  {
+   "name": "Target search served, browser on a consumer-ISP exit",
+   "unit": "%",
+   "before": 93.3,
+   "n": 15,
+   "where": "dev",
+   "source": "the same rows as the hosting-network metric: 14 of 15 served"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/exitQuality.test.ts (4 tests: the four networks seen are hosting, every consumer network seen is not, the vendored list's shape, the flag and per-org grant)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/exitQuality.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On gh/main the module and the vendored list do not exist: the file fails to load"
+  },
+  {
+   "id": "apps/api/src/browsers/proxy.test.ts (3 new: a hosting exit moved from to a consumer line with one lookup per exit; never fails a create, the last kept after EXIT_TRIES, the first with no way to move; late, kept)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/proxy.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's proxy.ts, exitRace.ts and blockRecovery.ts (proxy, exitRace and blockRecovery test files together): 99 pass, 5 fail, the filter tests (the hosting exit served, nothing moved; the race taking the hosting exit at once; the switch keeping it)"
+  },
+  {
+   "id": "apps/api/src/browsers/exitRace.test.ts (2 new: a hosting exit held back for a later consumer line and taken only when nothing else answered; startExitRace with the filter reads the lookup and holds hosting exits back)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/exitRace.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's exitRace.ts: both fail (the hosting exit wins at once; the untargeted race reads Cloudflare's trace, no AS number)"
+  },
+  {
+   "id": "apps/api/src/browsers/blockRecovery.test.ts (1 new: a recovery switch passes a hosting exit over with the filter, keeps it without)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/blockRecovery.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's blockRecovery.ts: fails, the hosting exit is kept"
+  },
+  {
+   "id": "verify/giga/checks_browsers_exit_quality.py::browsers.exit_quality_switch",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.exit_quality_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261207T153956-3845d4",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With apps/api/src/config.ts put back to gh/main's, the same run: FAIL, PATCH org-overrides {set: {browserExitFilter: true}} -> 400: field \"browserExitFilter\" is not patchable (run 20261207T154007-f4bb07). Dev's control plane (main) answered the same PATCH 400."
+  },
+  {
+   "id": "verify/giga/test_browsers_exit_quality.py (the check reads the filter's list from the checkout: the vendored count plus the seed, the hosting networks in it, the consumer ones not)",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_exit_quality",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "f3d63f5b7ca0dcdce154bee90e16fdf2693da1e3",
+   "detail": "The real managedExit of this commit replayed over the 111 managed exit lookups Dev returned on 2026-12-07: 10 hosting exits served without the filter, 0 with it, 11 extra lookups, no create refused",
+   "source": "~/.cache/browser-walls-fp/pr3/replay.json",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test browsers.exit_quality_create (a managed create with the filter on, its exit's network looked up from the guest) on the load lane",
+   "why": "heavy: a residential provider and real browsers; it runs on the lane from this PR's giga with the release. Dev runs main until this merges, and the control-plane filter cannot be written into a Dev guest by hand"
+  },
+  {
+   "what": "Target and walls pass rates on Dev with the filter on",
+   "why": "the filter is control-plane code and Dev runs main until merge; the Dev numbers above are the before (hosting exits 0 of 3 served on Target, consumer 14 of 15). After merge: browserExitFilter for the bench org and the same walls.ts rounds"
+  },
+  {
+   "what": "pre-prod gate on this head",
+   "why": "the lane gates Prod after merge, with the release"
+  }
+ ],
+ "rollback": "Unset limits.org_overrides[org].browserExitFilter or leave browsers.exit_hosting_filter false (the default): every exit as before. Revert the PR to drop the filter, the vendored list and its refresh script. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4276",
+  "https://github.com/brianhama/bad-asn-list",
+  "apps/api/src/browsers/exitQuality.ts"
+ ]
+}

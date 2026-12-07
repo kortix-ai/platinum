@@ -119,6 +119,15 @@ export const CATALOG_DB_MAX = (() => {
 export const VOL_LOOP_DB_MAX = 2;
 
 /** Called once by db/client.ts with the CLAMPED size. */
+/**
+ * The default background lane's pool (db/lane.ts setBackgroundLane, db/client.ts
+ * syncBackgroundPool): what timers, sweepers and leader loops send from outside
+ * any request, when db.background_pool is on. Small on purpose: background work
+ * queues behind itself here instead of in front of users on the request pool.
+ * Created only when the flag is on; counted in the server budget like the others.
+ */
+export const BACKGROUND_DB_MAX = 4;
+
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;
 }

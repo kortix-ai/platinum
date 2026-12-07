@@ -45,6 +45,7 @@ import { claimProcKey, recordProcStart, releaseProcKey } from '../procIdempotenc
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
+import { inlineCreateMayRestore } from '../inlineRestore';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
@@ -109,7 +110,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit } from '../config';
+import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -118,7 +119,7 @@ import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poo
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { scopeAllows, workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
-import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
+import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest, resolveOrgDefaultTemplate } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate, lookupTemplateAhead } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
@@ -141,6 +142,7 @@ const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
 import type { ServiceMetadata } from '../compat/core/dispatch';
+import { browserPreferHostIds } from '../browsers/preferHosts';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
 import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
@@ -177,7 +179,7 @@ import { deriveErrorCode, err } from '../apiError';
 import { apiOnError } from '../apiOnError';
 import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
 import { discardUnreadBody, drainBeforeRefusal } from '../drainBody';
-import { browserSandboxSealed, pooledBrowserSandbox, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
+import { browserExposeRefusal, browserSandboxSealed, pooledBrowserSandbox, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
@@ -792,9 +794,9 @@ const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
  * browser without one.
  */
 export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): ServiceMetadata | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown } } | undefined)?.__serviceMetadata;
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown; hostFloor?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held } = s;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held, hostFloor } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
   const hasProfile = typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile);
   const race = !hasProfile && typeof until === 'number' && Number.isSafeInteger(until) && until > now && until <= now + EXIT_RACE_UNTIL_MAX_AHEAD_MS;
@@ -808,6 +810,8 @@ export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): Servi
     ...(pool === true && !hasProfile ? { pool: true as const } : {}),
     // A starting browser's sandbox, not billed until the browser is handed out (billingHold.ts).
     ...(held === true ? { browserBillingHeld: true as const } : {}),
+    // A warm-pool fill keeping its bucket's floor off the preferred hosts (browsers/preferHosts.ts).
+    ...(hostFloor === true && pool === true && !hasProfile ? { hostFloor: true as const } : {}),
   };
 }
 
@@ -4968,7 +4972,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // admin key included, and recorded. The in-process dispatcher mounts this router, so the compat
   // planes meet it too. Same cached row as the gate above; a sandbox that is no browser's costs nothing.
   .use('/:id/*', async (c, next) => {
-    const what = sealedRouteFor(c.req.method, gatePathOf(c)) ?? (c.req.method === 'POST' && /^\/[^/]+\/expose$/.test(gatePathOf(c)) ? 'exposing a port' : null);
+    const expose = c.req.method === 'POST' && /^\/[^/]+\/expose$/.test(gatePathOf(c));
+    const what = sealedRouteFor(c.req.method, gatePathOf(c)) ?? (expose ? 'exposing a port' : null);
     if (!what) return next();
     const { sbx, id } = await loadSbxCached(c);
     // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's until a create
@@ -4977,6 +4982,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx && pooledBrowserSandbox(sbx.metadata)) {
       await discardUnreadBody(c.req.raw);
       return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
+    }
+    // Any browser's sandbox, sealed or not: its ports are the browsers service's to expose
+    // (browsers/sealedSandbox.ts browserExposeRefusal). Its own call names the browser in service metadata.
+    if (expose && sbx) {
+      const refusal = await browserExposeRefusal(sbx, serviceMetadataOf(c));
+      if (refusal) {
+        await discardUnreadBody(c.req.raw);
+        await writeAudit(c, 'sandbox.browser_expose_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code } });
+        return c.json(refusal.body, refusal.status);
+      }
     }
     if (sealedRouteFor(c.req.method, gatePathOf(c)) === null) return next();
     if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next();
@@ -5077,6 +5092,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
     const billingHeld = serviceMeta?.browserBillingHeld === true;
     if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
+    // A placement hint (browsers/preferHosts.ts), never the sandbox's own metadata.
+    if (serviceMeta?.hostFloor) delete (raw.metadata as Record<string, unknown>).hostFloor;
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
@@ -5540,7 +5557,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
       platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
-      const registered = await lookupTpl(defaultTemplateName())
+      // One org's own default (its defaultTemplate setting; none = exactly as
+      // before): the same lookup, its own row first, then a global one, never
+      // another org's. A name with nothing usable behind it falls through to
+      // the environment's default. A bare ADMIN_TOKEN create has no org of its own.
+      const orgOwn = isCrossOrgActor(auth) ? null
+        : await resolveOrgDefaultTemplate(auth.orgId, orgDefaultTemplate(auth.orgId), lookupTpl);
+      // The org's own template stays an org template for a sandbox-scoped key
+      // (the confinement below the parent check), whoever made it the default.
+      if (orgOwn?.orgId) platformTemplate = false;
+      const registered = orgOwn ?? await lookupTpl(defaultTemplateName())
         ?? (named !== defaultTemplateName() ? await lookupTpl(named) : null);
       // A registered default that is still building answers as before (409
       // not ready); only a missing or dead one falls back to the image.
@@ -6005,7 +6031,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // legibly rather than bouncing between two control planes.
     if (!servedHere(landingRegion) && c.req.header(PROXY_HEADER) !== '1') {
       const origin = apiOriginForRegion(landingRegion);
-      if (origin) return forwardCreateToRegion(c, origin);
+      if (origin) return forwardCreateToRegion(c, origin, landingRegion);
     }
 
     // Can a host in that region READ this template? A host materializes only
@@ -6308,6 +6334,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // find anything the first did not, and an unbounded loop under a spawn flood
     // is its own outage.
     let reconcileRetriesLeft = 1;
+    // One more admission after pooled browsers made room (browsers/service.ts evictPooledFor), below.
+    let poolEvictionsLeft = 1;
 
     const inflightExceeded = (inflight: number, cap: number) =>
       c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
@@ -6357,7 +6385,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // publishes a stateful template's config from its background capture), and
     // a create that admitted terminally with no config then found one inside its
     // spawn transaction committed the sandbox and answered 500 (2026-11-13).
-    const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId);
+    // A create with env or secrets from an inline-image template cold-boots (templates.ts inlineCreateMayRestore).
+    const mayRestore = inlineCreateMayRestore(tpl.name, Object.keys((body as { envVars?: Record<string, unknown> }).envVars ?? {}).length, attachSet.length);
+    const poolPref = mayRestore ? snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId) : undefined;
     const preferSnapshotName =
       poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
         // A stateful cfg is resolved by id, so its templateId is tpl.id by
@@ -6378,6 +6408,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // ramOvercommitOf). Decided once per create, so the early reservation, the
     // in-transaction placement and the refusal's diagnosis judge the same line.
     const ramOvercommit = orgRamOvercommit(auth.orgId);
+    // BROWSERS PREFER HOSTS (browsers.prefer_hosts, browsers/preferHosts.ts): a browser create or a
+    // warm-pool fill of an org with preferred hosts ranks them first (a fill keeping its bucket's floor
+    // ranks the other hosts first instead). Only a ranking: the hosts placement may take are the same,
+    // so a full, cordoned, draining or unhealthy preferred host is simply not one. Not over a volume's
+    // own locality, nor for a Worker's cells. Unset (the default): nothing changes.
+    const browserPrefer = serviceMeta && worker === null && !mountNeeds.preferHostIds?.length
+      ? await browserPreferHostIds(auth.orgId, { floor: serviceMeta.hostFloor === true, region: effectiveRegion })
+        .catch((e) => { console.warn(`[browsers] prefer hosts: ${(e as Error).message}; placing without it`); return null; })
+      : null;
     // The unpinned placement request. ONE builder for the early reservation
     // below and the in-transaction schedule(), so the two can never ask for
     // different hosts.
@@ -6391,6 +6430,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       guestKernel: tpl.guestKernel,
       preferSnapshotName, minSecretPolicyV, runtime,
       ...mountNeeds,
+      ...(browserPrefer ? { preferHostIds: browserPrefer } : {}),
       pool: reqPool, poolFallback: reqPoolFallback,
       deferCapacityReconcile: defer,
       burstSpread,
@@ -7594,6 +7634,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await reconcileHostCapacity(null).catch(() => {});
       deferral = newCapacityReconcileDeferral();
       continue;
+    }
+    // NO ROOM, BUT POOLED BROWSERS HOLD SOME. A warm-pool browser (browsers/warmPool.ts) is platform
+    // inventory, no one's until a create claims it, so a create comes first: the fewest pooled browsers
+    // on one host are retired, the hosts' allocation is recomputed from the rows (their deleted_at is
+    // set), and the admission runs once more. Never for a warm-pool fill itself.
+    // Not for a GPU create either: no browser runs on a GPU host.
+    if (outcome?.kind === 'no_capacity' && poolEvictionsLeft > 0 && !serviceMetadataOf(c)?.pool && !(body.gpus > 0)) {
+      poolEvictionsLeft--;
+      const pinned = outcome.pinnedHostId;
+      const evicted = await import('../browsers/service')
+        .then(({ evictPooledFor }) => evictPooledFor({ cpu: body.cpu, ramMb: body.ram_mb, pool: reqPool, region: effectiveRegion, hostId: pinned }))
+        .catch((e) => { console.warn(`[sandboxes] pooled browsers could not be evicted for a create: ${(e as Error).message}`); return 0; });
+      if (evicted > 0) {
+        await reconcileHostCapacity(null).catch(() => {});
+        deferral = newCapacityReconcileDeferral();
+        continue;
+      }
     }
     break;
     }
@@ -12201,6 +12258,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const found = await loadOrgSnapshot(auth, snapId);
     if (!found || found.snap.kind !== 'user') return err(c, 404, 'snapshot_not_found', 'snapshot not found');
     const { snap, sbx } = found;
+    // A snapshot of a browser's sandbox that holds a sealed profile's state copies that state
+    // (browsers/sealedSandbox.ts): refused for every key, as a template from it is (api/templates.ts).
+    // Its sandbox's row, read above: a sandbox that is no browser's costs nothing here.
+    if (await browserSandboxSealed(sbx.id, sbx.metadata)) {
+      const refusal = sealedRefusal('starting a sandbox from its snapshot');
+      await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: sbx.id, status: 'denied', metadata: { code: refusal.body.code, what: 'from-snapshot', snapshot_id: snapId } });
+      return c.json(refusal.body, refusal.status);
+    }
     if (sbx.deletedAt && !snap.durable) {
       return err(c, 410, 'snapshot_gone', 'the snapshot was removed with its sandbox; an organization with durable snapshots keeps them after the sandbox is deleted');
     }

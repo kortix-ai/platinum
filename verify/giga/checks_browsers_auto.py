@@ -14,7 +14,7 @@ from checks_browsers import browsers_on, failure_metric
 from core import Fail, Skip, check
 
 
-@check("browsers.auto_mode_contract", "browsers", kind="correctness", cost="light")
+@check("browsers.auto_mode_contract", "browsers", kind="correctness", cost="light", serial=True)
 def browsers_auto_mode_contract(ctx):
     """mode auto is refused unless granted; granted, it starts direct with no change, and a proxy fixes it."""
     with browsers_on(ctx), failure_metric(ctx):

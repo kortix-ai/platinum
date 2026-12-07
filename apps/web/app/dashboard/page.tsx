@@ -52,6 +52,7 @@ import './login.css';
 import './shell.css';
 import { Rail, TopBar, CommandMenu, useCommandShortcut, useRailExpanded } from './shell';
 import { AccountTab } from './AccountTab';
+import { AgentGuide } from './agent-guide';
 import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
@@ -620,14 +621,14 @@ const fmtCost = (usd) => usd === 0 ? '$0' : usd < 0.01 ? '$' + usd.toFixed(6).re
 // for every org by default.
 function InferenceOff() {
   return h(UiFrame, { className: 'max-w-3xl p-6' },
-    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'Inference is turned off for this organization'),
+    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'AI Gateway is turned off for this organization'),
     h('p', { className: 'text-[13px] text-zinc-400 leading-relaxed mb-4 max-w-xl' },
       'Contact us to turn it back on.'),
     h('a', { href: '/contact', className: 'btn-primary inline-block' }, 'Contact us'),
   );
 }
 
-const INFERENCE_402 = 'Add credits to use Inference.';
+const INFERENCE_402 = 'Add credits to use the AI Gateway.';
 // ⌘ on Apple platforms, Ctrl elsewhere (read at render; the playground only renders client-side after data loads).
 const isMacPlatform = () => typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent);
 
@@ -782,7 +783,7 @@ console.log(r.choices[0].message.content);`;
         tabs: [codeTab('py', py), codeTab('ts', ts), codeTab('curl', curl)],
       }),
       h('div', { className: 'flex justify-end mt-4' },
-        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an inference key'))),
+        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an AI Gateway key'))),
 
     // ── Playground ──
     // Metering is written just after the response ends: refetch a moment later.
@@ -1999,7 +2000,7 @@ function navGroups(me) {
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
-    ...(me ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
+    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -2020,9 +2021,7 @@ function navGroups(me) {
     ['Billing', [
       ['billing', 'Billing', 'card'],
     ]],
-    ['Account', [
-      ['account', 'Account', 'user'],
-    ]],
+    // Account lives in the workspace menu at the rail's foot (shell.tsx), not as a row of its own (owner call 12-07).
   ];
   return groups;
 }
@@ -2039,10 +2038,8 @@ function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, on
     key, label, icon: Ico[icon]?.(),
     ...(key === 'runners' ? { sub: h(RunnersSubnav, { api, active: tab === 'runners', onOpen: () => onTab('runners') }) } : {}),
   }));
+  // Docs is the top bar's button and PTXP has its own pages (/ptxp/app), so neither repeats here (owner call 12-07).
   const footer = [
-    // PTXP: a page, not a tab, and only for an org with it (me.features.ptxpEnabled).
-    ...(me?.features?.ptxpEnabled ? [{ key: 'ptxp', label: 'PTXP', icon: Ico.shell?.(), href: '/ptxp/app' }] : []),
-    { key: 'docs', label: 'Docs', icon: Ico.book?.(), href: '/docs', external: true },
     // Referrals: the person's own page (ReferralsTab.tsx), so it sits with the account rows at the foot of the rail,
     // not in the organization's nav above.
     { key: 'referrals', label: 'Referrals', icon: Ico.gift?.(), meta: 'Earn' },
@@ -6854,11 +6851,11 @@ const USAGE_RESOURCES = [
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
   // Inference: tokens against a per-1M price (named models), or per token (the GPU box).
-  { match: k => k === 'inference.tokens/input_mtok',        label: 'Inference · input tokens',        unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'Inference · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/output_mtok',       label: 'Inference · output tokens',       unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/input_tokens',      label: 'Inference · input tokens',        unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/output_tokens',     label: 'Inference · output tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_mtok',        label: 'AI Gateway · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'AI Gateway · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_mtok',       label: 'AI Gateway · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_tokens',      label: 'AI Gateway · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_tokens',     label: 'AI Gateway · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
   // Volume lines already carry GiB-hours.
   { match: k => k === 'volume.storage/volume',          label: 'Volumes',          unit: 'GiB-hours', qty: u => u },
   { match: k => k === 'volume.storage/volume_snapshot', label: 'Volume snapshots', unit: 'GiB-hours', qty: u => u },
@@ -9081,7 +9078,7 @@ const TAB_META = {
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   workers:      ['Workers',      'Folders a cell boots from: an active version and the cells running it.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
-  inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
+  inference:    ['AI Gateway',   'Open models over an OpenAI-compatible API, zero data retention.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
@@ -9427,6 +9424,7 @@ function App() {
   const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
   const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
   const [cmdOpen, setCmdOpen] = useState(false);  // ⌘K command menu
+  const [guideSummon, setGuideSummon] = useState(0);   // ⌘K → "Set up with your agent" reopens the guide (agent-guide.tsx)
   useCommandShortcut(setCmdOpen);
   const [railExpanded, toggleRail] = useRailExpanded();
   const devNonce = useDevToolsNonce();   // local dev tools: a settings change remounts the page body so it refetches
@@ -9805,11 +9803,14 @@ function App() {
   // ⌘K: every place the rail and the account menu can take you, plus the few actions that live there.
   const commands = [
     ...navGroups(me).flatMap(([, items]) => items).map(([k, label, icon]) =>
-      ({ id: 'nav-' + k, group: 'Go to', label, icon: Ico[icon]?.(), run: () => goTab(k) })),
+      ({ id: 'nav-' + k, group: 'Go to', label, keywords: k, icon: Ico[icon]?.(), run: () => goTab(k) })),
     // Account is already a rail item; Referrals lives only in the account menu.
     { id: 'nav-referrals', group: 'Go to', label: 'Referrals', icon: Ico.gift?.(), run: () => goTab('referrals') },
+    { id: 'nav-account', group: 'Go to', label: 'Account', icon: Ico.user?.(), run: () => goTab('account') },
     { id: 'act-theme', group: 'Actions', label: resolvedTheme === 'light' ? 'Switch to dark theme' : 'Switch to light theme',
       keywords: 'theme appearance dark light', run: () => setTheme(resolvedTheme === 'light' ? 'dark' : 'light') },
+    { id: 'act-guide', group: 'Actions', label: 'Set up with your agent', icon: Ico.copy?.(),
+      keywords: 'getting started guide onboarding prompt agent claude codex cursor new', run: () => setGuideSummon(n => n + 1) },
     { id: 'act-docs', group: 'Actions', label: 'Open docs', icon: Ico.book?.(), keywords: 'documentation help api',
       run: () => window.open('/docs', '_blank', 'noopener') },
     { id: 'act-logout', group: 'Actions', label: 'Sign out', icon: Ico.logout?.(), keywords: 'log out', run: logout },
@@ -9840,6 +9841,7 @@ function App() {
     h(ToastHost, null),
     h(ConfirmHost, null),
     h(CommandMenu, { open: cmdOpen, onOpenChange: setCmdOpen, commands }),
+    h(AgentGuide, { api, me, summon: guideSummon }),
     h(DevTools, null),
   )), loginEl);
 }

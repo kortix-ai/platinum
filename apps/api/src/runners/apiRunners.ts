@@ -52,12 +52,17 @@ export async function liveApiRunners(orgId: string): Promise<number> {
  * The org's live runner VMs in this region: its API runners, and those plus
  * its GitHub runner VMs (runner_vms in a live state), which orgMaxRunners caps
  * together. One read, so the two counts are of the same moment.
+ *
+ * The API runner count states sandboxes_live_api_runner_idx's predicate with
+ * the key and value as SQL literals (API_RUNNER_KEY/VALUE; a parameter can
+ * never match a partial index), so it reads the org's live API runners only,
+ * not every live sandbox of the org and its TOASTed metadata.
  */
 export async function regionRunnerCounts(orgId: string): Promise<RunnerCounts> {
   const [r] = await sql<Array<{ api: number; vms: number }>>`
     SELECT (SELECT count(*) FROM sandboxes s
-             WHERE s.org_id = ${orgId} AND s.deleted_at IS NULL AND s.state NOT IN ('deleted', 'failed-start')
-               AND s.metadata->>${API_RUNNER_KEY} = ${API_RUNNER_VALUE})::int AS api,
+             WHERE s.org_id = ${orgId}
+               AND s.deleted_at IS NULL AND s.state NOT IN ('deleted', 'failed-start') AND (s.metadata->>'runner') = 'api')::int AS api,
            (SELECT count(*) FROM runner_vms v WHERE v.org_id = ${orgId} AND v.state = ANY(${[...LIVE_STATES]}))::int AS vms`;
   const api = r?.api ?? 0;
   return { api, all: api + (r?.vms ?? 0) };

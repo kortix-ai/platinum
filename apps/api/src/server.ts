@@ -2459,7 +2459,13 @@ app.get('/v1/regions', async (c) => {
   const visible = isCrossOrgActor(rauth)
     ? merged
     : merged.filter((r: any) => orgMayUseRegion(rauth?.orgId, r.region));
-  return c.json(visible);
+  // api_url: the API host that serves each region, the same origin a sandbox
+  // row carries (apiOriginForRegion). The SDKs read it to send a create naming
+  // a region, and every later call about a resource there, straight to that
+  // host instead of through this one. Computed here for every row, a sibling's
+  // included, so one control plane's map answers and a sibling that predates
+  // the field cannot leave a row without it.
+  return c.json(visible.map((r: any) => ({ ...r, api_url: apiOriginForRegion(r.region) })));
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's

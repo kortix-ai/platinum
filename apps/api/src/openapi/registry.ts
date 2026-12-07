@@ -454,7 +454,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).',
     properties: {
       id: { type: 'string', description: 'cap_<ulid>' },
-      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] },
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest', 'datadome'], description: 'datadome: DataDome\'s "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).' },
       host: { type: ['string', 'null'], description: 'The page\'s host (never its path).' },
       mode: { type: 'string', enum: ['auto', 'manual'] },
       status: { type: 'string', enum: ['pending', 'passed', 'solved', 'failed'] },
@@ -486,7 +486,7 @@ export const COMPONENTS: Record<string, JSON> = {
       strict_target: { type: 'boolean', enum: [true], description: 'Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.' },
       exit_region: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the region (state) the lookup placed the exit in.' },
       exit_asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number of the exit\'s network, as the lookup named it; null when it did not say.' },
-      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target).' },
+      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (500 proxy_exit_asn_mismatch); a state or city outside only with strict_target (500 proxy_exit_outside_target).' },
     },
     required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
   },
@@ -512,7 +512,7 @@ export const COMPONENTS: Record<string, JSON> = {
           city: { type: 'string', maxLength: 200, description: 'City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.' },
           asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".' },
           network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool: residential (the default) or mobile (exits on mobile carriers).' },
-          strict_target: { type: 'boolean', description: 'true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.' },
+          strict_target: { type: 'boolean', description: 'true: fail the create (500 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.' },
         },
         required: ['type'],
       },
@@ -523,11 +523,11 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. '
       + 'A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, '
-      + 'up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
+      + 'up to three exits, then the create fails with 500 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
       + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. '
       + 'A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, '
-      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; '
-      + 'city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.',
+      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 500 proxy_exit_asn_mismatch when none matches; '
+      + 'city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 500 proxy_exit_outside_target.',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -570,7 +570,8 @@ export const COMPONENTS: Record<string, JSON> = {
       exportable: {
         type: 'boolean',
         description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
-          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. Its state goes only into a browser '
+          + 'with cdp_access "restricted": a create from it is restricted when cdp_access is left out (400 sealed_profile_requires_restricted_cdp for "full").',
       },
       metadata: OwnerMetadata(' `{}` when none was given.'),
       external_id: {
@@ -1406,6 +1407,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       region: { type: 'string' }, label: { type: 'string' },
       gpuAvailable: { type: 'boolean' },
+      api_url: { type: 'string', description: 'The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.' },
     },
     required: ['region'],
   },
@@ -2113,7 +2115,7 @@ const NetworkSpec: JSON = {
     },
     residential_proxy: {
       description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. '
-        + 'A targeted exit is looked up through the sandbox\'s own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.',
+        + 'A targeted exit is looked up through the sandbox\'s own session before anything is made or applied: an exit in another network than the asn is refused with 500 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 500 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.',
       oneOf: [
         { type: 'boolean' },
         {
@@ -2244,7 +2246,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         type: 'array', maxItems: 5, items: { type: 'string' },
         description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
           + 'An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page\'s own world ("world": "MAIN"); an extension\'s restricted_blockers say why not: 400 extension_not_allowed. '
-          + '502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
+          + '500 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
       },
       exclusive: {
         type: 'boolean',
@@ -2256,6 +2258,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
           + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
           + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
+          + 'With a sealed profile (exportable: false) it is "restricted" when left out, and "full" is refused with 400 sealed_profile_requires_restricted_cdp. '
           + '500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
       },
       console_events: {
@@ -2331,7 +2334,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         type: 'boolean', default: false,
         description: 'Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser\'s own recorder outside every page, '
           + 'so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. '
-          + 'Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.',
+          + 'Works with headful, proxy, profile_id and cdp_access "restricted". 500 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.',
       },
       viewport: {
         type: 'object', additionalProperties: false,
@@ -2433,7 +2436,8 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/browsers/{id}/save-profile': {
     type: 'object',
     properties: {
-      profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced.' },
+      profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced. '
+        + 'Into a sealed profile only from a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed).' },
       format: { type: 'string', enum: ['state', 'full'], description: 'The profile\'s own format when left out. full closes and restarts the browser\'s Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.' },
       service_worker_cache: { type: 'boolean', default: false, description: 'Full only: keep the Cache API storage of service workers, which is left out by default.' },
       require_origins: {
@@ -2454,6 +2458,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     description: 'Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile\'s directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). '
       + 'Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. '
+      + 'A sealed profile loads only into a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed). '
       + '409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.',
     properties: { profile_id: { type: 'string', description: 'The profile to load (bpf_…).' } },
     required: ['profile_id'],
@@ -2811,6 +2816,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/sandboxes/{id}/expose': {
     type: 'object',
+    description: 'A browser\'s sandbox exposes no port through the sandbox API, for any key: 403 browser_sandbox_expose_refused. Reach a browser through its CDP URL (POST /v1/browsers/{id}/cdp-url) or a live link.',
     properties: {
       port: { type: 'integer', minimum: 1, maximum: 65535 },
       public: { type: 'boolean', default: false, description: 'http: serve without a preview token. tcp: always true; false is refused.' },

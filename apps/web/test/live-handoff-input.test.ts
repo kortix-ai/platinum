@@ -27,10 +27,13 @@ test('drive and control links both take the person\'s input; a view link takes n
   assert.match(page, /\{info && !control && <span className="lv-badge" title="This link can watch but not act">View only<\/span>\}/);
 });
 
-test('the page\'s letterbox is the frame\'s grey and the driving ring the frame\'s blue, in both schemes; no violet left', () => {
+test('around the page is a blank page\'s colour (a display stream\'s, the frame\'s grey), no ring, in both schemes; no violet left', () => {
   const css = read('app/live/live.css');
-  assert.match(css, /\.lv-screen \{[^}]*background: var\(--lv-frame\);/);
-  assert.match(css, /\.lv-screen\.driving \{ box-shadow: inset 0 0 0 2px var\(--lv-blue\); \}/);
+  // The page's own edge colour is painted inline (live-fill.test.ts); the stylesheet's is the toolbar's, never black.
+  assert.match(css, /\.lv-screen \{[^}]*background: var\(--lv-toolbar\);/);
+  assert.match(css, /\.lv-screen\.lv-display \{ background: var\(--lv-frame\); \}/);
+  // Nothing is drawn around the page, driving or focused (owner, 12-07: Chrome draws no outline around its page).
+  assert.doesNotMatch(css, /\.lv-screen\.driving::after|\.lv-canvas:focus-visible|\.lv-screen:has/);
   // --lv-frame and --lv-blue are defined for light and again for dark.
   assert.equal((css.match(/--lv-frame: #/g) || []).length, 2);
   assert.equal((css.match(/--lv-blue: #/g) || []).length, 2);

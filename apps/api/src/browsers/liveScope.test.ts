@@ -174,10 +174,13 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   const src = ['dashboard/live-session.ts', 'dashboard/BrowsersTab.tsx', 'dashboard/BrowserView.tsx', 'dashboard/browser-parts.tsx', 'dashboard/live-prime.ts', 'live/live-page.tsx']
     .map((f) => readFileSync(join(web, f), 'utf8')).join('\n');
   // Commands only: what goes through send(), cmd() or call(), not the events the viewer reads.
-  const sent = new Set([...src.matchAll(/\b(?:send|cmd)\(\s*'([A-Z][A-Za-z]+\.[A-Za-z]+)'/g)].map((m) => m[1]!));
+  const sent = new Set([...src.matchAll(/\b(?:send|cmd|call)\(\s*'([A-Z][A-Za-z]+\.[A-Za-z]+)'/g)].map((m) => m[1]!));
   expect(sent.size).toBeGreaterThan(10);
   const acts = (m: string) => m.startsWith('Input.') || m === 'Page.bringToFront';
   expect(sent.has('Target.setDiscoverTargets')).toBe(true);
+  // A person in control has the browser's window fitted to what they see: the relay answers it (RELAY_ANSWERS), and
+  // no scope takes it, so no spelling of it reaches Chromium from a link (liveRelay.ts fitWindowCall).
+  expect(sent.has('Platinum.fitWindow')).toBe(true);
   // The dashboard's tab strip and address bar (live-session.ts OWNER_METHODS): the dashboard's own
   // viewer holds a drive link (browser-parts.tsx), whose scope takes every one of them, so they work
   // while its person holds a handoff. A view or control link refuses opening, closing or moving a page,

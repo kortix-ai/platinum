@@ -6,9 +6,9 @@
 import { describe, expect, test } from 'bun:test';
 
 type Doc = { status: number; headers: Record<string, string> } | null;
-type Facts = { status?: number; title?: string; text?: string; dd?: { rt?: string | null; t?: string | null; frame?: string } | null };
+type Facts = { status?: number; title?: string; text?: string; url?: string; px?: boolean; dd?: { rt?: string | null; t?: string | null; frame?: string } | null };
 const agent = require('./captcha-agent.cjs') as {
-  classifyBlock: (doc: Doc, facts: Facts) => { signal: string; action: string; t?: string | null; retryAfterMs?: number | null } | null;
+  classifyBlock: (doc: Doc, facts: Facts, opts?: { px?: boolean }) => { signal: string; action: string; t?: string | null; retryAfterMs?: number | null } | null;
   blockHeaders: (h: Record<string, string>) => Record<string, string>;
   retryAfterMs: (v: unknown, now?: number) => number | null;
 };
@@ -102,5 +102,24 @@ describe('headers and Retry-After', () => {
     expect(retryAfterMs('Sun, 06 Dec 2026 18:00:00 GMT', now)).toBe(0);
     expect(retryAfterMs(undefined, now)).toBeNull();
     expect(retryAfterMs('soon', now)).toBeNull();
+  });
+});
+
+// walmart.com/search through a refused exit (Dev, 2026-12-06 dev-recover-r1, 2 of 6 rows): 307 to /blocked, which
+// answers 200 "Robot or human?" with PerimeterX's press-and-hold element and its script.
+const WALMART_BLOCKED: Doc = { status: 200, headers: blockHeaders({ 'x-akamai-transformed': '9 - 0 pmb=mRUM,1', 'content-type': 'text/html' }) };
+const WALMART_FACTS: Facts = { status: 200, url: 'https://www.walmart.com/blocked?url=L3NlYXJjaD9xPWluc3RhbnQrcG90&uuid=x', title: 'Robot or human?',
+  text: 'Robot or human? Activate and hold the button to confirm that you\'re human. Thank You!', px: true };
+
+describe('PerimeterX on the first request: the exit ladder\'s only', () => {
+  test('walmart.com\'s /blocked (200) and a 403 with the press-and-hold frame are a switch with the ladder', () => {
+    expect(classifyBlock(WALMART_BLOCKED, WALMART_FACTS, { px: true })).toEqual({ signal: 'perimeterx_block', action: 'switch' });
+    expect(classifyBlock({ status: 403, headers: {} }, { ...WALMART_FACTS, url: 'https://www.zillow.com/homes/', status: 403 }, { px: true })).toEqual({ signal: 'perimeterx_block', action: 'switch' });
+  });
+  test('without the ladder, or without PerimeterX\'s own script and element (facts.px), nothing', () => {
+    expect(classifyBlock(WALMART_BLOCKED, WALMART_FACTS)).toBeNull();
+    expect(classifyBlock(WALMART_BLOCKED, { ...WALMART_FACTS, px: false }, { px: true })).toBeNull();
+    // A store page that loads PerimeterX's script on every page (200, not /blocked) is not a block.
+    expect(classifyBlock(WALMART_BLOCKED, { ...WALMART_FACTS, url: 'https://www.walmart.com/search?q=instant+pot' }, { px: true })).toBeNull();
   });
 });

@@ -42,7 +42,15 @@ mock.module('../compat/core/dispatch', () => ({
       log.push(`create ${id}`);
       return { status: 201, body: { id, state: 'running', via: 'cold-boot', exposed: [{ port: 3000, public: false }] } };
     }
-    if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
+    // The port's exposure as the sandbox layer keeps it: an expose puts it back, an unexpose takes it away,
+    // so a mint after an unexpose has to expose again (as mintCdp does).
+    if (method === 'POST' && path.endsWith('/expose')) {
+      const sid = path.split('/')[1];
+      log.push(`expose ${sid}`);
+      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb,
+                 metadata = metadata || ${pg.json({ exposures: { 3000: { public: false, has_token: true, generation: 0 } } })} WHERE id = ${sid}`;
+      return { status: 200, body: {} };
+    }
     if (method === 'POST' && path.endsWith('/pause')) {
       const sid = path.slice(1, -'/pause'.length);
       log.push(`pause ${sid}`);
@@ -54,6 +62,11 @@ mock.module('../compat/core/dispatch', () => ({
       log.push(`resume ${sid}`);
       await pg`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${sid}`;
       return { status: 200, body: { state: 'running' } };
+    }
+    if (method === 'DELETE' && path.endsWith('/expose/3000')) {
+      log.push(`unexpose ${path.split('/')[1]}`);
+      await pg`UPDATE sandboxes SET exposed_ports = '[]'::jsonb, metadata = metadata - 'exposures' WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: {} };
     }
     if (method === 'DELETE' && !path.includes('/expose/')) {
       log.push(`delete ${path.slice(1)}`);
@@ -75,6 +88,8 @@ let captureDelayMs = 0;
 let captureBumpsActivity = false;
 // Runs inside a capture, before it answers; and the most captures that ran at once.
 let duringCapture: ((sandboxId: string) => Promise<void>) | null = null;
+// Runs inside the next CDP probe, before it answers: what happens while a request waits on the guest.
+let duringProbe: ((sandboxId: string) => Promise<void>) | null = null;
 let capturesNow = 0, capturesMax = 0;
 let captureArchive: Uint8Array = profileArchive();
 let loadAnswer: Record<string, unknown> = { ok: true, chromium_version: '155.0.8059.84' };
@@ -108,10 +123,12 @@ mock.module('../invmAgent', () => ({
       return answer({ ok: true, path: args.out, bytes: captureArchive.length, unpacked_bytes: 1, chromium_version: '155.0.8059.84' });
     }
     if (cmd[0] === 'node' && cmd[3] === 'archive-load') { log.push(`archive-load ${sandboxId}`); return answer(loadAnswer, loadAnswer.ok === true); }
+    if (cmd[3] === 'restricted-sweep-restart') { log.push(`sweep-restart ${sandboxId}`); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'mkdir' || (cmd[0] === 'sh' && cmd[2]?.includes('kill -CONT'))) return { ok: true, exit_code: 0, stdout: '' };
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) return { ok: true, exit_code: 0, stdout: '' };
-    // Every other exec is the CDP probe: Chromium answers.
+    // Every other exec is the CDP probe: Chromium answers (after `duringProbe`, once, when a test sets it).
     log.push(`probe ${sandboxId}`);
+    if (duringProbe) { const f = duringProbe; duringProbe = null; await f(sandboxId); }
     return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/155.0.8059.84"}\n' };
   },
   readFileStream: async (sandboxId: string, path: string) => {
@@ -658,7 +675,8 @@ dbTest('a sealed profile loaded into a running browser marks it: it saves only i
   const sealed = (await call(org, 'POST', '/v1/browsers/profiles', { name: 'seal-load', exportable: false })).body.id;
   expect((await call(org, 'PUT', `/v1/browsers/profiles/${sealed}/state`, STATE)).status).toBe(200);
   const open = await newProfile(org, 'seal-load-open');
-  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  // Restricted: only such a browser takes a sealed profile's state.
+  const b = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
   // Before the load it saves anywhere.
   expect((await call(org, 'POST', `/v1/browsers/${b.id}/save-profile`, { profile_id: open })).status).toBe(200);
   expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: sealed })).status).toBe(200);
@@ -671,9 +689,10 @@ dbTest('a sealed profile loaded into a running browser marks it: it saves only i
   expect((await call(org, 'POST', `/v1/browsers/${b.id}/save-profile`, { profile_id: sealed })).status).toBe(200);
   expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: open })).status).toBe(200);
   expect((await call(org, 'POST', `/v1/browsers/${b.id}/save-profile`, { profile_id: open })).body.code).toBe('profile_sealed');
-  // A persist browser created from a sealed profile is marked too, and still saves into its own.
+  // A persist browser created from a sealed profile is marked too (and restricted), and still saves into its own.
   const p = (await call(org, 'POST', '/v1/browsers', { profile_id: sealed, persist: true })).body;
   expect((await browserRow(p.id)).sealed_at).not.toBeNull();
+  expect([p.cdp_access, (await browserRow(p.id)).cdp_access]).toEqual(['restricted', 'restricted']);
   expect((await call(org, 'POST', `/v1/browsers/${p.id}/pause`)).body).toMatchObject({ status: 'paused', last_persist_error: null });
   for (const id of [b.id, p.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
 });
@@ -813,8 +832,8 @@ dbTest('the seal is asked again right before the store: a browser marked during 
 dbTest('a sealed profile never loads into a browser whose sandbox the sandbox API already reached: a planted process would read it', async () => {
   const sealed = (await call(org, 'POST', '/v1/browsers/profiles', { name: 'touched-sealed', exportable: false })).body.id;
   expect((await call(org, 'PUT', `/v1/browsers/profiles/${sealed}/state`, STATE)).status).toBe(200);
-  // A plain browser; then the caller reaches its guest through the sandbox API (the real route and gate).
-  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  // A restricted browser; then the caller reaches its guest through the sandbox API (the real route and gate).
+  const b = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
   const sandboxApp = new Hono<any>();
   sandboxApp.use('*', async (c, next) => { c.set('auth', { orgId: org, apiKeyId: 'key_touch', role: 'org', orgRole: 'owner', scopes: ['*'] }); await next(); });
   sandboxApp.route('/v1/sandboxes', sandboxesRoute);
@@ -832,7 +851,7 @@ dbTest('a sealed profile never loads into a browser whose sandbox the sandbox AP
   // An exportable profile still loads into it, and a fresh browser takes the sealed one.
   const open = await newProfile(org, 'touched-open');
   expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: open })).status).toBe(200);
-  const fresh = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const fresh = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
   expect((await call(org, 'POST', `/v1/browsers/${fresh.id}/load-profile`, { profile_id: sealed })).status).toBe(200);
   expect((await browserRow(fresh.id)).sealed_at).not.toBeNull();
   // Marked, its sandbox now refuses the same call.
@@ -845,7 +864,7 @@ dbTest('a sealed profile never loads into a browser whose sandbox the sandbox AP
 
 dbTest('a browser made before touches were recorded (no pristine_at) is refused a sealed load, even untouched', async () => {
   const sealed = (await call(org, 'POST', '/v1/browsers/profiles', { name: 'pre-pristine-sealed', exportable: false })).body.id;
-  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const b = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
   expect((await browserRow(b.id)).pristine_at).not.toBeNull();
   // As a row from before the release, or touched during the deploy's overlap, reads: no pristine_at, no touch.
   await pg`UPDATE browsers SET pristine_at = NULL WHERE id = ${b.id}`;
@@ -859,6 +878,245 @@ dbTest('a browser made before touches were recorded (no pristine_at) is refused 
   // An exportable profile still loads into it.
   expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: await newProfile(org, 'pre-pristine-open') })).status).toBe(200);
   await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+// ── a sealed profile runs only under restricted CDP ───────────────────────────────────────────────
+// A full-CDP client reads every cookie (Storage.getCookies), so a sealed profile's state never goes into a
+// browser whose CDP is not restricted: not at its create, not by load-profile, not by a save into it.
+
+const sealedWithState = async (name: string) => {
+  const id = (await call(org, 'POST', '/v1/browsers/profiles', { name, exportable: false })).body.id as string;
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${id}/state`, STATE)).status).toBe(200);
+  return id;
+};
+const browsersOfOrg = async () => Number((await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${org}`)[0].n);
+
+dbTest('a create from a sealed profile is restricted when cdp_access is left out, and "full" is refused before anything is made', async () => {
+  const sealed = await sealedWithState('sealed-create');
+  const before = await browsersOfOrg();
+  log.length = 0;
+  for (const body of [{ profile_id: sealed, cdp_access: 'full' }, { profile_id: sealed, cdp_access: 'full', persist: true }]) {
+    const r = await call(org, 'POST', '/v1/browsers', body);
+    expect([r.status, r.body.code]).toEqual([400, 'sealed_profile_requires_restricted_cdp']);
+    expect(r.body.error).toMatch(/restricted/);
+  }
+  // No browser row, no sandbox, no lease.
+  expect(await browsersOfOrg()).toBe(before);
+  expect(log.filter((l) => l.startsWith('create '))).toEqual([]);
+  expect(await holderOf(sealed)).toBeNull();
+  // Left out: restricted, as created and as read; held or not.
+  for (const body of [{ profile_id: sealed }, { profile_id: sealed, persist: true }]) {
+    const b = (await call(org, 'POST', '/v1/browsers', body)).body;
+    expect(b.cdp_access).toBe('restricted');
+    expect((await browserRow(b.id)).cdp_access).toBe('restricted');
+    expect((await browserRow(b.id)).sealed_at).not.toBeNull();
+    await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+  }
+  // An exportable profile's create keeps its own default.
+  const open = (await call(org, 'POST', '/v1/browsers', { profile_id: await newProfile(org, 'sealed-create-open') })).body;
+  expect((await browserRow(open.id)).cdp_access).toBe('full');
+  await call(org, 'DELETE', `/v1/browsers/${open.id}`);
+});
+
+dbTest('load-profile of a sealed profile into a full-CDP browser is refused, before the browser is marked, wiped or loaded', async () => {
+  const sealed = await sealedWithState('sealed-load-full');
+  for (const cdp of ['full', null]) {
+    const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+    // null: a browser from before cdp_access was recorded is not restricted either.
+    if (cdp === null) await pg`UPDATE browsers SET cdp_access = NULL WHERE id = ${b.id}`;
+    log.length = 0;
+    const r = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: sealed });
+    expect([r.status, r.body.code]).toEqual([409, 'sealed_profile_requires_restricted_cdp']);
+    expect((await browserRow(b.id)).sealed_at).toBeNull();
+    expect(ops(b.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
+    await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+  }
+});
+
+dbTest('a full-CDP browser never saves into a sealed profile (state or full), and its persist save at a stop says why', async () => {
+  const state = await sealedWithState('sealed-save-full');
+  const full = (await call(org, 'POST', '/v1/browsers/profiles', { name: 'sealed-save-full-archive', format: 'full', exportable: false })).body.id;
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  log.length = 0;
+  for (const pid of [state, full]) {
+    const r = await call(org, 'POST', `/v1/browsers/${b.id}/save-profile`, { profile_id: pid });
+    expect([r.status, r.body.code]).toEqual([409, 'sealed_profile_requires_restricted_cdp']);
+  }
+  // Nothing was read out of it, and it is not marked.
+  expect(ops(b.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
+  expect((await browserRow(b.id)).sealed_at).toBeNull();
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${state}`)).body).toMatchObject({ cookie_count: 1 });
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+  // A persist browser made from the sealed profile before this rule (full CDP): its stop saves nothing.
+  const p = (await call(org, 'POST', '/v1/browsers', { profile_id: state, persist: true })).body;
+  await pg`UPDATE browsers SET cdp_access = 'full' WHERE id = ${p.id}`;
+  log.length = 0;
+  const paused = await call(org, 'POST', `/v1/browsers/${p.id}/pause`);
+  expect(paused.body).toMatchObject({ status: 'paused', last_persist_at: null, last_persist_error: { code: 'sealed_profile_requires_restricted_cdp' } });
+  expect(ops(p.sandbox_id)).not.toContain('capture');
+  await call(org, 'DELETE', `/v1/browsers/${p.id}`);
+});
+
+dbTest('a save into a sealed profile needs a browser the sandbox API never reached, as a sealed load does', async () => {
+  const sealed = await sealedWithState('sealed-save-touched');
+  const b = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
+  const sandboxApp = new Hono<any>();
+  sandboxApp.use('*', async (c, next) => { c.set('auth', { orgId: org, apiKeyId: 'key_touch', role: 'org', orgRole: 'owner', scopes: ['*'] }); await next(); });
+  sandboxApp.route('/v1/sandboxes', sandboxesRoute);
+  // A background process the caller started while the browser was plain keeps running after a save would mark it.
+  await sandboxApp.request(`/v1/sandboxes/${b.sandbox_id}/processes`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', 'while :; do sleep 1; done'] }),
+  });
+  expect((await browserRow(b.id)).sandbox_touched_at).not.toBeNull();
+  log.length = 0;
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/save-profile`, { profile_id: sealed });
+  expect([r.status, r.body.code]).toEqual([409, 'profile_sealed']);
+  expect(r.body.error).toMatch(/sandbox API/);
+  expect(ops(b.sandbox_id)).not.toContain('capture');
+  expect((await browserRow(b.id)).sealed_at).toBeNull();
+  // A browser from before touches were recorded cannot be vouched for either.
+  const old = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
+  await pg`UPDATE browsers SET pristine_at = NULL WHERE id = ${old.id}`;
+  const o = await call(org, 'POST', `/v1/browsers/${old.id}/save-profile`, { profile_id: sealed });
+  expect([o.status, o.body.code]).toEqual([409, 'profile_sealed']);
+  expect(o.body.error).toMatch(/predates/);
+  // An untouched restricted browser saves into it, and is marked.
+  const fresh = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
+  expect((await call(org, 'POST', `/v1/browsers/${fresh.id}/save-profile`, { profile_id: sealed })).status).toBe(200);
+  expect((await browserRow(fresh.id)).sealed_at).not.toBeNull();
+  for (const id of [b.id, old.id, fresh.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
+});
+
+// ── a full-CDP browser that holds sealed state gets no URL ──────────────────────────────────────
+
+dbTest('a full-CDP browser that holds a sealed profile\'s state gets no CDP URL, live link or resume; a restricted one and an unsealed one do', async () => {
+  const { createLiveUrl } = await import('../browsers/live');
+  const code = async (p: Promise<unknown>) => { try { await p; return 'ok'; } catch (e: any) { return `${e.status} ${e.code}`; } };
+  // Marked, with full CDP: made before a sealed profile's browsers were restricted, as a row reads.
+  const marked = (await call(org, 'POST', '/v1/browsers', {})).body;
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${marked.id}`;
+  for (const rotate of [false, true]) {
+    const r = await call(org, 'POST', `/v1/browsers/${marked.id}/cdp-url`, rotate ? { rotate: true } : {});
+    expect([rotate, r.status, r.body.code]).toEqual([rotate, 409, 'sealed_profile_requires_restricted_cdp']);
+  }
+  expect(await code(createLiveUrl({ orgId: org, apiKeyId: null, role: 'org' } as any, marked.id, 'view', 300))).toBe('409 sealed_profile_requires_restricted_cdp');
+  // Paused, it is not woken by a resume: refused before the sandbox is asked.
+  expect((await call(org, 'POST', `/v1/browsers/${marked.id}/pause`)).body.status).toBe('paused');
+  log.length = 0;
+  const resumed = await call(org, 'POST', `/v1/browsers/${marked.id}/resume`);
+  expect([resumed.status, resumed.body.code]).toEqual([409, 'sealed_profile_requires_restricted_cdp']);
+  expect(ops(marked.sandbox_id)).not.toContain('resume');
+  // Started from a profile sealed in another region, not yet marked: refused, and marked.
+  const pid = await newProfile(org, 'sealed-elsewhere-url');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${pid}/state`, STATE)).status).toBe(200);
+  const later = (await call(org, 'POST', '/v1/browsers', { profile_id: pid })).body;
+  expect((await call(org, 'POST', `/v1/browsers/${later.id}/cdp-url`, {})).status).toBe(200);
+  await pg`UPDATE browser_profiles SET exportable = false WHERE id = ${pid}`;
+  // The first ask's unsealed answer is kept for 5 s (sealedSandbox.ts UNSEALED_TTL_MS).
+  await Bun.sleep(5_100);
+  expect((await call(org, 'POST', `/v1/browsers/${later.id}/cdp-url`, {})).body.code).toBe('sealed_profile_requires_restricted_cdp');
+  expect((await browserRow(later.id)).sealed_at).not.toBeNull();
+  // A restricted browser that holds sealed state, and a plain one, get theirs.
+  const restricted = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${restricted.id}`;
+  const plain = (await call(org, 'POST', '/v1/browsers', {})).body;
+  for (const b of [restricted, plain]) {
+    const r = await call(org, 'POST', `/v1/browsers/${b.id}/cdp-url`, {});
+    expect([r.status, typeof r.body.cdp_url]).toEqual([200, 'string']);
+  }
+  for (const b of [marked, later, restricted, plain]) await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+}, 30_000);
+
+dbTest('the operator\'s sweep cuts off every URL of a live full-CDP browser that holds sealed state, and restarts a running one\'s proxy; a dry run only counts', async () => {
+  const { revokeSealedFullCdp } = await import('../browsers/service');
+  const admin = { role: 'admin', orgId: org, apiKeyId: null } as any;
+  const running = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const paused = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const restricted = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id IN ${pg([running.id, paused.id, restricted.id])}`;
+  expect((await call(org, 'POST', `/v1/browsers/${paused.id}/pause`)).body.status).toBe('paused');
+  log.length = 0;
+  const dry = await revokeSealedFullCdp(admin);
+  expect(dry).toMatchObject({ dry_run: true, revoked: 0, proxies_restarted: 0, failed: [] });
+  expect(dry.found).toBeGreaterThanOrEqual(2);
+  expect(log.filter((l) => l.startsWith('unexpose') || l.startsWith('sweep-restart'))).toEqual([]);
+  const done = await revokeSealedFullCdp(admin, false);
+  expect(done).toMatchObject({ dry_run: false, failed: [] });
+  expect(done.revoked).toBe(done.found);
+  expect(ops(running.sandbox_id)).toEqual(expect.arrayContaining(['unexpose', 'sweep-restart']));
+  expect(ops(paused.sandbox_id)).toEqual(['unexpose']);
+  expect(ops(restricted.sandbox_id)).toEqual([]);
+  for (const b of [running, paused, restricted]) await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+dbTest('a full-CDP browser\'s URLs are cut off the moment it is found to hold sealed state: at the profile\'s seal, at a check that marks it, at a refused URL', async () => {
+  const unexposed = (sid: string) => ops(sid).filter((o) => o === 'unexpose').length;
+  // At the seal: this region's live browsers from the profile are marked; a full-CDP one is cut off.
+  const pid = await newProfile(org, 'cut-at-seal');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${pid}/state`, STATE)).status).toBe(200);
+  const full = (await call(org, 'POST', '/v1/browsers', { profile_id: pid })).body;
+  const restricted = (await call(org, 'POST', '/v1/browsers', { profile_id: pid, cdp_access: 'restricted' })).body;
+  log.length = 0;
+  expect((await call(org, 'PATCH', `/v1/browsers/profiles/${pid}`, { exportable: false })).status).toBe(200);
+  expect([unexposed(full.sandbox_id), unexposed(restricted.sandbox_id)]).toEqual([1, 0]);
+
+  // At a check that marks it: its profile sealed in another region (no mark here), then a downloads call.
+  const elsewhere = await newProfile(org, 'cut-at-check');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${elsewhere}/state`, STATE)).status).toBe(200);
+  const b = (await call(org, 'POST', '/v1/browsers', { profile_id: elsewhere })).body;
+  await pg`UPDATE browser_profiles SET exportable = false WHERE id = ${elsewhere}`;
+  log.length = 0;
+  await call(org, 'GET', `/v1/browsers/${b.id}/downloads`);
+  expect((await browserRow(b.id)).sealed_at).not.toBeNull();
+  expect(unexposed(b.sandbox_id)).toBe(1);
+
+  // At a refused URL: a browser marked before this rule, whose URLs nothing cut yet.
+  const marked = (await call(org, 'POST', '/v1/browsers', {})).body;
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${marked.id}`;
+  log.length = 0;
+  expect((await call(org, 'POST', `/v1/browsers/${marked.id}/cdp-url`, {})).body.code).toBe('sealed_profile_requires_restricted_cdp');
+  expect(unexposed(marked.sandbox_id)).toBe(1);
+  for (const x of [full, restricted, b, marked]) await call(org, 'DELETE', `/v1/browsers/${x.id}`);
+}, 30_000);
+
+dbTest('a cdp-url that passed the seal check before the mark, and whose mint puts the cut port back, is refused and cut again', async () => {
+  const { cutSealedFullCdp } = await import('../browsers/service');
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  // While the request waits on its guest probe (after refuseSealedFullCdp passed), the browser is marked
+  // and its URLs cut, as a profile's seal in this region does (the mark commits first).
+  duringProbe = async (sid) => {
+    await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${b.id}`;
+    await cutSealedFullCdp(org, sid);
+  };
+  log.length = 0;
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/cdp-url`, {});
+  expect([r.status, r.body.code, r.body.cdp_url]).toEqual([409, 'sealed_profile_requires_restricted_cdp', undefined]);
+  // The mint put the port back (expose), the re-read found the mark, and the port was taken away again.
+  const seq = ops(b.sandbox_id).filter((o) => o === 'expose' || o === 'unexpose');
+  expect(seq).toEqual(['unexpose', 'expose', 'unexpose']);
+  expect((await pg`SELECT exposed_ports FROM sandboxes WHERE id = ${b.sandbox_id}`)[0].exposed_ports).toEqual([]);
+  duringProbe = null;
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+dbTest('the cut restarts a running browser\'s CDP proxy (its connections through any process drop) and ends its active hand-off as failed', async () => {
+  const { cutSealedFullCdp } = await import('../browsers/service');
+  const { insertHandoff, readHandoff } = await import('../browsers/live');
+  const running = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const paused = (await call(org, 'POST', '/v1/browsers', {})).body;
+  expect((await call(org, 'POST', `/v1/browsers/${paused.id}/pause`)).body.status).toBe('paused');
+  const now = Date.now();
+  expect(await insertHandoff({
+    id: `hnd_${running.id.slice(4)}`, browser_id: running.id, org_id: org, sandbox_id: running.sandbox_id, status: 'active', block: 'input',
+    instructions: null, link_id: 'lvl_cut', started_at: new Date(now).toISOString(), expires_at: new Date(now + 600_000).toISOString(), ended_at: null, note: null,
+  })).toBe(true);
+  log.length = 0;
+  for (const b of [running, paused]) await cutSealedFullCdp(org, b.sandbox_id);
+  expect(ops(running.sandbox_id)).toEqual(['unexpose', 'sweep-restart']);
+  expect(ops(paused.sandbox_id)).toEqual(['unexpose']);
+  const h = await readHandoff(running.sandbox_id, running.id);
+  expect([h?.status, h?.note]).toEqual(['failed', expect.stringContaining('sealed profile')]);
+  for (const b of [running, paused]) await call(org, 'DELETE', `/v1/browsers/${b.id}`);
 });
 
 // ── extensions and sealed profiles: the create-time rule, kept for every later way in ──────────────
@@ -884,7 +1142,7 @@ dbTest('a sealed profile loads, saves and persists only into a browser whose ext
   expect(await holderOf(sealed)).toBeNull();
 
   // A browser that carries it (a row, as a create would have recorded it) is refused every later way in.
-  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const b = (await call(org, 'POST', '/v1/browsers', { cdp_access: 'restricted' })).body;
   await pg`UPDATE browsers SET extensions = ${pg.json(attach(bad))} WHERE id = ${b.id}`;
   log.length = 0;
   const load = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: sealed });

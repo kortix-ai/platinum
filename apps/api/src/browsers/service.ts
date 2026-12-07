@@ -13,8 +13,10 @@ import { ulid } from 'ulid';
 import { and, asc, count, desc, eq, inArray, isNotNull, isNull, like, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { forfeitUnbilled, startBilling } from '../billingHold';
+import { isUpstream } from './upstream';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
+import { browserSealedById, whenFullCdpSealed } from './sealedSandbox';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { invalidateSbx, mintExposedPortUrl } from '../api/sandboxes';
@@ -31,10 +33,14 @@ import { browserUsage, usageWanted } from './usage';
 import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter, resolveRegionToDatacenters } from '../regions';
 import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION } from '../cpRegion';
+import { servedHere } from '../crossRegionProxy';
+import { requestResidency, residencyFor } from '../templateResidency';
+import { cpuAllocRatio, hostHealthGate, ramAllocRatioFor } from '../scheduler';
+import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { recordBrowserEvent } from './events';
+import { announceBrowserEvents, recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -46,7 +52,7 @@ import {
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
 import {
-  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
+  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, onViewportScreen, parseMachine, pooledScreen, SUPPORTED_COUNTRIES, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
   type Fingerprint, type FingerprintInput, type Machine, type Viewport,
 } from './fingerprint';
 import type { Geo } from './geo';
@@ -61,7 +67,9 @@ import { freshResidentialExit, profileExitState, recordProfileExitSession, recor
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
+import { platformAutoConfig, type PlatformAutoConfig } from './platformAuto';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
+import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
 import { solverConfigured } from './captchaSolver';
 import { inFlightOnce } from './inflight';
@@ -71,7 +79,9 @@ import type { RecorderSettings } from './recordingGuest';
 import type { ProfileStep } from './profiles';
 import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
-import { claimPooled, kickWarmPool, poolAdmits, poolBucketOf, poolClass, pooledMachines, type PoolBucket } from './warmPool';
+import { notePlace, usualPlace } from './poolPlace';
+import { wantsFloorFill } from './preferHosts';
+import { claimPooled, kickWarmPool, noteViewport, poolAdmits, poolBucketOf, poolClass, pooledMachines, usualViewport, type PoolBucket } from './warmPool';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -99,8 +109,18 @@ const INTERRUPTED = 'browser creation was interrupted before Chromium was ready'
 export const DEFAULT_CDP_TTL_S = 3600;
 
 export class BrowserError extends Error {
+  /** The HTTP status it answers. Never 502 or 504 (upstream.ts): one raised as either is answered
+   *  500 with its code, and `upstream` says so. */
+  public status: number;
+  /** Raised as 502 or 504 (an upstream failed: the proxy's exit, the guest, the sandbox layer). An
+   *  idempotent request keeps the retry the SDKs give a 502/504 (api/browsers.ts refusal). */
+  public readonly upstream: boolean;
   /** `extra`: fields the refusal's body carries beside `error` and `code` (external_id_taken's `profile_id`). */
-  constructor(public status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, unknown>) { super(message); }
+  constructor(status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, unknown>) {
+    super(message);
+    this.upstream = isUpstream(status);
+    this.status = this.upstream ? 500 : status;
+  }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
 // The browser API never answers 502 or 504: the edge in front of the API (Cloudflare) swaps those
@@ -735,12 +755,26 @@ const wsScheme = (url: string) => url.replace(/^https:/, 'wss:').replace(/^http:
 async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<{ cdp_url: string; expires_at: string }> {
   let minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
   if (!minted) {
-    // The exposure was revoked through the sandbox API: put it back (needs running).
-    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false });
+    // The exposure was revoked (an unexpose, the operator's sweep): put it back (needs running), as
+    // this browser's own (service metadata), the one expose the sandbox API takes on a browser's sandbox.
+    const [own] = await db.select({ browserId: sql<string | null>`${sandboxes.metadata} ->> 'browser_id'` }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false }, undefined, own?.browserId ? { browser_id: own.browserId } : undefined);
     if (ex.status === 409) throw new BrowserError(409, 'browser_not_running', 'the CDP port is not exposed; resume the browser first');
     if (ex.status >= 400) throw passthrough(ex);
     minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
     if (!minted) throw new BrowserError(500, 'internal_error', 'the CDP port could not be exposed');
+    // That expose may have put back a port a cut had just taken away: the browser marked sealed with
+    // full CDP while this request ran (after its refuseSealedFullCdp, during a guest probe). Its mark
+    // commits before its cut (cutSealedFullCdp), and this read comes after the expose, so it sees the
+    // mark: the URL is cut again and refused. A URL minted from an exposure that was there (above) needs
+    // no read: a cut before that mint would have taken the exposure away, and a cut after it moves the
+    // port's generation past the URL's.
+    const [b] = await db.select({ orgId: browsers.orgId, sealedAt: browsers.sealedAt, cdpAccess: browsers.cdpAccess }).from(browsers)
+      .where(eq(browsers.sandboxId, sandboxId)).limit(1);
+    if (b?.sealedAt && b.cdpAccess !== 'restricted') {
+      await cutSealedFullCdp(b.orgId, sandboxId);
+      throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
+    }
   }
   return { cdp_url: wsScheme(minted.url), expires_at: minted.expiresAt.toISOString() };
 }
@@ -922,7 +956,18 @@ type CreateInput = {
   /** Set only by the warm pool's fill (fillPoolBrowser): this create makes a pooled browser of the
    *  bucket, for a later create of the org to claim (warmPool.ts). Never from a request. */
   pool?: PoolBucket;
+  /** With `pool`: the viewport the org's creates ask for (warmPool.ts usualViewport). The fill draws the
+   *  screen a create with it would (fingerprint.ts onViewportScreen), so such a create can claim it. */
+  poolViewport?: Viewport;
 };
+
+/** The viewport a fill draws its screen for: its pool's usual one, when its machine's own screen would not
+ *  hold it (a headless fill with a machine only); else null, its machine's own screen. Kept on the pooled
+ *  row (browsers.viewport, until a claim writes its own) so a claim knows the screen (warmPool.ts pooledMachines). */
+function poolScreenViewport(input: CreateInput, kind: BrowserKind, machine: Required<Machine> | null): Viewport | null {
+  if (!input.pool || !input.poolViewport || kind !== 'headless' || !machine) return null;
+  return viewportFitsScreen(fingerprintFor(machine.seed, { platform: machine.platform }), input.poolViewport) ? null : input.poolViewport;
+}
 
 /** mode "auto" at create (auto.ts autoCreateFields): fills only what the caller left out. */
 async function withAuto(auth: AuthCtx, input: CreateInput): Promise<CreateInput> {
@@ -942,6 +987,8 @@ export async function createBrowser(
   // timeout gets the org's default.
   const lifetimeError = lifetimeInputError(input);
   if (lifetimeError) throw new BrowserError(400, 'bad_request', lifetimeError);
+  // A sealed profile's browser has restricted CDP; the route already made it so (api/browsers.ts).
+  if (input.sealed && input.cdp_access !== 'restricted') throw new BrowserError(400, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('create'));
   input = { ...input, idle_timeout_minutes: idleTimeoutFor(auth, input.idle_timeout_minutes) };
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
   const prior = async () => idemKey
@@ -979,6 +1026,15 @@ export async function createBrowser(
   if (input.captcha?.solve === 'auto' && !input.solve_captchas && captchaClickEnabled(auth.orgId)) {
     input = { ...input, captcha: { ...input.captcha, click: true } };
   }
+  // The auto ladder's slide on DataDome's "slide right" CAPTCHA (captchaSlideEnabled), fixed for the browser's life.
+  if (input.captcha?.solve === 'auto' && captchaSlideEnabled(auth.orgId)) {
+    input = { ...input, captcha: { ...input.captcha, slide: true } };
+  }
+  // The platform rung (browserPlatformAutoEnabled, platformAuto.ts), fixed for the browser's life: a browser with a
+  // fingerprint, never one from a saved profile (its platform is its account's identity) or given saved logins.
+  if (input.captcha && input.fingerprint !== false && !input.profileId && !input.credentialIds?.length && browserPlatformAutoEnabled(auth.orgId)) {
+    input = { ...input, captcha: { ...input.captcha, platform_auto: true } };
+  }
   if (input.viewport) {
     if (input.headful) throw new BrowserError(400, 'bad_request', 'viewport is for headless browsers: a headful browser\'s window fills its 1920x1080 display');
     const why = viewportError(input.viewport);
@@ -1003,13 +1059,26 @@ export async function createBrowser(
   // org's settings as they are now (the key). None ready, or any other create: the path below, as before.
   // A fill (input.pool) makes one for the pool with the same key.
   const bucket = input.pool ?? (browserWarmPoolEnabled(auth.orgId) ? poolBucketOf(input) : null);
+  // A viewport create its pool could serve (a headless bucket's, never a restricted one's): its pool's fills
+  // draw their screens for it (warmPool.ts usualViewport). Noted off this create's path.
+  if (input.viewport && !input.pool && bucket?.kind === 'headless' && !bucket.restricted) noteViewport(auth.orgId, input.viewport);
+  // The place its fingerprint names with no proxy, or none (poolPlace.ts): its pool's no-proxy buckets are
+  // keyed and filled for the last one noted, so a plain create takes them back from a place. Off this
+  // create's path.
+  if (!input.pool && bucket && !bucket.country) notePlace(auth.orgId, bucket.place ?? null);
   const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
+  // A fill is this region's (poolRegion: fillPoolBrowser names it), made here and never forwarded: the
+  // in-process sandbox create has no caller's credential to forward. One that would land elsewhere
+  // fails here, naming both regions, not as the other region's 404.
+  if (input.pool && !servedHere(landing)) {
+    throw new BrowserError(503, 'browser_pool_region', `warm pool: a fill would land in ${landing}, which this control plane (${PT_REGION || 'single region'}) does not serve; a fill is made in its own region, never forwarded`);
+  }
   // Only on the template of the org's size: a bigger browser's pool waits for its own template (a cold-booted
   // fill at that size would be no faster to claim than to create).
   const poolKey = bucket && template.name === kindSpec(kind, template.vcpu).template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
   // A claim meets the admission a cold create's sandbox create would (warmPool.ts poolAdmits): refused,
   // the create takes the regular path, which answers with its own code (402, 403, 429...).
-  if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin')) {
+  if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin', true)) {
     const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal);
     if (claimed) return claimed;
   }
@@ -1033,7 +1102,7 @@ export async function createBrowser(
     ...(cap ? { captcha: input.captcha!, captchaTokenHash: cap.hash } : {}),
     ...(input.auto ? { auto: input.auto } : {}),
     metadata: input.metadata ?? null, profileId: input.profileId ?? null, persist: !!input.persist,
-    solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? null,
+    solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? poolScreenViewport(input, kind, machine),
     fingerprint: machine ?? { platform: 'linux' },
     ...(input.recorder ? { recordingLimits: { maxSegmentMs: input.recorder.maxSegmentMs, maxSegmentBytes: input.recorder.maxSegmentBytes } } : {}),
     ...(input.extensions?.length ? { extensions: input.extensions.map(attachedView) } : {}),
@@ -1070,6 +1139,9 @@ export async function createBrowser(
   if (input.loadProfile) {
     try {
       const { sealed, prepare, pin } = await input.loadProfile();
+      // The route read the seal before the lease and made a sealed profile's create restricted
+      // (sealedSandbox.ts SEALED_NEEDS_RESTRICTED). Sealed since, this create's CDP is not: refused.
+      if (sealed && input.cdp_access !== 'restricted') throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('sealed-since'));
       // The route checked the extensions against the seal as it stood then: a profile sealed since (or only
       // now read) still keeps out one that could export its state.
       if (sealed && input.extensions?.length) {
@@ -1139,6 +1211,8 @@ type ExitOptions = {
   readonly rotate?: (sandboxId: string) => Promise<void>;
   /** The exit is a saved profile's sticky session (exitSession.ts): kept unless it is elsewhere. */
   readonly sticky?: boolean;
+  /** The exit quality filter (exitQuality.ts, exitHostingFilterEnabled; proxy.ts applyProxy opts.hosting). */
+  readonly hosting?: boolean;
   /** A managed proxy without a profile: gives the sandbox's exit up for a fresh one (exitSession.ts
    *  freshResidentialExit), for exitStep's second exit. */
   readonly fresh?: (sandboxId: string) => Promise<void>;
@@ -1230,7 +1304,7 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
       : undefined;
     const applied = await applyProxy(sandboxId, proxy, {
       geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
-      saver: opts.saver ?? false, ads: opts.ads ?? false,
+      saver: opts.saver ?? false, ads: opts.ads ?? false, ...(opts.hosting ? { hosting: true } : {}),
     });
     // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
     // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
@@ -1456,9 +1530,10 @@ async function initializeSteps(
     const human = browserHumanLikeEnabled(auth.orgId);
     // Headful: the screen is the virtual display's and the window is maximized in its work area
     // (drawFingerprint); headless with a viewport: the page's viewport the create asked for.
+    const poolVp = poolScreenViewport(input, kind, machine);
     const draw = (fin: FingerprintInput): Fingerprint => {
       const drawn = drawFingerprint(machine?.seed ?? id, kind, fin, camo >= 3);
-      return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : drawn;
+      return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : poolVp ? onViewportScreen(drawn, poolVp) : drawn;
     };
     const fp = machine ? draw(fpIn) : null;
     // No place named by the caller: the exit's, once the check finds it. A proxy's country picks
@@ -1518,6 +1593,8 @@ async function initializeSteps(
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
       rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky, saver, ads,
+      // The exit quality filter (exitQuality.ts) for the org: a hosting or proxy network's exit is moved from.
+      hosting: proxy?.type === 'managed' && exitHostingFilterEnabled(auth.orgId),
       // A second exit for a create whose first gave nothing (exitStep): never a profile's, which keeps its own.
       ...(proxy?.type === 'managed' && !sticky ? { fresh: async (sid: string) => { session = await freshResidentialExit(sid); } } : {}),
       race: { settled: null },
@@ -1574,6 +1651,9 @@ async function initializeSteps(
       guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
+    // A warm-pool fill whose bucket has fewer than its floor off the org's preferred hosts keeps that floor
+    // there (preferHosts.ts): its create ranks the other hosts first, so a create that falls back is warm too.
+    const hostFloor = input.pool ? await wantsFloorFill(auth.orgId, id).catch(() => false) : false;
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
       template: tpl.id,
       envVars: Object.keys(env).length ? env : undefined,
@@ -1597,6 +1677,7 @@ async function initializeSteps(
       ...(race ? { residentialExitRaceUntil: race.until } : {}),
       // A warm-pool fill's sandbox is platform inventory until a create claims it (warmPool.ts).
       ...(input.pool ? { pool: true as const } : {}),
+      ...(hostFloor ? { hostFloor: true as const } : {}),
       // Not billed until the browser is handed out (billingHold.ts): a create that fails costs nothing.
       browserBillingHeld: true,
     });
@@ -1700,7 +1781,8 @@ async function initializeSteps(
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (holdLeft) { await retried(() => dropExitHold(sid)); holdLeft = false; }
         if (!exposed && !restricted && !input.pool) {
-          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
+          // As this browser's own (service metadata): the sandbox API refuses any other expose of a browser's port.
+          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false }, undefined, { browser_id: id });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
@@ -1751,7 +1833,13 @@ async function initializeSteps(
       // (its exit is its account's identity), one given saved logins, or auto's own egress ladder.
       const recover = blockRecoveryEnabled(auth.orgId) && !input.profileId && !input.credentialIds?.length
         && (!input.auto || input.auto.egress === 'fixed');
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover }); }
+      // The platform rung's identities, drawn from this browser's own seed, and the org's remembered hosts.
+      const platformAuto = input.captcha?.platform_auto && machine && fp
+        ? await platformAutoConfig(auth.orgId, fp.platform, (p) => drawFingerprint(machine.seed, kind, { ...fpIn, platform: p }, camo >= 3)).catch(() => null)
+        : null;
+      // Its exit ladder (browserBlockLadder): up to three checked exits for the browser's first site.
+      const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder, platformAuto }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1853,6 +1941,16 @@ async function initializeSteps(
 /** How long a claim waits for the CDP proxy to have sized the browser's windows to the viewport (a few ms). */
 const CLAIM_VIEWPORT_WAIT_MS = 3_000;
 
+/** The platform rung's config for a claimed pooled browser: its stored machine, drawn as a create of its kind draws it. */
+async function claimPlatformAuto(auth: AuthCtx, id: string, input: CreateInput): Promise<PlatformAutoConfig | null> {
+  const [r] = await db.select({ fingerprint: browsers.fingerprint }).from(browsers).where(eq(browsers.id, id));
+  const m = parseMachine(r?.fingerprint);
+  if (!m) return null;
+  const kind: BrowserKind = input.headful ? 'headful' : 'headless';
+  const fin: FingerprintInput = { ...(input.fingerprint || {}) };
+  return platformAutoConfig(auth.orgId, m.platform, (p) => drawFingerprint(m.seed ?? id, kind, { ...fin, platform: p }, browserCamoWave(auth.orgId) >= 3));
+}
+
 async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
@@ -1865,15 +1963,27 @@ async function claimFromPool(
     const vp = input.viewport;
     ids = (await pooledMachines(auth.orgId, key)).filter((r) => {
       const m = parseMachine(r.machine);
-      return !!m && viewportFitsScreen(fingerprintFor(m.seed ?? r.id, { platform: m.platform }), vp);
+      if (!m) return false;
+      // Its screen (its machine's own, or the one its fill drew for the org's usual viewport) is the one a
+      // create with this viewport draws for that machine.
+      const natural = fingerprintFor(m.seed ?? r.id, { platform: m.platform });
+      const has = pooledScreen(natural, r.viewport), wants = withViewport(natural, vp).screen;
+      return has.width === wants.width && has.height === wants.height;
     }).map((r) => r.id);
     if (!ids.length) return null;
   }
-  let got: { id: string; sandboxId: string; captchaToken?: string } | null;
+  let got: Awaited<ReturnType<typeof claimPooled>>;
   try {
     got = await claimPooled(auth.orgId, key, {
       name: input.name ?? null, metadata: input.metadata ?? null, idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
       idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
+      // The region the caller asked for, as its create would have written it (the fill named its own).
+      region: input.region ?? null,
+      // The credit gate, in the claim's transaction (poolAdmits read none for it), unless the org's creates
+      // take its recent admit or the caller is an admin.
+      creditGate: auth.role !== 'admin' && !spawnFewerRoundTripsEnabled(auth.orgId),
+      // browser.ready only once the ad hosts are written (below), as before.
+      ...(input.block_ads ? { readyEventLater: true } : {}),
       // Its run-time limit counts from the claim (limits.ts CLOCK): the claim is this browser's start.
       sandboxMetadata: lifetimeCreateBody(input).metadata ?? {}, createdAt: new Date(t0),
       // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
@@ -1915,7 +2025,10 @@ async function claimFromPool(
     }
     console.log(`[browsers] ${id}: warm pool claim sized to the viewport ${input.viewport.width}x${input.viewport.height} in ${Date.now() - t1} ms`);
   }
-  await recordBrowserEvent(id, 'browser.created', 'starting');
+  // browser.created: recorded with the claim (warmPool.ts claimPooled), and with browser.ready when the claim
+  // handed it out; a viewport's only now that the claim is this create's browser.
+  if (input.viewport) await recordBrowserEvent(id, 'browser.created', 'starting');
+  else announceBrowserEvents(got.events);
   // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
   // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
   // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
@@ -1928,11 +2041,13 @@ async function claimFromPool(
       // First-page block recovery (blockRecovery.ts) as a cold create decides it: the org's grant, read now. A
       // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
       const recover = blockRecoveryEnabled(auth.orgId);
+      const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
       // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
       // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
       const t1 = Date.now();
-      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover });
-      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover });
+      const platformAuto = input.captcha.platform_auto ? await claimPlatformAuto(auth, id, input).catch(() => null) : null;
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder, platformAuto });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder, platformAuto });
       console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
@@ -1952,14 +2067,15 @@ async function claimFromPool(
     const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
     ready = readied.length > 0;
-    if (ready) await billFromHandOut(id, sandboxId, now);
-  }
-  if (ready) await recordBrowserEvent(id, 'browser.ready', 'running');
+    if (ready) await Promise.all([billFromHandOut(id, sandboxId, now), recordBrowserEvent(id, 'browser.ready', 'running')]);
+  } else if (input.block_ads) await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
-    const { row, sbx } = await load(auth, id);
+    // The row as the caller sees it, and its first URL: the claim exposed the port, so the URL is only
+    // minted (mintCdp's read finds the exposure), beside the read.
+    const [{ row, sbx }, cdp] = await Promise.all([load(auth, id), mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)]);
     const v = view(row, sbx);
     if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);
-    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false, block_ads: !!input.block_ads };
+    const body = { ...withCdp(v, cdp), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false, block_ads: !!input.block_ads };
     // As on the regular path: a client gone before the answer (no Idempotency-Key) never gets it, so it goes.
     if (gone?.aborted) throw new Error(ABANDONED);
     return { status: 201, body };
@@ -1976,20 +2092,81 @@ async function claimFromPool(
  *  admission and quota included, exactly as a create of the org's would. */
 const poolAuth = (orgId: string): AuthCtx => ({ orgId, apiKeyId: null, role: 'org', orgRole: 'owner' });
 
+/**
+ * The region a warm pool's fills land in and its key names (warmPool.ts poolClass): this control
+ * plane's own. A pooled browser's row and sandbox are its region's (db/ownership.ts), and only this
+ * region's creates can claim it. A fill that named no region landed on its template's region, the home
+ * region's (browser templates are built there), so on any other region's control plane its in-process
+ * sandbox create was forwarded there as `POST /` with no credential, which the home region answers 404
+ * "no such route": Prod us-east 2026-12-07, every fill failed and no pooled browser existed there. A
+ * single-region deployment (PT_REGION unset), or a PT_REGION the region map does not know, keeps the
+ * template's, as before.
+ */
+export function poolRegion(templateRegion: string | null): string | null {
+  return ownRegion() ?? landingRegionFor(normalizeToPublicRegion(templateRegion), PT_REGION);
+}
+
+/** This control plane's public region (PT_REGION, a region or one of its datacenters), when the region
+ *  map knows it; else null. */
+function ownRegion(): string | null {
+  return PT_REGION ? normalizeToPublicRegion(landingRegionFor(null, PT_REGION)) : null;
+}
+
 /** Whether the org may have a pooled browser of the bucket now, in the region its fills land in
  *  (warmPool.ts poolAdmits): the keeper's check, the same as a claim's. */
 export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<boolean> {
   const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
-  return poolAdmits(orgId, b, landingRegionFor(normalizeToPublicRegion(t?.region ?? null), PT_REGION));
+  return poolAdmits(orgId, b, poolRegion(t?.region ?? null));
 }
 
 /** The key the org's pool of a bucket has now (warmPool.ts poolClass), or null while the bucket's
- *  current template is not ready (no fill then: a pooled browser is always on the current recipe). */
+ *  current template is not ready, or has no ready copy in this region yet (no fill then: a pooled
+ *  browser is always on the current recipe, restored from this region's own copy). */
 export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string | null> {
   // The org's size's template (a bigger browser's own): none filled until that one is ready.
   const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
   if (t?.state !== 'ready') return null;
-  return poolClass(orgId, b, t.id, landingRegionFor(normalizeToPublicRegion(t.region), PT_REGION));
+  const region = poolRegion(t.region);
+  if (!await templateCopiedHere(t.id, region)) return null;
+  return poolClass(orgId, await withUsualPlace(orgId, b), t.id, region);
+}
+
+/** A no-proxy bucket with the place its org's creates name (poolPlace.ts usualPlace), as its fills draw it
+ *  and its claims key it; any other bucket as it is. */
+async function withUsualPlace(orgId: string, b: PoolBucket): Promise<PoolBucket> {
+  if (b.country || b.place) return b;
+  const place = await usualPlace(orgId).catch(() => null);
+  return place ? { ...b, place } : b;
+}
+
+/** Templates with a ready copy in a region (`<template> <region>` to when that was read): a minute, so a
+ *  bucket added to the region map (placement.regions) is seen without a restart. */
+const copiedHere = new Map<string, number>();
+const COPIED_HERE_TTL_MS = 60_000;
+/** Templates whose missing copy the keeper has already reported, so each is logged once. */
+const copyReported = new Set<string>();
+
+/**
+ * Whether this region has its own ready copy of the template (templateResidency.ts): a fill restores
+ * from it, and a sandbox create without it answers 409 until the copy lands. None yet (a new recipe's
+ * image is copied from the home region for minutes after its build): the keeper asks for the copy, as a
+ * create would, says so once naming the region, and fills nothing until it is there, rather than fail
+ * each fill and back the bucket off past the copy's arrival.
+ */
+async function templateCopiedHere(templateId: string, region: string | null): Promise<boolean> {
+  const key = `${templateId} ${region ?? ''}`;
+  if (Date.now() - (copiedHere.get(key) ?? -Infinity) < COPIED_HERE_TTL_MS) return true;
+  const [tpl] = await db.select({ id: templates.id, manifestS3Key: templates.manifestS3Key, manifestS3Bucket: templates.manifestS3Bucket, region: templates.region })
+    .from(templates).where(eq(templates.id, templateId)).limit(1);
+  if (!tpl) return false;
+  const residency = await residencyFor(tpl, region);
+  if (residency.resident) { copiedHere.set(key, Date.now()); return true; }
+  const asked = requestResidency(tpl, residency);
+  if (!copyReported.has(key)) {
+    copyReported.add(key);
+    console.warn(`[browsers] warm pool (${region}): template ${templateId} has no ready copy in this region (${residency.state}, copy ${asked}); no fills until it lands`);
+  }
+  return false;
 }
 
 /**
@@ -2000,8 +2177,19 @@ export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string |
  */
 export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<string> {
   const auth = poolAuth(orgId);
+  // This control plane's own region (poolRegion), named, so the sandbox create places it here; never
+  // the template's (the home region's), which on another region's control plane was a forward that failed.
+  const region = ownRegion();
+  // A headless bucket's fill draws its screen for the viewport the org's creates ask for (usualViewport): a
+  // restricted one's is never claimed with a viewport.
+  const poolViewport = b.kind === 'headless' && !b.restricted ? await usualViewport(orgId).catch(() => null) : null;
+  // A no-proxy bucket's fill names the place its org's creates name (poolPlace.ts), as their fingerprint:
+  // drawn as their cold creates are, and keyed so only they claim it.
+  b = await withUsualPlace(orgId, b);
   const out = await createBrowser(auth, {
-    headful: b.kind === 'headful', idle_timeout_minutes: 0,
+    ...(b.place ? { fingerprint: { ...b.place } } : {}),
+    ...(poolViewport ? { poolViewport } : {}),
+    headful: b.kind === 'headful', idle_timeout_minutes: 0, ...(region ? { region } : {}),
     ...(b.country ? { proxy: { type: 'managed', country: b.country } as ProxyRequest } : {}),
     // Restricted: the create's own restricted path writes the filter and proves it (restrictCdp).
     ...(b.restricted ? { cdp_access: 'restricted' as const } : {}), pool: b,
@@ -2048,6 +2236,55 @@ export async function retirePoolBrowser(orgId: string, id: string, why: string):
   // DESTROY(browser-pool-retire): a pooled browser's own sandbox, no caller's yet (pool_key still set above).
   await deleteSandboxes(poolAuth(orgId), row);
   return true;
+}
+
+/**
+ * Makes room for a create that found none (api/sandboxes.ts, before it gives up with 503 capacity): retires
+ * pooled browsers on one host the create could be placed on (ready, heartbeating, healthy as the scheduler
+ * judges it, scheduler.ts hostHealthGate; of its pool and region; its pinned host only, when it has one)
+ * until that host has the create's vCPU and RAM free: the host needing the fewest. A pooled browser is
+ * platform inventory, never anyone's yet (retirePoolBrowser takes only a row still pooled), so a create
+ * always comes before it. Ready ones first, oldest first (a filling one's fill would fail and back its
+ * bucket off). One another create retired first is skipped and the next taken, so creates evicting at
+ * once take different browsers. 0 when no host would have the room even with all its pooled browsers
+ * gone: nothing is retired then. The caller recomputes the hosts' allocation and places again.
+ */
+export async function evictPooledFor(req: { cpu: number; ramMb: number; pool: string | null; region?: string | null; hostId?: string | null }): Promise<number> {
+  const pool = req.pool ?? GENERAL_POOL;
+  const dcs = req.region ? resolveRegionToDatacenters(req.region) : null;
+  const rows = await db.execute(sql`
+    SELECT b.id, b.org_id, s.host_id, s.cpu, s.ram_mb,
+           FLOOR(h.cpu_total * ${cpuAllocRatio()}::float8) - h.cpu_allocated AS cpu_free,
+           FLOOR(h.ram_total_mb * ${ramAllocRatioFor(pool)}::float8) - h.ram_allocated_mb AS ram_free
+      FROM ${browsers} b JOIN ${sandboxes} s ON s.id = b.sandbox_id JOIN ${hosts} h ON h.id = s.host_id
+     WHERE b.pool_key IS NOT NULL AND b.deleted_at IS NULL AND s.deleted_at IS NULL AND s.metadata->>'pool' = 'true'
+       AND s.host_id IN (SELECT id FROM ${hosts}
+                          WHERE state = 'ready' AND last_heartbeat > now() - interval '30 seconds'
+                            AND COALESCE(pool, ${GENERAL_POOL}) = ${pool} AND ${hostHealthGate()}
+                            AND ${dcs?.length ? sql`region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : regionScope(sql`region`)}
+                            ${req.hostId ? sql`AND id = ${req.hostId}` : sql``})
+     ORDER BY s.host_id, b.ready_at ASC NULLS LAST, b.id`) as unknown as Array<{ id: string; org_id: string; host_id: string; cpu: number; ram_mb: number; cpu_free: number; ram_free: number }>;
+  // The host whose fewest pooled browsers make the room.
+  let best: { host: string; list: typeof rows; need: number } | null = null;
+  for (const host of new Set(rows.map((r) => r.host_id))) {
+    const list = rows.filter((r) => r.host_id === host);
+    let cpu = Number(list[0].cpu_free), ram = Number(list[0].ram_free), need = 0;
+    for (const r of list) {
+      if (cpu >= req.cpu && ram >= req.ramMb) break;
+      need++; cpu += Number(r.cpu); ram += Number(r.ram_mb);
+    }
+    if (cpu >= req.cpu && ram >= req.ramMb && need && (!best || need < best.need)) best = { host, list, need };
+  }
+  if (!best) return 0;
+  let cpu = Number(best.list[0].cpu_free), ram = Number(best.list[0].ram_free), n = 0;
+  for (const r of best.list) {
+    if (cpu >= req.cpu && ram >= req.ramMb) break;
+    if (await retirePoolBrowser(r.org_id, r.id, 'a create needed its room').catch((e) => { console.warn(`[browsers] warm pool: evicting ${r.id}: ${(e as Error).message}`); return false; })) {
+      n++; cpu += Number(r.cpu); ram += Number(r.ram_mb);
+    }
+  }
+  if (n) console.log(`[browsers] warm pool${PT_REGION ? ` (${PT_REGION})` : ''}: evicted ${n} pooled browser(s) on ${best.host} for a create of ${req.cpu} vCPU / ${req.ramMb} MB that found no room`);
+  return n;
 }
 
 // start_url (startUrl.ts): the start tab commits it, or the create fails and the browser is cleaned
@@ -2353,6 +2590,90 @@ export async function revokeStaleRestricted(auth: AuthCtx, dryRun = true): Promi
   console.log(`[browsers] restricted CDP revoke (${dryRun ? 'dry run' : 'done'}): ${JSON.stringify({ ...out, failed: out.failed.length })}`);
   return out;
 }
+/**
+ * A browser that holds a sealed profile's state but whose CDP is not restricted: made before a sealed
+ * profile's browsers were restricted (#4265), or running from a profile sealed after its create (it
+ * keeps the CDP access it was created with). A CDP URL or a live link to it would hand a client every
+ * cookie of the profile, so none is minted (409 sealed_profile_requires_restricted_cdp): not by
+ * cdp-url, a live link (which asks cdp-url), a resume or a create's replay. Its mark, or (for a browser
+ * started from a profile, one read of the global database, only when its CDP is full) its profile
+ * sealed since or deleted while sealed (sealedSandbox.ts browserSealedById, which marks it).
+ */
+async function refuseSealedFullCdp(row: Row): Promise<void> {
+  if (row.cdpAccess === 'restricted') return;
+  if (row.sealedAt || (row.profileId && await browserSealedById(row.id))) {
+    // Its URLs minted before are cut off too, not left to their own TTL.
+    await cutSealedFullCdp(row.orgId, row.sandboxId);
+    throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
+  }
+}
+
+/**
+ * A full-CDP browser that holds a sealed profile's state (refuseSealedFullCdp): every URL minted for it
+ * is cut off now, as the operator's sweep does for each (revokeSealedFullCdp): its CDP port unexposed,
+ * which moves the port's generation, so earlier CDP URLs and live links stop working, and closes this
+ * process's open sockets on it (api/sandboxes.ts DELETE /:id/expose/:port, forgetRoute); a running guest's
+ * CDP proxy and Chromium restart, so connections through any other process drop too; and its active
+ * hand-off ends as failed. Called the
+ * moment such a browser is found or marked: a profile's seal (profiles.ts markBrowsersOf), a check that
+ * marks it (sealedSandbox.ts browserSandboxSealed), a refused URL. Never throws: a failure is logged,
+ * its next URL is refused all the same, and the operator's sweep cuts what is left.
+ */
+export async function cutSealedFullCdp(orgId: string, sandboxId: string | null | undefined): Promise<void> {
+  if (!sandboxId) return;
+  const status = await revokeUrls(ownerOf(orgId), sandboxId).catch(() => null);
+  if (status === null || (status >= 400 && status !== 404)) {
+    console.warn(`[browsers] ${sandboxId}: a full-CDP browser that holds sealed state, its URLs not cut off now (unexpose answered ${status ?? 'nothing'}); its next URL is refused`);
+  }
+  // The unexpose re-judges only this process's sockets: a running guest's CDP proxy and Chromium restart
+  // (as the sweep does, image.ts restrictedSweepRestartCmd), so a connection through any control-plane
+  // process drops.
+  const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  if (sbx?.state === 'running') {
+    const exit = await execInvm(sandboxId, restrictedSweepRestartCmd(), 15_000).then((x) => x?.exit_code ?? null, () => null);
+    if (exit === null || (exit > 1 && exit !== RESTRICTED_SWEEP_HELD)) console.warn(`[browsers] ${sandboxId}: its CDP proxy was not restarted (exit ${exit ?? 'none'})`);
+  }
+  // Its active handoff ends now, as failed: it would hold the CAPTCHA solver's and the recording's holds
+  // until its own timeout, behind a link that no longer works.
+  const { endHandoff } = await import('./live');
+  await endHandoff(sandboxId, null, 'failed', 'this browser holds a sealed profile\'s state and its CDP is not restricted, so its links were cut off',
+    { orgId, via: 'api' }).catch((e) => console.warn(`[browsers] ${sandboxId}: its handoff was not ended (${(e as Error).message})`));
+}
+// The seal module marks a browser when a check finds its profile sealed; it cannot load this one.
+whenFullCdpSealed(cutSealedFullCdp);
+
+/**
+ * The operator's sweep for refuseSealedFullCdp's browsers that are live now: every URL minted for one
+ * is cut off (the port unexposed, which bumps its generation, so earlier CDP URLs and live links stop
+ * working), and a running one's CDP proxy and Chromium restart (image.ts restrictedSweepRestartCmd), so
+ * the connections open through it drop too. Nothing is resumed. `dryRun` (the default) only counts.
+ * Browsers whose profile was sealed in another region and that no check has marked yet are not listed:
+ * their next URL is refused.
+ */
+export async function revokeSealedFullCdp(auth: AuthCtx, dryRun = true): Promise<{
+  dry_run: boolean; found: number; running: number; not_running: number; revoked: number; proxies_restarted: number; failed: string[];
+}> {
+  const rows = await db.select({ id: browsers.id, sandboxId: browsers.sandboxId, state: sandboxes.state }).from(browsers)
+    .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(isNull(browsers.deletedAt), isNotNull(browsers.sealedAt), sql`${browsers.cdpAccess} IS DISTINCT FROM 'restricted'`,
+      isNull(sandboxes.deletedAt), sql`${sandboxes.state} <> 'deleted'`));
+  const out = { dry_run: dryRun, found: rows.length, running: 0, not_running: 0, revoked: 0, proxies_restarted: 0, failed: [] as string[] };
+  for (const b of rows) {
+    const running = b.state === 'running';
+    if (running) out.running++; else out.not_running++;
+    if (dryRun) continue;
+    const status = await revokeUrls(auth, b.sandboxId!);
+    if (status !== null && status < 400 || status === 404) out.revoked++; else { out.failed.push(`${b.id}: unexpose answered ${status ?? 'nothing'}`); continue; }
+    if (!running) continue;
+    try {
+      const exit = (await execInvm(b.sandboxId!, restrictedSweepRestartCmd(), 15_000))?.exit_code ?? 1;
+      if (exit <= 1) out.proxies_restarted++; else out.failed.push(`${b.id}: the CDP proxy restart exited ${exit}`);
+    } catch (e) { out.failed.push(`${b.id}: ${(e as Error).message}`); }
+  }
+  console.log(`[browsers] sealed full-CDP revoke (${dryRun ? 'dry run' : 'done'}): ${JSON.stringify({ ...out, failed: out.failed.length })}`);
+  return out;
+}
+
 /** A ready browser the create could not hand out this time; it stays, and a retry gets it. */
 const notHandedOut = (id: string, why: string) => new BrowserError(503, 'browser_not_ready',
   `browser ${id} started, but its CDP URL could not be issued (${why}); retry with the same Idempotency-Key, `
@@ -2388,6 +2709,7 @@ async function replay(auth: AuthCtx, b: Row) {
     throw initFailed(v.last_error ?? INTERRUPTED);
   }
   if (v.status === 'deleted' || v.status === 'failed' || v.status === 'unresponsive' || !row.sandboxId) return v;
+  await refuseSealedFullCdp(row);
   await keepRestrictedCurrent(auth, row.id, row.sandboxId, v.status);
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
@@ -2412,15 +2734,9 @@ export async function runningBrowserSandbox(auth: AuthCtx, id: string, hint: str
   return { sandboxId: row.sandboxId, orgId: row.orgId };
 }
 
-/** Whether the profile a browser was started from is sealed (exportable: false), now: read off its
- *  sandbox's browser_profile_id. A browser started from no profile, or from one since deleted, is not. */
-export async function browserProfileSealed(sandboxId: string): Promise<boolean> {
-  const [s] = await db.select({ m: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  const pid = (s?.m as { browser_profile_id?: unknown } | null | undefined)?.browser_profile_id;
-  if (typeof pid !== 'string') return false;
-  const [p] = await dbGlobal.select({ exportable: browserProfiles.exportable }).from(browserProfiles).where(eq(browserProfiles.id, pid)).limit(1);
-  return !!p && !p.exportable;
-}
+/** Whether a browser holds a sealed profile's state (sealedSandbox.ts browserSealedById): its row's
+ *  mark, its profile sealed since, or deleted while sealed. For another module's guest steps (files.ts). */
+export const browserSealed = (browserId: string): Promise<boolean> => browserSealedById(browserId);
 
 /** The machine a browser presents (its row's fingerprint, fingerprint.ts Machine), for a save to
  *  pin on its profile. Null for a browser made before the row recorded it. 404 like a get. */
@@ -2499,6 +2815,8 @@ export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserVi
 export async function resumeBrowser(auth: AuthCtx, id: string) {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
+  // Its answer carries a CDP URL: refused before it is woken, as a cdp-url is.
+  await refuseSealedFullCdp(row);
   const sid = row.sandboxId!;
   // A restricted browser recorded stale wakes with no URL that reaches it, until it is up to date.
   const rec = await restrictedRecord(sid);
@@ -2560,6 +2878,8 @@ async function resumeSandbox(auth: AuthCtx, id: string, sid: string): Promise<vo
 export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: boolean) {
   const { row, sbx } = await load(auth, id);
   const sid = row.sandboxId!;
+  // A live link asks here first (live.ts createLiveUrl), so it is refused the same way.
+  await refuseSealedFullCdp(row);
   if (rotate) {
     // Cutting off earlier URLs never waits on Chromium: the guest is not asked.
     if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'rotating the CDP URL needs a running browser');

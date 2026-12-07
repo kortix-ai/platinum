@@ -62,6 +62,7 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
 import { DOH_TEMPLATES, KILL_CHROMIUM, LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT, RESTART_NOW_FILE, writeDohPolicyCmd } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
+import { hostingReason } from './exitQuality';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
 import { AD_HOSTS_MARK, adHostsLines } from './adHosts';
@@ -607,16 +608,22 @@ function exitUnverified(want: string, elsewhere: string[], why = ''): BrowserErr
  */
 export async function managedExit(
   run: Probe, want: string | null, rotate?: () => Promise<void>,
-  opts: { sticky?: boolean; now?: () => number; deadlineMs?: number; accept?: (lookup: Lookup) => TargetMiss | null } = {},
+  opts: {
+    sticky?: boolean; now?: () => number; deadlineMs?: number; accept?: (lookup: Lookup) => TargetMiss | null;
+    /** A soft refusal (the exit quality filter, exitQuality.ts): why this exit is not wanted, else null. Another exit
+     *  is taken only within the same tries (EXIT_TRIES) and deadline; past them this one is kept and logged. */
+    prefer?: (lookup: Lookup) => string | null;
+  } = {},
 ): Promise<Lookup | null> {
   const now = opts.now ?? Date.now;
   const deadline = now() + (opts.deadlineMs ?? EXIT_CHECK_DEADLINE_MS);
   const left = () => deadline - now();
   let lookup = await lookUpManagedExit(run, want, left);
   // Nothing asked of the exit: whatever the first lookup said stands.
-  if (!want && !opts.accept) return lookup;
+  if (!want && !opts.accept && !opts.prefer) return lookup;
   const elsewhere: string[] = [];
   const missed: TargetMiss[] = [];
+  const passed: string[] = []; // exits the soft refusal moved from
   const outOfTime = ', and the check ran out of time';
   // A lookup after the first exit's: one cut short by the deadline is no dead exit.
   const again = async (): Promise<Lookup | null> => {
@@ -628,12 +635,28 @@ export async function managedExit(
   };
   // The exit's target (an ASN, or with strict_target a state or city) as the lookup read it, asked only of an exit in
   // the country: it costs no lookup of its own, and a lookup that did not say leaves it unjudged.
-  const tooMany = () => elsewhere.length + missed.length >= EXIT_TRIES;
+  const tooMany = () => elsewhere.length + missed.length + passed.length >= EXIT_TRIES;
   let asked = 1;
   for (;;) {
     const wrongCountry = !!want && lookup?.country !== want;
     const miss = !wrongCountry && lookup && opts.accept ? opts.accept(lookup) : null;
-    if (!wrongCountry && !miss) break;
+    const soft = !wrongCountry && !miss && lookup && opts.prefer ? opts.prefer(lookup) : null;
+    if (!wrongCountry && !miss && !soft) break;
+    if (soft) {
+      // Not wanted, but never a refusal: another exit while the tries (this one counted, as a refused one is)
+      // and the time allow, else this one.
+      passed.push(`${lookup?.ip ?? '?'} ${soft}`);
+      if (!rotate || tooMany() || left() < EXIT_MOVE_MIN_LEFT_MS) {
+        passed.pop();
+        console.warn(`[browsers] managed exit kept: ${soft} (${lookup?.ip ?? 'no ip'}; ${passed.length} passed over, no try or time left for another)`);
+        break;
+      }
+      try { await rotate(); }
+      catch (e) { console.warn(`[browsers] managed exit kept: ${soft}; no other exit could be set up (${String((e as Error).message).slice(0, 200)})`); break; }
+      asked = 1;
+      lookup = await again();
+      continue;
+    }
     if (wrongCountry) {
       if (!lookup?.country) {
         if (asked < 2 && left() >= EXIT_REASK_MIN_LEFT_MS) { asked++; lookup = await again(); continue; }
@@ -653,8 +676,8 @@ export async function managedExit(
     asked = 1;
     lookup = await again();
   }
-  if (elsewhere.length || missed.length) {
-    console.warn(`[browsers] managed exit${want ? ` in ${want}` : ''} after ${elsewhere.length + missed.length} exit(s) off the request (${[...elsewhere, ...missed.map((m) => m.code)].join(', ')})`);
+  if (elsewhere.length || missed.length || passed.length) {
+    console.warn(`[browsers] managed exit${want ? ` in ${want}` : ''} after ${elsewhere.length + missed.length + passed.length} exit(s) off the request (${[...elsewhere, ...missed.map((m) => m.code), ...passed].join(', ')})`);
   }
   return lookup;
 }
@@ -718,6 +741,9 @@ export async function applyProxy(
   sandboxId: string, p: ResolvedProxy,
   opts: {
     geo?: boolean; follow?: Follow; launch?: boolean; rotate?: () => Promise<void>; sticky?: boolean; saver?: boolean; ads?: boolean;
+    /** The exit quality filter (exitQuality.ts, exitHostingFilterEnabled): an exit from a hosting or proxy
+     *  network is moved from within the exit check's own tries and deadline, never refused. */
+    hosting?: boolean;
     /** A managed proxy's exit as the exit race found it (exitRace.ts), in the asked country (and, for
      *  a targeted proxy, inside its ASN and, with strict_target, its state or city), through the
      *  session the sandbox uses: it is the lookup, and none runs (the resolvers are still asked). A
@@ -814,6 +840,8 @@ export async function applyProxy(
         // A targeted exit is judged by the lookup that placed it, the one request the country needed: it costs no request
         // and no time of its own, and a move to another exit rides on the same cap (EXIT_ACQUIRE).
         ...(p.target ? { accept: (l: Lookup) => exitTargetRefusal(resolvedTarget(p), { city: l.city ?? null, region: l.region ?? null, asn: l.asn ?? null }) } : {}),
+        // The exit quality filter: the same lookup's AS number, no request of its own.
+        ...(opts.hosting ? { prefer: (l: Lookup) => hostingReason(l.asn) } : {}),
       })
         .catch((e) => { lookupErr = e; return null; });
       dohOk = await doh;

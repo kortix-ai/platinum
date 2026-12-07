@@ -32,7 +32,9 @@
 //
 // The escalation ladder for each CAPTCHA it finds (docs/browsers-captcha.md):
 //   (a) the browser's identity alone: many widgets pass without asking anything;
-//   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it;
+//   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it. None for reCAPTCHA
+//       v2 and Turnstile (DEFAULT_WAIT: no pass comes before a solve answers), except a Turnstile widget where the
+//       click is on (b2): wait.turnstile_click, the window its checkbox gets for a free click first;
 //   (b2) where the control plane turned the click on (config.click, captchaClickEnabled, off by default):
 //       Cloudflare's challenge page's own checkbox, clicked as a person clicks it once it shows (an
 //       interactive challenge shows it 10 to 25 s in and then waits for the click forever: Glassdoor on Dev,
@@ -42,7 +44,9 @@
 //       Free, as the wait is; at most CLICKS_PER_PAGE clicks a page and CLICK_HOUR an hour, none while a
 //       person has the browser (HOLD_FILE);
 //   (c) the control plane's solver; IP-bound types only through a proxy of the customer's own
-//       (captcha.ts solverExitFor: a managed exit is never given to the solver);
+//       (captcha.ts solverExitFor: a managed exit is never given to the solver). A Turnstile or reCAPTCHA v2 solve
+//       whose document went away before it answered goes into the same widget on the tab's next document of the
+//       host (CARRY_TYPES), and that widget is not solved a second time meanwhile;
 //   (d) when the site is rejecting this exit (MOVE_AFTER hard challenges, no wait passed them, on
 //       one site within HARD_WINDOW_MS, or a clearance it rejected), once per site: by default
 //       ADVICE, a captcha_repeats failure telling the client to start a new browser on another
@@ -78,6 +82,11 @@
 //     falls through to the one switch; DataDome's device check is given RECOVER_DD_WAIT_MS first;
 //   - a 429 right after a solve on the site: Retry-After (at least RETRY_MIN_MS) on the same exit,
 //     then the page the solve was for, once; and no second solve there for RATE_HOLD_MS.
+// With the exit ladder (config.recover_switches > 1, the org's browserBlockLadder grant) a site that refuses the
+// new exit too gets another, up to recover_switches exits, while the switches' own time stays inside
+// recover_budget_ms (each ask names its rung and what is left of that time, and the page's result is reported
+// before the next ask); a rung that found no exit is followed by the next at once. A PerimeterX block on the
+// first request (its press-and-hold frame, on a 403 or on walmart.com's /blocked) is then a switch too.
 'use strict';
 
 const fs = require('fs');
@@ -235,10 +244,22 @@ function blockFacts() {
     const m = /var dd\s*=\s*\{([^}]{0,4000})\}/.exec(s.textContent || '');
     if (!m) continue;
     const field = (k) => { const x = new RegExp(`['"]${k}['"]\\s*:\\s*['"]([\\w-]{1,16})['"]`).exec(m[1]); return x ? x[1] : null; };
-    out.dd = { rt: field('rt'), t: field('t') };
+    // The host its CAPTCHA and device check are served from (geo.captcha-delivery.com, or a site's own): the slide rung
+    // drags only in a frame on it.
+    const host = /['"]host['"]\s*:\s*['"]([a-z0-9.-]{1,253}(?::\d{1,5})?)['"]/i.exec(m[1]);
+    out.dd = { rt: field('rt'), t: field('t'), host: host ? host[1].toLowerCase() : null };
     break;
   }
   if (document.body) out.text = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  // PerimeterX's block page: its press-and-hold element and its own script or frame together (an element id alone,
+  // a docs heading "PX Captcha", is never a block).
+  out.px = false;
+  try {
+    const pxSrc = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
+      try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
+    });
+    out.px = !!document.querySelector('#px-captcha') && pxSrc;
+  } catch (e) { /* a document without selectors: no PerimeterX page */ }
   return out;
 }
 const BLOCK_FACTS = `(${blockFacts.toString()})()`;
@@ -265,9 +286,11 @@ function retryAfterMs(v, now = Date.now()) {
  *     wrong (eBay's) ('switch').
  *   Cloudflare: cf-mitigated: challenge, on every challenge page Cloudflare serves ('solver').
  *   429: rate limited; Retry-After as ms ('retry').
+ *   PerimeterX, only with `opts.px` (the exit ladder): its block page (facts.px) on a 403, or on /blocked whatever
+ *     the status (walmart.com redirects the refused request there and answers 200) ('switch').
  * Returns { signal, action, t?, retryAfterMs? }.
  */
-function classifyBlock(doc, facts) {
+function classifyBlock(doc, facts, opts) {
   const f = facts || {};
   const h = (doc && doc.headers) || {};
   const status = (doc && doc.status) || f.status || 0;
@@ -283,6 +306,10 @@ function classifyBlock(doc, facts) {
   }
   if (status === 403 && server.includes('akamaighost') && /\b(access denied|something went wrong)\b/i.test(`${f.title || ''} ${f.text || ''}`)) {
     return { signal: 'akamai_edge', action: 'switch' };
+  }
+  if (opts && opts.px && f.px) {
+    let path = ''; try { path = new URL(f.url || '').pathname; } catch (e) { path = ''; }
+    if (status === 403 || /^\/blocked\/?$/.test(path)) return { signal: 'perimeterx_block', action: 'switch' };
   }
   if (String(h['cf-mitigated'] || '').toLowerCase() === 'challenge') return { signal: 'cloudflare_challenge', action: 'solver' };
   if (status === 429) return { signal: 'rate_limited', action: 'retry', retryAfterMs: retryAfterMs(h['retry-after']) };
@@ -478,6 +505,25 @@ async function sameDocument(c, sessionId, cap) {
   const find = (t) => !t ? null : t.frame.id === cap.frameId ? t.frame : (t.childFrames || []).map(find).find(Boolean) || null;
   const f = find(tree.frameTree);
   return !!f && f.loaderId === cap.loaderId;
+}
+
+/** Whether a widget can take its token now (READY). */
+async function takesToken(c, sessionId, cap) {
+  return !READY[cap.type] || await inFrame(c, sessionId, cap.frameId, READY[cap.type]) === true;
+}
+
+/** A CAPTCHA being worked on: the tab, its frame, its type and key. */
+const capKey = (sessionId, cap) => `${sessionId}|${cap.frameId}|${cap.type}|${cap.sitekey || cap.captcha_id || cap.gt || ''}`;
+
+/** A widget as its token is bound to it (CARRY_TYPES): the tab, the type, the sitekey and what the widget names for
+ *  the solve, never its document or frame. Turnstile's action and cdata are read with its widget every time, and its
+ *  token carries them. reCAPTCHA v2's data-action is read only until its anchor frame draws (the same widget is found
+ *  with it and then without it: Google's demo page, Dev 2026-12-07), so its key is the sitekey and data-s. Null for any
+ *  other type. */
+function carryKey(sessionId, cap) {
+  if (!CARRY_TYPES.has(cap.type)) return null;
+  const named = cap.type === 'turnstile' ? [cap.action || '', cap.cdata || ''] : [cap.s || ''];
+  return [sessionId, cap.type, cap.sitekey || '', ...named].join('|');
 }
 
 /** The top document's verdict (VERDICT), or null when it cannot be read (a page going away). */
@@ -703,10 +749,117 @@ const TRACK = `(() => { if (!window.__ptPtr) { const p = window.__ptPtr = { n: 0
   addEventListener('mousemove', (e) => { if (e.isTrusted) { p.x = e.clientX; p.y = e.clientY; p.n++; } }, true); }
   return JSON.stringify(window.__ptPtr); })()`;
 
+// ── the slide rung: DataDome's "slide right" CAPTCHA, dragged in the browser itself ──
+//
+// DataDome answers a visitor it doubts with a 403 page whose inline `var dd={...}` names the host its CAPTCHA is served
+// from (`host`, geo.captcha-delivery.com or a site's own) and the visitor's standing (`t`: fe, a challenge to pass; bv,
+// banned). The page's frame on that host runs the device check first (/interstitial/) and, when that does not clear, the
+// CAPTCHA (/captcha/). Its common kind is a slider with no picture ("Slide right to secure your access"): the handle
+// dragged onto the target at the right of its track, DataDome sets its clearance and loads the page again. The clearance
+// (the datadome cookie) is bound to the address it was earned from, so a solver elsewhere cannot earn it for the
+// browser, and a managed exit is never handed to anyone: the browser drags it itself, through its own exit, and nothing
+// of it leaves the guest. Dev, 2026-12-07: Yelp on a managed US exit (t=fe), one drag, the results page loaded again
+// (49 businesses), and stock Chrome 158 on the same exits got the same device check and the same CAPTCHA.
+//
+// What it drags, and only that: a frame of the page on DataDome's own CAPTCHA host (captcha-delivery.com, over https)
+// that the page's `dd` names, on DataDome's /captcha/ path, whose document shows the slider's handle and target and no
+// picture (a puzzle's canvas is drawn: left alone, as is t=bv, which has no slider). A host the page names alone is
+// never enough: a page that fakes DataDome's markup gets no input. The press, the drag and the release go to that
+// frame's own session, at points in it, after the pointer came to the handle along a human path on the page and a hit
+// test found the frame there twice; the frame's URL (host and path) is read again before the press and before the
+// release. One slide per page, SLIDE_HOUR an hour and SLIDE_SITE_HOUR a site (the browser's), a press counted whatever
+// follows it, none while a person has the browser (HOLD_FILE), none in a tab in the back. The one other host: a page
+// the guest serves itself on its loopback (tests), whose frame is on loopback too, over http.
+/** DataDome's CAPTCHA, not its device check (/interstitial/). */
+const SLIDE_PATH = /^\/captcha\/?$/;
+/** DataDome's frames before the CAPTCHA: its device check, which turns into the CAPTCHA when it does not clear. */
+const DD_FRAME_PATH = /^\/(captcha|interstitial)\/?$/;
+/** DataDome's own CAPTCHA host (geo.captcha-delivery.com and its siblings). */
+const DD_HOST = /(^|\.)captcha-delivery\.com$/;
+/** How long a CAPTCHA frame is given to show its slider before the rung leaves the page (to recovery's switch). */
+const SLIDE_SHOW_MS = 20_000;
+/** From the slider showing to the press, at least: a person reads the page first. */
+const SLIDE_READ_MS = 1200;
+/** After the release, how long DataDome is given to load the page again. */
+const SLIDE_SETTLE_MS = 12_000;
+/** Slides an hour: the browser's, and one site's of those. */
+const SLIDE_HOUR = 6, SLIDE_SITE_HOUR = 3;
+/** Looks a page gets at a slider it could not drag yet (the tab in the back, no box yet) before it is left. */
+const SLIDE_TRIES = 3;
+const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
+
+/** The frame URL the slide rung may drag in, for a page at `pageUrl` whose dd names `ddHost`: { t } (DataDome's
+ *  standing in it), or null. Its host (with any port) must be the one the page names AND DataDome's own, over https, on
+ *  the CAPTCHA's path (`path`: DataDome's frame paths, to follow it through the device check); or, for a page the
+ *  guest serves itself on its loopback, a loopback frame over http. */
+function slideFrameOf(url, ddHost, pageUrl, path = SLIDE_PATH) {
+  if (!ddHost) return null;
+  let u; try { u = new URL(url); } catch { return null; }
+  if (u.host.toLowerCase() !== ddHost || !path.test(u.pathname)) return null;
+  let page = null; try { page = new URL(pageUrl); } catch { /* none */ }
+  const dataDome = u.protocol === 'https:' && DD_HOST.test(u.hostname.toLowerCase());
+  const loopback = u.protocol === 'http:' && LOOPBACK.test(u.host) && !!page && LOOPBACK.test(page.host);
+  if (!dataDome && !loopback) return null;
+  return { t: u.searchParams.get('t') };
+}
+
+/** The slider in a DataDome CAPTCHA frame's DOM snapshot (DOM.getDocument depth -1): the backend node ids of its
+ *  handle (.slider) and target (.sliderTarget), and whether a picture puzzle is drawn (a canvas with a height), or
+ *  null when there is no handle and target. */
+function sliderOf(root) {
+  let handle = null, target = null, puzzle = false;
+  const cls = (n) => { const a = n.attributes || []; for (let i = 0; i + 1 < a.length; i += 2) if (a[i] === 'class') return ` ${a[i + 1]} `; return ''; };
+  const attr = (n, k) => { const a = n.attributes || []; for (let i = 0; i + 1 < a.length; i += 2) if (a[i] === k) return a[i + 1]; return null; };
+  const walk = (n, depth) => {
+    if (!n || depth > 60) return;
+    if (n.nodeType === 1) {
+      const c = cls(n);
+      if (!handle && / slider /.test(c)) handle = n.backendNodeId;
+      if (!target && / sliderTarget /.test(c)) target = n.backendNodeId;
+      if (n.nodeName === 'CANVAS' && Number(attr(n, 'height') || 0) > 0 && !/^(0|)$/.test(String(attr(n, 'height')))) puzzle = true;
+    }
+    for (const k of n.children || []) walk(k, depth + 1);
+    if (n.contentDocument) walk(n.contentDocument, depth + 1);
+    for (const k of n.shadowRoots || []) walk(k, depth + 1);
+  };
+  walk(root, 0);
+  return handle && target ? { handle, target, puzzle } : null;
+}
+
+/** A person's drag of a slider handle from a to b (CSS px, page or frame alike): eased in and out over 0.65 to 1.1 s,
+ *  a little overshoot near the end that settles back, a slight rise and tremor in y, whole pixels. { x, y, dt }[]. */
+function dragPath(a, b, rnd = Math.random) {
+  const ms = 650 + rnd() * 450, n = Math.max(24, Math.round(ms / 16));
+  const out = [];
+  let px = Math.round(a.x), py = Math.round(a.y);
+  for (let i = 1; i <= n; i++) {
+    const s = i / n, t = s < 0.5 ? 4 * s * s * s : 1 - (-2 * s + 2) ** 3 / 2;
+    const over = s > 0.82 && i < n ? Math.sin(((s - 0.82) / 0.18) * Math.PI) * (2 + rnd() * 3) : 0;
+    const x = Math.round(a.x + (b.x - a.x) * t + over + (i < n ? (rnd() - 0.5) * 1.2 : 0));
+    const y = Math.round(a.y + (b.y - a.y) * t - Math.sin(s * Math.PI) * 1.5 + (i < n ? (rnd() - 0.5) * 1.4 : 0));
+    const dt = (ms / n) * (0.7 + rnd() * 0.6);
+    if (x === px && y === py) { if (out.length) out[out.length - 1].dt += dt; continue; }
+    out.push({ x, y, dt });
+    px = x; py = y;
+  }
+  const last = out[out.length - 1];
+  if (!last || last.x !== Math.round(b.x) || last.y !== Math.round(b.y)) out.push({ x: Math.round(b.x), y: Math.round(b.y), dt: 40 + rnd() * 60 });
+  return out;
+}
+
 // reCAPTCHA v2 has no wait: it never passes by itself (its checkbox needs a click, the invisible one the site's
-// execute). Turnstile and the challenge page wait for a pass without a checkbox, and stop waiting once one shows:
-// a widget that shows its checkbox waits for the click and passes by itself no more (WAIT_STEP_MS, checkboxShown).
-const DEFAULT_WAIT = { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 0, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 };
+// execute). Turnstile has none either: where it passes by itself, it does so later than a solve answers. On Dev
+// through the managed US exit (2026-12-07, no agent, 13 passes on 3 sites), every pass came 6.5 to 12.6 s after its
+// sitekey was in the page; the solver answers a Turnstile in about 1.5 s. A 6 s wait (timed from the detection, a
+// moment after the sitekey shows) caught 4 of 20 passes on one of those sites, each about 6 s in, and cost every
+// other widget there 6 s before its solve. A widget is now solved as soon as it is found, the speed bought with the
+// solves those few free passes saved. The challenge page waits for a pass without a checkbox, and stops waiting once
+// one shows: a page that shows its checkbox waits for the click and passes by itself no more (WAIT_STEP_MS,
+// checkboxShown).
+// `turnstile_click`: where the click is on (b2), a Turnstile widget is still waited on this long at least: the window
+// in which its checkbox, once shown, is clicked first (a free pass, clickWidget) before the solver.
+const WIDGET_CLICK_WAIT_MS = 6000;
+const DEFAULT_WAIT = { turnstile: 0, turnstile_click: WIDGET_CLICK_WAIT_MS, cloudflare_challenge: 10000, recaptcha_v2: 0, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 };
 /** How often the wait looks again: a pass, or a checkbox that ends it. */
 const WAIT_STEP_MS = 500;
 /** The frames a CAPTCHA provider draws its widget or its challenge in. One that commits is the signal to look at its
@@ -715,7 +868,7 @@ const CAPTCHA_FRAME = /^https:\/\/((www\.)?(google\.com|recaptcha\.net)\/recaptc
 /** How soon after that signal the host document is looked at. */
 const FRAME_SIGNAL_MS = 50;
 /** Click-first for a Turnstile widget (where the click is on): its checkbox is clicked no sooner than this after the
- *  detection (a person sees it first), and only when it shows within the widget's own wait (wait.turnstile): a managed
+ *  detection (a person sees it first), and only when it shows within the click window (wait.turnstile_click): a managed
  *  widget whose checkbox comes later (peet.ws's, 8 to 13 s in through a residential exit on Dev, 2026-12-06) goes to
  *  the solver at the wait's end, as it did, rather than wait for it. */
 const WIDGET_CLICK_AFTER_MS = 700;
@@ -740,6 +893,32 @@ const HARD_WINDOW_MS = 10 * 60_000;
 /** Types a solve can do nothing for without the site's own action (reCAPTCHA v3 has no widget:
  *  its token is asked for by the site's script with an action only the site knows). */
 const AUTO_SKIP = new Set(['recaptcha_v3']);
+/** Types whose token holds on any document of its host that shows the same widget: it is bound to the sitekey and the
+ *  host (and the action, cdata and data-s the widget names), not to the document, and lives minutes (reCAPTCHA v2 2,
+ *  Turnstile 5); one the page never received was never used. A solve of one that answers after its document went away
+ *  (the site loaded the page again, redirected back to the same form) is carried to that widget on the tab's next
+ *  document of the host, instead of paying for a second solve there. Clearances (a cookie and a reload) and GeeTest
+ *  (its challenge or lot is the page load's own) are not carried. */
+const CARRY_TYPES = new Set(['turnstile', 'recaptcha_v2']);
+/** How long such a solve waits, from its answer, for the same widget on the tab's next document of the host; then the
+ *  token is dropped (page_navigated). */
+const CARRY_MS = 8000;
+/** A reCAPTCHA v2 widget takes its token in the response field its script draws with it: a token put in before that
+ *  field exists goes nowhere (a solve answered 260 ms after the detection on Google's demo page, Dev 2026-12-07, and a
+ *  carried one the moment the next page's markup showed the widget). While the page loads reCAPTCHA's script and its
+ *  field is not drawn yet, such a token is kept (CARRY_MS) until the field is there, looked for every READY_STEP_MS for
+ *  READY_WAIT_MS at a time; a widget no script will draw takes it at once (its callback, as before). Turnstile's field is
+ *  made when missing (injectTurnstile). */
+const READY = { recaptcha_v2: `!!document.querySelector('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')
+  || !document.querySelector('script[src*="/recaptcha/api.js"], script[src*="/recaptcha/enterprise.js"]')` };
+const READY_WAIT_MS = 2000;
+const READY_STEP_MS = 200;
+/** How long the agent waits for one answer about a solve. The control plane answers a new solve within the solver's
+ *  createTask (at most 15 s, captchaSolver.ts), its hold (25 s, captcha.ts HOLD_MS) and one ask that started inside the
+ *  hold (at most 15 s): 55 s; a later look within the hold and the ask. At 40 s the agent gave up on a solve the control
+ *  plane still followed, and the solver's answer was paid for and never used (2 of 46 reCAPTCHA v2 runs on Dev,
+ *  2026-12-07, solves of 19 to 52 s). */
+const SOLVE_CALL_MS = 60_000;
 /** After a clearance is set and the page loaded again, how long before a challenge still there counts as rejected. */
 const SETTLE_MS = 8000;
 const REPEAT_HOLD_MS = 10 * 60_000;
@@ -770,6 +949,8 @@ const RECOVER_DD_WAIT_MS = 15_000;
 /** How long after a switch's answer was cut the agent asks again: the push (at most ~3 s with its waits)
  *  and the control plane's record of the switch are in by then. */
 const RECOVER_ASK_AGAIN_MS = 4_000;
+/** The exit ladder's switching time for one site, by default (the config's recover_budget_ms is the control plane's). */
+const RECOVER_BUDGET_MS = 8_000;
 /** A 429 right after a solve: the wait before the page again, at least (Retry-After is honoured above
  *  it, up to RETRY_MAX_MS). Reddit's 429 says Retry-After: 0; its page loaded again on the same exit 2 of 2
  *  after 3 s and 3 of 3 after 30 s, with the one solve (Dev, 2026-12-06). */
@@ -780,6 +961,151 @@ const RETRY_AFTER_SOLVE_MS = 60_000;
 /** No second solve on a site that rate-limited the exit right after one: the solve passed, the rate did not. */
 const RATE_HOLD_MS = 10 * 60_000;
 
+// ── the platform rung: the browser's platform switched for a site that refuses the one it has ──
+//
+// A site can refuse a browser for the platform it presents, whatever its exit (Dev, 2026-12-07):
+//   - DataDome's device check bans a Windows or macOS browser outright: 18 of 19 Windows and 2 of 2 macOS on Yelp were
+//     banned after the check (t=bv, no CAPTCHA), whatever the GPU and fonts said; Linux got the slider (12 of 15);
+//   - a Cloudflare rule some sites run refuses a Linux desktop's user agent ("Page blocked ... your browser looks like an
+//     automated program", 403): Edina Realty refused Linux 2 of 2 and served the Windows identity 2 of 2.
+// Where the org has it (browserPlatformAuto: the config's `platform_auto`), the agent switches the browser's platform
+// for that site once, and loads the page again: Linux after DataDome's device-check ban of another platform, Windows
+// after that Cloudflare block of Linux. The switch is the identity only (the user agent and its client hints,
+// navigator.platform, the WebGL GPU, the speech voices), which the control plane drew for this browser at its create
+// (`alt`); the CDP proxy puts it on every session for its next document, without restarting Chromium, so a client keeps
+// its connection (cdp-proxy.cjs PERSONA_FILE). The window, screen and fonts Chromium started with stay. The page after
+// the switch is reported (passed or not), and the control plane remembers per org and host the platform that passed:
+// the next browser takes it at its first page of that host (`hosts`). At most PLATFORM_SWITCHES a browser, one per host.
+const PLATFORM_SWITCHES = 2;
+/** How long, from a page's start, a switched page is given to show it passed (DataDome's device check runs first). */
+const PLATFORM_SETTLE_MS = 10_000;
+/** The identity fields a platform switch replaces (fingerprint.ts); the rest of the fingerprint stays. */
+const IDENTITY_FIELDS = ['platform', 'userAgent', 'uaMetadata', 'navigatorPlatform', 'webgl', 'voices'];
+/** That Cloudflare rule's block page text (403). */
+const CF_UA_BLOCK = /your browser looks like an automated program/i;
+const LAUNCH_FP_FILE = '/var/lib/pt-browser-launch/fp';
+const PERSONA_FILE = '/var/lib/pt-browser-launch/persona';
+/** The rung's own state across an agent restart (root's, 0600): the switches made and the hosts they were for. */
+const PLATFORM_STATE_FILE = '/var/lib/pt-browser-launch/platform-state.json';
+/** DataDome's device check: its frame's path on its CAPTCHA host. */
+const DD_CHECK_PATH = /^\/interstitial\/?$/;
+const GUEST_ENV_FILE = '/etc/pt-env';
+const APP_LOG_FILE = '/var/log/pt-app.log';
+/** How long the CDP proxy is given to put a switched identity on its sessions. */
+const PERSONA_WAIT_MS = 6000;
+
+/**
+ * Whether a page refuses the platform the browser presents, and the platform to switch to: { signal, want } or null.
+ * `facts`: blockFacts; `frames`: the page's frames ({ url }); `sawCheck`: DataDome's device check ran in this document
+ * (an /interstitial/ frame); `platform`: the browser's now. DataDome's ban of a non-Linux browser counts only after its
+ * device check: a ban at the first request is the exit's (recovery's).
+ */
+function platformSignal({ facts, frames, sawCheck, platform }) {
+  if (!facts) return null;
+  if (platform !== 'linux' && sawCheck && facts.status >= 400 && facts.dd && facts.dd.host
+    && (frames || []).some((f) => { const x = slideFrameOf(f.url, facts.dd.host, facts.url); return !!x && x.t === 'bv'; })) {
+    return { signal: 'datadome_device_ban', want: 'linux' };
+  }
+  if (platform === 'linux' && facts.status === 403 && CF_UA_BLOCK.test(`${facts.title || ''} ${facts.text || ''}`)) {
+    return { signal: 'cloudflare_ua_block', want: 'windows' };
+  }
+  return null;
+}
+
+/** Whether a page still refuses the browser the way the platform rung acts on: DataDome's ban (its CAPTCHA frame with
+ *  t=bv on the host its block names) or that Cloudflare rule's block. Pure. */
+function refusedAgain(facts, frames) {
+  if (!facts) return false;
+  const ddBan = !!(facts.dd && facts.dd.host) && (frames || []).some((f) => { const x = slideFrameOf(f.url, facts.dd.host, facts.url); return !!x && x.t === 'bv'; });
+  return ddBan || (facts.status === 403 && CF_UA_BLOCK.test(`${facts.title || ''} ${facts.text || ''}`));
+}
+
+/** A fingerprint with another platform's identity fields (the rest of it as it is). Pure. */
+function withIdentity(fp, identity) {
+  const out = { ...fp };
+  for (const k of IDENTITY_FIELDS) { if (identity[k] !== undefined) out[k] = identity[k]; else delete out[k]; }
+  return out;
+}
+/** The identity fields of a fingerprint. Pure. */
+function identityOf(fp) {
+  const out = {};
+  for (const k of IDENTITY_FIELDS) if (fp && fp[k] !== undefined) out[k] = fp[k];
+  return out;
+}
+
+/** The browser's fingerprint now: the launch file's, else the create's env. */
+function currentFp(fpFile = LAUNCH_FP_FILE, envFile = GUEST_ENV_FILE) {
+  let b = '';
+  try { b = fs.readFileSync(fpFile, 'utf8').trim(); } catch { /* none written */ }
+  if (!b) { try { const l = fs.readFileSync(envFile, 'utf8').split('\n').filter((x) => x.startsWith('PT_BROWSER_FP=')).pop(); b = l ? l.slice(14) : ''; } catch { /* none */ } }
+  if (!b) return null;
+  try { return JSON.parse(Buffer.from(b, 'base64').toString('utf8')); } catch { return null; }
+}
+
+/** The CDP proxy's process (node <run dir>/cdp-proxy.js), or 0. */
+function proxyPid() {
+  for (const d of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(d)) continue;
+    let c = ''; try { c = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8'); } catch { continue; }
+    const a = c.split('\0');
+    if (/(^|\/)node$/.test(a[0]) && /\/cdp-proxy\.js$/.test(a[1] || '')) return Number(d);
+  }
+  return 0;
+}
+
+/** The guest's switch: the fingerprint with the new identity in the launch file (root's, 0644, as a launch writes it), a
+ *  nonce beside it, SIGUSR2 to the CDP proxy, then its `persona <nonce>: ` line in the log. True once it is on. */
+async function applyPlatformInGuest(fp, nonce, files = { fp: LAUNCH_FP_FILE, persona: PERSONA_FILE, log: APP_LOG_FILE }, pidOf = proxyPid, waitMs = PERSONA_WAIT_MS) {
+  const pid = pidOf();
+  if (!pid) return false;
+  const put = (file, text) => { fs.writeFileSync(`${file}.new`, text, { mode: 0o644 }); fs.renameSync(`${file}.new`, file); };
+  let before = null; try { before = fs.readFileSync(files.fp); } catch { /* none written: the env's */ }
+  let start = 0; try { start = fs.statSync(files.log).size; } catch { /* none */ }
+  let on = false;
+  try {
+    put(files.fp, Buffer.from(JSON.stringify(fp)).toString('base64') + '\n');
+    put(files.persona, `${nonce}\n`);
+    process.kill(pid, 'SIGUSR2');
+    for (const end = Date.now() + waitMs; Date.now() < end;) {
+      await sleep(100);
+      let tail = '';
+      try { const fd = fs.openSync(files.log, 'r'); const size = fs.fstatSync(fd).size; const n = Math.min(65536, Math.max(0, size - start)); const buf = Buffer.alloc(n); fs.readSync(fd, buf, 0, n, size - n); fs.closeSync(fd); tail = buf.toString('utf8'); } catch { /* none */ }
+      if (tail.includes(`persona ${nonce}: `)) { on = true; break; }
+      if (tail.includes(`persona ${nonce} failed`)) break;
+    }
+    return on;
+  } finally {
+    // The nonce goes either way (the proxy, not root, cannot remove it): a later SIGUSR2 is a refit again. A switch
+    // that did not go on leaves the fingerprint as it was, so nothing puts it on later behind the agent's back.
+    try { fs.unlinkSync(files.persona); } catch { /* none */ }
+    if (!on) {
+      try { if (before) put(files.fp, before); else fs.unlinkSync(files.fp); } catch { /* as it is */ }
+    }
+  }
+}
+
+/** The rung's state an earlier agent of this browser kept (PLATFORM_STATE_FILE): { switches, hosts: { host: platform },
+ *  alt: { platform: identity } (the identity it switched from too) }. */
+function readPlatformState(file) {
+  const none = { switches: 0, hosts: {}, alt: {} };
+  if (!file) return none;
+  try {
+    const o = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const obj = (x) => (x && typeof x === 'object' && !Array.isArray(x) ? x : {});
+    return { switches: Number.isInteger(o.switches) ? o.switches : 0, hosts: obj(o.hosts), alt: obj(o.alt) };
+  } catch { return none; }
+}
+
+/** Whether a frame URL is DataDome's device check (its /interstitial/ frame) on its CAPTCHA host: https on
+ *  captcha-delivery.com, or loopback under a loopback page (tests). Pure. */
+function ddCheckFrame(url, pageUrl) {
+  let u; try { u = new URL(url); } catch { return false; }
+  if (!DD_CHECK_PATH.test(u.pathname)) return false;
+  if (u.protocol === 'https:' && DD_HOST.test(u.hostname.toLowerCase())) return true;
+  let page = null; try { page = new URL(pageUrl); } catch { /* none */ }
+  return u.protocol === 'http:' && LOOPBACK.test(u.host) && !!page && LOOPBACK.test(page.host);
+}
+
 /**
  * The agent: one CDP connection to the browser, every page watched. `solve(cap)` answers
  * { solution } or { error, code }; `report(event)` takes the events (both the control plane's in
@@ -787,8 +1113,9 @@ const RATE_HOLD_MS = 10 * 60_000;
  */
 class Agent {
   constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
-    recover = false, reportRecover, reportRecoverResult,
-    click = false, display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
+    recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS,
+    click = false, slide = false, platformAuto = null, applyPlatform = null, reportPlatform = null, readFp = null, platformStateFile = null,
+    display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
     // First-page block recovery (never beside mode "auto"'s own egress ladder): reportRecover(body) →
     // the control plane's answer (an exit switched, or why not); reportRecoverResult(body) after the
@@ -797,7 +1124,10 @@ class Agent {
     this.reportRecover = reportRecover || null;
     this.reportRecoverResult = reportRecoverResult || (() => Promise.resolve());
     this.firstSite = null; // the site of the browser's first web page: the only one a whole-browser switch is for
-    this.switched = new Set(); // sites an exit switch was asked for (once per site)
+    // The exit ladder: at most recoverSwitches exits a site, while the switches' own time stays inside recoverBudgetMs.
+    this.recoverSwitches = Math.max(1, Math.min(10, Number(recoverSwitches) || 1));
+    this.recoverBudgetMs = Math.max(0, Number(recoverBudgetMs) || 0);
+    this.switched = new Map(); // site → { n: exits asked for, spent: ms the switches took }
     this.retried = new Set(); // sites loaded again after a 429 (once per site)
     this.recovering = new Map(); // host → signal: switched for it, its next page's outcome is reported
     this.solvedAt = new Map(); // site → { at, url }: the last solve put into a page of the site
@@ -807,6 +1137,31 @@ class Agent {
     // checkbox's frame URL (tests serve their own); `holdFile`: a handoff's hold.
     Object.assign(this, { click: !!click, display, holdFile, challengeFrame, wmConfig, rnd });
     this.clicks = []; // { t, site }: the clicks of the last hour
+    // `slide`: the slide rung on DataDome's "slide right" CAPTCHA (the control plane's captcha.slide).
+    this.slide = !!slide;
+    this.slides = []; // { t, site }: the slides of the last hour
+    this.slid = new Set(); // sites the slide rung is done with (slid, or left): recovery may switch for them
+    this.slideHeld = new Map(); // site → until: DataDome rejected a slide there, none again before then
+    // `platformAuto`: the platform rung (the control plane's browserPlatformAuto): { platform, alt: { linux?, windows? }
+    // identities, hosts: { host: platform } remembered for the org }. `applyPlatform(fp, nonce)` puts a fingerprint on
+    // (the guest's: applyPlatformInGuest); `reportPlatform(body)` tells the control plane the page after a switch.
+    // An agent started again after a switch (its supervisor) takes the platform from the fingerprint as it is now, and
+    // the switches, their hosts and the identity switched from from `platformStateFile` (the guest's
+    // PLATFORM_STATE_FILE), which each switch writes: so it can still switch back, and its bounds hold.
+    const pa = platformAuto && typeof platformAuto === 'object' && typeof platformAuto.platform === 'string' ? platformAuto : null;
+    this.platformAuto = !!pa;
+    this.readFp = readFp || currentFp;
+    this.platformStateFile = platformStateFile;
+    const kept = pa ? readPlatformState(platformStateFile) : { switches: 0, hosts: {}, alt: {} };
+    this.platformAlt = { ...(pa && pa.alt && typeof pa.alt === 'object' ? pa.alt : {}), ...kept.alt };
+    this.platformHosts = new Map(pa && pa.hosts && typeof pa.hosts === 'object' ? Object.entries(pa.hosts).filter(([, v]) => typeof v === 'string') : []);
+    let now = null; try { now = pa ? this.readFp() : null; } catch { /* none */ }
+    this.platform = pa ? (now && typeof now.platform === 'string' ? now.platform : pa.platform) : null;
+    // host → { from, to, nav, signal, pending }: a switch made for it (one an earlier agent made: no report owed).
+    this.platformSwitched = new Map(Object.entries(kept.hosts).filter(([, v]) => typeof v === 'string').map(([h, to]) => [h, { from: null, to, nav: -1, signal: 'kept', pending: false }]));
+    this.platformSwitches = Math.max(0, Math.min(PLATFORM_SWITCHES, kept.switches));
+    this.applyPlatform = applyPlatform || applyPlatformInGuest;
+    this.reportPlatform = reportPlatform || (() => Promise.resolve());
     this.pointer = new Map(); // page session → where its CDP pointer is
     // `solving`: CAPTCHAs are worked on by this agent (captcha auto, or a manual pass).
     // `egress`: mode "auto"'s egress now ('direct' | 'residential'), null when the browser's egress is
@@ -831,8 +1186,13 @@ class Agent {
     this.asked = new Map(); // host|egress → reports: at most REPORTS_PER_HOST per host on each egress
     this.changed = new Map(); // host → signal: the egress changed for it, its next clean page is reported
     this.wait = { ...DEFAULT_WAIT, ...(wait || {}) };
-    this.targets = new Map(); // sessionId → { targetId, type, url, navAt, nav, done, timer }
+    this.targets = new Map(); // sessionId → { targetId, type, url, navAt, nav, done, timer, leaving }
     this.busy = new Set(); // keys of CAPTCHAs being worked on
+    // CARRY_TYPES, by tab and widget (carryKey): the solves asked and not answered yet (the same widget on the tab's
+    // next document waits for that answer, no second solve), and the answers whose document went away, each kept
+    // CARRY_MS for the same widget on the tab's next document of its host.
+    this.inflight = new Map(); // carryKey → solves asked
+    this.carried = new Map(); // carryKey → { solution, id, host, view, t0, timer }
     this.hard = new Map(); // site → [times a hard challenge reached the solver rung]
     this.moved = new Set(); // sites the exit moved for (rung d, once per site)
     this.held = new Map(); // site → until: left alone
@@ -846,7 +1206,7 @@ class Agent {
     return this;
   }
 
-  stop() { this.stopped = true; for (const t of this.targets.values()) clearTimeout(t.timer); this.c?.close(); }
+  stop() { this.stopped = true; for (const t of this.targets.values()) clearTimeout(t.timer); for (const e of this.carried.values()) clearTimeout(e.timer); this.c?.close(); }
 
   onEvent(m) {
     const p = m.params || {};
@@ -858,14 +1218,29 @@ class Agent {
       // `parent`: the session whose auto-attach brought it (an out-of-process frame's page).
       const s = { targetId: t.targetId, type: t.type, url: t.url, parent: m.sessionId || null, navAt: Date.now(), nav: 0, done: new Set(), timer: 0, judged: -1,
         recovered: -1, loaderId: null, doc: null };
+      // A frame's page document when it attached: a frame of an earlier document (its events may still come in after
+      // the page went on) never speaks for the page's document now.
+      const pg0 = s.parent ? this.targets.get(s.parent) : null;
+      s.pageNav = pg0 ? pg0.nav : -1;
       this.targets.set(p.sessionId, s);
+      // A frame attached on DataDome's device check (it may have gone on to its CAPTCHA before its own navigations
+      // reach this session): read from its URL at the attach.
+      if (t.type === 'iframe') this.ddCheckSeen({ ...s, frameUrl: t.url || '' });
       const q = (method, params) => this.c.send(method, params, p.sessionId).catch(() => null);
       // Page events on this session only (a client's sessions do not see them), and this target's
       // own out-of-process frames. Nothing held, nothing run in the page. With recovery, the page's
       // responses too (Network on this session only, no body kept: buffers of 0).
       Promise.all([q('Page.enable'), q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
         this.recover && t.type === 'page' ? q('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }) : null])
-        .then(() => this.schedule(p.sessionId, 500));
+        .then(async () => {
+          // The slide rung reads a frame's URL from its own navigations; one that committed before Page.enable took
+          // effect is read once here (a navigation seen meanwhile is newer and wins).
+          if ((this.slide || this.platformAuto) && t.type === 'iframe') {
+            const r = await this.c.send('Target.getTargetInfo', { targetId: t.targetId }).catch(() => null);
+            if (s.frameUrl === undefined && r && r.targetInfo) { s.frameUrl = r.targetInfo.url || ''; this.ddCheckSeen(s); }
+          }
+          this.schedule(p.sessionId, 500);
+        });
       return;
     }
     if (m.method === 'Target.detachedFromTarget') { const s = this.targets.get(p.sessionId); if (s) clearTimeout(s.timer); this.targets.delete(p.sessionId); return; }
@@ -876,8 +1251,17 @@ class Agent {
       if (p.type === 'Document' && p.frameId === s.targetId && p.response) s.doc = { loaderId: p.loaderId, status: p.response.status, headers: blockHeaders(p.response.headers) };
       return;
     }
-    if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) { s.url = p.frame.url; s.loaderId = p.frame.loaderId || null; s.navAt = Date.now(); s.nav++; s.done = new Set(); this.schedule(m.sessionId, 300); }
-    else if (m.method === 'Page.loadEventFired' || m.method === 'Page.frameStoppedLoading') this.schedule(m.sessionId, 200);
+    // `leaving`: a navigation of the target's own document has started and not committed: its document is going away
+    // (a token put into it now is lost with it).
+    if (m.method === 'Page.frameStartedLoading' && p.frameId === s.targetId) s.leaving = true;
+    if (m.method === 'Page.frameStoppedLoading' && p.frameId === s.targetId) s.leaving = false;
+    if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) { s.url = p.frame.url; s.loaderId = p.frame.loaderId || null; s.navAt = Date.now(); s.nav++; s.done = new Set(); s.leaving = false; this.schedule(m.sessionId, 300); }
+    // An out-of-process frame's own document now (the slide rung reads it from here: no call per look).
+    if (m.method === 'Page.frameNavigated' && p.frame && s.type === 'iframe' && p.frame.id === s.targetId) {
+      s.frameUrl = p.frame.url || '';
+      this.ddCheckSeen(s);
+    }
+    if (m.method === 'Page.loadEventFired' || m.method === 'Page.frameStoppedLoading') this.schedule(m.sessionId, 200);
     // A CAPTCHA's frame committed: its host document now. An out-of-process frame's own root is hosted by the session
     // that attached it; any other frame by this session's document.
     if (m.method === 'Page.frameNavigated' && p.frame && CAPTCHA_FRAME.test(p.frame.url || '')) {
@@ -899,7 +1283,8 @@ class Agent {
     try { await this.pass(sessionId); } catch (e) { this.log('captcha scan:', e.message); }
     if (!this.targets.has(sessionId)) return;
     // Nothing more to look at on this document: an agent that does not solve stops once it judged.
-    if (!this.solving && (s.type !== 'page' || ((!this.egress || s.judged === s.nav) && (!this.recover || s.recovered === s.nav)))) return;
+    if (!this.solving && (s.type !== 'page' || ((!this.egress || s.judged === s.nav) && (!this.recover || s.recovered === s.nav)
+      && (!this.platformAuto || s.platDone === s.nav)))) return;
     const fast = Date.now() - s.navAt < SCAN_FAST_FOR_MS;
     this.schedule(sessionId, fast ? SCAN_EVERY_MS : SCAN_SLOW_EVERY_MS);
   }
@@ -907,6 +1292,10 @@ class Agent {
   /** One look at a target: its top document's verdict (mode "auto") or its block class (recovery),
    *  then each open CAPTCHA found is worked on (once at a time). */
   async pass(sessionId, opts = {}) {
+    // DataDome's "slide right" CAPTCHA, dragged here (the slide rung): before recovery, which would switch the exit.
+    // A site that refuses the browser's platform (the platform rung): before anything that would act on its block.
+    if (!opts.manual && this.platformAuto && await this.platformRung(sessionId)) return [];
+    if (!opts.manual && this.slide && this.solving && await this.slideRung(sessionId)) return [];
     if (!opts.manual && this.recover && await this.recoverPage(sessionId)) return [];
     if (!opts.manual && this.egress && await this.judge(sessionId)) return [];
     if (!opts.manual && !this.solving) return [];
@@ -916,15 +1305,30 @@ class Agent {
     for (const cap of caps) {
       if (cap.solved) continue;
       if (this.onlyType && cap.type !== this.onlyType) continue;
-      const key = `${sessionId}|${cap.frameId}|${cap.type}|${cap.sitekey || cap.captcha_id || cap.gt || ''}`;
+      const key = capKey(sessionId, cap);
       if (this.busy.has(key)) continue;
-      if (!opts.manual && (AUTO_SKIP.has(cap.type) || (t && t.done.has(key)))) continue;
+      if (!opts.manual && AUTO_SKIP.has(cap.type)) continue;
+      // A solve kept for this widget (its document went away, or it could not take the token yet): put in here, no
+      // second solve. A widget done on this document still gets one kept for it.
+      const ck = carryKey(sessionId, cap);
+      const carried = opts.manual ? null : this.takeCarry(ck, cap);
+      if (!carried && !opts.manual && t && t.done.has(key)) continue;
       if (opts.manual && cap.type === 'recaptcha_v3' && !opts.action && this.onlyType !== 'recaptcha_v3') continue;
+      // The same widget, asked for in this tab and not answered yet (its document went away meanwhile): that solve
+      // lands here when it answers (carry), so none is asked twice.
+      if (!carried && !opts.manual && this.inflight.has(ck)) continue;
       this.busy.add(key);
-      try { results.push(await this.work(sessionId, cap, key, opts)); }
+      try { results.push(carried ? await this.land(sessionId, cap, key, carried) : await this.work(sessionId, cap, key, opts)); }
       finally { this.busy.delete(key); }
     }
     return results;
+  }
+
+  /** The wait rung's length for a type: the config's (DEFAULT_WAIT), and for a Turnstile widget where the click is on,
+   *  at least the click-first window (wait.turnstile_click): its checkbox gets the free click before a billed solve. */
+  waitFor(type) {
+    const w = this.wait[type] ?? 0;
+    return this.click && type === 'turnstile' ? Math.max(w, this.wait.turnstile_click ?? 0) : w;
   }
 
   /** Marks a CAPTCHA worked on in the document it was found in (not in the one a reload made). */
@@ -1017,10 +1421,11 @@ class Agent {
     if (!this.firstSite) this.firstSite = site;
     // The response the agent saw for this very document (a later navigation's may have come in).
     const doc = t.doc && t.doc.loaderId === t.loaderId ? t.doc : null;
-    let c = classifyBlock(doc, facts);
+    const px = { px: this.recoverSwitches > 1 };
+    let c = classifyBlock(doc, facts, px);
     if (c && c.signal.startsWith('datadome_')) {
       const fr = await dataDomeFrame(this.c, t.targetId);
-      if (fr) c = classifyBlock(doc, { ...facts, dd: { ...(facts.dd || {}), frame: fr.frame, t: fr.t || (facts.dd && facts.dd.t) || null } });
+      if (fr) c = classifyBlock(doc, { ...facts, dd: { ...(facts.dd || {}), frame: fr.frame, t: fr.t || (facts.dd && facts.dd.t) || null } }, px);
     }
     const was = this.recovering.get(host);
     if (!c) {
@@ -1032,11 +1437,18 @@ class Agent {
     }
     // DataDome's device check: it may clear by itself (the page then navigates).
     if (c.action === 'wait' && Date.now() - t.navAt < RECOVER_DD_WAIT_MS) return false;
+    // DataDome's CAPTCHA goes to the slide rung first, where it is on and DataDome's own frame is under the page (a
+    // first-party CAPTCHA host, or an in-process frame, never is): the switch once the rung is done with the site.
+    if (c.signal === 'datadome_challenge' && this.slidePending(sessionId, t, facts, site)) return false;
+    // A device-check ban of a non-Linux browser goes to the platform rung first, where it is on (its switch, then the
+    // page again); a ban after that, or one at the first request (the exit's), is recovery's.
+    if (c.signal === 'datadome_banned' && this.platformFirst(host, t)) return false;
     t.recovered = nav;
     if (was && c.action !== 'retry') {
-      // Blocked again after the switch: the route did not pass. No second switch for the site.
+      // Blocked again after the switch: the route did not pass, and is reported so before any next rung (the
+      // exit ladder's; without it no second switch for the site).
       this.recovering.delete(host);
-      this.reportRecoverResult({ url: facts.url, ok: false }).catch((e) => this.log('recover: result not sent:', e.message));
+      await this.reportRecoverResult({ url: facts.url, ok: false }).catch((e) => this.log('recover: result not sent:', e.message));
     }
     if (c.action === 'retry') return this.retryAfterSolve(sessionId, t, nav, site, c);
     // A challenge the CAPTCHA ladder works on. DataDome's is not among the types solved here (and a
@@ -1061,26 +1473,43 @@ class Agent {
     return true;
   }
 
-  /** The exit itself refused: one switch, asked of the control plane, then the page again. */
+  /** The exit itself refused: a switch, asked of the control plane, then the page again. One per site, or with the
+   *  exit ladder up to recoverSwitches while the switches' own time stays inside recoverBudgetMs. */
   async switchExit(sessionId, t, facts, doc, site, host, c) {
-    if (!this.reportRecover || this.switched.has(site)) return false;
-    this.switched.add(site);
+    if (!this.reportRecover) return false;
+    const ladder = this.recoverSwitches > 1;
+    const s = this.switched.get(site) || { n: 0, spent: 0 };
+    if (s.n >= this.recoverSwitches || (s.n && s.spent >= this.recoverBudgetMs)) return false;
+    this.switched.set(site, s);
     // A whole-browser switch only for the browser's first site: a clearance another site gave the
     // old exit would not survive it. Elsewhere only the host itself may move (direct).
     const whole = site === this.firstSite;
-    const body = { url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole };
-    const ask = () => this.reportRecover(body).catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
-    let ans = await ask();
-    // The switch's own push re-registers the sandbox's egress proxy, which ends every connection through
-    // it: this very call among them, after the control plane made the switch (Dev 2026-12-07: every switch
-    // made, every answer lost, the page left blocked). Asked again once the push is in, the control plane
-    // answers the switch it made for this host, without making another.
-    if (!ans || !ans.action || ans.code === 'recover_unreachable') {
-      await sleep(RECOVER_ASK_AGAIN_MS);
+    let ans = null;
+    for (;;) {
+      s.n++;
+      const body = { url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole,
+        ...(ladder ? { attempt: s.n, budget_ms: Math.max(0, Math.round(this.recoverBudgetMs - s.spent)) } : {}) };
+      const ask = () => this.reportRecover(body).catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
+      const t0 = Date.now();
+      let waited = 0;
       ans = await ask();
+      // The switch's own push re-registers the sandbox's egress proxy, which ends every connection through
+      // it: this very call among them, after the control plane made the switch (Dev 2026-12-07: every switch
+      // made, every answer lost, the page left blocked). Asked again once the push is in, the control plane
+      // answers the switch it made for this host (this rung), without making another. The ladder's budget
+      // counts both calls (the cut one carried the race), not the wait between them.
+      if (!ans || !ans.action || ans.code === 'recover_unreachable') {
+        await sleep(RECOVER_ASK_AGAIN_MS);
+        waited = RECOVER_ASK_AGAIN_MS;
+        ans = await ask();
+      }
+      s.spent += Math.max(0, Date.now() - t0 - waited);
+      this.log(`recover: ${host} ${c.signal}${c.t ? ` (t=${c.t})` : ''}${ladder ? ` [exit ${s.n} of ${this.recoverSwitches}, ${Math.round(s.spent)} ms]` : ''}:`,
+        ans && ans.action === 'reload' ? `switched (${ans.route}${ans.exit_ip ? ` ${ans.exit_ip}` : ''})` : `kept (${ans && ans.code})`);
+      if (ans && ans.action === 'reload') break;
+      // A rung that found no exit: the ladder's next, at once, within its bounds.
+      if (!ladder || !ans || ans.code !== 'no_matching_exit' || s.n >= this.recoverSwitches || s.spent >= this.recoverBudgetMs) return false;
     }
-    this.log(`recover: ${host} ${c.signal}${c.t ? ` (t=${c.t})` : ''}:`, ans && ans.action === 'reload' ? `switched (${ans.route}${ans.exit_ip ? ` ${ans.exit_ip}` : ''})` : `kept (${ans && ans.code})`);
-    if (!ans || ans.action !== 'reload') return false;
     this.recovering.set(host, c.signal);
     const dropped = await dropAntiBotCookies(this.c, sessionId, facts.url);
     if (dropped) this.log(`recover: ${host}: ${dropped} bot-management cookie(s) of the old exit dropped`);
@@ -1235,7 +1664,7 @@ class Agent {
    * as on a challenge page. { passed, clicks }.
    */
   async clickWidget(sessionId, cap, t0) {
-    const site = siteOf(cap.url), waitMs = this.wait[cap.type] ?? 0;
+    const site = siteOf(cap.url), waitMs = this.waitFor(cap.type);
     let clicks = 0, last = 0;
     const gone = async () => {
       if (await this.stillOpen(sessionId, cap)) return false;
@@ -1272,6 +1701,305 @@ class Agent {
     const run = (this.pressing || Promise.resolve()).then(fn, fn);
     this.pressing = run.then(() => {}, () => {});
     return run;
+  }
+
+  /** Whether the platform rung may still switch for `host` (recovery leaves a device-check ban to it). */
+  platformFirst(host, t) {
+    return this.platformAuto && this.platform !== 'linux' && !!this.platformAlt.linux && !this.platformSwitched.has(host)
+      && this.platformSwitches < PLATFORM_SWITCHES && t.ddCheck === t.nav && t.platDone !== t.nav;
+  }
+
+  /**
+   * The platform rung on one page target: a host remembered for another platform, or a page that refuses this one
+   * (platformSignal), gets the switch and the page again; the page after a switch is reported once it settles. True when
+   * it loaded the page again (the look ends there).
+   */
+  async platformRung(sessionId) {
+    const t = this.targets.get(sessionId);
+    if (!t || t.type !== 'page' || t.platBusy) return false;
+    const url = t.url || '';
+    if (!/^https?:\/\//i.test(url)) { t.platDone = t.nav; return false; }
+    const host = hostOf(url), nav = t.nav;
+    const sw = this.platformSwitched.get(host);
+    // The page after a switch: refused the same way again (DataDome's ban, Cloudflare's block), or not within
+    // PLATFORM_SETTLE_MS (a challenge left, DataDome's slider, is the CAPTCHA ladder's and counts as passed here).
+    if (sw && sw.pending && nav !== sw.nav) {
+      const f = await readFacts(this.c, sessionId);
+      if (!f || this.targets.get(sessionId) !== t || t.nav !== nav) return false;
+      const refused = refusedAgain(f, this.ddFrames(sessionId, SLIDE_PATH, t.navAt));
+      if (!refused && Date.now() - t.navAt < PLATFORM_SETTLE_MS) return false;
+      const ok = !refused;
+      sw.pending = false;
+      t.platDone = nav;
+      if (ok) this.platformHosts.set(host, sw.to);
+      this.log(`platform on ${host}: ${sw.to} ${ok ? 'passed' : 'still refused'} after ${sw.signal}`);
+      this.reportPlatform({ url: f.url, platform: sw.to, ok, signal: sw.signal }).catch((e) => this.log('platform: result not sent:', e.message));
+      return false;
+    }
+    if (t.platDone === nav) return false;
+    const can = (want) => want !== this.platform && !!this.platformAlt[want] && !sw && this.platformSwitches < PLATFORM_SWITCHES;
+    // A host the org's browsers passed on another platform: that platform at once.
+    const remembered = this.platformHosts.get(host);
+    if (remembered && can(remembered) && Date.now() - t.navAt >= VERDICT_SETTLE_MS) return this.switchPlatform(sessionId, t, host, remembered, 'remembered');
+    // A page that refuses this platform. Cheap first: a non-Linux browser only once DataDome's frame is there; a Linux
+    // one reads its page once, after it settled.
+    const frames = this.ddFrames(sessionId, SLIDE_PATH, t.navAt);
+    if (this.platform !== 'linux' && !frames.length) { if (Date.now() - t.navAt > PLATFORM_SETTLE_MS + RECOVER_DD_WAIT_MS) t.platDone = nav; return false; }
+    if (this.platform === 'linux' && Date.now() - t.navAt < VERDICT_SETTLE_MS) return false;
+    const facts = await readFacts(this.c, sessionId);
+    if (!facts || this.targets.get(sessionId) !== t || t.nav !== nav) return false;
+    if (this.platform === 'linux' && facts.ready !== 'loading') t.platDone = nav;
+    const sig = platformSignal({ facts, frames, sawCheck: t.ddCheck === nav, platform: this.platform });
+    // Nothing this rung does for the page (no refusal it reads once settled, or one it cannot switch for): the page is
+    // recovery's now.
+    if (!sig) { if (Date.now() - t.navAt > PLATFORM_SETTLE_MS + RECOVER_DD_WAIT_MS) t.platDone = nav; return false; }
+    if (!can(sig.want)) { t.platDone = nav; return false; }
+    return this.switchPlatform(sessionId, t, host, sig.want, sig.signal);
+  }
+
+  /** DataDome's device check ran under a page's document now (its /interstitial/ frame on DataDome's host, a frame of
+   *  that document): the platform rung reads a ban after it as the device check's. */
+  ddCheckSeen(s) {
+    const pg = this.platformAuto && s.type === 'iframe' && s.parent ? this.targets.get(s.parent) : null;
+    if (pg && pg.nav === s.pageNav && ddCheckFrame(s.frameUrl || '', pg.url || '')) pg.ddCheck = pg.nav;
+  }
+
+  /** The rung's switches and their hosts, for an agent started again (platformStateFile). */
+  keepPlatformState() {
+    if (!this.platformStateFile) return;
+    const hosts = Object.fromEntries([...this.platformSwitched].map(([h, x]) => [h, x.to]));
+    try { fs.writeFileSync(`${this.platformStateFile}.new`, JSON.stringify({ switches: this.platformSwitches, hosts, alt: this.platformAlt }), { mode: 0o600 }); fs.renameSync(`${this.platformStateFile}.new`, this.platformStateFile); } catch (e) { this.log('platform: state not kept:', e.message); }
+  }
+
+  /** The switch for one host: the other identity on (applyPlatform), the old exit's bot-management cookies of the page
+   *  dropped, then the page again. True when it loaded the page again. */
+  async switchPlatform(sessionId, t, host, want, signal) {
+    t.platBusy = true;
+    try {
+      if (held(Date.now(), this.holdFile)) return false;
+      const fp = this.readFp();
+      if (!fp) { this.log(`platform on ${host}: no fingerprint to switch`); t.platDone = t.nav; return false; }
+      const from = this.platform, nonce = `pl${Date.now().toString(36)}${Math.floor(this.rnd() * 1e6).toString(36)}`;
+      const next = withIdentity(fp, this.platformAlt[want]);
+      const ok = await this.applyPlatform(next, nonce).catch(() => false);
+      if (!ok) { this.log(`platform on ${host}: the switch to ${want} did not go on`); t.platDone = t.nav; return false; }
+      this.platformAlt[from] = identityOf(fp);
+      this.platform = want;
+      this.platformSwitches++;
+      this.platformSwitched.set(host, { from, to: want, nav: t.nav, signal, pending: true });
+      // The refused document is done with: nothing else acts on it while the page loads again (recovery would read
+      // its ban before the new document commits and switch the exit too).
+      t.platDone = t.nav; t.recovered = t.nav;
+      this.keepPlatformState();
+      this.log(`platform on ${host}: ${from} -> ${want} (${signal})`);
+      const url = t.url;
+      const dropped = await dropAntiBotCookies(this.c, sessionId, url);
+      if (dropped) this.log(`platform on ${host}: ${dropped} bot-management cookie(s) dropped`);
+      const again = retryUrl(url);
+      if (again) await this.c.send('Page.navigate', { url: again }, sessionId).catch(() => {});
+      else await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+      return true;
+    } finally { t.platBusy = false; }
+  }
+
+  /** A slide's slot within the hour's budget (the browser's, the site's), taken now; null when there is none. */
+  takeSlide(site) {
+    const now = Date.now();
+    this.slides = this.slides.filter((x) => now - x.t < 3_600_000);
+    if (this.slides.length >= SLIDE_HOUR || this.slides.filter((x) => x.site === site).length >= SLIDE_SITE_HOUR) return null;
+    const slot = { t: now, site };
+    this.slides.push(slot);
+    return slot;
+  }
+
+  /** The frames under a page target on DataDome's CAPTCHA path, by the URL each frame's own navigations gave it (no
+   *  CDP call: a page without such a frame costs a look at this agent's own list): [{ session, targetId, url }]. The URL
+   *  is read again from Chromium before the press (slideBlocked). */
+  ddFrames(sessionId, path = SLIDE_PATH, since = 0) {
+    const out = [];
+    for (const [fs, f] of this.targets) {
+      // `since`: only frames attached from then on (a page's document: a frame of the one before can linger a moment).
+      if (f.type !== 'iframe' || f.parent !== sessionId || f.navAt < since) continue;
+      const url = f.frameUrl !== undefined ? f.frameUrl : f.url || '';
+      let u; try { u = new URL(url); } catch { continue; }
+      if (path.test(u.pathname)) out.push({ session: fs, targetId: f.targetId, url });
+    }
+    return out;
+  }
+
+  /** Whether recovery should leave a DataDome CAPTCHA to the slide rung for now: the rung is on and not done with the
+   *  site, and DataDome's own frame (its device check or its CAPTCHA, on the host the page names) is under the page,
+   *  within the device check's wait and the slider's show from the page's start. */
+  slidePending(sessionId, t, facts, site) {
+    if (!this.slide || !this.solving || this.slid.has(site) || !facts || !facts.dd || !facts.dd.host) return false;
+    if (Date.now() - t.navAt > RECOVER_DD_WAIT_MS + SLIDE_SHOW_MS) return false;
+    return this.ddFrames(sessionId, DD_FRAME_PATH).some((f) => slideFrameOf(f.url, facts.dd.host, facts.url, DD_FRAME_PATH));
+  }
+
+  /**
+   * The slide rung on one page target: its top document DataDome's block (a status of 400 or more and its `dd`), a
+   * frame of it showing DataDome's slider on the host the `dd` names, dragged once. True when it dragged (the look ends
+   * there: the page loads again on a pass). A page it cannot slide (banned, a picture, no slider in SLIDE_SHOW_MS, the
+   * hour's budget used) is left, and its site with it (this.slid): recovery may switch then.
+   */
+  async slideRung(sessionId) {
+    const t = this.targets.get(sessionId);
+    if (!t || t.type !== 'page' || t.slideDone === t.nav || t.sliding) return false;
+    const frames = this.ddFrames(sessionId);
+    if (!frames.length) return false;
+    // One look at a time per page: a tick an event scheduled meanwhile does not start a second drag.
+    t.sliding = true;
+    try { return await this.slideLook(sessionId, t, frames); } finally { t.sliding = false; }
+  }
+
+  async slideLook(sessionId, t, frames) {
+    const nav = t.nav;
+    const facts = await readFacts(this.c, sessionId);
+    if (!facts || this.targets.get(sessionId) !== t || t.nav !== nav) return false;
+    const site = siteOf(facts.url), host = hostOf(facts.url);
+    const leave = (why) => { t.slideDone = nav; this.slid.add(site); this.log(`captcha slide on ${host}: ${why}`); return false; };
+    const ddHost = facts.status >= 400 && facts.dd ? facts.dd.host : null;
+    if (!ddHost) return leave('the page is not DataDome\'s block (no status of 400 or more with its host named)');
+    const frame = frames.find((f) => slideFrameOf(f.url, ddHost, facts.url));
+    if (!frame) return leave('no CAPTCHA frame on DataDome\'s own host the page names');
+    if (slideFrameOf(frame.url, ddHost, facts.url).t === 'bv') return leave('the visitor is banned (t=bv): nothing to slide');
+    if ((this.slideHeld.get(site) || 0) > Date.now()) return leave('DataDome rejected a slide on this site in the last 10 minutes');
+    if (t.slideSeen === undefined || t.slideSeen.nav !== nav) t.slideSeen = { nav, at: Date.now(), shown: 0 };
+    const doc = await this.c.send('DOM.getDocument', { depth: -1, pierce: true }, frame.session).catch(() => null);
+    const ui = doc && doc.root ? sliderOf(doc.root) : null;
+    await this.c.send('DOM.disable', {}, frame.session).catch(() => {});
+    if (!ui) return Date.now() - t.slideSeen.at > SLIDE_SHOW_MS ? leave(`no slider showed in ${SLIDE_SHOW_MS} ms`) : false;
+    if (ui.puzzle) return leave('a picture puzzle, which is not slid here');
+    if (!t.slideSeen.shown) { t.slideSeen.shown = Date.now(); this.report({ event: 'captcha.detected', type: 'datadome', url: facts.url }); }
+    if (Date.now() - t.slideSeen.shown < SLIDE_READ_MS || held(Date.now(), this.holdFile)) return false;
+    const slot = this.takeSlide(site);
+    if (!slot) return leave('the hour\'s slides are used up');
+    t.slideDone = nav;
+    const t0 = Date.now();
+    const frameOk = (url) => !!slideFrameOf(url, ddHost, facts.url);
+    const r = await this.oneAtATime(() => this.drag(sessionId, frame, ui, frameOk).catch((e) => ({ ok: false, why: e.message })));
+    if (!r.ok) {
+      // A press that went counts against the hour, whatever followed it.
+      if (!r.pressed) this.slides = this.slides.filter((x) => x !== slot);
+      // Not dragged (in the back, no box yet): the next look may try again, SLIDE_TRIES times a page; covered, or the
+      // frame gone: the page is left (stop).
+      const tries = (t.slideTries && t.slideTries.nav === nav ? t.slideTries.n : 0) + 1;
+      t.slideTries = { nav, n: tries };
+      if (r.stop || r.pressed || tries >= SLIDE_TRIES) return leave(`none (${r.why})`);
+      t.slideDone = -1;
+      this.log(`captcha slide on ${host}: none yet (${r.why})`);
+      return false;
+    }
+    this.slid.add(site);
+    const passed = await this.slidePassed(sessionId, t, nav);
+    const view = { type: 'datadome', url: facts.url, ms: Date.now() - t0 };
+    this.log(`captcha slide on ${host}: ${passed ? 'passed' : 'rejected'} (${r.dx} px, ${Date.now() - t0} ms)`);
+    if (passed) {
+      this.solvedAt.set(site, { at: Date.now(), url: facts.url });
+      this.report({ event: 'captcha.solved', method: 'waited', rung: 'slide', ...view });
+    } else {
+      this.slideHeld.set(site, Date.now() + REPEAT_HOLD_MS);
+      this.report({ event: 'captcha.failed', code: 'slide_rejected', ...view, reason: 'DataDome did not take the slide: the exit may be switched (first-page block recovery) or a new browser started on another exit' });
+    }
+    return true;
+  }
+
+  /** After a release: whether DataDome loaded the page again and the page it loaded is not its block, within SLIDE_SETTLE_MS. */
+  async slidePassed(sessionId, t, nav) {
+    const end = Date.now() + SLIDE_SETTLE_MS;
+    while (Date.now() < end && !this.stopped) {
+      await sleep(500);
+      if (this.targets.get(sessionId) !== t) return false;
+      if (t.nav === nav) continue;
+      const f = await readFacts(this.c, sessionId);
+      if (!f || f.ready === 'loading') continue;
+      return !(f.status >= 400 && f.dd);
+    }
+    return false;
+  }
+
+  /**
+   * One drag of DataDome's slider: the pointer comes to the handle along a human path on the page, then the press, the
+   * drag onto the target and the release go to the frame's own session at points in it (the frame is DataDome's, so a
+   * page cannot draw itself over the handle to take the press). The point must be the frame's on the page (a hit test,
+   * twice a frame apart), the frame still on DataDome's CAPTCHA path before the press and before the release, the tab
+   * in front and no person holding the browser. { ok, dx } or { ok: false, why, stop }.
+   */
+  async drag(sessionId, frame, ui, frameOk) {
+    const c = this.c;
+    let pressed = false, released = false, at = null;
+    const frameNow = async () => {
+      const info = await c.send('Target.getTargetInfo', { targetId: frame.targetId }).catch(() => null);
+      return !!info && !!info.targetInfo && frameOk(info.targetInfo.url || '');
+    };
+    try {
+      const owner = await c.send('DOM.getFrameOwner', { frameId: frame.targetId }, sessionId);
+      await c.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.backendNodeId }, sessionId).catch(() => {});
+      const fb = boxOf(((await c.send('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }, sessionId)) || {}).model, 'content');
+      const hb = boxOf(((await c.send('DOM.getBoxModel', { backendNodeId: ui.handle }, frame.session)) || {}).model);
+      const tb = boxOf(((await c.send('DOM.getBoxModel', { backendNodeId: ui.target }, frame.session)) || {}).model);
+      if (!fb || !hb || !tb || hb.w < 8 || tb.x <= hb.x) return { ok: false, why: 'no slider box' };
+      const tree = await c.send('Page.getFrameTree', {}, sessionId);
+      const world = (await c.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: WORLD, grantUniveralAccess: false }, sessionId)).executionContextId;
+      const vis = await c.send('Runtime.evaluate', { expression: 'document.visibilityState', contextId: world, returnByValue: true, silent: true }, sessionId).catch(() => null);
+      if (!vis || !vis.result || vis.result.value !== 'visible') return { ok: false, why: 'the tab is not in front' };
+      // In the frame: a whole pixel near the handle's middle, and the same height over the target's left half.
+      const from = { x: Math.round(hb.x + hb.w * (0.35 + this.rnd() * 0.3)), y: Math.round(hb.y + hb.h * (0.35 + this.rnd() * 0.3)) };
+      const to = { x: Math.round(from.x + (tb.x - hb.x) + (this.rnd() - 0.5) * 4), y: from.y + Math.round((this.rnd() - 0.5) * 4) };
+      const onPage = { x: fb.x + from.x, y: fb.y + from.y };
+      const vp = ((await c.send('Page.getLayoutMetrics', {}, sessionId)) || {}).cssVisualViewport || { clientWidth: 1280, clientHeight: 720 };
+      if (onPage.x < 0 || onPage.y < 0 || onPage.x >= vp.clientWidth || fb.y + to.y >= vp.clientHeight || fb.x + to.x >= vp.clientWidth) return { ok: false, why: 'the slider is outside the viewport', stop: true };
+      const start = this.pointer.get(sessionId) || startPoint(onPage, fb, vp, this.rnd);
+      for (const p of path(start, onPage, hb.w, this.rnd)) {
+        await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: 0 }, sessionId);
+        this.pointer.set(sessionId, { x: p.x, y: p.y });
+        await sleep(p.dt);
+      }
+      await sleep(90 + this.rnd() * 220);
+      const why = await this.slideBlocked(sessionId, owner, onPage, frameNow);
+      if (why) return { ok: false, why, stop: true };
+      at = from;
+      pressed = true;
+      await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', buttons: 1, clickCount: 1, force: PRESS_FORCE }, frame.session);
+      await sleep(80 + this.rnd() * 140);
+      for (const p of dragPath(from, to, this.rnd)) {
+        await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'left', buttons: 1, force: PRESS_FORCE }, frame.session);
+        at = p;
+        await sleep(p.dt);
+      }
+      await sleep(70 + this.rnd() * 160);
+      // The release goes where the press went, or nowhere: the frame must still be DataDome's CAPTCHA (the finally
+      // below lets the button go at the press's own point, where the drag left it, when it is not).
+      if (!await frameNow()) return { ok: false, why: 'the frame left DataDome\'s CAPTCHA during the drag', stop: true, pressed };
+      released = true;
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', buttons: 0, clickCount: 1 }, frame.session);
+      this.pointer.set(sessionId, { x: fb.x + at.x, y: fb.y + at.y });
+      return { ok: true, dx: at.x - from.x, pressed };
+    } catch (e) {
+      return { ok: false, why: e.message, stop: pressed, pressed };
+    } finally {
+      // A button pressed is never left down: its frame's own session gets the release (a frame gone takes it nowhere).
+      if (pressed && !released && at) await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', buttons: 0, clickCount: 1 }, frame.session).catch(() => {});
+      await c.send('DOM.disable', {}, frame.session).catch(() => {});
+      await c.send('DOM.disable', {}, sessionId).catch(() => {});
+    }
+  }
+
+  /** Just before the press: why not, or null. The point on the page must be the frame's (twice, a frame apart), the
+   *  frame still DataDome's CAPTCHA (its host and path, frameNow), and no person holding the browser. */
+  async slideBlocked(sessionId, owner, onPage, frameNow) {
+    const hits = async () => {
+      const v = ((await this.c.send('Page.getLayoutMetrics', {}, sessionId)) || {}).cssLayoutViewport;
+      if (!v) return false;
+      const hit = await this.c.send('DOM.getNodeForLocation', { x: Math.round(onPage.x + v.pageX), y: Math.round(onPage.y + v.pageY), includeUserAgentShadowDOM: true, ignorePointerEventsNone: false }, sessionId).catch(() => null);
+      return !!hit && hit.backendNodeId === owner.backendNodeId;
+    };
+    if (!await hits()) return 'covered';
+    await sleep(17);
+    if (!await hits()) return 'covered';
+    if (!await frameNow()) return 'the frame left DataDome\'s CAPTCHA';
+    if (held(Date.now(), this.holdFile)) return 'a person has the browser';
+    return null;
   }
 
   /** One click on the checkbox: with the display's own pointer where there is one (headful), else with Chromium's
@@ -1465,7 +2193,7 @@ class Agent {
     // Click-first for a Turnstile widget whose checkbox shows within its wait (clickWidget).
     const widgetClicking = !opts.manual && this.click && cap.type === 'turnstile';
     // (b) the pass the identity may earn by itself, given its time; a checkbox shown cuts it short.
-    const waitMs = opts.manual ? 0 : this.wait[cap.type] ?? 0;
+    const waitMs = opts.manual ? 0 : this.waitFor(cap.type);
     for (const end = t0 + waitMs; Date.now() < end;) {
       await sleep(Math.min(WAIT_STEP_MS, Math.max(0, end - Date.now())));
       if (clicking ? await challengeGone(this.c, sessionId) : !await this.stillOpen(sessionId, cap)) return passed(0);
@@ -1513,7 +2241,20 @@ class Agent {
     // When, from the detection, the solver is asked (and how long it took): the ladder's timing in the guest's log.
     const t1 = Date.now();
     this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: asking the solver ${t1 - t0} ms after its detection`);
-    const ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
+    // In flight for this widget in this tab (CARRY_TYPES) until it answers and, if its document went away (or is going:
+    // a navigation started that has not committed), the answer is kept for the tab's next document (keep).
+    const ck = opts.manual ? null : carryKey(sessionId, cap);
+    if (ck) this.inflight.set(ck, (this.inflight.get(ck) || 0) + 1);
+    let ans, gone = false, early = false;
+    try {
+      ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
+      gone = !!(ans && ans.solution) && (!!(this.targets.get(sessionId) || {}).leaving || !await sameDocument(this.c, sessionId, cap));
+      // The same document, but its widget has not drawn the field the token goes in yet (READY).
+      early = !gone && !!ck && !!(ans && ans.solution) && !await takesToken(this.c, sessionId, cap);
+      if ((gone || early) && ck) this.keep(ck, cap, ans, view, t0);
+    } finally {
+      if (ck) { const n = (this.inflight.get(ck) || 1) - 1; if (n > 0) this.inflight.set(ck, n); else this.inflight.delete(ck); }
+    }
     this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: the solver answered in ${Date.now() - t1} ms (${ans && ans.solution ? 'solved' : (ans && ans.code) || 'no answer'})`);
     if (!ans || !ans.solution) {
       this.markDone(sessionId, key, nav);
@@ -1532,8 +2273,12 @@ class Agent {
       return r;
     }
     // A solve takes seconds: the page may have moved on meanwhile. A token is put only into the
-    // document it was asked for.
-    if (!await sameDocument(this.c, sessionId, cap)) {
+    // document it was asked for, or (CARRY_TYPES) into the same widget on the tab's next document of its host, once
+    // that widget can take it.
+    if (gone || early) {
+      // Done on this document (a widget that never takes the token is not solved again here); the kept token still goes in.
+      if (early) this.markDone(sessionId, key, nav);
+      if (ck) return this.landNow(sessionId, ck, cap, view, t0, ans.id, hostOf(top));
       const r = { ...view, outcome: 'failed', code: 'page_navigated', ms: Date.now() - t0, solve_id: ans.id };
       this.report({ event: 'captcha.failed', ...r, reason: 'the page changed while the CAPTCHA was solved: the token was not used' });
       return r;
@@ -1561,6 +2306,73 @@ class Agent {
     }
     const r = { ...view, outcome: 'solved', rung: 'solver', ms: Date.now() - t0, solve_id: ans.id, injected: did,
       ...(opts.manual && cap.type === 'recaptcha_v3' ? { token: ans.solution.token } : {}) };
+    this.report({ event: 'captcha.injected', ...r });
+    return r;
+  }
+
+  /** Keeps a solve whose document went away (CARRY_TYPES) for the same widget on the tab's next document of its host,
+   *  CARRY_MS from its answer; then its token is dropped, reported as page_navigated (the solve is still paid). */
+  keep(ck, cap, ans, view, t0) {
+    this.keepCarried(ck, { solution: ans.solution, id: ans.id, host: hostOf(cap.url), view, t0, until: Date.now() + CARRY_MS, timer: null });
+  }
+
+  /** Holds a kept solve (again) until its `until`; one held before for the same widget is dropped. */
+  keepCarried(ck, e) {
+    const old = this.carried.get(ck);
+    if (old && old !== e) { this.carried.delete(ck); clearTimeout(old.timer); this.dropCarried(old); }
+    clearTimeout(e.timer);
+    e.timer = setTimeout(() => { if (this.carried.get(ck) === e) { this.carried.delete(ck); this.dropCarried(e); } }, Math.max(0, e.until - Date.now()));
+    this.carried.set(ck, e);
+  }
+
+  dropCarried(e) {
+    this.report({ event: 'captcha.failed', ...e.view, outcome: 'failed', code: 'page_navigated', ms: Date.now() - e.t0, solve_id: e.id,
+      reason: 'the page changed while the CAPTCHA was solved and no page of the same site showed it again: the token was not used' });
+  }
+
+  /** A kept solve for widget `ck` whose host this tab's document has: taken (once) for `cap`, else null. */
+  takeCarry(ck, cap) {
+    const e = ck ? this.carried.get(ck) : null;
+    if (!e || hostOf(cap.url) !== e.host) return null;
+    this.carried.delete(ck);
+    clearTimeout(e.timer);
+    return e;
+  }
+
+  /** Right after a solve was kept (keep): a widget of the top document whose tab is now on another host drops it at
+   *  once; the tab's document now showing the same widget gets it at once; otherwise the next look that finds it does
+   *  (pass). `topHost`: the host of the top document the widget was found under. */
+  async landNow(sessionId, ck, cap, view, t0, id, topHost) {
+    const t = this.targets.get(sessionId);
+    const kept = { ...view, outcome: 'carried', ms: Date.now() - t0, solve_id: id };
+    if (!t || t.leaving) return kept;
+    if (hostOf(cap.url) === topHost && hostOf(t.url) !== topHost) {
+      const e = this.carried.get(ck);
+      if (e) { this.carried.delete(ck); clearTimeout(e.timer); this.dropCarried(e); }
+      return { ...view, outcome: 'failed', code: 'page_navigated', ms: Date.now() - t0, solve_id: id };
+    }
+    const here = (await this.scan(sessionId)).find((x) => !x.solved && carryKey(sessionId, x) === ck);
+    const e = here ? this.takeCarry(ck, here) : null;
+    return e ? this.land(sessionId, here, capKey(sessionId, here), e) : kept;
+  }
+
+  /** A kept solve put into the same widget on this tab's document: the solve already paid for, and no other. A widget
+   *  that cannot take it yet (READY) is looked at again for READY_WAIT_MS, then left to the next look, the solve kept. */
+  async land(sessionId, cap, key, e) {
+    for (const end = Date.now() + READY_WAIT_MS; !await takesToken(this.c, sessionId, cap);) {
+      if (Date.now() >= end || this.stopped || Date.now() >= e.until) {
+        this.keepCarried(carryKey(sessionId, cap), e);
+        return { ...e.view, outcome: 'carried', ms: Date.now() - e.t0, solve_id: e.id };
+      }
+      await sleep(READY_STEP_MS);
+    }
+    const t = this.targets.get(sessionId) || {}, nav = t.nav, top = t.url || '';
+    let did = null;
+    try { did = await inject(this.c, sessionId, cap, e.solution); } catch (err) { did = { error: err.message }; }
+    this.markDone(sessionId, key, nav);
+    if (/^https?:\/\//i.test(top)) this.solvedAt.set(siteOf(cap.url), { at: Date.now(), url: top });
+    this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: a solve whose page went away put into the same widget on the next page`);
+    const r = { ...e.view, url: cap.url, outcome: 'solved', rung: 'solver', carried: true, ms: Date.now() - e.t0, solve_id: e.id, injected: did };
     this.report({ event: 'captcha.injected', ...r });
     return r;
   }
@@ -1598,9 +2410,9 @@ function controlPlane(cfg, log) {
   return {
     /** Asks for a solve and waits for its end (the control plane answers within ~25 s, then is asked again). */
     async solve(challenge, manual) {
-      let r = await call('POST', '/v1/browser-captcha/solves', { challenge, manual: !!manual }, 40_000);
+      let r = await call('POST', '/v1/browser-captcha/solves', { challenge, manual: !!manual }, SOLVE_CALL_MS);
       for (let i = 0; i < 8 && r.status === 200 && r.body.status === 'pending'; i++) {
-        r = await call('GET', `/v1/browser-captcha/solves/${encodeURIComponent(r.body.id)}`, null, 40_000);
+        r = await call('GET', `/v1/browser-captcha/solves/${encodeURIComponent(r.body.id)}`, null, SOLVE_CALL_MS);
       }
       if (r.status === 200 && r.body.status === 'solved') return { id: r.body.id, solution: r.body.solution };
       return { id: r.body && r.body.id, error: (r.body && r.body.error) || `answered ${r.status}`, code: (r.body && r.body.code) || 'solver_failed' };
@@ -1629,6 +2441,8 @@ function controlPlane(cfg, log) {
     },
     /** Recovery: the page after a switch passed (ok) or was blocked again. */
     async recoverResult(body) { await call('POST', '/v1/browser-captcha/recover/result', body, 10_000); },
+    /** The platform rung: the page after a switch passed (ok) or was refused again; the control plane remembers a pass. */
+    async platform(body) { await call('POST', '/v1/browser-captcha/platform', body, 10_000); },
     /** Mode "auto": the browser's egress now (an agent that restarted reads it, not its config's). */
     async state() {
       const r = await call('GET', '/v1/browser-captcha/egress', null, 10_000);
@@ -1637,7 +2451,7 @@ function controlPlane(cfg, log) {
     report(ev) {
       // Only what the control plane does not see itself: the free passes and what the agent found.
       // The exit move's own event comes from the control plane.
-      if (ev.event !== 'captcha.detected' && !(ev.event === 'captcha.solved' && ev.method === 'waited') && !['captcha_repeats', 'clearance_rejected', 'page_navigated'].includes(ev.code)) return;
+      if (ev.event !== 'captcha.detected' && !(ev.event === 'captcha.solved' && ev.method === 'waited') && !['captcha_repeats', 'clearance_rejected', 'page_navigated', 'slide_rejected'].includes(ev.code)) return;
       call('POST', '/v1/browser-captcha/events', ev, 10_000).catch((e) => log('captcha event not sent:', e.message));
     },
   };
@@ -1733,7 +2547,9 @@ async function main(argv) {
   const recover = !once && cfg.recover === true && !egress;
   // The claim's nonce, for the claim that waits on it (image.ts captchaAgentClaimCmd): once this agent runs.
   const started = () => { if (nonceOf(cfg)) { try { fs.writeFileSync(state.started, `${cfg.nonce}\n`, { mode: 0o644 }); } catch (e) { log('its started file:', e.message); } } };
-  if (!once && cfg.mode !== 'auto' && !egress && !recover) {
+  // The platform rung where the control plane turned it on (browserPlatformAuto): watches pages in either mode.
+  const platformAuto = !once && cfg.platform_auto && typeof cfg.platform_auto === 'object' ? cfg.platform_auto : null;
+  if (!once && cfg.mode !== 'auto' && !egress && !recover && !platformAuto) {
     log(startLine(cfg, egress) + nonceOf(cfg));
     started();
     setInterval(() => {}, 1 << 30);
@@ -1747,8 +2563,14 @@ async function main(argv) {
     solving: once || cfg.mode === 'auto', egress, reportBlock: (b) => cp.egress(b), reportWorked: (b) => cp.worked(b), reportClean: (b) => cp.clean(b),
     readEgress: () => cp.state(), resetSockets: cfg.reset_sockets === true ? resetChromiumSockets : null,
     recover, reportRecover: (b) => cp.recover(b), reportRecoverResult: (b) => cp.recoverResult(b),
+    // The exit ladder where the control plane turned it on (the org's browserBlockLadder): absent, one exit a site.
+    recoverSwitches: Number.isInteger(cfg.recover_switches) ? cfg.recover_switches : 1,
+    recoverBudgetMs: Number.isInteger(cfg.recover_budget_ms) ? cfg.recover_budget_ms : RECOVER_BUDGET_MS,
     // The click rung where the control plane turned it on; a headful browser's display, when its socket is there.
-    click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null });
+    click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null,
+    // The slide rung on DataDome's "slide right" CAPTCHA where the control plane turned it on.
+    slide: !once && cfg.slide === true,
+    platformAuto, reportPlatform: (b) => cp.platform(b), platformStateFile: platformAuto ? PLATFORM_STATE_FILE : null });
   await agent.start();
   if (!once && egress) setInterval(() => { agent.checkEgress().catch((e) => log('auto: egress check:', e.message)); }, STATE_EVERY_MS);
   if (once) {
@@ -1760,11 +2582,16 @@ async function main(argv) {
   log(startLine(cfg, egress) + nonceOf(cfg));
   started();
   if (agent.click) log(`clicking challenge pages with ${agent.display ? 'the display\'s pointer' : 'Chromium input'}`);
+  if (agent.slide) log('sliding DataDome\'s slider CAPTCHA with Chromium input');
+  if (agent.platformAuto) log(`switching the platform for sites that refuse it (now ${agent.platform})`);
   await new Promise((r) => { const t = setInterval(() => { if (agent.closed) { clearInterval(t); r(); } }, 1000); });
   log('the CDP connection closed; exiting (the supervisor starts it again)');
   process.exit(0);
 }
 
-module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
-  CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
+module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, MOVE_AFTER, injectRecaptcha, injectTurnstile,
+  CARRY_TYPES, CARRY_MS, READY_WAIT_MS, SOLVE_CALL_MS, carryKey,
+  CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses,
+  SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath,
+  PLATFORM_SWITCHES, IDENTITY_FIELDS, platformSignal, refusedAgain, withIdentity, identityOf, currentFp, applyPlatformInGuest, readPlatformState, ddCheckFrame };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

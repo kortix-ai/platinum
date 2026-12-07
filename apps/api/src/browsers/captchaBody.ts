@@ -18,12 +18,28 @@ export type CaptchaSettings = {
   /** Exit moves the auto ladder asked for (captcha.ts moveCaptchaExit), kept or not, and first-page
    *  block recovery's switches (blockRecovery.ts). */
   exit_moves?: number;
-  /** The last switch first-page block recovery made, until the agent reports the page after it. */
-  recovery?: { host: string; route: 'direct' | 'residential'; key?: string; provider?: string } | null;
+  /** The last switch first-page block recovery made, until the agent reports the page after it. With the
+   *  exit ladder (browserBlockLadder) it stays after the report (`open` false): `n` counts the switches made
+   *  for its host, `ip` is the exit it switched to, `d` that a rung for the host went to the datacenter address. */
+  recovery?: { host: string; route: 'direct' | 'residential'; key?: string; provider?: string; n?: number; open?: boolean; ip?: string; d?: boolean } | null;
   /** The auto ladder clicks a Cloudflare challenge page's checkbox (guest/captcha-agent.cjs, the click rung):
    *  set at create from captchaClickEnabled, never from a request, and never shown in a read. */
   click?: boolean;
+  /** The auto ladder drags DataDome's "slide right" CAPTCHA itself (guest/captcha-agent.cjs, the slide rung):
+   *  set at create from captchaSlideEnabled, never from a request, and never shown in a read. */
+  slide?: boolean;
+  /** The platform rung (guest/captcha-agent.cjs, browsers/platformAuto.ts): set at create from
+   *  browserPlatformAutoEnabled for a browser with a fingerprint, no saved profile and no saved logins, never from a
+   *  request, and never shown in a read. */
+  platform_auto?: boolean;
 };
+
+/**
+ * First-page block recovery's exit ladder (browserBlockLadder, blockRecovery.ts): at most `switches` exits for one
+ * site, and at most `budgetMs` spent waiting on switches for it in all (each new exit raced and checked before the
+ * browser's traffic uses it). The agent reads both from its config (captcha.ts agentConfig).
+ */
+export const RECOVER_LADDER = { switches: 3, budgetMs: 8_000 } as const;
 
 /** The create's `captcha`. */
 export const CaptchaBody = z.object({

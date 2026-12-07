@@ -261,7 +261,7 @@ suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with 
     const ws = await launch();
     const c = await cdp(ws);
     try {
-      const { seen } = await agentOn(ws, { click: true, wait: { turnstile: 6000 } });
+      const { seen } = await agentOn(ws, { click: true, wait: {} });
       const v = await visit(c, '/widget', 'widget passed', 15_000);
       expect(v.title, JSON.stringify(seen.log)).toBe('widget passed');
       expect(v.ms).toBeLessThan(6000);
@@ -275,8 +275,8 @@ suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with 
     const ws = await launch();
     const c = await cdp(ws);
     try {
-      // The checkbox shows 4 s after the frame loads; the wait is 1 s.
-      const { seen } = await agentOn(ws, { click: true, wait: { turnstile: 1000 } });
+      // The checkbox shows 4 s after the frame loads; the click window is 1 s.
+      const { seen } = await agentOn(ws, { click: true, wait: { turnstile_click: 1000 } });
       await visit(c, '/widget?late', 'never', 6000);
       expect(seen.solves.map((x) => x.type), JSON.stringify({ log: seen.log, events: seen.events })).toEqual(['turnstile']);
       expect(seen.log.some((l) => /captcha click/.test(l))).toBe(false);
@@ -287,7 +287,7 @@ suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with 
     const ws = await launch();
     const c = await cdp(ws);
     try {
-      const { seen } = await agentOn(ws, { click: true, wait: { turnstile: 6000 } });
+      const { seen } = await agentOn(ws, { click: true, wait: {} });
       const v = await visit(c, '/explicit', 'explicit passed', 15_000);
       expect(v.title, JSON.stringify({ log: seen.log, events: seen.events })).toBe('explicit passed');
       expect(seen.events.find((e) => e.event === 'captcha.detected')).toMatchObject({ type: 'turnstile', sitekey: '0x4AAAAAAAexplicitWidget00' });
