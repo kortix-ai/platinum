@@ -197,9 +197,10 @@ export const COMPONENTS: Record<string, JSON> = {
       id: { type: 'string', description: 'brw_<ulid>' },
       name: { type: ['string', 'null'] },
       status: {
-        type: 'string', enum: ['starting', 'running', 'unresponsive', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
+        type: 'string', enum: ['starting', 'running', 'unresponsive', 'pausing', 'paused', 'resuming', 'failed', 'deleting', 'deleted'],
         description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. '
-          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.',
+          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. '
+          + '`deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.',
       },
       sandbox_id: { type: ['string', 'null'] },
       headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
@@ -3010,7 +3011,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/browsers/{id}': {
     '200': {
       type: 'object',
-      properties: { id: { type: 'string' }, status: { type: 'string', enum: ['deleted'] } },
+      properties: {
+        id: { type: 'string' },
+        status: {
+          type: 'string', enum: ['deleted', 'deleting'],
+          description: '`deleting`: an organization with instant release is answered before the sandbox goes; a get reads `deleting`, then `deleted`.',
+        },
+      },
       required: ['id', 'status'],
     },
   },

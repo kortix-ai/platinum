@@ -2260,10 +2260,10 @@ export interface components {
             id: string;
             name: string | null;
             /**
-             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.
              * @enum {string}
              */
-            status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
+            status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleting" | "deleted";
             sandbox_id: string | null;
             /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
             headful: boolean;
@@ -4597,8 +4597,11 @@ export interface operations {
                 content: {
                     "application/json": {
                         id: string;
-                        /** @enum {string} */
-                        status: "deleted";
+                        /**
+                         * @description `deleting`: an organization with instant release is answered before the sandbox goes; a get reads `deleting`, then `deleted`.
+                         * @enum {string}
+                         */
+                        status: "deleted" | "deleting";
                     };
                 };
             };
