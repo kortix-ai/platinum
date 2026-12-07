@@ -401,6 +401,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserHumanLike',
   // One org's /exec may return more than 16 MiB: orgExecOutputMaxBytes().
   'execOutputMaxMiB',
+  // The template a create of one org that names none boots, in place of the
+  // environment's default (pt-base): orgDefaultTemplate().
+  'defaultTemplate',
 ]);
 
 /**
@@ -520,6 +523,11 @@ const RESIDENTIAL_PROVIDER_NAME = /^[a-z][a-z0-9]{0,31}$/;
 // A model id as /v1/inference names it ("qwen3.8-27b", "whisper-large-v3").
 const INFERENCE_MODEL_ID = /^[a-z0-9][a-z0-9.-]{0,63}$/;
 
+// A template name as the template routes take one: the widest of their rules
+// (POST /v1/templates/:id/derive, 1-128 of [A-Za-z0-9._-]); the build routes'
+// lowercase 64-character rule is a subset. No whitespace, never empty.
+export const ORG_DEFAULT_TEMPLATE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
+
 export function validateOrgOverrides(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
     return `must be an OBJECT keyed by org id, got ${j(v)}`;
@@ -577,6 +585,15 @@ export function validateOrgOverrides(v: unknown): string | null {
         // a newer control plane knows must not invalidate the whole map here.
         if (typeof raw !== 'string' || !RESIDENTIAL_PROVIDER_NAME.test(raw)) {
           return `${at}.residentialProvider must be a provider name such as "brightdata", got ${j(raw)}`;
+        }
+        continue;
+      }
+      if (field === 'defaultTemplate') {
+        // A template name (orgDefaultTemplate). Its shape only: whether a
+        // template of that name exists is judged at each create, which falls
+        // back to the environment's default when none is visible to the org.
+        if (typeof raw !== 'string' || !ORG_DEFAULT_TEMPLATE_NAME.test(raw)) {
+          return `${at}.defaultTemplate must be a template name (1-128 characters of A-Z a-z 0-9 . _ -, no spaces), got ${j(raw)}`;
         }
         continue;
       }
@@ -4143,6 +4160,24 @@ export function orgExecOutputMaxBytes(orgId: string | null | undefined): number 
     if (typeof v !== 'number' || !Number.isFinite(v) || v <= EXEC_OUTPUT_DEFAULT_MIB) return dflt;
     return Math.min(Math.max(Math.floor(v), EXEC_OUTPUT_MIN_MIB), EXEC_OUTPUT_MAX_MIB) * 1024 * 1024;
   } catch { return dflt; }
+}
+
+/**
+ * The template name a create of this org that names no template (or names the
+ * `pt-base` alias) looks up first, in place of the environment's default
+ * (api/sandboxes.ts, defaultTemplate.ts resolveOrgDefaultTemplate): the org's
+ * own limits.org_overrides entry's defaultTemplate. null (the default: every
+ * create exactly as before) when the org sets none, or the value is not a
+ * template name. Only the org's own entry counts: never a tier, and never a
+ * "*" entry, which this map cannot hold (validateOrgOverrides takes org ids
+ * only); the environment-wide default is PT_DEFAULT_TEMPLATE. Never throws.
+ */
+export function orgDefaultTemplate(orgId: string | null | undefined): string | null {
+  if (!orgId) return null;
+  try {
+    const v = (cfgJson<Record<string, { defaultTemplate?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.defaultTemplate;
+    return typeof v === 'string' && ORG_DEFAULT_TEMPLATE_NAME.test(v) ? v : null;
+  } catch { return null; }
 }
 
 // For the admin GET — every key with its effective value, default, and source.
