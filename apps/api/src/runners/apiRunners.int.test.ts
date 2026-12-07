@@ -148,6 +148,16 @@ describe('the guard', () => {
     expect((await flags(young)).length + (await flags(plain)).length).toBe(0);
   });
 
+  dbTest('the pass reads sandboxes.expires_at: a paying org\'s VM past the job limit lives to its TTL, a free org\'s does not', async () => {
+    const ttl = async (id: string) => { await pg`UPDATE sandboxes SET expires_at = now() + interval '12 hours' WHERE id = ${id}`; return id; };
+    const kept = await ttl(await sandbox(paying, { ageMin: 400 }));
+    const cut = await ttl(await sandbox(free, { ageMin: 400 }));
+    const r = await apiGuardPass();
+    expect(r.stopped).toEqual([cut]);
+    expect(deleted.map((d) => d.id)).toEqual([cut]);
+    expect(r.stopped).not.toContain(kept);
+  });
+
   test('a paying org\'s VM lives to its own TTL; a restricted org\'s never past the job limit', async () => {
     if (!DB_READY) return;
     const created = Date.now(), day = 86_400_000;
