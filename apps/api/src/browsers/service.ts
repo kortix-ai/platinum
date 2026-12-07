@@ -16,7 +16,7 @@ import { forfeitUnbilled, startBilling } from '../billingHold';
 import { isUpstream } from './upstream';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
-import { browserSealedById } from './sealedSandbox';
+import { browserSealedById, whenFullCdpSealed } from './sealedSandbox';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { invalidateSbx, mintExposedPortUrl } from '../api/sandboxes';
@@ -2514,9 +2514,30 @@ export async function revokeStaleRestricted(auth: AuthCtx, dryRun = true): Promi
 async function refuseSealedFullCdp(row: Row): Promise<void> {
   if (row.cdpAccess === 'restricted') return;
   if (row.sealedAt || (row.profileId && await browserSealedById(row.id))) {
+    // Its URLs minted before are cut off too, not left to their own TTL.
+    await cutSealedFullCdp(row.orgId, row.sandboxId);
     throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
   }
 }
+
+/**
+ * A full-CDP browser that holds a sealed profile's state (refuseSealedFullCdp): every URL minted for it
+ * is cut off now, as the operator's sweep does for each (revokeSealedFullCdp): its CDP port unexposed,
+ * which moves the port's generation, so earlier CDP URLs and live links stop working, and closes this
+ * process's open sockets on it (api/sandboxes.ts DELETE /:id/expose/:port, forgetRoute). Called the
+ * moment such a browser is found or marked: a profile's seal (profiles.ts markBrowsersOf), a check that
+ * marks it (sealedSandbox.ts browserSandboxSealed), a refused URL. Never throws: a failure is logged,
+ * its next URL is refused all the same, and the operator's sweep cuts what is left.
+ */
+export async function cutSealedFullCdp(orgId: string, sandboxId: string | null | undefined): Promise<void> {
+  if (!sandboxId) return;
+  const status = await revokeUrls(ownerOf(orgId), sandboxId).catch(() => null);
+  if (status === null || (status >= 400 && status !== 404)) {
+    console.warn(`[browsers] ${sandboxId}: a full-CDP browser that holds sealed state, its URLs not cut off now (unexpose answered ${status ?? 'nothing'}); its next URL is refused`);
+  }
+}
+// The seal module marks a browser when a check finds its profile sealed; it cannot load this one.
+whenFullCdpSealed(cutSealedFullCdp);
 
 /**
  * The operator's sweep for refuseSealedFullCdp's browsers that are live now: every URL minted for one

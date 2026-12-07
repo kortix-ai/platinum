@@ -69,7 +69,7 @@ import {
 import { archiveObjectKey, profileArchiveStore, type ProfileArchiveStore } from './profileArchiveStore';
 import { archiveCaptureCmd, archiveLoadCmd, archiveWipeCmd, releaseHoldCmd } from './profileArchiveGuest';
 import { CDP_PROBE_EXEC_SLACK_MS, cdpProbeCmd, cdpProbeOk } from './image';
-import { BrowserError, browserMachine, getBrowser } from './service';
+import { BrowserError, browserMachine, cutSealedFullCdp, getBrowser } from './service';
 import { CDP_READY_TIMEOUT_MS, PROFILE_DIR } from './image';
 import { SEALED_NEEDS_RESTRICTED, browserSandboxSealed, noteSealedSandbox, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { captureCmd, loadCmd } from './profileGuest';
@@ -297,14 +297,16 @@ async function markSealedHolder(browserId: string, how: 'load' | 'save'): Promis
   for (const r of rows) noteSealedSandbox(r.sandboxId);
 }
 
-/** Mark this region's live browsers started from a profile that was just sealed. */
+/** Mark this region's live browsers started from a profile that was just sealed. One with full CDP
+ *  keeps it (fixed at create), so every URL minted for it is cut off now (service.ts cutSealedFullCdp). */
 async function markBrowsersOf(row: Row): Promise<void> {
   const rows = await db.execute(sql`
     UPDATE browsers b SET sealed_at = now() FROM sandboxes s
      WHERE s.id = b.sandbox_id AND b.org_id = ${row.orgId} AND b.sealed_at IS NULL AND b.deleted_at IS NULL
        AND (b.profile_id = ${row.id} OR s.metadata ->> 'browser_profile_id' = ${row.id})
-    RETURNING b.sandbox_id`) as unknown as { sandbox_id: string | null }[];
+    RETURNING b.sandbox_id, b.cdp_access`) as unknown as { sandbox_id: string | null; cdp_access: string | null }[];
   for (const r of rows) noteSealedSandbox(r.sandbox_id);
+  for (const r of rows) if (r.cdp_access !== 'restricted') await cutSealedFullCdp(row.orgId, r.sandbox_id);
 }
 
 /** The code a call answers that needs the other kind of profile (format state or full). */

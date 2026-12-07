@@ -1037,6 +1037,36 @@ dbTest('the operator\'s sweep cuts off every URL of a live full-CDP browser that
   for (const b of [running, paused, restricted]) await call(org, 'DELETE', `/v1/browsers/${b.id}`);
 });
 
+dbTest('a full-CDP browser\'s URLs are cut off the moment it is found to hold sealed state: at the profile\'s seal, at a check that marks it, at a refused URL', async () => {
+  const unexposed = (sid: string) => ops(sid).filter((o) => o === 'unexpose').length;
+  // At the seal: this region's live browsers from the profile are marked; a full-CDP one is cut off.
+  const pid = await newProfile(org, 'cut-at-seal');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${pid}/state`, STATE)).status).toBe(200);
+  const full = (await call(org, 'POST', '/v1/browsers', { profile_id: pid })).body;
+  const restricted = (await call(org, 'POST', '/v1/browsers', { profile_id: pid, cdp_access: 'restricted' })).body;
+  log.length = 0;
+  expect((await call(org, 'PATCH', `/v1/browsers/profiles/${pid}`, { exportable: false })).status).toBe(200);
+  expect([unexposed(full.sandbox_id), unexposed(restricted.sandbox_id)]).toEqual([1, 0]);
+
+  // At a check that marks it: its profile sealed in another region (no mark here), then a downloads call.
+  const elsewhere = await newProfile(org, 'cut-at-check');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${elsewhere}/state`, STATE)).status).toBe(200);
+  const b = (await call(org, 'POST', '/v1/browsers', { profile_id: elsewhere })).body;
+  await pg`UPDATE browser_profiles SET exportable = false WHERE id = ${elsewhere}`;
+  log.length = 0;
+  await call(org, 'GET', `/v1/browsers/${b.id}/downloads`);
+  expect((await browserRow(b.id)).sealed_at).not.toBeNull();
+  expect(unexposed(b.sandbox_id)).toBe(1);
+
+  // At a refused URL: a browser marked before this rule, whose URLs nothing cut yet.
+  const marked = (await call(org, 'POST', '/v1/browsers', {})).body;
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${marked.id}`;
+  log.length = 0;
+  expect((await call(org, 'POST', `/v1/browsers/${marked.id}/cdp-url`, {})).body.code).toBe('sealed_profile_requires_restricted_cdp');
+  expect(unexposed(marked.sandbox_id)).toBe(1);
+  for (const x of [full, restricted, b, marked]) await call(org, 'DELETE', `/v1/browsers/${x.id}`);
+}, 30_000);
+
 // ── extensions and sealed profiles: the create-time rule, kept for every later way in ──────────────
 
 /** An extension of the org's, as the store holds it: `permissions` decide what a sealed browser takes. */

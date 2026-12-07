@@ -147,6 +147,11 @@ export async function browserExposeRefusal(
   };
 }
 
+/** What a check that marks a full-CDP browser sealed calls: service.ts cutSealedFullCdp, which registers
+ *  itself (this module cannot load the service). */
+let fullCdpSealed: ((orgId: string, sandboxId: string) => Promise<void>) | null = null;
+export function whenFullCdpSealed(fn: (orgId: string, sandboxId: string) => Promise<void>): void { fullCdpSealed = fn; }
+
 const sealedSandboxes = new Set<string>();
 /** Browsers' sandboxes this process has seen touched (sandbox_touched_at set): never written again. */
 const touchedSandboxes = new Set<string>();
@@ -183,8 +188,13 @@ export async function browserSandboxSealed(sandboxId: string, metadata?: unknown
      LIMIT 1`) as unknown as { id: string; org_id: string; marked: boolean; profile_id: string | null }[];
   const r = rows[0];
   if (r && (r.marked || (r.profile_id && await profileSealedOrGone(r.org_id, r.profile_id)))) {
-    // Its profile was sealed after it started: marked now, for good.
-    if (!r.marked) await db.execute(sql`UPDATE browsers SET sealed_at = COALESCE(sealed_at, now()) WHERE id = ${r.id}`);
+    // Its profile was sealed after it started: marked now, for good. One with full CDP has its URLs
+    // cut off at once (service.ts cutSealedFullCdp), the first time only.
+    if (!r.marked) {
+      const [m] = await db.execute(sql`UPDATE browsers SET sealed_at = now() WHERE id = ${r.id} AND sealed_at IS NULL
+        RETURNING org_id, sandbox_id, cdp_access`) as unknown as { org_id: string; sandbox_id: string | null; cdp_access: string | null }[];
+      if (m && m.cdp_access !== 'restricted' && fullCdpSealed) await fullCdpSealed(m.org_id, m.sandbox_id ?? sandboxId).catch(() => {});
+    }
     keep(sealedSandboxes, sandboxId);
     return true;
   }
