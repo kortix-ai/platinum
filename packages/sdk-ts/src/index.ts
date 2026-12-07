@@ -1842,7 +1842,7 @@ export type { VolumeHolder } from './errors.js';
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
-import { RegionalRoutes, createRegion, regionalFallback, regionalRoutesFor } from './regional.js';
+import { RegionalRoutes, createRegion, isBareResource, regionalFallback, regionalRoutesFor } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
@@ -1986,13 +1986,15 @@ export class Platinum {
 
   /** @internal One attempt, never retried: for the SDK's own loops that
    *  already retry (volume uploads and commits, process streams), where the
-   *  client's retries on top would multiply the waits. */
+   *  client's retries on top would multiply the waits. Not resent to the
+   *  default host either; a failure still marks a regional host down, so the
+   *  loop's next attempt goes there. */
   requestOnce<T = unknown>(method: string, path: string, body?: unknown, opts?: RequestOptions): Promise<T> {
-    return this.call<T>(method, path, body, opts, 0);
+    return this.call<T>(method, path, body, opts, 0, true);
   }
 
-  private async call<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined, retries: number): Promise<T> {
-    const once = !resendable(opts?.rawBody);
+  private async call<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined, retries: number, single = false): Promise<T> {
+    const once = single || !resendable(opts?.rawBody);
     if (once) retries = 0;
     // The waits between attempts stay inside the request's own timeout.
     const deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
@@ -2001,17 +2003,20 @@ export class Platinum {
     for (let attempt = 0; ; ) {
       try {
         const answer = await this.send<T>(origin, method, path, body, opts);
-        if (routes && !opts?.rawResponse) routes.learn(path, answer);
+        if (routes && !opts?.rawResponse) routes.learn(method, path, answer);
         return answer;
       } catch (e: unknown) {
         // A regional host that could not serve the call: the default host
-        // gets it once, before (and apart from) the retries below.
-        if (routes && origin !== routes.home && !once) {
-          const why = regionalFallback(e, method, createRegion(method, path, body) !== null);
-          if (why) {
-            routes.failed(origin, path, why);
-            origin = routes.home;
-            continue;
+        // gets it once, within the deadline, before (and apart from) the
+        // retries below.
+        if (routes && origin !== routes.home) {
+          const verdict = regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path) });
+          if (verdict) {
+            routes.failed(origin, path, verdict);
+            if (verdict.resend && !once && retryRuntime.now() < deadline) {
+              origin = routes.home;
+              continue;
+            }
           }
         }
         if (attempt < retries && shouldRetry(e, method)) {

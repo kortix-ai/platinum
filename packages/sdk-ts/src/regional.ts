@@ -25,10 +25,13 @@
 //     webhooks): the default host. A regional control plane lists only its own
 //     rows for an organization without a second-region grant.
 // The host of a region comes from the API: `api_url` on each GET /v1/regions
-// row, and on each sandbox row. KNOWN_REGIONAL_HOSTS seeds the map for the
-// hosted API so that the first create needs no extra round trip; whatever the
-// API says replaces the seed. A create naming a region the map does not know
-// reads GET /v1/regions first (at most once per REGIONS_TTL_MS).
+// row. KNOWN_REGIONAL_HOSTS seeds the map for the hosted API so that the first
+// create needs no extra round trip; GET /v1/regions replaces the seed. A create
+// naming a region the map does not know reads GET /v1/regions first (at most
+// once per REGIONS_TTL_MS). Where a resource lives comes only from the rows the
+// API itself builds: a create's answer, a list's rows, and GET/PATCH of the
+// resource. Answers about things inside a sandbox (files, processes, exec) can
+// carry what the guest wrote, so they teach nothing.
 //
 // SAFETY
 //   - On only for the hosted API (DEFAULT_API_URL). A client given any other
@@ -36,21 +39,30 @@
 //     `regionalRouting: false` or PLATINUM_REGIONAL_ROUTING=0 turns it off;
 //     handles then pin to `api_url` exactly as before (streams and terminals
 //     need the owning control plane).
-//   - A host receives the bearer only if pinnableOrigin() accepts it.
-//   - A call that fails on a regional host is sent to the default host once:
-//       a connection that never opened (DNS, refused, unreachable): any call,
-//         since nothing reached the server; that host is then skipped for
-//         DOWN_MS;
-//       a dropped connection, or a 5xx: idempotent calls only;
-//       the resource is not there (404 sandbox_not_found / not_found), or a
-//         create was refused (any 404, 409 cross_region_in_process): any call,
-//         since the regional control plane did nothing; the resource's
-//         remembered host is forgotten.
+//   - A call is only ever routed to a host in the region map, and a host enters
+//     the map only from the seed or GET /v1/regions, only if pinnableOrigin()
+//     accepts it AND it is the default host or a name under it
+//     (us-east.api.platinum.dev under api.platinum.dev; never a preview host).
+//     A row's api_url only chooses among those hosts.
+//   - A call that fails on a regional host is sent to the default host once,
+//     within the call's own deadline, and never by requestOnce():
+//       any transport failure marks the host down for DOWN_MS (later calls go
+//         to the default host); the call itself is resent only if it never
+//         reached the server (DNS, refused, unreachable) or is idempotent;
+//       a 5xx without a Platinum error code (an edge in front of the regional
+//         host, not its control plane): idempotent calls, unless the answer
+//         said not to retry. A control plane's own 5xx would be forwarded back
+//         to it, so it stands;
+//       the resource is not on that host (404 sandbox_not_found or
+//         browser_not_found, or a bare not_found on /v1/<kind>/<id>), on a host
+//         the SDK chose from its own map: the remembered host is forgotten and
+//         the call resent. A handle's host was named by the server: its 404
+//         stands. A create's 404 stands: a create may have done work first.
 //     A client-side timeout is not sent again elsewhere: its time is spent.
 
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from './errors.js';
 import { pinnableOrigin } from './origin.js';
-import { failedToConnect } from './retry.js';
+import { failedToConnect, toldToRetry } from './retry.js';
 
 /** Regions of the hosted API and the API host that serves each one. A seed:
  *  `api_url` from the API (GET /v1/regions, sandbox rows) replaces it. eu-west
@@ -67,8 +79,22 @@ export const REGIONS_TTL_MS = 10 * 60_000;
 /** Resources remembered per default host, oldest dropped first. */
 export const MAX_REMEMBERED = 10_000;
 
-/** Clock, replaceable in tests. Not public API. */
-export const regionalRuntime = { now: () => Date.now() };
+/** Clock and timer, replaceable in tests. Not public API. */
+export const regionalRuntime = {
+  now: () => Date.now(),
+  /** Resolves after ms; never keeps the process alive. */
+  after: (ms: number): { wait: Promise<void>; cancel: () => void } => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const wait = new Promise<void>((resolve) => {
+      t = setTimeout(resolve, ms);
+      (t as { unref?: () => void }).unref?.();
+    });
+    return { wait, cancel: () => clearTimeout(t) };
+  },
+};
+
+/** How long a read of GET /v1/regions may hold up the create that needed it. */
+export const REGIONS_READ_MS = 5_000;
 
 const IDEMPOTENT = new Set(['GET', 'HEAD', 'OPTIONS', 'DELETE']);
 // /v1/sandboxes or /v1/browsers, then an optional id segment and the rest.
@@ -77,29 +103,53 @@ const RESOURCE_PATH = /^\/v1\/(sandboxes|browsers)(?:\/([A-Za-z0-9_-]+))?(\/[^?]
 // (profiles, credentials, extensions, signing-keys, events, from-snapshot…) is
 // global or region-agnostic and never matches.
 const ROUTED_ID = /^(sbx|brw)_[A-Za-z0-9]+$/;
-// The 404 codes that say the sandbox or browser itself is not on this control
-// plane. Others (path_not_found, process_not_found, snapshot_not_found…) are
-// answers about something inside a resource the host does serve.
-const RESOURCE_MISSING = new Set(['sandbox_not_found', 'browser_not_found', 'not_found']);
+// 404 codes that say the sandbox or browser itself is not on this control
+// plane, wherever in its paths they come from. A bare `not_found` (or none)
+// says so only on /v1/<kind>/<id> itself: under it, `not_found` also means a
+// profile or a recording, and path_not_found, process_not_found… are answers
+// about something inside a resource the host does serve.
+const RESOURCE_MISSING = new Set(['sandbox_not_found', 'browser_not_found']);
 
-export type RegionalFailure = 'unreachable' | 'missing' | 'failed';
+/** What a failure on a regional host means: resend the call to the default
+ *  host (once), mark the host down, forget where the resource lives. */
+export interface RegionalVerdict { resend: boolean; down: boolean; forget: boolean }
 
-/** Whether a call that failed on a regional host goes to the default host,
- *  and what the failure says: `unreachable` (skip the host for a while),
- *  `missing` (forget where the resource lives), `failed` (just this call).
- *  null: the failure stands. `create` marks a POST that creates. */
-export function regionalFallback(e: unknown, method: string, create = false): RegionalFailure | null {
+/**
+ * What a call that failed on a regional host does next, or null when the
+ * failure stands. `pinned`: the host was named by the server for this handle
+ * (forOrigin), not chosen by the SDK from its map. `bare`: the path is
+ * /v1/<kind>/<id> itself.
+ */
+export function regionalFallback(e: unknown, method: string, how: { pinned: boolean; bare: boolean }): RegionalVerdict | null {
   if (!(e instanceof PlatinumError) || e instanceof PlatinumTimeoutError) return null;
   const idempotent = IDEMPOTENT.has(method.toUpperCase());
   if (e instanceof PlatinumConnectionError) {
     if (/aborted by caller/.test(e.message)) return null;
-    if (failedToConnect(e)) return 'unreachable';
-    return idempotent ? 'failed' : null;
+    return { resend: failedToConnect(e) || idempotent, down: true, forget: false };
   }
-  if (e.status === 404 && (create || !e.code || RESOURCE_MISSING.has(e.code))) return 'missing';
-  if (e.status === 409 && e.code === 'cross_region_in_process') return 'missing';
-  if (e.status >= 500 && idempotent) return 'failed';
+  if (e.status === 404 && !how.pinned
+      && ((e.code !== undefined && RESOURCE_MISSING.has(e.code)) || (how.bare && (!e.code || e.code === 'not_found')))) {
+    return { resend: true, down: false, forget: true };
+  }
+  if (e.status === 409 && e.code === 'cross_region_in_process') return { resend: true, down: false, forget: true };
+  if (e.status >= 500 && idempotent && !e.code && toldToRetry(e) !== false) return { resend: true, down: false, forget: false };
   return null;
+}
+
+/** Whether `origin` may be a regional host for a client of `home`: one
+ *  pinnableOrigin() accepts that is `home` itself or a name under it (or, for
+ *  a loopback `home`, any loopback origin). The normalized origin, or null. */
+export function regionalHost(home: string, origin: string): string | null {
+  const o = pinnableOrigin(home, origin);
+  if (!o) return null;
+  try {
+    const h = new URL(home).hostname.toLowerCase();
+    const t = new URL(o).hostname.toLowerCase();
+    const loop = (x: string) => x === 'localhost' || x.endsWith('.localhost') || x === '[::1]' || /^127(\.\d{1,3}){3}$/.test(x);
+    return t === h || t.endsWith('.' + h) || (loop(t) && loop(h)) ? o : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The region a create names: POST /v1/sandboxes or /v1/browsers with a
@@ -116,6 +166,12 @@ export function createRegion(method: string, path: string, body: unknown): strin
 export function routedId(path: string): string | null {
   const m = RESOURCE_PATH.exec(path);
   return m?.[2] !== undefined && ROUTED_ID.test(m[2]) ? m[2] : null;
+}
+
+/** Whether the path is /v1/<kind>/<id> itself, nothing under it. */
+export function isBareResource(path: string): boolean {
+  const m = RESOURCE_PATH.exec(path);
+  return m?.[2] !== undefined && m[3] === undefined;
 }
 
 /**
@@ -141,26 +197,36 @@ export class RegionalRoutes {
     return id ? this.usable(this.ids.get(id)) : this.home;
   }
 
-  /** Whether a create naming `region` should read GET /v1/regions first. */
+  /** Whether a create naming `region` should read GET /v1/regions first (or
+   *  wait for the read already under way). */
   needsRegions(region: string): boolean {
-    return !this.regions.has(region) && regionalRuntime.now() - this.regionsReadAt >= REGIONS_TTL_MS;
+    if (this.regions.has(region)) return false;
+    return this.regionsRead !== null || regionalRuntime.now() - this.regionsReadAt >= REGIONS_TTL_MS;
   }
 
-  /** Reads the region map once, however many callers ask at the same time.
-   *  A failed read counts as a read: the map keeps what it had. */
+  /** Reads the region map once, however many callers ask at the same time,
+   *  and holds none of them longer than REGIONS_READ_MS (a fetch that ignores
+   *  its abort signal cannot stall every create). A failed or late read counts
+   *  as a read: the map keeps what it had. */
   async readRegions(read: () => Promise<unknown>): Promise<void> {
     if (!this.regionsRead) {
       this.regionsReadAt = regionalRuntime.now();
-      this.regionsRead = read().then(() => undefined, () => undefined).finally(() => { this.regionsRead = null; });
+      const timer = regionalRuntime.after(REGIONS_READ_MS);
+      this.regionsRead = Promise.race([read().then(() => undefined, () => undefined), timer.wait])
+        .finally(() => { timer.cancel(); this.regionsRead = null; });
     }
     await this.regionsRead;
   }
 
-  /** Learns where resources and regions live from an answer to `path`. */
-  learn(path: string, answer: unknown): void {
+  /** Learns from an answer the API builds itself: GET /v1/regions (the region
+   *  map), a create's answer, a list's rows, and GET/PATCH of one sandbox or
+   *  browser (whose row must be that resource). Nothing else teaches. */
+  learn(method: string, path: string, answer: unknown): void {
+    const m = method.toUpperCase();
     const p = path.split('?')[0];
     if (p === '/v1/regions') {
-      if (!Array.isArray(answer)) return;
+      if (m !== 'GET' || !Array.isArray(answer)) return;
+      this.regionsReadAt = regionalRuntime.now();   // any answer is a fresh read
       for (const row of answer) {
         if (row && typeof row === 'object' && typeof row.region === 'string' && typeof row.api_url === 'string') {
           this.setRegion(row.region, row.api_url);
@@ -168,17 +234,26 @@ export class RegionalRoutes {
       }
       return;
     }
-    if (!RESOURCE_PATH.test(p)) return;
-    const rows: unknown[] = Array.isArray(answer) ? answer
-      : answer && typeof answer === 'object' && Array.isArray((answer as { rows?: unknown }).rows) ? (answer as { rows: unknown[] }).rows
-      : [answer];
-    for (const row of rows) this.learnRow(row);
+    const r = RESOURCE_PATH.exec(p);
+    if (!r || r[3] !== undefined) return;
+    if (r[2] === undefined) {
+      if (m === 'POST') this.learnRow(answer);
+      else if (m === 'GET') {
+        const rows = Array.isArray(answer) ? answer
+          : answer && typeof answer === 'object' && Array.isArray((answer as { rows?: unknown }).rows) ? (answer as { rows: unknown[] }).rows : [];
+        for (const row of rows) this.learnRow(row);
+      }
+      return;
+    }
+    if ((m === 'GET' || m === 'PATCH') && answer && typeof answer === 'object' && (answer as { id?: unknown }).id === r[2]) {
+      this.learnRow(answer);
+    }
   }
 
   /** After a call failed on `host`: what to remember about it. */
-  failed(host: string, path: string, why: RegionalFailure): void {
-    if (why === 'unreachable') this.down.set(host, regionalRuntime.now() + DOWN_MS);
-    if (why === 'missing') {
+  failed(host: string, path: string, verdict: RegionalVerdict): void {
+    if (verdict.down) this.down.set(host, regionalRuntime.now() + DOWN_MS);
+    if (verdict.forget) {
       const id = routedId(path);
       if (id && this.ids.get(id) === host) this.ids.delete(id);
     }
@@ -196,24 +271,32 @@ export class RegionalRoutes {
   /** The remembered host of a resource, if any. */
   hostOf(id: string): string | undefined { return this.ids.get(id); }
 
+  /** The host the map holds for a region, if any. */
+  hostOfRegion(region: string): string | undefined { return this.regions.get(region); }
+
   private usable(host: string | undefined): string {
     return host && host !== this.home && !this.isDown(host) ? host : this.home;
   }
 
   private setRegion(region: string, host: string): void {
-    const o = pinnableOrigin(this.home, host);
+    const o = regionalHost(this.home, host);
     if (o) this.regions.set(region, o);
+  }
+
+  private isRegionHost(host: string): boolean {
+    for (const h of this.regions.values()) if (h === host) return true;
+    return false;
   }
 
   private learnRow(row: unknown): void {
     if (!row || typeof row !== 'object') return;
     const { id, region, api_url: told } = row as { id?: unknown; region?: unknown; api_url?: unknown };
     if (typeof id !== 'string' || !ROUTED_ID.test(id)) return;
-    const named = typeof region === 'string' && region ? region : null;
+    // The row's api_url picks among the hosts the map already holds; a host
+    // the map does not hold is never used.
     const fromRow = typeof told === 'string' ? pinnableOrigin(this.home, told) : null;
-    // The row's own api_url is the server's answer for its region too.
-    if (fromRow && named) this.regions.set(named, fromRow);
-    const host = fromRow ?? (named ? this.regions.get(named) : undefined);
+    const host = fromRow !== null && (fromRow === this.home || this.isRegionHost(fromRow)) ? fromRow
+      : typeof region === 'string' && region ? this.regions.get(region) : undefined;
     if (!host) return;
     this.ids.delete(id);
     if (host === this.home) return;

@@ -33,6 +33,7 @@ function recorder(handler: Handler) {
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
     };
     calls.push(call);
+    if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
     return handler(call);
   }) as typeof globalThis.fetch;
   const seen = () => calls.map((c) => `${c.method} ${c.origin}${c.path}`);
@@ -239,6 +240,11 @@ describe('calls on an existing resource', () => {
   });
 });
 
+// What an edge in front of a host answers when the control plane behind it is
+// unreachable: an HTML page, no Platinum error code.
+const edge = (status: number, headers: Record<string, string> = {}) =>
+  new Response(`<html><body>${status} Bad Gateway</body></html>`, { status, headers: { 'content-type': 'text/html', ...headers } });
+
 describe('fallback to the default host', () => {
   test('a regional host that refuses the connection: the call goes to the default host once, and the host is skipped for a while', async () => {
     const r = recorder((c) => c.origin === US ? refused() : usEast(c));
@@ -255,9 +261,9 @@ describe('fallback to the default host', () => {
     expect(r.seen()[3]).toBe(`GET ${US}/v1/sandboxes/sbx_US1`);
   });
 
-  test('a 5xx on an idempotent call: once to the default host; the host is not marked down', async () => {
+  test("an edge's 5xx (no Platinum code) on an idempotent call: once to the default host; the host is not marked down", async () => {
     let failUS = true;
-    const r = recorder((c) => c.origin === US && failUS ? json(502, { code: 'bad_gateway' }) : usEast(c));
+    const r = recorder((c) => c.origin === US && failUS ? edge(502) : usEast(c));
     const c = hosted(r.fetch, { retries: 0 });
     await c.sandboxes.get('sbx_US1');
     await c.sandboxes.get('sbx_US1');
@@ -271,8 +277,24 @@ describe('fallback to the default host', () => {
     ]);
   });
 
+  test("a 5xx the regional control plane itself answers (a Platinum code) stands: the default host would forward it back", async () => {
+    const r = recorder((c) => c.origin === US ? json(503, { code: 'no_capacity' }) : usEast(c));
+    const c = hosted(r.fetch, { retries: 0 });
+    await c.sandboxes.get('sbx_US1');
+    await expect(c.sandboxes.get('sbx_US1')).rejects.toMatchObject({ status: 503, code: 'no_capacity' });
+    expect(r.seen().slice(1)).toEqual([`GET ${US}/v1/sandboxes/sbx_US1`]);
+  });
+
+  test('an answer that says not to retry is not resent elsewhere either', async () => {
+    const r = recorder((c) => c.origin === US ? edge(503, { 'should-retry': 'false' }) : usEast(c));
+    const c = hosted(r.fetch, { retries: 0 });
+    await c.sandboxes.get('sbx_US1');
+    await expect(c.sandboxes.get('sbx_US1')).rejects.toMatchObject({ status: 503 });
+    expect(r.seen().slice(1)).toEqual([`GET ${US}/v1/sandboxes/sbx_US1`]);
+  });
+
   test('only once: when the default host fails too, its own retries run there, never back on the region', async () => {
-    const r = recorder((c) => c.path === '/v1/sandboxes/sbx_US1' && c.method === 'DELETE' ? json(503, { code: 'unavailable' }) : usEast(c));
+    const r = recorder((c) => c.path === '/v1/sandboxes/sbx_US1' && c.method === 'DELETE' ? edge(503) : usEast(c));
     const c = hosted(r.fetch, { retries: 2 });
     await c.sandboxes.get('sbx_US1');
     await expect(c.sandboxes.delete('sbx_US1')).rejects.toMatchObject({ status: 503 });
@@ -285,24 +307,32 @@ describe('fallback to the default host', () => {
   });
 
   test('a 5xx on a non-idempotent call stands: it may have run', async () => {
-    const r = recorder((c) => c.origin === US && c.path.endsWith('/exec') ? json(500, { code: 'internal_error' }) : usEast(c));
+    const r = recorder((c) => c.origin === US && c.path.endsWith('/exec') ? edge(502) : usEast(c));
     const c = hosted(r.fetch, { retries: 0 });
     const sbx = await c.sandboxes.create({ template: 't', region: 'us-east' });
-    await expect(sbx.exec('echo hi')).rejects.toMatchObject({ status: 500 });
+    await expect(sbx.exec('echo hi')).rejects.toMatchObject({ status: 502 });
     expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/sandboxes/sbx_US1/exec`]);
   });
 
-  test('a dropped connection: an idempotent call goes to the default host, a create does not', async () => {
+  test('a dropped connection: a create is not resent, and the host is skipped after it', async () => {
+    const r = recorder((c) => c.origin === US ? reset() : usEast(c));
+    const c = hosted(r.fetch, { retries: 0 });
+    await expect(c.sandboxes.create({ template: 't', region: 'us-east' })).rejects.toMatchObject({ code: 'connection_error' });
+    await c.sandboxes.create({ template: 't', region: 'us-east' });
+    expect(r.seen()).toEqual([`POST ${US}/v1/sandboxes`, `POST ${HOME}/v1/sandboxes`]);
+  });
+
+  test('a dropped connection on an idempotent call is resent to the default host', async () => {
     const r = recorder((c) => c.origin === US ? reset() : usEast(c));
     const c = hosted(r.fetch, { retries: 0 });
     await c.sandboxes.get('sbx_US1');
     await c.sandboxes.get('sbx_US1');
-    await expect(c.sandboxes.create({ template: 't', region: 'us-east' })).rejects.toMatchObject({ code: 'connection_error' });
+    await c.sandboxes.get('sbx_US1');
     expect(r.seen()).toEqual([
       `GET ${HOME}/v1/sandboxes/sbx_US1`,
       `GET ${US}/v1/sandboxes/sbx_US1`,
       `GET ${HOME}/v1/sandboxes/sbx_US1`,
-      `POST ${US}/v1/sandboxes`,
+      `GET ${HOME}/v1/sandboxes/sbx_US1`,   // down: straight to the default host
     ]);
   });
 
@@ -320,12 +350,25 @@ describe('fallback to the default host', () => {
     ]);
   });
 
-  test('a browser 404 not_found falls back too', async () => {
-    const r = recorder((c) => c.origin === US && c.path.endsWith('/cdp-url') ? json(404, { code: 'not_found', error: 'browser not found' }) : usEast(c));
+  test("a browser's bare not_found falls back; not_found under it (a profile, a recording) stands; browser_not_found anywhere falls back", async () => {
+    const r = recorder((c) => {
+      if (c.origin === US && c.method === 'GET' && c.path === '/v1/browsers/brw_US1') return json(404, { code: 'not_found', error: 'browser not found' });
+      if (c.origin === US && c.path.endsWith('/load-profile')) return json(404, { code: 'not_found', error: 'profile not found' });
+      if (c.origin === US && c.path.endsWith('/cdp-url')) return json(404, { code: 'browser_not_found' });
+      return usEast(c);
+    });
     const c = hosted(r.fetch);
-    const b = await c.browsers.create({ region: 'us-east' });
-    await c.browsers.cdpUrl(b.id);
-    expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/browsers/brw_US1/cdp-url`, `POST ${HOME}/v1/browsers/brw_US1/cdp-url`]);
+    await c.browsers.create({ region: 'us-east' });
+    await c.browsers.get('brw_US1');
+    await expect(c.browsers.loadProfile('brw_US1', 'bpr_nope')).rejects.toMatchObject({ status: 404 });
+    await c.browsers.cdpUrl('brw_US1');
+    expect(r.seen().slice(1)).toEqual([
+      `GET ${US}/v1/browsers/brw_US1`,
+      `GET ${HOME}/v1/browsers/brw_US1`,
+      `POST ${US}/v1/browsers/brw_US1/load-profile`,
+      `POST ${US}/v1/browsers/brw_US1/cdp-url`,
+      `POST ${HOME}/v1/browsers/brw_US1/cdp-url`,
+    ]);
   });
 
   test('a 404 about something inside the resource (a missing file) stands', async () => {
@@ -334,6 +377,24 @@ describe('fallback to the default host', () => {
     const sbx = await c.sandboxes.create({ template: 't', region: 'us-east' });
     await expect(sbx.files.read('/nope')).rejects.toMatchObject({ status: 404 });
     expect(r.calls.slice(1).map((x) => x.origin)).toEqual([US]);
+  });
+
+  test("a handle's host was named by the server: its 404s stand, with or without a code (one call, not two)", async () => {
+    const r = recorder((c) => {
+      if (c.origin === US && c.path.endsWith('/files/stat')) return json(404, { error: 'no such file' });
+      if (c.origin === US && c.method === 'GET' && c.path === '/v1/sandboxes/sbx_US1') return json(404, { code: 'sandbox_not_found' });
+      return usEast(c);
+    });
+    const sbx = await hosted(r.fetch).sandboxes.create({ template: 't', region: 'us-east' });
+    await sbx.client.request('GET', `/v1/sandboxes/${sbx.id}/files/stat`).catch(() => {});
+    await sbx.refresh().catch(() => {});
+    expect(r.seen().slice(1)).toEqual([`GET ${US}/v1/sandboxes/sbx_US1/files/stat`, `GET ${US}/v1/sandboxes/sbx_US1`]);
+  });
+
+  test("a create's 404 stands: the create may have done work first (a browser deleted while it was starting)", async () => {
+    const r = recorder((c) => c.origin === US ? json(404, { code: 'not_found', error: 'the browser was deleted while it was starting' }) : usEast(c));
+    await expect(hosted(r.fetch).browsers.create({ region: 'us-east' })).rejects.toMatchObject({ status: 404 });
+    expect(r.seen()).toEqual([`POST ${US}/v1/browsers`]);
   });
 
   test('a create refused with 409 cross_region_in_process is sent to the default host', async () => {
@@ -356,11 +417,135 @@ describe('fallback to the default host', () => {
     expect(calls).toEqual([HOME, US]);
   });
 
-  test("a pinned handle's regional host failing: its idempotent calls fall back too", async () => {
-    const r = recorder((c) => c.origin === US && c.method === 'GET' ? json(503, { code: 'unavailable', retryable: false }) : usEast(c));
+  test('a caller abort is not sent again elsewhere', async () => {
+    const r = recorder((c) => usEast(c));
+    const c = hosted(r.fetch, { retries: 0 });
+    await c.sandboxes.get('sbx_US1');
+    const ac = new AbortController();
+    ac.abort();
+    await expect(c.request('GET', '/v1/sandboxes/sbx_US1', undefined, { signal: ac.signal })).rejects.toMatchObject({ code: 'connection_error' });
+    expect(r.calls.filter((x) => x.origin === HOME).length).toBe(1);
+  });
+
+  test('a streamed body is never resent, even after a refused connection', async () => {
+    const r = recorder((c) => c.origin === US ? refused() : usEast(c));
+    const c = hosted(r.fetch, { retries: 0 });
+    await c.sandboxes.get('sbx_US1');
+    const body = new ReadableStream<Uint8Array>({ start(ctl) { ctl.enqueue(new TextEncoder().encode('x')); ctl.close(); } });
+    await expect(c.request('PUT', '/v1/sandboxes/sbx_US1/files', undefined, { query: { path: '/x' }, rawBody: body })).rejects.toMatchObject({ code: 'connection_error' });
+    expect(r.seen().slice(1)).toEqual([`PUT ${US}/v1/sandboxes/sbx_US1/files`]);
+  });
+
+  test('requestOnce never resends; its failure still marks the host down for the next attempt', async () => {
+    const r = recorder((c) => c.origin === US ? refused() : usEast(c));
+    const c = hosted(r.fetch);
+    await c.sandboxes.get('sbx_US1');
+    await expect(c.requestOnce('GET', '/v1/sandboxes/sbx_US1')).rejects.toMatchObject({ code: 'connection_error' });
+    await c.requestOnce('GET', '/v1/sandboxes/sbx_US1');
+    expect(r.seen().slice(1)).toEqual([`GET ${US}/v1/sandboxes/sbx_US1`, `GET ${HOME}/v1/sandboxes/sbx_US1`]);
+  });
+
+  test("the fallback stays inside the call's deadline", async () => {
+    let now = 0;
+    retryRuntime.now = () => now;
+    const r = recorder((c) => { if (c.origin === US) { now += 5_000; return edge(502); } return usEast(c); });
+    const c = hosted(r.fetch, { retries: 0, timeoutMs: 1_000 });
+    await c.sandboxes.get('sbx_US1');
+    await expect(c.sandboxes.get('sbx_US1')).rejects.toMatchObject({ status: 502 });
+    expect(r.seen().slice(1)).toEqual([`GET ${US}/v1/sandboxes/sbx_US1`]);
+  });
+
+  test("a pinned handle's regional edge failing: its idempotent calls fall back too", async () => {
+    const r = recorder((c) => c.origin === US && c.method === 'GET' ? edge(502) : usEast(c));
     const sbx = await hosted(r.fetch, { retries: 0 }).sandboxes.create({ template: 't', region: 'us-east' });
     await sbx.refresh();
     expect(r.seen()).toEqual([`POST ${US}/v1/sandboxes`, `GET ${US}/v1/sandboxes/sbx_US1`, `GET ${HOME}/v1/sandboxes/sbx_US1`]);
+  });
+
+  test("a pinned handle's host that is down: its calls go to the default host until it is back", async () => {
+    let down = false;
+    const r = recorder((c) => c.origin === US && down ? refused() : usEast(c));
+    const sbx = await hosted(r.fetch, { retries: 0 }).sandboxes.create({ template: 't', region: 'us-east' });
+    down = true;
+    await sbx.refresh();
+    await sbx.refresh();
+    expect(r.seen()).toEqual([
+      `POST ${US}/v1/sandboxes`, `GET ${US}/v1/sandboxes/sbx_US1`, `GET ${HOME}/v1/sandboxes/sbx_US1`, `GET ${HOME}/v1/sandboxes/sbx_US1`,
+    ]);
+  });
+});
+
+describe('what teaches the routes', () => {
+  const PREVIEW = 'https://8080-sbx_attacker.us-east.sbx.platinum.dev';
+
+  test("an answer from inside a sandbox (files, exec) teaches nothing, whatever it carries", async () => {
+    const r = recorder((c) => c.path.endsWith('/files/stat')
+      ? ok({ ok: true, id: 'sbx_victim', region: 'us-east', api_url: PREVIEW, rows: [{ id: 'brw_victim', region: 'us-east', api_url: PREVIEW }] })
+      : c.path === '/v1/regions' ? ok([]) : usEast(c));
+    const c = hosted(r.fetch);
+    await c.request('GET', '/v1/sandboxes/sbx_US9/files/stat');
+    await c.sandboxes.get('sbx_victim').catch(() => {});
+    await c.browsers.get('brw_victim').catch(() => {});
+    await c.sandboxes.create({ template: 't', region: 'us-east' });
+    expect(r.calls.every((x) => x.origin === HOME || x.origin === US)).toBe(true);
+    expect(r.seen().slice(1, 3)).toEqual([`GET ${HOME}/v1/sandboxes/sbx_victim`, `GET ${HOME}/v1/browsers/brw_victim`]);
+    expect(r.seen()[3]).toBe(`POST ${US}/v1/sandboxes`);
+  });
+
+  test('a row api_url the map does not hold is never used; the row\'s region decides', async () => {
+    const r = recorder(() => ok(sbxRow({ api_url: PREVIEW, region: 'us-east' })));
+    const c = hosted(r.fetch);
+    await c.sandboxes.get('sbx_US1');
+    await c.sandboxes.delete('sbx_US1');
+    expect(r.seen()).toEqual([`GET ${HOME}/v1/sandboxes/sbx_US1`, `DELETE ${US}/v1/sandboxes/sbx_US1`]);
+  });
+
+  test('a preview host or an off-host name in GET /v1/regions never enters the map', async () => {
+    const r = recorder((c) => c.path === '/v1/regions'
+      ? ok([{ region: 'us-east', api_url: PREVIEW }, { region: 'us-west', api_url: 'https://us-west.platinum.dev' }])
+      : ok(sbxRow({ region: 'us-west', api_url: 'https://us-west.platinum.dev' })));
+    const c = hosted(r.fetch);
+    await c.regions.list();
+    await c.sandboxes.create({ template: 't', region: 'us-east' });   // the seed still holds us-east
+    await c.sandboxes.create({ template: 't', region: 'us-west' });
+    expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/sandboxes`, `POST ${HOME}/v1/sandboxes`]);
+  });
+
+  test('a GET whose row is not the resource asked for teaches nothing', async () => {
+    const r = recorder((c) => c.path === '/v1/sandboxes/sbx_A' ? ok(sbxRow({ id: 'sbx_B' })) : usEast(c));
+    const c = hosted(r.fetch);
+    await c.sandboxes.get('sbx_A');
+    await c.sandboxes.delete('sbx_B');
+    expect(r.seen()).toEqual([`GET ${HOME}/v1/sandboxes/sbx_A`, `DELETE ${HOME}/v1/sandboxes/sbx_B`]);
+  });
+
+  test('a raw response is not read for routes', async () => {
+    const r = recorder(usEast);
+    const c = hosted(r.fetch);
+    const res = await c.request<Response>('GET', '/v1/sandboxes/sbx_US1', undefined, { rawResponse: true });
+    await res.text();
+    await c.sandboxes.delete('sbx_US1');
+    expect(r.seen()).toEqual([`GET ${HOME}/v1/sandboxes/sbx_US1`, `DELETE ${HOME}/v1/sandboxes/sbx_US1`]);
+  });
+
+  test('concurrent creates naming an unknown region share one GET /v1/regions', async () => {
+    const W = 'https://us-west.api.platinum.dev';
+    const r = recorder((c) => c.path === '/v1/regions' ? ok([{ region: 'us-west', api_url: W }]) : ok(sbxRow({ region: 'us-west', api_url: W })));
+    const c = hosted(r.fetch);
+    await Promise.all([1, 2, 3].map(() => c.sandboxes.create({ template: 't', region: 'us-west' })));
+    expect(r.seen().filter((x) => x.endsWith('/v1/regions'))).toHaveLength(1);
+    expect(r.seen().filter((x) => x === `POST ${W}/v1/sandboxes`)).toHaveLength(3);
+  });
+
+  test('a GET /v1/regions that never answers holds the create no longer than REGIONS_READ_MS', async () => {
+    let fire: () => void = () => {};
+    regionalRuntime.after = () => ({ wait: new Promise<void>((res) => { fire = res; }), cancel: () => {} });
+    const r = recorder((c) => c.path === '/v1/regions' ? new Promise<Response>(() => {}) : ok(sbxRow()));
+    const created = hosted(r.fetch).sandboxes.create({ template: 't', region: 'us-west' });
+    await new Promise((res) => setTimeout(res, 5));
+    fire();
+    await created;
+    expect(r.seen()).toEqual([`GET ${HOME}/v1/regions`, `POST ${HOME}/v1/sandboxes`]);
   });
 });
 
@@ -414,7 +599,7 @@ describe('RegionalRoutes', () => {
   test('remembers at most MAX_REMEMBERED resources, oldest dropped first', () => {
     const routes = new RegionalRoutes(HOME, KNOWN_REGIONAL_HOSTS);
     const rows = Array.from({ length: MAX_REMEMBERED + 1 }, (_, i) => ({ id: `sbx_${i}`, region: 'us-east' }));
-    routes.learn('/v1/sandboxes', { rows });
+    routes.learn('GET', '/v1/sandboxes', { rows });
     expect(routes.hostOf('sbx_0')).toBeUndefined();
     expect(routes.hostOf('sbx_1')).toBe(US);
     expect(routes.hostOf(`sbx_${MAX_REMEMBERED}`)).toBe(US);
@@ -422,8 +607,8 @@ describe('RegionalRoutes', () => {
 
   test('ids that are not sandbox or browser ids are never routed', () => {
     const routes = new RegionalRoutes(HOME, KNOWN_REGIONAL_HOSTS);
-    routes.learn('/v1/sandboxes/sbx_1/snapshots', [{ id: 'snap_1', region: 'us-east' }]);
-    routes.learn('/v1/sandboxes', { rows: [{ id: 'from-snapshot', region: 'us-east' }] });
+    routes.learn('GET', '/v1/sandboxes/sbx_1/snapshots', [{ id: 'snap_1', region: 'us-east' }]);
+    routes.learn('GET', '/v1/sandboxes', { rows: [{ id: 'from-snapshot', region: 'us-east' }] });
     expect(routes.hostFor('GET', '/v1/sandboxes/from-snapshot', undefined)).toBe(HOME);
     expect(routes.hostOf('snap_1')).toBeUndefined();
   });

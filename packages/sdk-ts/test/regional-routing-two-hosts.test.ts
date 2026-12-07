@@ -15,7 +15,8 @@ type Row = { id: string; region: string; kind: 'sandbox' | 'browser'; deleted: b
 const rows = new Map<string, Row>();
 const hits = { home: [] as string[], regional: [] as string[] };
 let forwards = 0;
-let regionalStatus = 0;     // when set, the regional host answers every request with it
+let regionalStatus = 0;     // when set, the regional EDGE answers every client request with it (no Platinum code)
+let cpStatus = 0;           // when set, the regional CONTROL PLANE answers every request with it (a Platinum code)
 let seq = 0;
 
 let home: Server;
@@ -39,8 +40,10 @@ function controlPlane(mine: 'eu-west' | 'us-east', log: string[]) {
     log.push(`${req.method} ${url.pathname}`);
     // A failing regional edge: requests from clients fail, the control planes' own hop does not.
     if (mine === 'us-east' && regionalStatus && req.headers.get('x-pt-proxied') !== '1') {
-      return json(regionalStatus, { code: 'unavailable', retryable: false });
+      return new Response(`<html>${regionalStatus} Bad Gateway</html>`, { status: regionalStatus, headers: { 'content-type': 'text/html' } });
     }
+    // The regional control plane itself refusing: every caller, forwarded or not, gets the same answer.
+    if (mine === 'us-east' && cpStatus) return json(cpStatus, { code: 'no_capacity', error: 'no placeable host' });
     if (url.pathname === '/v1/regions') return json(200, [{ region: 'eu-west', label: 'EU West', api_url: HOME }, { region: 'us-east', label: 'US East', api_url: PUBLIC_REGIONAL }]);
     const m = /^\/v1\/(sandboxes|browsers)(?:\/([^/]+))?(\/.*)?$/.exec(url.pathname);
     if (!m) return json(404, { code: 'not_found' });
@@ -95,7 +98,7 @@ afterAll(() => { home.stop(true); regional.stop(true); });
 beforeEach(() => {
   __resetRegionalRoutes();
   hits.home.length = 0; hits.regional.length = 0;
-  forwards = 0; regionalStatus = 0;
+  forwards = 0; regionalStatus = 0; cpStatus = 0;
   PUBLIC_REGIONAL = REGIONAL;
 });
 
@@ -166,6 +169,15 @@ describe('two hosts, real sockets', () => {
     expect(hits.home.filter((h) => h.startsWith('GET /v1/sandboxes/')).length).toBe(1);
   });
 
+  test("the regional control plane's own 503 stands: the default host would only forward it back", async () => {
+    const c = client();
+    const sbx = await c.sandboxes.create({ template: 't', region: 'us-east' });
+    cpStatus = 503;
+    const before = hits.home.length;
+    await expect(c.sandboxes.get(sbx.id)).rejects.toMatchObject({ status: 503, code: 'no_capacity' });
+    expect(hits.home.length).toBe(before);
+  });
+
   test('a regional 5xx on exec does not resend it: the command may have run', async () => {
     const c = client();
     const sbx = await c.sandboxes.create({ template: 't', region: 'us-east' });
@@ -176,9 +188,10 @@ describe('two hosts, real sockets', () => {
 
   test('a resource the regional host does not have: 404 there, found through the default host', async () => {
     const c = client();
+    await c.regions.list();                       // the region map: us-east → the regional host
     const eu = await c.sandboxes.create({ template: 't' });
-    // Teach the SDK a wrong home for it, as a stale answer would.
-    c._routes!.learn('/v1/sandboxes', { rows: [{ id: eu.id, region: 'us-east', api_url: REGIONAL }] });
+    // Teach the SDK a wrong home for it, as a stale list row would.
+    c._routes!.learn('GET', '/v1/sandboxes', { rows: [{ id: eu.id, region: 'us-east', api_url: REGIONAL }] });
     const got = await c.sandboxes.get(eu.id);
     expect(got.id).toBe(eu.id);
     expect(hits.regional).toEqual([`GET /v1/sandboxes/${eu.id}`]);

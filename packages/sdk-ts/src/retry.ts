@@ -58,6 +58,14 @@ export function failedToConnect(e: PlatinumConnectionError): boolean {
   return false;
 }
 
+/** What the server said about sending the request again: its `Should-Retry`
+ *  header, else `retryable` in the body; undefined when it said neither. */
+export function toldToRetry(e: unknown): boolean | undefined {
+  if (!e || typeof e !== 'object') return undefined;
+  const told = hints.get(e)?.shouldRetry ?? field((e as PlatinumError).body, 'retryable');
+  return told === true || told === false ? told : undefined;
+}
+
 /** Whether a request that failed with e may be sent again. */
 export function shouldRetry(e: unknown, method: string): boolean {
   if (!(e instanceof PlatinumError)) return false;
