@@ -1,0 +1,182 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-fast-claim",
+ "pr": 4315,
+ "commit": "9df2f6c131d82bfb0f6a374919e5f04fa539cdea",
+ "claim": "With browserFastClaim, a pooled browser create waits for 1 database round trip instead of 4 (viewport 3 instead of 8); behind 9.5 ms RTT its p50 drops 55 -> 19 ms. Off by default.",
+ "metrics": [
+  {
+   "name": "round trips of a plain pooled create, request path with API-key auth and write gate, caches hot",
+   "unit": "round trips",
+   "before": 4,
+   "after": 1,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/platinum_test (Postgres 18, both migration lanes) /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/browsers/warmPool.fastClaim.int.test.ts: [fast-claim] plain flag off: hot 4 round trips; flag on: hot 1 round trips (test/roundTrips.ts clock, every reply held back 10 ms; the most any of 5 waited for)"
+  },
+  {
+   "name": "sequential database round trips of a pooled create with an Idempotency-Key",
+   "unit": "round trips",
+   "before": 5,
+   "after": 2,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/platinum_test (Postgres 18, both migration lanes) /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/browsers/warmPool.fastClaim.int.test.ts: [fast-claim] keyed (Idempotency-Key) flag off: hot 5; flag on: hot 2"
+  },
+  {
+   "name": "sequential database round trips of a pooled create with the managed proxy (US bucket)",
+   "unit": "round trips",
+   "before": 5,
+   "after": 1,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/platinum_test (Postgres 18, both migration lanes) /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/browsers/warmPool.fastClaim.int.test.ts: [fast-claim] managed proxy (US) flag off: hot 5; flag on: hot 1"
+  },
+  {
+   "name": "sequential database round trips of a pooled create with a viewport (guest step faked)",
+   "unit": "round trips",
+   "before": 8,
+   "after": 3,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/platinum_test (Postgres 18, both migration lanes) /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/browsers/warmPool.fastClaim.int.test.ts: [fast-claim] viewport 800x600 flag off: hot 8; flag on: hot 3"
+  },
+  {
+   "name": "sequential database round trips of a plain pooled create, org caches cold (no write in 3 s)",
+   "unit": "round trips",
+   "before": 5,
+   "after": 3,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/platinum_test (Postgres 18, both migration lanes) /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/browsers/warmPool.fastClaim.int.test.ts: [fast-claim] plain flag off: cold org caches 5; flag on: cold org caches 3"
+  },
+  {
+   "name": "plain pooled create, request to answer, behind a 9.5 ms RTT database",
+   "unit": "ms p50",
+   "before": 55,
+   "after": 19,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55621 55611 4.75 (a TCP proxy holding every chunk 4.75 ms each way: 9.5 ms a round trip, the us-east CP to its database); cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55621/platinum_test_meas bun test of a copy of warmPool.fastClaim.int.test.ts's request path without the round-trip clock, 20 hot and 10 cold-cache creates per case, flag off, on, off, on: [measure] plain off hot p50 55 p90 64, on p50 19 p90 21 (second round off 52, on 17)"
+  },
+  {
+   "name": "pooled create with an Idempotency-Key, behind a 9.5 ms RTT database",
+   "unit": "ms p50",
+   "before": 62,
+   "after": 28,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55621 55611 4.75 (a TCP proxy holding every chunk 4.75 ms each way: 9.5 ms a round trip, the us-east CP to its database); cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55621/platinum_test_meas bun test of a copy of warmPool.fastClaim.int.test.ts's request path without the round-trip clock, 20 hot and 10 cold-cache creates per case, flag off, on, off, on: [measure] keyed off hot p50 62, on p50 28 (second round 62, 28)"
+  },
+  {
+   "name": "pooled create with the managed proxy, behind a 9.5 ms RTT database",
+   "unit": "ms p50",
+   "before": 62,
+   "after": 17,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55621 55611 4.75 (a TCP proxy holding every chunk 4.75 ms each way: 9.5 ms a round trip, the us-east CP to its database); cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55621/platinum_test_meas bun test of a copy of warmPool.fastClaim.int.test.ts's request path without the round-trip clock, 20 hot and 10 cold-cache creates per case, flag off, on, off, on: [measure] managed off hot p50 62, on p50 17 (second round 61, 17)"
+  },
+  {
+   "name": "pooled create with a viewport (guest step faked), behind a 9.5 ms RTT database",
+   "unit": "ms p50",
+   "before": 102,
+   "after": 44,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55621 55611 4.75 (a TCP proxy holding every chunk 4.75 ms each way: 9.5 ms a round trip, the us-east CP to its database); cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55621/platinum_test_meas bun test of a copy of warmPool.fastClaim.int.test.ts's request path without the round-trip clock, 20 hot and 10 cold-cache creates per case, flag off, on, off, on: [measure] viewport off hot p50 102, on p50 44 (second round 101, 42)"
+  },
+  {
+   "name": "plain pooled create, org caches cold, behind a 9.5 ms RTT database",
+   "unit": "ms p50",
+   "before": 66,
+   "after": 41,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55621 55611 4.75 (a TCP proxy holding every chunk 4.75 ms each way: 9.5 ms a round trip, the us-east CP to its database); cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55621/platinum_test_meas bun test of a copy of warmPool.fastClaim.int.test.ts's request path without the round-trip clock, 20 hot and 10 cold-cache creates per case, flag off, on, off, on: [measure] plain off cold-org p50 66, on cold-org p50 41 (second round 63, 41)"
+  },
+  {
+   "name": "pooled browser create on Dev (main, its database local to the CP), client-side from the PTXP box",
+   "unit": "ms p50",
+   "before": 75,
+   "n_before": 20,
+   "where": "dev",
+   "source": "python3 -I dev_create.py 20 (POST /v1/browsers with ~/.config/pt-climb/dev.key, each deleted; 20 of 20 served from the warm pool, min 53 max 112; GET /health p50 57 ms from the same box), 2026-12-07"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/warmPool.fastClaim.int.test.ts (15 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(fresh Postgres 18, both migration lanes) bun test src/browsers/warmPool.fastClaim.int.test.ts: 15 pass (round trips per case; parity with the default claim; replay and same-key race; room, credit, residential and unmoved refusals roll back; a deleted viewport browser not handed out)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the 8 changed code files restored from main (config key and test kept, a no-op __resetKeptTemplatesForTests): the 4 round-trip tests fail with flag-on counts equal to off (plain 4 > 1, keyed 5 > 2, managed 5 > 1, viewport 8 > 3); the 11 parity and refusal tests pass, as both modes ran the default claim"
+  },
+  {
+   "id": "apps/api/src/billingGate.refusal.int.test.ts (2 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/platinum_test bun test src/billingGate.refusal.int.test.ts: 2 pass (creditGateRefusal vs creditGateBlockReason over 192 org states x 6 enforcement settings = 1152 comparisons; residentialPaidRefusal vs residentialProxyPaidFor over 192 states; an override decides without a statement)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/warmPool.guard.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/warmPool.guard.test.ts: 3 pass (browserFastClaimEnabled named in NOT_IN_KEY: it changes how a claim is made, not the pooled browser)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_fast_claim.py::browsers.warm_pool_fast_claim",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check browsers.warm_pool_fast_claim (heavy, serial, operator key; runs in the pre-prod gate on the release candidate, not run before this PR merges: this box holds no operator key). Registered: giga.load_checks() lists it",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "9df2f6c131d82bfb0f6a374919e5f04fa539cdea",
+   "result": "pass",
+   "detail": "299 related test files, one process each on fresh database clones (api-int recipe): every src/browsers test incl. guest e2e, billing, creditGate, residential, orgPool, config, db/pipeline, expose, api/browsers, compat/browsers and guard/lint files. 297 pass; warmPool.guard fixed here (3/3); one liveRelay.test.ts test fails on clean gh/main 4053d46a6 too. tsc clean",
+   "source": "bash scripts/test-files.sh $LOGDIR 4 < the file list, TEST_DATABASE_TEMPLATE_URL = a freshly migrated platinum_test_tpl, bun 1.4.2, Postgres 18"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test browsers.warm_pool_fast_claim on the load lane, and the live-dev eval with the flag on",
+   "why": "PR lane runs are off (#4170): the check runs in the pre-prod gate on the release candidate; the Dev after number needs this merged and browserFastClaim set for the bench org with an operator key, which this box does not hold"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head, all merged changes together"
+  },
+  {
+   "what": "the Prod effect",
+   "why": "off by default; Prod (4624238c4) does not have #4274 yet either, so its 280 ms server time is the 14-round-trip claim; measured after release with the override set for the benchmark org"
+  }
+ ],
+ "rollback": "Unset limits.org_overrides[org].browserFastClaim (or flags.browser_fast_claim): the next create takes every step as before; kept templates expire within 5 s and are only read by flagged creates. Or revert this PR. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4315",
+  "https://github.com/kortix-ai/platinum/pull/4274",
+  "apps/api/src/browsers/warmPool.ts",
+  "apps/api/src/browsers/service.ts",
+  "apps/api/src/billingGate.ts",
+  "apps/api/src/residentialGrants.ts",
+  "apps/api/src/browsers/warmPool.fastClaim.int.test.ts",
+  "verify/giga/checks_browsers_fast_claim.py"
+ ]
+}
