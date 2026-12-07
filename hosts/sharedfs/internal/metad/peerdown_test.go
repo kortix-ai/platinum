@@ -1,6 +1,7 @@
 package metad
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"net/http"
@@ -51,8 +52,20 @@ func TestPairSoloWhilePeerDown(t *testing.T) {
 					t.Fatalf("PUT %d acked alone before S3 had it", i)
 				}
 			}
+			// what the ack says it is: in S3
+			raw := randChunk(4 << 10)
+			req, _ := http.NewRequest(http.MethodPut, "http://"+e.http[0]+"/chunk/"+shaHex(raw), bytes.NewReader(dedupe.Encode(raw)))
+			req.Header.Set("X-Sfs-Codec", "1")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != 200 || resp.Header.Get("X-Sfs-Durability") != "s3" {
+				t.Fatalf("solo ack: %d, durability %q", resp.StatusCode, resp.Header.Get("X-Sfs-Durability"))
+			}
+			resp.Body.Close()
 			st := cs0.Stats()
-			if st["pair_solo"] != 1 || st["pair_solo_switches"] != 1 || st["pair_solo_puts"] != 3 {
+			if st["pair_solo"] != 1 || st["pair_solo_switches"] != 1 || st["pair_solo_puts"] != 4 {
 				t.Fatalf("solo %d, switches %d, solo puts %d", st["pair_solo"], st["pair_solo_switches"], st["pair_solo_puts"])
 			}
 			if n := cs0.peerFails.Load() + cs0.pairStreamFails.Load(); n > 2 {
@@ -61,7 +74,7 @@ func TestPairSoloWhilePeerDown(t *testing.T) {
 
 			e.restart(t, 1)
 			waitFor(t, "paired again", func() bool { return !cs0.alone() })
-			raw := randChunk(256 << 10)
+			raw = randChunk(256 << 10)
 			sha := shaHex(raw)
 			if st, msg := pairPut(t, e.http[0], sha, dedupe.Encode(raw), codec); st != 200 {
 				t.Fatalf("PUT once the peer is back: %d %s", st, msg)
@@ -69,7 +82,7 @@ func TestPairSoloWhilePeerDown(t *testing.T) {
 			if !e.s[1].chunks.Has(sha) {
 				t.Fatal("paired again, but the peer has no copy")
 			}
-			if st := cs0.Stats(); st["pair_solo"] != 0 || st["pair_solo_backs"] != 1 || st["pair_solo_puts"] != 3 {
+			if st := cs0.Stats(); st["pair_solo"] != 0 || st["pair_solo_backs"] != 1 || st["pair_solo_puts"] != 4 {
 				t.Fatalf("solo %d, backs %d, solo puts %d", st["pair_solo"], st["pair_solo_backs"], st["pair_solo_puts"])
 			}
 		})
@@ -180,26 +193,79 @@ func TestPairSoloTakesOverDeferred(t *testing.T) {
 	}
 }
 
-// A peer whose disk is full refuses the copy (507): a refusal, not a peer
-// down; the PUT is refused as before and the node stays paired.
-func TestPairSoloNotForFullPeer(t *testing.T) {
+// A peer that refuses the copy is not a peer down: a full disk (507) or a
+// refusal of this node (401: a credential mismatch, which writing alone
+// would hide). The PUT is refused as before and the node stays paired.
+func TestPairSoloNotForRefusingPeer(t *testing.T) {
+	for code, want := range map[int]int{http.StatusInsufficientStorage: 507, http.StatusUnauthorized: 503} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			shortSolo(t)
+			_, u := newFakeS3(t)
+			var prox *httptest.Server
+			e := newPair(t, pairOpts{durability: "s3", s3: [2]string{u, u}, proxy0: func(next string) string {
+				prox = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					io.Copy(io.Discard, r.Body)
+					http.Error(w, "refused", code)
+				}))
+				return prox.URL
+			}})
+			defer prox.Close()
+			raw := randChunk(64 << 10)
+			if st, _ := pairPut(t, e.http[0], shaHex(raw), dedupe.Encode(raw), codec); st != want {
+				t.Fatalf("peer answering %d: PUT %d", code, st)
+			}
+			if e.s[0].chunks.alone() {
+				t.Fatalf("a peer answering %d made the node solo", code)
+			}
+		})
+	}
+}
+
+// A pair without S3 cannot write alone: it waits for its peer as long as
+// before (the peer client's 30 s), not peerWait.
+func TestPairNoS3WaitsAsBefore(t *testing.T) {
+	shortSolo(t)
+	e := newPair(t, pairOpts{durability: "peer"})
+	if cs := e.s[0].chunks; cs.peerWaitFor() != cs.client.Timeout || cs.peerWaitFor() == peerWait.get() {
+		t.Fatalf("no S3: waits %v", cs.peerWaitFor())
+	}
+}
+
+// A peer that answers the probe but fails every copy (a stalled disk): the
+// node pairs again, finds it failing again, and each such flap doubles the
+// answers the next pairing takes.
+func TestPairSoloFlapBacksOff(t *testing.T) {
 	shortSolo(t)
 	_, u := newFakeS3(t)
 	var prox *httptest.Server
 	e := newPair(t, pairOpts{durability: "s3", s3: [2]string{u, u}, proxy0: func(next string) string {
 		prox = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.Copy(io.Discard, r.Body)
-			http.Error(w, "disk low", http.StatusInsufficientStorage)
+			if r.Method == http.MethodHead {
+				w.WriteHeader(404) // alive
+				return
+			}
+			http.Error(w, "disk stalled", 503)
 		}))
 		return prox.URL
 	}})
 	defer prox.Close()
-	raw := randChunk(64 << 10)
-	if st, _ := pairPut(t, e.http[0], shaHex(raw), dedupe.Encode(raw), codec); st != http.StatusInsufficientStorage {
-		t.Fatalf("full peer: %d", st)
+	cs0, l := e.s[0].chunks, e.s[0].chunks.link
+	for i, want := range []int{peerBackAfter, 2 * peerBackAfter, 4 * peerBackAfter} {
+		raw := randChunk(64 << 10)
+		if st, msg := pairPut(t, e.http[0], shaHex(raw), dedupe.Encode(raw), codec); st != 200 {
+			t.Fatalf("flap %d: %d %s", i, st, msg)
+		}
+		l.mu.Lock()
+		need := l.need
+		l.mu.Unlock()
+		if !cs0.alone() || need != want {
+			t.Fatalf("flap %d: solo %v, needs %d answers, want %d", i, cs0.alone(), need, want)
+		}
+		waitFor(t, "paired again", func() bool { return !cs0.alone() })
 	}
-	if e.s[0].chunks.alone() {
-		t.Fatal("a full peer made the node solo")
+	if st := cs0.Stats(); st["pair_solo_switches"] != 3 || st["pair_solo_backs"] != 3 {
+		t.Fatalf("switches %d, backs %d", st["pair_solo_switches"], st["pair_solo_backs"])
 	}
 }
 

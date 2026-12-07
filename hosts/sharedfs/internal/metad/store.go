@@ -744,23 +744,30 @@ func (s *ChunkStore) putReplicatedA(sha string, data []byte, inReserve bool, fc 
 // putReplicatedS: putReplicatedA whose peer copy may already be streaming
 // (ps, nil: none; pair.go).
 func (s *ChunkStore) putReplicatedS(sha string, data []byte, inReserve bool, fc *freshChunk, arrived func(), ps *peerStream) error {
+	_, err := s.putReplicatedM(sha, data, inReserve, fc, arrived, ps)
+	return err
+}
+
+// putReplicatedM: putReplicatedS; solo: acked by the upload here alone, its
+// peer down (peerdown.go).
+func (s *ChunkStore) putReplicatedM(sha string, data []byte, inReserve bool, fc *freshChunk, arrived func(), ps *peerStream) (solo bool, err error) {
 	if s.overlapsUpload(sha, inReserve, fc) {
-		return s.putOverlapped(sha, data, inReserve, arrived)
+		return false, s.putOverlapped(sha, data, inReserve, arrived)
 	}
 	// a deferred copy is asked about once this PUT is answered: the
 	// peer's copy may still be arriving there until then
 	deferUp := s.pairDefers(true)
 	if err := s.putLocalP(sha, data, false, inReserve, fc, deferUp, pairHold.get()); err != nil {
-		return err
+		return false, err
 	}
 	if deferUp {
 		defer s.armPairWait(sha)
 	}
-	solo := s.alone()
+	solo = s.alone()
 	if s.peer != "" && !solo {
 		if err := s.peerCopy(sha, data, ps); err != nil {
 			if !s.canWriteAlone(err) {
-				return err
+				return false, err
 			}
 			// the peer is down: this PUT, and the next ones, are
 			// answered by the upload here (peerdown.go)
@@ -771,13 +778,13 @@ func (s *ChunkStore) putReplicatedS(sha string, data []byte, inReserve bool, fc 
 	if solo || s.s3 != nil && s.durability == "s3" {
 		// a chunk left to the peer to upload is uploaded here (enqueue)
 		if err := s.waitStoredQ(sha, time.Now().Add(60*time.Second), arrived); err != nil {
-			return fmt.Errorf("s3 put: %w", err)
+			return false, fmt.Errorf("s3 put: %w", err)
 		}
 		if solo {
 			s.link.soloPuts.Add(1)
 		}
 	}
-	return nil
+	return solo, nil
 }
 
 // With -durability s3 (and no peer) the local copy is a cache, not where

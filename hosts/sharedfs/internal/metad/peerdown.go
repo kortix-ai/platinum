@@ -20,9 +20,11 @@ import (
 //
 //   - Detection. A peer request is bounded: a connection in peerDial, a
 //     replica copy in peerWait once the local copy is stored. A copy that
-//     fails for any reason but the peer's disk being full (507: a refusal,
-//     answered as before) makes the node solo, at once: the first failed
-//     PUT is the detection.
+//     fails for want of the peer (refused, no answer, a 5xx) makes the node
+//     solo, at once: the first failed PUT is the detection. A refusal is
+//     not a peer down and is answered as before: its disk is full (507), or
+//     it refuses this node (a 4xx: a credential or config mismatch, which
+//     writing alone would hide).
 //   - Solo. A PUT is acked once the chunk is stored here and in S3 (as
 //     -durability s3 unpaired): no peer copy is tried, no upload is left to
 //     the peer, and reads skip the peer. The PUT that found the peer down
@@ -34,7 +36,11 @@ import (
 //   - Back. While solo the node asks the peer every peerProbe (a HEAD of a
 //     chunk on its chunk port, peerDial bounded); peerBackAfter answers in a
 //     row (404 or 200) and it is paired again. Chunks acked while solo are in
-//     S3; the peer reads them from there.
+//     S3; the peer reads them from there. A peer that answers the probe but
+//     not copies (a stalled disk) would flip the node back and forth, each
+//     time costing the PUTs in flight peerWait: going solo again within
+//     peerFlap of pairing again doubles the answers it takes (up to
+//     peerBackMax).
 //
 // In-flight copies at the switch: a PUT whose copy is still on its way ends
 // it within peerWait and then writes alone. A crash anywhere in between
@@ -55,8 +61,28 @@ var (
 	peerProbe = newDur(time.Second)
 )
 
-// peerBackAfter: answers in a row that end solo mode
-const peerBackAfter = 2
+const (
+	peerBackAfter = 2                // answers in a row that end solo mode
+	peerBackMax   = 64               // ... at most, for a peer that keeps failing copies
+	peerFlap      = 30 * time.Second // solo again this soon after pairing again: a flap
+)
+
+// peerWaitFor: how long a PUT waits for the peer's copy. A store without
+// S3 cannot write alone: it waits as long as its peer client does.
+func (s *ChunkStore) peerWaitFor() time.Duration {
+	if s.link == nil || s.s3 == nil {
+		return s.client.Timeout
+	}
+	return peerWait.get()
+}
+
+// peerStatusErr: the peer answered a copy with this status.
+type peerStatusErr struct {
+	code   int
+	status string
+}
+
+func (e *peerStatusErr) Error() string { return e.status }
 
 var errPeerSlow = errors.New("peer copy: no answer in time")
 
@@ -69,6 +95,8 @@ type peerLink struct {
 
 	mu       sync.Mutex
 	since    time.Time // solo since (mu)
+	lastBack time.Time // paired again at (mu)
+	need     int       // answers in a row the current solo period needs (mu)
 	stores   []*ChunkStore
 	quit     <-chan struct{}
 	soloTime time.Duration // ended solo periods (mu)
@@ -105,17 +133,28 @@ func (s *ChunkStore) alone() bool {
 
 // canWriteAlone: a failed peer copy may be answered by the S3 upload.
 func (s *ChunkStore) canWriteAlone(err error) bool {
-	return s.link != nil && s.s3 != nil && !errors.Is(err, ErrDiskLow)
+	if s.link == nil || s.s3 == nil || errors.Is(err, ErrDiskLow) {
+		return false
+	}
+	var se *peerStatusErr
+	return !errors.As(err, &se) || se.code/100 != 4
 }
 
 // peerLost: a peer copy failed with err; the node writes alone.
 func (s *ChunkStore) peerLost(err error) {
 	l := s.link
+	l.mu.Lock()
 	if !l.solo.CompareAndSwap(false, true) {
+		l.mu.Unlock()
 		return
 	}
-	l.mu.Lock()
 	l.since = time.Now()
+	if !l.lastBack.IsZero() && l.since.Sub(l.lastBack) < peerFlap {
+		l.need = min(2*l.need, peerBackMax)
+	} else {
+		l.need = peerBackAfter
+	}
+	need := l.need
 	stores := append([]*ChunkStore(nil), l.stores...)
 	quit := l.quit
 	l.mu.Unlock()
@@ -124,8 +163,8 @@ func (s *ChunkStore) peerLost(err error) {
 	for _, cs := range stores {
 		n += cs.takeOverDeferred()
 	}
-	log.Printf("metad pair: peer %s unreachable (%v): writing alone (acks wait for S3); %d chunks left to the peer to upload are uploaded here", l.url, err, n)
-	go l.probe(quit)
+	log.Printf("metad pair: peer %s unreachable (%v): writing alone (acks wait for S3); %d chunks left to the peer to upload are uploaded here; paired again after %d answers in a row", l.url, err, n, need)
+	go l.probe(quit, need)
 }
 
 // takeOverDeferred uploads here every chunk left to the peer to upload.
@@ -144,9 +183,9 @@ func (s *ChunkStore) takeOverDeferred() int {
 	return len(shas)
 }
 
-// probe asks the peer until it answers peerBackAfter times in a row, then
-// ends solo mode.
-func (l *peerLink) probe(quit <-chan struct{}) {
+// probe asks the peer until it answers need times in a row, then ends solo
+// mode.
+func (l *peerLink) probe(quit <-chan struct{}, need int) {
 	t := time.NewTicker(peerProbe.get())
 	defer t.Stop()
 	ok := 0
@@ -161,11 +200,12 @@ func (l *peerLink) probe(quit <-chan struct{}) {
 		} else {
 			ok = 0
 		}
-		if ok < peerBackAfter {
+		if ok < need {
 			continue
 		}
 		l.mu.Lock()
-		d := time.Since(l.since)
+		l.lastBack = time.Now()
+		d := l.lastBack.Sub(l.since)
 		l.soloTime += d
 		l.solo.Store(false)
 		l.mu.Unlock()

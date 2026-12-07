@@ -48,7 +48,8 @@ type procNode struct {
 	t              *testing.T
 	bin            string
 	s3             procS3
-	alone          bool // no -peer (the read-back node)
+	alone          bool   // no -peer (the read-back node)
+	durability     string // -durability
 	exited         chan struct{}
 }
 
@@ -86,7 +87,7 @@ func freeAddr(t *testing.T) string {
 func (n *procNode) start() {
 	t := n.t
 	args := []string{"metad", "-kv", "mem", "-listen", n.ops, "-http", n.http, "-chunks", n.dir,
-		"-durability", "s3", "-s3-endpoint", n.s3.endpoint, "-s3-region", "fr-par", "-s3-bucket", n.s3.bucket, "-s3-prefix", n.s3.prefix}
+		"-durability", n.durability, "-s3-endpoint", n.s3.endpoint, "-s3-region", "fr-par", "-s3-bucket", n.s3.bucket, "-s3-prefix", n.s3.prefix}
 	if !n.alone {
 		args = append(args, "-peer", "http://"+n.peer)
 	}
@@ -128,13 +129,13 @@ func (n *procNode) stats() map[string]any {
 	return c
 }
 
-func newProcPair(t *testing.T) ([2]*procNode, procS3, string) {
+func newProcPair(t *testing.T, durability string) ([2]*procNode, procS3, string) {
 	bin, s3 := procBin(t), procS3Of(t)
 	dir := t.TempDir()
 	var ns [2]*procNode
 	for i := range ns {
 		lf, _ := os.Create(filepath.Join(dir, fmt.Sprintf("metad%d.log", i)))
-		ns[i] = &procNode{ops: freeAddr(t), http: freeAddr(t), dir: filepath.Join(dir, fmt.Sprint(i)), log: lf, t: t, bin: bin, s3: s3}
+		ns[i] = &procNode{ops: freeAddr(t), http: freeAddr(t), dir: filepath.Join(dir, fmt.Sprint(i)), log: lf, t: t, bin: bin, s3: s3, durability: durability}
 	}
 	ns[0].peer, ns[1].peer = ns[1].http, ns[0].http
 	for _, n := range ns {
@@ -287,7 +288,7 @@ func readBack(t *testing.T, w *procWriters, bin string, s3 procS3) int {
 	dir := t.TempDir()
 	lf, _ := os.Create(filepath.Join(dir, "reader.log"))
 	defer lf.Close()
-	n := &procNode{ops: freeAddr(t), http: freeAddr(t), dir: filepath.Join(dir, "c"), log: lf, t: t, bin: bin, s3: s3, alone: true}
+	n := &procNode{ops: freeAddr(t), http: freeAddr(t), dir: filepath.Join(dir, "c"), log: lf, t: t, bin: bin, s3: s3, alone: true, durability: "s3"}
 	n.start()
 	defer n.kill()
 	w.mu.Lock()
@@ -330,9 +331,19 @@ func num(m map[string]any, k string) float64 { f, _ := m[k].(float64); return f 
 // Kill -9 one metad of the pair in the middle of a write stream: writes go
 // on within seconds, none fails, and every acked chunk is in S3. The node
 // comes back and the pair pairs again.
+//
+// Both durabilities: with -durability peer a paired ack is not in S3 yet
+// and the primary leaves its upload to the replica, so the chunks the node
+// takes over at the switch must reach S3 for the read-back to pass.
 func TestPairProcPeerDown(t *testing.T) {
 	procSkip(t)
-	ns, s3, bin := newProcPair(t)
+	for _, d := range []string{"s3", "peer"} {
+		t.Run(d, func(t *testing.T) { procPeerDown(t, d) })
+	}
+}
+
+func procPeerDown(t *testing.T, durability string) {
+	ns, s3, bin := newProcPair(t, durability)
 	w := &procWriters{}
 	w.run(ns, 4)
 	time.Sleep(3 * time.Second)
@@ -394,13 +405,32 @@ func TestPairProcPeerDown(t *testing.T) {
 // and no client write fails (they wait out the outage, as clients do).
 func TestPairProcCrashDuringSwitch(t *testing.T) {
 	procSkip(t)
-	ns, s3, bin := newProcPair(t)
+	ns, s3, bin := newProcPair(t, "peer")
 	w := &procWriters{}
 	w.run(ns, 4)
 	time.Sleep(3 * time.Second)
 	ns[1].kill()
-	time.Sleep(30 * time.Millisecond) // node 0 is mid-switch: PUTs on their way to S3
+	// node 0 is killed as soon as it has switched: its chunks taken over at
+	// the switch and its first solo PUTs are on their way to S3 (an older
+	// build never switches: 30 ms after the peer died)
+	switched, older := false, false
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		st := ns[0].stats()
+		if st != nil && st["pair_solo_switches"] == nil {
+			older = true
+			time.Sleep(30 * time.Millisecond)
+			break
+		}
+		if num(st, "pair_solo_switches") >= 1 {
+			switched = true
+			t.Logf("node 0 switched: %v taken over, %v solo PUTs acked, %v pending upload, when killed", st["pair_taken_over"], st["pair_solo_puts"], st["s3_pending"])
+			break
+		}
+	}
 	ns[0].kill()
+	if !switched && !older {
+		t.Fatal("node 0 did not switch to writing alone within 3 s of its peer's death")
+	}
 	bothDown := time.Now()
 	time.Sleep(time.Second)
 	ns[0].start()

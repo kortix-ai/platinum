@@ -211,15 +211,15 @@ func (s *ChunkStore) peerDo(req *http.Request) error {
 		return fmt.Errorf("peer put: %w", ErrDiskLow)
 	}
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("peer put: %s", resp.Status)
+		return fmt.Errorf("peer put: %w", &peerStatusErr{resp.StatusCode, resp.Status})
 	}
 	return nil
 }
 
 // peerPut stores the chunk's stored form on the peer, after the local copy
-// (within peerWait: peerdown.go).
+// (within peerWaitFor: peerdown.go).
 func (s *ChunkStore) peerPut(sha string, data []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), peerWait.get())
+	ctx, cancel := context.WithTimeout(context.Background(), s.peerWaitFor())
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, s.peerURL(sha, ""), bytes.NewReader(data))
 	req.Header.Set("X-Sfs-Replica", replicaStored)
@@ -236,7 +236,7 @@ func (s *ChunkStore) peerPut(sha string, data []byte) error {
 // nil: none) or else by a PUT of its stored form now.
 func (s *ChunkStore) peerCopy(sha string, data []byte, ps *peerStream) error {
 	if ps != nil {
-		err := ps.wait(peerWait.get())
+		err := ps.wait(s.peerWaitFor())
 		if err == nil {
 			s.peerPuts.Add(1)
 			s.pairStreamed.Add(1)
@@ -266,7 +266,7 @@ var (
 	pairErrGrace = newDur(30 * time.Second)
 	// pairHold.get(): how long a deferred chunk the peer does not hold waits for
 	// it to (the peer's copy of the PUT may still be on its way: past both
-	// of a PUT's 30 s peer attempts), and how long a primary's deferred
+	// of a PUT's peer attempts, 30 s each at most), and how long a primary's deferred
 	// chunk waits unasked while its PUT still runs (its end asks sooner,
 	// armPairWait)
 	pairHold = newDur(2 * time.Minute)

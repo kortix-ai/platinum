@@ -615,8 +615,13 @@ func (s *Server) httpHandler() http.Handler {
 				cs.noteRaw(sha, fc.raw) // the base of the next delta streamed here
 			}
 		} else {
-			err = cs.putReplicatedS(sha, b, false, fc, arrived, ps)
-			w.Header().Set("X-Sfs-Durability", cs.Durability())
+			var solo bool
+			solo, err = cs.putReplicatedM(sha, b, false, fc, arrived, ps)
+			if solo {
+				w.Header().Set("X-Sfs-Durability", "s3") // its peer down (peerdown.go)
+			} else {
+				w.Header().Set("X-Sfs-Durability", cs.Durability())
+			}
 			if err == nil && fc != nil {
 				cs.noteRaw(sha, fc.raw) // the base of this file's next delta
 			}
