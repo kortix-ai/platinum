@@ -318,6 +318,16 @@ export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | 
   cacheProxyRow(sandboxId, row, now);
 }
 
+/** Drop the cached host address of this sandbox: the host that reported it (api/hosts.ts) moved it off running. */
+export function forgetProxyRoute(sandboxId: string): void {
+  _proxyCache.delete(sandboxId);
+}
+
+/** Is this sandbox's host address cached right now ([exec-timing]: did the dial read it)? */
+export function proxyRouteCached(sandboxId: string): boolean {
+  return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
+}
+
 function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
