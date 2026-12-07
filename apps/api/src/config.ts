@@ -275,7 +275,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // off for every org that has not been granted it, and for every org while browsers.warm_pool_size is 0.
 // browserInstantRelease: one org's DELETE /v1/browsers/:id answers before its sandbox goes (browserInstantReleaseEnabled).
 // browserFitWindow: a person in control of one org's browser gets its window sized to their view (browserFitWindowEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow']);
+// inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -288,6 +289,8 @@ const ORG_DISK_LIMIT_FIELDS = new Set(['vmDiskMBps', 'vmDiskIOPS']);
 // patch never deletes or overwrites an unknown field.
 export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'tier',
+  // Templates: one org's inline-image templates capture a warm memory image (inlineStatefulEnabled).
+  'inlineStateful',
   // A region is granted per org (orgGrantedRegions). Without this the grant can
   // only be written by replacing limits.org_overrides whole — a read-modify-write
   // across every org's settings — so the capability existed and was unusable.
@@ -4334,6 +4337,20 @@ export function orgExecOutputMaxBytes(orgId: string | null | undefined): number 
  * "*" entry, which this map cannot hold (validateOrgOverrides takes org ids
  * only); the environment-wide default is PT_DEFAULT_TEMPLATE. Never throws.
  */
+/**
+ * Whether one org's inline-image templates (`inline-<spec hash>`, built for POST /v1/sandboxes with an `image`)
+ * capture a warm memory image: capture='stateful', so the seed baker boots one builder, snapshots it, and creates
+ * restore that image instead of cold-booting the disk (prod bench-lab 2026-12-07, ubuntu:24.04: create 718 ms cold,
+ * 445 ms restored, medians of 5). A grant, off for every org that was not given it: each warm image costs a bake
+ * on every host its template lives on. Never throws: a config read that fails is off.
+ */
+export function inlineStatefulEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  try {
+    return (cfgJson<Record<string, { inlineStateful?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inlineStateful === true;
+  } catch { return false; }
+}
+
 export function orgDefaultTemplate(orgId: string | null | undefined): string | null {
   if (!orgId) return null;
   try {
