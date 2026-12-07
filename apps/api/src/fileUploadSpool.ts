@@ -585,7 +585,9 @@ function admissionError(error: unknown, kind: 'transfer' | 'memory'): Error {
 }
 
 /**
- * Fully receive and validate a file upload before the guest sees write_file.
+ * Fully receive and validate a file upload before the guest sees write_file. With `onProgress`, a caller may
+ * read the bytes already on disk before the body ends (a browser upload's parts, written to a scratch directory
+ * the browser cannot see and removed if the upload fails); nothing becomes a guest's file before the spool resolves.
  * A disconnect, timeout or length mismatch leaves no spool file and holds nothing.
  * `maxBytes` (default the transport cap) bounds a body that is not a request's.
  */

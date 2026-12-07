@@ -237,8 +237,12 @@ async function writeInParts(
       while (!stopped && next < ranges.length) {
         const i = next++;
         const { start, end } = ranges[i]!;
-        try { await writeFileStream(sid, parts[i]!, await body(start, end), end - start, 0o600, 120_000, signal); }
-        catch (e) { stopped = true; throw e; }
+        try {
+          const bytes = await body(start, end);
+          // Another part failed while this one waited for its bytes: write nothing more.
+          if (stopped) { await bytes.cancel().catch(() => {}); return; }
+          await writeFileStream(sid, parts[i]!, bytes, end - start, 0o600, 120_000, signal);
+        } catch (e) { stopped = true; throw e; }
       }
     };
     // Every worker settles before the parts are removed: a write still in flight would land after the rm.
