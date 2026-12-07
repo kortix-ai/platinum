@@ -5,10 +5,10 @@
 // a pass starts stays in flight, and the next pass starts none past the budget.
 //
 // Run: DATABASE_URL=<migrated db> bun test src/browsers/warmPool.keeper.int.test.ts
-import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { __setConfigValueForTest } from '../config';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
+import { makeOrg, makeTemplate, makeSandbox, makeHost, cleanupOrg } from '../test/factories';
 import { __resetWarmPoolForTests, keepWarmPoolsOnce, type PoolBucket } from './warmPool';
 
 const ORG = 'org_keeperfills0000000000000';
@@ -74,7 +74,15 @@ test('an org\'s own size above the platform\'s fills past it, still browsers.war
 const pg = intPg(2);
 let realOrg = '';
 let realTemplate = '';
+// The region's room (poolCapacity.ts): one ready host with room for every fill here.
+let roomHost = '';
+beforeAll(async () => {
+  if (!DB_READY) return;
+  roomHost = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET cpu_total = 1000, ram_total_mb = 4000000, disk_total_gb = 100000 WHERE id = ${roomHost}`;
+});
 afterAll(async () => {
+  if (DB_READY && roomHost) await pg`DELETE FROM hosts WHERE id = ${roomHost}`;
   if (DB_READY && realOrg) {
     await pg`DELETE FROM browser_events WHERE org_id = ${realOrg}`;
     await pg`DELETE FROM browsers WHERE org_id = ${realOrg}`;

@@ -123,14 +123,17 @@ const listing = (a: { files: GuestFile[]; count: number; total_bytes: number }) 
 });
 
 /**
- * A browser started from a sealed profile whose CDP is full access: a client of it can send a tab to
- * file:// and so save the profile's cookie database as a download, so its downloads are not served
- * (403 profile_sealed). A restricted browser's managed policy and filter keep every tab off file://
- * (its filter file, written at create and never removed, says it is one). The seal is the profile's
- * now; a seal #4002 marks on the browser itself joins it there.
+ * A browser that holds a sealed profile's state and whose CDP is full access: a client of it can send a
+ * tab to file:// and so save the profile's cookie database as a download, so its downloads are not
+ * served (403 profile_sealed). A restricted browser's managed policy and filter keep every tab off
+ * file:// (its filter file, written at create and never removed, says it is one). The seal is the
+ * browser's (service.ts browserSealed): its own mark (a create from a sealed profile, load-profile, a
+ * save into one), its profile sealed since, or deleted while sealed. Never only the profile as it is
+ * now: a browser keeps what it loaded after its profile is deleted, and holds a sealed state it
+ * loaded or saved whatever profile it started from.
  */
-async function refuseSealedFullAccess(sid: string): Promise<void> {
-  if (!await service.browserProfileSealed(sid)) return;
+async function refuseSealedFullAccess(browserId: string, sid: string): Promise<void> {
+  if (!await service.browserSealed(browserId)) return;
   let restricted = false;
   try { restricted = (await execInvm(sid, ['test', '-f', CDP_FILTER_FILE], STEP_TIMEOUT_MS))?.exit_code === 0; } catch { /* unknown: refused */ }
   if (!restricted) {
@@ -142,7 +145,7 @@ async function refuseSealedFullAccess(sid: string): Promise<void> {
 /** GET /v1/browsers/:id/downloads */
 export async function listDownloads(auth: AuthCtx, id: string) {
   const sid = await ownSandbox(auth, id);
-  await refuseSealedFullAccess(sid);
+  await refuseSealedFullAccess(id, sid);
   const a = await step(sid, listFilesCmd(DOWNLOAD_DIR, BROWSER_USER, `${SUMS_DIR}/downloads`, FILES_LIST_MAX, RUNNING_FILE), LIST_TIMEOUT_MS);
   const { files, total_bytes, truncated } = listing(a);
   // Still downloading: they count toward the caps, and DELETE of one's name cancels it.
@@ -166,7 +169,7 @@ export async function openDownload(auth: AuthCtx, id: string, rawName: string, s
   const name = fileName(rawName);
   if (!name) throw badName();
   const sid = await ownSandbox(auth, id);
-  await refuseSealedFullAccess(sid);
+  await refuseSealedFullAccess(id, sid);
   const staged = await step(sid, stageFileCmd(DOWNLOAD_DIR, BROWSER_USER, name, STAGE_DIR, ulid()));
   const done = () => { void deletePath(sid, staged.path).catch(() => {}); };
   try {

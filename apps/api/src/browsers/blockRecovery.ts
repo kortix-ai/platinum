@@ -46,13 +46,14 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
-import { blockRecoveryDirectAllowed, blockRecoveryEnabled, cfgNumber, K } from '../config';
+import { blockRecoveryDirectAllowed, blockRecoveryEnabled, cfgNumber, exitHostingFilterEnabled, K } from '../config';
 import { browserResidential, normalizeDomain, platformApiHost, storedPolicy, type NetworkPolicy } from '../api/network';
 import { EXIT_SESSION_STATE_PREFIX, browserProfileOf, exitRaceCandidates } from '../residentialGrants';
 import { exitRaceSessionKey } from '../residentialProxy';
 import { exitTargetRefusal, targetOf } from '../residentialTargeting';
 import { EXIT_RACE_LOOKUP_TARGET, raceExits, type ExitAnswer, type ExitMiss } from './exitRace';
 import { hostKey, residentialAvailable, setBrowserEgress, type CheckedExit } from './auto';
+import { hostingReason } from './exitQuality';
 import type { CaptchaSettings } from './captchaBody';
 import type { ProxyView } from './proxy';
 
@@ -168,8 +169,11 @@ export function offsetNow(tz: string | null | undefined, at = new Date()): strin
  * with the page's UTC offset (the country is the race's own check), inside the browser's targeting.
  */
 export function switchRefusal(a: Pick<ExitAnswer, 'ip' | 'timezone' | 'city' | 'region' | 'asn'>, view: Pick<ProxyView, 'exit_ip' | 'timezone'>,
-  target: ReturnType<typeof targetOf>): ExitMiss | null {
+  target: ReturnType<typeof targetOf>, hosting = false): ExitMiss | null {
   if (view.exit_ip && a.ip === view.exit_ip) return { code: 'proxy_exit_outside_target', message: `${a.ip} is the exit the page was refused on` };
+  // The exit quality filter (exitQuality.ts): a switch for a refused page never lands on a hosting or proxy network.
+  const host = hosting ? hostingReason(a.asn) : null;
+  if (host) return { code: 'proxy_exit_outside_target', message: `${a.ip}: ${host}` };
   const want = offsetNow(view.timezone);
   if (want && offsetNow(a.timezone ?? null) !== want) return { code: 'proxy_exit_outside_target', message: `${a.ip} is at ${a.timezone ?? 'an unknown zone'}, not the page's ${want}` };
   return exitTargetRefusal(target, { city: a.city ?? null, region: a.region ?? null, asn: a.asn ?? null });
@@ -259,9 +263,10 @@ async function newExit(b: RecoverBrowser & { proxy: ProxyView }, policy: Network
   remembered: { key: string; provider: string } | null): Promise<(CheckedExit & { remembered: boolean }) | null> {
   const country = (b.proxy.country ?? policy?.residential?.country ?? '').toLowerCase() || null;
   const target = targetOf({ ...(policy?.residential ?? {}), country });
+  const hosting = exitHostingFilterEnabled(b.orgId);
   const opts = {
     target: EXIT_RACE_LOOKUP_TARGET, country, hedgeMs: SWITCH_HEDGE_MS,
-    accept: (a: ExitAnswer) => switchRefusal(a, b.proxy, target),
+    accept: (a: ExitAnswer) => switchRefusal(a, b.proxy, target, hosting),
   };
   const won = (o: Awaited<ReturnType<typeof raceExits>>, provider: string, keys: Array<{ key: string }>) =>
     (o.win && !o.win.wrongCountry && o.win.country ? { key: keys[o.win.index]!.key, provider, ip: o.win.ip, country: o.win.country } : null);

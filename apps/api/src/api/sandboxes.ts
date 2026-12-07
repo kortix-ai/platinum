@@ -177,7 +177,7 @@ import { deriveErrorCode, err } from '../apiError';
 import { apiOnError } from '../apiOnError';
 import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
 import { discardUnreadBody, drainBeforeRefusal } from '../drainBody';
-import { browserSandboxSealed, pooledBrowserSandbox, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
+import { browserExposeRefusal, browserSandboxSealed, pooledBrowserSandbox, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
@@ -4968,7 +4968,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // admin key included, and recorded. The in-process dispatcher mounts this router, so the compat
   // planes meet it too. Same cached row as the gate above; a sandbox that is no browser's costs nothing.
   .use('/:id/*', async (c, next) => {
-    const what = sealedRouteFor(c.req.method, gatePathOf(c)) ?? (c.req.method === 'POST' && /^\/[^/]+\/expose$/.test(gatePathOf(c)) ? 'exposing a port' : null);
+    const expose = c.req.method === 'POST' && /^\/[^/]+\/expose$/.test(gatePathOf(c));
+    const what = sealedRouteFor(c.req.method, gatePathOf(c)) ?? (expose ? 'exposing a port' : null);
     if (!what) return next();
     const { sbx, id } = await loadSbxCached(c);
     // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's until a create
@@ -4977,6 +4978,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx && pooledBrowserSandbox(sbx.metadata)) {
       await discardUnreadBody(c.req.raw);
       return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
+    }
+    // Any browser's sandbox, sealed or not: its ports are the browsers service's to expose
+    // (browsers/sealedSandbox.ts browserExposeRefusal). Its own call names the browser in service metadata.
+    if (expose && sbx) {
+      const refusal = await browserExposeRefusal(sbx, serviceMetadataOf(c));
+      if (refusal) {
+        await discardUnreadBody(c.req.raw);
+        await writeAudit(c, 'sandbox.browser_expose_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code } });
+        return c.json(refusal.body, refusal.status);
+      }
     }
     if (sealedRouteFor(c.req.method, gatePathOf(c)) === null) return next();
     if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next();
@@ -6308,6 +6319,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // find anything the first did not, and an unbounded loop under a spawn flood
     // is its own outage.
     let reconcileRetriesLeft = 1;
+    // One more admission after pooled browsers made room (browsers/service.ts evictPooledFor), below.
+    let poolEvictionsLeft = 1;
 
     const inflightExceeded = (inflight: number, cap: number) =>
       c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
@@ -7594,6 +7607,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await reconcileHostCapacity(null).catch(() => {});
       deferral = newCapacityReconcileDeferral();
       continue;
+    }
+    // NO ROOM, BUT POOLED BROWSERS HOLD SOME. A warm-pool browser (browsers/warmPool.ts) is platform
+    // inventory, no one's until a create claims it, so a create comes first: the fewest pooled browsers
+    // on one host are retired, the hosts' allocation is recomputed from the rows (their deleted_at is
+    // set), and the admission runs once more. Never for a warm-pool fill itself.
+    // Not for a GPU create either: no browser runs on a GPU host.
+    if (outcome?.kind === 'no_capacity' && poolEvictionsLeft > 0 && !serviceMetadataOf(c)?.pool && !(body.gpus > 0)) {
+      poolEvictionsLeft--;
+      const pinned = outcome.pinnedHostId;
+      const evicted = await import('../browsers/service')
+        .then(({ evictPooledFor }) => evictPooledFor({ cpu: body.cpu, ramMb: body.ram_mb, pool: reqPool, region: effectiveRegion, hostId: pinned }))
+        .catch((e) => { console.warn(`[sandboxes] pooled browsers could not be evicted for a create: ${(e as Error).message}`); return 0; });
+      if (evicted > 0) {
+        await reconcileHostCapacity(null).catch(() => {});
+        deferral = newCapacityReconcileDeferral();
+        continue;
+      }
     }
     break;
     }
@@ -12201,6 +12231,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const found = await loadOrgSnapshot(auth, snapId);
     if (!found || found.snap.kind !== 'user') return err(c, 404, 'snapshot_not_found', 'snapshot not found');
     const { snap, sbx } = found;
+    // A snapshot of a browser's sandbox that holds a sealed profile's state copies that state
+    // (browsers/sealedSandbox.ts): refused for every key, as a template from it is (api/templates.ts).
+    // Its sandbox's row, read above: a sandbox that is no browser's costs nothing here.
+    if (await browserSandboxSealed(sbx.id, sbx.metadata)) {
+      const refusal = sealedRefusal('starting a sandbox from its snapshot');
+      await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: sbx.id, status: 'denied', metadata: { code: refusal.body.code, what: 'from-snapshot', snapshot_id: snapId } });
+      return c.json(refusal.body, refusal.status);
+    }
     if (sbx.deletedAt && !snap.durable) {
       return err(c, 410, 'snapshot_gone', 'the snapshot was removed with its sandbox; an organization with durable snapshots keeps them after the sandbox is deleted');
     }

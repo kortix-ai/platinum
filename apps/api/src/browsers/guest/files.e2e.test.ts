@@ -87,7 +87,7 @@ mock.module('../service', () => ({
     if (id !== 'brw_1') throw new BrowserError(404, 'not_found', 'browser not found');
     return { sandboxId: 'sbx_1', orgId: 'org_a' };
   },
-  browserProfileSealed: async () => false,
+  browserSealed: async () => false,
 }));
 const audits: { action: string; status: string; metadata?: any }[] = [];
 mock.module('../../audit', () => ({ audit: async (_c: any, action: string, e: any) => {

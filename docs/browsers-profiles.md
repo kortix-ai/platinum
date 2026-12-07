@@ -136,7 +136,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/load-profile" -H "Authorizatio
 
 Either way Chromium restarts. Open tabs close, CDP connections drop, and the response says `chromium_restarted: true`; reconnect with the same CDP URL. Nothing of what the browser held is left: no tab can write its old cookies back, and its IndexedDB, caches and service workers are gone.
 
-The browser keeps its fingerprint and proxy exit, and `profile_id` still names the profile it was created from. A `persist` browser loads only its own profile (`409 persist_profile_mismatch`) and keeps saving into it. A sealed profile marks the browser: from then on it saves only into sealed profiles. A sealed profile loads only into a browser whose sandbox the sandbox API never reached: after an exec, a file call, a terminal or an exposure, it fails with `409 profile_sealed`, because what those left behind could read the profile. Create a browser from the sealed profile instead. A browser created before this check existed is refused the same way. A sealed profile also loads only into a browser whose [extensions](browsers-extensions.md) a sealed browser allows (`409 extension_not_allowed`). The response is the profile, as `save-profile` returns it.
+The browser keeps its fingerprint and proxy exit, and `profile_id` still names the profile it was created from. A `persist` browser loads only its own profile (`409 persist_profile_mismatch`) and keeps saving into it. A sealed profile marks the browser: from then on it saves only into sealed profiles. A sealed profile loads only into a browser with [restricted CDP](browsers.md#restricted-cdp) (`409 sealed_profile_requires_restricted_cdp`), whose sandbox the sandbox API never reached: after an exec, a file call, a terminal or an exposure, it fails with `409 profile_sealed`, because what those left behind could read the profile. Create a browser from the sealed profile instead. A browser created before this check existed is refused the same way. A sealed profile also loads only into a browser whose [extensions](browsers-extensions.md) a sealed browser allows (`409 extension_not_allowed`). The response is the profile, as `save-profile` returns it.
 
 ## Keep a profile on one machine
 
@@ -300,6 +300,8 @@ With Playwright, the directory is the `userDataDir` you pass to `launchPersisten
 
 Every archive is checked before it is kept. It may hold only regular files and directories, under relative paths. Links, device files, and paths outside the directory fail with `400 archive_invalid`. Compress with zstd at level 19 or lower, without `--long` or `--ultra`. An archive is at most 256 MiB, and 1 GiB unpacked. An upload through `api.platinum.dev` carries at most 100 MiB, so save a larger profile from a browser instead.
 
+A full profile loads into a browser without the extensions it registers, its developer mode, its stored certificate decisions, its `chrome://flags` experiments and any profile but `Default`. Chromium would start such an extension with the permissions the profile grants it, cookies included. To give a browser an extension, attach it at create: see [Extensions](browsers-extensions.md).
+
 Cookies and passwords travel only in a profile from Linux Chromium with `--password-store=basic`, which Playwright uses on Linux by default. Desktop Chrome on macOS keeps its key in the Keychain, and on Windows the key is bound to the machine. Such a profile loads, but its cookies and saved passwords cannot be read. Sign in inside a Platinum browser instead, then save it.
 
 Downloading an archive needs `browsers:write`. No key can download a sealed full profile, an admin key included.
@@ -369,7 +371,7 @@ An `external_id` is 1 to 128 of `A-Z a-z 0-9 _ . : @ = + -`. Give a `name` too w
 A platform that signs in to sites for its users can keep each user's account as one sealed profile, named by the user's account id. `exclusive`, `usage.final` and `include=browser` below are enabled per organization with `external_id`.
 
 1. **Create the account's profile.** `create` with `external_id` and `exportable: false`.
-2. **Let the person sign in.** Create a browser from the profile with `cdp_access: "restricted"` and the [managed proxy](browsers-identity.md#use-the-managed-residential-proxy). Mint a `drive` [live link](browsers-manage.md#share-a-live-view) and embed its page. Open the site's sign-in page with `Page.navigate` or `Target.createTarget` on the link's `cdp_url`. When the person is done, `save-profile`, then delete the browser.
+2. **Let the person sign in.** Create a browser from the profile, with the [managed proxy](browsers-identity.md#use-the-managed-residential-proxy). A sealed profile's browser has [restricted CDP](browsers.md#restricted-cdp). Mint a `drive` [live link](browsers-manage.md#share-a-live-view) and embed its page. Open the site's sign-in page with `Page.navigate` or `Target.createTarget` on the link's `cdp_url`. When the person is done, `save-profile`, then delete the browser.
 3. **Run an agent as the account.** Create a browser from the profile, with the same proxy `country`. Hand the agent its CDP URL. Save the profile before you delete the browser.
 4. **Keep one browser per account.** Create each browser from the profile with `exclusive: true`. Until that browser is deleted, paused or not, any other create from the profile answers 409 `profile_in_use` with the holder's `browser_id`. The profile shows the holder as `exclusive_browser_id`. A [`persist`](#keep-a-profile-up-to-date) browser holds its profile the same way.
 5. **Bill the account.** Tag each browser with the account id in `metadata`. After the delete, poll `GET /v1/browsers/{id}` until `usage.final` is `true`, then bill its `running_seconds` and `residential_bytes`. Or read the charges themselves from `GET /v1/billing/events?include=browser`: each charge of a browser's sandbox carries `browser` with its `id`, `metadata` and `profile_id`.
@@ -428,11 +430,16 @@ Reads show a sealed profile with `exportable: false`. A download fails, and the 
 A browser that holds a sealed profile's state is marked for good. That is a browser started from the profile, one that saved into it, and one already running from it when it was sealed. A marked browser:
 
 - Saves only into sealed profiles. A `save-profile` into an exportable one fails with `409 profile_sealed`.
+- Has restricted CDP, unless it was already running from the profile when the profile was sealed. Such a browser keeps the CDP access it was created with.
 - Runs in a sandbox that refuses every call that reads its disk or runs code in it, with `403 profile_sealed` for every key, an admin key included. That is exec, files, terminal, processes, environment, snapshots, fork, clone, backups, volumes, and any expose but the browser's own CDP port. Reads, pause, resume and delete still work.
 
-The audit log records each refusal. A browser started from a sealed profile is marked before its sandbox exists. A later mark does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed. A profile sealed in another region marks this region's browsers after replication, usually within seconds.
+The audit log records each refusal. A browser started from a sealed profile is marked before its sandbox exists. A later mark does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed. A profile sealed in another region marks this region's browsers the first time one of them is checked: a sandbox call, a save, or a download. Deleting a sealed profile does not unmark its browsers, in any region. A sandbox started from a snapshot of a marked browser's sandbox is refused with `403 profile_sealed`. No browser's sandbox, sealed or not, exposes a port through the sandbox API (`403 browser_sandbox_expose_refused`): use its CDP URL or a live link.
 
-Sealing stops downloads through the API: directly, through another profile, or through the browser's sandbox. Code that drives a browser started from the profile can still read its cookies over CDP, unless the browser uses [restricted CDP](browsers.md#restricted-cdp).
+Sealing stops downloads through the API: directly, through another profile, or through the browser's sandbox. It also keeps the state from CDP clients: only a browser with [restricted CDP](browsers.md#restricted-cdp) takes a sealed profile's state.
+
+- A create from a sealed profile is restricted when you leave `cdp_access` out. `cdp_access: "full"` fails with `400 sealed_profile_requires_restricted_cdp`, before anything is made.
+- `load-profile` of a sealed profile, and `save-profile` into one, need a restricted browser the sandbox API never reached. Otherwise they fail with `409 sealed_profile_requires_restricted_cdp` or `409 profile_sealed`, before the browser is read or changed.
+- A `persist` browser that cannot save into its sealed profile keeps running. Its stop saves nothing, and `last_persist_error` says why.
 
 ## Sign in with a saved login
 
@@ -552,7 +559,8 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `extension_not_allowed` | 409 | The browser carries an extension a sealed browser does not allow, so it cannot save into or load a sealed profile. A create fails with 400 instead. |
 | `profile_format_mismatch` | 409 | The call needs the other format. A state profile has no archive, and a full profile has no state. |
 | `profile_chromium_newer` | 409 | A newer Chromium wrote the full profile than the browser runs. It never loads into an older one. |
-| `profile_sealed` | 409 | A sealed profile cannot be made exportable again, a browser that holds a sealed profile's state cannot save into an exportable one, and `load-profile` refuses a sealed profile for a browser the sandbox API already reached. |
+| `profile_sealed` | 409 | A sealed profile cannot be made exportable again, a browser that holds a sealed profile's state cannot save into an exportable one, and `load-profile` and `save-profile` refuse a sealed profile for a browser the sandbox API already reached. |
+| `sealed_profile_requires_restricted_cdp` | 400, 409 | A sealed profile's state goes only into a browser with restricted CDP. A create with `cdp_access: "full"` fails with 400; `load-profile` and `save-profile` with a full-CDP browser fail with 409. |
 | `payload_too_large` | 413 | The state is over 4 MiB, or a full profile's archive is over its limit. |
 | `profile_archive_busy` | 429 | Your organization already runs 2 archive uploads or full saves on this API node. Retry after `Retry-After` seconds. |
 | `browser_profile_load_failed` | 500 | The state could not be loaded into the new browser. No browser is left behind. |
