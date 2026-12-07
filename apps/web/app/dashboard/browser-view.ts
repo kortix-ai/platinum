@@ -464,7 +464,7 @@ export const CAPTCHA_PENDING_MAX_MS = 6 * 60_000;
  *  state (BrowserView reads the browser every 2 s then), never faster. */
 export const CAPTCHA_PENDING_READ_MS = 2000;
 /** After the browser's tabs move (a page loads, a title changes), reads this long after: the agent waits up to
- *  10 s for a free pass before it asks for a solve (1.5 s for reCAPTCHA v2, 6 s for Turnstile, docs/browsers-captcha.md),
+ *  10 s for a free pass before it asks for a solve (none for reCAPTCHA v2, 6 s for Turnstile, docs/browsers-captcha.md),
  *  so a solve it asked for is listed by one of them. Never closer than the view's 2 s pace; a new move starts over. */
 export const CAPTCHA_AFTER_MOVE_MS = [2500, 5000, 8000, 11_000] as const;
 
