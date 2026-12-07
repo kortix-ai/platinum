@@ -336,6 +336,29 @@ const loadFp = () => {
 };
 let fp = loadFp();
 
+// ── a warm-pool claim's viewport ────────────────────────────────────────────
+
+/** A warm-pool claim with a viewport (browsers/warmPool.ts, image.ts claimViewportCmd) writes the
+ *  browser's fingerprint with the window that viewport needs (FP_FILE) and a nonce here, root's, then
+ *  sends this proxy SIGUSR2. The window goes on the open pages and every later one (injector.refit),
+ *  then `refit <nonce>: window WxH` is logged, which the claim waits for: only then is the browser
+ *  handed out. `refit <nonce> failed` when there was nothing to apply it to. */
+const REFIT_FILE = path.join(path.dirname(FP_FILE), 'refit');
+/** How long a refit waits for the injector session (a Chromium starting again) before it fails. */
+const REFIT_WAIT_MS = 5000;
+/** The window before the claim's, once one was applied: a new window that has it is resized too. */
+let refitted = null;
+process.on('SIGUSR2', () => {
+  let nonce = '';
+  try { nonce = fs.readFileSync(REFIT_FILE, 'utf8').trim(); } catch { /* none written */ }
+  if (!/^[\w-]{1,64}$/.test(nonce)) { log('refit: SIGUSR2 with no request'); return; }
+  (async () => {
+    if (!injector.ok) await Promise.race([injector.ready, sleep(REFIT_WAIT_MS)]);
+    const r = injector.refit ? await injector.refit() : null;
+    log(r ? `refit ${nonce}: window ${r.window.width}x${r.window.height} (${r.n} open resized)` : `refit ${nonce} failed: no fingerprint or no session`);
+  })().catch((e) => log(`refit ${nonce} failed: ${e.message}`));
+});
+
 // ── downloads (part 6 above) ────────────────────────────────────────────────
 
 /** Empty: no downloads session (a test's stand-in Chromium that speaks no CDP). */
@@ -469,7 +492,7 @@ function matchVersion(f, product) {
 // `call` sends the session a command; `held` counts the pages being created with a URL whose
 // documents it pauses, `admitting` the paused requests not yet let go, and `fetching` is the
 // Fetch.enable on its way or answered.
-const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null };
+const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null };
 /** The Chromium (its browser target's path) whose start page has had the focus: a session opened
  *  again on the same Chromium leaves its pages as they are. */
 let focusedOn = null;
@@ -597,7 +620,7 @@ function startInjector() {
     if (sock) { sock.onclose = null; try { sock.close(); } catch { /* already closed */ } }
     for (const r of pending.values()) r(null);
     pending.clear();
-    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null });
+    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null, refit: null });
     injector.targets.clear(); resetReady(); setTimeout(startInjector, ms);
   };
   const guard = setTimeout(() => { log('the injector session did not attach in time; opening it again'); retry(CHROMIUM_POLL_MS); }, INJECTOR_TRY_MS);
@@ -696,6 +719,28 @@ function startInjector() {
           markApplied();
         }
       }
+      // A warm-pool claim's viewport (REFIT_FILE below): the fingerprint the claim wrote, its window on
+      // every page window that still has the old one, and on every later window (prepare, `refitted`).
+      // A window of another size (one a client set) is left alone. Null: nothing to apply.
+      injector.refit = async () => {
+        const next = loadFp();
+        if (!next || !f || ws.readyState !== 1) return null;
+        const was = f.window;
+        fp = next; f = matchVersion(next, v.product); meta = f.uaMetadata; scripts = scriptsFor(next);
+        refitted = was;
+        const want = { left: 0, top: f.workArea.top, width: f.window.width, height: f.window.height };
+        let n = 0;
+        for (const t of ((await send(ws, 'Target.getTargets')) || {}).targetInfos || []) {
+          if (t.type !== 'page') continue;
+          const w = await send(ws, 'Browser.getWindowForTarget', { targetId: t.targetId });
+          const b = w && w.bounds;
+          if (!b || b.width !== was.width || b.height !== was.height) continue;
+          if (b.width === want.width && b.height === want.height) continue;
+          if (!await send(ws, 'Browser.setWindowBounds', { windowId: w.windowId, bounds: want })) return null;
+          n++;
+        }
+        return { n, window: f.window };
+      };
       log(`injector attached (${v.product})`);
       markReady();
     };
@@ -784,10 +829,14 @@ function startInjector() {
     // opened with no size. Such a window gets the fingerprint's size and place before its page
     // runs, as a Chromium started with the browser's own --window-size would have made it. A
     // window of any other size (a popup that asked for one, one the client set) is left alone.
-    const resize = LIVE && t.type === 'page' ? (async () => {
+    // After a warm-pool claim's viewport (injector.refit) the same holds for any Chromium: a new window
+    // of its start's size (--window-size, BUILDER_WINDOW) or of the window before the claim gets the claim's.
+    const resize = (LIVE || refitted) && t.type === 'page' ? (async () => {
       const w = await send(ws, 'Browser.getWindowForTarget', { targetId: t.targetId });
       const b = w && w.bounds;
-      if (!b || b.width !== BUILDER_WINDOW[0] || b.height !== BUILDER_WINDOW[1]) return;
+      const startSized = b && b.width === BUILDER_WINDOW[0] && b.height === BUILDER_WINDOW[1];
+      const wasSized = b && refitted && b.width === refitted.width && b.height === refitted.height;
+      if (!startSized && !wasSized) return;
       if (b.width === f.window.width && b.height === f.window.height && b.left === 0 && b.top === f.workArea.top) return;
       await send(ws, 'Browser.setWindowBounds', { windowId: w.windowId, bounds: { left: 0, top: f.workArea.top, width: f.window.width, height: f.window.height } });
     })() : null;
