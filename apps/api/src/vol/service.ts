@@ -1481,6 +1481,16 @@ async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Pro
 }
 
 /**
+ * The org's stored bytes from its growth snapshot: never below the exact
+ * number, and null when no usable snapshot exists (nothing is read exactly
+ * here; a snapshot read may start in the background). For a caller that only
+ * needs to know the org is under some line (storedBudgetAlerts.ts).
+ */
+export function orgStoredUpperBound(orgId: string, ex: Tx = db): Promise<number | null> {
+  return orgStoredBound(orgId, null, ex);
+}
+
+/**
  * What a volume holds in object storage by the bill's measure (see above):
  * unique_bytes, plus every byte its commits (a mount's included) uploaded
  * since the last sweep, plus what writes and uploads have reserved.

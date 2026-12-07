@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "stored-alerts-bound",
+  "pr": 4259,
+  "commit": "99025fd450e86ad8d2f841866ed9a72644c2022e",
+  "claim": "The 15-min stored-budget alert pass skips the exact org stored-bytes read when the snapshot bound proves no level change, and runs exact reads off the request pool.",
+  "metrics": [
+    {
+      "name": "exact_reads_per_pass_org_under_first_level",
+      "unit": "exact reads",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/vol/storedBudgetAlerts.int.test.ts, case 'bound 69%, exact 60%': injected reads count the exact reads one pass makes for an org watched at 60% of its budget with a usable snapshot. Main's pass reads exactly for every watched org."
+    },
+    {
+      "name": "prod_exact_read_active_samples",
+      "unit": "samples of 20",
+      "before": 18,
+      "after": null,
+      "n": 20,
+      "where": "prod",
+      "source": "Prod 2026-12-07 ~14:00 UTC, pg_stat_activity sampled every 3 s for 60 s (read-only): the exact orgStoredBytes statement active in 18 of 20 samples, up to 28.9 s each, application platinum-cp-446686 (request pool). After: measured once deployed (not_measured)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.stored_budget_alert_levels",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.stored_budget_alert_levels (runs in every pre-prod gate's light suite; pass in recent gates, e.g. fe368c2941c9 2026-11-16)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run without the change: the check pins the alert decision (no mail at 50%, the 70% level at 75%, the 90% level at 95%) on a live control plane; the skipped exact reads are proven by the integration test."
+    },
+    {
+      "id": "apps/api/src/vol/storedBudgetAlerts.int.test.ts::nothing on record: a snapshot bound under the first level settles the org without the exact read",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<fresh local PG16, db:migrate + hand migrations> /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/vol/storedBudgetAlerts.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main's storedBudgetAlerts.ts the file does not load (no reads injection point, STORED_READS undefined): 0 pass, 1 fail."
+    },
+    {
+      "id": "apps/api/src/vol/orgStoredBound.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/orgStoredBound.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Unchanged behaviour of the bound this change reads: 9 pass either way."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "99025fd450e86ad8d2f841866ed9a72644c2022e",
+      "result": "pass",
+      "detail": "Local CI-equivalent run on this commit: storedBudgetAlerts.int (3 pass), orgStoredBound.int (9 pass), storedBudgetBill.int (1 pass), tsc --noEmit -p apps/api exit 0.",
+      "source": "cd apps/api && bun test src/vol/storedBudgetAlerts.int.test.ts src/vol/orgStoredBound.int.test.ts src/vol/storedBudgetBill.int.test.ts && bunx tsc --noEmit -p ."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod exact-read activity after deploy",
+      "why": "Not deployed yet. After release, sample pg_stat_activity for the orgStoredBytes statement on the request pool (application platinum-cp-PID) as in the before measurement."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the change reaches Dev on merge, and the gate runs on the release candidate."
+    }
+  ],
+  "rollback": "Revert the PR: the alert pass goes back to one exact read per watched org on the request pool. No schema change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4259"
+  ]
+}

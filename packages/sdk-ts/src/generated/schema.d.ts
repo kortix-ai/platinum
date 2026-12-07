@@ -2628,8 +2628,11 @@ export interface components {
         BrowserCaptchaSolve: {
             /** @description cap_<ulid> */
             id: string;
-            /** @enum {string} */
-            type: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest";
+            /**
+             * @description datadome: DataDome's "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).
+             * @enum {string}
+             */
+            type: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest" | "datadome";
             /** @description The page's host (never its path). */
             host?: string | null;
             /** @enum {string} */

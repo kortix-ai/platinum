@@ -300,6 +300,8 @@ With Playwright, the directory is the `userDataDir` you pass to `launchPersisten
 
 Every archive is checked before it is kept. It may hold only regular files and directories, under relative paths. Links, device files, and paths outside the directory fail with `400 archive_invalid`. Compress with zstd at level 19 or lower, without `--long` or `--ultra`. An archive is at most 256 MiB, and 1 GiB unpacked. An upload through `api.platinum.dev` carries at most 100 MiB, so save a larger profile from a browser instead.
 
+A full profile loads into a browser without the extensions it registers, its developer mode, its stored certificate decisions, its `chrome://flags` experiments and any profile but `Default`. Chromium would start such an extension with the permissions the profile grants it, cookies included. To give a browser an extension, attach it at create: see [Extensions](browsers-extensions.md).
+
 Cookies and passwords travel only in a profile from Linux Chromium with `--password-store=basic`, which Playwright uses on Linux by default. Desktop Chrome on macOS keeps its key in the Keychain, and on Windows the key is bound to the machine. Such a profile loads, but its cookies and saved passwords cannot be read. Sign in inside a Platinum browser instead, then save it.
 
 Downloading an archive needs `browsers:write`. No key can download a sealed full profile, an admin key included.
