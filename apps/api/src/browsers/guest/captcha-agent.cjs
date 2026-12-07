@@ -913,6 +913,12 @@ const READY = { recaptcha_v2: `!!document.querySelector('textarea[name="g-recapt
   || !document.querySelector('script[src*="/recaptcha/api.js"], script[src*="/recaptcha/enterprise.js"]')` };
 const READY_WAIT_MS = 2000;
 const READY_STEP_MS = 200;
+/** How long the agent waits for one answer about a solve. The control plane answers a new solve within the solver's
+ *  createTask (at most 15 s, captchaSolver.ts), its hold (25 s, captcha.ts HOLD_MS) and one ask that started inside the
+ *  hold (at most 15 s): 55 s; a later look within the hold and the ask. At 40 s the agent gave up on a solve the control
+ *  plane still followed, and the solver's answer was paid for and never used (2 of 46 reCAPTCHA v2 runs on Dev,
+ *  2026-12-07, solves of 19 to 52 s). */
+const SOLVE_CALL_MS = 60_000;
 /** After a clearance is set and the page loaded again, how long before a challenge still there counts as rejected. */
 const SETTLE_MS = 8000;
 const REPEAT_HOLD_MS = 10 * 60_000;
@@ -2404,9 +2410,9 @@ function controlPlane(cfg, log) {
   return {
     /** Asks for a solve and waits for its end (the control plane answers within ~25 s, then is asked again). */
     async solve(challenge, manual) {
-      let r = await call('POST', '/v1/browser-captcha/solves', { challenge, manual: !!manual }, 40_000);
+      let r = await call('POST', '/v1/browser-captcha/solves', { challenge, manual: !!manual }, SOLVE_CALL_MS);
       for (let i = 0; i < 8 && r.status === 200 && r.body.status === 'pending'; i++) {
-        r = await call('GET', `/v1/browser-captcha/solves/${encodeURIComponent(r.body.id)}`, null, 40_000);
+        r = await call('GET', `/v1/browser-captcha/solves/${encodeURIComponent(r.body.id)}`, null, SOLVE_CALL_MS);
       }
       if (r.status === 200 && r.body.status === 'solved') return { id: r.body.id, solution: r.body.solution };
       return { id: r.body && r.body.id, error: (r.body && r.body.error) || `answered ${r.status}`, code: (r.body && r.body.code) || 'solver_failed' };
@@ -2584,7 +2590,7 @@ async function main(argv) {
 }
 
 module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, MOVE_AFTER, injectRecaptcha, injectTurnstile,
-  CARRY_TYPES, CARRY_MS, READY_WAIT_MS, carryKey,
+  CARRY_TYPES, CARRY_MS, READY_WAIT_MS, SOLVE_CALL_MS, carryKey,
   CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses,
   SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath,
   PLATFORM_SWITCHES, IDENTITY_FIELDS, platformSignal, refusedAgain, withIdentity, identityOf, currentFp, applyPlatformInGuest, readPlatformState, ddCheckFrame };
