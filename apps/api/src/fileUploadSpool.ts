@@ -593,7 +593,13 @@ export async function spoolFileUpload(
   body: ReadableStream<Uint8Array> | null,
   declaredLength: number | null,
   signal?: AbortSignal,
-  options?: { orgId?: string | null; maxBytes?: number },
+  options?: {
+    orgId?: string | null;
+    maxBytes?: number;
+    /** Each time more of the body is on disk: the spool file and how many bytes it holds. A reader may read those
+     *  bytes before the body ends; the file is removed if the upload fails. */
+    onProgress?: (path: string, written: number) => void;
+  },
 ): Promise<FileUploadSpool> {
   const declared = declaredLength !== null && Number.isSafeInteger(declaredLength) && declaredLength >= 0 ? declaredLength : null;
   const max = options?.maxBytes ?? MAX_REQUEST_BODY_BYTES;
@@ -711,6 +717,7 @@ export async function spoolFileUpload(
           written += bytesWritten;
         }
         grantRef.progress(written);
+        options?.onProgress?.(path, written);
         if (receiveFailure) throw receiveFailure;
       }
     } catch (error) {

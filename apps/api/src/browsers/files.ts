@@ -251,7 +251,7 @@ async function writeInParts(
  * browser's uploads past UPLOAD_TOTAL_MAX (the file it replaces not counted).
  */
 export async function putUpload(
-  auth: AuthCtx, id: string, rawName: string, size: number, sha256: string,
+  auth: AuthCtx, id: string, rawName: string, size: number, sha256: string | Promise<string>,
   body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal?: AbortSignal,
 ): Promise<BrowserUpload> {
   const name = fileName(rawName);
@@ -270,7 +270,7 @@ export async function putUpload(
     const one = maxWriteFilePayloadBytes();
     if (size <= one) await writeFileStream(sid, path, await body(0, size), size, 0o644, 120_000, signal);
     else await writeInParts(sid, path, size, one, body, signal);
-    return { name, path, size, sha256, mime: mimeOf(name), created_at: new Date().toISOString() };
+    return { name, path, size, sha256: await sha256, mime: mimeOf(name), created_at: new Date().toISOString() };
   });
 }
 
