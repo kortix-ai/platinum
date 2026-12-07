@@ -51,7 +51,7 @@ import {
 } from './captchaSolver';
 import type { ProxyView, Upstream } from './proxy';
 import type { AutoState } from './auto';
-import { CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_JS, CAPTCHA_CONFIG, captchaAgentInstallCmd, captchaOnceCmd } from './image';
+import { CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_JS, CAPTCHA_CONFIG, captchaAgentClaimCmd, captchaAgentIdleCmd, captchaAgentInstallCmd, captchaOnceCmd } from './image';
 
 // ── settings ────────────────────────────────────────────────────────────────
 
@@ -776,20 +776,71 @@ export const captchaGuestRoute = new Hono()
 /** How long the create waits for the agent to say it runs. */
 const AGENT_READY_WAIT_S = 20;
 
-/**
- * Puts the agent and its config into the guest, root's (the config 0600: the token stays out of
- * the browser user's reach), and proves the supervisor runs it (image.ts captchaAgentInstallCmd).
- * The agent goes first, so the supervisor's loop never starts the config without it.
- */
-export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null): Promise<void> {
+/** The agent's config (guest/captcha-agent.cjs): where it asks, its token, how it solves; `nonce`, a
+ *  warm-pool claim's, which the agent names in its start line (startPreinstalledCaptchaAgent). */
+function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, nonce?: string): string {
   let wait: Record<string, unknown> = {};
   try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
   // `egress`: an auto browser's egress at start; the agent then watches every page for blocks
   // (auto.ts) and resets Chromium's connections after a change. Absent for a fixed egress.
   const egress = auto && auto.egress !== 'fixed' ? auto.egress : undefined;
   // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
-  const config = JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
-    ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(egress ? { egress, reset_sockets: true } : {}) });
+  return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
+    ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(egress ? { egress, reset_sockets: true } : {}),
+    ...(nonce ? { nonce } : {}) });
+}
+
+// ── a warm pool's browser: the agent ahead of its config ────────────────────
+
+/** How long a fill waits for the agent it put in place to say it idles (the supervisor's loop looks each second). */
+const AGENT_IDLE_WAIT_S = 8;
+/** How long a claim waits for the idle agent to start on its config: it reads it at once (a few ms). */
+const AGENT_CLAIM_WAIT_MS = 5_000;
+
+/**
+ * A warm-pool fill of an org that may ask for CAPTCHA solving (browsers/service.ts fillPoolBrowser): the
+ * agent goes in before the browser has an owner, with no config and no token (image.ts
+ * captchaAgentIdleCmd), and the supervisor runs it idle: it waits for a config and touches nothing of
+ * the browser meanwhile. A claim with CAPTCHA solving then only writes the config
+ * (startPreinstalledCaptchaAgent), instead of the agent, its config, the supervisor's next look and a
+ * node start. True when the agent idles; false leaves the browser as any other (a claim installs the
+ * agent the regular way).
+ */
+export async function preinstallCaptchaAgent(sandboxId: string): Promise<boolean> {
+  try {
+    await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);
+    const r = await execInvm(sandboxId, captchaAgentIdleCmd(AGENT_IDLE_WAIT_S), AGENT_IDLE_WAIT_S * 1000 + 15_000);
+    return (r?.exit_code ?? 1) === 0;
+  } catch { return false; }
+}
+
+/**
+ * A warm-pool claim's CAPTCHA solving on a browser whose agent idles (preinstallCaptchaAgent): writes the
+ * config, the token in it, beside its place (root's, 0600), then puts it in place and waits for the
+ * agent's start line naming this claim's nonce (image.ts captchaAgentClaimCmd). 'absent': no idle agent
+ * there (nothing written stays), and the caller installs it the regular way (installCaptchaAgent). An
+ * agent that does not start is the regular install's failure: browser_captcha_failed.
+ */
+export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId: string, token: string, s: CaptchaSettings): Promise<'started' | 'absent'> {
+  const nonce = browserId.slice(-12) + Date.now().toString(36);
+  let code = -1;
+  try {
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, nonce)), 0o600, 30_000);
+    const r = await execInvm(sandboxId, captchaAgentClaimCmd(nonce, AGENT_CLAIM_WAIT_MS), AGENT_CLAIM_WAIT_MS + 15_000);
+    code = r?.exit_code ?? -1;
+  } catch { /* reported below */ }
+  if (code === 0) return 'started';
+  if (code === 5) return 'absent';
+  throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+}
+
+/**
+ * Puts the agent and its config into the guest, root's (the config 0600: the token stays out of
+ * the browser user's reach), and proves the supervisor runs it (image.ts captchaAgentInstallCmd).
+ * The agent goes first, so the supervisor's loop never starts the config without it.
+ */
+export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null): Promise<void> {
+  const config = agentConfig(token, s, auto);
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);
