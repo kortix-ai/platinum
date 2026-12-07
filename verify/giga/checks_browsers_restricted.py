@@ -2,14 +2,15 @@
 
 A browser created with `cdp_access: "restricted"` passes every CDP connection through a filter in
 its guest (apps/api/src/browsers/guest/cdp-filter.cjs). The heavy check creates one, has a page
-server inside the guest set an httpOnly session cookie, loads it through the CDP URL as an agent
-would, and asserts that every cookie read is refused, that the cookie never appears in any CDP
-message, and that page work (script, screenshot, input) still answers; then that the guest's
-Chromium runs under the restricted policy (a page that sends itself to Chromium's DevTools port
-gets the blocked page, seen from inside the guest), and that the mode survives a pause and
-resume. A restricted browser's Chromium cannot reach its guest's own loopback or addresses, so the
-page server is reached on the sandbox's public preview URL, as any site on the web is. The light check asserts the create's contract without making a
-browser: the field takes "restricted" and refuses any other value by name.
+server set an httpOnly session cookie, loads it through the CDP URL as an agent would, and asserts
+that every cookie read is refused, that the cookie never appears in any CDP message, and that page
+work (script, screenshot, input) still answers; then that the guest's Chromium runs under the
+restricted policy (a page that sends itself to Chromium's DevTools port gets the blocked page, seen
+from inside the guest), and that the mode survives a pause and resume. The page server runs in a
+helper sandbox and is reached on its public preview URL, as any site on the web is
+(checks_browsers._public_site): a browser's own sandbox has no expose, and a restricted browser's
+Chromium cannot reach its guest's own loopback or addresses. The light check asserts the create's
+contract without making a browser: the field takes "restricted" and refuses any other value by name.
 """
 import base64
 import contextlib
@@ -23,16 +24,32 @@ from core import Fail, Skip, check
 REFUSED = 'cdp_access "restricted"'
 PORT = 18125
 
-# Runs in the guest as root, detached: one page that sets an httpOnly session cookie.
+# Runs in the site's helper sandbox (checks_browsers._public_site), detached: `python3 site.py <port> <secret>`,
+# one page that sets an httpOnly session cookie.
 _SERVER = r"""
-const http = require('http');
-const secret = process.argv[2];
-http.createServer((q, r) => {
-  r.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'sid=' + secret + '; HttpOnly; Path=/' });
-  r.end('<title>giga</title><button id=b onclick="this.textContent=\'clicked\'">go</button><form method=post action=/login><input name=password value=' + secret + '></form>');
-}).listen(%d, '0.0.0.0', () => require('fs').writeFileSync('/tmp/giga-rcdp.ready', ''));
-setTimeout(() => process.exit(0), 300000);
-""" % PORT
+import http.server, sys
+port, secret = int(sys.argv[1]), sys.argv[2]
+page = ('<title>giga</title><button id=b onclick="this.textContent=\'clicked\'">go</button>'
+        '<form method=post action=/login><input name=password value=' + secret + '></form>').encode()
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('content-type', 'text/html')
+        self.send_header('set-cookie', 'sid=' + secret + '; HttpOnly; Path=/')
+        self.send_header('content-length', str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+    def log_message(self, *a):
+        pass
+
+
+http.server.ThreadingHTTPServer(('0.0.0.0', port), H).serve_forever()
+"""
 
 # Runs in the guest as root, straight on Chromium's DevTools port (as the guest's own tools do, not
 # through the filter): a tab on the page server sends itself to that port, as any page script can.
@@ -131,22 +148,13 @@ def browsers_restricted_cdp(ctx):
     with browsers_on(ctx), failure_metric(ctx):
         made = _create(ctx)
         bid, sid = made["id"], made["sandbox_id"]
+        helper = None
         try:
             if made.get("cdp_access") != "restricted":
                 raise Fail(f"the create's answer says cdp_access={made.get('cdp_access')!r}")
             secret = os.urandom(12).hex()
-            script = base64.b64encode(_SERVER.encode()).decode()
-            # setsid: the server outlives the exec session that starts it (a plain background job is
-            # ended with the session, and every load below then lands on chrome-error://). Then wait
-            # until it listens: it writes the ready file from its listen callback.
-            out, _, _ = ctx.exec(sid, f"rm -f /tmp/giga-rcdp.ready && echo {script} | base64 -d > /tmp/giga-rcdp.js"
-                                 f" && (setsid node /tmp/giga-rcdp.js {secret} </dev/null >/tmp/giga-rcdp.out 2>&1 &)"
-                                 " && i=0; until [ -f /tmp/giga-rcdp.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done;"
-                                 " [ -f /tmp/giga-rcdp.ready ] && echo up || (echo down; tail -c 400 /tmp/giga-rcdp.out)",
-                                 timeout_ms=30000, check_rc=False)
-            if "up" not in str(out).split():
-                raise Fail(f"the guest's page server is not listening on {PORT}: {str(out)[:300]}")
-            site = _public_site(ctx, sid, PORT) + "/"
+            origin, helper = _public_site(ctx, sid, PORT, _SERVER, (secret,))
+            site = origin + "/"
             c = _Cdp(made["cdp_url"])
             target = c.call("Target.createTarget", {"url": "about:blank"})
             if not target:
@@ -211,5 +219,7 @@ def browsers_restricted_cdp(ctx):
                 raise Fail(f"after a pause and resume, Storage.getCookies -> {str(again)[:160]}")
         finally:
             code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+            if helper:
+                ctx.delete(helper)
         if code != 200:
             raise Fail(f"delete -> {code}: {str(b)[:160]}")

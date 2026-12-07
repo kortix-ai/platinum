@@ -2523,6 +2523,54 @@ export async function revokeStaleRestricted(auth: AuthCtx, dryRun = true): Promi
   console.log(`[browsers] restricted CDP revoke (${dryRun ? 'dry run' : 'done'}): ${JSON.stringify({ ...out, failed: out.failed.length })}`);
   return out;
 }
+/**
+ * A browser that holds a sealed profile's state but whose CDP is not restricted: made before a sealed
+ * profile's browsers were restricted (#4265), or running from a profile sealed after its create (it
+ * keeps the CDP access it was created with). A CDP URL or a live link to it would hand a client every
+ * cookie of the profile, so none is minted (409 sealed_profile_requires_restricted_cdp): not by
+ * cdp-url, a live link (which asks cdp-url), a resume or a create's replay. Its mark, or (for a browser
+ * started from a profile, one read of the global database, only when its CDP is full) its profile
+ * sealed since or deleted while sealed (sealedSandbox.ts browserSealedById, which marks it).
+ */
+async function refuseSealedFullCdp(row: Row): Promise<void> {
+  if (row.cdpAccess === 'restricted') return;
+  if (row.sealedAt || (row.profileId && await browserSealedById(row.id))) {
+    throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
+  }
+}
+
+/**
+ * The operator's sweep for refuseSealedFullCdp's browsers that are live now: every URL minted for one
+ * is cut off (the port unexposed, which bumps its generation, so earlier CDP URLs and live links stop
+ * working), and a running one's CDP proxy and Chromium restart (image.ts restrictedSweepRestartCmd), so
+ * the connections open through it drop too. Nothing is resumed. `dryRun` (the default) only counts.
+ * Browsers whose profile was sealed in another region and that no check has marked yet are not listed:
+ * their next URL is refused.
+ */
+export async function revokeSealedFullCdp(auth: AuthCtx, dryRun = true): Promise<{
+  dry_run: boolean; found: number; running: number; not_running: number; revoked: number; proxies_restarted: number; failed: string[];
+}> {
+  const rows = await db.select({ id: browsers.id, sandboxId: browsers.sandboxId, state: sandboxes.state }).from(browsers)
+    .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(isNull(browsers.deletedAt), isNotNull(browsers.sealedAt), sql`${browsers.cdpAccess} IS DISTINCT FROM 'restricted'`,
+      isNull(sandboxes.deletedAt), sql`${sandboxes.state} <> 'deleted'`));
+  const out = { dry_run: dryRun, found: rows.length, running: 0, not_running: 0, revoked: 0, proxies_restarted: 0, failed: [] as string[] };
+  for (const b of rows) {
+    const running = b.state === 'running';
+    if (running) out.running++; else out.not_running++;
+    if (dryRun) continue;
+    const status = await revokeUrls(auth, b.sandboxId!);
+    if (status !== null && status < 400 || status === 404) out.revoked++; else { out.failed.push(`${b.id}: unexpose answered ${status ?? 'nothing'}`); continue; }
+    if (!running) continue;
+    try {
+      const exit = (await execInvm(b.sandboxId!, restrictedSweepRestartCmd(), 15_000))?.exit_code ?? 1;
+      if (exit <= 1) out.proxies_restarted++; else out.failed.push(`${b.id}: the CDP proxy restart exited ${exit}`);
+    } catch (e) { out.failed.push(`${b.id}: ${(e as Error).message}`); }
+  }
+  console.log(`[browsers] sealed full-CDP revoke (${dryRun ? 'dry run' : 'done'}): ${JSON.stringify({ ...out, failed: out.failed.length })}`);
+  return out;
+}
+
 /** A ready browser the create could not hand out this time; it stays, and a retry gets it. */
 const notHandedOut = (id: string, why: string) => new BrowserError(503, 'browser_not_ready',
   `browser ${id} started, but its CDP URL could not be issued (${why}); retry with the same Idempotency-Key, `
@@ -2558,6 +2606,7 @@ async function replay(auth: AuthCtx, b: Row) {
     throw initFailed(v.last_error ?? INTERRUPTED);
   }
   if (v.status === 'deleted' || v.status === 'failed' || v.status === 'unresponsive' || !row.sandboxId) return v;
+  await refuseSealedFullCdp(row);
   await keepRestrictedCurrent(auth, row.id, row.sandboxId, v.status);
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
@@ -2663,6 +2712,8 @@ export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserVi
 export async function resumeBrowser(auth: AuthCtx, id: string) {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
+  // Its answer carries a CDP URL: refused before it is woken, as a cdp-url is.
+  await refuseSealedFullCdp(row);
   const sid = row.sandboxId!;
   // A restricted browser recorded stale wakes with no URL that reaches it, until it is up to date.
   const rec = await restrictedRecord(sid);
@@ -2724,6 +2775,8 @@ async function resumeSandbox(auth: AuthCtx, id: string, sid: string): Promise<vo
 export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: boolean) {
   const { row, sbx } = await load(auth, id);
   const sid = row.sandboxId!;
+  // A live link asks here first (live.ts createLiveUrl), so it is refused the same way.
+  await refuseSealedFullCdp(row);
   if (rotate) {
     // Cutting off earlier URLs never waits on Chromium: the guest is not asked.
     if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'rotating the CDP URL needs a running browser');

@@ -28,4 +28,19 @@ export const adminBrowsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     }
     return c.json(res);
+  })
+  // Browsers that hold a sealed profile's state without restricted CDP (browsers/service.ts
+  // revokeSealedFullCdp): their URLs cut off. Dry run by default, like the sweep above.
+  .post('/browsers/sealed-full-cdp-revoke', async (c) => {
+    if (c.get('auth')?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const dryRun = !['0', 'false', 'no'].includes((c.req.query('dry_run') ?? '').toLowerCase());
+    const { revokeSealedFullCdp } = await import('../browsers/service');
+    const res = await revokeSealedFullCdp(c.get('auth'), dryRun);
+    if (!dryRun) {
+      await audit(c, 'admin.browsers.sealed_full_cdp_revoke', {
+        resourceType: 'browser', resourceId: '*', status: res.failed.length ? 'error' : 'ok',
+        metadata: { found: res.found, revoked: res.revoked, proxies_restarted: res.proxies_restarted, failed: res.failed.length }, sync: true,
+      });
+    }
+    return c.json(res);
   });
