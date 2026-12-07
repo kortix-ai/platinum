@@ -107,10 +107,11 @@ dbTest('one admission reads the index, not each counted sandbox and its metadata
   }
 });
 
-// The prod shape: a 100-wide burst of one org's creates, each admission holding the org's advisory lock while
-// it scans. Logged, not asserted (wall time depends on the machine); the block count above is the assertion.
-dbTest('a 100-wide burst of admissions on one org (logged)', async () => {
-  const burst = intPg(100);
+// The prod shape: a burst of one org's creates, each admission holding the org's advisory lock while it scans.
+// 100 calls through 10 connections (CI's Postgres caps connections; the lock serializes them either way).
+// Logged, not asserted (wall time depends on the machine); the block count above is the assertion.
+dbTest('a burst of 100 admissions on one org (logged)', async () => {
+  const burst = intPg(10);
   try {
     const one = async () => {
       const t0 = performance.now();
@@ -120,7 +121,7 @@ dbTest('a 100-wide burst of admissions on one org (logged)', async () => {
     await Promise.all(Array.from({ length: 100 }, one));            // connections open, plans cached
     const t0 = performance.now();
     const ms = (await Promise.all(Array.from({ length: 100 }, one))).sort((a, b) => a - b);
-    console.log(`[admit-pool-index] 100 concurrent admissions on one org: wall ${(performance.now() - t0).toFixed(0)} ms, `
+    console.log(`[admit-pool-index] 100 admissions on one org through 10 connections: wall ${(performance.now() - t0).toFixed(0)} ms, `
       + `per call p50 ${ms[50]!.toFixed(1)} ms, p95 ${ms[95]!.toFixed(1)} ms, max ${ms[99]!.toFixed(1)} ms`);
   } finally {
     await burst.end();

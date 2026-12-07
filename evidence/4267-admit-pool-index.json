@@ -26,11 +26,11 @@
     {
       "name": "burst_100_admissions_wall_ms",
       "unit": "ms",
-      "before": 238,
-      "after": 116,
+      "before": 205,
+      "after": 87,
       "n": 2,
       "where": "local",
-      "source": "Same test: 100 concurrent sandbox_spawn_check_pool calls on one org (100 connections, warmed). Before 238 and 267 ms; after 116 and 118 ms."
+      "source": "Same test: 100 sandbox_spawn_check_pool calls on one org at once through 10 connections (warmed; CI's Postgres caps connections, the org lock serializes them either way). Before 205 and 208 ms; after 87 and 90 ms."
     },
     {
       "name": "prod_create_reserve_p50_ms",
