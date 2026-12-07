@@ -494,6 +494,10 @@ for H in "${HOSTS[@]}"; do
     # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
     # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
     { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
+    # The CPU governor the host's host.env asks for (PT_CPU_GOVERNOR; unset = the kernel's, nothing changes),
+    # now and at each boot: a host installed before pin-cpu-performance.sh gets the boot unit here. Changes no
+    # running VM; never fails the roll.
+    { sudo sh /opt/platinum/infra/scripts/pin-cpu-performance.sh 2>&1 || echo 'cpu governor pin skipped on this host (see above)'; } | sed 's/^/    /'
     # root's subordinate ids for PT_BUILD_USERNS=1 template builds. A roll never
     # reruns host-install.sh, so hosts installed before it get the range here.
     # Inert until the flag is set; a flag-on build refuses a host without it.

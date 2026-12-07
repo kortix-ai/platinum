@@ -221,6 +221,9 @@ for _q in /sys/block/nvme*/queue/scheduler; do
 done
 log "   scheduler now: $(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || echo 'no nvme0n1')"
 
+log "3c/7 CPU frequency governor boot unit (pin-cpu-performance.sh: PT_CPU_GOVERNOR in host.env, unset = kernel default)"
+sh "$REPO_DIR/infra/scripts/pin-cpu-performance.sh" || echo "  [!] could not pin the CPU frequency governor"
+
 log "4/7 build invm-agent + host-agent"
 mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum
 export HOME=/root GOPATH=/root/go GOMODCACHE=/root/go/pkg/mod GOCACHE=/root/.cache/go-build
@@ -368,7 +371,7 @@ fleet_default() {  # $1=key → the fleet's value, or nothing
   esac
 }
 HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
-  PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY)
+  PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY PT_CPU_GOVERNOR)
 # Every other PT_VM_* and PT_NET_* key the host or this installer's environment
 # has is carried too, by pattern: a per-sandbox limit added later must not need
 # a line here to survive a reinstall (test/host-install-vm-net-carry.test.sh).

@@ -91,6 +91,9 @@ on:
       - 'infra/scripts/ensure-host-netfilter.sh'
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/scripts/ensure-direct-tcp-firewall.sh'
+      - 'infra/scripts/pin-cpu-performance.sh'      # the CPU governor pin the roll applies
+      - 'infra/systemd/platinum-cpu-performance.service'
+      - 'infra/test/cpu-performance-pin.test.sh'
       - 'infra/test/ensure-direct-tcp-firewall.test.sh'
       - 'infra/scripts/verify-host-input-firewall.sh'
       - 'infra/scripts/verify-nic-pinned.sh'
