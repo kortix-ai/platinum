@@ -71,7 +71,7 @@ const plane = Bun.serve({
     cp.auth.add(req.headers.get('authorization') ?? '');
     if (u.pathname === '/v1/browser-captcha/solves' && req.method === 'POST') {
       const body = await req.json() as any;
-      cp.solves.push(body);
+      cp.solves.push({ ...body, at: Date.now() });
       if (cp.mode === 'down') return Response.json({ id: null, status: 'failed', type: 'turnstile', code: 'solver_unavailable', error: 'the solver is unavailable' });
       if (body.challenge.sitekey === '6LstaleSTALEstaleSTALEstale0000000000000') {
         await Bun.sleep(4000);
@@ -111,7 +111,7 @@ async function cdp(url: string) {
 }
 
 /** Chromium with the guest's switches and the agent, as the supervisor runs them; the client's CDP connection. */
-async function launch(agentMode: 'auto' | 'off') {
+async function launch(agentMode: 'auto' | 'off', wait: Record<string, number> = { turnstile: 5000, cloudflare_challenge: 500 }) {
   const profile = mkdtempSync(join(tmpdir(), 'pt-agent-test-')); dirs.push(profile);
   const flags = ownDevtoolsPort(CHROMIUM_FLAGS.map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f)).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags}`], { stdout: 'ignore', stderr: 'ignore' }));
@@ -119,8 +119,8 @@ async function launch(agentMode: 'auto' | 'off') {
   const { port, ws } = await devtoolsOf(profile);
   if (agentMode === 'auto') {
     const cfg = join(profile, 'captcha.json');
-    // wait: the pass the identity may earn by itself, shortened for the test.
-    writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', port, wait: { turnstile: 5000, cloudflare_challenge: 500 } }));
+    // wait: the pass the identity may earn by itself, shortened for the test (or the agent's own defaults).
+    writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', port, wait }));
     procs.push(Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'ignore', stderr: 'inherit' }));
   }
   const c = await cdp(ws);
@@ -163,6 +163,20 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
     expect(cp.solves[0].challenge.url).toStartWith(`http://127.0.0.1:${site.port}/`);
     expect(cp.auth.has('Bearer ptc_test')).toBe(true);
     expect(cp.events.filter((e) => e.event === 'captcha.detected')).toHaveLength(1);
+    c.close();
+  }, 60_000);
+
+  test('the agent\'s own waits: a Turnstile widget is solved from its detection, not after a wait (no pass comes sooner)', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto', {});
+    const t0 = Date.now();
+    const tok = await visit(c, '/', 'window.__tok || null', 15_000);
+    expect(tok.value).toBe('MOCK-SOLVED-TOKEN-0123456789');
+    expect(cp.solves).toHaveLength(1);
+    // The widget is in the page's first look (~0.3 s after it commits): the solve is asked then. Main's agent waited
+    // 6 s for a pass first, and its token came after it.
+    expect(cp.solves[0].at - t0).toBeLessThan(2500);
+    expect(tok.ms).toBeLessThan(3500);
     c.close();
   }, 60_000);
 

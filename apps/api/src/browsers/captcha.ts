@@ -804,6 +804,12 @@ const AGENT_READY_WAIT_S = 20;
 function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; nonce?: string } = {}): string {
   let wait: Record<string, unknown> = {};
   try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
+  // A clicking browser's Turnstile wait is its click window (guest/captcha-agent.cjs waitFor), written out whole: an agent
+  // from before turnstile_click (a warm pool's, placed before a deploy and only handed this config at its claim) reads
+  // only `turnstile`, and would otherwise lose the free click.
+  if (s?.click && s.solve === 'auto' && typeof wait.turnstile_click === 'number') {
+    wait = { ...wait, turnstile: Math.max(Number(wait.turnstile) || 0, wait.turnstile_click) };
+  }
   // `egress`: an auto browser's egress at start; the agent then watches every page for blocks
   // (auto.ts) and resets Chromium's connections after a change. Absent for a fixed egress.
   const egress = auto && auto.egress !== 'fixed' ? auto.egress : undefined;

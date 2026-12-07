@@ -32,7 +32,9 @@
 //
 // The escalation ladder for each CAPTCHA it finds (docs/browsers-captcha.md):
 //   (a) the browser's identity alone: many widgets pass without asking anything;
-//   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it;
+//   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it. None for reCAPTCHA
+//       v2 and Turnstile (DEFAULT_WAIT: no pass comes before a solve answers), except a Turnstile widget where the
+//       click is on (b2): wait.turnstile_click, the window its checkbox gets for a free click first;
 //   (b2) where the control plane turned the click on (config.click, captchaClickEnabled, off by default):
 //       Cloudflare's challenge page's own checkbox, clicked as a person clicks it once it shows (an
 //       interactive challenge shows it 10 to 25 s in and then waits for the click forever: Glassdoor on Dev,
@@ -704,9 +706,18 @@ const TRACK = `(() => { if (!window.__ptPtr) { const p = window.__ptPtr = { n: 0
   return JSON.stringify(window.__ptPtr); })()`;
 
 // reCAPTCHA v2 has no wait: it never passes by itself (its checkbox needs a click, the invisible one the site's
-// execute). Turnstile and the challenge page wait for a pass without a checkbox, and stop waiting once one shows:
-// a widget that shows its checkbox waits for the click and passes by itself no more (WAIT_STEP_MS, checkboxShown).
-const DEFAULT_WAIT = { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 0, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 };
+// execute). Turnstile has none either: where it passes by itself, it does so later than a solve answers. On Dev
+// through the managed US exit (2026-12-07, no agent, 13 passes on 3 sites), every pass came 6.8 to 12.6 s after its
+// sitekey was in the page; the solver answers a Turnstile in about 1.5 s. A 6 s wait (timed from the detection, a
+// moment after the sitekey shows) caught 4 of 20 passes on one of those sites, each about 6 s in, and cost every
+// other widget there 6 s before its solve. A widget is now solved as soon as it is found, the speed bought with the
+// solves those few free passes saved. The challenge page waits for a pass without a checkbox, and stops waiting once
+// one shows: a page that shows its checkbox waits for the click and passes by itself no more (WAIT_STEP_MS,
+// checkboxShown).
+// `turnstile_click`: where the click is on (b2), a Turnstile widget is still waited on this long at least: the window
+// in which its checkbox, once shown, is clicked first (a free pass, clickWidget) before the solver.
+const WIDGET_CLICK_WAIT_MS = 6000;
+const DEFAULT_WAIT = { turnstile: 0, turnstile_click: WIDGET_CLICK_WAIT_MS, cloudflare_challenge: 10000, recaptcha_v2: 0, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 };
 /** How often the wait looks again: a pass, or a checkbox that ends it. */
 const WAIT_STEP_MS = 500;
 /** The frames a CAPTCHA provider draws its widget or its challenge in. One that commits is the signal to look at its
@@ -715,7 +726,7 @@ const CAPTCHA_FRAME = /^https:\/\/((www\.)?(google\.com|recaptcha\.net)\/recaptc
 /** How soon after that signal the host document is looked at. */
 const FRAME_SIGNAL_MS = 50;
 /** Click-first for a Turnstile widget (where the click is on): its checkbox is clicked no sooner than this after the
- *  detection (a person sees it first), and only when it shows within the widget's own wait (wait.turnstile): a managed
+ *  detection (a person sees it first), and only when it shows within the click window (wait.turnstile_click): a managed
  *  widget whose checkbox comes later (peet.ws's, 8 to 13 s in through a residential exit on Dev, 2026-12-06) goes to
  *  the solver at the wait's end, as it did, rather than wait for it. */
 const WIDGET_CLICK_AFTER_MS = 700;
@@ -925,6 +936,13 @@ class Agent {
       finally { this.busy.delete(key); }
     }
     return results;
+  }
+
+  /** The wait rung's length for a type: the config's (DEFAULT_WAIT), and for a Turnstile widget where the click is on,
+   *  at least the click-first window (wait.turnstile_click): its checkbox gets the free click before a billed solve. */
+  waitFor(type) {
+    const w = this.wait[type] ?? 0;
+    return this.click && type === 'turnstile' ? Math.max(w, this.wait.turnstile_click ?? 0) : w;
   }
 
   /** Marks a CAPTCHA worked on in the document it was found in (not in the one a reload made). */
@@ -1235,7 +1253,7 @@ class Agent {
    * as on a challenge page. { passed, clicks }.
    */
   async clickWidget(sessionId, cap, t0) {
-    const site = siteOf(cap.url), waitMs = this.wait[cap.type] ?? 0;
+    const site = siteOf(cap.url), waitMs = this.waitFor(cap.type);
     let clicks = 0, last = 0;
     const gone = async () => {
       if (await this.stillOpen(sessionId, cap)) return false;
@@ -1465,7 +1483,7 @@ class Agent {
     // Click-first for a Turnstile widget whose checkbox shows within its wait (clickWidget).
     const widgetClicking = !opts.manual && this.click && cap.type === 'turnstile';
     // (b) the pass the identity may earn by itself, given its time; a checkbox shown cuts it short.
-    const waitMs = opts.manual ? 0 : this.wait[cap.type] ?? 0;
+    const waitMs = opts.manual ? 0 : this.waitFor(cap.type);
     for (const end = t0 + waitMs; Date.now() < end;) {
       await sleep(Math.min(WAIT_STEP_MS, Math.max(0, end - Date.now())));
       if (clicking ? await challengeGone(this.c, sessionId) : !await this.stillOpen(sessionId, cap)) return passed(0);
@@ -1765,6 +1783,6 @@ async function main(argv) {
   process.exit(0);
 }
 
-module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
+module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, MOVE_AFTER, injectRecaptcha, injectTurnstile,
   CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });
