@@ -120,6 +120,15 @@ test('the join step: parts in order replace the file whole, then are removed; a 
     expect(readFileSync(dest, 'utf8')).toBe('KEEP');
     expect(await Bun.file(more[0]!).exists()).toBe(false);
     expect(await Bun.file(join(dir, 'u-all')).exists()).toBe(false);
+
+    // A browser's first upload larger than one write: no upload has made its directory yet.
+    const fresh = join(dir, 'uploads', 'big.bin');
+    const first = [join(dir, 'v-0'), join(dir, 'v-1')];
+    writeFileSync(first[0]!, 'one');
+    writeFileSync(first[1]!, 'two');
+    expect(run(joinPartsCmd(fresh, join(dir, 'v-all'), first))).toEqual({ ok: true });
+    expect(readFileSync(fresh, 'utf8')).toBe('onetwo');
+    expect(Bun.spawnSync(['stat', '-c', '%a', join(dir, 'uploads')]).stdout.toString().trim()).toBe('755');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,0 +1,22 @@
+{
+  "name": "@platinum-dev/ci-gitlab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "GitLab Runner custom executor that runs every job in its own Platinum runner micro-VM.",
+  "license": "MIT",
+  "type": "module",
+  "bin": { "platinum-gitlab-executor": "./dist/platinum-gitlab-executor.js" },
+  "files": ["dist", "README.md", "examples"],
+  "engines": { "node": ">=20.3" },
+  "scripts": {
+    "dev": "bun src/cli.ts",
+    "build": "bun build src/cli.ts --outfile=dist/platinum-gitlab-executor.js --target=node --format=esm",
+    "build:bin": "bun build --compile --target=bun-linux-x64 src/cli.ts --outfile=dist/platinum-gitlab-executor-linux-x64 && bun build --compile --target=bun-linux-arm64 src/cli.ts --outfile=dist/platinum-gitlab-executor-linux-arm64",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "1.2.17",
+    "typescript": "5.8.3"
+  }
+}

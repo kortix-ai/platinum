@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+- `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
+  `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
+  (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
+  `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
+- `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
+  from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
+- `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
+  one, counted from now.
+
+### Fixed
+- A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
+  became part of the command.
+
 ## 0.10.0
 
 The CLI for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.9.0 lacked everything below.

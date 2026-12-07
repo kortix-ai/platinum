@@ -277,6 +277,8 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 func sharedfsWaitServing(volumeID, slot string) error {
 	root := sharedfsSlotRoot(volumeID, slot)
 	deadline := time.Now().Add(sharedfsHandoverMountWait)
+	w := newMountWatch()
+	defer w.close()
 	for {
 		if sharedfsMounted(root) {
 			done := make(chan error, 1)
@@ -299,7 +301,9 @@ func sharedfsWaitServing(volumeID, slot string) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("not mounted after %v", sharedfsHandoverMountWait)
 		}
-		time.Sleep(100 * time.Millisecond)
+		// Woken by the new client's mount; the bound also catches the
+		// client exiting (no mount change) within a tick.
+		w.wait(context.Background(), sharedfsMountRecheck)
 	}
 }
 

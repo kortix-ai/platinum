@@ -230,22 +230,29 @@ func sharedfsReady(ctx context.Context, volumeID string) error {
 		// instead of waiting out the mount.
 		return &vold.CodedError{Code: "sharedfs_not_vouched", Msg: fmt.Sprintf("the control plane issued this host no credential for %s (it sees no attachment of it here)", volumeID), Retryable: true}
 	}
+	// Watched from before the start, so the client's mount wakes the wait
+	// the moment it lands: an attach that starts the client waits for its
+	// mount, not for a poll tick after it (a 50 ms tick doubling to 1 s
+	// added up to as long again as the mount took).
+	w := newMountWatch()
+	defer w.close()
 	if err := sharedfsStart(volumeID, true); err != nil {
 		return err
 	}
-	delay := 50 * time.Millisecond
 	for !sharedfsMounted(sharedfsRoot(volumeID)) {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return &vold.CodedError{Code: "sharedfs_not_mounted", Msg: fmt.Sprintf("the shared-volume client of %s did not mount on this host", volumeID), Retryable: true}
-		case <-time.After(delay):
 		}
-		if delay *= 2; delay > time.Second {
-			delay = time.Second
-		}
+		w.wait(ctx, sharedfsMountRecheck)
 	}
 	return nil
 }
+
+// sharedfsMountRecheck bounds one wait for a client's mount: the mount table
+// is looked at again after it even with no change seen (a slot switched by
+// a handover meanwhile mounts at another path, which is a change too, but
+// the bound keeps any missed one to a tick).
+const sharedfsMountRecheck = 100 * time.Millisecond
 
 // sharedfsStart starts the volume's client in its current slot unless it
 // is mounted or its process is alive (still mounting). A client that exits
@@ -496,6 +503,7 @@ func sharedfsStop(volumeID string) {
 	sharedfsForgetRefusal(volumeID)
 	delete(sharedfsBackoffs, volumeID)
 	delete(sharedfsRefusedNoted, volumeID)
+	delete(sharedfsIdleSince, volumeID)
 	sharedfsNoteStopped(volumeID)
 	log.Printf("[host-agent] sharedfs: stopped the client of %s", volumeID)
 }
@@ -542,7 +550,8 @@ func sharedfsRunning() []string {
 var sharedfsRefusedNoted = map[string]bool{}
 
 // sharedfsReconcile starts the client of every wanted volume that is down
-// and stops every client no attachment names any more. Only after the
+// and stops every client no attachment names any more (after
+// PT_SHAREDFS_KEEP_S when it is set, sharedfs_keep.go). Only after the
 // registry was read: before that every client would look unwanted.
 //
 // A volume is wanted while an attachment of a sandbox that still lives on
@@ -556,10 +565,14 @@ func sharedfsReconcile() {
 	}
 	volSharePruneGone()
 	want := sharedfsWanted()
+	now := time.Now()
 	for _, v := range sharedfsRunning() {
-		if !want[v] {
+		if !want[v] && !sharedfsKeeps(v, now) {
 			sharedfsStop(v)
 		}
+	}
+	for v := range want {
+		sharedfsWantedAgain(v)
 	}
 	if !sharedfsEnabled() {
 		return

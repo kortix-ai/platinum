@@ -151,3 +151,20 @@ dbTest('a create within the limit copies the empty image and deletes nothing', a
   expect(v.gatewayHostId).toBe(host);
   expect(await countVolumes(orgId)).toBe(2);
 });
+
+dbTest('a create at a caller\'s size class (a runner cache\'s size_gb) is made at it; a size the org may not have is refused before any object call', async () => {
+  const orgId = await org(10, 0);
+  const { patchOrgOverride, volLimits } = await import('../config');
+  await patchOrgOverride(orgId, { set: { volMaxGiB: 100, volMaxStoredGiB: 0 } }, 'createRefusalOrder.int');
+  expect(volLimits(orgId).volNewGiB).toBe(100);
+  const key = `vol.empty.${fp}.50`;
+  const { recordEmptyImage, createVolume } = await import('./service');
+  if (!emptyKeys.has(key)) { await recordEmptyImage(fp, 50, sha('5'), sha('6'), host); emptyKeys.add(key); }
+  const v = await createVolume(orgId, { name: `sized-${Date.now().toString(36)}`, author, sizeGiB: 50 });
+  expect([Number(v.sizeGb), Number(v.maxBytes)]).toEqual([50, 50 * GIB]);
+  calls.length = 0;
+  for (const sizeGiB of [60, 250]) {
+    await expect(createVolume(orgId, { name: `bad-${sizeGiB}-${Date.now().toString(36)}`, author, sizeGiB })).rejects.toMatchObject({ status: 400, code: 'bad_request' });
+  }
+  expect(calls).toEqual([]);
+});

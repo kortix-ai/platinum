@@ -1,0 +1,12 @@
+# Jobs on the `platinum` queue each run in a fresh Platinum runner VM.
+steps:
+  - label: ":test_tube: unit"
+    command: make test
+    agents:
+      queue: platinum
+
+  - label: ":docker: image"
+    command: docker build -t app .
+    agents:
+      queue: platinum
+      platinum-size: 8vcpu   # matches only a scaler started with --size 8vcpu

@@ -31,11 +31,14 @@ export const stickyVolumes: StickyVolumes = {
   // disk (images/run-job.sticky.sh), and overlayfs refuses a FUSE upper
   // directory, so on a shared volume every container of the job failed to
   // start (rig, 2026-11-23). Forks follow their source's type.
-  async create(orgId, name) {
-    return createVolume(orgId, { name, fsType: 'block', author });
+  // A named cache's size_gb (runners/apiCaches.ts cacheSizeGiB) arrives as
+  // `sizeGiB`: the block volume is made at, or its fork grown to, that class.
+  // A shared volume has no block size, so it has nothing to honour it with.
+  async create(orgId, name, sizeGiB) {
+    return createVolume(orgId, { name, fsType: 'block', author, ...(sizeGiB ? { sizeGiB } : {}) });
   },
 
-  async fork(orgId, sourceId, name) {
+  async fork(orgId, sourceId, name, sizeGiB) {
     const src = await resolveVolume(orgId, sourceId);
     if (!src) throw new StickyVolumeError(`volume ${sourceId} is not this organization's`);
     if (fsTypeOf(src) === 'sharedfs') {
@@ -43,7 +46,7 @@ export const stickyVolumes: StickyVolumes = {
     }
     const head = await resolveRef(src, 'head');
     if (!head) throw new StickyVolumeError(`volume ${sourceId} has no version yet`);
-    return forkVolume(src, head, name, author);
+    return forkVolume(src, head, name, author, sizeGiB ? { sizeGiB } : {});
   },
 
   async remove(orgId, idOrName) {

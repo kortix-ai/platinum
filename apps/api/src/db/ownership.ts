@@ -58,6 +58,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // an org's browser login credentials (sealed username, password, TOTP secret): used by its
   // browsers in any region. Through dbGlobal (browsers/credentials.ts).
   'browser_credentials',
+  // OIDC trusts: which CI tokens may be exchanged for an org's short-lived
+  // API key. Global beside the api_keys the exchange mints, through dbGlobal
+  // (oidc/service.ts).
+  'oidc_trusts',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
@@ -106,7 +110,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
   'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
-  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
+  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'sandbox_process_idempotency_keys', 'snapshots',
   // each running cell's celld /state, as this region's hosts report it (cellStates.ts)
   'cell_states',
   // in-flight create admissions: counted with this region's sandboxes rows

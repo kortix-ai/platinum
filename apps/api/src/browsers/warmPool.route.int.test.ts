@@ -36,6 +36,18 @@ mock.module('../compat/core/dispatch', () => ({
   },
 }));
 
+// The guest: block_ads's hosts write on a claimed browser (service.ts writeAdHosts) is the only exec a claim makes.
+const realInvm = await import('../invmAgent');
+const guest: string[][] = [];
+let adsExit = 0;
+mock.module('../invmAgent', () => ({
+  ...realInvm,
+  execInvm: async (sandboxId: string, cmd: string[]) => {
+    guest.push([sandboxId, ...cmd]);
+    return { ok: true, exit_code: cmd[2]?.includes('pt-saver-ads') ? adsExit : 0, stdout: '' };
+  },
+}));
+
 const { browsersRoute, browsersGate } = await import('../api/browsers');
 const { K, __setConfigValueForTest, loadConfig } = await import('../config');
 const { poolKeyFor } = await import('./service');
@@ -103,6 +115,30 @@ dbTest('a plain create of a granted org is served from its pool: the pooled brow
   expect(await poolKeyOf(p.id)).toBeNull();
   const [e] = await pg`SELECT array_agg(type ORDER BY seq) AS types FROM browser_events WHERE browser_id = ${p.id}`;
   expect(e.types).toEqual(['browser.created', 'browser.ready']);
+});
+
+dbTest('block_ads is served from the pool: the claim writes the ad hosts into that guest before it answers; a failed write fails the create', async () => {
+  const p = await pooled();
+  guest.length = 0;
+  const r = await call({ block_ads: true });
+  expect(r.status).toBe(201);
+  expect(r.body).toMatchObject({ id: p.id, sandbox_id: p.sandboxId, status: 'running', block_ads: true });
+  expect(guest.filter((g) => g[3]?.includes('pt-saver-ads')).map((g) => g[0])).toEqual([p.sandboxId]);
+  // Still a claim: no sandbox create.
+  expect(calls).toEqual(['POST /:sid/expose']);
+  // The write fails: the create answers its code and the claimed browser is not handed out.
+  const q = await pooled();
+  adsExit = 1;
+  try {
+    const f = await call({ block_ads: true });
+    expect(f.status).toBe(500);
+    expect(f.body.code).toBe('browser_block_ads_failed');
+    expect(guest.filter((g) => g[3]?.includes('pt-saver-ads')).map((g) => g[0])).toEqual([p.sandboxId, q.sandboxId]);
+    expect(calls).toContain('DELETE /:sid');
+    // Not left running and claimed behind the 500: failed and deleted, its sandbox with it.
+    const [b] = await pg`SELECT failed_at, deleted_at, last_error FROM browsers WHERE id = ${q.id}`;
+    expect([!!b.failed_at, !!b.deleted_at, b.last_error]).toEqual([true, true, 'the ad and tracker block could not be written in the browser']);
+  } finally { adsExit = 0; }
 });
 
 dbTest('an org at zero balance gets 402 from the regular path, not a pooled browser', async () => {

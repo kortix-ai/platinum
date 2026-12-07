@@ -1623,8 +1623,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	// This host's per-sandbox speed limits, not the ones the template or source
 	// was captured under (vm_ratelimit.go): a warm-pool create is this restore.
 	if applyVMRateLimitsToSnapConfig(c, lim) {
-		log.Printf("[host-agent] clone/restore config: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
-			lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
+		log.Printf("[host-agent] clone/restore config: rate limits %s", lim)
 	}
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
 	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).

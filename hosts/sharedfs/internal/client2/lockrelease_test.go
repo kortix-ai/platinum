@@ -17,9 +17,21 @@ var (
 // batch, which goes to metad a few ms later. An unlock must not overtake
 // it: the next holder, on another mount, reads under the lock what was
 // written under it (a counter updated under a lock loses no increment).
+//
+// A lock or lock test by another mount on a file under a lease recalls the
+// lease (metad locks.go), so b's first lock ends a's lease and the later
+// rounds run without one. served: a serves the file's locks under its
+// lease until then (dlocks.go); not served: they go to metad.
 func TestUnlockCommitsALeasedPublish(t *testing.T) {
+	for _, served := range []bool{false, true} {
+		t.Run(map[bool]string{false: "at-metad", true: "served"}[served], func(t *testing.T) { unlockCommitsLeased(t, served) })
+	}
+}
+
+func unlockCommitsLeased(t *testing.T, served bool) {
 	e := newHenv(t, 5*time.Second)
 	a := e.client("a", "", false, 3*time.Second)
+	a.cfg.NoLockDeleg = !served
 	b := e.client("b", "", false, 3*time.Second)
 	// b opens the file before a takes the lease: an open by another mount
 	// recalls a lease over the file (close-to-open), and b's lock grants
@@ -46,7 +58,7 @@ func TestUnlockCommitsALeasedPublish(t *testing.T) {
 		if errno := a.setlk(bg, ino, 1, wrAll, 0, true); errno != 0 {
 			t.Fatal(errno)
 		}
-		if a.leaseFor(d) == nil {
+		if a.leaseFor(d) == nil && i == 1 {
 			t.Fatal("a lost its lease: the case is gone")
 		}
 		if errno := fa.WriteAt([]byte(fmt.Sprint(i)), 0); errno != 0 {
@@ -68,6 +80,9 @@ func TestUnlockCommitsALeasedPublish(t *testing.T) {
 	}
 	if stale > 0 {
 		t.Fatalf("%d of 20 lock grants read the bytes from before the last holder's write", stale)
+	}
+	if served && a.stats.dlockOps.Load() == 0 {
+		t.Fatal("no lock was served under the lease")
 	}
 }
 

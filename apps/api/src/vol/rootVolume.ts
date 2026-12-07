@@ -22,6 +22,7 @@
 import { createHash } from 'node:crypto';
 import { and, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
 import { mountKey, notifyVol } from './events';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -485,20 +486,6 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
 }
 
 /**
- * Under the volume's rootvol lock, which every delete takes first
- * (service.ts deleteVolumeRow): the volume prepareMounts read outside this
- * transaction may have been deleted since. Refused, so the create or attach
- * rolls back instead of handing a host a mount whose commits the CP answers
- * with volume_not_found forever.
- */
-async function assertVolumeLive(tx: Tx, vol: { id: string; name: string }): Promise<void> {
-  const [row] = await tx.execute(sql`SELECT deleted_at FROM volumes WHERE id = ${vol.id}`) as Array<{ deleted_at: Date | null }>;
-  if (!row || row.deleted_at) {
-    throw new VolConflict(404, 'volume_not_found', `volume ${vol.name} was deleted`, { volume: vol.name });
-  }
-}
-
-/**
  * A mount that did not ask for the volume to go with its sandbox takes it
  * out of any earlier sandbox's ownership (delete_with_sandbox): sandbox A
  * owned it, A was deleted, and before the reaper ran the user mounted it in
@@ -507,9 +494,8 @@ async function assertVolumeLive(tx: Tx, vol: { id: string; name: string }): Prom
  * Root volumes (mount_path '/') keep their own rules. The statement, unsent:
  * assertSingleWriter sends it in line with the statements around it.
  */
-function releaseOwnershipQuery(tx: Tx, volumeId: string) {
-  return tx.update(volumes).set({ deleteWithSandbox: false, attachedTo: null, updatedAt: new Date() })
-    .where(and(eq(volumes.id, volumeId), eq(volumes.deleteWithSandbox, true)));
+async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
+  await releaseOwnershipQuery(tx, volumeId);
 }
 
 /**
@@ -521,18 +507,65 @@ function releaseOwnershipQuery(tx: Tx, volumeId: string) {
  * mount of it is allowed).
  */
 export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; deleteWithSandbox?: boolean }): Promise<void> {
-  // Shared: an attach is never exclusive (only a create makes one), so it need
-  // only exclude a delete and a create's exclusive or root mount, which take
-  // this lock exclusively (assertSingleWriter).
-  await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${vol.id}`}))`);
-  await assertVolumeLive(tx, vol);
-  const rows = await tx.execute(sql`
-    SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1
-  `) as unknown[];
-  if (rows.length) {
-    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`);
-  }
-  if (vol.deleteWithSandbox !== false) await releaseOwnershipQuery(tx, vol.id);
+  const c = attachBesideChecks(vol);
+  c.check(await Promise.all(inOrder(tx, c.queries)));
+  if (vol.deleteWithSandbox !== false) await releaseOwnership(tx, vol.id);
+}
+
+/**
+ * assertAttachBeside's reads, for a transaction that sends them in one batch
+ * (db/pipeline.ts inOrder): `queries` in this order, then `check` with their
+ * answers in the same order, which throws what assertAttachBeside would. The
+ * lock is taken before the reads run on the server, as when each was awaited.
+ * The ownership release (releaseOwnership) is the caller's, after the check.
+ */
+export function attachBesideChecks(vol: { id: string; name: string }, opts: { refuseInSql?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
+  const deleted = () => new VolConflict(404, 'volume_not_found', `volume ${vol.name} was deleted`, { volume: vol.name });
+  const exclusiveHeld = () => new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`);
+  return {
+    queries: [
+      // Shared: an attach is never exclusive (only a create makes one), so it
+      // need only exclude a delete and a create's exclusive or root mount,
+      // which take this lock exclusively (assertSingleWriter).
+      sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${vol.id}`}))`,
+      // refuseInSql: each read also fails its statement when it refuses
+      // (db/pipeline.ts refuseWhen), so the caller can send its writes and
+      // COMMIT behind these in the same batch. The rows and the refusals are
+      // the same as without it.
+      opts.refuseInSql
+        ? sql`SELECT v.deleted_at, ${refuseWhen(sql`v.id IS NULL OR v.deleted_at IS NOT NULL`, sql`coalesce(v.id, '-')`)} AS refused
+                FROM (SELECT 1) one LEFT JOIN volumes v ON v.id = ${vol.id}`
+        : sql`SELECT deleted_at FROM volumes WHERE id = ${vol.id}`,
+      opts.refuseInSql
+        ? sql`SELECT ${refuseWhen(sql`true`, sql`id`)} AS refused FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1`
+        : sql`SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1`,
+    ],
+    check(rows, failed) {
+      if (rows.length < 3) {
+        // A read that refused by failing (refuseInSql): the refusal its
+        // answer would have given. Any other failure is not judged.
+        if (refusalDetail(failed) === null) return;
+        if (rows.length === 1) throw deleted();
+        if (rows.length === 2) throw exclusiveHeld();
+        return;
+      }
+      const [, live, exclusive] = rows;
+      // Under the volume's rootvol lock, which every delete takes first
+      // (service.ts deleteVolumeRow): the volume prepareMounts read outside
+      // this transaction may have been deleted since. Refused, so the create
+      // or attach rolls back instead of handing a host a mount whose commits
+      // the CP answers with volume_not_found forever.
+      const row = live?.[0] as { deleted_at: Date | null } | undefined;
+      if (!row || row.deleted_at) throw deleted();
+      if (exclusive?.length) throw exclusiveHeld();
+    },
+  };
+}
+
+/** The statement releaseOwnership sends, for a caller's batch. */
+export function releaseOwnershipQuery(tx: Tx, volumeId: string) {
+  return tx.update(volumes).set({ deleteWithSandbox: false, attachedTo: null, updatedAt: new Date() })
+    .where(and(eq(volumes.id, volumeId), eq(volumes.deleteWithSandbox, true)));
 }
 
 /** The root mount row of a sandbox, if it boots from a volume. */

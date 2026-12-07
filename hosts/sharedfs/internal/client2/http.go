@@ -40,6 +40,7 @@ type store struct {
 	bytesSent     atomic.Int64
 	treesFetched  atomic.Int64
 	lastPut       atomic.Int64 // unix ns of the last chunk PUT that succeeded (progressCtx)
+	deltaRefused  atomic.Int64 // delta PUTs refused (sent whole instead)
 
 	// attempt bounds one missing-check or GET attempt (Config.ReqTimeout:
 	// a store that takes longer is stalled, not restarting). outage bounds
@@ -75,7 +76,7 @@ func newStore(addr, vol, org, id string) *store {
 	if i := wire.StartIndex(id, len(bases)); i > 0 {
 		bases = append(append([]string{}, bases[i:]...), bases[:i]...)
 	}
-	tr := &http.Transport{MaxIdleConnsPerHost: 64, MaxConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}
+	tr := &http.Transport{MaxIdleConnsPerHost: putWidth, MaxConnsPerHost: putWidth, IdleConnTimeout: 90 * time.Second}
 	st := &store{base: bases[0], alt: bases[1:], vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second},
 		puts: make(chan struct{}, putWidth)}
 	st.setOrg(org)
@@ -128,6 +129,13 @@ func (s *store) getFrom(ctx context.Context, base, url string) ([]byte, int, err
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
+	if n := resp.ContentLength; n >= 0 && n <= dedupe.MaxStored {
+		// a chunk's length is known: read it into one buffer, not one
+		// that doubles its way up to 1 MiB (eight copies and allocations)
+		b := make([]byte, n)
+		_, err := io.ReadFull(resp.Body, b)
+		return b, resp.StatusCode, err
+	}
 	b, err := io.ReadAll(resp.Body)
 	return b, resp.StatusCode, err
 }
@@ -216,6 +224,34 @@ func (s *store) putChunk(ctx context.Context, sha string, raw []byte) error {
 		s.lastPut.Store(time.Now().UnixNano())
 		return nil
 	})
+}
+
+// putDelta stores the chunk raw as the ranges d.spans over chunk d.base
+// (wire2/delta.go), on the own metad only, once. false: not stored that
+// way (refused: the base is not there or the result does not hash to sha;
+// any failure): the caller PUTs it whole. old: the metad predates deltas
+// (it took the body for the chunk and answered 400).
+func (s *store) putDelta(ctx context.Context, sha string, d chunkDelta, raw []byte) (ok, old bool) {
+	body := wire2.EncodeDelta(raw, d.spans)
+	req, err := http.NewRequestWithContext(ctx, "PUT", s.base+"/chunk/"+sha+s.orgQ(), bytes.NewReader(body))
+	if err != nil {
+		return false, false
+	}
+	req.Header.Set(wire2.DeltaBaseHeader, d.base)
+	s.auth(req)
+	resp, err := s.hc.Do(req)
+	if err != nil {
+		return false, false
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		s.deltaRefused.Add(1)
+		return false, resp.StatusCode == http.StatusBadRequest
+	}
+	s.bytesSent.Add(int64(len(body)))
+	s.lastPut.Store(time.Now().UnixNano())
+	return true, false
 }
 
 // errUnavailable: a chunk request a metad did not take: it could not be
@@ -429,8 +465,12 @@ func (s *store) fetchInto(ctx context.Context, fd *os.File, chunks []string) (in
 	return total.Load(), firstErr
 }
 
-// putWidth: chunk PUTs one upload keeps in flight (the transport's
+// putWidth: chunk PUTs one client keeps in flight (the transport's
 // MaxConnsPerHost). With -durability s3 or peer a PUT is answered only once
-// the chunk is in S3 or on the second metad, ~60 ms for 1 MiB, so 8 in
-// flight capped an fsync near 80 MiB/s; 64 keep S3 at its aggregate rate.
-const putWidth = 64
+// the chunk is in S3 or on the second metad, so a publish moves at most
+// putWidth MiB per ack time: 8 in flight capped an fsync near 80 MiB/s. With
+// S3 PUTs of 100 ms metad acked 977 MB/s at 128 and 1497 MB/s at 256
+// (metad.TestS3DurablePutThroughput, medians of 3). Each in flight holds its
+// 1 MiB chunk here, and on metad until S3 has it (metad bounds what it holds
+// across clients: putAdmitMax).
+const putWidth = 256

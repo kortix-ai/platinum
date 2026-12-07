@@ -164,6 +164,9 @@ func clusterString(path string) (string, error) {
 	return "", fmt.Errorf("fdb: no connection string in %s", path)
 }
 
+// waitInTxn: an open FoundationDB transaction holds no locks (chunkwait.go).
+func (k *fdbKV) waitInTxn() bool { return true }
+
 type fdbKV struct {
 	dbs  []fdb.Database
 	next atomic.Uint32

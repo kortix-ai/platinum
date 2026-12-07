@@ -71,6 +71,9 @@ type gbatch struct {
 	res      *wire2.RespL
 	attempts int
 	done     chan struct{}
+	// cs: the store r.Needs are waited for in the transaction (nil: none,
+	// or already stored; chunkwait.go)
+	cs *ChunkStore
 }
 
 type combiner struct {
@@ -451,6 +454,18 @@ func (v *Volume) groupTxn(rtx Tx, gs []*gbatch, excluded map[*gbatch]*wire2.Resp
 		results[g] = out
 	}
 	*tApply = time.Now()
+	// batches that name chunks still being PUT commit only once they are
+	// stored (chunkwait.go): wait here, after the work, before the commit
+	budget := needsInTxn
+	if len(live) > 1 {
+		budget = needsInGroup
+	}
+	until := time.Now().Add(budget)
+	for _, g := range live {
+		if g.cs != nil && results[g] != nil && results[g].Errno == 0 && !g.cs.awaitAcked(g.r.Needs, until) {
+			return nil, &groupExclude{g, needsResp}
+		}
+	}
 	lead.finishUncollapse()
 	lead.flushBatchEvents()
 	return results, nil
