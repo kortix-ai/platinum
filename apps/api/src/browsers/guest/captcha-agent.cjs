@@ -507,6 +507,11 @@ async function sameDocument(c, sessionId, cap) {
   return !!f && f.loaderId === cap.loaderId;
 }
 
+/** Whether a widget can take its token now (READY). */
+async function takesToken(c, sessionId, cap) {
+  return !READY[cap.type] || await inFrame(c, sessionId, cap.frameId, READY[cap.type]) === true;
+}
+
 /** A CAPTCHA being worked on: the tab, its frame, its type and key. */
 const capKey = (sessionId, cap) => `${sessionId}|${cap.frameId}|${cap.type}|${cap.sitekey || cap.captcha_id || cap.gt || ''}`;
 
@@ -898,6 +903,14 @@ const CARRY_TYPES = new Set(['turnstile', 'recaptcha_v2']);
 /** How long such a solve waits, from its answer, for the same widget on the tab's next document of the host; then the
  *  token is dropped (page_navigated). */
 const CARRY_MS = 8000;
+/** A reCAPTCHA v2 widget takes its token in the response field its script draws with it: a token put in before that
+ *  field exists goes nowhere (a solve answered 260 ms after the detection on Google's demo page, Dev 2026-12-07, and a
+ *  carried one the moment the next page's markup showed the widget). Such a token is kept (CARRY_MS) until the field is
+ *  there, looked for every READY_STEP_MS for READY_WAIT_MS at a time. Turnstile's field is made when missing
+ *  (injectTurnstile). */
+const READY = { recaptcha_v2: `!!document.querySelector('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')` };
+const READY_WAIT_MS = 2000;
+const READY_STEP_MS = 200;
 /** After a clearance is set and the page loaded again, how long before a challenge still there counts as rejected. */
 const SETTLE_MS = 8000;
 const REPEAT_HOLD_MS = 10 * 60_000;
@@ -2222,11 +2235,13 @@ class Agent {
     // a navigation started that has not committed), the answer is kept for the tab's next document (keep).
     const ck = opts.manual ? null : carryKey(sessionId, cap);
     if (ck) this.inflight.set(ck, (this.inflight.get(ck) || 0) + 1);
-    let ans, gone = false;
+    let ans, gone = false, early = false;
     try {
       ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
       gone = !!(ans && ans.solution) && (!!(this.targets.get(sessionId) || {}).leaving || !await sameDocument(this.c, sessionId, cap));
-      if (gone && ck) this.keep(ck, cap, ans, view, t0);
+      // The same document, but its widget has not drawn the field the token goes in yet (READY).
+      early = !gone && !!ck && !!(ans && ans.solution) && !await takesToken(this.c, sessionId, cap);
+      if ((gone || early) && ck) this.keep(ck, cap, ans, view, t0);
     } finally {
       if (ck) { const n = (this.inflight.get(ck) || 1) - 1; if (n > 0) this.inflight.set(ck, n); else this.inflight.delete(ck); }
     }
@@ -2248,9 +2263,10 @@ class Agent {
       return r;
     }
     // A solve takes seconds: the page may have moved on meanwhile. A token is put only into the
-    // document it was asked for, or (CARRY_TYPES) into the same widget on the tab's next document of its host.
-    if (gone) {
-      if (ck) return this.landNow(sessionId, ck, cap, view, t0, ans.id);
+    // document it was asked for, or (CARRY_TYPES) into the same widget on the tab's next document of its host, once
+    // that widget can take it.
+    if (gone || early) {
+      if (ck) return this.landNow(sessionId, ck, cap, view, t0, ans.id, hostOf(top));
       const r = { ...view, outcome: 'failed', code: 'page_navigated', ms: Date.now() - t0, solve_id: ans.id };
       this.report({ event: 'captcha.failed', ...r, reason: 'the page changed while the CAPTCHA was solved: the token was not used' });
       return r;
@@ -2285,10 +2301,15 @@ class Agent {
   /** Keeps a solve whose document went away (CARRY_TYPES) for the same widget on the tab's next document of its host,
    *  CARRY_MS from its answer; then its token is dropped, reported as page_navigated (the solve is still paid). */
   keep(ck, cap, ans, view, t0) {
+    this.keepCarried(ck, { solution: ans.solution, id: ans.id, host: hostOf(cap.url), view, t0, until: Date.now() + CARRY_MS, timer: null });
+  }
+
+  /** Holds a kept solve (again) until its `until`; one held before for the same widget is dropped. */
+  keepCarried(ck, e) {
     const old = this.carried.get(ck);
-    if (old) { this.carried.delete(ck); clearTimeout(old.timer); this.dropCarried(old); }
-    const e = { solution: ans.solution, id: ans.id, host: hostOf(cap.url), view, t0, timer: null };
-    e.timer = setTimeout(() => { if (this.carried.get(ck) === e) { this.carried.delete(ck); this.dropCarried(e); } }, CARRY_MS);
+    if (old && old !== e) { this.carried.delete(ck); clearTimeout(old.timer); this.dropCarried(old); }
+    clearTimeout(e.timer);
+    e.timer = setTimeout(() => { if (this.carried.get(ck) === e) { this.carried.delete(ck); this.dropCarried(e); } }, Math.max(0, e.until - Date.now()));
     this.carried.set(ck, e);
   }
 
@@ -2306,13 +2327,14 @@ class Agent {
     return e;
   }
 
-  /** Right after a solve was kept (keep): the tab already on another host drops it at once; its document now showing the
-   *  same widget gets it at once; otherwise the next look that finds it does (pass). */
-  async landNow(sessionId, ck, cap, view, t0, id) {
+  /** Right after a solve was kept (keep): a widget of the top document whose tab is now on another host drops it at
+   *  once; the tab's document now showing the same widget gets it at once; otherwise the next look that finds it does
+   *  (pass). `topHost`: the host of the top document the widget was found under. */
+  async landNow(sessionId, ck, cap, view, t0, id, topHost) {
     const t = this.targets.get(sessionId);
     const kept = { ...view, outcome: 'carried', ms: Date.now() - t0, solve_id: id };
     if (!t || t.leaving) return kept;
-    if (hostOf(t.url) !== hostOf(cap.url)) {
+    if (hostOf(cap.url) === topHost && hostOf(t.url) !== topHost) {
       const e = this.carried.get(ck);
       if (e) { this.carried.delete(ck); clearTimeout(e.timer); this.dropCarried(e); }
       return { ...view, outcome: 'failed', code: 'page_navigated', ms: Date.now() - t0, solve_id: id };
@@ -2322,8 +2344,16 @@ class Agent {
     return e ? this.land(sessionId, here, capKey(sessionId, here), e) : kept;
   }
 
-  /** A kept solve put into the same widget on this tab's document: the solve already paid for, and no other. */
+  /** A kept solve put into the same widget on this tab's document: the solve already paid for, and no other. A widget
+   *  that cannot take it yet (READY) is looked at again for READY_WAIT_MS, then left to the next look, the solve kept. */
   async land(sessionId, cap, key, e) {
+    for (const end = Date.now() + READY_WAIT_MS; !await takesToken(this.c, sessionId, cap);) {
+      if (Date.now() >= end || this.stopped || Date.now() >= e.until) {
+        this.keepCarried(carryKey(sessionId, cap), e);
+        return { ...e.view, outcome: 'carried', ms: Date.now() - e.t0, solve_id: e.id };
+      }
+      await sleep(READY_STEP_MS);
+    }
     const t = this.targets.get(sessionId) || {}, nav = t.nav, top = t.url || '';
     let did = null;
     try { did = await inject(this.c, sessionId, cap, e.solution); } catch (err) { did = { error: err.message }; }
@@ -2548,7 +2578,7 @@ async function main(argv) {
 }
 
 module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, MOVE_AFTER, injectRecaptcha, injectTurnstile,
-  CARRY_TYPES, CARRY_MS, carryKey,
+  CARRY_TYPES, CARRY_MS, READY_WAIT_MS, carryKey,
   CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses,
   SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath,
   PLATFORM_SWITCHES, IDENTITY_FIELDS, platformSignal, refusedAgain, withIdentity, identityOf, currentFp, applyPlatformInGuest, readPlatformState, ddCheckFrame };

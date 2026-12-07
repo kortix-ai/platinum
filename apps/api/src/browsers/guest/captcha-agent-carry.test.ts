@@ -4,7 +4,7 @@
 // solved (paid) a second time meanwhile. Clearances, GeeTest and another host never get it.
 import { describe, expect, test } from 'bun:test';
 
-const { Agent, CARRY_TYPES, CARRY_MS, carryKey } = require('./captcha-agent.cjs');
+const { Agent, CARRY_TYPES, CARRY_MS, READY_WAIT_MS, carryKey } = require('./captcha-agent.cjs');
 
 const widget = (frameId: string, loaderId: string, extra: Record<string, unknown> = {}) =>
   ({ type: 'turnstile', url: 'https://shop.example/login', sitekey: '0x4AAAAAAAcarry000000000', frameId, loaderId, solved: false, ...extra });
@@ -12,10 +12,12 @@ const widget = (frameId: string, loaderId: string, extra: Record<string, unknown
 /** An agent on one page session P (target T1) whose CDP answers from `doc` (the frames it holds now), a solver the test
  *  answers by hand, and every page write (Runtime.callFunctionOn) recorded with the frame its world was made in. */
 function rig() {
-  const doc = { loader: 'L1', frames: [{ id: 'T1', loaderId: 'L1' }, { id: 'C1', loaderId: 'LC1' }] as Array<{ id: string; loaderId: string }>, caps: [] as any[] };
+  // `drawn`: whether a reCAPTCHA widget has drawn its response field (READY).
+  const doc = { loader: 'L1', frames: [{ id: 'T1', loaderId: 'L1' }, { id: 'C1', loaderId: 'LC1' }] as Array<{ id: string; loaderId: string }>, caps: [] as any[], drawn: true };
   const asked: Array<{ challenge: any; answer: (a: any) => void }> = [];
   const reports: any[] = [];
   const writes: string[] = [];
+  const drawnAtWrite: boolean[] = [];
   let world = '';
   const a = new Agent({ url: 'ws://unused', report: (e: any) => reports.push(e),
     solve: (challenge: any) => new Promise((answer) => asked.push({ challenge, answer })) });
@@ -25,7 +27,8 @@ function rig() {
       return { frameTree: { frame: { id: top.id, loaderId: top.loaderId, url: 'https://shop.example/login' }, childFrames: kids.map((f) => ({ frame: { id: f.id, loaderId: f.loaderId, parentId: top.id } })) } };
     }
     if (method === 'Page.createIsolatedWorld') { world = params.frameId; return { executionContextId: 1 }; }
-    if (method === 'Runtime.callFunctionOn') { writes.push(world); return { result: { value: { fields: 1, called: 1 } } }; }
+    if (method === 'Runtime.callFunctionOn') { writes.push(world); drawnAtWrite.push(doc.drawn); return { result: { value: { fields: 1, called: 1 } } }; }
+    if (method === 'Runtime.evaluate' && String(params.expression).includes('g-recaptcha-response')) return { result: { value: doc.drawn } };
     return { result: { objectId: 'o' }, node: { backendNodeId: 1 }, object: { objectId: 'o' } };
   } };
   a.scan = async () => doc.caps;
@@ -37,7 +40,7 @@ function rig() {
     a.onEvent({ method: 'Page.frameNavigated', sessionId: 'P', params: { frame: { id: 'T1', loaderId: 'L2', url } } });
   };
   const until = async (f: () => boolean) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); };
-  return { a, doc, asked, reports, writes, navigate, until };
+  return { a, doc, asked, reports, writes, drawnAtWrite, navigate, until };
 }
 
 describe('a solve whose document went away goes into the same widget on the next document', () => {
@@ -114,6 +117,55 @@ describe('a solve whose document went away goes into the same widget on the next
     asked[1].answer({ id: 'cap_2', solution: { token: 'TOKEN-TWO-0123456789-0123456789' } });
     expect((await second)[0]).toMatchObject({ outcome: 'solved', solve_id: 'cap_2' });
     expect(writes).toEqual(['C2']);
+    a.stop();
+  });
+});
+
+describe('a token goes in only once its widget can take it', () => {
+  test('a reCAPTCHA v2 solve that answers before its widget drew its response field is kept, and goes in once the field is there', async () => {
+    const { a, doc, asked, reports, writes, drawnAtWrite, until } = rig();
+    doc.caps = [widget('C1', 'LC1', { type: 'recaptcha_v2', sitekey: '6LcarryCARRYcarryCARRYcarry0000000000000' })];
+    doc.drawn = false;
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    setTimeout(() => { doc.drawn = true; }, 300);
+    const [r] = await first;
+    expect(r).toMatchObject({ outcome: 'solved', carried: true, solve_id: 'cap_1' });
+    expect(writes).toEqual(['C1']);
+    expect(drawnAtWrite).toEqual([true]);
+    expect(asked).toHaveLength(1);
+    expect(reports.some((e) => e.code === 'page_navigated')).toBe(false);
+    a.stop();
+  });
+
+  test('a field that is not there within the look\'s wait: the solve stays kept for the next look, not written into nothing', async () => {
+    const { a, doc, asked, writes, until } = rig();
+    doc.caps = [widget('C1', 'LC1', { type: 'recaptcha_v2', sitekey: '6LcarryCARRYcarryCARRYcarry0000000000000' })];
+    doc.drawn = false;
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    expect((await first)[0]).toMatchObject({ outcome: 'carried' });
+    expect(writes).toEqual([]);
+    doc.drawn = true;
+    expect((await a.pass('P'))[0]).toMatchObject({ outcome: 'solved', carried: true });
+    expect(writes).toEqual(['C1']);
+    expect(asked).toHaveLength(1);
+    a.stop();
+  }, READY_WAIT_MS + 5000);
+
+  test('Turnstile is not held for a field: its field is made when missing (no wait added to its path)', async () => {
+    const { a, doc, asked, writes, until } = rig();
+    doc.caps = [widget('C1', 'LC1')];
+    doc.drawn = false;
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    const [r] = await first;
+    expect(r).toMatchObject({ outcome: 'solved', solve_id: 'cap_1' });
+    expect(r.carried).toBeUndefined();
+    expect(writes).toEqual(['C1']);
     a.stop();
   });
 });
