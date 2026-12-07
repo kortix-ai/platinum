@@ -718,15 +718,21 @@ const TRACK = `(() => { if (!window.__ptPtr) { const p = window.__ptPtr = { n: 0
 // of it leaves the guest. Dev, 2026-12-07: Yelp on a managed US exit (t=fe), one drag, the results page loaded again
 // (49 businesses), and stock Chrome 158 on the same exits got the same device check and the same CAPTCHA.
 //
-// What it drags, and only that: a frame of the page on the host the page's own `dd` names, on DataDome's /captcha/
-// path, whose document shows the slider's handle and target and no picture (a puzzle's canvas is drawn: left alone,
-// as is t=bv, which has no slider). The press, the drag and the release go to that frame's own session, at points in
-// it, after the pointer came to the handle along a human path on the page and a hit test found the frame there twice;
-// the frame's URL is read again before the press and before the release. One slide per page, SLIDE_HOUR an hour and
-// SLIDE_SITE_HOUR a site (the browser's), none while a person has the browser (HOLD_FILE), none in a tab in the back.
-// http is taken only from a loopback host: a page the guest serves itself (tests); DataDome's own is https.
+// What it drags, and only that: a frame of the page on DataDome's own CAPTCHA host (captcha-delivery.com, over https)
+// that the page's `dd` names, on DataDome's /captcha/ path, whose document shows the slider's handle and target and no
+// picture (a puzzle's canvas is drawn: left alone, as is t=bv, which has no slider). A host the page names alone is
+// never enough: a page that fakes DataDome's markup gets no input. The press, the drag and the release go to that
+// frame's own session, at points in it, after the pointer came to the handle along a human path on the page and a hit
+// test found the frame there twice; the frame's URL (host and path) is read again before the press and before the
+// release. One slide per page, SLIDE_HOUR an hour and SLIDE_SITE_HOUR a site (the browser's), a press counted whatever
+// follows it, none while a person has the browser (HOLD_FILE), none in a tab in the back. The one other host: a page
+// the guest serves itself on its loopback (tests), whose frame is on loopback too, over http.
 /** DataDome's CAPTCHA, not its device check (/interstitial/). */
 const SLIDE_PATH = /^\/captcha\/?$/;
+/** DataDome's frames before the CAPTCHA: its device check, which turns into the CAPTCHA when it does not clear. */
+const DD_FRAME_PATH = /^\/(captcha|interstitial)\/?$/;
+/** DataDome's own CAPTCHA host (geo.captcha-delivery.com and its siblings). */
+const DD_HOST = /(^|\.)captcha-delivery\.com$/;
 /** How long a CAPTCHA frame is given to show its slider before the rung leaves the page (to recovery's switch). */
 const SLIDE_SHOW_MS = 20_000;
 /** From the slider showing to the press, at least: a person reads the page first. */
@@ -739,14 +745,18 @@ const SLIDE_HOUR = 6, SLIDE_SITE_HOUR = 3;
 const SLIDE_TRIES = 3;
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 
-/** The frame URL the slide rung may drag in for a page whose dd names `ddHost`: { t } (DataDome's standing in it),
- *  or null. Its host (with any port) must be the one the page names, on the CAPTCHA's path, over https (http only
- *  on a loopback host). */
-function slideFrameOf(url, ddHost) {
+/** The frame URL the slide rung may drag in, for a page at `pageUrl` whose dd names `ddHost`: { t } (DataDome's
+ *  standing in it), or null. Its host (with any port) must be the one the page names AND DataDome's own, over https, on
+ *  the CAPTCHA's path (`path`: DataDome's frame paths, to follow it through the device check); or, for a page the
+ *  guest serves itself on its loopback, a loopback frame over http. */
+function slideFrameOf(url, ddHost, pageUrl, path = SLIDE_PATH) {
   if (!ddHost) return null;
   let u; try { u = new URL(url); } catch { return null; }
-  if (u.host.toLowerCase() !== ddHost || !SLIDE_PATH.test(u.pathname)) return null;
-  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && LOOPBACK.test(u.host))) return null;
+  if (u.host.toLowerCase() !== ddHost || !path.test(u.pathname)) return null;
+  let page = null; try { page = new URL(pageUrl); } catch { /* none */ }
+  const dataDome = u.protocol === 'https:' && DD_HOST.test(u.hostname.toLowerCase());
+  const loopback = u.protocol === 'http:' && LOOPBACK.test(u.host) && !!page && LOOPBACK.test(page.host);
+  if (!dataDome && !loopback) return null;
   return { t: u.searchParams.get('t') };
 }
 
@@ -1140,10 +1150,9 @@ class Agent {
     }
     // DataDome's device check: it may clear by itself (the page then navigates).
     if (c.action === 'wait' && Date.now() - t.navAt < RECOVER_DD_WAIT_MS) return false;
-    // DataDome's CAPTCHA goes to the slide rung first, where it is on and the page has a frame on DataDome's CAPTCHA
-    // path (an in-process frame, a first-party CAPTCHA host of the page's own site, never has one): the switch once the
-    // rung is done with the site.
-    if (c.signal === 'datadome_challenge' && this.slide && this.solving && !this.slid.has(site) && this.ddFrames(sessionId).length) return false;
+    // DataDome's CAPTCHA goes to the slide rung first, where it is on and DataDome's own frame is under the page (a
+    // first-party CAPTCHA host, or an in-process frame, never is): the switch once the rung is done with the site.
+    if (c.signal === 'datadome_challenge' && this.slidePending(sessionId, t, facts, site)) return false;
     t.recovered = nav;
     if (was && c.action !== 'retry') {
       // Blocked again after the switch: the route did not pass. No second switch for the site.
@@ -1399,15 +1408,24 @@ class Agent {
   /** The frames under a page target on DataDome's CAPTCHA path, by the URL each frame's own navigations gave it (no
    *  CDP call: a page without such a frame costs a look at this agent's own list): [{ session, targetId, url }]. The URL
    *  is read again from Chromium before the press (slideBlocked). */
-  ddFrames(sessionId) {
+  ddFrames(sessionId, path = SLIDE_PATH) {
     const out = [];
     for (const [fs, f] of this.targets) {
       if (f.type !== 'iframe' || f.parent !== sessionId) continue;
       const url = f.frameUrl !== undefined ? f.frameUrl : f.url || '';
       let u; try { u = new URL(url); } catch { continue; }
-      if (SLIDE_PATH.test(u.pathname)) out.push({ session: fs, targetId: f.targetId, url });
+      if (path.test(u.pathname)) out.push({ session: fs, targetId: f.targetId, url });
     }
     return out;
+  }
+
+  /** Whether recovery should leave a DataDome CAPTCHA to the slide rung for now: the rung is on and not done with the
+   *  site, and DataDome's own frame (its device check or its CAPTCHA, on the host the page names) is under the page,
+   *  within the device check's wait and the slider's show from the page's start. */
+  slidePending(sessionId, t, facts, site) {
+    if (!this.slide || !this.solving || this.slid.has(site) || !facts || !facts.dd || !facts.dd.host) return false;
+    if (Date.now() - t.navAt > RECOVER_DD_WAIT_MS + SLIDE_SHOW_MS) return false;
+    return this.ddFrames(sessionId, DD_FRAME_PATH).some((f) => slideFrameOf(f.url, facts.dd.host, facts.url, DD_FRAME_PATH));
   }
 
   /**
@@ -1418,19 +1436,25 @@ class Agent {
    */
   async slideRung(sessionId) {
     const t = this.targets.get(sessionId);
-    if (!t || t.type !== 'page' || t.slideDone === t.nav) return false;
+    if (!t || t.type !== 'page' || t.slideDone === t.nav || t.sliding) return false;
     const frames = this.ddFrames(sessionId);
     if (!frames.length) return false;
+    // One look at a time per page: a tick an event scheduled meanwhile does not start a second drag.
+    t.sliding = true;
+    try { return await this.slideLook(sessionId, t, frames); } finally { t.sliding = false; }
+  }
+
+  async slideLook(sessionId, t, frames) {
     const nav = t.nav;
     const facts = await readFacts(this.c, sessionId);
     if (!facts || this.targets.get(sessionId) !== t || t.nav !== nav) return false;
-    const ddHost = facts.status >= 400 && facts.dd ? facts.dd.host : null;
-    if (!ddHost) return false;
     const site = siteOf(facts.url), host = hostOf(facts.url);
     const leave = (why) => { t.slideDone = nav; this.slid.add(site); this.log(`captcha slide on ${host}: ${why}`); return false; };
-    const frame = frames.find((f) => slideFrameOf(f.url, ddHost));
-    if (!frame) return leave('its CAPTCHA frame is not on the host the page names');
-    if (slideFrameOf(frame.url, ddHost).t === 'bv') return leave('the visitor is banned (t=bv): nothing to slide');
+    const ddHost = facts.status >= 400 && facts.dd ? facts.dd.host : null;
+    if (!ddHost) return leave('the page is not DataDome\'s block (no status of 400 or more with its host named)');
+    const frame = frames.find((f) => slideFrameOf(f.url, ddHost, facts.url));
+    if (!frame) return leave('no CAPTCHA frame on DataDome\'s own host the page names');
+    if (slideFrameOf(frame.url, ddHost, facts.url).t === 'bv') return leave('the visitor is banned (t=bv): nothing to slide');
     if ((this.slideHeld.get(site) || 0) > Date.now()) return leave('DataDome rejected a slide on this site in the last 10 minutes');
     if (t.slideSeen === undefined || t.slideSeen.nav !== nav) t.slideSeen = { nav, at: Date.now(), shown: 0 };
     const doc = await this.c.send('DOM.getDocument', { depth: -1, pierce: true }, frame.session).catch(() => null);
@@ -1444,14 +1468,16 @@ class Agent {
     if (!slot) return leave('the hour\'s slides are used up');
     t.slideDone = nav;
     const t0 = Date.now();
-    const r = await this.oneAtATime(() => this.drag(sessionId, frame, ui).catch((e) => ({ ok: false, why: e.message })));
+    const frameOk = (url) => !!slideFrameOf(url, ddHost, facts.url);
+    const r = await this.oneAtATime(() => this.drag(sessionId, frame, ui, frameOk).catch((e) => ({ ok: false, why: e.message })));
     if (!r.ok) {
-      this.slides = this.slides.filter((x) => x !== slot);
+      // A press that went counts against the hour, whatever followed it.
+      if (!r.pressed) this.slides = this.slides.filter((x) => x !== slot);
       // Not dragged (in the back, no box yet): the next look may try again, SLIDE_TRIES times a page; covered, or the
       // frame gone: the page is left (stop).
       const tries = (t.slideTries && t.slideTries.nav === nav ? t.slideTries.n : 0) + 1;
       t.slideTries = { nav, n: tries };
-      if (r.stop || tries >= SLIDE_TRIES) return leave(`none (${r.why})`);
+      if (r.stop || r.pressed || tries >= SLIDE_TRIES) return leave(`none (${r.why})`);
       t.slideDone = -1;
       this.log(`captcha slide on ${host}: none yet (${r.why})`);
       return false;
@@ -1491,8 +1517,13 @@ class Agent {
    * twice a frame apart), the frame still on DataDome's CAPTCHA path before the press and before the release, the tab
    * in front and no person holding the browser. { ok, dx } or { ok: false, why, stop }.
    */
-  async drag(sessionId, frame, ui) {
+  async drag(sessionId, frame, ui, frameOk) {
     const c = this.c;
+    let pressed = false, released = false, at = null;
+    const frameNow = async () => {
+      const info = await c.send('Target.getTargetInfo', { targetId: frame.targetId }).catch(() => null);
+      return !!info && !!info.targetInfo && frameOk(info.targetInfo.url || '');
+    };
     try {
       const owner = await c.send('DOM.getFrameOwner', { frameId: frame.targetId }, sessionId);
       await c.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.backendNodeId }, sessionId).catch(() => {});
@@ -1517,33 +1548,38 @@ class Agent {
         await sleep(p.dt);
       }
       await sleep(90 + this.rnd() * 220);
-      const why = await this.slideBlocked(sessionId, frame, owner, onPage);
+      const why = await this.slideBlocked(sessionId, owner, onPage, frameNow);
       if (why) return { ok: false, why, stop: true };
+      at = from;
+      pressed = true;
       await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', buttons: 1, clickCount: 1, force: PRESS_FORCE }, frame.session);
       await sleep(80 + this.rnd() * 140);
-      let at = from;
       for (const p of dragPath(from, to, this.rnd)) {
         await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'left', buttons: 1, force: PRESS_FORCE }, frame.session);
         at = p;
         await sleep(p.dt);
       }
       await sleep(70 + this.rnd() * 160);
-      // The release goes where the press went, or nowhere: the frame must still be DataDome's CAPTCHA.
-      const info = await c.send('Target.getTargetInfo', { targetId: frame.targetId }).catch(() => null);
-      const still = !!info && info.targetInfo && SLIDE_PATH.test((() => { try { return new URL(info.targetInfo.url).pathname; } catch { return ''; } })());
+      // The release goes where the press went, or nowhere: the frame must still be DataDome's CAPTCHA (the finally
+      // below lets the button go at the press's own point, where the drag left it, when it is not).
+      if (!await frameNow()) return { ok: false, why: 'the frame left DataDome\'s CAPTCHA during the drag', stop: true, pressed };
+      released = true;
       await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', buttons: 0, clickCount: 1 }, frame.session);
-      if (!still) return { ok: false, why: 'the frame left DataDome\'s CAPTCHA during the drag', stop: true };
       this.pointer.set(sessionId, { x: fb.x + at.x, y: fb.y + at.y });
-      return { ok: true, dx: at.x - from.x };
+      return { ok: true, dx: at.x - from.x, pressed };
+    } catch (e) {
+      return { ok: false, why: e.message, stop: pressed, pressed };
     } finally {
+      // A button pressed is never left down: its frame's own session gets the release (a frame gone takes it nowhere).
+      if (pressed && !released && at) await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', buttons: 0, clickCount: 1 }, frame.session).catch(() => {});
       await c.send('DOM.disable', {}, frame.session).catch(() => {});
       await c.send('DOM.disable', {}, sessionId).catch(() => {});
     }
   }
 
   /** Just before the press: why not, or null. The point on the page must be the frame's (twice, a frame apart), the
-   *  frame still on DataDome's CAPTCHA path, and no person holding the browser. */
-  async slideBlocked(sessionId, frame, owner, onPage) {
+   *  frame still DataDome's CAPTCHA (its host and path, frameNow), and no person holding the browser. */
+  async slideBlocked(sessionId, owner, onPage, frameNow) {
     const hits = async () => {
       const v = ((await this.c.send('Page.getLayoutMetrics', {}, sessionId)) || {}).cssLayoutViewport;
       if (!v) return false;
@@ -1553,9 +1589,7 @@ class Agent {
     if (!await hits()) return 'covered';
     await sleep(17);
     if (!await hits()) return 'covered';
-    const info = await this.c.send('Target.getTargetInfo', { targetId: frame.targetId }).catch(() => null);
-    let p = ''; try { p = new URL((info && info.targetInfo && info.targetInfo.url) || '').pathname; } catch { /* none */ }
-    if (!SLIDE_PATH.test(p)) return 'the frame left DataDome\'s CAPTCHA';
+    if (!await frameNow()) return 'the frame left DataDome\'s CAPTCHA';
     if (held(Date.now(), this.holdFile)) return 'a person has the browser';
     return null;
   }
@@ -2056,5 +2090,5 @@ async function main(argv) {
 
 module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
   CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses,
-  SLIDE_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath };
+  SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

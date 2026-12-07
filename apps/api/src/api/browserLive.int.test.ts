@@ -447,7 +447,7 @@ dbTest('handoff on a solve_captchas browser: the guest holds its solver (the end
   }
 });
 
-dbTest('handoff on a browser whose CAPTCHA agent clicks challenge pages (captcha.click): its clicks are held as a solve_captchas solver is; captcha without the click takes no hold', async () => {
+dbTest('handoff on a browser whose CAPTCHA agent clicks challenge pages (captcha.click) or slides DataDome\'s slider (captcha.slide): held as a solve_captchas solver is; captcha without either takes no hold', async () => {
   const { CAPTCHA_HOLD_FILE, captchaHoldClearCmd, captchaHoldCmd } = await import('../browsers/image');
   const holds = () => guestCmds.filter((g) => g.cmd.includes(CAPTCHA_HOLD_FILE));
   _test.reset();
@@ -467,6 +467,16 @@ dbTest('handoff on a browser whose CAPTCHA agent clicks challenge pages (captcha
     await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
     await Bun.sleep(100);
     expect(holds().at(-1)).toEqual({ sid: sandboxId, cmd: captchaHoldClearCmd(h.body.handoff.id) });
+
+    // The slide rung (captcha.slide, DataDome's slider) is held the same way, without the click.
+    await pg`UPDATE browsers SET captcha = ${pg.json({ solve: 'auto', slide: true })} WHERE id = ${browserId}`;
+    guestCmds.length = 0;
+    const h2 = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
+    expect(h2.status).toBe(200);
+    expect(holds()).toEqual([{ sid: sandboxId, cmd: captchaHoldCmd(Date.parse(h2.body.handoff.expires_at), h2.body.handoff.id) }]);
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await Bun.sleep(100);
+    expect(holds().at(-1)).toEqual({ sid: sandboxId, cmd: captchaHoldClearCmd(h2.body.handoff.id) });
   } finally {
     await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
     await Bun.sleep(100);

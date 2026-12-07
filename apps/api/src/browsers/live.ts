@@ -256,7 +256,8 @@ export function onHandoffChange(h: { started: typeof onStarted; ended: typeof on
 }
 
 /**
- * A solve_captchas browser's solver, and the CAPTCHA agent's click rung (captcha.click), make no try
+ * A solve_captchas browser's solver, and the CAPTCHA agent's click rung (captcha.click) and slide rung
+ * (captcha.slide), make no try
  * while a person has the browser: its guest gets the handoff's end and id in image.ts
  * CAPTCHA_HOLD_FILE at the start (`untilMs`), and loses the file at
  * the end (`untilMs` null) if it still names that handoff, so a late clear of an earlier one leaves
@@ -400,7 +401,7 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   await expireHandoff(sid);
   // A paused browser's guest cannot take the solver's hold, and the person's connection would wake it
   // with none: it is resumed first (waits until Chromium answers). Any other state is left as it is.
-  const holds = row.solveCaptchas || !!row.captcha?.click;
+  const holds = row.solveCaptchas || !!row.captcha?.click || !!row.captcha?.slide;
   if (holds) {
     try { await resumeBrowser(auth, id); } catch (e) { if (!(e instanceof BrowserError && e.code === 'browser_not_paused')) throw e; }
   }

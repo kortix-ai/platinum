@@ -1,30 +1,40 @@
-// The slide rung's pure parts (guest/captcha-agent.cjs): which frame it may drag in (the host DataDome's own block page
-// names, its CAPTCHA path, https or a loopback page), the slider read from a DOM snapshot (a puzzle left alone), the
+// The slide rung's pure parts (guest/captcha-agent.cjs): which frame it may drag in (DataDome's own host, the one its
+// block page names, its CAPTCHA path, https; or the guest's own loopback page), the slider read from a DOM snapshot (a puzzle left alone), the
 // drag's path, DataDome's CAPTCHA host read from the block page, and the hour's budget.
 import { describe, expect, test } from 'bun:test';
 
-const { slideFrameOf, sliderOf, dragPath, BLOCK_FACTS, Agent, SLIDE_HOUR, SLIDE_SITE_HOUR } = require('./captcha-agent.cjs');
+const { slideFrameOf, sliderOf, dragPath, BLOCK_FACTS, Agent, SLIDE_HOUR, SLIDE_SITE_HOUR, DD_FRAME_PATH } = require('./captcha-agent.cjs');
 
-describe('slideFrameOf: only a frame on the host the page\'s dd names, on DataDome\'s CAPTCHA path', () => {
-  const dd = 'geo.captcha-delivery.com';
-  test('DataDome\'s CAPTCHA frame on the named host', () => {
-    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha/?initialCid=a&cid=b&t=fe&referer=x', dd)).toEqual({ t: 'fe' });
-    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha?t=bv', dd)).toEqual({ t: 'bv' });
-    expect(slideFrameOf('https://GEO.captcha-delivery.com/captcha/', dd)).toEqual({ t: null });
+describe('slideFrameOf: only DataDome\'s own CAPTCHA frame, on the host the page\'s dd names', () => {
+  const dd = 'geo.captcha-delivery.com', page = 'https://www.example.com/search?q=1';
+  test('DataDome\'s CAPTCHA frame on the named host, over https', () => {
+    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha/?initialCid=a&cid=b&t=fe&referer=x', dd, page)).toEqual({ t: 'fe' });
+    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha?t=bv', dd, page)).toEqual({ t: 'bv' });
+    expect(slideFrameOf('https://GEO.captcha-delivery.com/captcha/', dd, page)).toEqual({ t: null });
   });
-  test('not the device check, not another path, not another host, not without a dd host', () => {
-    expect(slideFrameOf('https://geo.captcha-delivery.com/interstitial/?t=fe', dd)).toBeNull();
-    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha/extra', dd)).toBeNull();
-    expect(slideFrameOf('https://evil.example/captcha/?t=fe', dd)).toBeNull();
-    expect(slideFrameOf('https://geo.captcha-delivery.com.evil.example/captcha/', dd)).toBeNull();
-    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha/', null)).toBeNull();
-    expect(slideFrameOf('not a url', dd)).toBeNull();
+  test('not the device check (unless asked for by path), not another path, not without a dd host', () => {
+    expect(slideFrameOf('https://geo.captcha-delivery.com/interstitial/?t=fe', dd, page)).toBeNull();
+    expect(slideFrameOf('https://geo.captcha-delivery.com/interstitial/?t=fe', dd, page, DD_FRAME_PATH)).toEqual({ t: 'fe' });
+    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha/extra', dd, page)).toBeNull();
+    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha/', null, page)).toBeNull();
+    expect(slideFrameOf('not a url', dd, page)).toBeNull();
   });
-  test('https only, but http on a loopback host (a page the guest serves itself), port included in the match', () => {
-    expect(slideFrameOf('http://geo.captcha-delivery.com/captcha/', dd)).toBeNull();
-    expect(slideFrameOf('http://localhost:18126/captcha/?t=fe', 'localhost:18126')).toEqual({ t: 'fe' });
-    expect(slideFrameOf('http://localhost:18127/captcha/?t=fe', 'localhost:18126')).toBeNull();
-    expect(slideFrameOf('http://10.0.0.5:18126/captcha/', '10.0.0.5:18126')).toBeNull();
+  test('a host the page names alone is never enough: it must be DataDome\'s own', () => {
+    // A page that fakes DataDome's block and names its own frame's host.
+    expect(slideFrameOf('https://evil.example/captcha/?t=fe', 'evil.example', page)).toBeNull();
+    expect(slideFrameOf('https://geo.captcha-delivery.com.evil.example/captcha/', 'geo.captcha-delivery.com.evil.example', page)).toBeNull();
+    expect(slideFrameOf('https://ct.shop.test:8443/captcha/', 'ct.shop.test:8443', page)).toBeNull();
+    // DataDome's own host, but not the one the page names.
+    expect(slideFrameOf('https://geo.captcha-delivery.com/captcha/', 'other.captcha-delivery.com', page)).toBeNull();
+    expect(slideFrameOf('https://other.captcha-delivery.com/captcha/', 'other.captcha-delivery.com', page)).toEqual({ t: null });
+  });
+  test('https only for DataDome; http only for a loopback frame under a loopback page (the guest\'s own), port included', () => {
+    expect(slideFrameOf('http://geo.captcha-delivery.com/captcha/', dd, page)).toBeNull();
+    expect(slideFrameOf('http://localhost:18126/captcha/?t=fe', 'localhost:18126', 'http://127.0.0.1:18126/')).toEqual({ t: 'fe' });
+    expect(slideFrameOf('http://localhost:18126/captcha/?t=fe', 'localhost:18126', 'http://evil.example/')).toBeNull();
+    expect(slideFrameOf('http://localhost:18126/captcha/?t=fe', 'localhost:18126', page)).toBeNull();
+    expect(slideFrameOf('http://localhost:18127/captcha/?t=fe', 'localhost:18126', 'http://127.0.0.1:18126/')).toBeNull();
+    expect(slideFrameOf('http://10.0.0.5:18126/captcha/', '10.0.0.5:18126', 'http://10.0.0.5:18126/')).toBeNull();
   });
 });
 

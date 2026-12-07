@@ -66,11 +66,11 @@ canvas{position:absolute;left:0;top:0}</style></head><body>
 // DataDome's banned visitor: the frame says so, with no slider.
 const BANNED = '<!doctype html><title>blocked</title><body><h1>You have been blocked.</h1><p>You\'ve been blocked by network security.</p></body>';
 // The device check first, then the CAPTCHA on the same frame (DataDome's frame URL moves from /interstitial/ to /captcha/).
-const INTERSTITIAL = (q: string) => `<!doctype html><title>check</title><body><p>Verifying the device...</p><script>setTimeout(() => location.replace('/captcha/?${q}'), 1500);</script></body>`;
+const INTERSTITIAL = (q: string, ms: number) => `<!doctype html><title>check</title><body><p>Verifying the device...</p><script>setTimeout(() => location.replace('/captcha/?${q}'), ${ms});</script></body>`;
 const page = (port: number, q: URLSearchParams) => {
   const t = q.get('t') ?? 'fe';
   const ddHost = q.get('host') ?? `localhost:${port}`;
-  const frameQ = `initialCid=AHrl&cid=k0yQ&t=${t}&referer=x&s=46977&e=e1${q.has('puzzle') ? '&puzzle=1' : ''}${q.has('reject') ? '&reject=1' : ''}`;
+  const frameQ = `initialCid=AHrl&cid=k0yQ&t=${t}&referer=x&s=46977&e=e1${q.has('puzzle') ? '&puzzle=1' : ''}${q.has('reject') ? '&reject=1' : ''}${q.has('check') ? `&check=${q.get('check')}` : ''}`;
   return `<!doctype html><html lang="en"><head><title>example.test</title><style>body{margin:0}</style></head><body>
 <p id="cmsg">Please enable JS and disable any ad blocker</p>
 <script>var dd={'rt':'c','cid':'AHrl','hsh':'3BD2F1B4','t':'${t}','s':46977,'e':'e1','host':'${ddHost}','cookie':'k0yQ'}</script>
@@ -84,7 +84,7 @@ const site = Bun.serve({
   fetch: (req: Request): Response => {
     const u = new URL(req.url);
     const html = (b: string, status = 200, headers: Record<string, string> = {}) => new Response(b, { status, headers: { 'content-type': 'text/html', ...headers } });
-    if (u.pathname === '/interstitial/') return html(INTERSTITIAL(u.searchParams.toString()));
+    if (u.pathname === '/interstitial/') return html(INTERSTITIAL(u.searchParams.toString(), Number(u.searchParams.get('check')) || 1500));
     if (u.pathname === '/captcha/') return u.searchParams.get('t') === 'bv' ? html(BANNED, 403) : html(CAPTCHA({ puzzle: u.searchParams.has('puzzle'), reject: u.searchParams.has('reject') }));
     if (/(^|;\s*)ddok=1/.test(req.headers.get('cookie') ?? '')) return html('<!doctype html><title>welcome</title><body><h1>the results</h1></body>');
     return html(page(site.port!, u.searchParams), 403, { server: 'DataDome', 'x-datadome': 'protected', 'x-dd-b': '1' });
@@ -121,7 +121,7 @@ async function agentOn(ws: string, o: { slide: boolean; recover?: boolean; holdF
     report: (e: any) => seen.events.push({ ...e, at: Date.now() }), log: (...m: unknown[]) => seen.log.push(m.join(' ')),
     slide: o.slide, holdFile: o.holdFile ?? join(tmpdir(), `pt-no-hold-${process.pid}`),
     recover: !!o.recover,
-    reportRecover: async (b: any) => { seen.recovers.push(b); return { action: 'none', code: 'recover_off' }; },
+    reportRecover: async (b: any) => { seen.recovers.push({ ...b, at: Date.now() }); return { action: 'none', code: 'recover_off' }; },
     reportRecoverResult: async (b: any) => { seen.results.push(b); },
   });
   await a.start();
@@ -186,9 +186,9 @@ describe.skipIf(!chrome)('slide rung: DataDome\'s "slide right" CAPTCHA, dragged
   for (const [name, q, why] of [
     ['a banned visitor (t=bv): no slider', '?t=bv', /banned/],
     ['a picture puzzle', '?puzzle=1', /picture puzzle/],
-    ['a frame on a host the page\'s dd does not name', '?host=captcha.other.test', null],
+    ['a frame on a host the page\'s dd does not name', '?host=captcha.other.test', /no CAPTCHA frame on DataDome/],
     ['a frame the page covers', '?cover=1', /covered/],
-  ] as const) {
+  ] as [string, string, RegExp][]) {
     test(`left alone: ${name}`, async () => {
       const ws = await launch();
       const { seen } = await agentOn(ws, { slide: true });
@@ -198,15 +198,16 @@ describe.skipIf(!chrome)('slide rung: DataDome\'s "slide right" CAPTCHA, dragged
       expect(s.title).toBe('example.test');
       expect(s.dd).toEqual([]);
       expect(seen.events.filter((e) => e.event === 'captcha.solved')).toEqual([]);
-      if (why) expect(seen.log.some((l) => why.test(l))).toBe(true);
+      expect(seen.log.some((l) => why.test(l))).toBe(true);
       await tab.close();
     }, 30_000);
   }
 
-  test('with first-page recovery: the slide comes before any exit switch, and a pass asks for none', async () => {
+  test('with first-page recovery: the slide comes before any exit switch, through a long device check, and a pass asks for none', async () => {
     const ws = await launch();
     const { seen } = await agentOn(ws, { slide: true, recover: true });
-    const tab = await open(ws, '/');
+    // The page names t=fe from the start; DataDome's frame stays on its device check for 6 s (Yelp's took 6-7 s).
+    const tab = await open(ws, '/?check=6000');
     const s = await tab.until((x) => x.title === 'welcome', 30_000);
     expect(s.title).toBe('welcome');
     await Bun.sleep(2000);
@@ -238,9 +239,9 @@ describe.skipIf(!chrome)('slide rung: DataDome\'s "slide right" CAPTCHA, dragged
     expect(s.dd.map((x: any) => x.ok)).toEqual([false]);
     expect(seen.events.filter((e) => e.event === 'captcha.failed').map((e) => [e.type, e.code])).toEqual([['datadome', 'slide_rejected']]);
     expect(seen.recovers.map((b) => b.signal)).toEqual(['datadome_challenge']);
-    // The drag came first.
+    // The drag came first: the rejection was reported before the switch was asked for.
     const failedAt = seen.events.find((e) => e.code === 'slide_rejected')!.at;
-    expect(failedAt).toBeGreaterThan(0);
+    expect(failedAt).toBeLessThanOrEqual(seen.recovers[0].at);
     await tab.close();
   }, 60_000);
 });
