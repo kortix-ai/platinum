@@ -57,6 +57,21 @@
 // change never reaches the new egress: on Dev the next load hung until its timeout) and loads the
 // page again. The page after a change that passes is reported once, and the control plane
 // remembers the host. A clean page costs one isolated-world read and no control-plane call.
+//
+// First-page block recovery (browsers/blockRecovery.ts; config.recover, the org's browserBlockRecovery
+// grant, never for a saved profile or saved logins, never with mode "auto"'s own egress ladder): each top
+// document's main response (status and headers, from Network.responseReceived on the agent's own
+// session, bodies never buffered) and its DOM give it a class (classifyBlock), acted on at most once
+// per site:
+//   - the exit itself refused (DataDome t=bv, an Akamai edge 403): the control plane switches the
+//     exit once (a new checked residential session, or the host direct where the org allows it), the
+//     old exit's bot-management cookies are dropped and the page loaded again. A whole-browser switch
+//     only on the browser's first site: every clearance a site gave the old exit is bound to it;
+//   - a challenge a solve can pass (DataDome t=fe, Cloudflare's challenge page): the CAPTCHA ladder's.
+//     DataDome has no solve here (and a managed exit is never given to the solver), so its challenge
+//     falls through to the one switch; DataDome's device check is given RECOVER_DD_WAIT_MS first;
+//   - a 429 right after a solve on the site: Retry-After (at least RETRY_MIN_MS) on the same exit,
+//     then the page the solve was for, once; and no second solve there for RATE_HOLD_MS.
 'use strict';
 
 const fs = require('fs');
@@ -198,6 +213,105 @@ const VERDICT = `(() => {
   })();
   return out;
 })()`;
+
+// ── first-page block recovery ──
+
+/** What a top document's DOM says of a block, read in an isolated world (stringified: no closure).
+ *  DataDome's block page carries its parameters in an inline `var dd={...}`: `rt` (c: a CAPTCHA,
+ *  i: the device check) and `t` (fe: a challenge to pass, bv: the visitor is banned). */
+function blockFacts() {
+  const nav = performance.getEntriesByType('navigation')[0];
+  const out = { url: location.href, status: nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : 0,
+    ready: document.readyState, title: (document.title || '').trim().slice(0, 200), text: '', dd: null };
+  if (!/^https?:$/.test(location.protocol)) return out;
+  for (const s of Array.from(document.scripts)) {
+    if (s.src) continue;
+    const m = /var dd\s*=\s*\{([^}]{0,4000})\}/.exec(s.textContent || '');
+    if (!m) continue;
+    const field = (k) => { const x = new RegExp(`['"]${k}['"]\\s*:\\s*['"]([\\w-]{1,16})['"]`).exec(m[1]); return x ? x[1] : null; };
+    out.dd = { rt: field('rt'), t: field('t') };
+    break;
+  }
+  if (document.body) out.text = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  return out;
+}
+const BLOCK_FACTS = `(${blockFacts.toString()})()`;
+
+/** Retry-After as ms from now (seconds, or an HTTP date), or null. */
+function retryAfterMs(v, now = Date.now()) {
+  if (v === undefined || v === null || v === '') return null;
+  const s = String(v).trim();
+  if (/^\d{1,9}$/.test(s)) return Number(s) * 1000;
+  const at = Date.parse(s);
+  return Number.isFinite(at) ? Math.max(0, at - now) : null;
+}
+
+/**
+ * The class of a top document's block, or null for a page that was not blocked (as far as these
+ * vendors say). `doc`: its main response as the agent saw it ({ status, headers } with lower-case
+ * names), null when the agent did not see it; `facts`: what its DOM says (blockFacts, `dd` merged
+ * with DataDome's frame as it is now: { frame, t }). Each class is the vendor's own response, never a
+ * phrase in a page alone:
+ *   DataDome: status >= 400 with its header (x-datadome, server DataDome) or its page parameters.
+ *     t=bv: banned visitor, the exit is refused ('switch'). t=fe or its CAPTCHA frame: a challenge
+ *     ('solver'). rt=i or its interstitial frame: the device check, which may clear ('wait').
+ *   Akamai: a 403 from the edge (server AkamaiGHost) whose page says Access Denied or Something went
+ *     wrong (eBay's) ('switch').
+ *   Cloudflare: cf-mitigated: challenge, on every challenge page Cloudflare serves ('solver').
+ *   429: rate limited; Retry-After as ms ('retry').
+ * Returns { signal, action, t?, retryAfterMs? }.
+ */
+function classifyBlock(doc, facts) {
+  const f = facts || {};
+  const h = (doc && doc.headers) || {};
+  const status = (doc && doc.status) || f.status || 0;
+  const server = String(h.server || '').toLowerCase();
+  const dd = f.dd || null;
+  if (status >= 400 && (h['x-datadome'] || server === 'datadome' || (dd && (dd.rt || dd.frame)))) {
+    const t = (dd && dd.t) || null;
+    if (t === 'bv') return { signal: 'datadome_banned', action: 'switch', t };
+    if (t === 'fe' || (dd && (dd.frame === 'captcha' || dd.rt === 'c'))) return { signal: 'datadome_challenge', action: 'solver', t };
+    if (dd && (dd.rt === 'i' || dd.frame === 'interstitial')) return { signal: 'datadome_interstitial', action: 'wait', t };
+    // DataDome's answer with no challenge in it: nothing on the page can pass it.
+    return { signal: 'datadome_banned', action: 'switch', t };
+  }
+  if (status === 403 && server.includes('akamaighost') && /\b(access denied|something went wrong)\b/i.test(`${f.title || ''} ${f.text || ''}`)) {
+    return { signal: 'akamai_edge', action: 'switch' };
+  }
+  if (String(h['cf-mitigated'] || '').toLowerCase() === 'challenge') return { signal: 'cloudflare_challenge', action: 'solver' };
+  if (status === 429) return { signal: 'rate_limited', action: 'retry', retryAfterMs: retryAfterMs(h['retry-after']) };
+  return null;
+}
+
+/** The response headers a class reads, lower-cased (HTTP/1.1 names come in any case). */
+const BLOCK_HEADERS = new Set(['server', 'x-datadome', 'cf-mitigated', 'retry-after']);
+function blockHeaders(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) { const n = k.toLowerCase(); if (BLOCK_HEADERS.has(n)) out[n] = String(v).slice(0, 200); }
+  return out;
+}
+
+/** DataDome's frame in a page as it is now ({ frame: 'captcha' | 'interstitial' | ..., t }), or null.
+ *  Its iframe's src attribute keeps the first URL (the device check) after the frame moved on to
+ *  the CAPTCHA, so the frame's own target says where it is. */
+async function dataDomeFrame(c, pageTargetId) {
+  const r = await c.send('Target.getTargets', {}).catch(() => null);
+  for (const t of (r && r.targetInfos) || []) {
+    if (t.type !== 'iframe' || t.parentFrameId !== pageTargetId) continue;
+    let u; try { u = new URL(t.url); } catch (e) { continue; }
+    if (/(^|\.)captcha-delivery\.com$/.test(u.hostname)) return { frame: u.pathname.split('/')[1] || '', t: u.searchParams.get('t') || null };
+  }
+  return null;
+}
+
+async function readFacts(c, sessionId) {
+  try {
+    const tree = await c.send('Page.getFrameTree', {}, sessionId);
+    const w = await c.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: WORLD, grantUniveralAccess: false }, sessionId);
+    const r = await c.send('Runtime.evaluate', { expression: BLOCK_FACTS, contextId: w.executionContextId, returnByValue: true, silent: true }, sessionId);
+    return (r.result && r.result.value) || null;
+  } catch { return null; }
+}
 
 // ── injection, run once in the page's own world on the frame's document (this) ──
 
@@ -634,6 +748,18 @@ const STATE_EVERY_MS = 30_000;
 const CLEAN_TO_ASK = 5;
 /** Chromium's connections are ended at most this often: a page cannot make the guest reset them in a loop. */
 const RESET_EVERY_MS = 15_000;
+/** First-page recovery: how long DataDome's device check is given to clear by itself. On Yelp (Dev,
+ *  2026-12-06, managed US) it turned into DataDome's CAPTCHA frame (t=fe) 6-7 s after the load. */
+const RECOVER_DD_WAIT_MS = 15_000;
+/** A 429 right after a solve: the wait before the page again, at least (Retry-After is honoured above
+ *  it, up to RETRY_MAX_MS). Reddit's 429 says Retry-After: 0; its page loaded again on the same exit 2 of 2
+ *  after 3 s and 3 of 3 after 30 s, with the one solve (Dev, 2026-12-06). */
+const RETRY_MIN_MS = 3_000;
+const RETRY_MAX_MS = 30_000;
+/** How soon after a solve on a site a 429 there counts as the solve's (the form's post, ~2-7 s on Reddit). */
+const RETRY_AFTER_SOLVE_MS = 60_000;
+/** No second solve on a site that rate-limited the exit right after one: the solve passed, the rate did not. */
+const RATE_HOLD_MS = 10 * 60_000;
 
 /**
  * The agent: one CDP connection to the browser, every page watched. `solve(cap)` answers
@@ -642,8 +768,21 @@ const RESET_EVERY_MS = 15_000;
  */
 class Agent {
   constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
+    recover = false, reportRecover, reportRecoverResult,
     click = false, display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
+    // First-page block recovery (never beside mode "auto"'s own egress ladder): reportRecover(body) →
+    // the control plane's answer (an exit switched, or why not); reportRecoverResult(body) after the
+    // page loaded again, so the control plane remembers the route that passed (or did not).
+    this.recover = !!recover && !egress;
+    this.reportRecover = reportRecover || null;
+    this.reportRecoverResult = reportRecoverResult || (() => Promise.resolve());
+    this.firstSite = null; // the site of the browser's first web page: the only one a whole-browser switch is for
+    this.switched = new Set(); // sites an exit switch was asked for (once per site)
+    this.retried = new Set(); // sites loaded again after a 429 (once per site)
+    this.recovering = new Map(); // host → signal: switched for it, its next page's outcome is reported
+    this.solvedAt = new Map(); // site → { at, url }: the last solve put into a page of the site
+    this.rateHeld = new Map(); // site → until: rate-limited right after a solve, no second solve
     // `click`: the click rung on Cloudflare's challenge page (the control plane's captcha.click); `display`: the
     // headful browser's X display, whose pointer it clicks with (null: Chromium input). `challengeFrame`: the
     // checkbox's frame URL (tests serve their own); `holdFile`: a handoff's hold.
@@ -698,19 +837,27 @@ class Agent {
       if (t.type !== 'page' && t.type !== 'iframe') return;
       // `done`: the CAPTCHAs worked on in this document; a navigation (a reload included) starts afresh.
       // `parent`: the session whose auto-attach brought it (an out-of-process frame's page).
-      const s = { targetId: t.targetId, type: t.type, url: t.url, parent: m.sessionId || null, navAt: Date.now(), nav: 0, done: new Set(), timer: 0, judged: -1 };
+      const s = { targetId: t.targetId, type: t.type, url: t.url, parent: m.sessionId || null, navAt: Date.now(), nav: 0, done: new Set(), timer: 0, judged: -1,
+        recovered: -1, loaderId: null, doc: null };
       this.targets.set(p.sessionId, s);
       const q = (method, params) => this.c.send(method, params, p.sessionId).catch(() => null);
       // Page events on this session only (a client's sessions do not see them), and this target's
-      // own out-of-process frames. Nothing held, nothing run in the page.
-      Promise.all([q('Page.enable'), q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })])
+      // own out-of-process frames. Nothing held, nothing run in the page. With recovery, the page's
+      // responses too (Network on this session only, no body kept: buffers of 0).
+      Promise.all([q('Page.enable'), q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
+        this.recover && t.type === 'page' ? q('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }) : null])
         .then(() => this.schedule(p.sessionId, 500));
       return;
     }
     if (m.method === 'Target.detachedFromTarget') { const s = this.targets.get(p.sessionId); if (s) clearTimeout(s.timer); this.targets.delete(p.sessionId); return; }
     const s = this.targets.get(m.sessionId);
     if (!s) return;
-    if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) { s.url = p.frame.url; s.navAt = Date.now(); s.nav++; s.done = new Set(); this.schedule(m.sessionId, 300); }
+    if (m.method === 'Network.responseReceived') {
+      // The top document's main response (a page target's main frame has the target's id).
+      if (p.type === 'Document' && p.frameId === s.targetId && p.response) s.doc = { loaderId: p.loaderId, status: p.response.status, headers: blockHeaders(p.response.headers) };
+      return;
+    }
+    if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) { s.url = p.frame.url; s.loaderId = p.frame.loaderId || null; s.navAt = Date.now(); s.nav++; s.done = new Set(); this.schedule(m.sessionId, 300); }
     else if (m.method === 'Page.loadEventFired' || m.method === 'Page.frameStoppedLoading') this.schedule(m.sessionId, 200);
     // A CAPTCHA's frame committed: its host document now. An out-of-process frame's own root is hosted by the session
     // that attached it; any other frame by this session's document.
@@ -733,14 +880,15 @@ class Agent {
     try { await this.pass(sessionId); } catch (e) { this.log('captcha scan:', e.message); }
     if (!this.targets.has(sessionId)) return;
     // Nothing more to look at on this document: an agent that does not solve stops once it judged.
-    if (!this.solving && (s.type !== 'page' || !this.egress || s.judged === s.nav)) return;
+    if (!this.solving && (s.type !== 'page' || ((!this.egress || s.judged === s.nav) && (!this.recover || s.recovered === s.nav)))) return;
     const fast = Date.now() - s.navAt < SCAN_FAST_FOR_MS;
     this.schedule(sessionId, fast ? SCAN_EVERY_MS : SCAN_SLOW_EVERY_MS);
   }
 
-  /** One look at a target: its top document's verdict (mode "auto"), then each open CAPTCHA found
-   *  is worked on (once at a time). */
+  /** One look at a target: its top document's verdict (mode "auto") or its block class (recovery),
+   *  then each open CAPTCHA found is worked on (once at a time). */
   async pass(sessionId, opts = {}) {
+    if (!opts.manual && this.recover && await this.recoverPage(sessionId)) return [];
     if (!opts.manual && this.egress && await this.judge(sessionId)) return [];
     if (!opts.manual && !this.solving) return [];
     const caps = await scanTarget(this.c, sessionId);
@@ -827,6 +975,88 @@ class Agent {
     const dropped = await dropAntiBotCookies(this.c, sessionId, v.url);
     if (dropped) this.log(`auto: ${host}: ${dropped} bot-management cookie(s) of the old egress dropped`);
     const again = retryUrl(v.url);
+    if (again) await this.c.send('Page.navigate', { url: again }, sessionId).catch(() => {});
+    else await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+    return true;
+  }
+
+  /**
+   * First-page block recovery: the class of a page target's top document (classifyBlock), acted on
+   * once per document. True when it loaded the page again (the look ends there). A switch is asked
+   * at most once per site and a 429 is waited out at most once per site; the control plane also caps
+   * a browser's exit moves (browsers.captcha_max_exit_moves_per_browser).
+   */
+  async recoverPage(sessionId) {
+    const t = this.targets.get(sessionId);
+    if (!t || t.type !== 'page' || t.recovered === t.nav || Date.now() - t.navAt < VERDICT_SETTLE_MS) return false;
+    const nav = t.nav;
+    const facts = await readFacts(this.c, sessionId);
+    if (!facts || this.targets.get(sessionId) !== t || t.nav !== nav) return false;
+    const host = /^https?:\/\//i.test(facts.url) ? hostOf(facts.url) : '';
+    if (!host) { t.recovered = nav; return false; }
+    const site = siteOf(facts.url);
+    if (!this.firstSite) this.firstSite = site;
+    // The response the agent saw for this very document (a later navigation's may have come in).
+    const doc = t.doc && t.doc.loaderId === t.loaderId ? t.doc : null;
+    let c = classifyBlock(doc, facts);
+    if (c && c.signal.startsWith('datadome_')) {
+      const fr = await dataDomeFrame(this.c, t.targetId);
+      if (fr) c = classifyBlock(doc, { ...facts, dd: { ...(facts.dd || {}), frame: fr.frame, t: fr.t || (facts.dd && facts.dd.t) || null } });
+    }
+    const was = this.recovering.get(host);
+    if (!c) {
+      // Loaded (complete, or interactive a while after it committed): the page after a switch passed.
+      if (facts.ready !== 'complete' && Date.now() - t.navAt < EMPTY_AFTER_MS) return false;
+      t.recovered = nav;
+      if (was) { this.recovering.delete(host); this.reportRecoverResult({ url: facts.url, ok: true }).catch((e) => this.log('recover: result not sent:', e.message)); }
+      return false;
+    }
+    // DataDome's device check: it may clear by itself (the page then navigates).
+    if (c.action === 'wait' && Date.now() - t.navAt < RECOVER_DD_WAIT_MS) return false;
+    t.recovered = nav;
+    if (was && c.action !== 'retry') {
+      // Blocked again after the switch: the route did not pass. No second switch for the site.
+      this.recovering.delete(host);
+      this.reportRecoverResult({ url: facts.url, ok: false }).catch((e) => this.log('recover: result not sent:', e.message));
+    }
+    if (c.action === 'retry') return this.retryAfterSolve(sessionId, t, nav, site, c);
+    // A challenge the CAPTCHA ladder works on. DataDome's is not among the types solved here (and a
+    // managed exit is never given to the solver): the switch is the rung left for it.
+    if (c.action === 'solver' && !c.signal.startsWith('datadome_')) return false;
+    return this.switchExit(sessionId, t, facts, doc, site, host, c);
+  }
+
+  /** A 429 right after a solve on the site: Retry-After on the same exit, then the solved page again, once. */
+  async retryAfterSolve(sessionId, t, nav, site, c) {
+    const solved = this.solvedAt.get(site);
+    if (!solved || Date.now() - solved.at > RETRY_AFTER_SOLVE_MS || this.retried.has(site)) return false;
+    const waitMs = Math.max(RETRY_MIN_MS, c.retryAfterMs || 0);
+    if (waitMs > RETRY_MAX_MS) { this.log(`recover: ${site} rate-limited; Retry-After ${Math.round(waitMs / 1000)} s is past the wait, the page is left`); return false; }
+    this.retried.add(site);
+    // The solve passed; the exit's rate did not. Another solve would spend and meet the same rate.
+    this.rateHeld.set(site, Date.now() + RATE_HOLD_MS);
+    this.log(`recover: ${site} rate-limited right after a solve: the page again in ${waitMs} ms on the same exit`);
+    await sleep(waitMs);
+    if (this.targets.get(sessionId) !== t || t.nav !== nav) return false; // the page moved on meanwhile
+    await this.c.send('Page.navigate', { url: solved.url }, sessionId).catch(() => {});
+    return true;
+  }
+
+  /** The exit itself refused: one switch, asked of the control plane, then the page again. */
+  async switchExit(sessionId, t, facts, doc, site, host, c) {
+    if (!this.reportRecover || this.switched.has(site)) return false;
+    this.switched.add(site);
+    // A whole-browser switch only for the browser's first site: a clearance another site gave the
+    // old exit would not survive it. Elsewhere only the host itself may move (direct).
+    const whole = site === this.firstSite;
+    const ans = await this.reportRecover({ url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole })
+      .catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
+    this.log(`recover: ${host} ${c.signal}${c.t ? ` (t=${c.t})` : ''}:`, ans && ans.action === 'reload' ? `switched (${ans.route}${ans.exit_ip ? ` ${ans.exit_ip}` : ''})` : `kept (${ans && ans.code})`);
+    if (!ans || ans.action !== 'reload') return false;
+    this.recovering.set(host, c.signal);
+    const dropped = await dropAntiBotCookies(this.c, sessionId, facts.url);
+    if (dropped) this.log(`recover: ${host}: ${dropped} bot-management cookie(s) of the old exit dropped`);
+    const again = retryUrl(facts.url);
     if (again) await this.c.send('Page.navigate', { url: again }, sessionId).catch(() => {});
     else await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
     return true;
@@ -1149,6 +1379,8 @@ class Agent {
   async work(sessionId, cap, key, opts) {
     const t0 = Date.now(), site = siteOf(cap.url);
     const nav = (this.targets.get(sessionId) || {}).nav;
+    // The top document the CAPTCHA was found on, before anything a solve makes it do.
+    const top = (this.targets.get(sessionId) || {}).url || '';
     const view = { type: cap.type, url: cap.url, sitekey: cap.sitekey, ...(cap.version ? { version: cap.version } : {}) };
     this.report({ event: 'captcha.detected', ...view });
     const passed = (clicks) => {
@@ -1184,6 +1416,14 @@ class Agent {
       this.markDone(sessionId, key, nav);
       const r = { ...view, outcome: 'failed', code: 'captcha_repeats', ms: Date.now() - t0 };
       this.report({ event: 'captcha.failed', ...r, reason: 'the site keeps rejecting this exit: it is left alone for 10 minutes' });
+      return r;
+    }
+    // Rate-limited right after a solve (recovery): the next solve would meet the same rate.
+    const rateUntil = this.rateHeld.get(site);
+    if (!opts.manual && rateUntil && rateUntil > Date.now()) {
+      this.markDone(sessionId, key, nav);
+      const r = { ...view, outcome: 'failed', code: 'captcha_repeats', ms: Date.now() - t0 };
+      this.report({ event: 'captcha.failed', ...r, reason: 'the site rate-limited this exit right after a solve: no second solve there for 10 minutes' });
       return r;
     }
     // (d) a hard challenge again and again on this site: another exit first. A challenge page is
@@ -1231,6 +1471,8 @@ class Agent {
     let did = null;
     try { did = await inject(this.c, sessionId, cap, ans.solution); } catch (e) { did = { error: e.message }; }
     this.markDone(sessionId, key, nav);
+    // The page the solve was for: where a 429 right after it loads again (recovery).
+    if (/^https?:\/\//i.test(top)) this.solvedAt.set(site, { at: Date.now(), url: top });
     // A clearance the site does not take (the challenge is back after the reload): the site
     // rejects the exit. Another exit and the page again from it; else the site is left alone.
     if (CLEARANCE.has(cap.type)) {
@@ -1310,6 +1552,13 @@ function controlPlane(cfg, log) {
       const r = await call('POST', '/v1/browser-captcha/egress/clean', body, 30_000);
       return r.status === 200 ? r.body : { action: 'none', code: (r.body && r.body.code) || 'egress_failed' };
     },
+    /** Recovery: the exit refused this page; the answer comes once the exit was switched (or why not). */
+    async recover(body) {
+      const r = await call('POST', '/v1/browser-captcha/recover', body, 30_000);
+      return r.status === 200 ? r.body : { action: 'none', code: (r.body && r.body.code) || 'recover_failed', error: (r.body && r.body.error) || `answered ${r.status}` };
+    },
+    /** Recovery: the page after a switch passed (ok) or was blocked again. */
+    async recoverResult(body) { await call('POST', '/v1/browser-captcha/recover/result', body, 10_000); },
     /** Mode "auto": the browser's egress now (an agent that restarted reads it, not its config's). */
     async state() {
       const r = await call('GET', '/v1/browser-captcha/egress', null, 10_000);
@@ -1357,8 +1606,10 @@ function resetChromiumSockets() {
  * page for blocks on its egress.
  */
 function startLine(cfg, egress) {
-  if (cfg.mode !== 'auto' && !egress) return 'manual mode: solving only when asked';
-  return egress ? `watching pages (egress ${egress}${cfg.mode === 'auto' ? ', solving CAPTCHAs' : ''})` : 'watching for CAPTCHAs';
+  const recover = cfg.recover === true && !egress;
+  if (cfg.mode !== 'auto' && !egress) return recover ? 'watching pages (first-page blocks, solving only when asked)' : 'manual mode: solving only when asked';
+  return egress ? `watching pages (egress ${egress}${cfg.mode === 'auto' ? ', solving CAPTCHAs' : ''})`
+    : recover ? 'watching for CAPTCHAs and first-page blocks' : 'watching for CAPTCHAs';
 }
 
 async function main(argv) {
@@ -1371,7 +1622,9 @@ async function main(argv) {
   let egress = !once && (cfg.egress === 'direct' || cfg.egress === 'residential') ? cfg.egress : null;
   // The config names the egress at create; after a change and a restart, the control plane's is the one.
   if (egress) egress = (await cp.state().catch(() => null)) || egress;
-  if (!once && cfg.mode !== 'auto' && !egress) {
+  // First-page block recovery watches pages in either CAPTCHA mode (manual solves only when asked).
+  const recover = !once && cfg.recover === true && !egress;
+  if (!once && cfg.mode !== 'auto' && !egress && !recover) {
     log(startLine(cfg, egress));
     setInterval(() => {}, 1 << 30);
     return;
@@ -1383,6 +1636,7 @@ async function main(argv) {
     // connection of the machine it runs on.
     solving: once || cfg.mode === 'auto', egress, reportBlock: (b) => cp.egress(b), reportWorked: (b) => cp.worked(b), reportClean: (b) => cp.clean(b),
     readEgress: () => cp.state(), resetSockets: cfg.reset_sockets === true ? resetChromiumSockets : null,
+    recover, reportRecover: (b) => cp.recover(b), reportRecoverResult: (b) => cp.recoverResult(b),
     // The click rung where the control plane turned it on; a headful browser's display, when its socket is there.
     click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null });
   await agent.start();
@@ -1400,6 +1654,6 @@ async function main(argv) {
   process.exit(0);
 }
 
-module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, startLine, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
+module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
   CF_FRAME, CAPTCHA_FRAME, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });
