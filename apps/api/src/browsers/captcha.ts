@@ -405,11 +405,13 @@ let HOLD_MS = 25_000;
 /** Test-only: how long a call holds the agent open. */
 export function __setCaptchaHoldForTests(ms: number | null): void { HOLD_MS = ms ?? 25_000; }
 /**
- * How long to wait before asking the solver about a task again, by the task's age: every second while it is young
- * (most solves end within 30 s, and each second of polling lag is a second the page waits), then every 3 s. The
- * solver answers at most 120 asks per task and keeps a result 5 minutes: 30 asks, then 90 more over the rest.
+ * How far apart two asks about a task start, at least, by the task's age: half a second for its first 10 s (a Turnstile
+ * is ready in about 1.5 s), a second until 30 s (most solves end by then), then 3.5 s. The solver answers at most 120
+ * asks per task and keeps a result 5 minutes: 20 + 20 + 77 = 117 asks at most. The solver we use holds an ask until the
+ * task is ready, up to ~5.5 s (Dev, 2026-12-07: asks answered `ready` 1.1 to 4.4 s after they were sent), so an ask it
+ * held that long is followed by the next at once (follow); the cadence matters only for one that answers at once.
  */
-export const pollDelayMs = (ageMs: number): number => (ageMs < 30_000 ? 1000 : 3000);
+export const pollDelayMs = (ageMs: number): number => (ageMs < 10_000 ? 500 : ageMs < 30_000 ? 1000 : 3500);
 /** The solver keeps a result for 5 minutes: a pending row older than this has none to fetch. */
 const PENDING_MAX_MS = 6 * 60_000;
 
@@ -495,11 +497,21 @@ export async function settleSolved(id: string, solution: Solution, now: Date = n
   return true;
 }
 
-/** Asks the solver about a row's task until it ends or `untilMs`. */
-async function follow(row: SolveRow, untilMs: number): Promise<SolveOutcome> {
+/**
+ * Asks the solver about a row's task until it ends or `untilMs`. Asks are paced from the start of one to the start of
+ * the next (pollDelayMs), never from an answer: the solver holds an ask until the task is ready, so a held ask is
+ * followed by the next one at once and a ready task is seen the moment it is ready, not up to a delay later. `askNow`:
+ * a task just made is asked about at once (that ask too is held until the task is ready); a task an earlier call
+ * followed waits a delay first, as before, so the asks stay within the solver's 120 per task.
+ */
+async function follow(row: SolveRow, untilMs: number, askNow = false): Promise<SolveOutcome> {
   const type = row.type as CaptchaType;
+  const born = new Date(row.createdAt).getTime();
+  let next = askNow ? Date.now() : Date.now() + pollDelayMs(Date.now() - born);
   for (let i = 0; Date.now() < untilMs; i++) {
-    await sleep(pollDelayMs(Date.now() - new Date(row.createdAt).getTime()));
+    if (next > Date.now()) await sleep(next - Date.now());
+    const sent = Date.now();
+    next = sent + pollDelayMs(sent - born);
     let st;
     try { st = await taskResult(type, row.taskId!); }
     catch (e) {
@@ -572,7 +584,7 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
   await db.update(browserCaptchaSolves).set({ taskId: task.taskId || null, updatedAt: new Date() }).where(eq(browserCaptchaSolves.id, r.id));
   if (task.solution) { await settleSolved(r.id, task.solution); return outcomeOf(r.id); }
   const [row] = await db.select().from(browserCaptchaSolves).where(eq(browserCaptchaSolves.id, r.id)).limit(1);
-  return follow(row, Date.now() + HOLD_MS);
+  return follow(row, Date.now() + HOLD_MS, true);
 }
 
 /** The agent asks again about a pending solve. */

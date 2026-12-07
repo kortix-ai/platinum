@@ -407,6 +407,58 @@ describe('the tenant reads the charge', () => {
   });
 });
 
+describe('asking the solver: it holds an ask until the task is ready', () => {
+  const realTime = async (holds: number[], readyAt: number, fn: (sent: number[]) => Promise<void>) => {
+    let t0 = 0;
+    const sent: number[] = [];
+    mock.createReply = () => { t0 = Date.now(); return { errorId: 0, taskId: `held${++seqTask}` }; };
+    __setCaptchaSleepForTests(null);
+    __setCaptchaHoldForTests(10_000);
+    __setSolverFetchForTests((async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/getTaskResult')) return fakeFetch(url, init);
+      sent.push(Date.now() - t0);
+      await Bun.sleep(holds[sent.length - 1] ?? 0);
+      const ready = sent.length >= readyAt;
+      return new Response(JSON.stringify(ready ? { errorId: 0, status: 'ready', solution: { token: 'TOKEN-HELD' } } : { errorId: 0, status: 'processing' }));
+    }) as any);
+    try { await fn(sent); } finally {
+      __setSolverFetchForTests(fakeFetch as any);
+      __setCaptchaSleepForTests((ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))));
+      __setCaptchaHoldForTests(150);
+    }
+  };
+
+  dbTest('a new task is asked about at once, and again the moment a held answer comes back', async () => {
+    const fx = await fixture();
+    // The solver holds the first ask 1.2 s and answers processing, the second 0.3 s and answers ready.
+    await realTime([1200, 300], 2, async (sent) => {
+      const t = Date.now();
+      const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+      expect(body).toMatchObject({ status: 'solved', solution: { token: 'TOKEN-HELD' } });
+      // Main asked after a 1 s sleep, and again 1 s after each answer: 1.0 + 1.2 + 1.0 + 0.3 = 3.5 s.
+      expect(sent[0]).toBeLessThan(300);
+      expect(sent[1] - sent[0]).toBeLessThan(1500);
+      expect(Date.now() - t).toBeLessThan(2500);
+    });
+  });
+
+  dbTest('a solver that answers at once: asks start 0.5 s apart while the task is young, never closer (120 asks per task)', async () => {
+    const fx = await fixture();
+    // Ready at the 4th ask, as the release lane's stub is (ready 1.5 s after the task is made, never holding an ask).
+    await realTime([0, 0, 0, 0], 4, async (sent) => {
+      const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+      expect(body).toMatchObject({ status: 'solved' });
+      expect(sent).toHaveLength(4);
+      for (let i = 1; i < 4; i++) {
+        expect(sent[i] - sent[i - 1]).toBeGreaterThanOrEqual(480);
+        expect(sent[i] - sent[i - 1]).toBeLessThan(700);
+      }
+      // Main: the first ask after 1 s, then one every second: the 4th at about 4 s.
+      expect(sent[3]).toBeLessThan(2000);
+    });
+  });
+});
+
 describe('the solver balance', () => {
   dbTest('is read and reported; a solver that does not answer reads as null, never throws', async () => {
     expect(await checkSolverBalance()).toBe(12.5);
