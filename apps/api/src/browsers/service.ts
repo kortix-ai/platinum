@@ -365,6 +365,48 @@ export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<b
   return true;
 }
 
+/**
+ * A release's browser templates built before the release takes traffic. Until a recipe's template
+ * is ready, a create that needs the current recipe (a proxy, restricted CDP, request signing,
+ * CAPTCHA solving, a recording, a viewport or extensions: readyTemplate's needsCurrent) answers 503
+ * browser_template_unavailable, because the previous recipe's guest may not do what this release's
+ * create asks of it (a restricted filter, the proxy's DNS policy). Built only after the swap, that
+ * was a window of every release that changed a recipe: Prod b3a3f49cb, 2026-12-06, restricted and
+ * proxy creates of the Kortix Dev org refused from 22:54:46 to 22:56:17.
+ *
+ * So infra/deploy-bundle.sh runs this (scripts/prebuild-browser-templates.ts, the new tree, the
+ * node's own env) on every region's first node after the migrations and before any swap. On the
+ * home region it starts each kind's current template the way the leader's keeper would
+ * (startUpgradeBuild: same request, same retry rules) and waits until every kind is ready; the old
+ * release keeps serving meanwhile, on its own templates, which a new name never touches. It never
+ * holds a release for long: a refused or failed build, Browsers off, or `timeoutMs` passed end the
+ * wait, and the release goes out as it did before, its keeper building after the swap. Elsewhere
+ * it does nothing (only the home region builds). What it found, per kind.
+ */
+export type PrebuildOutcome = 'ready' | 'skipped' | 'failed' | 'timeout';
+export async function prebuildBrowserTemplates(opts: {
+  timeoutMs: number; pollMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void>;
+}): Promise<{ outcome: PrebuildOutcome; why: string; kinds: Partial<Record<BrowserKind, string>> }> {
+  if (!isHomeRegion()) return { outcome: 'skipped', why: `not the home region (${PT_HOME_REGION}): it builds the browser templates`, kinds: {} };
+  if (!cfgBool(K.BROWSERS_ENABLED)) return { outcome: 'skipped', why: 'Browsers are off', kinds: {} };
+  const now = opts.now ?? Date.now, sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const kindsAll = Object.keys(BROWSER_KINDS) as BrowserKind[];
+  const t0 = now();
+  for (;;) {
+    const kinds: Partial<Record<BrowserKind, string>> = {};
+    for (const kind of kindsAll) {
+      let t = await currentTemplate(kind);
+      if (t?.state !== 'ready') { await startUpgradeBuild(kind); t = await currentTemplate(kind); }
+      kinds[kind] = t?.state ?? (refusals.get(kind) ? `refused: ${refusals.get(kind)!.reason}` : `failed: ${(await lastFailure(kind))?.reason ?? 'no build'}`);
+    }
+    const states = Object.values(kinds);
+    if (states.every((s) => s === 'ready')) return { outcome: 'ready', why: `ready after ${Math.round((now() - t0) / 1000)} s`, kinds };
+    if (states.some((s) => s !== 'ready' && s !== 'building')) return { outcome: 'failed', why: 'a build was refused or failed: the keeper builds after the swap, as before', kinds };
+    if (now() - t0 >= opts.timeoutMs) return { outcome: 'timeout', why: `still building after ${Math.round(opts.timeoutMs / 1000)} s: the keeper takes over after the swap`, kinds };
+    await sleep(opts.pollMs ?? 5_000);
+  }
+}
+
 /** How often the keeper checks every kind's current template. */
 export const TEMPLATE_CHECK_MS = 10 * 60_000;
 /** How soon a pass follows boot, a won election, or Browsers switched on. A tick that is not due costs nothing. */

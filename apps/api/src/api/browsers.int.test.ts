@@ -2325,6 +2325,62 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
 }, 20_000);
 
 
+dbTest('a release builds its browser templates before it takes traffic: every missing kind is built and waited for; a failed build, the timeout or Browsers off end the wait', async () => {
+  const { prebuildBrowserTemplates } = await import('../browsers/service');
+  // Both kinds' current templates out of the way, as after a release that changed both recipes.
+  const moved = await pg`UPDATE templates SET name = name || '-moved' WHERE org_id IS NULL AND name IN (${BROWSER_TEMPLATE}, ${HEADFUL_TEMPLATE}) RETURNING id`;
+  let clock = 0;
+  const now = () => clock;
+  const drive = (then: () => Promise<void>) => async (ms: number) => { clock += ms; await then(); };
+  await Bun.sleep(300); // a build an earlier test started in the background has landed: not this test's
+  for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+  builds.length = 0;
+  try {
+    await setFlag(false);
+    expect(await prebuildBrowserTemplates({ timeoutMs: 60_000, now, sleep: drive(async () => {}) })).toMatchObject({ outcome: 'skipped', why: 'Browsers are off' });
+    expect(builds).toEqual([]);
+    await setFlag(true);
+    builds.length = 0;
+
+    // Missing: both builds start (the keeper's own request), and the wait ends once both are ready.
+    let polls = 0;
+    const r = await prebuildBrowserTemplates({ timeoutMs: 600_000, pollMs: 5_000, now, sleep: drive(async () => {
+      if (++polls === 2) for (const b of builds) await pg`UPDATE templates SET state = 'ready' WHERE id = ${b.id}`;
+    }) });
+    expect(r.outcome).toBe('ready');
+    expect(r.kinds).toEqual({ headless: 'ready', headful: 'ready' });
+    expect(builds.map((b) => [b.route, b.body.name]).sort()).toEqual([['/from-spec', BROWSER_TEMPLATE], ['/from-spec', HEADFUL_TEMPLATE]].sort());
+    expect(polls).toBe(2);
+    // Ready: nothing built, nothing waited for.
+    const built = builds.length;
+    expect(await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => { throw new Error('waited'); }) })).toMatchObject({ outcome: 'ready' });
+    expect(builds.length).toBe(built);
+
+    // A build that fails ends the wait at once: the release goes out, its keeper retries after the swap.
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    const f = await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => {
+      await pg`UPDATE templates SET state = 'failed' WHERE id = ${builds[0].id}`;
+    }) });
+    expect(f.outcome).toBe('failed');
+    expect(Object.values(f.kinds).some((s) => s!.startsWith('failed'))).toBe(true);
+
+    // Still building at the timeout: the wait ends, and the release goes out.
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    const start = clock;
+    const t = await prebuildBrowserTemplates({ timeoutMs: 30_000, pollMs: 5_000, now, sleep: drive(async () => {}) });
+    expect(t.outcome).toBe('timeout');
+    expect(t.kinds).toEqual({ headless: 'building', headful: 'building' });
+    expect(clock - start).toBe(30_000);
+  } finally {
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    for (const m of moved) await pg`UPDATE templates SET name = regexp_replace(name, '-moved$', '') WHERE id = ${m.id}`;
+    await setFlag(true);
+  }
+}, 30_000);
+
 dbTest('a headful create runs on the headful template alone and reads back headful', async () => {
   await setFlag(true);
   bootState = 'running';
