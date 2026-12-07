@@ -763,16 +763,18 @@ async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<
     if (ex.status >= 400) throw passthrough(ex);
     minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
     if (!minted) throw new BrowserError(500, 'internal_error', 'the CDP port could not be exposed');
-  }
-  // Marked sealed with full CDP while this request ran (after its refuseSealedFullCdp, during a guest
-  // probe or the expose above, which may have put back the port a cut had just taken away): its mark
-  // committed before its cut (cutSealedFullCdp), so either this read sees the mark, and the URL is cut
-  // and refused here, or the mark comes later, and its cut ends the URL this mint made.
-  const [b] = await db.select({ orgId: browsers.orgId, sealedAt: browsers.sealedAt, cdpAccess: browsers.cdpAccess }).from(browsers)
-    .where(eq(browsers.sandboxId, sandboxId)).limit(1);
-  if (b?.sealedAt && b.cdpAccess !== 'restricted') {
-    await cutSealedFullCdp(b.orgId, sandboxId);
-    throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
+    // That expose may have put back a port a cut had just taken away: the browser marked sealed with
+    // full CDP while this request ran (after its refuseSealedFullCdp, during a guest probe). Its mark
+    // commits before its cut (cutSealedFullCdp), and this read comes after the expose, so it sees the
+    // mark: the URL is cut again and refused. A URL minted from an exposure that was there (above) needs
+    // no read: a cut before that mint would have taken the exposure away, and a cut after it moves the
+    // port's generation past the URL's.
+    const [b] = await db.select({ orgId: browsers.orgId, sealedAt: browsers.sealedAt, cdpAccess: browsers.cdpAccess }).from(browsers)
+      .where(eq(browsers.sandboxId, sandboxId)).limit(1);
+    if (b?.sealedAt && b.cdpAccess !== 'restricted') {
+      await cutSealedFullCdp(b.orgId, sandboxId);
+      throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
+    }
   }
   return { cdp_url: wsScheme(minted.url), expires_at: minted.expiresAt.toISOString() };
 }
@@ -2609,7 +2611,9 @@ async function refuseSealedFullCdp(row: Row): Promise<void> {
  * A full-CDP browser that holds a sealed profile's state (refuseSealedFullCdp): every URL minted for it
  * is cut off now, as the operator's sweep does for each (revokeSealedFullCdp): its CDP port unexposed,
  * which moves the port's generation, so earlier CDP URLs and live links stop working, and closes this
- * process's open sockets on it (api/sandboxes.ts DELETE /:id/expose/:port, forgetRoute). Called the
+ * process's open sockets on it (api/sandboxes.ts DELETE /:id/expose/:port, forgetRoute); a running guest's
+ * CDP proxy and Chromium restart, so connections through any other process drop too; and its active
+ * hand-off ends as failed. Called the
  * moment such a browser is found or marked: a profile's seal (profiles.ts markBrowsersOf), a check that
  * marks it (sealedSandbox.ts browserSandboxSealed), a refused URL. Never throws: a failure is logged,
  * its next URL is refused all the same, and the operator's sweep cuts what is left.
