@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,9 @@ import (
 // replay made, and the two must agree byte for byte and be clean. Some
 // cuts' results are thrown away (the commit never landed): the next cut
 // replays from the older mark, over the older image. Needs root, a loop
-// device, e2fsprogs and PT_VOLFS_TEST_HELPER.
+// device, e2fsprogs and PT_VOLFS_TEST_HELPER. Each cut logs the log blocks
+// each replay wrote and its time (helper start, replay, and for the mark the
+// carried blocks laid back), and the run logs the totals and medians.
 func TestJournalReplayFromAMarkIsTheWholeReplay(t *testing.T) {
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
 	if helper == "" || os.Geteuid() != 0 {
@@ -57,8 +60,10 @@ func TestJournalReplayFromAMarkIsTheWholeReplay(t *testing.T) {
 	}()
 
 	// replay runs the helper over a copy of the cut (the epoch as written)
-	// and, from a mark, lays back each eligible block from base.
-	replay := func(cut, out string, from *JournalMark, base string) *ReplayOutcome {
+	// and, from a mark, lays back each eligible block from base. It returns
+	// the log blocks the helper replayed and the time from the helper's start
+	// to the last block laid back (the copy of the cut is not counted).
+	replay := func(cut, out string, from *JournalMark, base string) (*ReplayOutcome, uint32, time.Duration) {
 		t.Helper()
 		run("cp", "--sparse=always", cut, out)
 		f, err := os.OpenFile(out, os.O_RDWR, 0)
@@ -66,11 +71,12 @@ func TestJournalReplayFromAMarkIsTheWholeReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
+		start := time.Now()
 		fs, err := StartVolfs(context.Background(), VolfsOptions{Helper: helper, ReplayJournal: true, ReplayMarks: true, ReplayFrom: from}, fileIO{f})
 		if err != nil {
 			t.Fatalf("replay of %s: %v", filepath.Base(cut), err)
 		}
-		o := fs.ReplayOut
+		o, replayed := fs.ReplayOut, fs.Replay
 		if err := fs.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -93,7 +99,7 @@ func TestJournalReplayFromAMarkIsTheWholeReplay(t *testing.T) {
 				}
 			}
 		}
-		return o
+		return o, replayed, time.Since(start)
 	}
 	same := func(a, b string) bool {
 		x, err := os.ReadFile(a)
@@ -111,6 +117,8 @@ func TestJournalReplayFromAMarkIsTheWholeReplay(t *testing.T) {
 	base := ""
 	used, carried, wrapped, behind := 0, 0, false, 0
 	lastBlock := uint32(0)
+	var wholeBlocks, incBlocks uint64
+	var wholeTimes, incTimes []time.Duration
 	const cuts = 40
 	for i := 0; i < cuts; i++ {
 		// Metadata churn: new files, renames, a removed tree (its blocks
@@ -163,9 +171,13 @@ func TestJournalReplayFromAMarkIsTheWholeReplay(t *testing.T) {
 		run("cp", "--sparse=always", dev, cut)
 
 		whole := filepath.Join(dir, fmt.Sprintf("whole%d", i))
-		ow := replay(cut, whole, nil, "")
+		ow, wn, wt := replay(cut, whole, nil, "")
 		inc := filepath.Join(dir, fmt.Sprintf("inc%d", i))
-		oi := replay(cut, inc, mark, base)
+		oi, in, it := replay(cut, inc, mark, base)
+		wholeBlocks += uint64(wn)
+		incBlocks += uint64(in)
+		wholeTimes = append(wholeTimes, wt)
+		incTimes = append(incTimes, it)
 		if !same(whole, inc) {
 			t.Fatalf("cut %d: the replay from the mark (from=%v, mark %+v) differs from the whole replay", i, oi.FromMark, markHead(mark))
 		}
@@ -184,7 +196,7 @@ func TestJournalReplayFromAMarkIsTheWholeReplay(t *testing.T) {
 		if oi.Next != nil {
 			lastBlock = oi.Next.Block
 		}
-		t.Logf("cut %d: from mark %t, tail %d end %d, %d carried still in the log, next carries %d", i, oi.FromMark, oi.TailSeq, oi.EndSeq, len(oi.Eligible), nextLen(oi.Next))
+		t.Logf("cut %d: from mark %t, tail %d end %d, %d carried still in the log, next carries %d; replayed whole %d blocks in %v, from the mark %d blocks in %v", i, oi.FromMark, oi.TailSeq, oi.EndSeq, len(oi.Eligible), nextLen(oi.Next), wn, wt, in, it)
 		_ = os.Remove(whole)
 		_ = os.Remove(cut)
 		if i%7 == 3 {
@@ -204,6 +216,28 @@ func TestJournalReplayFromAMarkIsTheWholeReplay(t *testing.T) {
 		t.Fatalf("the run did not exercise the mark: %d of %d cuts replayed from one, %d carried blocks, wrapped %t, %d past the tail", used, cuts, carried, wrapped, behind)
 	}
 	t.Logf("%d of %d cuts from a mark, %d carried blocks laid back, %d cuts with the tail past the mark, the log wrapped", used, cuts, carried, behind)
+	t.Logf("totals over %d cuts: whole replay %d log blocks, %v (median %v per cut); from the mark %d log blocks, %v (median %v per cut)",
+		cuts, wholeBlocks, sum(wholeTimes), median(wholeTimes), incBlocks, sum(incTimes), median(incTimes))
+}
+
+func sum(d []time.Duration) time.Duration {
+	var s time.Duration
+	for _, x := range d {
+		s += x
+	}
+	return s
+}
+
+func median(d []time.Duration) time.Duration {
+	if len(d) == 0 {
+		return 0
+	}
+	c := append([]time.Duration(nil), d...)
+	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
+	if len(c)%2 == 1 {
+		return c[len(c)/2]
+	}
+	return (c[len(c)/2-1] + c[len(c)/2]) / 2
 }
 
 func markHead(m *JournalMark) string {
