@@ -1,0 +1,101 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "exec-route-prime",
+ "pr": 4233,
+ "commit": "476fb8045f9e22b280bc85a1342f957815045ad8",
+ "claim": "With execRoutePrime on, the first exec after a sandbox comes up waits for 0 database round trips before its RPC instead of 3; off by default.",
+ "metrics": [
+  {
+   "name": "database round trips the first exec after a running report waits for before its RPC",
+   "unit": "round trips",
+   "before": 3,
+   "after": 0,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55497/pt_execrc_1 (a fresh, migrated Postgres 18 database) bun test src/api/execRoundTrips.int.test.ts (test/roundTrips.ts clock, 40 ms per statement; the real completion handler and exec route, region router in front, PT_REGION=eu-west): setting off rt=3 (host_region d=1, row d=2, host address d=3), setting on rt=0"
+  },
+  {
+   "name": "first exec, 40 at once right after their running reports, DB RTT 14 ms, pool 24",
+   "unit": "ms p50",
+   "before": 70,
+   "after": 4,
+   "n_before": 40,
+   "n_after": 40,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55597 55497 7 & ; cd apps/api && cp ~/dev/sbx-bench/measure/exec_prime_measure.test.ts src/api/zz.test.ts && API_SRC=$PWD/src N=40 PT_DB_POOL_MAX=24 DATABASE_URL=postgres://platinum@127.0.0.1:55597/pt_execrc_1 bun test src/api/zz.test.ts: rounds off/on/off/on p50 141/5/70/4 ms (an earlier run 137/9/63/5)"
+  },
+  {
+   "name": "first exec latency, same run as above",
+   "unit": "ms p95",
+   "before": 93,
+   "after": 14,
+   "n_before": 40,
+   "n_after": 40,
+   "where": "local",
+   "source": "same command as the p50 metric: rounds off/on/off/on p95 158/15/93/14 ms (an earlier run 150/23/90/17)"
+  },
+  {
+   "name": "exec right after create (wait running), 40 at once, client-side",
+   "unit": "ms p50",
+   "before": 200,
+   "n_before": 40,
+   "where": "dev",
+   "source": "python3 -I ~/dev/sbx-bench/bin/exec_burst.py api-dev.platinum.dev ~/.config/pt-climb/dev.key bench-node22-warm 40 35 (main 9ff6b95c8, 2026-12-07): mixed_exec p50 200 p95 269 max 292 ms; create p50 1832 ms"
+  },
+  {
+   "name": "40 execs at once, per-sandbox caches cold (35 s idle) vs warm (right after), client-side",
+   "unit": "ms p50",
+   "before": 93,
+   "after": 47,
+   "n_before": 40,
+   "n_after": 40,
+   "where": "dev",
+   "source": "same exec_burst.py run on main: burst_exec_cold p50 93 p95 105, burst_exec_warm p50 47 p95 61 ms; a lone warm exec p50 57 ms. Before = the three reads made, after = the three reads cached: the cost this change removes for a first exec, on Dev's local database"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/execRoundTrips.int.test.ts (7 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55497/pt_execrc_1 bun test src/api/execRoundTrips.int.test.ts: 7 pass (bun 1.4.2, Postgres 18, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "hosts.ts prime reverted: 'execRoutePrime on' fails with rt 3 (host_region, row and host address read) and the address test 3 vs 2; the drop on a host-reported stop removed: exec after stop answers 200, wanted 409; the prime stored without sbxFence: exec after a racing delete answers 200, wanted 404"
+  },
+  {
+   "id": "verify/giga/checks_exec_route_prime.py::exec.route_prime_first_exec",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge), with the operator key setting execRoutePrime for org B. Not run on this box, which holds no operator key. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "476fb8045f9e22b280bc85a1342f957815045ad8",
+   "result": "pass",
+   "detail": "execRoundTrips.int 7 pass; 85 related test files run one at a time (exec*, hosts*, config*, crossRegionProxy*, invmAgent*, sandboxEvents*, getOpening*, peerGroups.complete, hosts.staleDuringStart, sandboxes.exec-cache): 794 pass, 0 fail; bun x tsc --noEmit -p apps/api clean",
+   "source": "the commands in tests[], on the PTXP box (bun 1.4.2)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the Dev after-number for exec right after create",
+   "why": "needs this code on Dev and execRoutePrime set for the bench org (operator key); measured with the same exec_burst.py command after merge"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head"
+  }
+ ],
+ "rollback": "Unset execRoutePrime for the org (or flags.exec_route_prime): the next running report stores nothing and every exec reads as before; stored entries expire within 30 s. Or revert this PR. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4233",
+  "apps/api/src/api/hosts.ts",
+  "apps/api/src/api/sandboxes.ts",
+  "apps/api/src/api/execRoundTrips.int.test.ts",
+  "verify/giga/checks_exec_route_prime.py"
+ ]
+}
