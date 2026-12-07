@@ -28,9 +28,9 @@ import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browserWarmPoolSizeFor, browsersEnabled, orgMayUseRegion,
+  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolOrgs, browserWarmPoolSizeFor, browsersEnabled, orgMayUseRegion,
 } from '../config';
-import { BROWSER_SANDBOX, RESTRICTED_GENERATION, type BrowserKind } from './image';
+import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { creditGateBlockReason } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
@@ -65,8 +65,9 @@ export const poolTtlMs = (): number => { try { return Math.max(2, cfgNumber(K.BR
 /**
  * What a create may ask for and still be served from the pool: what the claim sets (the row's name and
  * metadata, the sandbox's idle timeout and run time), what the claim applies before it hands the browser
- * out (the built-in CAPTCHA solving, `captcha`: its agent goes in at the claim as at a create, after
- * Chromium and the exit), what a pooled browser already is (a fingerprint whose platform is the pool's
+ * out (block_ads: the hosts file a running Chromium follows, service.ts writeAdHosts; the built-in
+ * CAPTCHA solving, `captcha`: its agent goes in at the claim as at a create, after Chromium and the
+ * exit), what a pooled browser already is (a fingerprint whose platform is the pool's
  * default platform and whose country is its managed proxy's), a headless viewport (the claim sizes the
  * running browser's windows to it: only a pooled browser whose own screen holds that window is taken,
  * service.ts claimFromPool), and the bucket itself (headful, the managed proxy's country, restricted
@@ -76,7 +77,7 @@ export const poolTtlMs = (): number => { try { return Math.max(2, cfgNumber(K.BR
  * proxy), so it takes the regular path. A field a later change adds is not in this list, so it takes
  * the regular path too.
  */
-const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access', 'captcha', 'fingerprint', 'viewport']);
+const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access', 'captcha', 'fingerprint', 'viewport', 'block_ads']);
 
 /** The pool a create can be served from, or null when it asks for anything a pooled browser lacks.
  *  `platform`: the platform a pooled browser is drawn with (browsers.default_platform). */
@@ -132,6 +133,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     b: bucketName(b), t: templateId, r: region ?? '',
     camo: browserCamoWave(orgId), human: browserHumanLikeEnabled(orgId), act: browserActionSpeedEnabled(orgId),
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
+    // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
+    vcpu: browserVcpuFor(orgId),
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
@@ -179,11 +182,13 @@ export type ClaimFields = {
 export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false): Promise<boolean> {
   if (region && !orgMayUseRegion(orgId, region)) return false;
   if (b.country && !residentialProxyEnabled()) return false;
+  // The org's browser size (config.ts browserVcpuFor), as its sandbox create will ask.
+  const size = browserSpec(b.kind, browserVcpuFor(orgId)).sandbox;
   const [gate, paid, budget, room] = await Promise.all([
     isAdmin ? null : creditGateBlockReason(orgId),
     b.country ? residentialProxyPaidFor(orgId) : true,
     b.country ? residentialBudgetRefusal() : null,
-    orgPoolViolation(db, orgId, BROWSER_SANDBOX.cpu, BROWSER_SANDBOX.ram_mb, BROWSER_SANDBOX.disk_gb),
+    orgPoolViolation(db, orgId, size.cpu, size.ram_mb, size.disk_gb),
   ]);
   return !gate && paid && !budget && !room;
 }

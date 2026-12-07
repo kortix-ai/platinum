@@ -2736,6 +2736,8 @@ export interface components {
             cdp_access?: "full" | "restricted";
             /** @description On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes. */
             console_events?: boolean;
+            /** @description On the create's answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes. */
+            block_ads?: boolean;
         };
         /** @description A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values. */
         BrowserProfile: {
@@ -6727,6 +6729,11 @@ export interface operations {
                      * @default false
                      */
                     console_events?: boolean;
+                    /**
+                     * @description true: the browser never sends a request to a built-in list of ad-serving, ad-measurement and analytics-beacon hosts, with or without a proxy: each fails inside the browser's machine before any DNS lookup or connection, so pages load with fewer connections and fewer bytes (and fewer billed residential bytes on the managed proxy). Bot and fraud checks, CAPTCHAs, sign-in, consent and tag managers are never on the list. A page can tell those requests failed, as it can for a person's ad blocker, which is why it is off by default. A warm browser is still handed out at once. 500 browser_block_ads_failed when it cannot be set up. Fixed at create; kept across pause and resume.
+                     * @default false
+                     */
+                    block_ads?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
                         /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit's timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser's region reaches the internet from (us-east: America/New_York). */

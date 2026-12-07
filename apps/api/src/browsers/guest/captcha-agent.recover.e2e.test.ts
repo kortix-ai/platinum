@@ -28,15 +28,20 @@ const dirs: string[] = [];
 afterAll(() => { for (const p of procs) p.kill(9); for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
 // ── the control plane, as the agent sees it ──
-const cp = { recovers: [] as any[], results: [] as any[], solves: [] as any[], switched: false };
-const reset = () => Object.assign(cp, { recovers: [], results: [], solves: [], switched: false });
+const cp = { recovers: [] as any[], results: [] as any[], solves: [] as any[], switched: false, switches: 0, cutFirst: false };
+const reset = () => Object.assign(cp, { recovers: [], results: [], solves: [], switched: false, switches: 0, cutFirst: false });
 const plane = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   async fetch(req) {
     const u = new URL(req.url);
     if (u.pathname === '/v1/browser-captcha/recover') {
       cp.recovers.push(await req.json());
-      cp.switched = true;
+      // As blockRecovery.ts: one switch per host; a repeat answers the switch that was made.
+      if (!cp.switched) { cp.switched = true; cp.switches++; }
+      // The switch's push ends the connection its answer is on (the egress proxy re-registers): cut.
+      if (cp.cutFirst && cp.recovers.length === 1) {
+        return new Response(new ReadableStream({ start(c) { c.error(new Error('the push ended the connection')); } }), { headers: { 'content-type': 'application/json' } });
+      }
       return Response.json({ action: 'reload', route: 'residential', exit_ip: '203.0.113.9', remembered: false });
     }
     if (u.pathname === '/v1/browser-captcha/recover/result') { cp.results.push(await req.json()); return Response.json({ ok: true }); }
@@ -156,6 +161,19 @@ suite('first-page block recovery in a real Chromium, with zero client calls', ()
     await Bun.sleep(3000);
     expect(cp.results).toEqual([{ url: at('/akamai?q=switch'), ok: true }]);
     expect(cp.solves).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('the switch\'s answer cut by its own push: asked again once, the switch that was made is answered, the page loads', async () => {
+    reset(); cp.cutFirst = true;
+    const c = await launch();
+    const t0 = Date.now();
+    const r = await visit(c, at('/akamai?q=cut'), OK, 30_000);
+    expect(r.value).toBe('the results');
+    expect(cp.recovers).toHaveLength(2);
+    expect(cp.switches).toBe(1);
+    // Asked again only after the push could be in (RECOVER_ASK_AGAIN_MS).
+    expect(Date.now() - t0).toBeGreaterThan(4000);
     c.close();
   }, 90_000);
 

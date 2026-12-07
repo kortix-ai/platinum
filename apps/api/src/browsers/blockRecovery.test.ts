@@ -249,6 +249,23 @@ describe('a switch', () => {
   });
 });
 
+describe('asked again for a host it already switched for', () => {
+  test('the switch that was made is answered again: no second move, race or push', async () => {
+    grant({ browserBlockRecovery: true });
+    const seen = harness();
+    const rec = { host: 'www.yelp.com', route: 'residential' as const, key: 'c'.repeat(16), provider: 'brightdata' };
+    const b = { ...BROWSER, proxy: { ...BROWSER.proxy!, exit_ip: '67.245.179.25' }, captcha: { solve: 'auto' as const, recovery: rec } };
+    expect(await recoverFromBlock(b, { url: 'https://www.yelp.com/search?find_desc=pizza', signal: 'datadome_banned', status: 403, whole: true }))
+      .toEqual({ action: 'reload', route: 'residential', exit_ip: '67.245.179.25', remembered: false });
+    expect(await recoverFromBlock({ ...b, captcha: { solve: 'auto', recovery: { host: 'www.ebay.com', route: 'direct' } } },
+      { url: 'https://www.ebay.com/', signal: 'akamai_edge', status: 403, whole: true })).toEqual({ action: 'reload', route: 'direct', remembered: false });
+    expect(seen.moves + seen.races + seen.pushed.length).toBe(0);
+    // Another host is a switch of its own.
+    expect((await recoverFromBlock(b, { url: 'https://www.ebay.com/sch', signal: 'datadome_banned', status: 403, whole: true })).action).toBe('reload');
+    expect(seen.moves).toBe(1);
+  });
+});
+
 describe('the result of a switch', () => {
   test('remembered for the org and host, as passing or failing, only for the host this browser switched for, once', async () => {
     grant({ browserBlockRecovery: true });

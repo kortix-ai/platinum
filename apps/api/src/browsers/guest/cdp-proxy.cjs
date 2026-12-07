@@ -831,7 +831,10 @@ function startInjector() {
     // window of any other size (a popup that asked for one, one the client set) is left alone.
     // After a warm-pool claim's viewport (injector.refit) the same holds for any Chromium: a new window
     // of its start's size (--window-size, BUILDER_WINDOW) or of the window before the claim gets the claim's.
-    const resize = (LIVE || refitted) && t.type === 'page' ? (async () => {
+    // A proxy started again after that claim (its watch, a crash) has no `refitted`, but the fingerprint it
+    // reads (FP_FILE, which the claim rewrote) names a window other than its Chromium's start size: that is
+    // enough to size a new window of the start size, as before the restart.
+    const resize = (LIVE || refitted || f.window.width !== BUILDER_WINDOW[0] || f.window.height !== BUILDER_WINDOW[1]) && t.type === 'page' ? (async () => {
       const w = await send(ws, 'Browser.getWindowForTarget', { targetId: t.targetId });
       const b = w && w.bounds;
       const startSized = b && b.width === BUILDER_WINDOW[0] && b.height === BUILDER_WINDOW[1];

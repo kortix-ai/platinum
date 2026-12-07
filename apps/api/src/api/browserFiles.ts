@@ -20,7 +20,7 @@ import { acquireBodyTransfer, BODY_BUDGET_WAIT_MS, BodyBudgetExhausted } from '.
 import {
   spoolFileUpload, FileUploadLengthMismatch, FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, type FileUploadSpool,
 } from '../fileUploadSpool';
-import { FileTooLargeToRead, WriteTooLargeForTransport } from '../invmAgent';
+import { FileTooLargeToRead, maxWriteFilePayloadBytes, WriteTooLargeForTransport } from '../invmAgent';
 import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { BrowserError } from '../browsers/service';
 // One namespace: route tests mock this module with only what they use.
@@ -60,6 +60,36 @@ const fileHeaders = (name: string, mime: string, size: number) => ({
   'content-type': mime, 'content-length': String(size), 'content-disposition': disposition(name),
   'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'", 'cache-control': 'no-store',
 });
+
+/**
+ * How far a spool has got, for readers that start before the body ends: `waitFor(n)` answers the spool file once
+ * it holds `n` bytes, and rejects when the upload fails or ends short of `n`.
+ */
+export function spoolProgress() {
+  let path = '';
+  let written = 0;
+  let failure: { error: unknown } | null = null;
+  let ended = false;
+  const waiters: Array<{ n: number; resolve: (path: string) => void; reject: (error: unknown) => void }> = [];
+  const settle = () => {
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const w = waiters[i]!;
+      if (failure) w.reject(failure.error);
+      else if (path && written >= w.n) w.resolve(path);
+      else if (ended) w.reject(new Error(`the upload ended at ${written} bytes, before byte ${w.n}`));
+      else continue;
+      waiters.splice(i, 1);
+    }
+  };
+  return {
+    progress(p: string, n: number) { path = p; written = n; settle(); },
+    end() { ended = true; settle(); },
+    fail(error: unknown) { failure ??= { error }; settle(); },
+    waitFor(n: number): Promise<string> {
+      return new Promise((resolve, reject) => { waiters.push({ n, resolve, reject }); settle(); });
+    },
+  };
+}
 
 async function sha256Of(stream: ReadableStream<Uint8Array>): Promise<string> {
   const h = new Bun.CryptoHasher('sha256');
@@ -151,6 +181,28 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       // Checked before the body is read: a browser that is not there, not running or not the caller's.
       await files.ownSandbox(auth, id);
+      // A raw body over one transport write goes up in parts. Each part goes to the guest as soon as the spool holds
+      // it, while the rest of the body still arrives: the guest's writes no longer wait for the whole body (about
+      // 1 s of a 100 MB upload). The parts stay in the guest's parts directory until the join, and a failed upload
+      // removes them, so the browser never sees a partial file.
+      if (!boundary && declared !== null && declared > maxWriteFilePayloadBytes()) {
+        const progress = spoolProgress();
+        // The body's failure stops the guest side at once: no lock taken, no further part written.
+        const bodyFailed = new AbortController();
+        const spooling = spoolFileUpload(c.req.raw.body, declared, c.req.raw.signal, { orgId: auth.orgId, maxBytes: max, onProgress: progress.progress });
+        spooling.then(() => progress.end(), (error) => { progress.fail(error); bodyFailed.abort(error); });
+        const sha256 = spooling.then((whole) => sha256Of(fileRange(whole.path, 0, whole.size)));
+        sha256.catch(() => {});
+        const signal = AbortSignal.any([c.req.raw.signal, bodyFailed.signal]);
+        const writing = files.putUpload(auth, id, asked!, declared, sha256, async (a, b) => fileRange(await progress.waitFor(b), a, b), signal);
+        const [spooled, written] = await Promise.allSettled([spooling, writing]);
+        if (spooled.status === 'fulfilled') spool = spooled.value;
+        // The body's own failure (a disconnect, a length mismatch) is the answer, not what it did to the parts.
+        if (spooled.status === 'rejected') throw spooled.reason;
+        if (written.status === 'rejected') throw written.reason;
+        await audit(c, 'browser.upload', on(id, true, { name: written.value.name, bytes: written.value.size }));
+        return c.json(written.value, 201);
+      }
       spool = await spoolFileUpload(c.req.raw.body, declared, c.req.raw.signal, { orgId: auth.orgId, maxBytes: max + (boundary ? MULTIPART_ROOM : 0) });
       let start = 0, end = spool.size, name = asked ?? null;
       if (boundary) {

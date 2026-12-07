@@ -80,21 +80,38 @@ const runnerSandboxIds = (orgId: string, now: number) => sql`
 
 /**
  * µ$ this region's API runner VMs of the org were actually charged for the
- * month containing `now`: their settled uptime debits (cpu, memory and disk;
- * credit_ledger type 'usage', keys 'flush:<sandbox>:...') filed under that
- * month. Read on `db`: in a region, credit_ledger is the replicated copy, so a
- * debit not replicated yet is counted on a later pass, never twice.
+ * month containing `now`, filed under that month (credit_ledger type 'usage'):
+ * - their final settlements, keys 'flush:<sandbox>:...', by metadata.sandboxId;
+ * - their share of the sampler's per-cycle org debits, keys 'cycle:...': the
+ *   sampler records each runner VM's µ$ on the debit (metadata.runnerMicros,
+ *   billing.ts runnerShare), never more than that debit's own amount.
+ * Read on `db`: in a region, credit_ledger is the replicated copy, so a debit
+ * not replicated yet is counted on a later pass, never twice.
  */
 export async function apiRunnerDebitedMicros(orgId: string, now = Date.now()): Promise<number> {
   const start = new Date(monthStart(now)).toISOString();
   const [r] = await db.execute(sql`
-    SELECT COALESCE(SUM(-l.amount_micros), 0)::float8 AS micros
-      FROM credit_ledger l
-     WHERE l.org_id = ${orgId} AND l.type = 'usage'
-       AND l.created_at >= ${start}::timestamptz
-       AND l.idempotency_key LIKE 'flush:%'
-       AND l.metadata->>'period' = ${start}
-       AND l.metadata->>'sandboxId' IN (${runnerSandboxIds(orgId, now)})`) as unknown as Array<{ micros: number }>;
+    SELECT (
+      (SELECT COALESCE(SUM(-l.amount_micros), 0)
+         FROM credit_ledger l
+        WHERE l.org_id = ${orgId} AND l.type = 'usage'
+          AND l.created_at >= ${start}::timestamptz
+          AND l.idempotency_key LIKE 'flush:%'
+          AND l.metadata->>'period' = ${start}
+          AND l.metadata->>'sandboxId' IN (${runnerSandboxIds(orgId, now)}))
+      +
+      (SELECT COALESCE(SUM(LEAST(-l.amount_micros, share.micros)), 0)
+         FROM credit_ledger l
+         CROSS JOIN LATERAL (
+           SELECT COALESCE(SUM(e.value::bigint), 0) AS micros
+             FROM jsonb_each_text(l.metadata->'runnerMicros') e
+            WHERE e.key IN (${runnerSandboxIds(orgId, now)})) share
+        WHERE l.org_id = ${orgId} AND l.type = 'usage'
+          AND l.created_at >= ${start}::timestamptz
+          AND l.idempotency_key LIKE 'cycle:%'
+          AND l.metadata->>'period' = ${start}
+          AND l.metadata ? 'runnerMicros')
+    )::float8 AS micros`) as unknown as Array<{ micros: number }>;
   return Math.max(0, Math.floor(Number(r?.micros ?? 0)));
 }
 

@@ -292,6 +292,12 @@ export async function recoverFromBlock(b: RecoverBrowser, body: z.infer<typeof R
   const sbx = await deps.sandbox(b.sandboxId);
   if (!sbx) return none('browser_not_ready', 'the browser\'s sandbox is gone');
   if (sbx.profile) return none('exit_move_profile', 'a browser from a saved profile keeps its exit');
+  // Asked again for a host this browser already switched for (the switch's push ended the connection the
+  // first answer was on: the agent asks once more): the switch that was made, and no other.
+  const made = b.captcha.recovery;
+  if (made && made.host === host) {
+    return { action: 'reload', route: made.route, ...(made.route === 'residential' && b.proxy.exit_ip ? { exit_ip: b.proxy.exit_ip } : {}), remembered: false };
+  }
   const now = deps.now();
   const mem = await deps.readRoute(b.orgId, host, now).catch(() => null);
   const choice = chooseRoute(body.signal, mem, { directOk: blockRecoveryDirectAllowed(b.orgId), whole: body.whole });

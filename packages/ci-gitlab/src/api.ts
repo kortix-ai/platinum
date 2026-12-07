@@ -150,8 +150,21 @@ export class PlatinumApi {
       body: content, headers: { 'content-type': 'application/octet-stream' }, timeoutMs: 180_000,
     });
   }
-  startProcess(id: string, body: { cmd: string[]; cwd?: string; env?: Record<string, string>; timeout_ms?: number }): Promise<{ handle: string; pid: number }> {
-    return this.json('POST', `/v1/sandboxes/${encodeURIComponent(id)}/processes`, { json: body });
+  /**
+   * Starts a process. With `idempotencyKey`, a retry of a start whose answer
+   * was lost is answered the original handle (`replayed`), never a second
+   * process; `idempotency_key` in the answer is the API confirming it honoured
+   * the key (an API that predates keys leaves it out).
+   */
+  startProcess(id: string, body: { cmd: string[]; cwd?: string; env?: Record<string, string>; timeout_ms?: number }, idempotencyKey?: string):
+    Promise<{ handle: string; pid: number; replayed?: boolean; idempotency_key?: string }> {
+    return this.json('POST', `/v1/sandboxes/${encodeURIComponent(id)}/processes`, {
+      json: body, ...(idempotencyKey ? { headers: { 'idempotency-key': idempotencyKey } } : {}),
+    });
+  }
+  /** Every process the guest's registry holds, exited ones included (retained ~10 minutes). */
+  listProcesses(id: string): Promise<{ procs: Array<{ handle: string; pid: number; cmd?: string[]; running: boolean }> }> {
+    return this.json('GET', `/v1/sandboxes/${encodeURIComponent(id)}/processes`);
   }
   waitProcess(id: string, handle: string, waitMs: number): Promise<ProcRecord & { wait_timed_out?: boolean }> {
     return this.json('GET', `/v1/sandboxes/${encodeURIComponent(id)}/processes/${encodeURIComponent(handle)}?wait_ms=${waitMs}`, { timeoutMs: waitMs + 30_000 });

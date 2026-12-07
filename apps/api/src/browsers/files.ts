@@ -208,10 +208,12 @@ export function partRanges(size: number, partBytes: number): Array<{ start: numb
 
 /** The guest step that joins `parts` (in order) into `dest`: through a temp file in PARTS_DIR, then renamed over
  *  `dest`, so a reader sees the old file or the whole new one. Paths are arguments, never spliced into the script.
+ *  `dest`'s directory is made first (root's, 0755): a browser's first upload larger than one write is a join, and
+ *  only a one-write upload made UPLOAD_DIR before (Dev 2026-12-07: every such first upload answered 502).
  *  The parts and the temp file are removed whatever happens. Answers the step's one JSON line. */
 export function joinPartsCmd(dest: string, joined: string, parts: string[]): string[] {
   const script = 'dest=$1; tmp=$2; shift 2; '
-    + 'if cat -- "$@" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$dest"; '
+    + 'if mkdir -p -m 0755 -- "$(dirname -- "$dest")" && cat -- "$@" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$dest"; '
     + 'then rm -f -- "$@"; echo \'{"ok":true}\'; else rc=$?; rm -f -- "$tmp" "$@"; echo "{\\"ok\\":false,\\"code\\":\\"join_failed\\",\\"error\\":\\"exit $rc\\"}"; fi';
   return ['sh', '-c', script, 'join', dest, joined, ...parts];
 }
@@ -219,28 +221,42 @@ export function joinPartsCmd(dest: string, joined: string, parts: string[]): str
 /** Write `size` bytes as parts no larger than one transport write, then join them into `dest` in the guest. */
 async function writeInParts(
   sid: string, dest: string, size: number, partBytes: number,
-  body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal?: AbortSignal,
-): Promise<void> {
+  body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal: AbortSignal | undefined,
+  checked: string | Promise<string>,
+): Promise<string> {
   const tag = ulid().toLowerCase();
   const ranges = partRanges(size, partBytes);
   const parts = ranges.map((_, i) => `${PARTS_DIR}/${tag}-${i}`);
   const joined = `${PARTS_DIR}/${tag}-all`;
+  let sha256: string;
   try {
     await step(sid, ['sh', '-c', 'mkdir -p -m 0700 -- "$1" && echo \'{"ok":true}\'', 'mkdir', PARTS_DIR]);
     let next = 0;
+    let stopped = false;
     const worker = async () => {
-      while (next < ranges.length) {
+      while (!stopped && next < ranges.length) {
         const i = next++;
         const { start, end } = ranges[i]!;
-        await writeFileStream(sid, parts[i]!, await body(start, end), end - start, 0o600, 120_000, signal);
+        try {
+          const bytes = await body(start, end);
+          // Another part failed while this one waited for its bytes: write nothing more.
+          if (stopped) { await bytes.cancel().catch(() => {}); return; }
+          await writeFileStream(sid, parts[i]!, bytes, end - start, 0o600, 120_000, signal);
+        } catch (e) { stopped = true; throw e; }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(PART_CONCURRENCY, ranges.length) }, worker));
+    // Every worker settles before the parts are removed: a write still in flight would land after the rm.
+    const done = await Promise.allSettled(Array.from({ length: Math.min(PART_CONCURRENCY, ranges.length) }, worker));
+    const failed = done.find((r) => r.status === 'rejected');
+    if (failed) throw (failed as PromiseRejectedResult).reason;
+    // Joined only once the whole body is in and checked.
+    sha256 = await checked;
   } catch (e) {
     await execInvm(sid, ['rm', '-f', '--', ...parts], STEP_TIMEOUT_MS).catch(() => {});
     throw e;
   }
   await step(sid, joinPartsCmd(dest, joined, parts), JOIN_TIMEOUT_MS);
+  return sha256;
 }
 
 /**
@@ -249,15 +265,18 @@ async function writeInParts(
  * browser's uploads past UPLOAD_TOTAL_MAX (the file it replaces not counted).
  */
 export async function putUpload(
-  auth: AuthCtx, id: string, rawName: string, size: number, sha256: string,
+  auth: AuthCtx, id: string, rawName: string, size: number, sha256: string | Promise<string>,
   body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal?: AbortSignal,
 ): Promise<BrowserUpload> {
   const name = fileName(rawName);
   if (!name) throw badName();
   if (size > uploadFileMax()) throw uploadTooLarge(size);
   const sid = await ownSandbox(auth, id);
+  // A body that already failed (the route aborts `signal` with the spool's error) takes no lock and no guest step.
+  signal?.throwIfAborted();
   // One at a time per browser in this process, so two uploads cannot both pass the total and write.
   return oneAtATime(sid, async () => {
+    signal?.throwIfAborted();
     const { uploads } = await uploadsOf(sid);
     const others = uploads.reduce((n, f) => n + (f.name === name ? 0 : f.size), 0);
     if (others + size > UPLOAD_TOTAL_MAX) {
@@ -266,9 +285,14 @@ export async function putUpload(
     }
     const path = `${UPLOAD_DIR}/${name}`;
     const one = maxWriteFilePayloadBytes();
-    if (size <= one) await writeFileStream(sid, path, await body(0, size), size, 0o644, 120_000, signal);
-    else await writeInParts(sid, path, size, one, body, signal);
-    return { name, path, size, sha256, mime: mimeOf(name), created_at: new Date().toISOString() };
+    // `sha256` settles once the whole body is in and checked: no file becomes the browser's before that.
+    if (size <= one) {
+      const checked = await sha256;
+      await writeFileStream(sid, path, await body(0, size), size, 0o644, 120_000, signal);
+      return { name, path, size, sha256: checked, mime: mimeOf(name), created_at: new Date().toISOString() };
+    }
+    const checked = await writeInParts(sid, path, size, one, body, signal, sha256);
+    return { name, path, size, sha256: checked, mime: mimeOf(name), created_at: new Date().toISOString() };
   });
 }
 

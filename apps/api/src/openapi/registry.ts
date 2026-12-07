@@ -544,6 +544,7 @@ export const COMPONENTS: Record<string, JSON> = {
         cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
         cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
         console_events: { type: 'boolean', description: 'On the create\'s answer: whether CDP clients get the page\'s console calls and uncaught errors, as created. It never changes.' },
+        block_ads: { type: 'boolean', description: 'On the create\'s answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes.' },
       },
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
@@ -2266,6 +2267,15 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. '
           + 'true: clients get the page\'s console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when '
           + 'it cannot be turned on. Fixed at create; kept across pause and resume.',
+      },
+      block_ads: {
+        type: 'boolean', default: false,
+        description: 'true: the browser never sends a request to a built-in list of ad-serving, ad-measurement and analytics-beacon hosts, '
+          + 'with or without a proxy: each fails inside the browser\'s machine before any DNS lookup or connection, so pages load with fewer '
+          + 'connections and fewer bytes (and fewer billed residential bytes on the managed proxy). Bot and fraud checks, CAPTCHAs, sign-in, '
+          + 'consent and tag managers are never on the list. A page can tell those requests failed, as it can for a person\'s ad blocker, '
+          + 'which is why it is off by default. A warm browser is still handed out at once. 500 browser_block_ads_failed when it cannot be '
+          + 'set up. Fixed at create; kept across pause and resume.',
       },
       fingerprint: {
         description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',

@@ -23,8 +23,10 @@ describe('which creates a pool serves', () => {
     expect(poolBucketOf({ headful: true, name: 'a', metadata: { k: 'v' }, idle_timeout_minutes: 5, max_duration_minutes: 30, on_expire: 'delete', region: 'eu-west', cdp_access: 'full' }, ALL))
       .toEqual({ kind: 'headful', country: null });
     expect(poolBucketOf({ proxy: { type: 'managed', country: 'US' } }, ALL)).toEqual({ kind: 'headless', country: 'US' });
+    // block_ads: the claim writes the hosts file its running Chromium follows (service.ts writeAdHosts).
+    expect(poolBucketOf({ block_ads: true, proxy: { type: 'managed', country: 'US' } }, ALL)).toEqual({ kind: 'headless', country: 'US' });
     // What the route passes for an absent field: false, null, undefined or [].
-    expect(poolBucketOf({ web_bot_auth: false, persist: false, extensions: undefined, credentialIds: [], captcha: undefined, solve_captchas: false }, ALL))
+    expect(poolBucketOf({ web_bot_auth: false, persist: false, extensions: undefined, credentialIds: [], captcha: undefined, solve_captchas: false, block_ads: false }, ALL))
       .toEqual({ kind: 'headless', country: null });
   });
 

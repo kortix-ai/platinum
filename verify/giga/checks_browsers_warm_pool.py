@@ -6,6 +6,9 @@ credential and put back after), the region's leader fills one ready browser per 
 its managed exit checked, Chromium answering. A plain create of the org then claims it:
 
 - claimed: the create answers running, and its sandbox was made before the create (by the fill);
+- fresh claims: five plain claims in a row, each of the fill made after the one before, taken as soon as
+  it is claimable, each navigating at once (warm_pool_fresh_claim_commit): a fill proves its browser
+  resolves a name before it is claimable;
   timed as warm_pool_claim_create (POST to answer), warm_pool_claim_cdp (to CDP answering) and
   warm_pool_claim_commit (to a first navigation committed);
 - isolation: until the claim, the org's own sandbox list did not show that sandbox, though it ran;
@@ -42,6 +45,9 @@ PLATFORM_KEY = "browsers.default_platform"
 OWN_SIZE_FIELD = "browserWarmPoolSize"
 BUCKETS = "headless,headless:US,headless:restricted"
 WAIT_S = 240
+# Claims in a row right after their fills, each navigating at once (lane 2026-12-07: a plain claim 1.2 s
+# after its fill's restore resolved no name; a fill now proves its browser resolves one first).
+FRESH_CLAIMS = 5
 _ENV = "grep -E '^PT_BROWSER_' /etc/pt-env | LC_ALL=C sort"
 # Seed-free lines: the same for every browser of a kind and place (the rest is drawn from the seed).
 _SAME_FOR_ALL = ("PT_BROWSER_START", "PT_BROWSER_SUM")
@@ -246,6 +252,18 @@ def browsers_warm_pool(ctx):
             ctx.time("warm_pool_claim_cdp", ms + cdp_ms)
             ctx.time("warm_pool_claim_commit", ms + commit_ms)
             env_a = env_lines(ctx.exec(a["sandbox_id"], _ENV, timeout_ms=20000)[0])
+
+            # Fresh claims: with a pool of one, each is the fill made after the claim before it, taken as soon
+            # as it is claimable, and its first navigation runs at once: it must resolve the name.
+            ages = []
+            for k in range(FRESH_CLAIMS):
+                f, fms, _ = _claim(ctx, {}, f"giga-warm-pool-fresh-{k}", made)
+                fs = _sandbox(ctx, f["sandbox_id"])
+                ages.append(int(_iso_ms(f["created_at"]) - _iso_ms(fs.get("createdAt") or fs.get("created_at"))))
+                _, fcommit = _first_commit(f["cdp_url"])
+                ctx.time("warm_pool_fresh_claim_commit", fms + fcommit)
+                ctx.req("DELETE", f"/v1/browsers/{f['id']}", timeout=120)
+            ctx.note(f"{FRESH_CLAIMS} claims right after their fills (sandbox age at the claim, ms: {ages}) all navigated")
 
             b, _, _ = _claim(ctx, {}, "giga-warm-pool-b", made)
             if b["sandbox_id"] == a["sandbox_id"] or b["id"] == a["id"]:

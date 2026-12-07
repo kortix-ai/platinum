@@ -13,7 +13,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeHost, cleanupOrg } from '../test/factories';
-import { BROWSER_SANDBOX, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, HEADFUL_SANDBOX, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, envFor } from '../browsers/image';
+import { BROWSER_SANDBOX, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, HEADFUL_SANDBOX, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, browserSpec, envFor } from '../browsers/image';
 import { fingerprintFor } from '../browsers/fingerprint';
 
 // Profiles are sealed under secrets.ts's key.
@@ -38,6 +38,8 @@ let notResident = false;
 let unexposed = false;
 // The sandbox route refuses a delete (a host that does not answer): a failed create's cleanup fails.
 let sandboxDeleteRefused = false;
+// The sandbox route makes the sandbox, then answers 503 with no id (its database connection lost after the commit).
+let errorAfterCreate = false;
 let templateId = '';
 // Templates a test made besides templateId, removed once their sandboxes are.
 const moreTemplates: string[] = [];
@@ -96,6 +98,7 @@ mock.module('../compat/core/dispatch', () => ({
                WHERE id = ${id}`;
       if (held === true) await pg`UPDATE sandbox_billing_watermark SET held = true WHERE sandbox_id = ${id}`;
       lastSandbox = id;
+      if (errorAfterCreate) return { status: 503, body: { error: 'database connection reset, retry', code: 'unavailable' } };
       // A create whose hold saw the box running exposes the port and says so.
       return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
@@ -137,6 +140,8 @@ const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: strin
 let wbaReady = true;
 // Whether the guest's CDP proxy says it loaded the CAPTCHA solver (solve_captchas creates prove it).
 let solverLoads = true;
+// The exit code the guest's ad-hosts write answers (browsers/proxy.ts adHostsCmd).
+let adsExit = 0;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
@@ -161,7 +166,7 @@ mock.module('../invmAgent', () => ({
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
     }
     // The residential bytes saver's ad and tracker hosts (browsers/proxy.ts adHostsCmd).
-    if (cmd[0] === 'sh' && cmd[2]?.includes('pt-saver-ads')) { guestCalls.push({ op: 'ads-hosts', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '448\n' }; }
+    if (cmd[0] === 'sh' && cmd[2]?.includes('pt-saver-ads')) { guestCalls.push({ op: 'ads-hosts', sandboxId, argv: cmd }); return { ok: true, exit_code: adsExit, stdout: '448\n' }; }
     // A managed proxy's DNS-over-HTTPS policy (image.ts writeDohPolicyCmd).
     if (cmd[0] === 'sh' && cmd[3] === 'doh-policy') { guestCalls.push({ op: 'doh-policy', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
     // The solver put in place and proven loaded by the CDP proxy (image.ts captchaSolverInstallCmd).
@@ -1858,6 +1863,54 @@ dbTest('an org with the residential bytes saver starts its managed browsers with
   }
 }, 30_000);
 
+dbTest('block_ads: the ad and tracker hosts go into the guest before the create answers, with or without a proxy; the answer says so; a failed write fails the create', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  try {
+    // No proxy: the hosts file is written once, in this browser's guest, and the answer says block_ads true.
+    guestCalls.length = 0; calls.length = 0;
+    let r = await call(orgA, 'POST', '/v1/browsers', { block_ads: true });
+    expect(r.status).toBe(201);
+    expect(r.body.block_ads).toBe(true);
+    const writes = guestCalls.filter((g) => g.op === 'ads-hosts');
+    expect(writes.map((g) => g.sandboxId)).toEqual([r.body.sandbox_id]);
+    // The listed hosts, each on an address that never leaves the guest.
+    expect(writes[0].argv![2]).toContain('0.0.0.0 pagead2.googlesyndication.com # pt-saver-ads');
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // Through the managed proxy too: an org without the saver still gets the block when the create asks.
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"US","timezone":"America/Chicago"}}';
+    guestCalls.length = 0; calls.length = 0;
+    r = await call(orgB, 'POST', '/v1/browsers', { block_ads: true, proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBe(201);
+    expect(r.body.block_ads).toBe(true);
+    expect(guestCalls.filter((g) => g.op === 'ads-hosts').map((g) => g.sandboxId)).toEqual([r.body.sandbox_id]);
+    await call(orgB, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // Left out: no write, and the answer says false.
+    guestCalls.length = 0; calls.length = 0;
+    r = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(r.status).toBe(201);
+    expect(r.body.block_ads).toBe(false);
+    expect(guestCalls.some((g) => g.op === 'ads-hosts')).toBe(false);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // Not a boolean: a 400 before any sandbox.
+    calls.length = 0;
+    r = await call(orgA, 'POST', '/v1/browsers', { block_ads: 'yes' });
+    expect(r.status).toBe(400);
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/')).toBe(false);
+    // The write fails: the create fails with its code and the browser is cleaned up, never handed out.
+    adsExit = 1;
+    guestCalls.length = 0; calls.length = 0;
+    r = await call(orgA, 'POST', '/v1/browsers', { block_ads: true });
+    expect(r.status).toBe(500);
+    expect(r.body.code).toBe('browser_block_ads_failed');
+    const made = guestCalls.find((g) => g.op === 'ads-hosts')!.sandboxId;
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${made}`)).toBe(true);
+  } finally {
+    adsExit = 0;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  }
+}, 30_000);
+
 dbTest('a managed proxy whose lookup names no country is located by the second lookup through the same exit', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true;
@@ -2324,6 +2377,118 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
   }
 }, 20_000);
 
+
+dbTest('a release builds its browser templates before it takes traffic: every missing kind is built and waited for; a failed build, the timeout or Browsers off end the wait', async () => {
+  const { prebuildBrowserTemplates } = await import('../browsers/service');
+  // Both kinds' current templates out of the way, as after a release that changed both recipes.
+  const moved = await pg`UPDATE templates SET name = name || '-moved' WHERE org_id IS NULL AND name IN (${BROWSER_TEMPLATE}, ${HEADFUL_TEMPLATE}) RETURNING id`;
+  let clock = 0;
+  const now = () => clock;
+  const drive = (then: () => Promise<void>) => async (ms: number) => { clock += ms; await then(); };
+  await Bun.sleep(300); // a build an earlier test started in the background has landed: not this test's
+  for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+  builds.length = 0;
+  try {
+    await setFlag(false);
+    expect(await prebuildBrowserTemplates({ timeoutMs: 60_000, now, sleep: drive(async () => {}) })).toMatchObject({ outcome: 'skipped', why: 'Browsers are off' });
+    expect(builds).toEqual([]);
+    await setFlag(true);
+    builds.length = 0;
+
+    // Missing: both builds start (the keeper's own request), and the wait ends once both are ready.
+    let polls = 0;
+    const r = await prebuildBrowserTemplates({ timeoutMs: 600_000, pollMs: 5_000, now, sleep: drive(async () => {
+      if (++polls === 2) for (const b of builds) await pg`UPDATE templates SET state = 'ready' WHERE id = ${b.id}`;
+    }) });
+    expect(r.outcome).toBe('ready');
+    expect(r.kinds).toEqual({ headless: 'ready', headful: 'ready' });
+    expect(builds.map((b) => [b.route, b.body.name]).sort()).toEqual([['/from-spec', BROWSER_TEMPLATE], ['/from-spec', HEADFUL_TEMPLATE]].sort());
+    expect(polls).toBe(2);
+    // Ready: nothing built, nothing waited for.
+    const built = builds.length;
+    expect(await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => { throw new Error('waited'); }) })).toMatchObject({ outcome: 'ready' });
+    expect(builds.length).toBe(built);
+
+    // A build that fails ends the wait at once: the release goes out, its keeper retries after the swap.
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    const f = await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => {
+      await pg`UPDATE templates SET state = 'failed' WHERE id = ${builds[0].id}`;
+    }) });
+    expect(f.outcome).toBe('failed');
+    expect(Object.values(f.kinds).some((s) => s!.startsWith('failed'))).toBe(true);
+
+    // Still building at the timeout: the wait ends, and the release goes out.
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    const start = clock;
+    const t = await prebuildBrowserTemplates({ timeoutMs: 30_000, pollMs: 5_000, now, sleep: drive(async () => {}) });
+    expect(t.outcome).toBe('timeout');
+    expect(t.kinds).toEqual({ headless: 'building', headful: 'building' });
+    expect(clock - start).toBe(30_000);
+  } finally {
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    for (const m of moved) await pg`UPDATE templates SET name = regexp_replace(name, '-moved$', '') WHERE id = ${m.id}`;
+    await setFlag(true);
+  }
+}, 30_000);
+
+dbTest('a release prebuilds the 4 vCPU templates too while an org has 4 vCPU browsers, and none while no org does', async () => {
+  const { prebuildBrowserTemplates } = await import('../browsers/service');
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  const SIZED = [browserSpec('headless', 4).template, browserSpec('headful', 4).template];
+  // Every current template out of the way, as after a release that changed both recipes.
+  const moved = await pg`UPDATE templates SET name = name || '-moved' WHERE org_id IS NULL AND name IN (${BROWSER_TEMPLATE}, ${HEADFUL_TEMPLATE}, ${SIZED[0]}, ${SIZED[1]}) RETURNING id`;
+  let clock = 0;
+  const now = () => clock;
+  const drive = (then: () => Promise<void>) => async (ms: number) => { clock += ms; await then(); };
+  await Bun.sleep(300); // a build an earlier test started in the background has landed: not this test's
+  for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+  builds.length = 0;
+  try {
+    await setFlag(true);
+    await overrides({ [orgA]: { browserVcpu: 4, maxCpu: 4, maxRamMb: 4096 } }); await loadConfig();
+
+    // An org has 4 vCPU browsers: each kind at each size is built and waited for, as the keeper keeps them.
+    let polls = 0;
+    const r = await prebuildBrowserTemplates({ timeoutMs: 600_000, pollMs: 5_000, now, sleep: drive(async () => {
+      if (++polls === 2) for (const b of builds) await pg`UPDATE templates SET state = 'ready' WHERE id = ${b.id}`;
+    }) });
+    expect(r.outcome).toBe('ready');
+    expect(r.kinds).toEqual({ headless: 'ready', 'headless@4': 'ready', headful: 'ready', 'headful@4': 'ready' });
+    expect(builds.map((b) => [b.route, b.body.name]).sort()).toEqual([BROWSER_TEMPLATE, HEADFUL_TEMPLATE, ...SIZED].map((n) => ['/from-spec', n]).sort());
+    expect(polls).toBe(2);
+
+    // A sized build still running holds the release like any other, and ends the wait at the timeout.
+    const sizedRow = builds.find((b) => b.body.name === SIZED[0])!;
+    await pg`UPDATE templates SET state = 'building' WHERE id = ${sizedRow.id}`;
+    const t = await prebuildBrowserTemplates({ timeoutMs: 30_000, pollMs: 5_000, now, sleep: drive(async () => {}) });
+    expect(t.outcome).toBe('timeout');
+    expect(t.kinds['headless@4']).toBe('building');
+    // A failed one ends it at once, named by its size.
+    await pg`UPDATE templates SET state = 'failed' WHERE id = ${sizedRow.id}`;
+    const f = await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => { throw new Error('waited'); }) });
+    expect(f.outcome).toBe('failed');
+    expect(f.kinds['headless@4']).toMatch(/^failed/);
+    expect(f.kinds.headless).toBe('ready');
+
+    // No org has 4 vCPU browsers: the default size alone, nothing sized built.
+    await overrides({}); await loadConfig();
+    for (const b of builds.filter((x) => SIZED.includes(x.body.name))) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    const built = builds.length;
+    const d = await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => { throw new Error('waited'); }) });
+    expect(d).toMatchObject({ outcome: 'ready', kinds: { headless: 'ready', headful: 'ready' } });
+    expect(Object.keys(d.kinds).sort()).toEqual(['headful', 'headless']);
+    expect(builds.length).toBe(built);
+  } finally {
+    await overrides({}); await loadConfig();
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    for (const m of moved) await pg`UPDATE templates SET name = regexp_replace(name, '-moved$', '') WHERE id = ${m.id}`;
+    await setFlag(true);
+  }
+}, 30_000);
 
 dbTest('a headful create runs on the headful template alone and reads back headful', async () => {
   await setFlag(true);
@@ -3232,4 +3397,25 @@ dbTest('instant release: a teardown that did not land is retried by retryLostRel
     sandboxDeleteRefused = false;
     await overrides({}); await loadConfig();
   }
+});
+
+dbTest('a sandbox create that answers 503 after making the sandbox: the browser fails and its sandbox is deleted, never left running without a row', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  calls.length = 0;
+  errorAfterCreate = true;
+  let r: Awaited<ReturnType<typeof call>>;
+  try { r = await call(orgA, 'POST', '/v1/browsers', { name: 'error-after-create' }); }
+  finally { errorAfterCreate = false; }
+  expect(r.status).toBeGreaterThanOrEqual(500);
+  const sid = lastSandbox;
+  const [s] = await pg`SELECT deleted_at, metadata->>'browser_id' AS bid FROM sandboxes WHERE id = ${sid}`;
+  expect(s.bid).toBeTruthy();
+  // The sandbox the create made is deleted through the sandbox route, and the browser row stays, failed.
+  expect(s.deleted_at).not.toBeNull();
+  expect(calls.some((x) => x.method === 'DELETE' && x.path === `/${sid}`)).toBe(true);
+  const [b] = await pg`SELECT failed_at, sandbox_id FROM browsers WHERE id = ${s.bid}`;
+  expect(b).toBeTruthy();
+  expect(b.failed_at).not.toBeNull();
+  expect(b.sandbox_id).toBe(sid);
 });
