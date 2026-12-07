@@ -28,12 +28,12 @@ test('the full-size view: its accent, the dashboard accent inside it and the hin
   const rules = browserCss();
   assert.match(rules, /--bv-accent: var\(--cr-blue\);/);
   assert.match(rules, /--ui-accent: var\(--cr-blue\); --ui-on-accent: var\(--cr-on-blue\); --ui-ring: color-mix\(in srgb, var\(--cr-blue\) 18%, transparent\);/);
-  // The control ring and the take-control hint (the owner's two).
-  assert.match(rules, /\.bv-frame\.you \{ box-shadow: 0 0 0 2px var\(--bv-accent\),/);
+  // The take-control hint; no ring around the page in any state (owner, 12-07: Chrome draws none).
   assert.match(rules, /\.bv-takehint \{[^}]*box-shadow: 0 0 0 1px color-mix\(in srgb, var\(--bv-accent\) 60%, transparent\);/);
-  // --cr-blue is defined on the view itself, light and dark.
-  assert.match(rules, /\.bv \{\n  --cr-frame: [^}]*--cr-blue: #1a73e8;/);
-  assert.match(rules, /@media \(prefers-color-scheme: dark\) \{\n  \.bv \{\n[^}]*--cr-blue: #8ab4f8;/);
+  assert.doesNotMatch(rules, /\.bv-frame\.you \{/);
+  // --cr-blue is defined on the view itself, light and dark: Chrome 159's own (12-07).
+  assert.match(rules, /\.bv \{\n  --cr-frame: [^}]*--cr-blue: #0b57d0;/);
+  assert.match(rules, /@media \(prefers-color-scheme: dark\) \{\n  \.bv \{\n[^}]*--cr-blue: #a8c7fa;/);
 });
 
 test('the Browsers tab\'s panel: Chrome\'s blue by the dashboard\'s theme, its live window\'s accent too', () => {

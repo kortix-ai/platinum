@@ -21,8 +21,9 @@ test('the dashboard view\'s frame: Chrome\'s shapes, both colour schemes, none o
   const frame = between(read('app/globals.css'), "/* the browser's own chrome", '/* the page: fitted to the stage');
   // Light by default, dark when the system says so; its own tokens, not the dashboard's theme.
   // The tokens sit on the whole view (12-07), so what is drawn over the page uses the frame's blue too.
-  assert.match(frame, /\.bv \{\n  --cr-frame: #dee1e6; --cr-toolbar: #ffffff;/);
-  assert.match(frame, /@media \(prefers-color-scheme: dark\) \{\n  \.bv \{\n    --cr-frame: #202124; --cr-toolbar: #35363a;/);
+  // Chrome 159's own colours, measured from Chrome for Testing 159 on an X display (12-07).
+  assert.match(frame, /\.bv \{\n  --cr-frame: #d3e3fd; --cr-toolbar: #ffffff; --cr-text: #1f1f1f;[^}]*--cr-omni: #edf2fa;/);
+  assert.match(frame, /@media \(prefers-color-scheme: dark\) \{\n  \.bv \{\n    --cr-frame: #1c1e22; --cr-toolbar: #363840; --cr-text: #dadbe5;[^}]*--cr-omni: #22242a;/);
   assert.match(frame, /\.bv-chrome \{\n  flex-shrink: 0; background: var\(--cr-frame\); color: var\(--cr-text\); color-scheme: light;/);
   assert.doesNotMatch(frame, BRAND);
   assert.match(frame, /font-family: system-ui,/);
@@ -42,8 +43,8 @@ test('the dashboard view keeps every control and label of its frame (the web E2E
   assert.match(view, /'aria-label': 'Close ' \+ name/);
   assert.match(view, /className: 'bv-newtab', 'aria-label': 'New tab'/);
   assert.match(view, /'aria-label': 'Address and search bar'/);
-  assert.match(view, /'Follow agent'/);
-  assert.match(view, /'Take control'\)/);
+  assert.match(view, /'aria-label': 'Follow agent'/);
+  assert.match(view, /const CHIP = \{ agent: 'Take control', you: 'Release', other: 'End it' \};/);
 });
 
 test('/live: the same Chrome frame in both schemes; an omnibox with a lock for https around the address or URL', () => {
