@@ -84,7 +84,7 @@ import {
 } from '../vol/source/service';
 import { openSourceKeys } from '../vol/source/keys';
 import { VOLUME_S3_PATH, volumeS3Credential } from './volumeS3';
-import { S3ConfigError, parseS3Config, withSection, type S3Config } from '../vol/s3Config';
+import { S3ConfigError, parseS3Config, type S3Config } from '../vol/s3Config';
 import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential } from '../vol/s3Credentials';
 import { scopeAllows } from '../scopes';
 import { publicApiUrl } from '../publicUrl';
@@ -818,11 +818,20 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req, { allowEmpty: false });
     const parsed = parseS3ConfigOr400(Object.fromEntries(Object.entries(body).filter(([, v]) => v !== null)));
-    let cfg = (vol.s3Config ?? null) as S3Config | null;
+    // One statement: a concurrent PATCH of another section (PutBucketCors
+    // beside PutBucketLifecycleConfiguration) keeps its own.
+    const set: Record<string, unknown> = {};
+    const drop: string[] = [];
     for (const k of ['cors', 'lifecycle', 'upload'] as const) {
-      if (k in body) cfg = withSection(cfg, k, parsed?.[k] ?? null);
+      if (!(k in body)) continue;
+      if (parsed?.[k] !== undefined) set[k] = parsed[k]; else drop.push(k);
     }
-    return saveS3Config(c, vol, cfg);
+    const [row] = await db.update(volumes).set({
+      s3Config: sql`nullif((coalesce(${volumes.s3Config}, '{}'::jsonb) - ${`{${drop.join(",")}}`}::text[]) || ${JSON.stringify(set)}::jsonb, '{}'::jsonb)`,
+    }).where(eq(volumes.id, vol.id)).returning({ s3Config: volumes.s3Config });
+    const cfg = (row?.s3Config ?? null) as S3Config | null;
+    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
+    return c.json(cfg ?? {});
   }))
 
   // ── a connected bucket (vol/source) ──────────────────────────────────────

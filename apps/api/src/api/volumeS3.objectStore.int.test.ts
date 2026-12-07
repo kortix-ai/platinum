@@ -221,6 +221,25 @@ dbTest('CORS: a preflight from an allowed origin is answered before auth by the 
   const put = await app.fetch(new Request(url.toString(), { method: 'PUT', body: 'hi', headers: { origin: 'https://app.example', 'content-type': 'text/plain', 'content-length': '2' } }));
   expect([put.status, put.headers.get('access-control-allow-origin'), put.headers.get('access-control-expose-headers')]).toEqual([200, 'https://app.example', 'ETag']);
   expect((await call(o.s3, 'HEAD', `/${b}/up/file1`)).headers.get('content-type')).toBe('text/plain');
+  // A made-up scoped grant naming this org and bucket names nothing: its key is not a live key of the org.
+  const { mintVolumeS3Credential } = await import('../vol/s3Credentials');
+  const vid = (await pg`SELECT id FROM volumes WHERE org_id = ${o.org} AND name = ${b} AND deleted_at IS NULL`)[0]!.id;
+  const forged = mintVolumeS3Credential({ orgId: o.org, volumeId: vid, bucket: b, prefix: '', access: 'read', expiresAt: 4e9, apiKeyId: 'key_nope', apiKeyPrefix: 'pt_live_nope', userId: null, issuedAt: 1 }).accessKeyId;
+  const fu = new URL(url); fu.searchParams.set('X-Amz-Credential', `${forged}/20260101/auto/s3/aws4_request`);
+  expect((await app.fetch(new Request(fu.toString(), { method: 'OPTIONS', headers: { origin: 'https://app.example', 'access-control-request-method': 'PUT' } }))).status).toBe(403);
+  // A refused credential's answer still carries the rule's headers: the page reads the S3 error.
+  const badSig = new URL(url); badSig.searchParams.set('X-Amz-Signature', '0'.repeat(64));
+  const refused = await app.fetch(new Request(badSig.toString(), { method: 'PUT', body: 'x', headers: { origin: 'https://app.example', 'content-length': '1' } }));
+  expect([refused.status, refused.headers.get('access-control-allow-origin')]).toEqual([403, 'https://app.example']);
+  // A presigned PUT's x-amz-meta-* ride in its query (SDKs hoist them): stored as the object's metadata.
+  const mu = await o.s3.sign(`${S3}/${b}/up/meta?x-amz-meta-owner=u-7`, { method: 'PUT', aws: { signQuery: true } });
+  expect((await app.fetch(new Request(mu.url, { method: 'PUT', body: 'm', headers: { 'content-length': '1' } }))).status).toBe(200);
+  expect((await call(o.s3, 'HEAD', `/${b}/up/meta`)).headers.get('x-amz-meta-owner')).toBe('u-7');
+  // Two sections set at once both stay.
+  const lcXml = '<LifecycleConfiguration><Rule><Filter><Prefix>t/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>3</Days></Expiration></Rule></LifecycleConfiguration>';
+  await Promise.all([call(o.s3, 'PUT', `/${b}?lifecycle`, { body: lcXml }), call(o.s3, 'PUT', `/${b}?cors`, { body: cors })]);
+  const both: any = await (await o.rest('GET', `/v1/volumes/${b}/s3-config`)).json();
+  expect([both.cors?.length, both.lifecycle?.length]).toEqual([1, 1]);
   expect((await call(o.s3, 'DELETE', `/${b}?cors`)).status).toBe(204);
   expect(await code(await call(o.s3, 'GET', `/${b}?cors`))).toBe('NoSuchCORSConfiguration');
 }, 60_000);
