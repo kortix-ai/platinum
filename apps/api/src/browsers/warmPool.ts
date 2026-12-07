@@ -44,6 +44,8 @@ import { placeOf, type Place } from './poolPlace';
 import { inOrder } from '../db/pipeline';
 import { PT_REGION } from '../cpRegion';
 import { fillBudget, maxRegionShare, minFreeVcpu, regionRoom } from './poolCapacity';
+import { preferredHostIds } from './preferHosts';
+import { pgTextArray } from '../scheduler';
 
 /** The keeper's region in its log lines: each region's leader keeps its own region's pools. */
 const REGION_TAG = PT_REGION ? ` (${PT_REGION})` : '';
@@ -243,6 +245,10 @@ export async function poolAdmits(orgId: string, b: PoolBucket, region: string | 
  */
 export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string; captchaToken?: string; events: RawBrowserEvent[] } | null> {
   const caps = effectiveOrgPool(orgId, await regionSupply());
+  // The org's preferred hosts (browsers.prefer_hosts, preferHosts.ts): a pooled browser on one is handed
+  // out first, so the bucket's floor on the other hosts waits for a create that would fall back there.
+  // A read that fails orders as without them.
+  const preferred = await preferredHostIds(orgId).catch(() => [] as string[]);
   if (f.ids && !f.ids.length) return null;
   const now = new Date();
   const nowIso = now.toISOString();
@@ -272,7 +278,7 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
          WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
            AND p.ready_at IS NOT NULL AND p.chromium_answered_at IS NOT NULL
            AND s.deleted_at IS NULL AND s.state = 'running' AND s.metadata->>'pool' = 'true'${only}
-         ORDER BY p.ready_at, p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED
+         ORDER BY ${preferred.length ? sql`(s.host_id = ANY(${pgTextArray(preferred)}::text[])) DESC, ` : sql``}p.ready_at, p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED
       ), b AS (
         UPDATE ${browsers} SET pool_key = NULL, name = ${f.name}, metadata = ${f.metadata ? JSON.stringify(f.metadata) : null}::jsonb,
                idle_timeout_minutes = ${f.idleTimeoutMinutes}::int, idempotency_key = ${f.idempotencyKey}, actor_key = ${f.actorKey},
