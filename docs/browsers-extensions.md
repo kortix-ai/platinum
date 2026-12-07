@@ -103,7 +103,7 @@ A browser created with an extension keeps its copy after you delete it.
 An extension's code runs on its own, with the powers its permissions give it, and can talk to any site. Two kinds of browser promise more than that allows:
 
 - A browser with [restricted CDP](browsers.md#restricted-cdp) promises that its cookies cannot be exported through CDP.
-- A [sealed profile](browsers-profiles.md#seal-a-profile) promises that its state never leaves Platinum through an API key. A full-CDP browser started from it can still read its cookies over CDP: that is the client you chose. An extension is not that client, so a sealed profile holds it to the same rule, whatever the browser's CDP access.
+- A [sealed profile](browsers-profiles.md#seal-a-profile) promises that its state never leaves Platinum through an API key. Its browsers run with restricted CDP, so no CDP client reads its cookies, and an extension is held to the same rule.
 
 So such a browser takes an extension only if every permission it asks for, optional ones included, is on this list, and every content script it declares runs in the page's own world (`"world": "MAIN"`):
 

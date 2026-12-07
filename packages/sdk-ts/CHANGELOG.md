@@ -2,7 +2,24 @@
 
 ## Unreleased
 
+## 0.13.0
+
+Regional routing (#4266): a call about a us-east sandbox or browser goes straight to `https://us-east.api.platinum.dev`
+instead of through `https://api.platinum.dev`, which forwards it. Measured on Prod from a us-east caller, p50 with a
+client made per call (0.12.0 → 0.13.0): `sandboxes.get(id)` 356 → 20 ms, `sandboxes.delete(id)` 299 → 88 ms,
+`sandboxes.create({ region: 'us-east' })` 800 → 566 ms, `browsers.delete(id)` 230 → 18 ms. It reads each region's host
+from `GET /v1/regions` (`api_url`, served from the release that carries #4266) and starts from `KNOWN_REGIONAL_HOSTS`.
+The 0.10 line gets the same change as 0.10.2. Also in this release: CI runners, the OIDC key exchange, hard lifetimes,
+volume retention and redaction, sandboxes from snapshots, and the two fixes below.
+
 ### Added
+- Regional routing: with the default URL (`https://api.platinum.dev`), a create that names a region with its own API
+  host goes to that host (`us-east` → `https://us-east.api.platinum.dev`), and every later call about that sandbox or
+  browser, by handle or by bare id, from any client in the process, goes to the host of the region it lives in
+  instead of through the default host, which forwards it. A call that host cannot serve goes to the default host once.
+  Off for any other `apiUrl`; `regionalRouting: false` or `PLATINUM_REGIONAL_ROUTING=0` turns it off,
+  `regionalRouting: true` turns it on for another URL. `RegionInfo.api_url` (from `GET /v1/regions`) names each
+  region's host; `KNOWN_REGIONAL_HOSTS` is the map the client starts from.
 - `runners.create({ size, image?, caches?, ttl_seconds? })` creates a CI runner VM and returns its id, deadline, cache
   forks and a sandbox handle to run commands with; `{ idempotencyKey }` makes a retried create return the first runner
   (`replayed: true`). `runners.finish(id, { success })` keeps or drops its cache writes, deletes it and returns each
