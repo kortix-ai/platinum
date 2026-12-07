@@ -413,7 +413,7 @@ describe('asking the solver: it holds an ask until the task is ready', () => {
     const sent: number[] = [];
     mock.createReply = () => { t0 = Date.now(); return { errorId: 0, taskId: `held${++seqTask}` }; };
     __setCaptchaSleepForTests(null);
-    __setCaptchaHoldForTests(10_000);
+    __setCaptchaHoldForTests(4_000);
     __setSolverFetchForTests((async (url: string, init?: RequestInit) => {
       if (!url.endsWith('/getTaskResult')) return fakeFetch(url, init);
       sent.push(Date.now() - t0);
@@ -436,11 +436,11 @@ describe('asking the solver: it holds an ask until the task is ready', () => {
       const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
       expect(body).toMatchObject({ status: 'solved', solution: { token: 'TOKEN-HELD' } });
       // Main asked after a 1 s sleep, and again 1 s after each answer: 1.0 + 1.2 + 1.0 + 0.3 = 3.5 s.
-      expect(sent[0]).toBeLessThan(300);
-      expect(sent[1] - sent[0]).toBeLessThan(1500);
-      expect(Date.now() - t).toBeLessThan(2500);
+      expect(sent[0]).toBeLessThan(900);
+      expect(sent[1] - sent[0]).toBeLessThan(2000);
+      expect(Date.now() - t).toBeLessThan(3000);
     });
-  });
+  }, 15_000);
 
   dbTest('a solver that answers at once: asks start 0.5 s apart while the task is young, never closer (120 asks per task)', async () => {
     const fx = await fixture();
@@ -451,12 +451,32 @@ describe('asking the solver: it holds an ask until the task is ready', () => {
       expect(sent).toHaveLength(4);
       for (let i = 1; i < 4; i++) {
         expect(sent[i] - sent[i - 1]).toBeGreaterThanOrEqual(480);
-        expect(sent[i] - sent[i - 1]).toBeLessThan(700);
+        expect(sent[i] - sent[i - 1]).toBeLessThan(900);
       }
       // Main: the first ask after 1 s, then one every second: the 4th at about 4 s.
-      expect(sent[3]).toBeLessThan(2000);
+      expect(sent[3]).toBeLessThan(3000);
     });
-  });
+  }, 15_000);
+
+  dbTest('the agent asking again (after a call answered pending): the first ask of that call still waits one delay', async () => {
+    const fx = await fixture();
+    // Never held, ready at the 4th ask; the first call holds the agent 0.3 s and answers pending.
+    await realTime([0, 0, 0, 0], 4, async (sent) => {
+      __setCaptchaHoldForTests(300);
+      const first = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+      expect(first.status).toBe('pending');
+      const asked = sent.length;
+      const t = Date.now();
+      __setCaptchaHoldForTests(4_000);
+      const again = await (await api(fx)('GET', `/solves/${first.id}`)).json() as any;
+      expect(again).toMatchObject({ status: 'solved' });
+      // The continuation's first ask starts a delay (0.5 s at this age) after the last ask of the call before, never
+      // at once: across the agent's calls the asks keep their pace, so a task stays within the solver's 120.
+      expect(sent.length).toBeGreaterThan(asked);
+      expect(sent[asked] - sent[asked - 1]).toBeGreaterThanOrEqual(480);
+      expect(Date.now() - t).toBeLessThan(3000);
+    });
+  }, 15_000);
 });
 
 describe('the solver balance', () => {

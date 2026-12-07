@@ -407,7 +407,7 @@ export function __setCaptchaHoldForTests(ms: number | null): void { HOLD_MS = ms
 /**
  * How far apart two asks about a task start, at least, by the task's age: half a second for its first 10 s (a Turnstile
  * is ready in about 1.5 s), a second until 30 s (most solves end by then), then 3.5 s. The solver answers at most 120
- * asks per task and keeps a result 5 minutes: 20 + 20 + 77 = 117 asks at most. The solver we use holds an ask until the
+ * asks per task and keeps a result 5 minutes: 20 + 20 + 78 = 118 asks at most. The solver we use holds an ask until the
  * task is ready, up to ~5.5 s (Dev, 2026-12-07: asks answered `ready` 1.1 to 4.4 s after they were sent), so an ask it
  * held that long is followed by the next at once (follow); the cadence matters only for one that answers at once.
  */
