@@ -84,15 +84,18 @@
 .lv-btn-quiet { color: var(--lv-blue-text); }
 
 /* the page, as Chrome draws it: from the toolbar down, as large as fits at its own aspect (live-page.tsx places the
-   canvas, page-fill.ts). The area it leaves takes the page's edge colour inline; this grey, light or dark (never
-   black), is for an edge of many colours and before the first frame. The ring while the person drives is the frame's
-   blue, drawn over the page so the page cannot cover it, and takes no pointer. */
+   canvas, page-fill.ts). The area it leaves takes the page's edge colour inline; this, a blank page's colour (the
+   toolbar's, light or dark), is for an edge of many colours and before the first frame. A headful browser's display
+   stream is a picture of a whole display, so around it is the frame's grey (never black). The ring while the person
+   drives is the frame's blue, drawn over the page so the page cannot cover it, and takes no pointer. */
 .lv-screen { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden;
-  background: var(--lv-frame); transition: background-color .2s; }
+  background: var(--lv-toolbar); transition: background-color .2s; }
+.lv-screen.lv-display { background: var(--lv-frame); }
+.lv-screen.driving::after { content: ''; position: absolute; inset: 0; z-index: 2; pointer-events: none; box-shadow: inset 0 0 0 2px var(--lv-blue); }
 /* The canvas's keyboard focus is the same ring around the whole screen: an outline on the canvas itself would draw
-   the page's bottom edge as a line across the screen. */
-.lv-screen.driving::after, .lv-screen:has(> .lv-canvas:focus-visible)::after { content: ''; position: absolute; inset: 0; z-index: 2;
-  pointer-events: none; box-shadow: inset 0 0 0 2px var(--lv-blue); }
+   the page's bottom edge as a line across the screen. A rule of its own, so a browser without :has keeps the one above. */
+.lv-screen:has(> .lv-canvas:focus-visible)::after { content: ''; position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  box-shadow: inset 0 0 0 2px var(--lv-blue); }
 .lv-canvas { position: absolute; display: block; outline: none; }
 .lv-msg-over { position: absolute; display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-radius: 8px; background: var(--lv-toolbar);
   color: var(--lv-text); box-shadow: var(--lv-shadow); }

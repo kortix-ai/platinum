@@ -14,7 +14,7 @@
 //
 // The page is drawn as Chrome draws one under its toolbar (page-fill.ts): as large as the screen allows at the
 // page's own aspect, against the toolbar, never cropped, with the area it leaves painted the colour of the page's
-// edge beside it. The browser's viewport is never changed from here: the frames are asked at the screen's size.
+// edge beside it. The browser's viewport is never changed from here: the frames are asked at the picture's size.
 //
 // The parent window gets `{ type: 'platinum.live', event }` messages: connected, disconnected,
 // handoff_ended (with status). They carry no link and no page content.
@@ -28,7 +28,7 @@ import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
 import { isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
 import type { Shot } from '../dashboard/live-session';
-import { bandsOf, edgeColor, fillStyle, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
+import { bandsOf, edgeLines, fillStyle, mergeEdges, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
 
 /** Hosts a link's socket may be on: NEXT_PUBLIC_LIVE_WS_HOSTS (comma-separated suffixes), else platinum.dev. */
 const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',').map((s) => s.trim()).filter(Boolean);
@@ -42,28 +42,24 @@ type Info = {
 
 /** How often the page's edge colour is read again while the page leaves a band in its screen. */
 const EDGE_MS = 500;
-/** Points read along an edge (page-fill.ts edgeColor). */
+/** The longer side of the frame's small copy the edges are read from (page-fill.ts edgeLines). */
 const EDGE_POINTS = 128;
 
-/** The colours of the frame's edges a band touches: one row near the bottom, or a column near each side,
- *  read at EDGE_POINTS points through a small canvas of its own (the shown canvas is never read back). */
+/** The colours of the frame's edges a band touches, read from one small copy of the whole frame on a canvas of
+ *  its own, drawn without smoothing: the shown canvas is drawn out once per read and never read back itself.
+ *  The copy's outer pixels sample a few of the frame's pixels in, clear of a JPEG's ringing at its edge. */
 function readEdges(cv: HTMLCanvasElement, bands: Bands, probe: HTMLCanvasElement): Edges {
   const W = cv.width, H = cv.height;
   if (W < 4 || H < 4) return {};
-  const line = (sx: number, sy: number, sw: number, sh: number) => {
-    const across = sw >= sh, w = across ? EDGE_POINTS : 1, h = across ? 1 : EDGE_POINTS;
-    if (probe.width !== w || probe.height !== h) { probe.width = w; probe.height = h; }
-    const ctx = probe.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return null;
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(cv, sx, sy, sw, sh, 0, 0, w, h);
-    return edgeColor(ctx.getImageData(0, 0, w, h).data);
-  };
-  // Two pixels in: a JPEG's last row and column carry its edge's ringing.
-  if (bands === 'below') return { below: line(0, H - 2, W, 1) };
-  if (bands === 'beside') return { left: line(1, 0, 1, H), right: line(W - 2, 0, 1, H) };
-  return {};
+  const w = W >= H ? EDGE_POINTS : Math.max(8, Math.round((EDGE_POINTS * W) / H));
+  const h = W >= H ? Math.max(8, Math.round((EDGE_POINTS * H) / W)) : EDGE_POINTS;
+  if (probe.width !== w || probe.height !== h) { probe.width = w; probe.height = h; }
+  const ctx = probe.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return {};
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, w, h);
+  ctx.drawImage(cv, 0, 0, W, H, 0, 0, w, h);
+  return edgeLines(ctx.getImageData(0, 0, w, h).data, w, h, bands);
 }
 
 /** How long a refused navigation's message stays up. */
@@ -202,45 +198,55 @@ function Viewer({ url }: { url: string }) {
   const rect = pageRect(box.w, box.h, page.w, page.h);
   const bands = bandsOf(box.w, box.h, rect);
 
-  // Frames as big as the screen is on this display (browser-view.ts screencastSize): Chromium fits the page
-  // inside, so a frame is the picture's own size, sharp on a wide or high-DPI screen and small in a narrow panel.
+  // Frames as big as the picture is on this display (browser-view.ts screencastSize): the screen's box until a
+  // frame came (Chromium fits the page inside it), the picture's own rectangle after, so a band that grows or
+  // shrinks does not restart the screencast. Small frames in a narrow panel; on a high-DPI screen, sharp up to the
+  // page's own size (Chromium never sends a frame larger than the page, so a smaller page is scaled up to fill).
   // Not while the display stream is shown: the screencast is off then.
   const shotRef = useRef<Shot | null>(null);
+  const target = isLive && rect.width > 0 ? { width: rect.width, height: rect.height } : { width: box.w, height: box.h };
   useEffect(() => {
-    if (!box.w || !box.h || screenLive) return;
-    const next = screencastSize({ width: box.w, height: box.h }, window.devicePixelRatio || 1);
+    if (!target.width || !target.height || screenLive) return;
+    const next = screencastSize(target, window.devicePixelRatio || 1);
     if (needsRescreen(shotRef.current, next)) { shotRef.current = next; live.screencast(next); }
-  }, [box.w, box.h, screenLive]);
+  }, [target.width, target.height, screenLive]);
 
   // The band's paint: the page's edge colour, read again every EDGE_MS while one shows (the page scrolls and
-  // moves), only on a live picture of the screencast (a dimmed or absent one keeps the frame's grey).
+  // moves), only on a live picture of the screencast (a dimmed or absent one keeps the stylesheet's). Between
+  // two tabs the canvas is cleared: an edge that reads nothing keeps its last colour (mergeEdges).
+  const switchingRef = useRef(false);
+  switchingRef.current = live.switching;
   const [edges, setEdges] = useState<Edges>({});
   useEffect(() => {
     if (!isLive || screenLive || bands === 'none') { setEdges((o) => (sameEdges(o, {}) ? o : {})); return; }
     const probe = document.createElement('canvas');
     const tick = () => {
       const cv = cvRef.current;
-      if (!cv || document.hidden) return;
-      let next: Edges = {};
-      try { next = readEdges(cv, bands, probe); } catch { /* a canvas that cannot be read keeps the frame's grey */ }
-      setEdges((o) => (sameEdges(o, next) ? o : next));
+      if (!cv || document.hidden || switchingRef.current) return;
+      let read: Edges;
+      try { read = readEdges(cv, bands, probe); } catch { return; /* a canvas that cannot be read keeps what it has */ }
+      setEdges((o) => { const next = mergeEdges(o, read); return sameEdges(o, next) ? o : next; });
     };
     tick();
     const t = setInterval(tick, EDGE_MS);
     return () => clearInterval(t);
   }, [isLive, screenLive, bands]);
 
-  // Wheel must be non-passive so the embedding page does not scroll.
+  // Wheel must be non-passive so the embedding page does not scroll. It is the screen's, not only the canvas's:
+  // the band under the page is painted as the page, so a wheel there scrolls the page too (at its nearest edge,
+  // toPage) and never the embedding page. The display stream's own input layer takes it while that is shown.
+  const screenLiveRef = useRef(false);
+  screenLiveRef.current = screenLive;
   useEffect(() => {
-    const cv = cvRef.current;
-    if (!cv) return;
+    const el = screenRef.current, cv = cvRef.current;
+    if (!el || !cv) return;
     const onWheel = (e: WheelEvent) => {
-      if (!interactRef.current) return;
+      if (!interactRef.current || screenLiveRef.current) return;
       e.preventDefault();
       live.cmd('Input.dispatchMouseEvent', wheelParams(e, cv.getBoundingClientRect(), live.sess.current));
     };
-    cv.addEventListener('wheel', onWheel, { passive: false });
-    return () => cv.removeEventListener('wheel', onWheel);
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
   }, []);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const mouse = (type: 'mousePressed' | 'mouseReleased' | 'mouseMoved') => (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -324,7 +330,7 @@ function Viewer({ url }: { url: string }) {
             title="Send your mouse and keyboard to the page" onClick={() => setInteract(!interact)}>Take control</button>
         )}
       </div>
-      <div ref={screenRef} className={'lv-screen' + (interact ? ' driving' : '')} style={fillStyle(bands, edges)}>
+      <div ref={screenRef} className={'lv-screen' + (interact ? ' driving' : '') + (screenLive ? ' lv-display' : '')} style={fillStyle(bands, edges)}>
         {screenOn && screenUrl && (
           <ScreenView url={screenUrl} onState={setScreenState} boxRef={screenBox}
             style={{ position: 'absolute', inset: 0, opacity: screenLive ? 1 : 0 }} />
@@ -337,7 +343,9 @@ function Viewer({ url }: { url: string }) {
           onContextMenu={(e) => { if (interactRef.current) e.preventDefault(); }}
           onKeyDown={key('keyDown')} onKeyUp={key('keyUp')} onPaste={paste} />
         {msg && (
-          <div className="lv-msg-over">
+          <div className="lv-msg-over" style={rect.width > 0 && !screenLive
+            ? { left: rect.left + rect.width / 2, top: rect.top + rect.height / 2, transform: 'translate(-50%, -50%)', width: 'max-content', maxWidth: 'calc(100% - 24px)' }
+            : undefined}>
             <span>{msg}</span>
             {live.state === 'closed' && !ended && <button className="lv-btn" onClick={() => live.restart()}>Reconnect</button>}
           </div>

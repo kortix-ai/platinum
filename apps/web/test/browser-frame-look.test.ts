@@ -48,8 +48,8 @@ test('the dashboard view keeps every control and label of its frame (the web E2E
 
 test('/live: the same Chrome frame in both schemes; an omnibox with a lock for https around the address or URL', () => {
   const css = read('app/live/live.css');
-  // Everything but the screen (black) and its driving ring is the frame.
-  const frame = css.replace(/\.lv-screen\.driving \{[^}]*\}/, '');
+  // Everything but the screen's driving ring is the frame.
+  const frame = css.replace(/\.lv-screen\.driving::after \{[^}]*\}/, '');
   assert.doesNotMatch(frame, BRAND);
   assert.match(css, /@media \(prefers-color-scheme: dark\) \{\n  \.lv-root \{/);
   assert.match(css, /\.lv-tab\.on::after \{ right: -8px; background: radial-gradient\(circle at 100% 0, transparent 7\.5px, var\(--lv-toolbar\) 8px\); \}/);

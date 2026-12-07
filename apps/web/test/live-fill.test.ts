@@ -5,15 +5,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { bandsOf, edgeColor, fillStyle, pageRect, sameEdges } from '../app/live/page-fill';
+import { bandsOf, edgeColor, edgeLines, fillStyle, mergeEdges, pageRect, sameEdges } from '../app/live/page-fill';
 
 const read = (p: string) => readFileSync(join(import.meta.dirname, '..', p), 'utf8');
 
+type RGB = [number, number, number];
 /** An edge of RGBA pixels: `n` of each [r, g, b] in turn. */
-const edge = (...runs: Array<[number, [number, number, number]]>) => {
+const edge = (...runs: Array<[number, RGB]>) => {
   const out: number[] = [];
   for (const [n, [r, g, b]] of runs) for (let i = 0; i < n; i++) out.push(r, g, b, 255);
   return Uint8ClampedArray.from(out);
+};
+/** A w x h image whose pixel at (x, y) is `at(x, y)`. */
+const image = (w: number, h: number, at: (x: number, y: number) => RGB) => {
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const [r, g, b] = at(x, y); out.set([r, g, b, 255], (y * w + x) * 4); }
+  return out;
 };
 
 test('the page fills the screen\'s width against the toolbar, at its own aspect, and is never cropped', () => {
@@ -50,42 +57,62 @@ test('an edge\'s colour is the one most of it shares, through JPEG noise and tex
   assert.equal(edgeColor(edge([90, [255, 255, 255]], [38, [32, 33, 36]])), 'rgb(255, 255, 255)');
   // A dark page.
   assert.equal(edgeColor(edge([128, [18, 18, 18]])), 'rgb(18, 18, 18)');
-  // Four colours in equal parts (a photo, a gradient): none holds half.
+  // Four colours in equal parts (a photo, a gradient): none holds half, so null (the blank page's colour).
   assert.equal(edgeColor(edge([32, [200, 30, 30]], [32, [30, 200, 30]], [32, [30, 30, 200]], [32, [240, 240, 240]])), null);
-  // No frame drawn yet: transparent pixels are no colour.
-  assert.equal(edgeColor(new Uint8ClampedArray(128 * 4)), null);
-  assert.equal(edgeColor(new Uint8ClampedArray(0)), null);
+  // Nothing drawn (a canvas cleared between two tabs): undefined, which keeps the last colour.
+  assert.equal(edgeColor(new Uint8ClampedArray(128 * 4)), undefined);
+  assert.equal(edgeColor(new Uint8ClampedArray(0)), undefined);
 });
 
-test('the band takes the edge\'s colour, each side its own; an edge of many colours keeps the frame\'s grey', () => {
+test('the edges are read from one small copy of the frame: its last row, or its first and last columns', () => {
+  // A white page with a dark footer row at the bottom, a grey scrollbar column on the right, and red text inside.
+  const w = 16, h = 8;
+  const px = image(w, h, (x, y) => (y === h - 1 ? [20, 20, 20] : x === w - 1 ? [241, 241, 241] : x > 4 && x < 9 && y === 3 ? [200, 0, 0] : [255, 255, 255]));
+  assert.deepEqual(edgeLines(px, w, h, 'below'), { below: 'rgb(20, 20, 20)' });
+  // The columns: left is white (its last pixel is the footer: one of eight), right is the scrollbar's grey.
+  assert.deepEqual(edgeLines(px, w, h, 'beside'), { left: 'rgb(255, 255, 255)', right: 'rgb(241, 241, 241)' });
+  assert.deepEqual(edgeLines(px, w, h, 'none'), {});
+  assert.deepEqual(edgeLines(px, 0, 0, 'below'), {});
+  assert.deepEqual(edgeLines(px.subarray(0, 8), w, h, 'below'), {}, 'a short buffer reads nothing');
+  // A cleared copy reads nothing, and the last colour stays; a busy edge does replace it.
+  assert.deepEqual(edgeLines(new Uint8ClampedArray(w * h * 4), w, h, 'below'), { below: undefined });
+  assert.deepEqual(mergeEdges({ below: 'rgb(1, 2, 3)' }, { below: undefined }), { below: 'rgb(1, 2, 3)', left: undefined, right: undefined });
+  assert.deepEqual(mergeEdges({ below: 'rgb(1, 2, 3)' }, { below: null }), { below: null, left: undefined, right: undefined });
+});
+
+test('the band takes the edge\'s colour, each side its own; an edge of many colours is a blank page\'s colour', () => {
   assert.deepEqual(fillStyle('below', { below: 'rgb(238, 238, 238)' }), { backgroundColor: 'rgb(238, 238, 238)' });
   assert.deepEqual(fillStyle('below', { below: null }), {});
   assert.deepEqual(fillStyle('beside', { left: 'rgb(1, 2, 3)', right: 'rgb(1, 2, 3)' }), { backgroundColor: 'rgb(1, 2, 3)' });
   assert.deepEqual(fillStyle('beside', { left: 'rgb(1, 2, 3)', right: null }),
-    { backgroundImage: 'linear-gradient(90deg, rgb(1, 2, 3) 50%, var(--lv-frame) 50%)' });
+    { backgroundImage: 'linear-gradient(90deg, rgb(1, 2, 3) 50%, var(--lv-toolbar) 50%)' });
   assert.deepEqual(fillStyle('beside', { left: null, right: null }), {});
   assert.deepEqual(fillStyle('none', { below: 'rgb(1, 2, 3)' }), {});
   assert.ok(sameEdges({ below: 'a' }, { below: 'a' }) && !sameEdges({ below: 'a' }, { below: null }));
 });
 
-test('the live page places the canvas itself, asks frames at its screen\'s size, and never resizes the browser', () => {
+test('the live page places the canvas itself, asks frames at the picture\'s size, and never resizes the browser', () => {
   const page = read('app/live/live-page.tsx');
   const css = read('app/live/live.css');
+  const has = (s: string) => assert.ok(page.includes(s), s);
   // The canvas is where pageRect says, not shrunk by max-width/max-height to its frame's own size.
-  assert.match(page, /const rect = pageRect\(box\.w, box\.h, page\.w, page\.h\);/);
-  assert.match(page, /style=\{\{ left: rect\.left, top: rect\.top, width: rect\.width, height: rect\.height,/);
-  assert.match(css, /\.lv-canvas \{ position: absolute; display: block; outline: none; \}/);
+  has('const rect = pageRect(box.w, box.h, page.w, page.h);');
+  has('left: rect.left, top: rect.top, width: rect.width, height: rect.height');
+  assert.match(css, /\.lv-canvas \{ position: absolute;/);
   assert.doesNotMatch(css, /max-width: 100%; max-height: 100%/);
   // No outline on the canvas itself: it would draw the page's bottom edge as a line; its focus is the screen's ring.
   assert.doesNotMatch(css, /\.lv-canvas:focus-visible \{ outline/);
-  // The band's paint is the page's edge, read on a canvas of its own.
-  assert.match(page, /<div ref=\{screenRef\} className=\{'lv-screen' \+ \(interact \? ' driving' : ''\)\} style=\{fillStyle\(bands, edges\)\}>/);
-  assert.match(page, /getContext\('2d', \{ willReadFrequently: true \}\)/);
-  // Frames at the screen's size, restarted only on a real change, and not while the display stream shows.
-  assert.match(page, /const next = screencastSize\(\{ width: box\.w, height: box\.h \}, window\.devicePixelRatio \|\| 1\);\n    if \(needsRescreen\(shotRef\.current, next\)\) \{ shotRef\.current = next; live\.screencast\(next\); \}/);
-  assert.match(page, /if \(!box\.w \|\| !box\.h \|\| screenLive\) return;/);
-  // No link of any mode resizes the browser from here (liveScope.ts allows none of these anyway).
+  // The band's paint is the page's edge, read from one copy of the frame on a canvas of its own.
+  has('style={fillStyle(bands, edges)}');
+  has('edgeLines(ctx.getImageData(0, 0, w, h).data, w, h, bands)');
+  // Frames at the picture's size once live, restarted only on a real change, and not while the display stream shows.
+  has('const next = screencastSize(target, window.devicePixelRatio || 1);');
+  has('if (needsRescreen(shotRef.current, next)) { shotRef.current = next; live.screencast(next); }');
+  has('if (!target.width || !target.height || screenLive) return;');
+  // A wheel over the band scrolls the page while the person drives (it is painted as the page), never the embedder.
+  has("el.addEventListener('wheel', onWheel, { passive: false });");
+  // No link of any mode resizes the browser from here (liveScope.test.ts holds every method the viewer sends).
   for (const m of ['Emulation.', 'Browser.setWindowBounds', 'setDeviceMetricsOverride', 'setVisibleSize']) assert.ok(!page.includes(m), m);
   // No empty footer bar under the page: it shows only with something to say.
-  assert.match(page, /\{\(foot \|\| info\?\.origin_rules\?\.length\) \? \(\n\s*<footer className="lv-foot">/);
+  assert.match(page, /\{\(foot \|\| info\?\.origin_rules\?\.length\) \? \(\s*<footer className="lv-foot">/);
 });

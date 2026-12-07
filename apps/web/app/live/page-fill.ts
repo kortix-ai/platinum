@@ -8,14 +8,15 @@
 // against the toolbar, centred across, and never cropped (a view link cannot scroll, and a control link's
 // person must reach a banner at the page's bottom). Where the viewer's shape differs from the page's, the
 // area the picture leaves is painted the colour of the page's edge beside it, so the page reads as running
-// edge to edge. An edge of many colours (a photo, a gradient) leaves the frame's grey.
+// edge to edge. An edge of many colours (a photo, a gradient) leaves the colour of a blank page, the toolbar's.
 
 import { fitRect } from '../dashboard/browser-view';
 
 export type PageRect = { width: number; height: number; left: number; top: number };
 /** The area the picture leaves: under it (the page is wider than the screen's shape), beside it, or none. */
 export type Bands = 'none' | 'below' | 'beside';
-/** The colour of each page edge a band touches (null: the edge has many colours). */
+/** The colour of each page edge a band touches. null: the edge has many colours; undefined: nothing was read
+ *  (no frame on the canvas, as between two tabs), so the last colour stays. */
 export type Edges = { below?: string | null; left?: string | null; right?: string | null };
 
 /** The page's picture in a screen of `boxW` x `boxH` CSS pixels: the largest rectangle at the page's aspect, in
@@ -40,9 +41,9 @@ export const EDGE_SHARE = 0.5;
 /**
  * The colour an edge of the page is drawn in, from its pixels (RGBA, as getImageData gives them): the colour
  * most of them share, when at least `share` of the opaque ones are within NEAR of it, as `rgb(r, g, b)`. Null
- * for an edge of many colours, and for one with no opaque pixel (no frame drawn yet).
+ * for an edge of many colours; undefined for one with no opaque pixel (no frame drawn: a cleared canvas).
  */
-export function edgeColor(px: ArrayLike<number>, share = EDGE_SHARE): string | null {
+export function edgeColor(px: ArrayLike<number>, share = EDGE_SHARE): string | null | undefined {
   const n = Math.floor(px.length / 4);
   const counts = new Map<number, number>();
   let best = -1, most = 0, opaque = 0;
@@ -55,7 +56,7 @@ export function edgeColor(px: ArrayLike<number>, share = EDGE_SHARE): string | n
     counts.set(k, c);
     if (c > most) { most = c; best = k; }
   }
-  if (best < 0) return null;
+  if (best < 0) return undefined;
   // The commonest 8-level bucket's middle, then every opaque pixel near it, averaged.
   const mid = [((best >> 10) & 31) * 8 + 4, ((best >> 5) & 31) * 8 + 4, (best & 31) * 8 + 4];
   let r = 0, g = 0, b = 0, m = 0;
@@ -69,12 +70,36 @@ export function edgeColor(px: ArrayLike<number>, share = EDGE_SHARE): string | n
   return `rgb(${Math.round(r / m)}, ${Math.round(g / m)}, ${Math.round(b / m)})`;
 }
 
-/** The screen's paint for its bands: the edge's colour under the picture, each side's beside it (the frame's grey
- *  for a side of many colours), or nothing (the stylesheet's frame grey). */
+/**
+ * The edges a band touches, from a small copy of the whole frame (`w` x `h`, RGBA): its last row under the
+ * picture, its first and last columns beside it. One copy per read: the shown canvas is drawn out once.
+ */
+export function edgeLines(px: ArrayLike<number>, w: number, h: number, bands: Bands): Edges {
+  if (!(w > 0 && h > 0) || px.length < w * h * 4) return {};
+  const at = (x: number, y: number, i: number) => px[(y * w + x) * 4 + i];
+  const line = (n: number, pick: (k: number) => [number, number]) => {
+    const out = new Uint8ClampedArray(n * 4);
+    for (let k = 0; k < n; k++) { const [x, y] = pick(k); for (let i = 0; i < 4; i++) out[k * 4 + i] = at(x, y, i); }
+    return edgeColor(out);
+  };
+  if (bands === 'below') return { below: line(w, (k) => [k, h - 1]) };
+  if (bands === 'beside') return { left: line(h, (k) => [0, k]), right: line(h, (k) => [w - 1, k]) };
+  return {};
+}
+
+/** A new read of the edges over the last one: an edge that read nothing (undefined) keeps its last colour. */
+export const mergeEdges = (last: Edges, next: Edges): Edges => ({
+  below: next.below === undefined ? last.below : next.below,
+  left: next.left === undefined ? last.left : next.left,
+  right: next.right === undefined ? last.right : next.right,
+});
+
+/** The screen's paint for its bands: the edge's colour under the picture, each side's beside it (a blank page's
+ *  colour, the toolbar's, for a side of many colours), or nothing (the stylesheet's, the same blank page). */
 export function fillStyle(bands: Bands, e: Edges): { backgroundColor?: string; backgroundImage?: string } {
   if (bands === 'below' && e.below) return { backgroundColor: e.below };
   if (bands === 'beside' && (e.left || e.right)) {
-    const l = e.left || 'var(--lv-frame)', r = e.right || 'var(--lv-frame)';
+    const l = e.left || 'var(--lv-toolbar)', r = e.right || 'var(--lv-toolbar)';
     return l === r ? { backgroundColor: l } : { backgroundImage: `linear-gradient(90deg, ${l} 50%, ${r} 50%)` };
   }
   return {};
