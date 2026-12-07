@@ -39,6 +39,7 @@ from urllib.parse import quote as _url_quote
 
 import httpx
 from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
+from ._regional import KNOWN_REGIONAL_HOSTS, RegionalRoutes, create_region, regional_fallback, routes_for as _routes_for
 
 __all__ = [
     "Platinum", "Sandbox", "Template", "ExecResult",
@@ -60,6 +61,8 @@ __all__ = [
     # runners
     "Runner", "RUNNER_SIZES", "RUNNER_IMAGES", "TTL_MIN_SECONDS", "TTL_MAX_SECONDS",
     "CACHE_TAG_PATTERN", "MAX_CACHES_PER_RUNNER", "CACHE_SIZE_GB_MAX", "RUNNER_FINISH_OUTCOMES",
+    # regional routing
+    "KNOWN_REGIONAL_HOSTS",
 ]
 
 # Default per-request timeout (seconds). File bulk I/O overrides per call.
@@ -437,7 +440,8 @@ class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
                  transport: Optional[httpx.BaseTransport] = None,
-                 retries: int = 3):
+                 retries: int = 3,
+                 regional_routing: Optional[bool] = None):
         """``transport`` injects an httpx transport (e.g. ``httpx.MockTransport``
         in tests) — the counterpart of the TS SDK's ``fetch`` option.
 
@@ -446,7 +450,18 @@ class Platinum:
         signal; else a 429 or 503, a 502/504 or a dropped connection on
         GET/HEAD/OPTIONS/DELETE, or a connection that never opened), with
         exponential backoff and jitter within the request's timeout. A
-        streamed body is sent once."""
+        streamed body is sent once.
+
+        ``regional_routing`` sends each call about a sandbox or browser
+        straight to the API host of its region (e.g.
+        ``https://us-east.api.platinum.dev``), and a create that names a region
+        to that region's host, instead of through the default host, which
+        forwards them. Default: on for the hosted API
+        (``https://api.platinum.dev``), off for any other ``api_url``.
+        ``False`` (or the environment variable PLATINUM_REGIONAL_ROUTING=0)
+        keeps every call on ``api_url``, except a sandbox handle's, which pins
+        to the sandbox's ``api_url`` as before. A call the regional host cannot
+        serve goes to the default host once (see ``platinum/_regional.py``)."""
         self._retries = retries_option(retries)
         self._timeout = timeout
         self.token = token or os.environ.get("PT_TOKEN")
@@ -454,6 +469,12 @@ class Platinum:
             raise ValueError("Platinum(token=...) or PT_TOKEN env required")
         self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
                         or DEFAULT_API_URL).rstrip("/")
+        # Where calls go when regional routing is on (None: off). Shared by
+        # every client of the same default host in this process, so a client
+        # made per call still routes a resource another client created; a
+        # pinned client (_for_origin, a copy) shares it too.
+        self._routes: Optional[RegionalRoutes] = _routes_for(
+            self.api_url, DEFAULT_API_URL, regional_routing, os.environ.get("PLATINUM_REGIONAL_ROUTING"))
         # Retries live in request() (_retry.py), never in the transport.
         # follow_redirects matches fetch() in the TS SDK, so a 307/308 from the
         # API is transparent instead of surfacing as an exception.
@@ -483,12 +504,23 @@ class Platinum:
             # Shares the HTTP session (token, transport, timeouts) and the
             # per-origin cache. copy.copy alone kept every namespace bound to
             # THIS client, so refresh/wait_state/delete on a regional handle
-            # still went to the global endpoint.
+            # still went to the global endpoint. It shares the routes too: a
+            # call it cannot get served there goes to the default host once.
             pinned = copy.copy(self)
             pinned.api_url = o
             pinned._bind_namespaces()
             self._origins[o] = pinned
         return pinned
+
+    def _origin_for(self, routes: RegionalRoutes, method: str, path: str, body: Any) -> str:
+        """The origin a call starts on when regional routing is on. A pinned
+        client stays on its own origin unless that host was unreachable."""
+        if self.api_url != routes.home:
+            return routes.home if routes.is_down(self.api_url) else self.api_url
+        region = create_region(method, path, body)
+        if region is not None and routes.needs_regions(region):
+            routes.read_regions(lambda: self._call(0, "GET", "/v1/regions", timeout=5.0))
+        return routes.host_for(method, path, body)
 
     def _bind_namespaces(self) -> None:
         # The namespaces hold the client they were built with, so a client
@@ -524,16 +556,17 @@ class Platinum:
                   timeout: float = _DEFAULT_TIMEOUT,
                   transport: Optional[httpx.BaseTransport] = None,
                   retries: int = 3,
-                  org_id: Optional[str] = None) -> "Platinum":
+                  org_id: Optional[str] = None,
+                  regional_routing: Optional[bool] = None) -> "Platinum":
         """Exchange a CI job's OIDC token for a short-lived key
         (``auth.oidc_exchange``) and return a client that uses it — for CI
         jobs that hold no Platinum key at all. ``org_id`` as for
         ``oidc_exchange``."""
         with cls(token="oidc-exchange", api_url=api_url, timeout=timeout,
-                 transport=transport, retries=retries) as anon:
+                 transport=transport, retries=retries, regional_routing=regional_routing) as anon:
             minted = anon.auth.oidc_exchange(token, org_id=org_id)
         return cls(token=minted["api_key"], api_url=api_url, timeout=timeout,
-                   transport=transport, retries=retries)
+                   transport=transport, retries=retries, regional_routing=regional_routing)
 
     # ──────────── low-level request (escape hatch) ────────────
     def request(self, method: str, path: str, *,
@@ -590,9 +623,12 @@ class Platinum:
         if timeout is not None:
             kwargs["timeout"] = timeout
         # Retries (_retry.py): their waits stay inside the request's timeout.
-        if not resendable(content, files):
+        once = not resendable(content, files)
+        if once:
             tries = 0
         deadline = runtime.now() + retry_budget(timeout, self._timeout)
+        routes = self._routes
+        origin = self._origin_for(routes, method, path, json) if routes is not None else self.api_url
         attempt = 0
         while True:
             try:
@@ -600,11 +636,11 @@ class Platinum:
                     if anonymous:
                         # Routes that authenticate by their body (the OIDC
                         # exchange) get no authorization header at all.
-                        req = self._http.build_request(method, self.api_url + path, **kwargs)
+                        req = self._http.build_request(method, origin + path, **kwargs)
                         req.headers.pop("authorization", None)
                         r = self._http.send(req)
                     else:
-                        r = self._http.request(method, self.api_url + path, **kwargs)
+                        r = self._http.request(method, origin + path, **kwargs)
                 except httpx.TimeoutException as e:
                     raise PlatinumTimeoutError(
                         None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
@@ -620,6 +656,14 @@ class Platinum:
                     raise note_response(_error_from_response(method, path, r.status_code, body, retry_after), r.headers)
                 break
             except PlatinumError as e:
+                # A regional host that could not serve the call: the default
+                # host gets it once, before (and apart from) the retries below.
+                if routes is not None and origin != routes.home and not once:
+                    why = regional_fallback(e, method, create_region(method, path, json) is not None)
+                    if why:
+                        routes.failed(origin, path, why)
+                        origin = routes.home
+                        continue
                 if attempt < tries and should_retry(e, method):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
@@ -633,9 +677,12 @@ class Platinum:
         if raw:
             return r.content
         try:
-            return r.json()
+            answer = r.json()
         except Exception:
             return r.text
+        if routes is not None:
+            routes.learn(path, answer)
+        return answer
 
     # Backward-compatible internal alias.
     def _req(self, method: str, path: str, json: Optional[dict[str, Any]] = None) -> Any:
@@ -2324,7 +2371,10 @@ class _Regions:
         self._c = client
 
     def list(self) -> list[dict[str, Any]]:
-        """Regions with at least one ready host."""
+        """Regions with at least one ready host: ``{region, label, gpuAvailable,
+        api_url}``. ``api_url`` is the API host that serves the region (the
+        default host for a region without one of its own); regional routing
+        reads it. Servers that predate it leave it out."""
         return cast("list[dict[str, Any]]", self._c.request("GET", "/v1/regions"))
 
 

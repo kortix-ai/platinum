@@ -25,6 +25,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
 import httpx
 
 from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
+from ._regional import RegionalRoutes, create_region, regional_fallback, routes_for as _routes_for
 
 from . import (
     _pinnable_origin,
@@ -129,8 +130,9 @@ class AsyncPlatinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
                  transport: Optional[httpx.AsyncBaseTransport] = None,
-                 retries: int = 3):
-        """``retries``: as for :class:`Platinum`."""
+                 retries: int = 3,
+                 regional_routing: Optional[bool] = None):
+        """``retries`` and ``regional_routing``: as for :class:`Platinum`."""
         self._retries = retries_option(retries)
         self._timeout = timeout
         self.token = token or os.environ.get("PT_TOKEN")
@@ -138,6 +140,10 @@ class AsyncPlatinum:
             raise ValueError("AsyncPlatinum(token=...) or PT_TOKEN env required")
         self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
                         or DEFAULT_API_URL).rstrip("/")
+        # Regional routing: the same routes as the sync client (shared per
+        # default host in this process, and by every pinned copy).
+        self._routes: Optional[RegionalRoutes] = _routes_for(
+            self.api_url, DEFAULT_API_URL, regional_routing, os.environ.get("PLATINUM_REGIONAL_ROUTING"))
         # Same retry / follow-redirects contract as the sync client.
         self._http = httpx.AsyncClient(timeout=timeout, follow_redirects=True,
                                        headers={"authorization": f"Bearer {self.token}"},
@@ -166,6 +172,15 @@ class AsyncPlatinum:
             pinned._bind_namespaces()
             self._origins[o] = pinned
         return pinned
+
+    async def _origin_for(self, routes: RegionalRoutes, method: str, path: str, body: Any) -> str:
+        """The origin a call starts on (see ``Platinum._origin_for``)."""
+        if self.api_url != routes.home:
+            return routes.home if routes.is_down(self.api_url) else self.api_url
+        region = create_region(method, path, body)
+        if region is not None and routes.needs_regions(region):
+            await routes.aread_regions(lambda: self._call(0, "GET", "/v1/regions", timeout=5.0))
+        return routes.host_for(method, path, body)
 
     def _bind_namespaces(self) -> None:
         # The namespaces hold the client they were built with, so a client
@@ -197,13 +212,14 @@ class AsyncPlatinum:
                         timeout: float = _DEFAULT_TIMEOUT,
                         transport: Optional[httpx.AsyncBaseTransport] = None,
                         retries: int = 3,
-                        org_id: Optional[str] = None) -> "AsyncPlatinum":
+                        org_id: Optional[str] = None,
+                        regional_routing: Optional[bool] = None) -> "AsyncPlatinum":
         """Async twin of :meth:`Platinum.from_oidc`."""
         async with cls(token="oidc-exchange", api_url=api_url, timeout=timeout,
-                       transport=transport, retries=retries) as anon:
+                       transport=transport, retries=retries, regional_routing=regional_routing) as anon:
             minted = await anon.auth.oidc_exchange(token, org_id=org_id)
         return cls(token=minted["api_key"], api_url=api_url, timeout=timeout,
-                   transport=transport, retries=retries)
+                   transport=transport, retries=retries, regional_routing=regional_routing)
 
     # ──────────── low-level request (escape hatch) ────────────
     async def request(self, method: str, path: str, *,
@@ -256,19 +272,22 @@ class AsyncPlatinum:
         if timeout is not None:
             kwargs["timeout"] = timeout
         # Retries (_retry.py): their waits stay inside the request's timeout.
-        if not resendable(content, files):
+        once = not resendable(content, files)
+        if once:
             tries = 0
         deadline = runtime.now() + retry_budget(timeout, self._timeout)
+        routes = self._routes
+        origin = await self._origin_for(routes, method, path, json) if routes is not None else self.api_url
         attempt = 0
         while True:
             try:
                 try:
                     if anonymous:
-                        req = self._http.build_request(method, self.api_url + path, **kwargs)
+                        req = self._http.build_request(method, origin + path, **kwargs)
                         req.headers.pop("authorization", None)
                         r = await self._http.send(req)
                     else:
-                        r = await self._http.request(method, self.api_url + path, **kwargs)
+                        r = await self._http.request(method, origin + path, **kwargs)
                 except httpx.TimeoutException as e:
                     raise PlatinumTimeoutError(
                         None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
@@ -284,6 +303,14 @@ class AsyncPlatinum:
                     raise note_response(_error_from_response(method, path, r.status_code, body, retry_after), r.headers)
                 break
             except PlatinumError as e:
+                # A regional host that could not serve the call: the default
+                # host gets it once, before (and apart from) the retries below.
+                if routes is not None and origin != routes.home and not once:
+                    why = regional_fallback(e, method, create_region(method, path, json) is not None)
+                    if why:
+                        routes.failed(origin, path, why)
+                        origin = routes.home
+                        continue
                 if attempt < tries and should_retry(e, method):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
@@ -297,9 +324,12 @@ class AsyncPlatinum:
         if raw:
             return r.content
         try:
-            return r.json()
+            answer = r.json()
         except Exception:
             return r.text
+        if routes is not None:
+            routes.learn(path, answer)
+        return answer
 
     async def me(self) -> dict[str, Any]:
         """Identity + role of the current bearer token."""
@@ -1341,6 +1371,8 @@ class _AsyncRegions:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
     async def list(self) -> list[dict[str, Any]]:
+        """Regions with at least one ready host: ``{region, label, gpuAvailable, api_url}``
+        (see ``_Regions.list``)."""
         return cast("list[dict[str, Any]]", await self._c.request("GET", "/v1/regions"))
 
 class _AsyncHealth:

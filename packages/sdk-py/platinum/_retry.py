@@ -54,6 +54,11 @@ def _field(body: Any, key: str) -> Any:
     return body.get(key) if isinstance(body, dict) else None
 
 
+def failed_to_connect(err: BaseException) -> bool:
+    """A transport failure before the request left: nothing reached the server."""
+    return isinstance(err.__cause__, (httpx.ConnectError, httpx.ConnectTimeout))
+
+
 def should_retry(err: BaseException, method: str) -> bool:
     """Whether a request that failed with ``err`` may be sent again."""
     from . import PlatinumConnectionError, PlatinumError, PlatinumTimeoutError
@@ -62,7 +67,7 @@ def should_retry(err: BaseException, method: str) -> bool:
     idempotent = method.upper() in _IDEMPOTENT
     if isinstance(err, (PlatinumConnectionError, PlatinumTimeoutError)):
         # A connection that never opened sent nothing: safe on any method.
-        return isinstance(err.__cause__, (httpx.ConnectError, httpx.ConnectTimeout)) or idempotent
+        return failed_to_connect(err) or idempotent
     if not err.status:
         return False
     # The server says the command ran (exec_reply_cut, True) or may have run
