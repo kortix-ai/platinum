@@ -23,8 +23,42 @@ export function runInLane<T>(client: object | null, fn: () => Promise<T>): Promi
 /** Whether a lane is active here (tests). */
 export const inLane = (): boolean => lane.getStore() !== undefined;
 
+// THE DEFAULT BACKGROUND LANE.
+//
+// A lane above is opt-in: only the volume reapers run in one. Every other timer,
+// sweeper and leader loop still sends its statements on the request pool, where
+// postgres.js queues a user's statement behind a busy connection once the pool
+// is full. Prod 2026-12-07: 36-40k statements per 10 min from outside any
+// request on the request pool, 75-149 of them over 1 s, up to 30 s
+// ([db.background] summaries). At 17:48:40 five of them took ~1 s at once, and
+// a create that began then waited 5,025 ms in its reserve phase (the 5 s hedge).
+//
+// With a background lane set (db/client.ts syncBackgroundPool, behind
+// db.background_pool), a statement or transaction sent from OUTSIDE any request
+// scope, and in no explicit lane, goes to that lane's client instead. Only what
+// sends a statement is routed (a tagged query, unsafe, begin, reserve, file):
+// end, listen, notify and the helpers stay on the request pool's client, so a
+// shutdown outside a request still ends the request pool. Work a request starts
+// and does not await keeps the request's scope and stays on the request pool,
+// as backgroundStatements.ts already assumes.
+let background: object | null = null;
+let requestHere: () => boolean = () => true;
+const BACKGROUND_ROUTED = new Set<PropertyKey>(['unsafe', 'begin', 'reserve', 'file']);
+
+/** Set (or clear, with null) the default background lane: `inRequest` tells a request's code from the rest. */
+export function setBackgroundLane(client: object | null, inRequest: () => boolean): void {
+  background = client;
+  requestHere = inRequest;
+}
+
+/** Whether a default background lane is set (tests, startup log). */
+export const backgroundLaneOn = (): boolean => background !== null;
+
+const backgroundHere = (): object | null => (background && !requestHere() ? background : null);
+
 /**
  * The request pool's client, routed: the lane's client when one is active,
+ * else the default background lane's for a statement sent outside any request,
  * `base` otherwise. Wraps the outermost client, so a routed statement goes
  * through everything the lane's client is built with (retries, prepare) and
  * nothing of the request pool's.
@@ -32,12 +66,17 @@ export const inLane = (): boolean => lane.getStore() !== undefined;
 export function laneRouted<T extends object>(base: T): T {
   return new Proxy(base, {
     apply(target, thisArg, args) {
-      const to = lane.getStore() ?? target;
+      const to = lane.getStore() ?? backgroundHere() ?? target;
       return Reflect.apply(to as any, thisArg, args);
     },
     get(target, prop) {
-      const to = lane.getStore() ?? target;
-      return Reflect.get(to, prop, to);
+      const explicit = lane.getStore();
+      if (explicit) return Reflect.get(explicit, prop, explicit);
+      if (BACKGROUND_ROUTED.has(prop)) {
+        const b = backgroundHere();
+        if (b) return Reflect.get(b, prop, b);
+      }
+      return Reflect.get(target, prop, target);
     },
   }) as T;
 }

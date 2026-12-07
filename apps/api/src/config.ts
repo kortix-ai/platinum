@@ -15,6 +15,7 @@
 // change propagates fleet-wide within REFRESH_MS.
 
 import { db } from './db/client';
+import * as dbClientModule from './db/client';
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
 import { isHomeRegion, PT_HOME_REGION } from './cpRegion';
 import { appConfig, orgAutoTier } from './db/schema';
@@ -1300,6 +1301,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
   'flags.exec_route_prime': { type: 'boolean', default: false, category: 'flags', description: 'PERF: when a host reports a sandbox running, the state UPDATE that records it also returns the row (without env_vars) and its host\'s address, in the same statement, and this control plane stores them in the three per-sandbox caches POST /:id/exec reads before it dials the host: the row (1 s), the host address (5 s) and the host region (30 s). Each holds exactly what its own read would have returned at that commit, for the same TTL as that read, and a lifecycle write in between wins (invalidateSbx). A host report that moves the sandbox to any other state drops the row and the address. The first exec after a create, start or resume then waits for no database round trip before its RPC instead of three (region, row, address; 14 ms each on prod, longer when the pool is busy). Per org: limits.org_overrides[org].execRoutePrime (true/false) wins over this. OFF (default) = every one of these reads as before.' },
   'flags.exec_wait_coming_up': { type: 'boolean', default: false, category: 'flags', description: 'POST /:id/exec on a sandbox in provisioning, starting, resuming or restoring waits for it (up to 30 s, inside the request budget) instead of answering 409 sandbox_not_running. Per org: limits.org_overrides[org].execWaitComingUp (true/false) wins over this. OFF = 409 at once, as before.' },
+  'db.background_pool': { type: 'boolean', default: false, category: 'flags', description: 'PERF: statements a timer, sweeper or leader loop sends from outside any request go to a small background pool (db/lane.ts, db/client.ts syncBackgroundPool) instead of the request pool, where they queued users behind them. Off: everything as before. Takes effect within one config refresh.' },
   'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
   'flags.spawn_fewer_round_trips': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create, clone or fork takes fewer sequential database round trips (prod: ~20 ms each). (1) The credit gate\'s ADMIT answer is reused per org (creditGateCache.ts), aged from when its query was SENT and never past 2 s of that, end to end (the create\'s p_credit re-check included; the same 2 s a create already reused its own answer for), refreshed in the background once it is 1 s old; a refusal or a failed lookup is never kept. An org that runs out, is suspended (postpaid orgs too) or is deleted is refused within 2 s on every control plane, and at once on the one that wrote the suspension, tombstone or postpaid change. (2) A create\'s template lookup is refreshed in the background once its 5 s cache entry is half way, so steady traffic stops paying the miss; no entry is ever served past 5 s, as before. (3) A create placed by an early reservation takes the host facts (region, snapshot presence, policy versions, pool) from the reservation statement\'s RETURNING instead of re-reading the host in its transaction, draws its vsock cid without a probe (the unique index and the retry arbitrate, as on the plain path) and leaves a name collision to the unique index (409 name_taken, as on the plain path). (4) The create response\'s region comes from the facts the create already holds instead of a read after COMMIT. (5) Clone and fork, once the source is loaded and authorised, send their pre-transaction reads together (each still judged at its place, in the same order; none for a memory fork), and their insert transaction in two flights: the spawn lock with the locked pool count, then the child row, its host command (built without re-reading the row it inserts) and its billing anchor with COMMIT; the first vsock cid without a probe, as in (3). OFF (default) = every one of these exactly as before. Per org: limits.org_overrides[org].spawnFewerRoundTrips (true/false) wins over this for that org.' },
@@ -1974,6 +1976,7 @@ export const K = {
   TEMPLATE_DENSIFY: 'flags.template_densify',
   TEMPLATE_EVICTION_SERIALIZED: 'flags.template_eviction_serialized',
   RESTORE_FAST_NET: 'flags.restore_fast_net',
+  DB_BACKGROUND_POOL: 'db.background_pool',
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
   ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
   SPAWN_FEWER_ROUND_TRIPS: 'flags.spawn_fewer_round_trips',
@@ -2367,6 +2370,13 @@ async function loadConfigOnce(): Promise<void> {
   }
   // Auto-tier assignments live in their own table; refresh them on the same beat.
   await loadAutoTiers();
+  // The default background lane follows db.background_pool on every refresh (db/client.ts). A test's partial stub
+  // of db/client has no syncBackgroundPool: nothing to switch.
+  try {
+    (dbClientModule as { syncBackgroundPool?: (on: boolean) => void }).syncBackgroundPool?.(cfgBool(K.DB_BACKGROUND_POOL));
+  } catch (e: any) {
+    console.warn(`[config] background lane switch failed (${e?.message ?? e}); statements stay where they were`);
+  }
 }
 
 export function startConfigRefresh(): void {
