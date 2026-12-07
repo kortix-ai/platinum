@@ -1,3 +1,5 @@
+//go:build linux
+
 package metad
 
 import (
@@ -91,6 +93,8 @@ func (n *procNode) start() {
 	n.cmd = exec.Command(n.bin, args...)
 	n.cmd.Env = append(os.Environ(), "S3_ACCESS_KEY="+n.s3.access, "S3_SECRET_KEY="+n.s3.secret)
 	n.cmd.Stdout, n.cmd.Stderr = n.log, n.log
+	// a test killed before its cleanup takes its metads with it
+	n.cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := n.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
