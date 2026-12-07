@@ -328,40 +328,42 @@ def serial_pool(checks, target, run_id, width, walls_path=None):
 # no chain runs alone after them, as before. A check is listed only when, read line by line, nothing it switches,
 # counts or loads is touched by a check of another chain, and it asserts no time a neighbour skews (its bounds are
 # liveness, many times what it measures):
-# - browsers: serial only among browsers. Each turns flags.browsers_enabled on and off around itself (read only by the
-#   /v1/browsers namespace and the hosts' browser warm image) and may set a browser-only switch: org overrides
-#   captchaSolving/captchaClick, browserActionSpeed, proxySaver*, browserDisplayStream, browserExitRace,
-#   browserWarmPool, residentialTargeting/Provider (read only by a create that asks for a residential exit: no storage
-#   check does); config browsers.warm_pool_*, residential.targeting_enabled, flags.browser_display_stream, and
+# - browsers: serial only among browsers. Each turns flags.browsers_enabled on and off around itself (it gates the
+#   /v1/browsers namespace, browser template builds, the hosts' browser warm image and browser warm pools: browsers
+#   only) and may set a browser-only switch: org overrides captchaSolving/captchaClick, browserActionSpeed,
+#   proxySaver*, browserExitRace, browserWarmPool, residentialTargeting/Provider (read only by a create that asks for
+#   a residential exit: no storage check does); config browsers.warm_pool_*, residential.targeting_enabled, and
 #   flags.fork_stop_keeps_memory (sent as keepForkMemory only WHEN the stopped sandbox is a browser:
 #   sandboxStopAdmission.ts). cost_guardrails counts browsers only. Bounds: a click within 40-60 s, a pool claim within
-#   240 s, an expiry pause within 240 s.
+#   240 s, an expiry pause within 240 s. Room: the lane org's pool fits 132 browsers (browsers_max_running) and a
+#   lane host sells ~213 GB (max_one_host_mb), so warm_pool's ~10 browsers leave the storage chain its room.
 # - storage: no browser. The snapshot.memory_* pair switches flags.memory_clone, read only by POST
 #   /v1/sandboxes/:id/fork {"memory": true}, which no browser check calls; the volume checks hold gutil.VOLUME_LOCK
 #   for the org's volume count (browsers make no volume rows) and move a sandbox that lands on the wrong host
 #   (checks_sharedfs _place: 6 moves of ~10 s with the tail alone, gate b0f9aff20). Bounds: a write visible in 10 s
-#   (5 ms measured), 200 fsyncs in 80 s (43 ms p50), trees agree in 30 s (first read).
+#   (5 ms measured), trees agree in 30 s (first read), a run's exec far inside the API's ~85 s cut.
 # Alone, by what each holds: deliberate host load or a time a neighbour skews (browsers.memory_pressure,
-# instant_release, restart_on_request, captcha_wait_ends_on_checkbox's 4.5 s, capacity.org_ram_overcommit,
-# startkind.*under_host_load, template.stateful_burst_restore); two warm creates restored from one host's image
-# (browsers.humanoid_day); the org's per-sandbox caps every create reads (browsers.vcpu4 sets maxCpu/maxRamMb); the
-# org write limiter (sandbox.delete_*_tail_burst, compat.own_clients_core_flow, workers.*); compat's global browser
-# flags (compat.agent_browser, compat.browserbase_*, compat.kernel_*). test_serial_pool guards the lists.
-# Gate b0f9aff20 (2026-12-07): the serial tail was 1123 s one at a time; browsers 356 s beside storage 250 s, then
-# 517 s alone, is ~873 s.
+# instant_release, restart_on_request, captcha_wait_ends_on_checkbox's 4.5 s, live_display's 1.5 s "no key reached
+# the page" window, volume.shared.small_fsyncs_read_back's 80 s writer, which ran past the cut under gate load once,
+# capacity.org_ram_overcommit, startkind.*under_host_load, template.stateful_burst_restore); two warm creates restored
+# from one host's image (browsers.humanoid_day); the org's per-sandbox caps every create reads (browsers.vcpu4 sets
+# maxCpu/maxRamMb); the org write limiter (sandbox.delete_*_tail_burst, compat.own_clients_core_flow, workers.*);
+# compat's global browser flags (compat.agent_browser, compat.browserbase_*, compat.kernel_*). test_serial_pool
+# guards the lists against config.ts's keys and org override fields, through the helpers each check calls.
+# Gate b0f9aff20 (2026-12-07): the serial tail was 1123 s one at a time; browsers 347 s beside storage 220 s, then
+# 555 s alone, is ~902 s.
 SERIAL_CHAINS = {
     "browsers": frozenset({
         "browsers.resume_twice", "browsers.pause_keeps_tabs", "browsers.proxy_targeting", "browsers.action_speed",
         "browsers.proxy_saver", "browsers.block_ads", "browsers.captcha_challenge_click", "browsers.captcha_widget_click",
-        "browsers.captcha_turnstile_render", "browsers.cost_guardrails", "browsers.live_display", "browsers.exit_race",
-        "mcp.browser_tools", "mcp.browser_captcha", "browsers.warm_pool",
+        "browsers.captcha_turnstile_render", "browsers.cost_guardrails", "browsers.exit_race", "mcp.browser_tools",
+        "mcp.browser_captcha", "browsers.warm_pool",
     }),
     "storage": frozenset({
         "volume.drive_to_shared.live", "snapshot.memory_clone_processes_survive", "snapshot.memory_fork_running_source",
         "volume.shared.cross_host_visibility", "volume.shared.concurrent_files_tree_hash", "volume.shared.same_file_race",
         "volume.shared.persists_stop_start", "volume.shared.private_cap_ignores_shared",
-        "volume.shared.xattrs_listing_and_cross_host_rm", "volume.shared.small_fsyncs_read_back",
-        "volume.shared.sqlite_two_hosts",
+        "volume.shared.xattrs_listing_and_cross_host_rm", "volume.shared.sqlite_two_hosts",
     }),
 }
 SERIAL_CHAIN_OF = {cid: name for name, ids in SERIAL_CHAINS.items() for cid in ids}

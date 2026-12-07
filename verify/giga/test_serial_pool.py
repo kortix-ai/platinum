@@ -2,10 +2,12 @@
 the chains run them (local, no target)."""
 import inspect
 import io
+import os
 import re
 import sys
 import threading
 import time
+import types
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from types import SimpleNamespace
@@ -18,16 +20,28 @@ giga.load_checks()
 
 # Global switches other than flags.browsers_enabled: a check that turns one changes every browser on the target.
 OTHER_FLAGS = re.compile(r"DISPLAY_FLAG|TARGETING_FLAG|FORK_FLAG|flags\.(?!browsers_enabled)[a-z_]+|residential\.[a-z_]+")
-# A config key named in a check module ("flags.x", "browsers.warm_pool_size"): a check id is not one.
-CONFIG_KEY = re.compile(r"""["']((?:flags|limits|browsers|residential|captcha|billing|scheduler|exec|vol|volumes)\.[a-z_.]+)["']""")
-# Config keys a browsers-chain module may name, each read and found to change browsers only (giga.py SERIAL_CHAINS).
+HERE = os.path.dirname(os.path.abspath(__file__))
+_CONFIG_TS = open(os.path.join(HERE, "..", "..", "apps", "api", "src", "config.ts")).read()
+# Every config key the control plane registers ('flags.x': { type: ... } in apps/api/src/config.ts).
+CONFIG_KEYS = frozenset(re.findall(r"^\s*'([a-z]\w*\.[\w.]+)':\s*\{", _CONFIG_TS, re.M))
+_PATCH = _CONFIG_TS[_CONFIG_TS.index("export const ORG_OVERRIDE_PATCH_FIELDS"):]
+# Every field of limits.org_overrides[org] the admin PATCH takes.
+OVERRIDE_FIELDS = frozenset(re.findall(r"'(\w+)'", _PATCH[:_PATCH.index("]);")]))
+# Override fields that are also everyday JSON keys ("sandboxes", "volumes"): a literal of one proves nothing.
+COMMON_WORDS = frozenset({"browsers", "sandboxes", "volumes", "templates", "apps", "tier", "regions", "pools", "inference",
+                          "credentials", "cell", "inflight"})
+# Config keys a browsers-chain check may name, each read and found to change browsers only (giga.py SERIAL_CHAINS).
 # A key not here keeps its check out of the chain until someone reads what it changes.
 BROWSER_ONLY_KEYS = frozenset({
-    "flags.browsers_enabled",          # the /v1/browsers namespace and the hosts' browser warm image
+    "flags.browsers_enabled",          # the /v1/browsers namespace, browser templates, warm images and warm pools
     "flags.fork_stop_keeps_memory",    # keepForkMemory, sent only WHEN the stopped sandbox is a browser
-    "flags.browser_display_stream",    # a headful browser's display stream
     "residential.targeting_enabled",   # a managed proxy's targeting
     "browsers.warm_pool_size", "browsers.warm_pool_buckets", "browsers.default_platform",
+})
+# Org override fields a browsers-chain check may set: each is read only for a browser's create or its residential exit.
+BROWSER_ONLY_OVERRIDES = frozenset({
+    "captchaSolving", "captchaClick", "browserActionSpeed", "proxySaver", "proxySaverAds", "browserExitRace",
+    "browserWarmPool", "browserWarmPoolSize", "residentialTargeting", "residentialProvider",
 })
 # The storage chain's only switch, read only by POST /v1/sandboxes/:id/fork {"memory": true}.
 STORAGE_KEYS = frozenset({"flags.memory_clone"})
@@ -40,7 +54,7 @@ GATE_TAIL = [
     ("browsers.block_ads", "browsers"), ("browsers.captcha_challenge_click", "browsers"),
     ("browsers.captcha_wait_ends_on_checkbox", None), ("browsers.captcha_widget_click", "browsers"),
     ("browsers.captcha_turnstile_render", "browsers"), ("browsers.cost_guardrails", "browsers"),
-    ("browsers.humanoid_day", None), ("browsers.live_display", "browsers"), ("browsers.exit_race", "browsers"),
+    ("browsers.humanoid_day", None), ("browsers.live_display", None), ("browsers.exit_race", "browsers"),
     ("browsers.instant_release", None), ("browsers.restart_on_request", None), ("mcp.browser_tools", "browsers"),
     ("mcp.browser_captcha", "browsers"), ("browsers.vcpu4", None), ("browsers.warm_pool", "browsers"),
     ("capacity.org_ram_overcommit", None), ("compat.agent_browser", None), ("compat.browserbase_steel_sdk", None),
@@ -51,30 +65,61 @@ GATE_TAIL = [
     ("snapshot.memory_fork_running_source", "storage"), ("volume.shared.cross_host_visibility", "storage"),
     ("volume.shared.concurrent_files_tree_hash", "storage"), ("volume.shared.same_file_race", "storage"),
     ("volume.shared.persists_stop_start", "storage"), ("volume.shared.private_cap_ignores_shared", "storage"),
-    ("volume.shared.xattrs_listing_and_cross_host_rm", "storage"), ("volume.shared.small_fsyncs_read_back", "storage"),
+    ("volume.shared.xattrs_listing_and_cross_host_rm", "storage"), ("volume.shared.small_fsyncs_read_back", None),
     ("volume.shared.sqlite_two_hosts", "storage"), ("template.stateful_burst_restore", None),
     ("workers.lifecycle_under_load", None), ("workers.cell_serves_activated_version", None),
 ]
 
 
-def module_src(cid):
-    return inspect.getsource(sys.modules[REGISTRY[cid].fn.__module__])
+def _ours(obj):
+    try:
+        return os.path.abspath(inspect.getsourcefile(inspect.unwrap(obj))).startswith(HERE)
+    except (TypeError, OSError):
+        return False
 
 
-def reach_src(fn):
-    """A check's source and that of every function of its module it calls: a switch behind a helper
-    (memory_clone_on: flags.memory_clone) is in the helper, not in the check."""
-    mod, src = sys.modules[fn.__module__], inspect.getsource(fn)
-    out = [src]
-    for name in sorted(set(re.findall(r"\b([A-Za-z_]\w*)\(", src))):
-        f = getattr(mod, name, None)
-        if inspect.isfunction(f) and f is not fn:
-            out.append(inspect.getsource(f))
-    return "\n".join(out)
+def reach(fn, depth=3):
+    """A check's source, the sources of the giga functions and classes it calls (in any checks module, through
+    @contextmanager, `mod.helper` too), `depth` calls deep, and the values of the string constants they name: a
+    switch behind a helper (memory_clone_on -> FLAG = "flags.memory_clone") is in the helper, not in the check."""
+    seen, texts, frontier = set(), [], [fn]
+    for _ in range(depth + 1):
+        nxt = []
+        for f in frontier:
+            f = inspect.unwrap(f)
+            if id(f) in seen:
+                continue
+            seen.add(id(f))
+            try:
+                src = inspect.getsource(f)
+            except (TypeError, OSError):
+                continue
+            texts.append(src)
+            mod = sys.modules.get(getattr(f, "__module__", None))
+            if mod is None:
+                continue
+            for a, b in re.findall(r"\b([A-Za-z_]\w*)(?:\.([A-Za-z_]\w*))?", src):
+                obj = getattr(mod, a, None)
+                if b and isinstance(obj, types.ModuleType):
+                    obj = getattr(obj, b, None)
+                if isinstance(obj, str):
+                    texts.append(repr(obj))
+                elif (inspect.isfunction(obj) or inspect.isclass(obj)) and _ours(obj):
+                    nxt.append(obj)
+        frontier = nxt
+    return "\n".join(texts)
+
+
+def literals(src):
+    return set(re.findall(r"""["']([\w.]+)["']""", src))
 
 
 def config_keys(src):
-    return {k for k in CONFIG_KEY.findall(src) if k not in REGISTRY}
+    return literals(src) & CONFIG_KEYS
+
+
+def override_fields(src):
+    return (literals(src) & OVERRIDE_FIELDS) - COMMON_WORDS
 
 
 class Allowlist(unittest.TestCase):
@@ -85,9 +130,9 @@ class Allowlist(unittest.TestCase):
             self.assertTrue(c.serial and c.cost != "destructive" and c.category == "browsers", cid)
 
     def test_no_listed_check_turns_another_global_flag_or_counts_the_org(self):
-        import inspect
+        # Through the helpers each check calls (reach): a flag switched in a helper is the check's switch too.
         for cid in sorted(giga.SERIAL_POOL_SAFE):
-            src = reach_src(REGISTRY[cid].fn)
+            src = reach(REGISTRY[cid].fn)
             self.assertIsNone(OTHER_FLAGS.search(src), f"{cid} turns another global flag: it must stay serial")
             self.assertNotIn("X-Total-Running", src, cid)
         for cid in ("browsers.cost_contract", "browsers.cost_guardrails", "browsers.memory_pressure",
@@ -103,13 +148,27 @@ class Allowlist(unittest.TestCase):
         # The check's own source names no flag (`with memory_clone_on(ctx):`); its helper does, and the guard reads it.
         fn = REGISTRY["snapshot.memory_clone_processes_survive"].fn
         self.assertIsNone(OTHER_FLAGS.search(inspect.getsource(fn)))
-        self.assertIsNotNone(OTHER_FLAGS.search(reach_src(fn)))
+        self.assertIsNotNone(OTHER_FLAGS.search(reach(fn)))
+        self.assertIn("flags.memory_clone", config_keys(reach(fn)))
         for cid in ("browsers.pause_keeps_tabs", "browsers.live_display", "browsers.resume_twice"):
-            self.assertIsNotNone(OTHER_FLAGS.search(reach_src(REGISTRY[cid].fn)), cid)
+            self.assertIsNotNone(OTHER_FLAGS.search(reach(REGISTRY[cid].fn)), cid)
+        # A helper in another module and a field behind a constant (GRANT = "browserDisplayStream") are read too.
+        self.assertIn("browserDisplayStream", override_fields(reach(REGISTRY["browsers.live_display"].fn)))
+        self.assertIn("residentialTargeting", override_fields(reach(REGISTRY["browsers.proxy_targeting"].fn)))
+        self.assertTrue({"maxCpu", "maxRamMb"} <= literals(reach(REGISTRY["browsers.vcpu4"].fn)))
 
 
 class ChainLists(unittest.TestCase):
-    """SERIAL_CHAINS: what may run beside what. The guard reads the check modules, as a reviewer would."""
+    """SERIAL_CHAINS: what may run beside what. The guard reads every check through the helpers it calls, against
+    the config keys and org override fields apps/api/src/config.ts registers, as a reviewer would."""
+
+    def test_the_registries_were_read(self):
+        self.assertIn("flags.memory_clone", CONFIG_KEYS)
+        self.assertIn("flags.browsers_enabled", CONFIG_KEYS)
+        self.assertGreater(len(CONFIG_KEYS), 100)
+        self.assertTrue({"maxCpu", "browserWarmPool", "execLongStream", "schedBurstSpread"} <= OVERRIDE_FIELDS)
+        self.assertLessEqual(BROWSER_ONLY_KEYS | STORAGE_KEYS, CONFIG_KEYS)
+        self.assertLessEqual(BROWSER_ONLY_OVERRIDES, OVERRIDE_FIELDS)
 
     def test_every_chained_check_is_a_registered_serial_check_in_one_chain_and_no_pool(self):
         self.assertEqual(sum(len(ids) for ids in giga.SERIAL_CHAINS.values()), len(giga.SERIAL_CHAIN_OF),
@@ -120,26 +179,32 @@ class ChainLists(unittest.TestCase):
             self.assertTrue(c.serial and c.cost != "destructive" and c.kind == "correctness", cid)
             self.assertNotIn(cid, giga.SERIAL_POOL_SAFE, f"{cid}: a pooled check runs in the pool, not a chain")
 
-    def test_the_browsers_chain_is_browser_checks_and_the_storage_chain_touches_no_browser(self):
+    def test_the_browsers_chain_is_browser_checks_and_the_storage_chain_touches_no_browser_or_override(self):
         for cid in giga.SERIAL_CHAINS["browsers"]:
             self.assertEqual(REGISTRY[cid].category, "browsers", cid)
         for cid in giga.SERIAL_CHAINS["storage"]:
-            src = module_src(cid)
+            src = reach(REGISTRY[cid].fn)
             self.assertNotEqual(REGISTRY[cid].category, "browsers", cid)
-            for mark in ("/v1/browsers", "browsers_on", "checks_browsers", "org-overrides", "org_overrides"):
-                self.assertNotIn(mark, src, f"{cid}'s module names {mark}: it would touch a browser or the org's switches")
+            for mark in ("/v1/browsers", "browsers_on", "org-overrides", "org_overrides"):
+                self.assertNotIn(mark, src, f"{cid} reaches {mark}: it would touch a browser or the org's switches")
+            self.assertEqual(override_fields(src), set(), cid)
 
     def test_no_global_switch_is_shared_between_chains_or_with_the_org(self):
-        # The extended global-flag guard: what a chain's modules switch is browser-only (browsers) or the memory-fork
+        # The extended global-flag guard: what a chain's checks switch is browser-only (browsers) or the memory-fork
         # flag (storage), never the same key in two chains, and never the org's per-sandbox caps every create reads.
         keys = {name: set() for name in giga.SERIAL_CHAINS}
+        fields = {name: set() for name in giga.SERIAL_CHAINS}
         for cid, chain in giga.SERIAL_CHAIN_OF.items():
-            src = module_src(cid)
+            src = reach(REGISTRY[cid].fn)
             keys[chain] |= config_keys(src)
-            self.assertIsNone(ORG_CAPS.search(src), f"{cid}'s module sets the org's per-sandbox caps: it must run alone")
+            fields[chain] |= override_fields(src)
+            self.assertIsNone(ORG_CAPS.search(src), f"{cid} sets the org's per-sandbox caps: it must run alone")
         self.assertLessEqual(keys["browsers"], BROWSER_ONLY_KEYS,
-                             f"a browsers-chain module names {sorted(keys['browsers'] - BROWSER_ONLY_KEYS)}: read what it "
+                             f"the browsers chain names {sorted(keys['browsers'] - BROWSER_ONLY_KEYS)}: read what it "
                              "changes; only a browser-only key may sit beside the storage chain")
+        self.assertLessEqual(fields["browsers"], BROWSER_ONLY_OVERRIDES,
+                             f"the browsers chain sets {sorted(fields['browsers'] - BROWSER_ONLY_OVERRIDES)}: an org "
+                             "override every create of the org may read")
         self.assertLessEqual(keys["storage"], STORAGE_KEYS, f"the storage chain names {sorted(keys['storage'] - STORAGE_KEYS)}")
         names = sorted(keys)
         for i, a in enumerate(names):
@@ -147,9 +212,9 @@ class ChainLists(unittest.TestCase):
                 self.assertEqual(keys[a] & keys[b], set(), f"chains {a} and {b} both name {sorted(keys[a] & keys[b])}")
         # The global-flag guard of the pool covers the chains' flags too: no pooled check switches one.
         for cid in giga.SERIAL_POOL_SAFE:
-            fn_src = inspect.getsource(REGISTRY[cid].fn)
+            src = reach(REGISTRY[cid].fn)
             for k in keys["storage"] | (keys["browsers"] - {"flags.browsers_enabled"}):
-                self.assertNotIn(k, fn_src, f"pooled {cid} names {k}, a chain's switch")
+                self.assertNotIn(k, src, f"pooled {cid} names {k}, a chain's switch")
 
     def test_what_loads_hosts_times_itself_or_spends_org_limits_is_in_no_chain(self):
         # The rule (2026-12-07): deliberate host load or a time a neighbour skews keeps a check alone, and so does the
@@ -158,7 +223,8 @@ class ChainLists(unittest.TestCase):
                  "browsers.captcha_wait_ends_on_checkbox", "browsers.humanoid_day", "browsers.vcpu4",
                  "capacity.org_ram_overcommit", "startkind.resume.local_under_host_load", "template.stateful_burst_restore",
                  "sandbox.delete_claim_tail_burst", "sandbox.delete_plan_tail_burst", "sandbox.delete_terminal_tail_burst",
-                 "compat.own_clients_core_flow", "workers.lifecycle_under_load", "workers.cell_serves_activated_version"}
+                 "compat.own_clients_core_flow", "workers.lifecycle_under_load", "workers.cell_serves_activated_version",
+                 "browsers.live_display", "volume.shared.small_fsyncs_read_back"}
         for cid in alone:
             self.assertIn(cid, REGISTRY, cid)
         self.assertEqual(sorted(alone & set(giga.SERIAL_CHAIN_OF)), [])
@@ -199,16 +265,21 @@ class Plan(unittest.TestCase):
 
 
 class Recorder:
-    """core.run_check stand-in: records starts and ends, how many ran at once, and sleeps each check's ms."""
+    """core.run_check stand-in: records starts and ends, how many ran at once, and sleeps each check's ms. The checks in
+    `meet` wait for each other once started (a barrier): they must all be running at once, or the barrier breaks and
+    the run fails, so "side by side" never rests on two sleeps happening to overlap on a loaded runner."""
 
-    def __init__(self, ms):
+    def __init__(self, ms, meet=()):
         self.ms, self.lock, self.live, self.peak, self.log = ms, threading.Lock(), 0, 0, []
+        self.meet, self.barrier = set(meet), threading.Barrier(max(1, len(meet)), timeout=10)
 
     def __call__(self, c, target, run_id, **_):
         with self.lock:
             self.live += 1
             self.peak = max(self.peak, self.live)
             self.log.append(("start", c.id, self.live))
+        if c.id in self.meet:
+            self.barrier.wait()
         time.sleep(self.ms.get(c.id, 0.02))
         with self.lock:
             self.live -= 1
@@ -225,8 +296,8 @@ CHAINS = {"one": frozenset({"a.1", "a.2", "a.3"}), "two": frozenset({"b.1", "b.2
 
 
 class ChainRun(unittest.TestCase):
-    def run_chains(self, checks, ms):
-        rec = Recorder(ms)
+    def run_chains(self, checks, ms, meet=()):
+        rec = Recorder(ms, meet)
         with patch.object(giga, "SERIAL_CHAINS", CHAINS), \
                 patch.object(giga, "SERIAL_CHAIN_OF", {c: k for k, ids in CHAINS.items() for c in ids}), \
                 patch.object(giga.core, "run_check", rec):
@@ -235,7 +306,7 @@ class ChainRun(unittest.TestCase):
 
     def test_chains_run_side_by_side_and_each_one_check_at_a_time_in_order(self):
         checks = [fake(c, "m") for c in ("a.1", "b.1", "a.2", "b.2", "a.3")]
-        out, rec = self.run_chains(checks, {})
+        out, rec = self.run_chains(checks, {}, meet=("a.1", "b.1"))
         self.assertEqual(sorted(out), ["a.1", "a.2", "a.3", "b.1", "b.2"])
         self.assertEqual(rec.peak, 2)                                  # two chains, never more
         for x, y in (("a.1", "a.2"), ("a.2", "a.3"), ("b.1", "b.2")):  # a chain's next check waits for the one before
@@ -266,7 +337,7 @@ class RunOrder(unittest.TestCase):
                   fake("a.1", "checks_a"), fake("a.2", "checks_a"), fake("b.1", "checks_b"), fake("b.2", "checks_b"),
                   fake("solo.1", "checks_solo"), fake("solo.2", "checks_solo2", cost="destructive")):
             reg[c.id] = c
-        rec = Recorder({"a.1": 0.05, "b.1": 0.08})
+        rec = Recorder({"a.1": 0.05, "b.1": 0.08}, meet=("a.1", "b.1") if serial_pool > 1 else ())
         target = SimpleNamespace(name="local", allow=("heavy", "destructive"), run_budget=None, run_created=0, version="")
         cb = SimpleNamespace(browsers_on=lambda ctx, template=True: contextmanager(lambda: (yield))())
         a = SimpleNamespace(feature=None, check=None, target="local", max_sandboxes=None, only=None, category=None,
