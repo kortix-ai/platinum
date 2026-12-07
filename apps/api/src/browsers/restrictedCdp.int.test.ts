@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, browserSpec, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -617,5 +617,41 @@ dbTest('a plain create claims the browser a real fill pooled', async () => {
     expect(cold.body.id).not.toBe(id);
   } finally {
     for (const k of [K.BROWSERS_WARM_POOL_SIZE, K.BROWSERS_WARM_POOL_BUCKETS, K.ORG_OVERRIDES, K.BILLING_ENFORCED]) __setConfigValueForTest(k, undefined);
+  }
+});
+
+// A per-org browser size (config.ts browserVcpuFor, image.ts browserSpec): an org granted browserVcpu 4
+// gets 4 vCPU, 4 GiB browsers, on their own template once it is built (its capture is taken at that size,
+// so a create restores it), and on the kind's template at that size until then (a cold boot).
+dbTest('an org with 4 vCPU browsers: its own template at 4 vCPU and 4 GiB once built, the kind\'s at that size while it builds', async () => {
+  const { __setConfigValueForTest } = await import('../config');
+  const sized = browserSpec('headless', 4).template;
+  const sizedId = await makeTemplate(pg);
+  try {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserVcpu: 4, maxCpu: 4, maxRamMb: 4096 } });
+    // Building: the kind's own template serves it, at 4 vCPU and 4 GiB.
+    await pg`UPDATE templates SET name = ${sized}, org_id = NULL, state = 'building' WHERE id = ${sizedId}`;
+    reset();
+    const a = await call('POST', '/v1/browsers', {});
+    expect(a.status).toBe(201);
+    expect([creates.at(-1).template, creates.at(-1).cpu, creates.at(-1).ram_mb]).toEqual([templateId, 4, 4096]);
+    // Ready: its own.
+    await pg`UPDATE templates SET state = 'ready' WHERE id = ${sizedId}`;
+    reset();
+    const b = await call('POST', '/v1/browsers', {});
+    expect(b.status).toBe(201);
+    expect([creates.at(-1).template, creates.at(-1).cpu, creates.at(-1).ram_mb, creates.at(-1).disk_gb]).toEqual([sizedId, 4, 4096, 10]);
+    // On its own template a browser is the current recipe's: fingerprinted, as on the default one.
+    expect(Object.keys(creates.at(-1).envVars ?? {})).toContain('PT_BROWSER_UA');
+    // Every other org: 2 vCPU, 2 GiB, on the default template, as before.
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    reset();
+    const c = await call('POST', '/v1/browsers', {});
+    expect(c.status).toBe(201);
+    expect([creates.at(-1).template, creates.at(-1).cpu, creates.at(-1).ram_mb]).toEqual([templateId, 2, 2048]);
+    for (const x of [a, b, c]) await call('DELETE', `/v1/browsers/${x.body.id}`);
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    await pg`UPDATE templates SET state = 'failed', name = ${'gone-' + sizedId} WHERE id = ${sizedId}`;
   }
 });

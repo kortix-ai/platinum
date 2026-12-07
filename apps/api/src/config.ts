@@ -365,6 +365,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserAuto',
   // Browsers: a warm pool of ready browsers for one org (browserWarmPoolEnabled, browsers/warmPool.ts).
   'browserWarmPool',
+  // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
+  'browserVcpu',
   // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
   'browserLiveImage',
   // Browsers: one org's restored managed-proxy creates answered before the exit check, browserAnswerAtRestoreOn().
@@ -525,6 +527,12 @@ export function validateOrgOverrides(v: unknown): string | null {
         if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
           return `${at}.${field} must be a non-negative whole number, got ${j(raw)}`;
         }
+        continue;
+      }
+      if (field === 'browserVcpu') {
+        // A whole number; anything but 4 reads as the default 2 (browserVcpuFor). The admin PATCH
+        // takes 2 or 4 only.
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) return `${at}.browserVcpu must be a whole number of vCPUs, got ${j(raw)}`;
         continue;
       }
       if (field === 'ramOvercommit') {
@@ -2490,14 +2498,20 @@ export function orgMaxSandboxes(orgId: string): number {
 // create-schema max is harmless — Zod rejects the oversized request before this runs, so
 // these only ever TIGHTEN. Never throws: a malformed map/tier yields the defaults.
 export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number; maxDiskGb: number } {
+  let o: SpecEntry | undefined;
+  try { o = resolveOrgEntry(orgId) as SpecEntry | undefined; } catch { o = undefined; }
+  return entrySpecLimits(o);
+}
+type SpecEntry = { tier?: string; maxCpu?: number; maxRamMb?: number; maxDiskGb?: number };
+/** orgSpecLimits of one override entry (an org's, or one a patch is about to write). */
+function entrySpecLimits(o: SpecEntry | undefined): { maxCpu: number; maxRamMb: number; maxDiskGb: number } {
   const def = {
     maxCpu:    cfgNumber(K.ORG_MAX_CPU),
     maxRamMb:  cfgNumber(K.ORG_MAX_RAM_MB),
     maxDiskGb: cfgNumber(K.ORG_MAX_DISK_GB),
   };
   try {
-    type OvEntry = { tier?: string; maxCpu?: number; maxRamMb?: number; maxDiskGb?: number };
-    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
+    type OvEntry = SpecEntry;
     if (!o) return def;
     const base = tierBundle(o.tier) as OvEntry;
     const pick = (k: 'maxCpu' | 'maxRamMb' | 'maxDiskGb'): number => {
@@ -2851,6 +2865,24 @@ export function browserWarmPoolEnabled(orgId: string): boolean {
     if (!(cfgNumber(K.BROWSERS_WARM_POOL_SIZE) > 0)) return false;
     return (cfgJson<Record<string, { browserWarmPool?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserWarmPool === true;
   } catch { return false; }
+}
+
+/** A browser's RAM per vCPU (browsers/image.ts browserSpec: 1 GiB per vCPU, as the default 2 vCPU, 2 GiB). */
+export const BROWSER_RAM_MB_PER_VCPU = 1024;
+
+/**
+ * One org's browser size in vCPUs: 4 when limits.org_overrides[org].browserVcpu is 4, else 2 (the
+ * default every org has). A 4 vCPU browser has 4 GiB, runs on its own template (browsers/image.ts
+ * browserSpec) and its own warm pool, and is billed as the 4 vCPU, 4 GiB sandbox it is.
+ */
+export function browserVcpuFor(orgId: string): 2 | 4 {
+  try { return (cfgJson<Record<string, { browserVcpu?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserVcpu === 4 ? 4 : 2; }
+  catch { return 2; }
+}
+/** Whether any org has 4 vCPU browsers: the template keeper builds the 4 vCPU templates only then. */
+export function browserVcpu4Anywhere(): boolean {
+  try { return Object.values(cfgJson<Record<string, { browserVcpu?: unknown }>>(K.ORG_OVERRIDES) || {}).some((e) => e?.browserVcpu === 4); }
+  catch { return false; }
 }
 
 /** The orgs granted the warm pool (browserWarmPool = true), while browsers.warm_pool_size is above 0;
@@ -4043,6 +4075,10 @@ export async function patchOrgOverride(
       throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
     }
   }
+  // browserVcpuFor reads anything but 4 as 2: refused here, so a number stored is the size given.
+  if (set.browserVcpu !== undefined && set.browserVcpu !== 2 && set.browserVcpu !== 4) {
+    throw new Error(`set.browserVcpu must be 2 or 4 (unset it for 2), got ${JSON.stringify(set.browserVcpu)}`);
+  }
   // orgRamOvercommit reads a value outside [1, max] as 1, so an operator would
   // see a number stored and get no overcommit. Refused here; unset it for 1.
   if (set.ramOvercommit !== undefined) {
@@ -4075,6 +4111,16 @@ export async function patchOrgOverride(
     const old = { ...(next[orgId] ?? {}) };
     const entry = { ...old, ...set };
     for (const field of unset) delete entry[field];
+    // A bigger browser is a bigger sandbox: the org's per-sandbox caps (its own, else its tier's, else
+    // the platform's) must take it, or every browser create of the org would be refused at the sandbox
+    // create (sandboxes.ts overSpecCap). Judged when the patch touches the size or those caps.
+    if (entry.browserVcpu === 4 && ['browserVcpu', 'maxCpu', 'maxRamMb', 'tier'].some((f) => f in set || unset.includes(f))) {
+      const lim = entrySpecLimits(entry as SpecEntry);
+      const ram = 4 * BROWSER_RAM_MB_PER_VCPU;
+      if (lim.maxCpu < 4 || lim.maxRamMb < ram) {
+        throw new Error(`browserVcpu 4 needs the org's per-sandbox caps at 4 vCPU and ${ram} MB or more (they are ${lim.maxCpu} vCPU, ${lim.maxRamMb} MB): set maxCpu and maxRamMb with it`);
+      }
+    }
     // Where a budget is derived (count x class x factor: a tier that names
     // none, free), it grows with the class: 3 volumes at 1024 GiB derive 12
     // TiB. An override that raises the size past its tier's then names its

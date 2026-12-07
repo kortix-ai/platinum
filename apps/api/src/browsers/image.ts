@@ -1427,9 +1427,52 @@ export const BROWSER_KINDS = {
   headful: { template: HEADFUL_TEMPLATE, prefixes: HEADFUL_TEMPLATE_PREFIXES, build: HEADFUL_TEMPLATE_BUILD, route: '/from-spec', sandbox: HEADFUL_SANDBOX },
 } as const satisfies Record<BrowserKind, unknown>;
 
-/** The kind a browser is, read off its sandbox's template name. */
+// ── a browser's size ────────────────────────────────────────────────────────
+
+/** The sizes a browser comes in: its vCPUs, with 1 GiB of RAM per vCPU as the default's (2 vCPU,
+ *  2 GiB). 2 for every org; 4 for one granted it (config.ts browserVcpuFor). Measured locally: 4 vCPU
+ *  doubles a browser's actions per second (4.42 to 8.88) and cuts its page loads 588 to 131 ms. */
+export const BROWSER_VCPUS = [2, 4] as const;
+export type BrowserVcpu = typeof BROWSER_VCPUS[number];
+export const DEFAULT_BROWSER_VCPU: BrowserVcpu = 2;
+
+/** A sized template's name starts with this, then the kind's own prefix ("vcpu4-browser-",
+ *  "vcpu4-headful-browser-"). None of the default size's prefixes matches it (a LIKE 'browser-%' or
+ *  'headful-browser-%' never sees it), so a sized template never serves a default-size create as its
+ *  "previous" template, nor the other way round. */
+export const sizedPrefix = (vcpu: BrowserVcpu, kindPrefix: string) => `vcpu${vcpu}-${kindPrefix}`;
+
+type BrowserSpec = {
+  template: string; prefixes: readonly string[]; build: Record<string, unknown> & { name: string };
+  route: '/from-spec'; sandbox: { cpu: number; ram_mb: number; disk_gb: number };
+};
+/** A kind's template at another size: the same recipe with the size's defaults, so its stateful capture
+ *  (each host's memory image, which a create restores only at the exact size it was taken at) is that
+ *  size's. Its own name (the recipe hash) and its own prefix. */
+function sizedSpec(kind: BrowserKind, vcpu: BrowserVcpu): BrowserSpec {
+  const base = BROWSER_KINDS[kind];
+  const sandbox = { cpu: vcpu, ram_mb: (base.sandbox.ram_mb / base.sandbox.cpu) * vcpu, disk_gb: base.sandbox.disk_gb };
+  const recipe = { ...(kind === 'headful' ? HEADFUL_RECIPE : BROWSER_RECIPE), default_cpu: sandbox.cpu, default_ram_mb: sandbox.ram_mb };
+  const prefix = sizedPrefix(vcpu, base.prefixes[0]);
+  const image = kind === 'headful' ? HEADFUL_IMAGE : BROWSER_IMAGE;
+  const template = `${prefix}${image.split('@sha256:')[1].slice(0, 8)}-${createHash('sha256').update(JSON.stringify(recipe)).digest('hex').slice(0, 8)}`;
+  return { template, prefixes: [prefix], build: { global: true, name: template, ...recipe }, route: '/from-spec', sandbox };
+}
+const SIZED: Record<BrowserKind, Record<BrowserVcpu, BrowserSpec>> = {
+  headless: { 2: BROWSER_KINDS.headless, 4: sizedSpec('headless', 4) },
+  headful: { 2: BROWSER_KINDS.headful, 4: sizedSpec('headful', 4) },
+};
+/** Everything a create of one kind and size needs (BROWSER_KINDS at the default size). */
+export const browserSpec = (kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): BrowserSpec => SIZED[kind][vcpu] ?? BROWSER_KINDS[kind];
+/** Every global browser template's prefix, every size's: what marks a template as a browser's. */
+export const ALL_BROWSER_TEMPLATE_PREFIXES: readonly string[] = [
+  ...BROWSER_TEMPLATE_PREFIXES, ...HEADFUL_TEMPLATE_PREFIXES,
+  ...BROWSER_VCPUS.filter((v) => v !== DEFAULT_BROWSER_VCPU).flatMap((v) => [sizedPrefix(v, BROWSER_TEMPLATE_PREFIXES[0]), sizedPrefix(v, HEADFUL_TEMPLATE_PREFIXES[0])]),
+];
+
+/** The kind a browser is, read off its sandbox's template name, any size. */
 export const kindOfTemplate = (name: string | null | undefined): BrowserKind =>
-  name?.startsWith(HEADFUL_TEMPLATE_PREFIXES[0]) ? 'headful' : 'headless';
+  name && [HEADFUL_TEMPLATE_PREFIXES[0], ...BROWSER_VCPUS.map((v) => sizedPrefix(v, HEADFUL_TEMPLATE_PREFIXES[0]))].some((p) => name.startsWith(p)) ? 'headful' : 'headless';
 
 /** How long a read's probe (oneCdpProbe) keeps asking inside the guest. Counted from when the
  *  probe's node process has started, so the spawn itself never eats into it. */
