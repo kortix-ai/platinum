@@ -70,8 +70,9 @@ mock.module('../invmAgent', () => ({
     // Every other exec is the CDP probe (or a restored guest's listening check): Chromium answers.
     return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
   },
-  writeFile: async (sandboxId: string, _path: string, body: Uint8Array) => {
-    guestCalls.push({ op: 'write', sandboxId, body: new TextDecoder().decode(body) });
+  // A profile's state on its way to the load; a restricted browser's CDP filter is written too, and not counted.
+  writeFile: async (sandboxId: string, path: string, body: Uint8Array) => {
+    if (path.startsWith('/tmp/pt-profile-')) guestCalls.push({ op: 'write', sandboxId, body: new TextDecoder().decode(body) });
   },
   deletePath: async () => ({ ok: true }),
 }));
@@ -282,9 +283,10 @@ dbTest('a browser comes to hold sealed state later, and is marked: its profile s
   expect((await call(orgA, 'POST', `/v1/browsers/${a2.body.id}/save-profile`, { profile_id: other })).body.code).toBe('profile_sealed');
   expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${a2.body.id}`)[0].sealed_at).not.toBeNull();
 
-  // (b) A browser with no profile signs in, then saves into a sealed profile: marked from then on.
+  // (b) A browser with no profile signs in, then saves into a sealed profile: marked from then on. Restricted:
+  // only such a browser saves into a sealed profile.
   const sealed = (await newProfile('later-sealed', { exportable: false })).id;
-  const b = await call(orgA, 'POST', '/v1/browsers', { name: 'later-b' });
+  const b = await call(orgA, 'POST', '/v1/browsers', { name: 'later-b', cdp_access: 'restricted' });
   expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: other })).status).toBe(200);
   expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: sealed })).status).toBe(200);
   expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${b.body.id}`)[0].sealed_at).not.toBeNull();

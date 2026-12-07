@@ -242,6 +242,16 @@ export const browserCredentials = pgTable('browser_credentials', {
   orgName: uniqueIndex('browser_credentials_org_name_uniq').on(t.orgId, t.name),
 }));
 
+// A sealed profile that was deleted (browsers/profiles.ts deleteProfile): its id, written in the same
+// transaction as the delete, so a browser started from it is still known to hold sealed state once the
+// profile is gone, in every region (browsers/sealedSandbox.ts browserSandboxSealed reads it through
+// dbGlobal). Never updated. Global, beside browser_profiles; read and written through dbGlobal only.
+export const sealedProfileTombstones = pgTable('sealed_profile_tombstones', {
+  profileId: text('profile_id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 // An organization's own Web Bot Auth signing key (browsers/signingKeys.ts): an Ed25519 key
 // pair its browsers can sign with instead of the platform's, so one org's reputation with a
 // verifier is its own. Org-owned and used by browsers in any region, so a global table, read
