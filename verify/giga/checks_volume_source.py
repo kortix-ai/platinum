@@ -11,6 +11,7 @@ have; they are covered by apps/api/src/vol/source/routes.int.test.ts and the rig
 from __future__ import annotations
 
 import json
+import time
 import uuid
 
 from core import Fail, Skip, check
@@ -65,6 +66,62 @@ def endpoint_guard_and_errors(ctx):
     if code != 404:
         bad.append(f"a refused create left volume {name} behind (GET -> {code})")
         ctx.req("DELETE", f"/v1/volumes/{name}?missing_ok=true")
+
+    if bad:
+        raise Fail("; ".join(bad))
+
+
+@check("volume.source.paged_import_surface", "volume")
+def paged_import_surface(ctx):
+    """The paged import's API, as a caller without a bucket sees it: a custom endpoint may carry the path
+    an S3 API is served under (a dot segment in it is refused), a session token is taken and never echoed,
+    and a volume's source accepts the verify direction, takes resume as a boolean and has a cancel route,
+    each answering named errors (source_not_found with no bucket connected), never a 404 route miss or a 5xx."""
+    bad = []
+    token = "giga-not-a-real-session-token-0000"
+
+    # An endpoint with a path passes validation and reaches the bucket client: the answer is the bucket's
+    # (or the egress guard's) named refusal, not "endpoint must be an origin only".
+    src = _src(endpoint="https://s3.example.com/storage/v1/s3", session_token=token)
+    code, body, _ = ctx.req("POST", "/v1/volumes/sources/test", {"source": src}, retry_503=False)
+    if code == 404 and not isinstance(body, dict):
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    text = json.dumps(body) if isinstance(body, dict) else str(body)
+    c = body.get("code") if isinstance(body, dict) else None
+    if SECRET in text or token in text:
+        bad.append("test connection with a path endpoint echoes the secret or the session token")
+    if code >= 500 or code == 0 or c == "bad_request":
+        bad.append(f"an endpoint with a path: {code} {text[:160]}")
+    code, body, _ = ctx.req("POST", "/v1/volumes/sources/test", {"source": _src(endpoint="https://s3.example.com/a/../b")}, retry_503=False)
+    if code != 400 or (body or {}).get("code") != "bad_request":
+        bad.append(f"an endpoint path with '..': {code} {str(body)[:160]}, wanted 400 bad_request")
+
+    # A volume with no bucket connected: every source route answers by name.
+    name = f"giga-src-{uuid.uuid4().hex[:8]}"
+    vid = None
+    for _ in range(12):
+        code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name, "type": "block"}, timeout=90, retry_503=False)
+        if code == 201 and isinstance(b, dict):
+            vid = b.get("id") or name
+            break
+        if code != 503:
+            raise Skip(f"cannot create a volume here ({code}): {str(b)[:120]}")
+        time.sleep(5)
+    if not vid:
+        raise Skip("volume create kept answering 503")
+    try:
+        for what, path, payload, want in [
+            ("verify with no source", "/source/sync", {"direction": "verify"}, (404, "source_not_found")),
+            ("an unknown direction", "/source/sync", {"direction": "sideways"}, (400, "bad_request")),
+            ("resume that is not a boolean", "/source/sync", {"direction": "import", "resume": "yes"}, (400, "bad_request")),
+            ("cancel with no source", "/source/cancel", {}, (404, "source_not_found")),
+        ]:
+            code, body, _ = ctx.req("POST", f"/v1/volumes/{vid}{path}", payload, retry_503=False)
+            got = (code, body.get("code") if isinstance(body, dict) else None)
+            if got != want:
+                bad.append(f"{what}: {got}, wanted {want}")
+    finally:
+        ctx.req("DELETE", f"/v1/volumes/{vid}?missing_ok=true")
 
     if bad:
         raise Fail("; ".join(bad))
