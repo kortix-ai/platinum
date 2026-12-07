@@ -51,4 +51,18 @@ describe('the CAPTCHA agent at create', () => {
     // Independent of the click rung.
     expect(await config({ solve: 'auto', slide: true, click: true })).toMatchObject({ slide: true, click: true });
   });
+  test('the platform rung reaches the agent only for a browser created with it, with its identities and hosts (captcha.platform_auto)', async () => {
+    guest.exit = 0;
+    const pa = { platform: 'windows' as const, alt: { linux: { platform: 'linux' as const, userAgent: 'L' } }, hosts: { 'www.example.com': 'linux' as const } };
+    const config = async (settings: Record<string, unknown>, platformAuto: unknown) => {
+      guest.files.clear();
+      await installCaptchaAgent('sbx_test', 'ptc_test', settings as never, null, { platformAuto: platformAuto as never });
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
+    };
+    expect((await config({ solve: 'auto', platform_auto: true }, pa)).platform_auto).toEqual(pa);
+    expect((await config({ solve: 'manual', platform_auto: true }, pa)).platform_auto).toEqual(pa);
+    // Created without it (no grant), or nothing drawn: none.
+    expect((await config({ solve: 'auto' }, pa)).platform_auto).toBeUndefined();
+    expect((await config({ solve: 'auto', platform_auto: true }, null)).platform_auto).toBeUndefined();
+  });
 });

@@ -45,6 +45,7 @@ import {
 import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
 import type { CaptchaMode, CaptchaSettings, ManualSolveBody } from './captchaBody';
+import type { PlatformAutoConfig } from './platformAuto';
 import {
   CAPTCHA_TYPES, IP_BOUND_TYPES, NEEDS_PROXY, SolverError, createTask, priceKey, solverBalance, solverConfigured, taskResult,
   type CaptchaType, type Challenge, type Solution, type SolverCode,
@@ -771,6 +772,21 @@ export const captchaGuestRoute = new Hono()
     const kept = await recoveryResult(b, p.data.url, p.data.ok);
     return kept ? c.json({ ok: true }) : c.json({ error: 'no switch of this browser was made for that host', code: 'no_change' }, 409);
   })
+  // The platform rung (platformAuto.ts): the page after a switch passed or was refused again; a pass is remembered for
+  // the org and host, a refusal of the remembered platform forgets it. Only for a browser created with the rung.
+  .post(`${GUEST_PREFIX}/platform`, async (c) => {
+    const b = withCaptcha(c.get('captchaBrowser' as never) as GuestBrowser);
+    if (!b) return c.json({ error: 'this browser was created without captcha', code: 'captcha_off' }, 409);
+    if (!b.captcha.platform_auto) return c.json({ error: 'this browser was created without the platform rung', code: 'platform_auto_off' }, 409);
+    const { PlatformResultBody, rememberPlatform } = await import('./platformAuto');
+    const p = PlatformResultBody.safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
+    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many reports for this browser', code: 'rate_limited' }, 429); }
+    const host = hostOf(p.data.url);
+    if (!host) return c.json({ error: 'url has no host', code: 'bad_request' }, 400);
+    await rememberPlatform(b.orgId, host, p.data.platform, p.data.ok);
+    return c.json({ ok: true });
+  })
   // mode "auto" (auto.ts): the agent's verdict blocked a page; the answer is the browser's next
   // egress, applied before it answers ("reload"), or why there is none.
   .post(`${GUEST_PREFIX}/egress`, async (c) => {
@@ -821,7 +837,7 @@ const AGENT_READY_WAIT_S = 20;
 
 /** The agent's config (guest/captcha-agent.cjs): where it asks, its token, how it solves; `nonce`, a
  *  warm-pool claim's, which the agent names in its start line (startPreinstalledCaptchaAgent). */
-function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; nonce?: string } = {}): string {
+function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
   let wait: Record<string, unknown> = {};
   try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
   // `egress`: an auto browser's egress at start; the agent then watches every page for blocks
@@ -834,7 +850,9 @@ function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState |
   return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
     ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(s?.slide && s.solve === 'auto' ? { slide: true } : {}),
     ...(egress ? { egress, reset_sockets: true } : {}),
-    ...(recover ? { recover: true } : {}), ...(opts.nonce ? { nonce: opts.nonce } : {}) });
+    ...(recover ? { recover: true } : {}), ...(opts.nonce ? { nonce: opts.nonce } : {}),
+    // `platform_auto`: the platform rung (browsers/platformAuto.ts), for a browser created with it.
+    ...(s?.platform_auto && opts.platformAuto ? { platform_auto: opts.platformAuto } : {}) });
 }
 
 // ── a warm pool's browser: the agent ahead of its config ────────────────────
@@ -869,11 +887,11 @@ export async function preinstallCaptchaAgent(sandboxId: string): Promise<boolean
  * agent that does not start is the regular install's failure: browser_captcha_failed.
  */
 export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId: string, token: string, s: CaptchaSettings,
-  opts: { recover?: boolean } = {}): Promise<'started' | 'absent'> {
+  opts: { recover?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
   const nonce = browserId.slice(-12) + Date.now().toString(36);
   let code = -1;
   try {
-    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, nonce })), 0o600, 30_000);
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
     const r = await execInvm(sandboxId, captchaAgentClaimCmd(nonce, AGENT_CLAIM_WAIT_MS), AGENT_CLAIM_WAIT_MS + 15_000);
     code = r?.exit_code ?? -1;
   } catch { /* reported below */ }
@@ -888,8 +906,8 @@ export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId
  * The agent goes first, so the supervisor's loop never starts the config without it.
  */
 export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null,
-  opts: { recover?: boolean } = {}): Promise<void> {
-  const config = agentConfig(token, s, auto, { recover: opts.recover });
+  opts: { recover?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
+  const config = agentConfig(token, s, auto, { recover: opts.recover, platformAuto: opts.platformAuto });
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);

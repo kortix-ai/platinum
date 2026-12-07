@@ -348,7 +348,28 @@ const REFIT_FILE = path.join(path.dirname(FP_FILE), 'refit');
 const REFIT_WAIT_MS = 5000;
 /** The window before the claim's, once one was applied: a new window that has it is resized too. */
 let refitted = null;
+/** The browser's platform switched while it runs (guest/captcha-agent.cjs, the platform rung, browserPlatformAuto): root
+ *  writes the fingerprint with the other platform's identity (FP_FILE) and a nonce here, then sends this proxy SIGUSR2.
+ *  Every session it prepared gets the new identity for its next document: the user agent and its client hints, and
+ *  the init script (the old one removed, the new one added); a worker started from then on gets it too. Chromium is not
+ *  restarted, so a client stays connected; its pages run the new identity once they load again, which the agent does.
+ *  `persona <nonce>: <platform> (<n> sessions)` is logged once done, which the agent waits for; `persona <nonce>
+ *  failed` when there was no session or no fingerprint. */
+const PERSONA_FILE = path.join(path.dirname(FP_FILE), 'persona');
+function personaRequest() {
+  let nonce = '';
+  try { nonce = fs.readFileSync(PERSONA_FILE, 'utf8').trim(); } catch { return false; }
+  if (!/^[\w-]{1,64}$/.test(nonce)) return false;
+  try { fs.unlinkSync(PERSONA_FILE); } catch { /* root's; read is enough */ }
+  (async () => {
+    if (!injector.ok) await Promise.race([injector.ready, sleep(REFIT_WAIT_MS)]);
+    const r = injector.repersona ? await injector.repersona() : null;
+    log(r ? `persona ${nonce}: ${r.platform} (${r.n} sessions)` : `persona ${nonce} failed: no fingerprint or no session`);
+  })().catch((e) => log(`persona ${nonce} failed: ${e.message}`));
+  return true;
+}
 process.on('SIGUSR2', () => {
+  if (personaRequest()) return;
   let nonce = '';
   try { nonce = fs.readFileSync(REFIT_FILE, 'utf8').trim(); } catch { /* none written */ }
   if (!/^[\w-]{1,64}$/.test(nonce)) { log('refit: SIGUSR2 with no request'); return; }
@@ -492,7 +513,7 @@ function matchVersion(f, product) {
 // `call` sends the session a command; `held` counts the pages being created with a URL whose
 // documents it pauses, `admitting` the paused requests not yet let go, and `fetching` is the
 // Fetch.enable on its way or answered.
-const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null };
+const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null, repersona: null };
 /** The Chromium (its browser target's path) whose start page has had the focus: a session opened
  *  again on the same Chromium leaves its pages as they are. */
 let focusedOn = null;
@@ -665,6 +686,7 @@ function startInjector() {
       }
       if (msg.method === 'Target.detachedFromTarget') {
         for (const [t, ses] of pageSessions) if (ses === msg.params.sessionId) pageSessions.delete(t);
+        prepSessions.delete(msg.params.sessionId);
         if (msg.params.targetId) { injector.targets.delete(msg.params.targetId); fresh.delete(msg.params.targetId); expire(msg.params.targetId); }
       } else if (msg.method === 'Page.frameNavigated' && msg.params && msg.params.frame && !msg.params.frame.parentId && msg.params.frame.url !== 'about:blank') {
         // A tab apart whose first document came with no request (data:, a service worker's).
@@ -741,6 +763,25 @@ function startInjector() {
         }
         return { n, window: f.window };
       };
+      // The platform switched while the browser runs (PERSONA_FILE above): the fingerprint root wrote, on every
+      // session prepared, for its next document. Nothing of a document already loaded changes (the agent loads it again).
+      injector.repersona = async () => {
+        const next = loadFp();
+        if (!next || !f || ws.readyState !== 1) return null;
+        fp = next; f = matchVersion(next, v.product); meta = f.uaMetadata; scripts = scriptsFor(next);
+        const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
+        const { page: pageScript } = scripts[consoleEvents() ? 1 : 0];
+        let n = 0;
+        for (const [ses, x] of [...prepSessions]) {
+          const q = (method, params) => send(ws, method, params, ses);
+          if (!await q('Emulation.setUserAgentOverride', ua)) { prepSessions.delete(ses); continue; }
+          if (x.script) await q('Page.removeScriptToEvaluateOnNewDocument', { identifier: x.script });
+          const r = await q('Page.addScriptToEvaluateOnNewDocument', { source: pageScript });
+          prepSessions.set(ses, { type: x.type, script: r && r.identifier });
+          n++;
+        }
+        return { platform: f.platform, n };
+      };
       log(`injector attached (${v.product})`);
       markReady();
     };
@@ -755,6 +796,8 @@ function startInjector() {
   let scripts = fp ? scriptsFor(fp) : null;
   /** The injector's session on each page it prepared, by target: liveApply reads its first tab there. */
   const pageSessions = new Map();
+  /** Every session prepared (page, frame, worker): its type and its init script's identifier (repersona). */
+  const prepSessions = new Map();
 
   /**
    * A live image's identity, on the Chromium it resumed (the header above): what the launch
@@ -850,7 +893,10 @@ function startInjector() {
         q('Emulation.setLocaleOverride', { locale: f.languages[0] }),
         // The script needs the Page domain on in this session; it sends this session page events only.
         q('Page.enable'),
-        q('Page.addScriptToEvaluateOnNewDocument', { source: pageScript, runImmediately: true }),
+        q('Page.addScriptToEvaluateOnNewDocument', { source: pageScript, runImmediately: true }).then((r) => {
+          if (r && r.identifier) prepSessions.set(s, { type: t.type, script: r.identifier });
+          return r;
+        }),
         // This target's own children: its out-of-process frames and its workers.
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
