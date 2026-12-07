@@ -432,6 +432,11 @@ const FIT_STALE_MS = 30000;
 const FIT_EARLY_MS = 2000;
 /** How often windows that could not go back (Chromium refused, no session yet) are tried again. */
 const FIT_RETRY_MS = 1000;
+/** How long after a handoff closed (its first restore) its windows are still tried: then they are let go, with a
+ *  log line, and keep the size they have. The agent has been acting since the end (the control plane waits
+ *  RESTORE_WAIT_MS at most), so a window snapped back much later could move under it mid-action, and a record
+ *  that cannot be cleared would refuse every later handoff's fit. (PT_FIT_GIVE_UP_MS: tests only.) */
+const FIT_GIVE_UP_MS = Number(process.env.PT_FIT_GIVE_UP_MS) > 0 ? Number(process.env.PT_FIT_GIVE_UP_MS) : 60000;
 /** Where the handoffs' saved windows are kept (image.ts makes it, this proxy's user's): a proxy started again (its
  *  watch, a stall, RESTART_CDP_PROXY_CMD) reads them back, re-arms their timers and still puts them back. The
  *  supervisor empties RUN_DIR only when it starts Chromium again too, whose windows then open at their own size. */
@@ -503,7 +508,7 @@ const windowBounds = (b) => !!b && typeof b === 'object' && [b.left, b.top, b.wi
  *  False when it could not be written. */
 function saveFits() {
   const out = {};
-  for (const [id, st] of fits) out[id] = { closed: st.closed, deadline: st.deadline, windows: [...st.windows], ...(st.lost ? { lost: true } : {}) };
+  for (const [id, st] of fits) out[id] = { closed: st.closed, closedAt: st.closedAt, deadline: st.deadline, windows: [...st.windows], ...(st.lost ? { lost: true } : {}) };
   try {
     fs.writeFileSync(FIT_STATE + '.new', JSON.stringify(out), { mode: 0o600 });
     fs.renameSync(FIT_STATE + '.new', FIT_STATE);
@@ -521,7 +526,7 @@ function arm(id, st) {
 }
 
 /** Windows that did not go back (or a fallback that did not finish) are tried again every FIT_RETRY_MS, for as
- *  long as they are left. */
+ *  long as they are left, until FIT_GIVE_UP_MS after the handoff closed (restoreFit). */
 function retryLater(id, st) {
   if (st.retry) return;
   st.retry = setTimeout(() => {
@@ -535,7 +540,7 @@ function retryLater(id, st) {
 function fitState(id, deadline) {
   let st = fits.get(id);
   if (st) return st;
-  st = { windows: new Map(), closed: deadline === null, deadline, timer: null, retry: null, lost: false };
+  st = { windows: new Map(), closed: deadline === null, closedAt: deadline === null ? Date.now() : null, deadline, timer: null, retry: null, lost: false };
   fits.set(id, st);
   arm(id, st);
   // Only one handoff at a time is a browser's: the ended ones are kept only to refuse a late fit.
@@ -560,7 +565,8 @@ function fitState(id, deadline) {
         windows.set(w[0], { left: w[1].left, top: w[1].top, width: w[1].width, height: w[1].height });
       } else fitStateLost = true;
     }
-    const st = { windows, closed: !!x.closed, deadline: Number.isFinite(x.deadline) ? x.deadline : null, timer: null, retry: null, lost: x.lost === true };
+    const st = { windows, closed: !!x.closed, closedAt: Number.isFinite(x.closedAt) ? x.closedAt : x.closed ? Date.now() : null,
+      deadline: Number.isFinite(x.deadline) ? x.deadline : null, timer: null, retry: null, lost: x.lost === true };
     fits.set(id, st);
     arm(id, st);
     if (st.closed && (st.windows.size || st.lost)) retryLater(id, st);
@@ -588,7 +594,8 @@ async function pageWindows() {
  * A handoff's windows back to their bounds before its first fit; it takes no fit from now on. How many went back.
  * A window only leaves the list once it is back, or gone (its tab closed, Chromium started again): one Chromium
  * refused, or with no session to send on, stays, is tried again every FIT_RETRY_MS, and makes this throw, so the
- * control plane hears it did not go back.
+ * control plane hears it did not go back; FIT_GIVE_UP_MS after the handoff closed it is let go instead (logged), and
+ * keeps the size it has. Each window is put back to its normal state first (putBack).
  * A restore the control plane asks for (`asked`) of a handoff this proxy has no record of, while what it owed may
  * have been lost (fitStateLost), puts every page window still off the fingerprint's window back to it, as a
  * warm-pool claim's refit does. The handoff is closed to fits at once, but owes that (`lost`) until it is done:
@@ -599,39 +606,67 @@ async function restoreFit(id, asked = false) {
   const known = fits.has(id);
   const st = fitState(id, null);
   st.closed = true;
+  if (st.closedAt === null) st.closedAt = Date.now();
   clearTimeout(st.timer); st.timer = null;
   // The window a page window starts with: the fingerprint's (refit keeps fp current), else Chromium's --window-size.
   const own = fp && fp.window && fp.workArea ? { left: 0, top: fp.workArea.top, width: fp.window.width, height: fp.window.height }
     : BUILDER_WINDOW.length === 2 && BUILDER_WINDOW.every((x) => x > 0) ? { left: 0, top: 0, width: BUILDER_WINDOW[0], height: BUILDER_WINDOW[1] } : null;
   if (!known && asked && fitStateLost && own) st.lost = true;
   if (st.lost && !own) { st.lost = false; log(`fit: ${id}'s windows have no size to go back to (no fingerprint, no --window-size)`); }
-  let n = 0;
-  if (st.lost) {
-    const fail = (why) => { saveFits(); retryLater(id, st); throw new Error(`${id}'s windows not put back to the fingerprint's (${why}); trying again`); };
-    const wins = await pageWindows();
-    if (!wins) fail('no session yet');
-    for (const [windowId, b] of wins) {
-      if (b.width === own.width && b.height === own.height) continue;
-      if (!await injector.send('Browser.setWindowBounds', { windowId, bounds: own })) fail(`Chromium refused window ${windowId}'s bounds`);
-      n++;
-    }
-    st.lost = false;
-  }
+  let n = 0, why = '';
   // Always on the requests' queue (fitOne, the timers), so no fit is half done.
-  for (const [windowId, bounds] of [...st.windows]) {
-    if (injector.send && await injector.send('Browser.setWindowBounds', { windowId, bounds })) { st.windows.delete(windowId); n++; }
-  }
-  if (st.windows.size) {
+  if (st.lost) {
     const wins = await pageWindows();
-    if (wins) for (const windowId of [...st.windows.keys()]) if (!wins.has(windowId)) st.windows.delete(windowId);
+    if (!wins) why = 'no session yet';
+    else {
+      for (const [windowId, b] of wins) {
+        if (b.width === own.width && b.height === own.height && (b.windowState || 'normal') === 'normal') continue;
+        if (!await putBack(windowId, own)) { why = `Chromium refused window ${windowId}'s bounds`; break; }
+        n++;
+      }
+      if (!why) st.lost = false;
+    }
+  }
+  if (!st.lost) {
+    for (const [windowId, bounds] of [...st.windows]) {
+      if (await putBack(windowId, bounds)) { st.windows.delete(windowId); n++; }
+    }
+    if (st.windows.size) {
+      const wins = await pageWindows();
+      if (wins) for (const windowId of [...st.windows.keys()]) if (!wins.has(windowId)) st.windows.delete(windowId);
+      why = injector.send ? 'Chromium refused their bounds' : 'no session yet';
+    }
+  }
+  if (st.windows.size || st.lost) {
+    if (Date.now() - st.closedAt >= FIT_GIVE_UP_MS) {
+      // Let go: they keep the size they have, and no later handoff's fit waits on them.
+      log(`fit: gave up putting back ${st.lost ? 'the page windows' : `${st.windows.size} window(s)`} of ${id}, ${Math.round((Date.now() - st.closedAt) / 1000)} s after it ended (${why}); they keep their size`);
+      st.windows.clear(); st.lost = false;
+      clearTimeout(st.retry); st.retry = null;
+      saveFits();
+      return n;
+    }
+    saveFits();
+    retryLater(id, st);
+    throw new Error(st.lost ? `${id}'s windows not put back to the fingerprint's (${why}); trying again`
+      : `${st.windows.size} window(s) of ${id} not put back (${why}); trying again`);
   }
   saveFits();
-  if (st.windows.size) {
-    retryLater(id, st);
-    throw new Error(`${st.windows.size} window(s) of ${id} not put back (${injector.send ? 'Chromium refused their bounds' : 'no session yet'}); trying again`);
-  }
   clearTimeout(st.retry); st.retry = null;
   return n;
+}
+
+/** One window to `bounds`: back to its normal state first, since Chromium sizes no window that is fullscreen,
+ *  maximized or minimized (a desktop build refuses: "restore it to normal state first"; a headless one answers {}
+ *  and only leaves fullscreen, to the size it had before); a page that went fullscreen during the handoff (its
+ *  video, element.requestFullscreen) leaves it. True once the window reads back normal at that size. */
+async function putBack(windowId, bounds) {
+  if (!injector.send) return false;
+  await injector.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+  if (!await injector.send('Browser.setWindowBounds', { windowId, bounds })) return false;
+  const now = await injector.send('Browser.getWindowBounds', { windowId });
+  const b = now && now.bounds;
+  return !!b && (b.windowState || 'normal') === 'normal' && b.width === bounds.width && b.height === bounds.height;
 }
 
 /** The viewport for a person's area `ask` ({width, height}): the area itself when its window (the

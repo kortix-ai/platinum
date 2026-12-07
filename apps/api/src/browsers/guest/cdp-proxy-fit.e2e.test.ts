@@ -133,4 +133,18 @@ test.skipIf(!chrome)('a person\'s window: the page reads their area 1:1, clamped
   r = await ask(proxy.pid, { op: 'fit', ...H, handoff: 'hnd_fit_late', ms: 1000, width: 1000, height: 700 }, 'aa00aa07');
   expect(r.code).toBe(7);
   expect(await reads()).toEqual(before);
+
+  // 6. The page went fullscreen after the fit (its video, requestFullscreen). This Chromium takes bounds for a
+  // fullscreen window and answers {} but only leaves fullscreen, back to the size it had before (the fitted one):
+  // a restore that sent the bounds alone read as done with the window still fitted. It goes to its normal state
+  // first, then to its bounds, and the proxy reads the window back before it calls it done.
+  r = await ask(proxy.pid, { op: 'fit', ...H, handoff: 'hnd_fit_full', width: 1000, height: 700 }, 'aa00aa08');
+  expect(r.code).toBe(0);
+  const { windowId } = await send('Browser.getWindowForTarget', { targetId });
+  await send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'fullscreen' } });
+  expect(await until(async () => (await send('Browser.getWindowBounds', { windowId })).bounds?.windowState === 'fullscreen', 3000)).toBe(true);
+  r = await ask(proxy.pid, { op: 'restore', handoff: 'hnd_fit_full' }, 'aa00aa09');
+  expect([r.code, /restored 1 window/.test(r.out)]).toEqual([0, true]);
+  expect((await send('Browser.getWindowBounds', { windowId })).bounds.windowState).toBe('normal');
+  expect(await reads()).toEqual(before);
 }, 60_000);

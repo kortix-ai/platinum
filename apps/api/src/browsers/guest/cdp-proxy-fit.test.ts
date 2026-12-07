@@ -18,10 +18,14 @@ import { fingerprintEnv, fingerprintFor, HEADLESS_FRAME_HEIGHT } from '../finger
 import { fitWindowCmd, LAUNCH_DIR } from '../image';
 
 type Bounds = { left: number; top: number; width: number; height: number };
-const windows = new Map<string, { windowId: number; bounds: Bounds }>();
+const windows = new Map<string, { windowId: number; bounds: Bounds; state?: string }>();
 const sessions = new Map<string, string>();   // CDP session -> target
 const sized: Array<{ windowId: number; bounds: Bounds }> = [];
+/** Browser.setWindowBounds calls that change only a window's state ({windowState}), by window. */
+const states: Array<{ windowId: number; windowState: string }> = [];
 let refuseBounds = false;
+/** Windows Chromium will not size (or change the state of) at all. */
+const refuseWindows = new Set<number>();
 let browserWs: ServerWebSocket<undefined> | null = null;
 const fake: Server<undefined> = Bun.serve({
   port: 0,
@@ -44,12 +48,25 @@ const fake: Server<undefined> = Bun.serve({
       if (m.method === 'Browser.getWindowForTarget') {
         const w = windows.get(m.params.targetId);
         if (!w) return err('no window');
-        result = { windowId: w.windowId, bounds: { ...w.bounds, windowState: 'normal' } };
+        result = { windowId: w.windowId, bounds: { ...w.bounds, windowState: w.state ?? 'normal' } };
+      }
+      if (m.method === 'Browser.getWindowBounds') {
+        const w = [...windows.values()].find((x) => x.windowId === m.params.windowId);
+        if (!w) return err('Browser window not found');
+        result = { bounds: { ...w.bounds, windowState: w.state ?? 'normal' } };
       }
       if (m.method === 'Browser.setWindowBounds') {
-        if (refuseBounds) return err('Browser window not found');
-        sized.push({ windowId: m.params.windowId, bounds: { ...m.params.bounds } });
-        for (const w of windows.values()) if (w.windowId === m.params.windowId) w.bounds = { ...w.bounds, ...m.params.bounds };
+        // As Chromium's BrowserHandler: a state alone, or bounds of a window in its normal state.
+        if (refuseBounds || refuseWindows.has(m.params.windowId)) return err('Browser window not found');
+        const w = [...windows.values()].find((x) => x.windowId === m.params.windowId);
+        const { windowState, ...b } = m.params.bounds;
+        if (windowState && windowState !== 'normal' && Object.keys(b).length) return err('The \'minimized\', \'maximized\' and \'fullscreen\' states cannot be combined with \'left\', \'top\', \'width\' or \'height\'');
+        if (windowState) { states.push({ windowId: m.params.windowId, windowState }); if (w) w.state = windowState; }
+        if (Object.keys(b).length) {
+          if (w && (w.state ?? 'normal') !== 'normal') return err('To resize minimized/maximized/fullscreen window, restore it to normal state first.');
+          sized.push({ windowId: m.params.windowId, bounds: { ...b } as Bounds });
+          if (w) w.bounds = { ...w.bounds, ...b };
+        }
       }
       if (m.method === 'Emulation.getScreenInfos') result = { screenInfos: [{ id: 1, availLeft: 0, availTop: fp.workArea.top, availWidth: fp.screen.width, availHeight: fp.screen.height - fp.workArea.top - fp.workArea.bottom }] };
       if (m.method === 'Page.createIsolatedWorld') result = { executionContextId: 7 };
@@ -67,7 +84,7 @@ const dirs: string[] = [];
 afterEach(() => {
   for (const p of procs.splice(0)) p.kill(9);
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  windows.clear(); sessions.clear(); sized.length = 0; refuseBounds = false; browserWs = null;
+  windows.clear(); sessions.clear(); sized.length = 0; states.length = 0; refuseBounds = false; refuseWindows.clear(); browserWs = null;
 });
 afterAll(() => { fake.stop(true); });
 
@@ -83,11 +100,11 @@ function guestDir() {
   writeFileSync(join(root, 'app.log'), '');
   return { root, L, state, log: join(root, 'app.log') };
 }
-function startProxy(g: ReturnType<typeof guestDir>) {
+function startProxy(g: ReturnType<typeof guestDir>, extra: Record<string, string> = {}) {
   const port = nextPort++;
   const p = Bun.spawn(['sh', '-c', `exec node ${join(import.meta.dir, 'cdp-proxy.cjs')} >>${g.log} 2>&1`], {
     env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', ...fingerprintEnv(fp),
-      PT_BROWSER_FP_FILE: join(g.L, 'fp'), PT_CDP_FILTER_FILE: '/nonexistent', PT_FIT_STATE_DIR: g.state },
+      PT_BROWSER_FP_FILE: join(g.L, 'fp'), PT_CDP_FILTER_FILE: '/nonexistent', PT_FIT_STATE_DIR: g.state, ...extra },
   });
   procs.push(p);
   return p;
@@ -241,3 +258,46 @@ test('saved bounds read back are checked: a window whose bounds are not bounds i
   expect(r.code).toBe(0);
   expect(sized).toEqual([{ windowId: 2, bounds: good }]);
 }, 15_000);
+
+test('a window the page made fullscreen after the fit goes back: its normal state first, then its bounds', async () => {
+  const g = guestDir();
+  const proxy = startProxy(g);
+  expect(await until(() => /injector attached/.test(logOf(g)))).toBe(true);
+  await page(g, 'page-1', 1);
+  expect((await ask(g, proxy.pid, { op: 'fit', ...H, width: 1000, height: 600 }, 'f5000001')).code).toBe(0);
+  // The page's video went fullscreen during the handoff: the window fills the screen, and Chromium sizes no
+  // fullscreen window.
+  const w = windows.get('page-1')!;
+  w.state = 'fullscreen'; w.bounds = { left: 0, top: 0, ...fp.screen };
+  const r = await ask(g, proxy.pid, { op: 'restore', handoff: H.handoff }, 'f5000002');
+  expect(r.code).toBe(0);
+  expect(r.out).toContain('restored 1 window');
+  expect(w.state).toBe('normal');
+  expect(w.bounds).toEqual(ORIGINAL);
+  expect(states.at(-1)).toEqual({ windowId: 1, windowState: 'normal' });
+}, 15_000);
+
+test('a window Chromium never sizes is let go FIT_GIVE_UP_MS after its handoff ended: logged, never snapped back later, and the next handoff fits', async () => {
+  const g = guestDir();
+  const proxy = startProxy(g, { PT_FIT_GIVE_UP_MS: '1500' });
+  expect(await until(() => /injector attached/.test(logOf(g)))).toBe(true);
+  await page(g, 'page-1', 1);
+  await page(g, 'page-2', 2);
+  const OLD = { ...H, handoff: 'hnd_old' }, NEW = { ...H, handoff: 'hnd_new', target: 'page-2' };
+  expect((await ask(g, proxy.pid, { op: 'fit', ...OLD, width: 1000, height: 600 }, 'c5000001')).code).toBe(0);
+  const fitted = { ...windows.get('page-1')!.bounds };
+  refuseWindows.add(1);
+  expect((await ask(g, proxy.pid, { op: 'restore', handoff: 'hnd_old' }, 'c5000002')).code).toBe(7);
+  // Within the cap the old handoff's window is still owed: the next handoff's fit waits on it (refused).
+  expect((await ask(g, proxy.pid, { op: 'fit', ...NEW, width: 900, height: 600 }, 'c5000003')).code).toBe(7);
+  // Past it: let go, with a log line.
+  expect(await until(() => /fit: gave up putting back 1 window\(s\) of hnd_old/.test(logOf(g)), 5000)).toBe(true);
+  const next = await ask(g, proxy.pid, { op: 'fit', ...NEW, width: 900, height: 600 }, 'c5000004');
+  expect(next.code).toBe(0);
+  expect(windows.get('page-2')!.bounds.width).toBe(900);
+  // Chromium would size it now: nothing tries any more, so it never moves under the agent.
+  refuseWindows.delete(1);
+  await Bun.sleep(2500);
+  expect(windows.get('page-1')!.bounds).toEqual(fitted);
+  expect(JSON.parse(readFileSync(join(g.state, 'state.json'), 'utf8')).hnd_old.windows).toEqual([]);
+}, 25_000);
