@@ -25,7 +25,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
 import httpx
 
 from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
-from ._regional import RegionalRoutes, create_region, regional_fallback, routes_for as _routes_for
+from ._regional import RegionalRoutes, create_region, is_bare_resource, regional_fallback, routes_for as _routes_for
 
 from . import (
     _pinnable_origin,
@@ -239,8 +239,10 @@ class AsyncPlatinum:
     async def _request_once(self, method: str, path: str, **kw: Any) -> Any:
         """One attempt, never retried: for the SDK's own loops that already
         retry (volume uploads and commits), where the client's retries on
-        top would multiply the waits."""
-        return await self._call(0, method, path, **kw)
+        top would multiply the waits. Not resent to the default host either; a
+        failure still marks a regional host down, so the loop's next attempt
+        goes there."""
+        return await self._call(0, method, path, single=True, **kw)
 
     async def _call(self, tries: int, method: str, path: str, *,
                           json: Optional[dict[str, Any]] = None,
@@ -252,7 +254,8 @@ class AsyncPlatinum:
                           raw: bool = False,
                           raw_response: bool = False,
                           timeout: Optional[float] = None,
-                          anonymous: bool = False) -> Any:
+                          anonymous: bool = False,
+                          single: bool = False) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -272,7 +275,7 @@ class AsyncPlatinum:
         if timeout is not None:
             kwargs["timeout"] = timeout
         # Retries (_retry.py): their waits stay inside the request's timeout.
-        once = not resendable(content, files)
+        once = single or not resendable(content, files)
         if once:
             tries = 0
         deadline = runtime.now() + retry_budget(timeout, self._timeout)
@@ -304,13 +307,16 @@ class AsyncPlatinum:
                 break
             except PlatinumError as e:
                 # A regional host that could not serve the call: the default
-                # host gets it once, before (and apart from) the retries below.
-                if routes is not None and origin != routes.home and not once:
-                    why = regional_fallback(e, method, create_region(method, path, json) is not None)
-                    if why:
-                        routes.failed(origin, path, why)
-                        origin = routes.home
-                        continue
+                # host gets it once, within the deadline, before (and apart
+                # from) the retries below.
+                if routes is not None and origin != routes.home:
+                    verdict = regional_fallback(e, method, pinned=self.api_url != routes.home,
+                                                bare=is_bare_resource(path))
+                    if verdict is not None:
+                        routes.failed(origin, path, verdict)
+                        if verdict.resend and not once and runtime.now() < deadline:
+                            origin = routes.home
+                            continue
                 if attempt < tries and should_retry(e, method):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
@@ -328,7 +334,7 @@ class AsyncPlatinum:
         except Exception:
             return r.text
         if routes is not None:
-            routes.learn(path, answer)
+            routes.learn(method, path, answer)
         return answer
 
     async def me(self) -> dict[str, Any]:

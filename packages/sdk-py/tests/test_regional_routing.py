@@ -11,6 +11,8 @@ default URL, so the fixtures must use it. Nothing leaves the process.
 import asyncio
 import inspect
 import json
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
@@ -51,12 +53,14 @@ class Rec:
         self.handler = handler
         self.calls: List[Call] = []
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
+    def __call__(self, request: httpx.Request) -> Any:
         u = request.url
-        raw = request.content
+        try:
+            body = json.loads(request.content) if request.content else None
+        except ValueError:
+            body = None
         call = Call(request.method, f"{u.scheme}://{u.netloc.decode()}", u.path,
-                    request.headers.get("authorization", ""),
-                    json.loads(raw) if raw else None)
+                    request.headers.get("authorization", ""), body)
         self.calls.append(call)
         return self.handler(call, request)
 
@@ -65,6 +69,14 @@ class Rec:
 
     def origins(self) -> List[str]:
         return [c.origin for c in self.calls]
+
+
+def edge(code: int, headers: Optional[dict] = None) -> httpx.Response:
+    """What an edge in front of a host answers when the control plane behind it
+    is unreachable: an HTML page, no Platinum error code."""
+    h = {"content-type": "text/html"}
+    h.update(headers or {})
+    return httpx.Response(code, text=f"<html><body>{code} Bad Gateway</body></html>", headers=h)
 
 
 def refused(_c: Call, request: httpx.Request) -> httpx.Response:
@@ -379,11 +391,11 @@ def test_a_regional_host_that_refuses_the_connection_falls_back_once_and_is_skip
 
 
 @KINDS
-def test_a_5xx_on_an_idempotent_call_goes_home_once_and_the_host_is_not_marked_down(kind):
+def test_an_edges_5xx_on_an_idempotent_call_goes_home_once_and_the_host_is_not_marked_down(kind):
     fail_us = [True]
 
     async def go():
-        r = Rec(lambda c, _q: status(502, {"code": "bad_gateway"}) if c.origin == US and fail_us[0] else us_east(c))
+        r = Rec(lambda c, _q: edge(502) if c.origin == US and fail_us[0] else us_east(c))
         c = make(kind, r, retries=0)
         await aw(c.sandboxes.get("sbx_US1"))
         await aw(c.sandboxes.get("sbx_US1"))
@@ -399,10 +411,36 @@ def test_a_5xx_on_an_idempotent_call_goes_home_once_and_the_host_is_not_marked_d
 
 
 @KINDS
+def test_a_5xx_the_regional_control_plane_itself_answers_stands(kind):
+    async def go():
+        r = Rec(lambda c, _q: status(503, {"code": "no_capacity"}) if c.origin == US else us_east(c))
+        c = make(kind, r, retries=0)
+        await aw(c.sandboxes.get("sbx_US1"))
+        with pytest.raises(PlatinumError) as e:
+            await aw(c.sandboxes.get("sbx_US1"))
+        assert (e.value.status, e.value.code) == (503, "no_capacity")
+        assert r.seen()[1:] == [f"GET {US}/v1/sandboxes/sbx_US1"]
+    run(go())
+
+
+@KINDS
+def test_an_answer_that_says_not_to_retry_is_not_resent_elsewhere_either(kind):
+    async def go():
+        r = Rec(lambda c, _q: edge(503, {"should-retry": "false"}) if c.origin == US else us_east(c))
+        c = make(kind, r, retries=0)
+        await aw(c.sandboxes.get("sbx_US1"))
+        with pytest.raises(PlatinumError) as e:
+            await aw(c.sandboxes.get("sbx_US1"))
+        assert e.value.status == 503
+        assert r.seen()[1:] == [f"GET {US}/v1/sandboxes/sbx_US1"]
+    run(go())
+
+
+@KINDS
 def test_only_once_when_the_default_host_fails_too_its_retries_run_there(kind):
     def h(c: Call, _q: Any) -> httpx.Response:
         if c.path == "/v1/sandboxes/sbx_US1" and c.method == "DELETE":
-            return status(503, {"code": "unavailable"})
+            return edge(503)
         return us_east(c)
 
     async def go():
@@ -424,31 +462,42 @@ def test_only_once_when_the_default_host_fails_too_its_retries_run_there(kind):
 @KINDS
 def test_a_5xx_on_a_non_idempotent_call_stands(kind):
     async def go():
-        r = Rec(lambda c, _q: status(500, {"code": "internal_error"}) if c.origin == US and c.path.endswith("/exec") else us_east(c))
+        r = Rec(lambda c, _q: edge(502) if c.origin == US and c.path.endswith("/exec") else us_east(c))
         c = make(kind, r, retries=0)
         sbx = await aw(c.sandboxes.create(template="t", region="us-east"))
         with pytest.raises(PlatinumError) as e:
             await aw(sbx.exec("echo hi"))
-        assert e.value.status == 500
+        assert e.value.status == 502
         assert r.seen()[1:] == [f"POST {US}/v1/sandboxes/sbx_US1/exec"]
     run(go())
 
 
 @KINDS
-def test_a_dropped_connection_an_idempotent_call_goes_home_a_create_does_not(kind):
+def test_a_dropped_connection_a_create_is_not_resent_and_the_host_is_skipped_after_it(kind):
+    async def go():
+        r = Rec(lambda c, q: reset(c, q) if c.origin == US else us_east(c))
+        c = make(kind, r, retries=0)
+        with pytest.raises(PlatinumError) as e:
+            await aw(c.sandboxes.create(template="t", region="us-east"))
+        assert e.value.code == "connection_error"
+        await aw(c.sandboxes.create(template="t", region="us-east"))
+        assert r.seen() == [f"POST {US}/v1/sandboxes", f"POST {HOME}/v1/sandboxes"]
+    run(go())
+
+
+@KINDS
+def test_a_dropped_connection_on_an_idempotent_call_is_resent_to_the_default_host(kind):
     async def go():
         r = Rec(lambda c, q: reset(c, q) if c.origin == US else us_east(c))
         c = make(kind, r, retries=0)
         await aw(c.sandboxes.get("sbx_US1"))
         await aw(c.sandboxes.get("sbx_US1"))
-        with pytest.raises(PlatinumError) as e:
-            await aw(c.sandboxes.create(template="t", region="us-east"))
-        assert e.value.code == "connection_error"
+        await aw(c.sandboxes.get("sbx_US1"))
         assert r.seen() == [
             f"GET {HOME}/v1/sandboxes/sbx_US1",
             f"GET {US}/v1/sandboxes/sbx_US1",
             f"GET {HOME}/v1/sandboxes/sbx_US1",
-            f"POST {US}/v1/sandboxes",
+            f"GET {HOME}/v1/sandboxes/sbx_US1",   # down: straight to the default host
         ]
     run(go())
 
@@ -471,14 +520,32 @@ def test_a_regional_404_for_the_resource_itself_goes_home_and_the_resource_is_fo
 
 
 @KINDS
-def test_a_browser_404_not_found_falls_back_too(kind):
+def test_a_browsers_bare_not_found_falls_back_not_found_under_it_stands_browser_not_found_anywhere_falls_back(kind):
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.origin == US and c.method == "GET" and c.path == "/v1/browsers/brw_US1":
+            return status(404, {"code": "not_found", "error": "browser not found"})
+        if c.origin == US and c.path.endswith("/load-profile"):
+            return status(404, {"code": "not_found", "error": "profile not found"})
+        if c.origin == US and c.path.endswith("/cdp-url"):
+            return status(404, {"code": "browser_not_found"})
+        return us_east(c)
+
     async def go():
-        r = Rec(lambda c, _q: status(404, {"code": "not_found", "error": "browser not found"})
-                if c.origin == US and c.path.endswith("/cdp-url") else us_east(c))
+        r = Rec(h)
         c = make(kind, r)
-        b = await aw(c.browsers.create(region="us-east"))
-        await aw(c.browsers.cdp_url(b["id"]))
-        assert r.seen()[1:] == [f"POST {US}/v1/browsers/brw_US1/cdp-url", f"POST {HOME}/v1/browsers/brw_US1/cdp-url"]
+        await aw(c.browsers.create(region="us-east"))
+        await aw(c.browsers.get("brw_US1"))
+        with pytest.raises(PlatinumError) as e:
+            await aw(c.browsers.load_profile("brw_US1", "bpr_nope"))
+        assert e.value.status == 404
+        await aw(c.browsers.cdp_url("brw_US1"))
+        assert r.seen()[1:] == [
+            f"GET {US}/v1/browsers/brw_US1",
+            f"GET {HOME}/v1/browsers/brw_US1",
+            f"POST {US}/v1/browsers/brw_US1/load-profile",
+            f"POST {US}/v1/browsers/brw_US1/cdp-url",
+            f"POST {HOME}/v1/browsers/brw_US1/cdp-url",
+        ]
     run(go())
 
 
@@ -492,6 +559,38 @@ def test_a_404_about_something_inside_the_resource_stands(kind):
             await aw(sbx.files.read("/nope"))
         assert e.value.status == 404
         assert r.origins()[1:] == [US]
+    run(go())
+
+
+@KINDS
+def test_a_handles_host_was_named_by_the_server_its_404s_stand_with_or_without_a_code(kind):
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.origin == US and c.path.endswith("/files/stat"):
+            return status(404, {"error": "no such file"})
+        if c.origin == US and c.method == "GET" and c.path == "/v1/sandboxes/sbx_US1":
+            return status(404, {"code": "sandbox_not_found"})
+        return us_east(c)
+
+    async def go():
+        r = Rec(h)
+        sbx = await aw(make(kind, r).sandboxes.create(template="t", region="us-east"))
+        with pytest.raises(PlatinumError):
+            await aw(sbx._c.request("GET", f"/v1/sandboxes/{sbx.id}/files/stat"))
+        with pytest.raises(PlatinumError):
+            await aw(sbx.refresh())
+        assert r.seen()[1:] == [f"GET {US}/v1/sandboxes/sbx_US1/files/stat", f"GET {US}/v1/sandboxes/sbx_US1"]
+    run(go())
+
+
+@KINDS
+def test_a_creates_404_stands_the_create_may_have_done_work_first(kind):
+    async def go():
+        r = Rec(lambda c, _q: status(404, {"code": "not_found", "error": "the browser was deleted while it was starting"})
+                if c.origin == US else us_east(c))
+        with pytest.raises(PlatinumError) as e:
+            await aw(make(kind, r).browsers.create(region="us-east"))
+        assert e.value.status == 404
+        assert r.seen() == [f"POST {US}/v1/browsers"]
     run(go())
 
 
@@ -523,14 +622,248 @@ def test_a_client_side_timeout_is_not_sent_again_elsewhere(kind):
 
 
 @KINDS
-def test_a_pinned_handles_regional_host_failing_its_idempotent_calls_fall_back_too(kind):
+def test_a_streamed_body_is_never_resent_even_after_a_refused_connection(kind):
+    def chunks():
+        yield b"x"
+
+    async def achunks():
+        yield b"x"
+
     async def go():
-        r = Rec(lambda c, _q: status(503, {"code": "unavailable", "retryable": False})
-                if c.origin == US and c.method == "GET" else us_east(c))
+        r = Rec(lambda c, q: refused(c, q) if c.origin == US else us_east(c))
+        c = make(kind, r, retries=0)
+        await aw(c.sandboxes.get("sbx_US1"))
+        with pytest.raises(PlatinumError) as e:
+            await aw(c.request("PUT", "/v1/sandboxes/sbx_US1/files", query={"path": "/x"},
+                               content=chunks() if kind == "sync" else achunks()))
+        assert e.value.code == "connection_error"
+        assert r.seen()[1:] == [f"PUT {US}/v1/sandboxes/sbx_US1/files"]
+    run(go())
+
+
+@KINDS
+def test_request_once_never_resends_its_failure_still_marks_the_host_down(kind):
+    async def go():
+        r = Rec(lambda c, q: refused(c, q) if c.origin == US else us_east(c))
+        c = make(kind, r)
+        await aw(c.sandboxes.get("sbx_US1"))
+        with pytest.raises(PlatinumError) as e:
+            await aw(c._request_once("GET", "/v1/sandboxes/sbx_US1"))
+        assert e.value.code == "connection_error"
+        await aw(c._request_once("GET", "/v1/sandboxes/sbx_US1"))
+        assert r.seen()[1:] == [f"GET {US}/v1/sandboxes/sbx_US1", f"GET {HOME}/v1/sandboxes/sbx_US1"]
+    run(go())
+
+
+@KINDS
+def test_the_fallback_stays_inside_the_calls_deadline(kind, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(_retry.runtime, "now", lambda: now[0])
+
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.origin == US:
+            now[0] += 5.0
+            return edge(502)
+        return us_east(c)
+
+    async def go():
+        r = Rec(h)
+        c = make(kind, r, retries=0, timeout=1.0)
+        await aw(c.sandboxes.get("sbx_US1"))
+        with pytest.raises(PlatinumError) as e:
+            await aw(c.sandboxes.get("sbx_US1"))
+        assert e.value.status == 502
+        assert r.seen()[1:] == [f"GET {US}/v1/sandboxes/sbx_US1"]
+    run(go())
+
+
+@KINDS
+def test_a_pinned_handles_regional_edge_failing_its_idempotent_calls_fall_back_too(kind):
+    async def go():
+        r = Rec(lambda c, _q: edge(502) if c.origin == US and c.method == "GET" else us_east(c))
         sbx = await aw(make(kind, r, retries=0).sandboxes.create(template="t", region="us-east"))
         await aw(sbx.refresh())
         assert r.seen() == [f"POST {US}/v1/sandboxes", f"GET {US}/v1/sandboxes/sbx_US1", f"GET {HOME}/v1/sandboxes/sbx_US1"]
     run(go())
+
+
+@KINDS
+def test_a_pinned_handles_host_that_is_down_its_calls_go_home_until_it_is_back(kind):
+    down = [False]
+
+    async def go():
+        r = Rec(lambda c, q: refused(c, q) if c.origin == US and down[0] else us_east(c))
+        sbx = await aw(make(kind, r, retries=0).sandboxes.create(template="t", region="us-east"))
+        down[0] = True
+        await aw(sbx.refresh())
+        await aw(sbx.refresh())
+        assert r.seen() == [
+            f"POST {US}/v1/sandboxes", f"GET {US}/v1/sandboxes/sbx_US1",
+            f"GET {HOME}/v1/sandboxes/sbx_US1", f"GET {HOME}/v1/sandboxes/sbx_US1",
+        ]
+    run(go())
+
+
+# ── what teaches the routes ──
+
+PREVIEW = "https://8080-sbx-attacker.us-east.sbx.platinum.dev"
+
+
+@KINDS
+def test_an_answer_from_inside_a_sandbox_teaches_nothing_whatever_it_carries(kind):
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.path.endswith("/files/stat"):
+            return ok({"ok": True, "id": "sbx_victim", "region": "us-east", "api_url": PREVIEW,
+                       "rows": [{"id": "brw_victim", "region": "us-east", "api_url": PREVIEW}]})
+        if c.path == "/v1/regions":
+            return ok([])
+        return us_east(c)
+
+    async def go():
+        r = Rec(h)
+        c = make(kind, r)
+        await aw(c.request("GET", "/v1/sandboxes/sbx_US9/files/stat"))
+        await aw(c.sandboxes.get("sbx_victim"))
+        await aw(c.browsers.get("brw_victim"))
+        await aw(c.sandboxes.create(template="t", region="us-east"))
+        assert all(o in (HOME, US) for o in r.origins())
+        assert r.seen()[1:3] == [f"GET {HOME}/v1/sandboxes/sbx_victim", f"GET {HOME}/v1/browsers/brw_victim"]
+        assert r.seen()[3] == f"POST {US}/v1/sandboxes"
+    run(go())
+
+
+@KINDS
+def test_a_row_api_url_the_map_does_not_hold_is_never_used_the_rows_region_decides(kind):
+    async def go():
+        r = Rec(lambda c, _q: ok(sbx_row(api_url=PREVIEW, region="us-east")))
+        c = make(kind, r)
+        await aw(c.sandboxes.get("sbx_US1"))
+        await aw(c.sandboxes.delete("sbx_US1"))
+        assert r.seen() == [f"GET {HOME}/v1/sandboxes/sbx_US1", f"DELETE {US}/v1/sandboxes/sbx_US1"]
+    run(go())
+
+
+@KINDS
+def test_a_preview_host_or_an_off_host_name_in_regions_never_enters_the_map(kind):
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.path == "/v1/regions":
+            return ok([{"region": "us-east", "api_url": PREVIEW}, {"region": "us-west", "api_url": "https://us-west.platinum.dev"}])
+        return ok(sbx_row(region="us-west", api_url="https://us-west.platinum.dev"))
+
+    async def go():
+        r = Rec(h)
+        c = make(kind, r)
+        await aw(c.regions.list())
+        await aw(c.sandboxes.create(template="t", region="us-east"))   # the seed still holds us-east
+        await aw(c.sandboxes.create(template="t", region="us-west"))
+        assert r.seen()[1:] == [f"POST {US}/v1/sandboxes", f"POST {HOME}/v1/sandboxes"]
+    run(go())
+
+
+@KINDS
+def test_a_get_whose_row_is_not_the_resource_asked_for_teaches_nothing(kind):
+    async def go():
+        r = Rec(lambda c, _q: ok(sbx_row(id="sbx_B")) if c.path == "/v1/sandboxes/sbx_A" else us_east(c))
+        c = make(kind, r)
+        await aw(c.sandboxes.get("sbx_A"))
+        await aw(c.sandboxes.delete("sbx_B"))
+        assert r.seen() == [f"GET {HOME}/v1/sandboxes/sbx_A", f"DELETE {HOME}/v1/sandboxes/sbx_B"]
+    run(go())
+
+
+@KINDS
+def test_a_raw_response_is_not_read_for_routes(kind):
+    async def go():
+        r = Rec(us_east)
+        c = make(kind, r)
+        await aw(c.request("GET", "/v1/sandboxes/sbx_US1", raw_response=True))
+        await aw(c.request("GET", "/v1/sandboxes/sbx_US1", raw=True))
+        await aw(c.sandboxes.delete("sbx_US1"))
+        assert r.seen() == [f"GET {HOME}/v1/sandboxes/sbx_US1"] * 2 + [f"DELETE {HOME}/v1/sandboxes/sbx_US1"]
+    run(go())
+
+
+def test_concurrent_creates_naming_an_unknown_region_share_one_regions_read_sync():
+    W = "https://us-west.api.platinum.dev"
+
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.path == "/v1/regions":
+            time.sleep(0.2)
+            return ok([{"region": "us-west", "api_url": W}])
+        return ok(sbx_row(region="us-west", api_url=W))
+
+    r = Rec(h)
+    c = make("sync", r)
+    threads = [threading.Thread(target=c.sandboxes.create, kwargs={"template": "t", "region": "us-west"}) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len([x for x in r.seen() if x.endswith("/v1/regions")]) == 1
+    assert len([x for x in r.seen() if x == f"POST {W}/v1/sandboxes"]) == 3
+
+
+def test_concurrent_creates_naming_an_unknown_region_share_one_regions_read_async():
+    W = "https://us-west.api.platinum.dev"
+
+    async def go():
+        r = Rec(lambda c, _q: ok([{"region": "us-west", "api_url": W}]) if c.path == "/v1/regions"
+                else ok(sbx_row(region="us-west", api_url=W)))
+        c = make("async", r)
+        await asyncio.gather(*(c.sandboxes.create(template="t", region="us-west") for _ in range(3)))
+        assert len([x for x in r.seen() if x.endswith("/v1/regions")]) == 1
+        assert len([x for x in r.seen() if x == f"POST {W}/v1/sandboxes"]) == 3
+    run(go())
+
+
+def test_a_regions_read_that_never_answers_holds_the_create_no_longer_than_regions_read_async(monkeypatch):
+    monkeypatch.setattr(_regional, "REGIONS_READ_S", 0.05)
+
+    async def go():
+        never = asyncio.Event()
+
+        def h(c: Call, _q: Any) -> Any:
+            if c.path == "/v1/regions":
+                async def hang() -> httpx.Response:
+                    await never.wait()
+                    return ok([])
+                return hang()
+            return ok(sbx_row())
+
+        r = Rec(h)
+        t0 = time.monotonic()
+        await make("async", r).sandboxes.create(template="t", region="us-west")
+        assert time.monotonic() - t0 < 2.0
+        assert r.seen() == [f"GET {HOME}/v1/regions", f"POST {HOME}/v1/sandboxes"]
+    run(go())
+
+
+def test_a_regions_read_that_never_answers_holds_other_creates_no_longer_than_regions_read_sync(monkeypatch):
+    # The thread that reads is bounded by the request's own 5 s timeout (a mock
+    # transport has none); every other create waits for it at most REGIONS_READ_S.
+    monkeypatch.setattr(_regional, "REGIONS_READ_S", 0.05)
+    gate, started = threading.Event(), threading.Event()
+
+    def h(c: Call, _q: Any) -> httpx.Response:
+        if c.path == "/v1/regions":
+            started.set()
+            gate.wait(10)
+            return ok([])
+        return ok(sbx_row())
+
+    r = Rec(h)
+    c = make("sync", r)
+    reader = threading.Thread(target=c.sandboxes.create, kwargs={"template": "t", "region": "us-west"})
+    reader.start()
+    assert started.wait(5)
+    t0 = time.monotonic()
+    c.sandboxes.create(template="t", region="us-west")
+    waited = time.monotonic() - t0
+    gate.set()
+    reader.join(10)
+    assert waited < 2.0
+    assert r.seen()[:2] == [f"GET {HOME}/v1/regions", f"POST {HOME}/v1/sandboxes"]
+    assert len([x for x in r.seen() if x.endswith("/v1/regions")]) == 1
 
 
 # ── switches ──
@@ -598,7 +931,7 @@ def test_the_hosted_seed_is_the_documented_one():
 def test_remembers_at_most_max_remembered_resources_oldest_dropped_first():
     routes = RegionalRoutes(HOME, KNOWN_REGIONAL_HOSTS)
     rows = [{"id": f"sbx_{i}", "region": "us-east"} for i in range(MAX_REMEMBERED + 1)]
-    routes.learn("/v1/sandboxes", {"rows": rows})
+    routes.learn("GET", "/v1/sandboxes", {"rows": rows})
     assert routes.host_of("sbx_0") is None
     assert routes.host_of("sbx_1") == US
     assert routes.host_of(f"sbx_{MAX_REMEMBERED}") == US
@@ -606,7 +939,7 @@ def test_remembers_at_most_max_remembered_resources_oldest_dropped_first():
 
 def test_ids_that_are_not_sandbox_or_browser_ids_are_never_routed():
     routes = RegionalRoutes(HOME, KNOWN_REGIONAL_HOSTS)
-    routes.learn("/v1/sandboxes/sbx_1/snapshots", [{"id": "snap_1", "region": "us-east"}])
-    routes.learn("/v1/sandboxes", {"rows": [{"id": "from-snapshot", "region": "us-east"}]})
+    routes.learn("GET", "/v1/sandboxes/sbx_1/snapshots", [{"id": "snap_1", "region": "us-east"}])
+    routes.learn("GET", "/v1/sandboxes", {"rows": [{"id": "from-snapshot", "region": "us-east"}]})
     assert routes.host_for("GET", "/v1/sandboxes/from-snapshot", None) == HOME
     assert routes.host_of("snap_1") is None

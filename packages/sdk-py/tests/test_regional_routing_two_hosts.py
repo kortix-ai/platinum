@@ -35,7 +35,8 @@ class World:
         self.rows: Dict[str, Dict[str, Any]] = {}
         self.hits: Dict[str, List[str]] = {"eu-west": [], "us-east": []}
         self.forwards = 0
-        self.regional_status = 0    # when set, the regional host answers every client request with it
+        self.regional_status = 0    # when set, the regional EDGE answers every client request with it (no Platinum code)
+        self.cp_status = 0          # when set, the regional CONTROL PLANE answers every request with it (a Platinum code)
         self.seq = 0
         self.home = ""
         self.regional = ""          # where the regional control plane listens (the default host forwards here)
@@ -67,6 +68,14 @@ def _control_plane(mine: str) -> type:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_html(self, status: int) -> None:
+            raw = f"<html>{status} Bad Gateway</html>".encode()
+            self.send_response(status)
+            self.send_header("content-type", "text/html")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def _body(self) -> Optional[Dict[str, Any]]:
             n = int(self.headers.get("content-length") or 0)
             return json.loads(self.rfile.read(n)) if n else None
@@ -86,7 +95,10 @@ def _control_plane(mine: str) -> type:
                 W.hits[mine].append(f"{self.command} {path}")
             # A failing regional edge: requests from clients fail, the control planes' own hop does not.
             if mine == "us-east" and W.regional_status and self.headers.get("x-pt-proxied") != "1":
-                return self._send(W.regional_status, {"code": "unavailable", "retryable": False})
+                return self._send_html(W.regional_status)
+            # The regional control plane itself refusing: every caller, forwarded or not, gets the same answer.
+            if mine == "us-east" and W.cp_status:
+                return self._send(W.cp_status, {"code": "no_capacity", "error": "no placeable host"})
             if path == "/v1/regions":
                 return self._send(200, [{"region": "eu-west", "label": "EU West", "api_url": W.home},
                                         {"region": "us-east", "label": "US East", "api_url": W.public_regional}])
@@ -265,6 +277,20 @@ def test_a_regional_5xx_on_a_read_the_default_host_serves_it_once(kind):
 
 
 @KINDS
+def test_the_regional_control_planes_own_503_stands_the_default_host_would_only_forward_it_back(kind):
+    async def go():
+        c = client(kind)
+        sbx = await aw(c.sandboxes.create(template="t", region="us-east"))
+        W.cp_status = 503
+        before = len(W.hits["eu-west"])
+        with pytest.raises(PlatinumError) as e:
+            await aw(c.sandboxes.get(sbx.id))
+        assert (e.value.status, e.value.code) == (503, "no_capacity")
+        assert len(W.hits["eu-west"]) == before
+    asyncio.run(go())
+
+
+@KINDS
 def test_a_regional_5xx_on_exec_is_not_resent_the_command_may_have_run(kind):
     async def go():
         c = client(kind)
@@ -281,9 +307,10 @@ def test_a_regional_5xx_on_exec_is_not_resent_the_command_may_have_run(kind):
 def test_a_resource_the_regional_host_does_not_have_is_found_through_the_default_host(kind):
     async def go():
         c = client(kind)
+        await aw(c.regions.list())                       # the region map: us-east -> the regional host
         eu = await aw(c.sandboxes.create(template="t"))
-        # Teach the SDK a wrong home for it, as a stale answer would.
-        c._routes.learn("/v1/sandboxes", {"rows": [{"id": eu.id, "region": "us-east", "api_url": W.regional}]})
+        # Teach the SDK a wrong home for it, as a stale list row would.
+        c._routes.learn("GET", "/v1/sandboxes", {"rows": [{"id": eu.id, "region": "us-east", "api_url": W.regional}]})
         got = await aw(c.sandboxes.get(eu.id))
         assert got["id"] == eu.id
         assert W.hits["us-east"] == [f"GET /v1/sandboxes/{eu.id}"]

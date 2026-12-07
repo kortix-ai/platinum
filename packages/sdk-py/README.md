@@ -85,8 +85,8 @@ us-east control plane. With the default `api_url`, the client skips that hop:
 - a create that names no region, lists, templates, profiles, keys and everything else stay on `api_url`.
 
 Each region's host comes from the API (`api_url` on `regions.list()` rows and on sandbox rows), seeded with
-`platinum.KNOWN_REGIONAL_HOSTS`. If the regional host cannot be reached, answers 5xx to a read, or does not have
-the resource (404), the call goes to `api_url` once. A custom `api_url` turns routing off unless you pass
+`platinum.KNOWN_REGIONAL_HOSTS`; only the default host and names under it are used. If the regional host cannot be
+reached, its edge answers a read with a 5xx, or it does not have the resource (404), the call goes to `api_url` once. A custom `api_url` turns routing off unless you pass
 `regional_routing=True`; `regional_routing=False` or `PLATINUM_REGIONAL_ROUTING=0` keeps every call on `api_url`
 (a sandbox handle still pins to the sandbox's own `api_url`, as before). The async client takes the same option.
 
