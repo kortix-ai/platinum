@@ -924,6 +924,27 @@ URL again); three failures within an hour answer `409 browser_cdp_restrict_stale
 browser has to be recreated. An upgrade that waited too long for another one's lock, or whose exec
 never answered, is not counted.
 
+**Generation 5 (#4281, 2026-12-07).** The restricted policy stops filling saved passwords, addresses
+and cards into pages (`PasswordManagerBlocklist`), and blocks the File System Access API. Every
+restricted browser created before it moves to generation 5 once:
+
+- **Running:** at its next CDP URL, live link or resume, or at the sweep. Its Chromium restarts
+  once, so its open tabs close and its CDP connections drop. The client connects again with the new
+  URL.
+- **Paused:** it is never woken by a connection while stale. Its owner resumes it explicitly
+  (`POST /v1/browsers/{id}/resume`, which upgrades it), then asks for a CDP URL. A `cdp-url` for it
+  answers 409 `browser_not_running` until then.
+- **Active hand-offs:** roll it, and run the sweep, outside them. The restart takes the page the
+  person is on, and the hand-off's links stop working with the sweep.
+
+Then run the sweep above in each region (dry run first).
+
+**Sealed browsers with full CDP (#4282).** A browser that holds a sealed profile's state but whose
+CDP is not restricted gets no new CDP URL, live link or resume. `POST
+/internal/admin/browsers/sealed-full-cdp-revoke` (a dry run unless `?dry_run=false`) cuts off the
+URLs of the ones still live and restarts a running one's CDP proxy. Production had none on
+2026-12-07.
+
 ---
 
 ## 7. What to read when
