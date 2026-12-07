@@ -197,6 +197,9 @@ type Daemon struct {
 	// segc: the decoded map segments, shared by the maps that loaded them
 	// (lazymap.go).
 	segc segCache
+	// mapGCSegs: the segments each cached image names, as the last map
+	// cache pass parsed them (mapgc.go). Only that pass touches it.
+	mapGCSegs map[string][]string
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
@@ -1121,6 +1124,9 @@ func (d *Daemon) loadImageLazy(ctx context.Context, org, volumeID string, ref Co
 	}
 	cachePath := filepath.Join(d.cfg.DataDir, "images", ref.ImageSha)
 	raw, err := os.ReadFile(cachePath)
+	if err == nil {
+		touchCached(cachePath, time.Now()) // a use: kept imageKeepAge from now (mapgc.go)
+	}
 	if err != nil || sum(raw).String() != ref.ImageSha {
 		if d.cfg.Objects == nil {
 			return nil, nil, ErrStoreDisabled

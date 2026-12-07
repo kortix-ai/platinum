@@ -283,6 +283,75 @@ describe('prepare', () => {
 });
 
 describe('run', () => {
+  // A stage's start whose answer is lost may already be running: it is never
+  // started a second time on a guess (a CI stage that runs twice).
+  test('a start refused before it ran is retried with the same key; one process', async () => {
+    setup();
+    const e = env();
+    await prepareStage(ctx(e));
+    api.opts.startFailures = [503];
+    const before = api.starts;
+    expect(await runStage(ctx(e), script('s', 'echo once'), 'step_script')).toBe(0);
+    const starts = api.callsTo('POST', /\/processes$/).slice(-2);
+    expect(new Set(starts.map((c) => c.headers['idempotency-key'])).size).toBe(1);
+    expect(starts[0]!.headers['idempotency-key']).toMatch(/^gitlab-step_script-/);
+    expect(api.starts - before).toBe(1);
+  });
+
+  test('a start whose answer was lost is found running and followed, not started again', async () => {
+    setup();
+    const e = env();
+    await prepareStage(ctx(e));
+    api.opts.startFailures = ['lost'];
+    const before = api.starts;
+    out = '';
+    expect(await runStage(ctx(e), script('s', 'echo once'), 'step_script')).toBe(0);
+    expect(api.starts - before).toBe(1);
+    expect(out).toContain('once');
+  });
+
+  test('found by its script path even under the API\'s argv prefix (env -u for unset keys)', async () => {
+    setup({ argvPrefix: ['env', '-u', 'OLD_KEY'] });
+    const e = env();
+    await prepareStage(ctx(e));
+    api.opts.startFailures = ['unknown'];   // started, and a keyed retry would only get 409
+    const before = api.starts;
+    expect(await runStage(ctx(e), script('s', 'echo once'), 'step_script')).toBe(0);
+    expect(api.starts - before).toBe(1);
+  });
+
+  test('a lost start the API cannot place: retried with the key, answered the original handle', async () => {
+    setup();
+    const e = env();
+    await prepareStage(ctx(e));
+    api.opts.startFailures = ['lost'];
+    api.procsHiddenFromList = true;     // the list does not show it (e.g. it cannot be read)
+    const before = api.starts;
+    expect(await runStage(ctx(e), script('s', 'echo once'), 'step_script')).toBe(0);
+    expect(api.starts - before).toBe(1);
+  });
+
+  test('a lost start with no recorded outcome is a system failure, never a second run', async () => {
+    setup();
+    const e = env();
+    await prepareStage(ctx(e));
+    api.opts.startFailures = ['unknown'];
+    api.procsHiddenFromList = true;
+    const before = api.starts;
+    await expect(runStage(ctx(e), script('s', 'echo once'), 'step_script')).rejects.toBeInstanceOf(SystemFailure);
+    expect(api.starts - before).toBe(1);
+  });
+
+  test('an API that ignores start keys: an ambiguous start is a system failure, and what the retry started is killed', async () => {
+    setup({ ignoreProcessKeys: true });
+    const e = env();
+    await prepareStage(ctx(e));
+    api.opts.startFailures = ['lost'];
+    api.procsHiddenFromList = true;
+    await expect(runStage(ctx(e), script('s', 'echo once'), 'step_script')).rejects.toBeInstanceOf(SystemFailure);
+    expect(api.callsTo('DELETE', /\/processes\/[^/]+$/)).toHaveLength(1);
+  });
+
   test('output survives a torn stream: resumed from the offsets, nothing lost or repeated', async () => {
     setup({ cutStreamAfterBytes: 7 });
     const e = env();

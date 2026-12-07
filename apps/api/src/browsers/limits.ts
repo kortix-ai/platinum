@@ -36,8 +36,8 @@ import { and, count, eq, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
-import { BROWSER_SANDBOX } from './image';
-import { K, browserDefaultPlatform, browserIdleTimeoutDefault } from '../config';
+import { BROWSER_SANDBOX, browserSpec } from './image';
+import { K, browserDefaultPlatform, browserIdleTimeoutDefault, browserVcpuFor } from '../config';
 import { meterPrice } from '../meterCharge';
 import { quotedPrices } from '../billingFinalize';
 import { effectiveOrgPool, orgPoolUsage, regionSupply } from '../orgPool';
@@ -153,10 +153,11 @@ export function idleTimeoutFor(auth: AuthCtx, asked: number | undefined): number
  * disk (off, disk is free and quotedPrices prices it at 0). A client multiplies it by a run time to
  * show what a browser costs.
  */
-export function browserPrices(): { residential_gib_usd: number; egress_gib_usd: number; running_hour_usd: number } {
+export function browserPrices(size: { cpu: number; ram_mb: number; disk_gb: number } = BROWSER_SANDBOX): { residential_gib_usd: number; egress_gib_usd: number; running_hour_usd: number } {
   const p = quotedPrices();
-  const perSecond = BROWSER_SANDBOX.cpu * p.cpu + (BROWSER_SANDBOX.ram_mb / 1024) * p.ram;
-  const microsPerHour = perSecond * 3600 + BROWSER_SANDBOX.disk_gb * p.storage;
+  // `size`: the org's browser (image.ts browserSpec at config.ts browserVcpuFor), billed as the sandbox it is.
+  const perSecond = size.cpu * p.cpu + (size.ram_mb / 1024) * p.ram;
+  const microsPerHour = perSecond * 3600 + size.disk_gb * p.storage;
   return {
     residential_gib_usd: meterPrice(K.RESIDENTIAL_PRICE) / 1_000_000,
     egress_gib_usd: meterPrice(K.EGRESS_PRICE) / 1_000_000,
@@ -176,11 +177,11 @@ export async function runningBrowsers(orgId: string): Promise<number> {
   return Number(n);
 }
 
-/** Browsers of one size that fit in `room` of each resource. */
-const fit = (room: { cpu: number; ramMb: number; diskGb: number }) => Math.max(0, Math.min(
-  Math.floor(room.cpu / BROWSER_SANDBOX.cpu),
-  Math.floor(room.ramMb / BROWSER_SANDBOX.ram_mb),
-  Math.floor(room.diskGb / BROWSER_SANDBOX.disk_gb),
+/** Browsers of one size (the org's, default BROWSER_SANDBOX) that fit in `room` of each resource. */
+const fit = (room: { cpu: number; ramMb: number; diskGb: number }, size: { cpu: number; ram_mb: number; disk_gb: number } = BROWSER_SANDBOX) => Math.max(0, Math.min(
+  Math.floor(room.cpu / size.cpu),
+  Math.floor(room.ramMb / size.ram_mb),
+  Math.floor(room.diskGb / size.disk_gb),
 ));
 
 /** `available`: what the org's pool has room for, and no more than the region's hosts take now
@@ -223,11 +224,15 @@ export async function browserLimits(auth: AuthCtx) {
   ]);
   const pool = effectiveOrgPool(auth.orgId, supply);
   const cap = { cpu: pool.maxTotalCpu, ramMb: pool.maxTotalRamMb, diskGb: pool.maxTotalDiskGb };
+  // The org's browser size (config.ts browserVcpuFor: 2 vCPU, or 4 for an org granted it).
+  const size = browserSpec('headless', browserVcpuFor(auth.orgId)).sandbox;
   return {
     running,
-    max_running: fit(cap),
-    available: availableBrowsers(fit({ cpu: cap.cpu - used.cpu, ramMb: cap.ramMb - used.ramMb, diskGb: cap.diskGb - used.diskGb }), room),
-    browser_size: { cpu: BROWSER_SANDBOX.cpu, ram_mb: BROWSER_SANDBOX.ram_mb, disk_gb: BROWSER_SANDBOX.disk_gb },
+    max_running: fit(cap, size),
+    // The region's room is counted in default-size browsers (capacity.ts): a bigger one takes that many of them.
+    available: availableBrowsers(fit({ cpu: cap.cpu - used.cpu, ramMb: cap.ramMb - used.ramMb, diskGb: cap.diskGb - used.diskGb }, size),
+      room === null ? null : Math.floor((room * BROWSER_SANDBOX.cpu) / size.cpu)),
+    browser_size: { cpu: size.cpu, ram_mb: size.ram_mb, disk_gb: size.disk_gb },
     pool: {
       cpu: { used: used.cpu, cap: cap.cpu },
       ram_mb: { used: used.ramMb, cap: cap.ramMb },
@@ -237,6 +242,6 @@ export async function browserLimits(auth: AuthCtx) {
     // What a create's fingerprint presents when neither it nor its profile names a platform.
     default_platform: browserDefaultPlatform(),
     max_duration_minutes_max: MAX_DURATION_MAX,
-    prices: browserPrices(),
+    prices: browserPrices(size),
   };
 }

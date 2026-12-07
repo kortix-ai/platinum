@@ -4,7 +4,7 @@
 // grant, the live-runner cap, and finish (caches kept or discarded, the VM
 // deleted). Cache copies use a fake copy maker (volumes need object storage).
 
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -16,7 +16,8 @@ import { sizeFor } from './labels';
 import { DENY_OUT_MAX } from './image';
 import { ORG_MAX_RUNNERS } from './vm';
 import { API_CACHE_REPO } from './sticky';
-import { __finishTest, planDeps, planRunner, withRunnerDeny, RUNNER_TTL_DEFAULT_S, type PlanDeps } from './apiRunner';
+import { __bindTest, __finishTest, planDeps, planRunner, withRunnerCreate, withRunnerDeny, RUNNER_TTL_DEFAULT_S, type PlanDeps } from './apiRunner';
+import { bindCaches } from './apiCaches';
 import type { CacheCopy } from './apiCaches';
 import type { PeerCounts } from './runnerPeers';
 import { parseBlocklist, resetBlocklist, resolvePools, setResolver } from './blocklist';
@@ -469,6 +470,28 @@ dbTest('the live-runner cap counts API runners and refuses past it', async () =>
   await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
 });
 
+// The other order (P2-a): GitHub runner VMs first, then an API create.
+dbTest('GitHub runner VMs count against the org limit: an API create past it is refused', async () => {
+  await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...prev, [org]: { ...prev[org], maxRunners: 2 } }, 'apiRunner.int.test');
+  await loadConfig();
+  const ids = [`rvm_cap_${Date.now()}_1`, `rvm_cap_${Date.now()}_2`];
+  try {
+    for (const id of ids) {
+      await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state)
+               VALUES (${id}, ${org}, 'acme/api', 'platinum-2vcpu-ubuntu-2404', ${id}, 'idle')`;
+    }
+    const r = await call('POST', '', { runner: { size: '2vcpu' } });
+    expect(r.status).toBe(429);
+    expect((await r.json() as any).code).toBe('runner_limit');
+  } finally {
+    await pg`DELETE FROM runner_vms WHERE sandbox_id IN ${pg(ids)}`;
+    await setConfig(K.ORG_OVERRIDES, prev, 'apiRunner.int.test');
+    await loadConfig();
+  }
+});
+
 dbTest('creates racing for the last runner slots never leave the org over its cap', async () => {
   await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
   const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
@@ -579,4 +602,79 @@ dbTest('runners.host_pool_fallback off: a runner create asks for its pool with n
   } finally {
     __setConfigValueForTest(K.RUNNERS_HOST_POOL_FALLBACK, undefined);
   }
+});
+
+// P2-b: a runner VM's resize is held to the runner size limit, as its create is.
+dbTest('resize of an API runner VM past its runner vCPU limit is refused; an ordinary sandbox is not held to it', async () => {
+  const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...prev, [org]: { ...prev[org], apiRunnerMaxCpu: 2 } }, 'apiRunner.int.test');
+  await loadConfig();
+  try {
+    const runner = await makeSandbox(pg, { orgId: org, templateId: userTpl, hostId: host }, { state: 'stopped' });
+    await pg`UPDATE sandboxes SET cpu = 2, metadata = ${pg.json({ runner: 'api' })} WHERE id = ${runner}`;
+    const r = await call('POST', `/${runner}/resize`, { cpu: 4 });
+    expect(r.status).toBe(403);
+    expect(await r.json()).toMatchObject({ code: 'runner_size_over_cap', cap: 2, requested: 4 });
+    const plain = await makeSandbox(pg, { orgId: org, templateId: userTpl, hostId: host }, { state: 'stopped' });
+    await pg`UPDATE sandboxes SET cpu = 2 WHERE id = ${plain}`;
+    const p = await call('POST', `/${plain}/resize`, { cpu: 4 });
+    expect((await p.json() as any).code).not.toBe('runner_size_over_cap');
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, prev, 'apiRunner.int.test');
+    await loadConfig();
+  }
+});
+
+// P2-d: a create answers success only with every cache copy bound to its VM.
+describe('cache copies bound before the create answers', () => {
+  const wrap = new Hono<{ Variables: { auth: any } }>();
+  wrap.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, orgRole: 'owner', apiKeyId: null, scopes: ['*'] }); await next(); });
+  wrap.post('/', (c) => withRunnerCreate(c, async () => {
+    const id = await makeSandbox(pg, { orgId: org, templateId: tpl2404, hostId: host }, { state: 'running' });
+    await pg`UPDATE sandboxes SET metadata = ${pg.json({ runner: 'api' })} WHERE id = ${id}`;
+    return c.json({ id, state: 'running', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+  }));
+  const create = () => wrap.request('/', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runner: { size: '2vcpu', caches: [{ tag: 'deps', path: '/c' }] } }) });
+  const realBind = __bindTest.bind;
+
+  dbTest('a copy that cannot be bound fails the create and deletes the VM; the copies are discarded', async () => {
+    Object.assign(planDeps, { lease: fakeLease, volumesRefusal: () => null });
+    const deleted: string[] = [];
+    __finishTest.dispatch = async (_a, method, path) => { if (method === 'DELETE') deleted.push(path.slice(1)); return { status: 200, body: {} }; };
+    let tries = 0;
+    __bindTest.bind = async (_o, ids) => { tries++; return ids; };     // never bound
+    try {
+      const r = await create();
+      expect(r.status).toBe(503);
+      const b = await r.json() as any;
+      expect(b).toMatchObject({ code: 'cache_bind_failed', deleted: true });
+      expect(deleted).toEqual([b.sandbox_id]);
+      expect(tries).toBe(3);
+      const [l] = await pg`SELECT state, sandbox_id FROM runner_sticky_leases WHERE org_id = ${org} ORDER BY created_at DESC LIMIT 1`;
+      expect(l!.state).toBe('discarding');
+    } finally {
+      __bindTest.bind = realBind; __finishTest.dispatch = realDispatch; Object.assign(planDeps, realDeps);
+    }
+  });
+
+  dbTest('a binding that fails once is retried for the same VM, and the create answers with the copy bound', async () => {
+    Object.assign(planDeps, { lease: fakeLease, volumesRefusal: () => null });
+    let tries = 0;
+    __bindTest.bind = async (o, ids, id) => { if (++tries === 1) throw new Error('connection reset'); return bindCaches(o, ids, id); };
+    try {
+      const r = await create();
+      expect(r.status).toBe(201);
+      const b = await r.json() as any;
+      expect(b.runner.caches).toHaveLength(1);
+      const [l] = await pg`SELECT state, sandbox_id FROM runner_sticky_leases WHERE org_id = ${org} ORDER BY created_at DESC LIMIT 1`;
+      expect([l!.state, l!.sandbox_id]).toEqual(['leased', b.id]);
+      // Binding again to the same VM is a no-op success; to another VM, refused.
+      const leaseId = (await pg`SELECT id FROM runner_sticky_leases WHERE sandbox_id = ${b.id}`)[0]!.id;
+      expect(await bindCaches(org, [leaseId], b.id)).toEqual([]);
+      expect(await bindCaches(org, [leaseId], 'sbx_other')).toEqual([leaseId]);
+    } finally {
+      __bindTest.bind = realBind; Object.assign(planDeps, realDeps);
+    }
+  });
 });

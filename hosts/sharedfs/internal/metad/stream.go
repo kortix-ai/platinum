@@ -120,9 +120,18 @@ func (t *tailer) kickNow() {
 // readLog reads events with stamp > cursor (up to tailBatch per bucket) in
 // one snapshot. more: a bucket was truncated, read again right away.
 func readLog(kv KV, k *keys, cursor []byte, limit int) (evs []wire2.Event, next []byte, more bool, err error) {
+	evs, next, _, more, err = readLogHead(kv, k, cursor, limit)
+	return
+}
+
+// readLogHead is readLog that also returns the head it read: the value to
+// watch for a change. next can be past it (a cursor at the head moves up to
+// the log floor).
+func readLogHead(kv KV, k *keys, cursor []byte, limit int) (evs []wire2.Event, next, head []byte, more bool, err error) {
 	type res struct {
 		evs  []wire2.Event
 		next []byte
+		head []byte
 		more bool
 	}
 	r, err := kv.ReadHi(func(tx Tx) (any, error) {
@@ -144,11 +153,15 @@ func readLog(kv KV, k *keys, cursor []byte, limit int) (evs []wire2.Event, next 
 			fs[b] = tx.GetRange(begin, cat(pre[b], []byte{0xff}), limit)
 		}
 		head := must(hF)
+		var floor []byte
 		if flF != nil {
-			// entries after cursor were trimmed (in this snapshot or
-			// before): the reader cannot continue from cursor
 			if fl := must(flF); fl != nil && bytes.Compare(cursor, fl) < 0 {
-				return nil, errLogTrimmed
+				if logTrimmedPast(cursor, head, fl) {
+					// entries after cursor were trimmed (in this snapshot
+					// or before): the reader cannot continue from cursor
+					return nil, errLogTrimmed
+				}
+				floor = fl
 			}
 		}
 		var cutoff []byte
@@ -178,7 +191,7 @@ func readLog(kv KV, k *keys, cursor []byte, limit int) (evs []wire2.Event, next 
 			}
 		}
 		sort.SliceStable(out, func(i, j int) bool { return out[i].Stamp < out[j].Stamp })
-		rr := res{next: head}
+		rr := res{next: head, head: head}
 		if cutoff != nil {
 			// a batch's parts may straddle the page: deliver only stamps below
 			// the cutoff (all complete), resume after the last of those
@@ -193,14 +206,20 @@ func readLog(kv KV, k *keys, cursor []byte, limit int) (evs []wire2.Event, next 
 		if rr.next == nil || (cursor != nil && bytes.Compare(rr.next, cursor) < 0) {
 			rr.next = cursor
 		}
+		if floor != nil && bytes.Compare(rr.next, floor) < 0 {
+			// the cursor was at the head, below the floor: nothing was
+			// missed, and no commit can get a stamp at or below the floor
+			// any more, so the next read starts past it
+			rr.next = floor
+		}
 		rr.evs = out
 		return rr, nil
 	})
 	if err != nil {
-		return nil, cursor, false, err
+		return nil, cursor, nil, false, err
 	}
 	rr := r.(res)
-	return rr.evs, rr.next, rr.more, nil
+	return rr.evs, rr.next, rr.head, rr.more, nil
 }
 
 func encodeEvents(evs []wire2.Event, head []byte) []byte {
@@ -227,6 +246,12 @@ func (t *tailer) run() {
 			return
 		default:
 		}
+		// a tailer that keeps reading without waiting on the head (a long
+		// backlog, a stuck read) still exits once it has had no subscriber
+		// for tailIdle, not only from waitHead
+		if t.idleExit() {
+			return
+		}
 		t.mu.Lock()
 		cur := t.cursor
 		t.mu.Unlock()
@@ -246,7 +271,7 @@ func (t *tailer) run() {
 			}
 		}
 		tr0 := time.Now()
-		evs, next, more, err := readLog(kv, k, cur, lim)
+		evs, next, head, more, err := readLogHead(kv, k, cur, lim)
 		t.reads.Add(1)
 		if err != nil && lim > 16 {
 			// a read that cannot finish inside the txn timeout would
@@ -262,7 +287,8 @@ func (t *tailer) run() {
 			// the tail itself fell below the trim floor: restart the ring
 			// at the head; subscribers behind it read the log directly and
 			// resync there if their own position is below the floor
-			if h, herr := t.v.head(); herr == nil {
+			h, herr := t.v.head()
+			if herr == nil {
 				t.mu.Lock()
 				t.groups, t.retBytes = nil, 0
 				t.start, t.cursor = h, h
@@ -270,6 +296,15 @@ func (t *tailer) run() {
 					c.wake()
 				}
 				t.mu.Unlock()
+			}
+			if herr != nil || bytes.Equal(h, cur) {
+				// the restart did not move the tail: never re-read in a
+				// tight loop (each read is a transaction)
+				select {
+				case <-time.After(100 * time.Millisecond):
+				case <-t.quit:
+					return
+				}
 			}
 			continue
 		}
@@ -321,7 +356,13 @@ func (t *tailer) run() {
 			polled = true
 			continue
 		}
-		if t.waitHead(next) {
+		// wait on the head value read, not next: next is past it when the
+		// cursor moved up to the log floor, and a watch on a value the head
+		// does not hold fires at once
+		if head == nil {
+			head = next
+		}
+		if t.waitHead(head) {
 			return
 		}
 	}

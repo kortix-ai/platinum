@@ -1,0 +1,75 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-widget-click",
+ "pr": 4216,
+ "commit": "23b09807819cfc5cc59256d953000a061d09ad2f",
+ "claim": "With captchaClick, an interactive Turnstile widget passes by the browser's own click on Dev: 0/2 to 8/8 within 40 s, p50 3.3 s, $0.",
+ "metrics": [
+  {
+   "name": "Turnstile widget, always-interactive test key, captchaClick: passed within 40 s, client never clicks",
+   "unit": "%",
+   "before": 0.0,
+   "after": 100.0,
+   "n_before": 2,
+   "n_after": 8,
+   "where": "dev",
+   "source": "python3 -I giga-flow-B.py (browsers.captcha_widget_click's steps through giga's Ctx on Dev, spend cap below one solve): main's agent (agent-main.cjs) 0 of 2; this commit's agent (agent-prB6.cjs) 3 of 3 (3.4, 3.3, 3.3 s), the one before it (only the order of the post-wait check differs) 5 of 5 (3.3, 3.3, 3.3, 5.5, 38.5 s); totals.spend_usd 0"
+  },
+  {
+   "name": "Turnstile widget (peet.ws managed, checkbox after the wait), captchaClick: appearing to token, p50",
+   "unit": "ms",
+   "before": 10513.0,
+   "after": 10678.0,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "dev",
+   "source": "speed.ts on Dev (headless, managed US exit): baseline.jsonl (main's agent) and afterB6-peet.jsonl (this branch's agent, click on, 4 of 5 passed; the 5th, the solver gave no answer in 60 s): no slowdown, the solver at the wait's end"
+  },
+  {
+   "name": "reCAPTCHA v2 checkbox clicks Google answered with an image challenge (why it is not clicked)",
+   "unit": "%",
+   "after": 100.0,
+   "n": 10,
+   "where": "dev",
+   "source": "speed.ts on Dev, Google's demo, an earlier commit of this branch that clicked reCAPTCHA v2 first: 5 headless (Chromium input) and 5 headful (display pointer); every click opened the image challenge (afterB3.jsonl, afterB3-headful.jsonl)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-click.e2e.test.ts (click-first, a Turnstile widget: passes free, the field keeps the focus; a late checkbox gets no click)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-click.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With #4212's captcha-agent.cjs: the click-first case fails (no click, the page stays); the late-checkbox case holds either way"
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_click.py::browsers.captcha_widget_click",
+   "kind": "giga",
+   "command": "python3 -I giga-flow-B.py agent-prB6.cjs 3 1: the check's create, page and report reads through giga's Ctx against Dev, this commit's agent written into the guest with click on (the grant step needs an operator credential)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's agent (click on): no pass within 40 s, 0 of 2"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "23b09807819cfc5cc59256d953000a061d09ad2f",
+   "detail": "This branch's agent in Dev guests: the interactive test-key widget passed by click 5 of 5 at $0; peet.ws's managed widget went through the solver at the wait's end, p50 10.7 s",
+   "source": "giga-flow-B.py and speed.ts on Dev",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test grant step end to end",
+   "why": "browsers.captcha_widget_click grants captchaClick with the target's operator credential, which the author does not hold; it runs on the lane from this PR's giga"
+  }
+ ],
+ "rollback": "captchaClick off for the org, or browsers.captcha_click false (the default); or revert. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4216",
+  "https://github.com/kortix-ai/platinum/pull/4212"
+ ]
+}
