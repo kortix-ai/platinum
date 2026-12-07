@@ -1,0 +1,107 @@
+/* The getting-started guide (agent-guide.tsx): a pixel cube in the bottom-right corner and its speech bubble.
+ * Dashboard rules: --dx-* tokens for both themes, square corners, hairlines, Inter, mono only for the prompt.
+ * It sits under drawers (60), the mobile rail (39/40) and ⌘K (100). Motion is stepped, like the sprite it moves. */
+
+.pg-root {
+  --pg-gap: 20px;
+  --pg-size: 54px;   /* 3 CSS px per sprite pixel */
+  /* Cube tones: platinum greys, the same three in both themes; only the outline and the eyes follow the page. */
+  --pg-top: #dcdce2;
+  --pg-left: #b9b9c1;
+  --pg-right: #7d7d88;
+  --pg-glint: #ffffff;
+  --pg-edge-lit: #ffffff;
+  --pg-ink: #0a0a0a;
+  --pg-outline: #000000;
+  position: fixed; right: var(--pg-gap); bottom: calc(var(--pg-gap) + env(safe-area-inset-bottom, 0px)); z-index: 30;
+  display: flex; flex-direction: column; align-items: flex-end;
+  pointer-events: none;
+}
+.pt-light .pg-root { --pg-outline: #191919; }
+
+/* ── the cube ── */
+.pg-mascot {
+  pointer-events: auto; position: relative;
+  width: var(--pg-size); height: calc(var(--pg-size) + 8px); padding: 0; border: 0; background: none; cursor: pointer;
+  display: flex; align-items: flex-start; justify-content: center;
+  animation: pg-in 360ms steps(3, end) both;
+}
+.pg-cube { width: var(--pg-size); height: var(--pg-size); display: block; animation: pg-bob 1.8s steps(1, end) infinite; }
+.pg-o { fill: var(--pg-outline); }
+.pg-t { fill: var(--pg-top); }
+.pg-e { fill: var(--pg-edge-lit); }
+.pg-l { fill: var(--pg-left); }
+.pg-r { fill: var(--pg-right); }
+.pg-h { fill: var(--pg-glint); }
+.pg-eye { fill: var(--pg-ink); }
+.pg-blink { transform-box: fill-box; transform-origin: 50% 100%; animation: pg-blink 4.2s steps(1, end) infinite; }
+.pg-shadow {
+  position: absolute; left: 50%; bottom: 0; width: 30px; height: 3px; transform: translateX(-50%);
+  background: var(--dx-text); opacity: .14;
+  animation: pg-shadow 1.8s steps(1, end) infinite;
+}
+@media (hover: hover) and (pointer: fine) { .pg-mascot:hover .pg-cube { animation-duration: .6s; } }
+.pg-mascot:focus-visible { outline: 1px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
+
+@keyframes pg-in { 0% { opacity: 0; transform: translateY(12px); } 100% { opacity: 1; transform: none; } }
+@keyframes pg-bob { 0% { transform: none; } 50% { transform: translateY(-3px); } }
+@keyframes pg-shadow { 0% { width: 30px; } 50% { width: 24px; } }
+@keyframes pg-blink { 0%, 94% { transform: none; } 95%, 98% { transform: scaleY(.5); } }
+
+/* ── the bubble ── */
+.pg-bubble {
+  pointer-events: auto; position: relative;
+  width: 360px; margin: 0 0 20px; padding: 16px 16px 14px;
+  /* A solid edge (not the translucent hairline) so the tail's pixels meet the border without a darker seam. */
+  --pg-edge: color-mix(in srgb, var(--dx-text) 16%, var(--dx-raised));
+  background: var(--dx-raised); color: var(--dx-text);
+  border: 1px solid var(--pg-edge);
+  box-shadow: 0 12px 32px rgb(0 0 0 / .28);
+  animation: pg-pop 220ms var(--dx-ease-out) both;
+}
+.pt-light .pg-bubble { box-shadow: 0 12px 32px rgb(0 0 0 / .10); }
+@keyframes pg-pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+.pg-title { margin: 0 28px 4px 0; font-size: 15px; font-weight: 600; line-height: 1.35; color: var(--dx-strong); }
+.pg-line { margin: 0 0 12px; font-size: 13px; line-height: 1.5; color: var(--dx-muted); }
+.pg-close {
+  position: absolute; top: 10px; right: 10px; width: 24px; height: 24px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--dx-muted); background: none; border: 0; cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) { .pg-close:hover { color: var(--dx-text); background: var(--dx-hover); } }
+.pg-close:focus-visible { outline: 1px solid var(--ui-accent, #a78bfa); outline-offset: 0; }
+
+.pg-prompt {
+  margin: 0 0 12px; padding: 10px 12px; max-height: 132px; overflow: auto;
+  font-family: var(--font-mono); font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--dx-text); background: var(--dx-wash); border: 1px solid var(--dx-line);
+}
+.pg-prompt:focus-visible { outline: 1px solid var(--ui-accent, #a78bfa); outline-offset: -1px; }
+.pg-copy { width: 100%; justify-content: center; }
+.pg-note { margin: 10px 0 0; font-size: 12px; line-height: 1.45; color: var(--dx-muted); }
+.pg-note code { font-family: var(--font-mono); font-size: 11.5px; color: var(--dx-text); }
+
+.pg-docs { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--dx-line); }
+.pg-docs a { font-size: 12px; color: var(--dx-muted); text-decoration: none; }
+.pg-docs a::after { content: ' ↗'; }
+@media (hover: hover) and (pointer: fine) { .pg-docs a:hover { color: var(--dx-text); } }
+.pg-docs a:focus-visible { outline: 1px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
+
+/* The tail: a stair of 3 px steps down to the cube, the bubble's fill over its bottom hairline. */
+.pg-tail { position: absolute; right: 20px; bottom: -15px; width: 15px; height: 15px; overflow: visible; }
+.pg-tail-edge { fill: var(--pg-edge); }
+.pg-tail-fill { fill: var(--dx-raised); }
+
+/* ── phones: the bubble spans the screen above the cube ── */
+@media (max-width: 640px) {
+  /* 2 CSS px per sprite pixel: a whole multiple keeps every pixel the same size. */
+  .pg-root { --pg-gap: 12px; --pg-size: 36px; left: var(--pg-gap); }
+  .pg-bubble { width: 100%; }
+  .pg-prompt { max-height: 112px; }
+  .pg-tail { right: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg-mascot, .pg-cube, .pg-blink, .pg-shadow, .pg-bubble { animation: none; }
+}
