@@ -216,6 +216,14 @@ export const DESTROY_SITES = {
        + 'owner\'s create failing (before it hands the browser out, or after browser.ready only when the sandbox is '
        + 'already gone or failed) or finding its browser deleted meanwhile, the owner\'s retry with the same Idempotency-Key.',
   },
+  'browser-lost-release': {
+    file: 'browsers/service.ts', sites: 1, safety: 'user-requested',
+    why: 'retryLostReleases (region leader, every 5 min): the sandbox of a browser its owner already deleted (deleted_at set, '
+       + 'never failed, never pooled), still live a minute after that DELETE: an instant release whose background sandbox '
+       + 'delete did not land, or a DELETE that landed during a create that then died. Deleted through deleteSandboxes, '
+       + 'exactly as the DELETE would have; only rows deleted within the last day, never-ready ones only once their create '
+       + 'can no longer be running (STARTING_STALE_MS).',
+  },
   'browser-never-ready-sandbox': {
     file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
     why: 'deleteNeverReadySandboxes, from the region leader\'s stale-start sweep (failStaleStarts, cleanFailedStarts): '

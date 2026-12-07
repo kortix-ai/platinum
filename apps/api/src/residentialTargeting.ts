@@ -329,6 +329,22 @@ export function citySlug(city: string): string | null {
   return out || null;
 }
 
+/**
+ * IPRoyal's own code for a city whose name in its list is not the name people ask for, by the asked
+ * name's slug. Its list names New York as GeoNames does, "New York City": `_city-newyork` is refused
+ * by the provider with 503 within ~80 ms on every session, `_city-newyorkcity` lands in New York (Dev,
+ * 2026-12-06, IPRoyal alone: "New York" 0/10 creates, every race try 503 in 33-88 ms; "New York City"
+ * 10/10, ipinfo.io "New York City/New York"). Other multi-word names land as slugged ("Los Angeles":
+ * `_city-losangeles`, Los Angeles/California). Only names measured this way belong here.
+ */
+const IPROYAL_CITY_CODES: Readonly<Record<string, string>> = { newyork: 'newyorkcity' };
+
+/** The city as IPRoyal's password names it: its own code where it has one, else the slug. Null as citySlug. */
+export function iproyalCity(city: string): string | null {
+  const s = citySlug(city);
+  return s ? IPROYAL_CITY_CODES[s] ?? s : null;
+}
+
 /** Why a provider whose grammar is ASCII cannot take this city, or null. */
 const asciiCityProblem = (city: string | undefined) =>
   city !== undefined && citySlug(city) === null ? 'a city name in Latin letters (its English name, e.g. "Moscow" for Москва)' : null;
@@ -398,7 +414,7 @@ export const PROVIDER_TARGETING: Readonly<Record<string, ProviderTargeting>> = {
     // problem() is asked first (residentialProxy.ts residentialProviderUrl): a state is known, a city has a slug.
     options: (t) => (t.country ? `_country-${t.country}` : '')
       + (t.state ? `_state-${citySlug(subdivisionOf(t.state)?.name ?? '') ?? ''}` : '')
-      + (t.city ? `_city-${citySlug(t.city) ?? ''}` : ''),
+      + (t.city ? `_city-${iproyalCity(t.city) ?? ''}` : ''),
   },
   brightdata: {
     problem: (t) => {

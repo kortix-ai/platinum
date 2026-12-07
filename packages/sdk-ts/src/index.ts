@@ -998,7 +998,7 @@ export type WatchEvent =
   | { event: 'change'; data: { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
 
 /** Lifecycle state of a {@link Browser}. */
-export type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+export type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
 
 /** A browser: one headless Chromium with its own persistent profile, inside
  *  its own sandbox. Wire shape (snake_case). */
@@ -2302,7 +2302,7 @@ export class Platinum {
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** DELETE /v1/browsers/:id — deletes the profile permanently. A `persist` browser saves into its
      *  profile first. */
-    delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
+    delete: async (id: string): Promise<{ id: string; status: 'deleted' | 'deleting' }> =>
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`, undefined, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** POST /v1/browsers/:id/live-url — a link to the browser's screen: `url` to show or embed,
      *  `cdp_url` for a viewer of your own. Rotating the CDP URL revokes every link. */

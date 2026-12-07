@@ -64,18 +64,23 @@ export const poolTtlMs = (): number => { try { return Math.max(2, cfgNumber(K.BR
 
 /**
  * What a create may ask for and still be served from the pool: what the claim sets (the row's name and
- * metadata, the sandbox's idle timeout and run time), and the bucket itself (headful, the managed
- * proxy's country, restricted CDP, this region). Anything else a create carries changes the browser
- * itself (a profile, a fingerprint, a viewport, a start page, extensions, credentials, request signing,
- * CAPTCHA solving or mode auto, a recording, console events, a custom or targeted proxy), so it takes
- * the regular path. A field a later change adds is not in this list, so it takes the regular path too.
+ * metadata, the sandbox's idle timeout and run time), what the claim applies before it hands the browser
+ * out (the built-in CAPTCHA solving, `captcha`: its agent goes in at the claim as at a create, after
+ * Chromium and the exit), what a pooled browser already is (a fingerprint whose platform is the pool's
+ * default platform and whose country is its managed proxy's), and the bucket itself (headful, the
+ * managed proxy's country, restricted CDP, this region). Anything else a create carries changes the
+ * browser itself (a profile, any other fingerprint, a viewport, a start page, extensions, credentials,
+ * request signing, solve_captchas or mode auto, a recording, console events, a custom or targeted
+ * proxy), so it takes the regular path. A field a later change adds is not in this list, so it takes
+ * the regular path too.
  */
-const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access']);
+const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access', 'captcha', 'fingerprint']);
 
-/** The pool a create can be served from, or null when it asks for anything a pooled browser lacks. */
-export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket[] = poolBuckets()): PoolBucket | null {
-  // fingerprint: false is "no fingerprint", not an absent field.
-  if (input.fingerprint !== undefined) return null;
+/** The pool a create can be served from, or null when it asks for anything a pooled browser lacks.
+ *  `platform`: the platform a pooled browser is drawn with (browsers.default_platform). */
+export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket[] = poolBuckets(), platform: string = browserDefaultPlatform()): PoolBucket | null {
+  // fingerprint: false is "no fingerprint", not an absent field: a pooled browser has one.
+  if (input.fingerprint === false || (input.fingerprint !== undefined && (typeof input.fingerprint !== 'object' || input.fingerprint === null))) return null;
   for (const [k, v] of Object.entries(input)) {
     if (v === undefined || v === null || v === false || (Array.isArray(v) && v.length === 0)) continue;
     if (!CLAIMABLE_FIELDS.has(k)) return null;
@@ -89,6 +94,21 @@ export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket
     if (Object.entries(p).some(([k, v]) => k !== 'type' && k !== 'country' && v !== undefined)) return null;
     country = p.country.toUpperCase();
   }
+  // A fingerprint the pooled browser already has: its platform is the pool's, and a country only where
+  // the managed proxy's exit is in it (the fill drew the place from that country and followed the exit).
+  // A timezone or locale of the caller's, or a country without that proxy, is another browser.
+  if (input.fingerprint !== undefined) {
+    const f = input.fingerprint as Record<string, unknown>;
+    for (const [k, v] of Object.entries(f)) {
+      if (v === undefined) continue;
+      if (k === 'platform') { if (v !== platform) return null; } else if (k === 'country') {
+        if (typeof v !== 'string' || !country || v.toUpperCase() !== country) return null;
+      } else return null;
+    }
+  }
+  // The built-in CAPTCHA solving (captcha.ts), which the claim installs; never with solve_captchas or auto,
+  // which a pooled browser cannot take (the first is in the CDP proxy from its start, the second is a mode).
+  if (input.captcha !== undefined && input.captcha !== null && (typeof input.captcha !== 'object' || input.solve_captchas || input.auto)) return null;
   const b: PoolBucket = { kind: input.headful ? 'headful' : 'headless', country, ...(input.cdp_access === 'restricted' ? { restricted: true } : {}) };
   return buckets.some((x) => sameBucket(x, b)) ? b : null;
 }
@@ -126,6 +146,14 @@ export type ClaimFields = {
   sandboxMetadata: Record<string, unknown>;
   /** The create request's start: the row's created_at, as a regular create's. */
   createdAt: Date;
+  /** The built-in CAPTCHA solving the create asked for, written on the claimed row with its agent's token
+   *  hash, as a create inserts them (the token names the browser, so it is minted once the claim has
+   *  picked one). The browser is then not handed out yet: the row's ready mark is cleared and the
+   *  sandbox's billing held, as a cold create's are while its agent goes in, and the caller marks it
+   *  ready and starts its billing (billingHold.ts startBilling) once the agent is proven to run. Until
+   *  then a retry with its Idempotency-Key answers 409 in_progress, and an agent that cannot start fails
+   *  the create and deletes the browser, unbilled (forfeitUnbilled), as a cold create's would. */
+  captcha?: { settings: unknown; mint: (browserId: string) => { token: string; hash: string } };
 };
 
 /**
@@ -157,13 +185,15 @@ export async function poolAdmits(orgId: string, b: PoolBucket, region: string | 
  * waits for the other. Null when none is ready. A unique-key conflict (another create with the same
  * Idempotency-Key) throws, and nothing is claimed.
  */
-export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string } | null> {
+export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string; captchaToken?: string } | null> {
   const caps = effectiveOrgPool(orgId, await regionSupply());
   return db.transaction(async (tx) => {
     // The org's admission lock, the one a cold create's admission takes (sandbox_spawn_check_pool):
     // claims and creates of one org go one at a time, so the room checked below is the room there is.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`);
     const now = new Date();
+    // Handed out by the claim itself, or (an agent to install first) only once the caller has proven it.
+    const handOut = !f.captcha;
     const pick = sql`(SELECT p.id FROM ${browsers} p JOIN ${sandboxes} s ON s.id = p.sandbox_id
       WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
         AND p.ready_at IS NOT NULL AND p.chromium_answered_at IS NOT NULL
@@ -172,7 +202,7 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
     const [row] = await tx.update(browsers).set({
       poolKey: null, name: f.name, metadata: f.metadata, idleTimeoutMinutes: f.idleTimeoutMinutes,
       idempotencyKey: f.idempotencyKey, actorKey: f.actorKey, createdBy: f.createdBy,
-      createdAt: f.createdAt, readyAt: now, updatedAt: now, lastError: null,
+      createdAt: f.createdAt, readyAt: handOut ? now : null, updatedAt: now, lastError: null,
     }).where(and(sql`${browsers.id} = ${pick}`, eq(browsers.orgId, orgId)))
       .returning({ id: browsers.id, sandboxId: browsers.sandboxId });
     if (!row?.sandboxId) return null;
@@ -193,10 +223,18 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
       SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
         ${caps.maxTotalCpu}::bigint, ${caps.maxTotalRamMb}::bigint, ${caps.maxTotalDiskGb}::bigint)`) as unknown as Array<{ admitted: boolean }>;
     if (!room?.admitted) throw new PoolClaimRace();
+    // Not handed out yet: held from here until the caller's ready mark lifts it (the sampler skips a held
+    // watermark), so the agent's install is never billed, and a failed one costs nothing.
     await tx.execute(sql`
       UPDATE sandbox_billing_watermark SET billed_through = ${now.toISOString()}::timestamptz,
-             storage_billed_through = ${now.toISOString()}::timestamptz, updated_at = now()
+             storage_billed_through = ${now.toISOString()}::timestamptz, updated_at = now()${handOut ? sql`` : sql`, held = TRUE`}
        WHERE sandbox_id = ${row.sandboxId}`);
+    // The CAPTCHA solving the create asked for, as a create inserts it: with the claim, never apart from it.
+    if (f.captcha) {
+      const cap = f.captcha.mint(row.id);
+      await tx.update(browsers).set({ captcha: f.captcha.settings as never, captchaTokenHash: cap.hash }).where(eq(browsers.id, row.id));
+      return { id: row.id, sandboxId: row.sandboxId, captchaToken: cap.token };
+    }
     return { id: row.id, sandboxId: row.sandboxId };
   }).catch((e) => { if (e instanceof PoolClaimRace) return null; throw e; });
 }
