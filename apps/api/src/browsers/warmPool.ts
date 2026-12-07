@@ -36,6 +36,7 @@ import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
 import { PT_REGION } from '../cpRegion';
+import { fillBudget, maxRegionShare, minFreeVcpu, regionRoom } from './poolCapacity';
 
 /** The keeper's region in its log lines: each region's leader keeps its own region's pools. */
 const REGION_TAG = PT_REGION ? ` (${PT_REGION})` : '';
@@ -277,19 +278,22 @@ export async function pooledMachines(orgId: string, key: string): Promise<Array<
     .orderBy(asc(browsers.readyAt), asc(browsers.id)).limit(64);
 }
 
-/** A pooled row as the keeper sees it. */
-export type PooledRow = { id: string; orgId: string; key: string; readyAt: Date | null; answered: boolean; createdAt: Date; sandboxRunning: boolean; failed?: boolean };
+/** A pooled row as the keeper sees it. `cpu`: its sandbox's vCPU, once it has one; `placed`: that sandbox
+ *  is on a host, so its vCPU is in the host's allocation (poolCapacity.ts). */
+export type PooledRow = { id: string; orgId: string; key: string; readyAt: Date | null; answered: boolean; createdAt: Date; sandboxRunning: boolean; failed?: boolean; cpu?: number; placed?: boolean };
 
 /** Every pooled browser of this region (the table is regional), undeleted. */
 export async function pooledRows(): Promise<PooledRow[]> {
   const rows = await db.select({
     id: browsers.id, orgId: browsers.orgId, key: browsers.poolKey, readyAt: browsers.readyAt, answeredAt: browsers.chromiumAnsweredAt,
     createdAt: browsers.createdAt, state: sandboxes.state, sbxDeleted: sandboxes.deletedAt, failedAt: browsers.failedAt,
+    cpu: sandboxes.cpu, hostId: sandboxes.hostId,
   }).from(browsers).leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
     .where(and(isNotNull(browsers.poolKey), isNull(browsers.deletedAt))).orderBy(asc(browsers.createdAt));
   return rows.map((r) => ({
     id: r.id, orgId: r.orgId, key: r.key!, readyAt: r.readyAt, answered: !!r.answeredAt, createdAt: r.createdAt,
     sandboxRunning: r.state === 'running' && !r.sbxDeleted, ...(r.failedAt ? { failed: true } : {}),
+    ...(r.cpu != null ? { cpu: r.cpu } : {}), placed: !!r.hostId && !r.sbxDeleted,
   }));
 }
 
@@ -409,6 +413,30 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   }
   const kept = rows.filter((r) => !retired.includes(r.id));
   let started = 0;
+  // The region's room (poolCapacity.ts): no fill past the pool's share of the region's vCPU, nor one
+  // that leaves the region less free than creates keep. Unread (a database error): no fill this pass.
+  const cpuOf = (orgId: string, key: string) => browserSpec(key.startsWith('headful') ? 'headful' : 'headless', browserVcpuFor(orgId)).sandbox.cpu;
+  const rowCpu = (r: PooledRow) => r.cpu ?? cpuOf(r.orgId, r.key);
+  // Fills in flight whose row is not written yet (createBrowser inserts it after its first reads): each
+  // will be one, unplaced, so it counts now too.
+  let rowless = 0;
+  for (const [k, n] of inflight) {
+    const [orgId, key] = [k.slice(0, k.indexOf(' ')), k.slice(k.indexOf(' ') + 1)];
+    const filling = kept.filter((r) => r.orgId === orgId && r.key === key && !r.readyAt && !r.failed).length;
+    rowless += Math.max(0, n - filling) * cpuOf(orgId, key);
+  }
+  const room = await regionRoom()
+    .then((rm) => ({ rm, ...fillBudget(rm, kept.reduce((a, r) => a + rowCpu(r), 0) + rowless, kept.filter((r) => !r.placed).reduce((a, r) => a + rowCpu(r), 0) + rowless, maxRegionShare(), minFreeVcpu()) }))
+    .catch((e) => {
+      if (Date.now() - roomReadWarnedAt > 60_000) { roomReadWarnedAt = Date.now(); console.warn(`[browsers] warm pool${REGION_TAG}: the region's room could not be read, no fills until it is: ${(e as Error).message}`); }
+      return null;
+    });
+  let roomCpu = room?.cpu ?? 0;
+  // The last pass, judged whole: said once per region when the room stopped fills, and once when a pass
+  // started fills and held none back again.
+  if (lastPass.held && !regionFull) { regionFull = true; console.warn(`[browsers] warm pool${REGION_TAG}: fills stopped: ${lastPass.why}`); }
+  else if (!lastPass.held && lastPass.started && regionFull) { regionFull = false; console.log(`[browsers] warm pool${REGION_TAG}: fills resumed: the region has room again`); }
+  lastPass = { held: 0, started: 0, why: '' };
   const limits = fillLimits();
   let total = [...inflight.values()].reduce((a, b) => a + b, 0);
   for (const need of fillsNeeded(current, kept, (o) => sizes.get(o) ?? 0, inflight)) {
@@ -418,7 +446,16 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
     const bo = backoff.get(boKey);
     if (bo && bo.until > now) continue;
     const orgInflight = [...inflight.entries()].filter(([k]) => k.startsWith(`${need.orgId} `)).reduce((a, [, n]) => a + n, 0);
-    const n = Math.min(need.n, limits.perOrg - orgInflight, limits.all - total);
+    const cpu = cpuOf(need.orgId, need.key);
+    const wanted = Math.min(need.n, limits.perOrg - orgInflight, limits.all - total);
+    const n = Math.min(wanted, Math.floor(roomCpu / cpu));
+    if (n > 0) { roomCpu -= n * cpu; lastPass.started += n; }
+    if (wanted > n && room) {
+      lastPass.held += wanted - n;
+      lastPass.why = room.by === 'share'
+        ? `pooled browsers hold the region's share (browsers.warm_pool_max_region_share ${maxRegionShare()} of ${room.rm.allocatable} allocatable vCPU)`
+        : `a fill would leave the region less than browsers.warm_pool_min_free_vcpu ${minFreeVcpu()} free (${room.rm.free} of ${room.rm.allocatable} vCPU free)`;
+    }
     for (let i = 0; i < n; i++) {
       const k = `${need.orgId} ${need.key}`;
       inflight.set(k, (inflight.get(k) ?? 0) + 1);
@@ -439,6 +476,13 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   }
   return { retired, started };
 }
+
+/** Whether the region's room stops fills now (logged once a stop), and what the last pass held back. */
+let regionFull = false;
+let lastPass = { held: 0, started: 0, why: '' };
+let roomReadWarnedAt = 0;
+/** Tests: forget that the region's room stopped fills. */
+export function __resetRegionRoomForTests(): void { regionFull = false; lastPass = { held: 0, started: 0, why: '' }; roomReadWarnedAt = 0; }
 
 /** A claim took a browser: the next pass runs at once (on the leader; a no-op elsewhere). */
 export function kickWarmPool(): void { kicked = true; }
