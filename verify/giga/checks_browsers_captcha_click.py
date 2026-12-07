@@ -34,12 +34,17 @@ const chl = '<!doctype html><html><head><title>Just a moment...</title></head><b
 const widget = '<!doctype html><html><head><title>Sign in</title>'
   + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>'
   + '<body><form><input name="user"><div class="cf-turnstile" data-sitekey="3x00000000000000000000FF"></div></form></body></html>';
+// A sign-in form whose Turnstile widget is in the page (its sitekey) and has not drawn yet: it neither passes nor shows a
+// checkbox, as a widget does in the seconds before Cloudflare's script draws it, or one that will only pass 7-13 s in.
+const pending = '<!doctype html><html><head><title>Sign in</title></head><body><form><input name="user">'
+  + '<div class="cf-turnstile" data-sitekey="0x4AAAAAAAgigaPending00000"></div></form></body></html>';
 // turnstile.render's form: the widget drawn into a div by script (its frame in a closed shadow root).
 const rendered = '<!doctype html><html><head><title>Checkout</title></head><body><form><input name="card"><div id="w"></div></form>'
   + '<script>window.ptGo = function () { turnstile.render(document.getElementById("w"), { sitekey: "3x00000000000000000000FF" }); };</script>'
   + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=ptGo&render=explicit" async defer></script></body></html>';
 http.createServer((req, res) => {
   if (req.url.startsWith('/widget')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(widget); }
+  if (req.url.startsWith('/pending')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(pending); }
   if (req.url.startsWith('/rendered')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(rendered); }
   if (req.url.startsWith('/cdn-cgi/challenge-platform/')) { res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(''); }
   if (/(^|;\s*)giga_clr=1/.test(req.headers.cookie || '')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<!doctype html><title>welcome</title><h1>welcome</h1>'); }
@@ -157,7 +162,7 @@ def _serve(ctx, sid):
 
 @check("browsers.captcha_wait_ends_on_checkbox", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_captcha_wait_ends_on_checkbox(ctx):
-    """A Turnstile widget that shows its checkbox ends the agent's wait at once: the solver is asked within 4.5 s of the detection, not after the 6 s wait; free here (a spend cap below one solve refuses it)."""
+    """A challenge page that shows its checkbox ends the agent's wait at once: the solver is asked within 4.5 s of the detection, not after the page's 10 s wait (click off); free here (a managed exit is never given to the solver, and a spend cap below one solve)."""
     with browsers_on(ctx), failure_metric(ctx):
         with _granted(ctx, {"captchaSolving": True, "captchaClick": False}):
             bid, sid, cdp = _create_with_click(ctx, False, {"solve": "auto", "max_spend_usd": 0.001})
@@ -169,7 +174,42 @@ def browsers_captcha_wait_ends_on_checkbox(ctx):
                     a = c.call("Target.attachToTarget", {"targetId": t.get("targetId"), "flatten": True}) or {}
                     if not a.get("sessionId"):
                         raise Fail(f"no session on a new tab: {t} {a}")
-                    c.call("Page.navigate", {"url": f"http://localhost:{PORT}/widget"}, session=a["sessionId"], timeout=30)
+                    c.call("Page.navigate", {"url": f"http://localhost:{PORT}/"}, session=a["sessionId"], timeout=30)
+                    asked, end = None, clock() + 25
+                    while asked is None and clock() < end:
+                        time.sleep(1)
+                        out = ctx.exec(sid, "grep -a 'captcha cloudflare_challenge on localhost: asking the solver' /var/log/pt-app.log | tail -1")[0]
+                        m = re.search(r"asking the solver (\d+) ms after its detection", out)
+                        asked = int(m.group(1)) if m else None
+                finally:
+                    c.close()
+                if asked is None:
+                    raise Fail("the agent never asked the solver about the challenge page within 25 s")
+                ctx.time("browsers_captcha_challenge_checkbox_wait", asked)
+                if asked >= 4500:
+                    raise Fail(f"the solver was asked {asked} ms after the detection: the wait did not end when the checkbox showed")
+                rep = _report(ctx, bid)
+                if rep.get("totals", {}).get("spend_usd") != 0:
+                    raise Fail(f"a solve was billed past a spend cap below one solve: {str(rep)[:300]}")
+            finally:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+
+
+@check("browsers.captcha_turnstile_at_detection", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_captcha_turnstile_at_detection(ctx):
+    """A Turnstile widget is asked of the solver as soon as the agent finds it, not after a 6 s wait for a pass: within 1.5 s of its detection (click off); free here (a spend cap below one solve refuses it)."""
+    with browsers_on(ctx), failure_metric(ctx):
+        with _granted(ctx, {"captchaSolving": True, "captchaClick": False}):
+            bid, sid, cdp = _create_with_click(ctx, False, {"solve": "auto", "max_spend_usd": 0.001})
+            try:
+                _serve(ctx, sid)
+                c = _Cdp(cdp)
+                try:
+                    t = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+                    a = c.call("Target.attachToTarget", {"targetId": t.get("targetId"), "flatten": True}) or {}
+                    if not a.get("sessionId"):
+                        raise Fail(f"no session on a new tab: {t} {a}")
+                    c.call("Page.navigate", {"url": f"http://localhost:{PORT}/pending"}, session=a["sessionId"], timeout=30)
                     asked, end = None, clock() + 25
                     while asked is None and clock() < end:
                         time.sleep(1)
@@ -179,10 +219,10 @@ def browsers_captcha_wait_ends_on_checkbox(ctx):
                 finally:
                     c.close()
                 if asked is None:
-                    raise Fail("the agent never asked the solver about the interactive Turnstile widget within 25 s")
-                ctx.time("browsers_captcha_turnstile_wait", asked)
-                if asked >= 4500:
-                    raise Fail(f"the solver was asked {asked} ms after the detection: the wait did not end when the checkbox showed")
+                    raise Fail("the agent never asked the solver about the Turnstile widget within 25 s")
+                ctx.time("browsers_captcha_turnstile_ask", asked)
+                if asked >= 1500:
+                    raise Fail(f"the solver was asked {asked} ms after the detection: the agent waited for a pass first")
                 rep = _report(ctx, bid)
                 if rep.get("totals", {}).get("spend_usd") != 0:
                     raise Fail(f"a solve was billed past a spend cap below one solve: {str(rep)[:300]}")

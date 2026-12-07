@@ -52,6 +52,8 @@ Send the archive as the raw body, or as `multipart/form-data` with a `file` part
 
 Load extensions by passing their ids to `create`. They are loaded before `create` returns, and reads list them.
 
+A browser runs only the extensions its create attaches. Every other install is blocked, from the Web Store, a profile or the system.
+
 1. In **Browsers**, click **New browser**.
 2. Under **Extensions**, check up to 5.
 3. Click **Create**.

@@ -342,6 +342,20 @@ jobs:
           if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
             echo "::error::restricted-policy.e2e did not run: no Chromium, or no user namespace on this runner"; exit 1
           fi
+      - name: base and password managed-policy e2e (real Chromium, a private mount namespace)
+        if: matrix.shard == 1
+        working-directory: apps/api
+        # managedPolicy.e2e.test.ts writes Chromium's managed policy as the step above does (image.ts
+        # basePolicy: no install but a create's attached extensions; restrictedPolicy: no saved
+        # password filled). Same namespace, same rule: a run that skips fails the step.
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/managed-policy-e2e.log"
+          run_e2e() { unshare -Urm sh -c 'mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/managedPolicy.e2e.test.ts' 2>&1 | tee "$log"; }
+          if ! run_e2e; then echo "::warning::flaky? managedPolicy.e2e failed once; retrying"; run_e2e; fi
+          if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
+            echo "::error::managedPolicy.e2e did not run: no Chromium, or no user namespace on this runner"; exit 1
+          fi
       - name: restricted CDP network-layer e2e (real Chromium, a private network namespace)
         if: matrix.shard == 1
         working-directory: apps/api

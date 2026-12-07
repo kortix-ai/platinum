@@ -25,7 +25,11 @@ const NOT_IN_KEY: Record<string, string> = {
   blockRecoveryLadderEnabled: 'read with blockRecoveryEnabled where the CAPTCHA agent goes in, which for a pooled browser is at its claim (its config is written there): nothing of it is in a pooled browser before then',
   captchaClickEnabled: 'CAPTCHA settings only (the click rung), which are never pooled',
   captchaSlideEnabled: 'CAPTCHA settings only (the slide rung), which are never pooled',
+  browserPlatformAutoEnabled: 'CAPTCHA settings only (the platform rung), which are never pooled: its config goes in at the claim (claimPlatformAuto)',
+  platformAutoConfig: 'the platform rung\'s agent config (identities drawn from the machine, the org\'s remembered hosts), written where the CAPTCHA agent goes in: at a claim for a pooled browser (claimPlatformAuto)',
   takeLease: 'a held profile only, which is never pooled',
+  notePlace: 'notes the place a create of the org named, for its pool\'s keys and fills (the place is in the key itself, poolClass)',
+  noteViewport: 'notes the viewport a create of the org asked for, for its pool\'s fills to draw their screens for (claims check each browser\'s screen); changes no browser',
   sealedExtensionRefusal: 'extensions and sealed profiles only, which are never pooled',
 };
 

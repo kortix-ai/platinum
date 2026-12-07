@@ -38,6 +38,17 @@ describe('the CAPTCHA agent at create', () => {
     expect((await config({ solve: 'auto' })).click).toBeUndefined();
     expect((await config({ solve: 'manual', click: true })).click).toBeUndefined();
   });
+  test('the waits the agent gets by default: none for Turnstile, the click window as its wait for a browser that clicks', async () => {
+    guest.exit = 0;
+    const config = async (settings: Record<string, unknown>) => {
+      guest.files.clear();
+      await installCaptchaAgent('sbx_test', 'ptc_test', settings as never, null);
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
+    };
+    expect((await config({ solve: 'auto' })).wait).toMatchObject({ turnstile: 0, turnstile_click: 6000, recaptcha_v2: 0, cloudflare_challenge: 10000 });
+    // Written out whole: an agent placed before turnstile_click (a warm pool's) reads only `turnstile`, and keeps the click.
+    expect((await config({ solve: 'auto', click: true })).wait).toMatchObject({ turnstile: 6000, turnstile_click: 6000, recaptcha_v2: 0 });
+  });
   test('the exit ladder reaches the agent only with recovery and the ladder (browserBlockLadder); without it the config is as before', async () => {
     guest.exit = 0;
     const config = async (opts: { recover?: boolean; ladder?: boolean }, auto: ReturnType<typeof autoStart> | null = null) => {
@@ -66,5 +77,19 @@ describe('the CAPTCHA agent at create', () => {
     expect((await config({ solve: 'manual', slide: true })).slide).toBeUndefined();
     // Independent of the click rung.
     expect(await config({ solve: 'auto', slide: true, click: true })).toMatchObject({ slide: true, click: true });
+  });
+  test('the platform rung reaches the agent only for a browser created with it, with its identities and hosts (captcha.platform_auto)', async () => {
+    guest.exit = 0;
+    const pa = { platform: 'windows' as const, alt: { linux: { platform: 'linux' as const, userAgent: 'L' } }, hosts: { 'www.example.com': 'linux' as const } };
+    const config = async (settings: Record<string, unknown>, platformAuto: unknown) => {
+      guest.files.clear();
+      await installCaptchaAgent('sbx_test', 'ptc_test', settings as never, null, { platformAuto: platformAuto as never });
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
+    };
+    expect((await config({ solve: 'auto', platform_auto: true }, pa)).platform_auto).toEqual(pa);
+    expect((await config({ solve: 'manual', platform_auto: true }, pa)).platform_auto).toEqual(pa);
+    // Created without it (no grant), or nothing drawn: none.
+    expect((await config({ solve: 'auto' }, pa)).platform_auto).toBeUndefined();
+    expect((await config({ solve: 'auto', platform_auto: true }, null)).platform_auto).toBeUndefined();
   });
 });

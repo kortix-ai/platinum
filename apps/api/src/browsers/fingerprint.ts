@@ -667,6 +667,28 @@ export function withViewport(fp: Fingerprint, vp: Viewport, frameHeight = HEADLE
   return { ...fp, screen, window };
 }
 
+/**
+ * The fingerprint on the screen a create with viewport `vp` would have drawn (withViewport's screen),
+ * with the window a fingerprint draws on that screen (fingerprintFor), not `vp`'s: a warm-pool fill for an
+ * org whose creates ask for `vp` (browsers/warmPool.ts usualViewport). Its claim with `vp` then changes
+ * only the window, as it does for a browser whose own screen held it. Unchanged when that screen holds it.
+ */
+export function onViewportScreen(fp: Fingerprint, vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Fingerprint {
+  const screen = withViewport(fp, vp, frameHeight).screen;
+  if (screen.width === fp.screen.width && screen.height === fp.screen.height) return fp;
+  const window = {
+    width: Math.min(screen.width, MAX_WINDOW.width),
+    height: Math.min(screen.height - fp.workArea.top - fp.workArea.bottom, MAX_WINDOW.height),
+  };
+  return { ...fp, screen, window };
+}
+
+/** The screen a pooled browser has: its machine's own (`natural`), or the one its fill drew for its org's
+ *  usual viewport (`poolViewport`, onViewportScreen). */
+export function pooledScreen(natural: Pick<Fingerprint, 'screen' | 'workArea' | 'platform'>, poolViewport: Viewport | null): { width: number; height: number } {
+  return poolViewport ? withViewport(natural as Fingerprint, poolViewport).screen : natural.screen;
+}
+
 /** A viewport without a fingerprint (fingerprint: false): the window it needs, on a screen of
  *  exactly that size with no OS bars. */
 export function viewportEnv(vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Record<string, string> {

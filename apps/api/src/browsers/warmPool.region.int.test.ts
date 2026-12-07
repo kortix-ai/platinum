@@ -174,7 +174,8 @@ dbTest('a us-east keeper fills its own pool in us-east, never forwarded, and a u
   const r = await create({ region: 'us-east', name: 'served' });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   expect(r.body).toMatchObject({ id: row.id, status: 'running', name: 'served', region: 'us-east' });
-  expect(sandboxCalls).toEqual(['POST /:sid/expose']);
+  // Nothing made, nor an expose call: the claim wrote the port's exposure itself.
+  expect(sandboxCalls).toEqual([]);
   // The claimed row says what its caller asked for, as a regular create's does.
   const [claimed] = await pg`SELECT pool_key, region FROM browsers WHERE id = ${row.id}`;
   expect(claimed).toEqual({ pool_key: null, region: 'us-east' });

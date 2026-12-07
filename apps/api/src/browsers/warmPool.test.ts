@@ -32,7 +32,7 @@ describe('which creates a pool serves', () => {
 
   test('anything that changes the browser itself takes the regular path', () => {
     const refused: Record<string, unknown>[] = [
-      { profileId: 'bpf_x' }, { fingerprint: { country: 'DE' } }, { fingerprint: false },
+      { profileId: 'bpf_x' }, { fingerprint: false },
       { start_url: 'https://example.com' }, { extensions: [{ id: 'ext' }] }, { credentialIds: ['crd_1'] }, { web_bot_auth: true },
       { solve_captchas: true }, { captcha: { solve: 'auto' }, solve_captchas: true }, { mode: 'auto' }, { record: true }, { cdp_access: 'restricted' },
       { console_events: true }, { persist: true }, { exclusive: true }, { prepare: () => {} }, { loadProfile: () => {} },
@@ -56,12 +56,28 @@ describe('which creates a pool serves', () => {
     expect(poolBucketOf({ fingerprint: {} }, ALL)).toEqual({ kind: 'headless', country: null });
   });
 
+  // Kortix's session browsers (us-east, 2026-12-07) name a country with no proxy: the pool is filled for
+  // the place its org's creates name (poolPlace.ts), and the place is in the key.
+  test('with no managed proxy, a place the fingerprint names is the pool\'s key: served from a pool filled for it', () => {
+    expect(poolBucketOf({ fingerprint: { country: 'us' } }, ALL, 'linux')).toEqual({ kind: 'headless', country: null, place: { country: 'US' } });
+    expect(poolBucketOf({ fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'linux' } }, ALL, 'linux'))
+      .toEqual({ kind: 'headless', country: null, place: { country: 'DE', locale: 'de-DE', timezone: 'Europe/Berlin' } });
+    const restricted = parseBuckets('headless:restricted');
+    expect(poolBucketOf({ fingerprint: { country: 'US' }, cdp_access: 'restricted' }, restricted, 'linux')).toEqual({ kind: 'headless', country: null, restricted: true, place: { country: 'US' } });
+    const b = { kind: 'headless' as const, country: null };
+    const key = (place?: { country?: string; timezone?: string }) => poolClass('org_a', place ? { ...b, place } : b, 'tpl_1', 'us-east');
+    expect(key({ country: 'US' })).not.toBe(key());
+    expect(key({ country: 'US' })).not.toBe(key({ country: 'DE' }));
+    expect(key({ country: 'US' })).not.toBe(key({ country: 'US', timezone: 'America/Chicago' }));
+    expect(key({ country: 'US' })).toBe(key({ country: 'US' }));
+    // The bucket's name is the same: the place is in the key only.
+    expect(key({ country: 'US' }).split('/')[0]).toBe(key().split('/')[0]);
+  });
+
   test('a fingerprint the pooled browser does not have, or CAPTCHA solving it cannot take, is the regular path', () => {
     const refused: Array<[Record<string, unknown>, string]> = [
       [{ fingerprint: { platform: 'mac' } }, 'linux'],
-      [{ fingerprint: { country: 'US' } }, 'linux'],
       [{ fingerprint: { country: 'DE' }, proxy: { type: 'managed', country: 'US' } }, 'linux'],
-      [{ fingerprint: { timezone: 'Europe/Berlin' } }, 'linux'],
       [{ fingerprint: { locale: 'de-DE' }, proxy: { type: 'managed', country: 'US' } }, 'linux'],
       [{ fingerprint: false }, 'linux'],
       [{ fingerprint: 'linux' }, 'linux'],

@@ -620,6 +620,20 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
   // this it could click past a man in the middle, who then reads the browser's HTTPS traffic and
   // the cookies in it (Chrome for Testing 159, a self-signed site: 6 of 6 tries got past, 0 of 6 with it).
   SSLErrorOverrideAllowed: false,
+  // No saved password, address or card is filled into a page, where a client reads it: Chromium fills a
+  // full profile's saved password into its site's sign-in form once the page has a user gesture, which a
+  // client's click is (measured, Chrome for Testing 159 and on Dev 155: filled and read after a CDP
+  // click). PasswordManagerEnabled false (the image's own policy sets it too) stops only new saves;
+  // PasswordManagerBlocklist '*' stops the fill, the dropdown's included (measured on Dev, 155). The
+  // profile keeps its saved passwords; they are never filled here.
+  PasswordManagerEnabled: false,
+  PasswordManagerBlocklist: ['*'],
+  AutofillAddressEnabled: false,
+  AutofillCreditCardEnabled: false,
+  // No site reads or writes the guest's files through the File System Access API, a grant a profile
+  // stored included (the load also drops stored grants: profileArchiveGuest.ts SCRUB_PROFILE_JS).
+  DefaultFileSystemReadGuardSetting: 2,
+  DefaultFileSystemWriteGuardSetting: 2,
 });
 /**
  * Restricted CDP's network layer: what Chromium may open on the guest itself. The policy and the
@@ -728,7 +742,7 @@ export const screenPolicy = (devtoolsPort: number) => {
     URLBlocklist: [...r.URLBlocklist, 'view-source:*', 'javascript://*'], URLAllowlist: r.URLAllowlist, AllowFileSelectionDialogs: false,
     // The browser's UI holds no secret a viewer could open: no saved passwords (a "Save password?"
     // bubble showed the agent's password to a click, review of #4018), no extensions (the image ships none
-    // and loads none; the image's own policy allows any), no incognito, guest or added profile.
+    // and loads none; basePolicy blocks every install too), no incognito, guest or added profile.
     PasswordManagerEnabled: false,
     ExtensionInstallBlocklist: ['*'], ExtensionSettings: { '*': { installation_mode: 'blocked' } },
     IncognitoModeAvailability: 1, BrowserGuestModeEnabled: false, BrowserAddPersonEnabled: false,
@@ -737,6 +751,28 @@ export const screenPolicy = (devtoolsPort: number) => {
     PrintingEnabled: false,
   };
 };
+/**
+ * Every browser's managed policy, written by every supervisor at boot, before Chromium starts: no
+ * extension is installed but the ones a create attaches. BlockExternalExtensions stops what external
+ * providers would install (a user-data-dir's `External Extensions/<id>.json` with a .crx installed and
+ * ran an extension at Chromium's start, measured on Chrome for Testing 159), and the blocklist stops
+ * any other install (the Web Store, an extension a profile registers). A browser with attached
+ * extensions gets extensionsGuest.ts EXTENSION_POLICY_FILE, which sorts after this file and allows
+ * them (Chromium takes a policy set in two files from the one whose name sorts last); it leaves
+ * BlockExternalExtensions as this file sets it. The profile-side check is the load's own
+ * (profileArchiveGuest.ts SCRUB_PROFILE_JS): this is the layer under it.
+ */
+export const BASE_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-base.json';
+export const basePolicy = () => ({
+  BlockExternalExtensions: true,
+  ExtensionInstallBlocklist: ['*'],
+  ExtensionSettings: { '*': { installation_mode: 'blocked' } },
+  // No native messaging host a user-level directory names (only the system's, which the image ships none of),
+  // and no browser sign-in (no account's sync or tokens in a browser an API key drives).
+  NativeMessagingUserLevelHosts: false,
+  BrowserSignin: 0,
+});
+const WRITE_BASE_POLICY = `mkdir -p ${BASE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(basePolicy())}' >${BASE_POLICY_FILE}`;
 /** Chromium's own download folder, for every context, whatever a client asked: the downloads
  *  directory (guest/cdp-proxy.cjs DL, browsers/files.ts DOWNLOAD_DIR). A CDP client's download behavior
  *  wins while that client is connected; when it disconnects, Chromium puts the context back to its own
@@ -1230,6 +1266,7 @@ const LIVE_SH = `${KILL_CHROMIUM_FN}
 ${NO_DAD}
 ${ROOT_NO_BARRIER}
 mkdir -p ${LIVE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(LIVE_POLICY)}' >${LIVE_POLICY_FILE} || exit 1
+${WRITE_BASE_POLICY} || exit 1
 sed 's/--metrics-recording-only//' $R/chromium.flags >$R/live.flags || exit 1
 mkdir -m 700 $R/live && chown kernel:kernel $R/live || exit 1
 cls="$PT_BROWSER_UA|$PT_BROWSER_LANG|$PT_BROWSER_ACCEPT_LANG|$${LAUNCH_FLAGS_ENV}"
@@ -1394,6 +1431,7 @@ chmod 700 ${WBA_DIR}
 echo ${guestBundle(flags, camoFlags, guestScripts(display, capture))} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
 sh $R/policy.sh
 ${WRITE_DOWNLOADS_POLICY}
+${WRITE_BASE_POLICY} || exit 1
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 mkdir -m 700 $R/fit-state && chown -h kernel:kernel $R/fit-state || exit 1
@@ -1815,14 +1853,15 @@ const GUEST_GENERATION = 'g=$(cat "$1" 2>/dev/null); case "$g" in ""|*[!0-9]*) g
  *  with this policy file, or a higher generation (a newer control plane's, left as it is); 10 an
  *  older generation, or none; 11 this generation but another policy file (an older template's
  *  supervisor writes its own at a cold boot; a shell's $(cat) drops the newline its echo adds), or the
- *  network rules (restrictedNetScript) are not in this guest. */
-export function restrictedStateCmd(): string[] {
+ *  network rules (restrictedNetScript) are not in this guest. `node`: the control plane asking (its
+ *  generation and policy); a test asks as an older one, to show it leaves a newer guest as it is. */
+export function restrictedStateCmd(node: { generation: number; policyJson: string } = { generation: RESTRICTED_GENERATION, policyJson: RESTRICTED_POLICY_JSON }): string[] {
   return ['sh', '-c', `${GUEST_GENERATION}; echo "$g"
 [ "$g" -gt "$2" ] && exit 0
 [ "$g" -lt "$2" ] && exit 10
 [ "$(cat "$3" 2>/dev/null)" = "$4" ] || exit 11
 sh -c "$5" || exit 11
-exit 0`, 'restricted-state', RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, RESTRICTED_NET_CHECK];
+exit 0`, 'restricted-state', RESTRICTED_MARK, String(node.generation), RESTRICTED_POLICY_FILE, node.policyJson, RESTRICTED_NET_CHECK];
 }
 /** Records RESTRICTED_GENERATION as proven in this guest (a create, once its proof passed). */
 export function restrictedMarkCmd(): string[] {

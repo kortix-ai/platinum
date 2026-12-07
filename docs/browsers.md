@@ -342,6 +342,8 @@ A restricted browser refuses:
 - An intercepted `https` request sent on as `http`. Playwright's `route.continue({ url })` works within one scheme.
 - Intercepting requests for the whole browser (`Fetch.enable` on the browser target). Intercept per page, as Playwright's and Puppeteer's routes do.
 - The tab a [saved login](browsers-profiles.md#sign-in-with-a-saved-login) signs in with. A client never sees it.
+- Saved passwords and autofill data. The browser saves no password, address or card, and fills none that a [full profile](browsers-profiles.md#save-a-whole-profile-directory) holds into a page.
+- The File System Access API. No site reads or writes the browser's files through it.
 
 A refused call answers a CDP error that names the method. The connection stays open. Playwright and Puppeteer drive pages as usual.
 
@@ -363,11 +365,11 @@ A browser whose Chromium exits or stops answering restarts it. Open tabs may be 
 Watch a browser by opening it in the dashboard. It opens in a browser tab of its own, like Chrome: tabs, an address bar, back, forward and reload. You see the page live, and you can take over the mouse and keyboard.
 
 1. In **Browsers**, click **Open in a new tab** on the browser's row. **Launch & open** in **New browser** opens a new browser this way.
-2. Click **Follow agent** to show whichever tab your code is using.
+2. Click **Follow agent** (the crosshair button beside the address bar) to show whichever tab your code is using.
 3. Click the page, or **Take control**, to send your mouse and keyboard to it. The agent's input is held until you press **Release** or `Esc`.
 4. Type an address or a search in the address bar, and press Enter. Click **+** for a new tab.
 
-A blank tab shows as an empty New Tab, with the address bar ready. A browser that starts on Chromium's New Tab page shows it the same way. No live link acts on that page, so an address typed there opens in a new tab.
+A blank tab shows as an empty New Tab, with the address bar ready and a search box in the page. A browser that starts on Chromium's New Tab page shows it the same way. No live link acts on that page, so an address typed there opens in a new tab.
 
 The view drives the browser over a `drive` [live link](browsers-manage.md#share-a-live-view), so its tabs and address bar work while you hold control. If the API refuses the `drive` mode, the view says so and does not connect.
 
