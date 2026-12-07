@@ -53,11 +53,11 @@ import {
   EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
   resolvedTarget, type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
-import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
+import { EXIT_RACE_BUDGET_MS, refusedOutright, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
 import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
-import { targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
+import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
@@ -1082,6 +1082,16 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
     const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
     const miss = r.missed[0];
     if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
+    // A target the provider refused on every session at once is not an exit that was slow: say so,
+    // and what to ask instead.
+    const target: ResidentialTarget | null = proxy.type === 'managed' ? { country: proxy.country ? proxy.country.toLowerCase() : null, ...proxy.target } : null;
+    const refused = target && hasTargeting(target) ? refusedOutright(r.seen) : null;
+    if (refused !== null) {
+      throw new BrowserError(500, 'proxy_exit_unreachable',
+        `proxy: the residential provider refused every session for ${describeTarget(target!)} at once (it answered ${refused} to `
+        + `${r.tried} of ${r.tried}): it has no exit for that target by this name. Ask for another spelling of the city, a nearby city, `
+        + `the state or the country (${r.seen.filter(Boolean).join('; ').slice(0, 300)})`);
+    }
     // 500, as every other proxy_exit_unreachable: the edge swaps a 502's body for its own page.
     throw new BrowserError(500, 'proxy_exit_unreachable',
       `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
@@ -1700,13 +1710,15 @@ async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
 ): Promise<{ status: 200 | 201; body: any } | null> {
-  let got: { id: string; sandboxId: string } | null;
+  let got: { id: string; sandboxId: string; captchaToken?: string } | null;
   try {
     got = await claimPooled(auth.orgId, key, {
       name: input.name ?? null, metadata: input.metadata ?? null, idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
       idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
       // Its run-time limit counts from the claim (limits.ts CLOCK): the claim is this browser's start.
       sandboxMetadata: lifetimeCreateBody(input).metadata ?? {}, createdAt: new Date(t0),
+      // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
+      ...(input.captcha ? { captcha: { settings: input.captcha, mint: mintCaptchaToken } } : {}),
     });
   } catch (e: any) {
     // A concurrent create with the same key won: as on the regular path.
@@ -1724,7 +1736,27 @@ async function claimFromPool(
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
   invalidateSbx(sandboxId);
   await recordBrowserEvent(id, 'browser.created', 'starting');
-  await recordBrowserEvent(id, 'browser.ready', 'running');
+  // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
+  // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
+  // unready and its billing held (claimPooled), as a cold create's: a retry with its key answers 409
+  // in_progress, and an agent that cannot start fails the create with its own code and deletes the
+  // browser unbilled. Proven, it is ready and billed from then on, as a cold create from its ready mark.
+  let ready = true;
+  if (input.captcha) {
+    try {
+      if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null);
+    } catch (e) {
+      await failAndClean(auth, id, (e as Error).message);
+      throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
+    }
+    const now = new Date();
+    const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
+      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+    ready = readied.length > 0;
+    if (ready) await billFromHandOut(id, sandboxId, now);
+  }
+  if (ready) await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);

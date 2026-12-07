@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CAMO_ENV, CAPTCHA_AGENT_FILE, CAPTCHA_CONFIG, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedNetScript, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -24,6 +24,9 @@ let templateId = '';
 // back, 4 Chromium does not enforce the policy.
 let proofExits: number[] = [0];
 let writeFails = false;
+// The CAPTCHA agent's install (image.ts captchaAgentInstallCmd): what it exits, and a gate it waits on first.
+let captchaExit = 0;
+let captchaGate: Promise<void> | null = null;
 // The create's install of the guest's network rules (image.ts restrictedNetCmd) fails.
 let netFails = false;
 let markFails = false;
@@ -81,6 +84,11 @@ const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async (_sandboxId: string, cmd: string[]) => {
+    if (cmd[0] === 'sh' && cmd[2]?.includes(`mv -f ${CAPTCHA_AGENT_FILE}.new ${CAPTCHA_AGENT_FILE}`)) {
+      steps.push({ op: 'captcha-install' });
+      if (captchaGate) await captchaGate;
+      return { ok: true, exit_code: captchaExit, stdout: '' };
+    }
     if (cmd[0] === 'node' && cmd[3] === 'load') { steps.push({ op: 'profile-load' }); return { ok: true, exit_code: 0, stdout: '{"ok":true,"cookies":1,"origins":0}\n' }; }
     if (cmd[3] === 'restricted-cdp-probe') { steps.push({ op: 'proof' }); return { ok: true, exit_code: proofExits.length > 1 ? proofExits.shift()! : proofExits[0], stdout: '' }; }
     if (cmd[3] === 'restricted-policy') { steps.push({ op: 'policy', path: cmd[6], body: cmd[5] }); return { ok: true, exit_code: 0, stdout: '' }; }
@@ -124,13 +132,13 @@ const { browsersRoute, browsersGate } = await import('../api/browsers');
 const { K, cfgJson, loadConfig, setConfig } = await import('../config');
 
 let org = '';
-const call = async (method: string, path: string, body?: unknown) => {
+const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
   const app = new Hono<any>();
   app.use('*', async (c, next) => { c.set('auth', { orgId: org, apiKeyId: null, role: 'org' }); await next(); });
   app.use('/v1/browsers', browsersGate);
   app.use('/v1/browsers/*', browsersGate);
   app.route('/v1/browsers', browsersRoute);
-  const res = await app.request(path, { method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  const res = await app.request(path, { method, headers: { 'content-type': 'application/json', ...headers }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
   return { status: res.status, body: await res.json() as any };
 };
 
@@ -157,7 +165,7 @@ afterAll(async () => {
 const reset = () => {
   creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; netFails = false; markFails = false; via = 'cold-boot';
   stateExit = 0; stateGen = String(RESTRICTED_GENERATION); upgradeExit = 0; upgradeSays = `upgraded ${RESTRICTED_GENERATION}`;
-  upgradeThrows = false; sweepExit = 0;
+  upgradeThrows = false; sweepExit = 0; captchaExit = 0; captchaGate = null;
 };
 
 dbTest('restricted: the filter goes in before Chromium is first asked, and is proven before a profile loads', async () => {
@@ -618,4 +626,113 @@ dbTest('a plain create claims the browser a real fill pooled', async () => {
   } finally {
     for (const k of [K.BROWSERS_WARM_POOL_SIZE, K.BROWSERS_WARM_POOL_BUCKETS, K.ORG_OVERRIDES, K.BILLING_ENFORCED]) __setConfigValueForTest(k, undefined);
   }
+});
+
+// Dev 2026-12-06: every create with CAPTCHA settings or a fingerprint missed the pool. A create asking for
+// the built-in CAPTCHA solving and the pool's own platform now claims a pooled browser; the claim writes the
+// solving with the claim and installs its agent before the hand-out, as a cold create does.
+async function withCaptchaPool(run: (pooled: { id: string; sandboxId: string }) => Promise<void>) {
+  const { fillPoolBrowser } = await import('./service');
+  const { __setConfigValueForTest } = await import('../config');
+  const env = { key: process.env.PT_CAPTCHA_SOLVER_KEY, url: process.env.PT_CAPTCHA_SOLVER_URL };
+  process.env.PT_CAPTCHA_SOLVER_KEY = 'test-key-not-real';
+  process.env.PT_CAPTCHA_SOLVER_URL = 'https://solver.invalid';
+  __setConfigValueForTest(K.BROWSERS_WARM_POOL_SIZE, 1);
+  __setConfigValueForTest(K.BROWSERS_WARM_POOL_BUCKETS, 'headless');
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserWarmPool: true, captchaSolving: true } });
+  __setConfigValueForTest(K.CAPTCHA_SOLVING_ENABLED, true);
+  __setConfigValueForTest(K.BILLING_ENFORCED, false);
+  try {
+    // The tests above leave the org's sandboxes running: the claim checks the org's resource pool, so
+    // start from an org that holds none.
+    await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
+    await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+    reset();
+    via = 'restore';
+    const id = await fillPoolBrowser(org, { kind: 'headless', country: null });
+    const [{ sandbox_id: sandboxId }] = await pg`SELECT sandbox_id FROM browsers WHERE id = ${id}`;
+    // Billing went through the fill's hand-out; as a pooled sandbox it is never sampled.
+    expect((await pg`SELECT held FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`)[0]?.held ?? null).toBeNull();
+    steps.length = 0;
+    await run({ id, sandboxId });
+  } finally {
+    for (const k of [K.BROWSERS_WARM_POOL_SIZE, K.BROWSERS_WARM_POOL_BUCKETS, K.ORG_OVERRIDES, K.CAPTCHA_SOLVING_ENABLED, K.BILLING_ENFORCED]) __setConfigValueForTest(k, undefined);
+    if (env.key === undefined) delete process.env.PT_CAPTCHA_SOLVER_KEY; else process.env.PT_CAPTCHA_SOLVER_KEY = env.key;
+    if (env.url === undefined) delete process.env.PT_CAPTCHA_SOLVER_URL; else process.env.PT_CAPTCHA_SOLVER_URL = env.url;
+    captchaGate = null; captchaExit = 0;
+  }
+}
+// A pooled browser records no events (events.ts browserVisible): the claim's are its first.
+const eventsOf = async (id: string) => (await pg`SELECT type FROM browser_events WHERE browser_id = ${id} ORDER BY seq`).map((e: any) => e.type);
+
+dbTest('a create with captcha settings and the pool\'s platform claims a pooled browser, its CAPTCHA agent installed at the claim', async () => {
+  await withCaptchaPool(async ({ id, sandboxId }) => {
+    const t = Date.now();
+    const r = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' }, fingerprint: { platform: 'linux' } });
+    expect(r.status).toBe(201);
+    expect([r.body.id, r.body.sandbox_id]).toEqual([id, sandboxId]);
+    const [row] = await pg`SELECT pool_key, captcha, captcha_token_hash, ready_at FROM browsers WHERE id = ${id}`;
+    expect(row.pool_key).toBeNull();
+    expect(row.captcha).toMatchObject({ solve: 'auto' });
+    expect(row.captcha_token_hash).toMatch(/^[0-9a-f]{64}$/);
+    // The agent's config went into the guest at the claim, with a token that names this browser, then the agent.
+    const config = steps.find((x) => x.op === 'state-write' && x.path === CAPTCHA_CONFIG);
+    expect(config).toBeTruthy();
+    expect(JSON.parse(config!.body!).token).toMatch(new RegExp(`^ptc_${id}_`));
+    expect(JSON.parse(config!.body!).mode).toBe('auto');
+    expect(steps.some((x) => x.op === 'captcha-install')).toBe(true);
+    // Ready and billed from the agent's proof on, as a cold create from its ready mark.
+    const [w] = await pg`SELECT held, billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`;
+    expect(w.held).toBeNull();
+    expect(new Date(w.billed_through).getTime()).toBeGreaterThanOrEqual(new Date(row.ready_at).getTime() - 1);
+    expect(new Date(row.ready_at).getTime()).toBeGreaterThanOrEqual(t);
+    expect(await eventsOf(id)).toEqual(['browser.created', 'browser.ready']);
+  });
+});
+
+// Review of #4209: the claim marked the browser ready and billed it before its agent was proven, so an agent
+// that failed left it running and billed (failAndClean refuses a ready browser), a retry with its key got it,
+// and the install was billed. Now as a cold create: unready and held till the proof.
+dbTest('a claim whose CAPTCHA agent cannot start fails the create: the browser deleted, browser.failed sent, nothing billed', async () => {
+  await withCaptchaPool(async ({ id, sandboxId }) => {
+    captchaExit = 4;
+    const r = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' } }, { 'idempotency-key': `cap-fail-${Date.now()}` });
+    expect([r.status, r.body.code]).toEqual([500, 'browser_captcha_failed']);
+    const [row] = await pg`SELECT pool_key, ready_at, failed_at, deleted_at FROM browsers WHERE id = ${id}`;
+    expect(row.pool_key).toBeNull();
+    expect(row.ready_at).toBeNull();
+    expect(row.failed_at).not.toBeNull();
+    expect(row.deleted_at).not.toBeNull();
+    const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sandboxId}`;
+    expect(sbx.deleted_at).not.toBeNull();
+    // Never ready: created, then failed, as a cold create whose agent did not start.
+    expect(await eventsOf(id)).toEqual(['browser.created', 'browser.failed']);
+    // Nothing of the claim billed: the hold the claim set was never lifted, and the delete forfeited to its end.
+    const [w] = await pg`SELECT held, billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`;
+    expect(w.held).toBe(true);
+    expect(new Date(w.billed_through).getTime()).toBeGreaterThanOrEqual(new Date(row.failed_at).getTime() - 1);
+  });
+});
+
+dbTest('a retry with the same Idempotency-Key while the claimed browser\'s agent goes in answers 409 in_progress, then the browser', async () => {
+  await withCaptchaPool(async ({ id, sandboxId }) => {
+    let open!: () => void;
+    captchaGate = new Promise<void>((r) => { open = r; });
+    const key = `cap-retry-${Date.now()}`;
+    const first = call('POST', '/v1/browsers', { captcha: { solve: 'auto' } }, { 'idempotency-key': key });
+    for (let i = 0; i < 200 && !steps.some((x) => x.op === 'captcha-install'); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(steps.some((x) => x.op === 'captcha-install')).toBe(true);
+    // Mid-install: not handed out, never billed, and the same key is a create still running.
+    const [mid] = await pg`SELECT ready_at FROM browsers WHERE id = ${id}`;
+    expect(mid.ready_at).toBeNull();
+    expect((await pg`SELECT held FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`)[0].held).toBe(true);
+    const again = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' } }, { 'idempotency-key': key });
+    expect([again.status, again.body.code]).toEqual([409, 'in_progress']);
+    open();
+    const r = await first;
+    expect([r.status, r.body.id]).toEqual([201, id]);
+    // Once proven, the same key replays the browser.
+    const replay = await call('POST', '/v1/browsers', { captcha: { solve: 'auto' } }, { 'idempotency-key': key });
+    expect([replay.status, replay.body.id]).toEqual([200, id]);
+  });
 });
