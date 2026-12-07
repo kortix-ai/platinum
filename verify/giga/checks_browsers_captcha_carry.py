@@ -73,10 +73,15 @@ def browsers_captcha_solve_survives_reload(ctx):
                     ms = round((clock() - t0) * 1000)
                 finally:
                     c.close()
-                # A solve still followed settles within the hold; a second one, were it asked, by now too.
+                # A second solve, were one asked, is asked by now; then every solve asked has ended (settled or refused).
                 time.sleep(4)
-                rep = _report(ctx, bid)
-                solves = [x for x in rep.get("solves", []) if x.get("type") == "turnstile"]
+                rep, solves, end = {}, [], clock() + 30
+                while clock() < end:
+                    rep = _report(ctx, bid)
+                    solves = [x for x in rep.get("solves", []) if x.get("type") == "turnstile"]
+                    if not any(x.get("status") == "pending" for x in solves):
+                        break
+                    time.sleep(1)
                 if not lane:
                     # A real solver refuses the test sitekey: each ask is a coded failure, free; the timing is the lane's.
                     if not solves or any(x.get("status") != "failed" or not x.get("code") or x.get("price_usd") != 0 for x in solves):
