@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "dashboard-guide",
   "pr": 4303,
-  "commit": "0739558d7db7ffe0b4660633f6dbd559f0456276",
-  "claim": "The dashboard ships a getting-started guide whose prompt sets up a coding agent with pt login and no API key; it opens by itself only for a person with no key, and its CLI steps run verbatim on Dev.",
+  "commit": "b905b11107c3051dc2d241ea994b1da3dd987d5d",
+  "claim": "A dashboard guide copies one prompt that sets up a coding agent via pt login with no API key; it opens by itself only without a key, and its CLI steps run on Dev.",
   "metrics": [
     {
       "name": "guide markers in the served /dashboard scripts (giga web.dashboard_guide metric dashboard_guide_markers)",
@@ -12,7 +12,7 @@
       "after": 6,
       "n": 1,
       "where": "local",
-      "source": "cd verify/giga && GIGA_TARGETS=lanesim.json (api http://127.0.0.1:9, no public web) python3 -I giga.py run --target lanesim --check web.dashboard_guide --out giga.jsonl: a next build + next start of the checkout. Before: a detached gh/main bf5c26392 worktree with only checks_web_dashboard_guide.py copied in, run 20261207T205506-be1a09, 1 of 6 (only 'Copy prompt', which main ships elsewhere), FAIL. After: this head 0739558d7, run 20261207T205501-8ca97b, 6 of 6, PASS"
+      "source": "cd verify/giga && GIGA_TARGETS=lanesim.json (api http://127.0.0.1:9, no public web) python3 -I giga.py run --target lanesim --check web.dashboard_guide --out giga.jsonl: a next build + next start of the checkout. Before: a detached gh/main bf5c26392 worktree with only checks_web_dashboard_guide.py copied in, run 20261207T210707-1709ff, 1 of 6 (only 'Copy prompt', which main ships elsewhere), FAIL. After: this head b905b1110, run 20261207T210846-e6b13d, 6 of 6, PASS"
     },
     {
       "name": "Runners sidebar rows rendered before the org's runner setup has loaded",
@@ -21,15 +21,15 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "apps/web/test/runners-subnav.test.tsx: renderToStaticMarkup of RunnersSubnav with an api whose requests never answer. With apps/web/app/dashboard/RunnersTab.tsx from gh/main: 7 rows (Run history, Logs, Analytics, Rightsize, Machines, Settings, Migrate a repository). At 0739558d7: empty markup"
+      "source": "apps/web/test/runners-subnav.test.tsx: renderToStaticMarkup of RunnersSubnav with an api whose requests never answer. With apps/web/app/dashboard/RunnersTab.tsx from gh/main: 7 rows (Run history, Logs, Analytics, Rightsize, Machines, Settings, Migrate a repository). At b905b1110: empty markup"
     },
     {
       "name": "browser checks of the guide passing against the Dev API",
       "unit": "checks",
-      "after": 25,
-      "n": 25,
+      "after": 29,
+      "n": 29,
       "where": "dev",
-      "source": "node guide-e2e.mjs (Playwright 1.65.1 Chromium) on a local next dev of 0739558d7 with NEXT_PUBLIC_API_ORIGIN=https://api-dev.platinum.dev, the Dev key added to the dashboard's own API requests inside the test browser: desktop 1440x900 dark and light, phone 390x844 dark and light, ?new, auto-open with an empty key list, no auto-open with the Dev org's real keys, copy, fold, hide, reload, the command menu"
+      "source": "node guide-e2e.mjs (Playwright 1.65.1 Chromium) on a local next dev of b905b1110 with NEXT_PUBLIC_API_ORIGIN=https://api-dev.platinum.dev, the Dev key added to the dashboard's own API requests inside the test browser: desktop 1440x900 dark and light, phone 390x844 dark and light, ?new, auto-open with an empty key list, no auto-open with the Dev org's real keys, copy, fold by the cube and by Escape, Don't show again with a reload, the command menu and where focus lands, the bubble not being a dialog"
     }
   ],
   "tests": [
@@ -42,7 +42,7 @@
       "without_change": "with only apps/web/app/dashboard/RunnersTab.tsx restored from gh/main: 0 pass, 1 fail, AssertionError: the markup is a ul with the 7 Runners rows, expected an empty string"
     },
     {
-      "id": "apps/web/test/agent-guide.test.ts (6 tests: no key in the prompt, every pt command documented in docs/cli.md, only enabled products each with a docs page, --org only with 2+ orgs, the lane API URL, the open rules)",
+      "id": "apps/web/test/agent-guide.test.ts (6 tests: no key in the prompt, every pt command documented in docs/cli.md, only enabled products each with a docs page, --org only with 2+ orgs and only for a shell-safe slug, --api-url off Production, the open rules)",
       "kind": "unit",
       "command": "cd apps/web && bun test test/agent-guide.test.ts: 6 pass, 0 fail",
       "result": "pass",
@@ -52,10 +52,10 @@
     {
       "id": "verify/giga/checks_web_dashboard_guide.py::web.dashboard_guide",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=lanesim.json python3 -I giga.py run --target lanesim --check web.dashboard_guide: builds this checkout with next build, serves it with next start on 127.0.0.1, PASS (run 20261207T205501-8ca97b)",
+      "command": "cd verify/giga && GIGA_TARGETS=lanesim.json python3 -I giga.py run --target lanesim --check web.dashboard_guide: builds this checkout with next build, serves it with next start on 127.0.0.1, PASS (run 20261207T210846-e6b13d)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "the same lanesim run from a detached gh/main bf5c26392 worktree with only the check copied in (run 20261207T205506-be1a09): FAIL, none of the 24 scripts /dashboard loads carries 5 of the 6 markers"
+      "without_change": "the same lanesim run from a detached gh/main bf5c26392 worktree with only the check copied in (run 20261207T210707-1709ff): FAIL, none of the 24 scripts /dashboard loads carries 5 of the 6 markers"
     },
     {
       "id": "verify/giga/test_web_dashboard_guide.py",
@@ -67,14 +67,14 @@
     {
       "id": "guide browser flow against the Dev API (guide-e2e.mjs, run outside the repo)",
       "kind": "e2e",
-      "command": "node guide-e2e.mjs: 25 of 25 pass on a local next dev of 0739558d7 against https://api-dev.platinum.dev",
+      "command": "node guide-e2e.mjs: 29 of 29 pass on a local next dev of b905b1110 against https://api-dev.platinum.dev",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "the prompt's CLI steps, verbatim, with the published @platinum-dev/cli 0.10.0 on Dev",
       "kind": "shell",
-      "command": "npm install @platinum-dev/cli@0.10.0 into a scratch prefix; PLATINUM_API_URL=https://api-dev.platinum.dev and PLATINUM_API_KEY from a key file in the environment: pt mcp init claude (wrote .mcp.json, 0 key strings in it); pt sandbox create -t pt-base -q (sbx_01M9948M12XVZ0PH67RJ48KF6H); pt sandbox exec with uname -a (Linux aec-sandbox 6.8.0-88-generic); pt sandbox rm (deleted)",
+      "command": "@platinum-dev/cli 0.10.0 on Dev, key from a file into the environment: pt mcp init claude (.mcp.json, 0 key strings); step 4 read out of the printed prompt and run by bash: pt sandbox create -t pt-base -q, pt sandbox exec uname -a (Linux aec-sandbox 6.8.0-88-generic), pt sandbox rm (deleted sbx_01M995EGHMXBC528WGWMMP0X5W)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -82,16 +82,16 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "0739558d7db7ffe0b4660633f6dbd559f0456276",
+      "commit": "b905b11107c3051dc2d241ea994b1da3dd987d5d",
       "result": "pass",
-      "detail": "lanesim run 20261207T205501-8ca97b on a next start build of this head: web.dashboard_guide PASS, 6 of 6 markers, 1 pass 0 fail.",
+      "detail": "lanesim run 20261207T210846-e6b13d on a next start build of this head: web.dashboard_guide PASS, 6 of 6 markers, 1 pass 0 fail.",
       "source": "verify/giga/giga.py run --target lanesim --check web.dashboard_guide on worktree feat/dash-guide, Linux"
     },
     {
       "kind": "ci",
-      "commit": "0739558d7db7ffe0b4660633f6dbd559f0456276",
+      "commit": "b905b11107c3051dc2d241ea994b1da3dd987d5d",
       "result": "pass",
-      "detail": "Local run on this head: apps/web bun test test 764 pass, 0 fail across 126 files; tsc --noEmit -p apps/web 0 errors; eslint app components 0 errors and 38 warnings, none in the new files.",
+      "detail": "Local run on this head: apps/web bun test test 764 pass, 0 fail across 126 files; tsc --noEmit -p apps/web 0 errors; eslint app components 0 errors, no warning in the new files; verify/giga test_web_dashboard_guide 5 pass.",
       "source": "cd apps/web && bun install && bun test test && bun run typecheck && bun run lint; bun 1.3.14"
     }
   ],
