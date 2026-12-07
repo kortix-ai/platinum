@@ -1,10 +1,11 @@
 // The CDP proxy's platform switch (PERSONA_FILE, the platform rung) against a real Chromium: a browser presenting
 // Windows is given the Linux identity while it runs; the client's connection and its tab stay, and the tab's next
 // document runs the new identity (the user agent it sends and reads, its client hints, navigator.platform), with no
-// Chromium restart. A request without a nonce file is a refit, as before.
+// Chromium restart; a new tab's first request sends it too, though Chromium started with the Windows --user-agent. A
+// nonce file the proxy could not remove (root's, in the guest) is no second switch: a later SIGUSR2 is a refit.
 // Skipped where no Chromium is found: set PT_TEST_CHROME, or have playwright's in its cache.
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fingerprintFor } from '../fingerprint';
@@ -26,7 +27,7 @@ const PORT = 21000 + Math.floor(Math.random() * 8000);
 const procs: { kill: (s?: number) => void }[] = [];
 const profile = mkdtempSync(join(tmpdir(), 'pt-persona-test-'));
 const launch = mkdtempSync(join(tmpdir(), 'pt-persona-launch-'));
-afterAll(() => { for (const p of procs) p.kill(9); for (const d of [profile, launch]) rmSync(d, { recursive: true, force: true }); });
+afterAll(() => { for (const p of procs) p.kill(9); chmodSync(launch, 0o700); for (const d of [profile, launch]) rmSync(d, { recursive: true, force: true }); });
 
 async function cdp(url: string) {
   const w = new WebSocket(url);
@@ -48,7 +49,8 @@ test.skipIf(!chrome)('a running browser switches from Windows to Linux: same cli
   const lin = fingerprintFor('e2e-persona', { platform: 'linux' }, version);
   const fpFile = join(launch, 'fp');
   writeFileSync(fpFile, b64(win) + '\n');
-  procs.push(Bun.spawn([chrome!, '--headless=new', '--no-sandbox', `--remote-debugging-port=${PORT + 1}`, `--user-data-dir=${profile}`, '--no-first-run', 'about:blank'],
+  // As the guest starts it: the fingerprint's user agent on Chromium itself (image.ts, PT_BROWSER_UA).
+  procs.push(Bun.spawn([chrome!, '--headless=new', '--no-sandbox', `--remote-debugging-port=${PORT + 1}`, `--user-data-dir=${profile}`, '--no-first-run', `--user-agent=${win.userAgent}`, 'about:blank'],
     { stdout: 'ignore', stderr: 'ignore' }));
   let log = '';
   const proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
@@ -78,6 +80,8 @@ test.skipIf(!chrome)('a running browser switches from Windows to Linux: same cli
   // The switch: the fingerprint with the Linux identity and a nonce beside it, then SIGUSR2 (as the agent does).
   writeFileSync(fpFile, b64({ ...win, ...identityOf(lin) }) + '\n');
   writeFileSync(join(launch, 'persona'), 'pl-e2e-1\n');
+  // The launch directory as the guest has it for the proxy: not its own, so it cannot remove the nonce.
+  chmodSync(launch, 0o555);
   proxy.kill('SIGUSR2');
   expect(await until(() => /persona pl-e2e-1: linux \(\d+ sessions\)/.test(log))).toBe(true);
   // The document already loaded keeps what it had; the next one is Linux, on the same connection and tab.
@@ -87,13 +91,18 @@ test.skipIf(!chrome)('a running browser switches from Windows to Linux: same cli
   expect(after.sent).toEqual({ ua: after.ua, chp: '"Linux"' });
   expect([after.platform, after.ch]).toEqual(['Linux x86_64', 'Linux']);
   expect(c!.closed()).toBe(false);
-  // A new tab is Linux from its first document.
+  // A new tab is Linux from its first document: its first request's User-Agent and hints, and what it reads.
   const { targetId: t2 } = await c!.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
   const { sessionId: s2 } = await c!.send('Target.attachToTarget', { targetId: t2, flatten: true });
   await until(async () => !!(await c!.send('Runtime.evaluate', { returnByValue: true, expression: 'window.__sent' }, s2)).result?.value);
-  expect((await c!.send('Runtime.evaluate', { returnByValue: true, expression: 'navigator.platform' }, s2)).result.value).toBe('Linux x86_64');
-  // A SIGUSR2 with no nonce file is a refit request, as before (no persona line).
+  const fresh = (await c!.send('Runtime.evaluate', { returnByValue: true, expression: '({ sent: window.__sent, platform: navigator.platform })' }, s2)).result.value;
+  expect(fresh.sent.ua).toContain('X11; Linux x86_64');
+  expect(fresh.sent.chp).toBe('"Linux"');
+  expect(fresh.platform).toBe('Linux x86_64');
+  // The nonce file is still there (the proxy could not remove it): a later SIGUSR2 is a refit, not that switch again.
+  expect(existsSync(join(launch, 'persona'))).toBe(true);
   proxy.kill('SIGUSR2');
   expect(await until(() => /refit: SIGUSR2 with no request/.test(log), 3000)).toBe(true);
+  expect(log.match(/persona pl-e2e-1/g)?.length).toBe(1);
   c!.close();
 }, 45_000);

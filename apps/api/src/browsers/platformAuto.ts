@@ -95,6 +95,11 @@ export function nextHosts(hosts: Record<string, HostEntry>, host: string, platfo
 export async function rememberPlatform(orgId: string, host: string, platform: Platform, ok: boolean, now = Date.now()): Promise<void> {
   const key = platformStateKey(orgId);
   await db.transaction(async (tx) => {
+    // The row first (an org's first two reports at once: the second waits on the first's row, not on nothing), then
+    // read and written under its lock.
+    await tx.execute(sql`
+      INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${key}, '{}'::jsonb, 'browsers-platform-auto', now())
+      ON CONFLICT (key) DO NOTHING`);
     const rows = await tx.execute(sql`SELECT value FROM region_state WHERE key = ${key} FOR UPDATE`) as unknown as Array<{ value: unknown }>;
     const hosts = nextHosts(parseHosts(rows[0]?.value, orgId, now), host, platform, ok, now);
     const value = JSON.stringify({ orgId, hosts });
