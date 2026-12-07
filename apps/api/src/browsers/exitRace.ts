@@ -266,6 +266,20 @@ export function raceExits(
   });
 }
 
+/**
+ * The provider's answer when it refused every try outright: each CONNECT was answered with an error
+ * status (`seen` as raceExits writes it: "the proxy answered 503 after 79 ms"), none timed out or got
+ * as far as TLS. The first status, else null. A target the provider does not know by that name looks
+ * like this (IPRoyal `_city-newyork`: 503 within ~80 ms on every session, Dev 2026-12-06), and no
+ * budget helps it.
+ */
+export function refusedOutright(seen: readonly string[]): number | null {
+  const tries = seen.filter(Boolean);
+  if (!tries.length) return null;
+  const codes = tries.map((s) => /^the proxy answered (\d{3}) after \d+ ms$/.exec(s)?.[1]);
+  return codes.every(Boolean) ? Number(codes[0]) : null;
+}
+
 /** Whether the org may spend the provider's connections at all: what every grant of its sandboxes
  *  asks (residentialGrants.ts residentialGrants), so no race runs for a create that is refused. */
 async function raceAllowed(orgId: string): Promise<boolean> {

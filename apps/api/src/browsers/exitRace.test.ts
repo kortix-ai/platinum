@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  EXIT_RACE_BUDGET_MS, EXIT_RACE_CANDIDATES, EXIT_RACE_HOLD_MS, EXIT_RACE_LOOKUP_TARGET, EXIT_RACE_TARGET, EXIT_RACE_ZONE_MS, parseTrace, probeExit, raceExits, startExitRace,
+  EXIT_RACE_BUDGET_MS, EXIT_RACE_CANDIDATES, EXIT_RACE_HOLD_MS, EXIT_RACE_LOOKUP_TARGET, EXIT_RACE_TARGET, EXIT_RACE_ZONE_MS, parseTrace, probeExit, raceExits, refusedOutright, startExitRace,
   type ExitAnswer, type ExitRaceOutcome, type ExitTarget,
 } from './exitRace';
 import { exitRaceSessionKey } from '../residentialProxy';
@@ -45,7 +45,7 @@ async function exitSite(country: string): Promise<number> {
 type Proxy = { url: string; heads: string[]; closed: number; open: number; close: () => void };
 /** A CONNECT proxy that answers `answer` after `delayMs` (or never, with 'stall'), then relays to
  *  the exit site of `country`. */
-async function proxy(delayMs: number, answer: 200 | 407 | 502 | 'stall' = 200, auth = 'u:p', country = 'US'): Promise<Proxy> {
+async function proxy(delayMs: number, answer: 200 | 407 | 502 | 503 | 'stall' = 200, auth = 'u:p', country = 'US'): Promise<Proxy> {
   const p: Proxy = { url: '', heads: [], closed: 0, open: 0, close: () => {} };
   const sitePort = await exitSite(country);
   const srv = net.createServer((c) => {
@@ -194,6 +194,29 @@ describe('raceExits', () => {
     expect(Date.now() - t0).toBeLessThan(1500);
     expect(o.seen[0]).toMatch(/answered 502/);
     for (const p of [r1, r2, good]) p.close();
+  });
+
+  test('a target the provider refuses on every session at once: no winner, each try its status, the refusal read back', async () => {
+    // IPRoyal `_city-newyork` on Dev 2026-12-06: 503 within ~80 ms on every session.
+    const ps = await Promise.all([0, 1, 2, 3].map(() => proxy(0, 503)));
+    const t0 = Date.now();
+    const o = await raceExits(ps.map((p, i) => cand(i, p)), { target, budgetMs: 4000, hedgeMs: 2500, country: 'RS', probe });
+    expect(o.win).toBeNull();
+    expect(o.tried).toBe(4);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(refusedOutright(o.seen)).toBe(503);
+    for (const p of ps) p.close();
+  });
+
+  test('refusedOutright: only when every try was an error status from the proxy', () => {
+    expect(refusedOutright(['the proxy answered 503 after 79 ms', 'the proxy answered 503 after 33 ms'])).toBe(503);
+    expect(refusedOutright(['the proxy answered 502 after 900 ms', 'no answer within 4000 ms after 4000 ms'])).toBeNull();
+    expect(refusedOutright(['the proxy answered 503 after 79 ms', 'ipinfo.io answered 429 after 300 ms'])).toBeNull();
+    expect(refusedOutright([])).toBeNull();
+    // A try never started leaves a hole: the started ones decide.
+    const holes: string[] = [];
+    holes[1] = 'the proxy answered 407 after 12 ms';
+    expect(refusedOutright(holes)).toBe(407);
   });
 
   test('the worst case is the budget: every session stalls, the race ends with no winner within it, all closed', async () => {

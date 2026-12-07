@@ -53,11 +53,11 @@ import {
   EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
   resolvedTarget, type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
-import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
+import { EXIT_RACE_BUDGET_MS, refusedOutright, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
 import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
-import { targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
+import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
@@ -1082,6 +1082,16 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
     const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
     const miss = r.missed[0];
     if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
+    // A target the provider refused on every session at once is not an exit that was slow: say so,
+    // and what to ask instead.
+    const target: ResidentialTarget | null = proxy.type === 'managed' ? { country: proxy.country ? proxy.country.toLowerCase() : null, ...proxy.target } : null;
+    const refused = target && hasTargeting(target) ? refusedOutright(r.seen) : null;
+    if (refused !== null) {
+      throw new BrowserError(500, 'proxy_exit_unreachable',
+        `proxy: the residential provider refused every session for ${describeTarget(target!)} at once (it answered ${refused} to `
+        + `${r.tried} of ${r.tried}): it has no exit for that target by this name. Ask for another spelling of the city, a nearby city, `
+        + `the state or the country (${r.seen.filter(Boolean).join('; ').slice(0, 300)})`);
+    }
     // 500, as every other proxy_exit_unreachable: the edge swaps a 502's body for its own page.
     throw new BrowserError(500, 'proxy_exit_unreachable',
       `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
