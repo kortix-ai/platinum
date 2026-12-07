@@ -202,14 +202,20 @@ test.skipIf(!run || !openssl)('a full profile\'s saved password: filled and read
       const box = JSON.parse((await send('Runtime.evaluate', { expression: 'JSON.stringify(document.getElementById("u").getBoundingClientRect())', returnByValue: true }, sessionId)).result.value);
       for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x: box.x + 5, y: box.y + 5, button: 'left', clickCount: 1 }, sessionId);
       await Bun.sleep(1500);
-      return JSON.parse((await send('Runtime.evaluate', { expression: 'JSON.stringify([document.getElementById("u").value, document.getElementById("p").value])', returnByValue: true }, sessionId)).result.value);
+      const fields = JSON.parse((await send('Runtime.evaluate', { expression: 'JSON.stringify([document.getElementById("u").value, document.getElementById("p").value])', returnByValue: true }, sessionId)).result.value);
+      // The Credential Management API without a person (mediation "silent"), after the click's gesture.
+      const silent = (await send('Runtime.evaluate', { expression: 'navigator.credentials.get({ password: true, mediation: "silent" }).then((c) => c ? c.id + ":" + (c.password ?? "") : null, (e) => "error " + e.name)', awaitPromise: true, returnByValue: true }, sessionId)).result.value;
+      return { fields, silent };
     } finally { w.close(); b.stop(); }
   };
   try {
     const { PasswordManagerBlocklist: _left, ...without } = restrictedPolicy(9222) as Record<string, unknown>;
     writeFileSync(policyFile(RESTRICTED_POLICY_FILE), JSON.stringify(without));
-    expect(await filled(await profileWithPassword('pw-control'))).toEqual(['alice', SECRET]);
+    expect((await filled(await profileWithPassword('pw-control'))).fields).toEqual(['alice', SECRET]);
     writeFileSync(policyFile(RESTRICTED_POLICY_FILE), JSON.stringify(restrictedPolicy(9222)));
-    expect(await filled(await profileWithPassword('pw-restricted'))).toEqual(['', '']);
+    // Nothing filled, and the API hands out nothing silently either. (Chrome for Testing 159 headless
+    // answered null to a silent get with no password policy at all too, so that half pins the outcome,
+    // not the policy; the load also turns automatic sign-in off: profileArchiveGuest.ts SCRUB_PROFILE_JS.)
+    expect(await filled(await profileWithPassword('pw-restricted'))).toEqual({ fields: ['', ''], silent: null });
   } finally { login.stop(true); rmSync(policyFile(RESTRICTED_POLICY_FILE), { force: true }); }
 }, 120_000);

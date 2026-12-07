@@ -600,6 +600,10 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
   PasswordManagerBlocklist: ['*'],
   AutofillAddressEnabled: false,
   AutofillCreditCardEnabled: false,
+  // No site reads or writes the guest's files through the File System Access API, a grant a profile
+  // stored included (the load also drops stored grants: profileArchiveGuest.ts SCRUB_PROFILE_JS).
+  DefaultFileSystemReadGuardSetting: 2,
+  DefaultFileSystemWriteGuardSetting: 2,
 });
 /**
  * Restricted CDP's network layer: what Chromium may open on the guest itself. The policy and the
@@ -733,6 +737,10 @@ export const basePolicy = () => ({
   BlockExternalExtensions: true,
   ExtensionInstallBlocklist: ['*'],
   ExtensionSettings: { '*': { installation_mode: 'blocked' } },
+  // No native messaging host a user-level directory names (only the system's, which the image ships none of),
+  // and no browser sign-in (no account's sync or tokens in a browser an API key drives).
+  NativeMessagingUserLevelHosts: false,
+  BrowserSignin: 0,
 });
 const WRITE_BASE_POLICY = `mkdir -p ${BASE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(basePolicy())}' >${BASE_POLICY_FILE}`;
 /** Chromium's own download folder, for every context, whatever a client asked: the downloads
@@ -1814,14 +1822,15 @@ const GUEST_GENERATION = 'g=$(cat "$1" 2>/dev/null); case "$g" in ""|*[!0-9]*) g
  *  with this policy file, or a higher generation (a newer control plane's, left as it is); 10 an
  *  older generation, or none; 11 this generation but another policy file (an older template's
  *  supervisor writes its own at a cold boot; a shell's $(cat) drops the newline its echo adds), or the
- *  network rules (restrictedNetScript) are not in this guest. */
-export function restrictedStateCmd(): string[] {
+ *  network rules (restrictedNetScript) are not in this guest. `node`: the control plane asking (its
+ *  generation and policy); a test asks as an older one, to show it leaves a newer guest as it is. */
+export function restrictedStateCmd(node: { generation: number; policyJson: string } = { generation: RESTRICTED_GENERATION, policyJson: RESTRICTED_POLICY_JSON }): string[] {
   return ['sh', '-c', `${GUEST_GENERATION}; echo "$g"
 [ "$g" -gt "$2" ] && exit 0
 [ "$g" -lt "$2" ] && exit 10
 [ "$(cat "$3" 2>/dev/null)" = "$4" ] || exit 11
 sh -c "$5" || exit 11
-exit 0`, 'restricted-state', RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, RESTRICTED_NET_CHECK];
+exit 0`, 'restricted-state', RESTRICTED_MARK, String(node.generation), RESTRICTED_POLICY_FILE, node.policyJson, RESTRICTED_NET_CHECK];
 }
 /** Records RESTRICTED_GENERATION as proven in this guest (a create, once its proof passed). */
 export function restrictedMarkCmd(): string[] {

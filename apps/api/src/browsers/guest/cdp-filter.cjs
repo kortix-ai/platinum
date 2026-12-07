@@ -162,7 +162,7 @@
  *  guest at a higher one (a newer control plane's, during a rolling deploy) is left as it is.
  *  A restricted client may ask for it (Platinum.restrictedGeneration, answered here), which is how
  *  a proof knows the filter it reached is this one. restrictedCdp.test.ts pins what it stands for. */
-const GENERATION = 4;
+const GENERATION = 5;
 /** The loopback port of the policy proof's TLS server (untrustedSite): Chromium connects to it from
  *  the browser user's network rules, which let this port and two others through. PT_PROOF_PORT=0 in
  *  a test that runs several guests in one namespace. */

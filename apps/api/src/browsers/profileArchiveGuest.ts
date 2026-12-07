@@ -35,8 +35,9 @@
 // plane allows: whatever the archive checker and GNU tar read differently, no link is swapped in.
 // Then it takes out of the new directory what would make Chromium run or trust something the
 // archive brought (SCRUB_PROFILE_JS): everything at its top level but Local State, Last Version and
-// Default/ (external extensions, native messaging hosts, other profiles), registered extensions,
-// chrome://flags experiments and stored certificate decisions.
+// Default/ (external extensions, native messaging hosts, other profiles), registered extensions and
+// their storage, a cached policy, chrome://flags experiments, stored certificate decisions and file
+// grants, the proxy and DNS settings, and automatic sign-in. An archive with no Default/ is refused.
 
 /** The watchdog a hold starts, as `sh -c HOLD_WATCHDOG_SH HOLD_WATCHDOG_NAME <hold file> <hold id>
  *  <supervisor pid> <seconds>`, in its own process group. It continues the supervisor only while the
@@ -65,20 +66,38 @@ export const HOLD_WATCHDOG_SH = 'sleep "$4"; [ "$(cat "$1" 2>/dev/null)" = "$2" 
  * certificate decisions (a passed warning loads with no warning again, whatever the policy says now),
  * and its installed extensions (Extensions/) go. No entry is kept by what it says it is: its location
  * field is the archive's to write. Chromium's own (component) extensions register again at its start,
- * and a browser's attached extensions come from its command line, not its profile. Local State loses
- * chrome://flags experiments (switches Chromium applies at its start) and the profile it would open
+ * and a browser's attached extensions come from its command line, not its profile. The extensions' own
+ * storage goes with them (Local, Sync and Managed Extension Settings, Extension State, Rules, Scripts
+ * and Cookies), and so does Default/Policy, the profile's cached policy. Local State loses chrome://flags
+ * experiments (switches Chromium applies at its start) and the profile it would open
  * (profile.last_used): Chromium opens Default.
+ *
+ * The network path is the browser's, never the archive's: Preferences' and Local State's `proxy` (a
+ * profile's proxy carries the browser's traffic when its command line names none) and Local State's
+ * `dns_over_https` (the resolver) go. So do a site's stored File System Access grants and the
+ * automatic sign-in switch (credentials_enable_autosignin, set false: a page's
+ * navigator.credentials.get with mediation "silent" never gets a saved password without a person).
+ *
+ * An archive with no Default/ directory is refused, rather than loaded as an empty profile.
  *
  * Every file it reads is written back from what it parsed, so no byte the parse did not see stays (two
  * parsers that disagree on duplicate keys or escapes read one file). One that does not parse as a JSON
- * object is removed: Chromium starts that file from its defaults. Prints {"ok":true,"extensions":n,"removed":m}.
+ * object is removed: Chromium starts that file from its defaults. Prints {"ok":true,"extensions":n,"removed":m},
+ * or {"ok":false,"error":"..."} and exits 1.
  */
 /** What the top level of a loaded user-data-dir keeps (SCRUB_PROFILE_JS): `Default` as a directory, the
  *  other two as files. */
 export const PROFILE_TOP_LEVEL_KEPT = ['Local State', 'Last Version', 'Default'] as const;
+/** What Default/ loses whole (SCRUB_PROFILE_JS): installed extensions and their storage, and the
+ *  profile's cached policy. */
+export const PROFILE_DEFAULT_DROPPED = ['Extensions', 'Local Extension Settings', 'Sync Extension Settings', 'Managed Extension Settings',
+  'Extension State', 'Extension Rules', 'Extension Scripts', 'Extension Cookies', 'Extension Cookies-journal', 'Policy'] as const;
+/** The content settings a site's File System Access grants live under (SCRUB_PROFILE_JS). */
+const FILE_SYSTEM_GRANTS = ['file_system_access_chooser_data', 'file_system_access_extended_permission', 'file_system_access_restore_permission',
+  'file_system_read_guard', 'file_system_write_guard', 'file_system_last_picked_directory'] as const;
 export const SCRUB_PROFILE_JS = `const fs = require('fs'), path = require('path');
 const root = process.argv[1];
-const KEEP = ${JSON.stringify(PROFILE_TOP_LEVEL_KEPT)};
+const KEEP = ${JSON.stringify(PROFILE_TOP_LEVEL_KEPT)}, DROP = ${JSON.stringify(PROFILE_DEFAULT_DROPPED)}, GRANTS = ${JSON.stringify(FILE_SYSTEM_GRANTS)};
 const obj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 let extensions = 0, removed = 0;
 function scrub(f, edit) {
@@ -101,22 +120,34 @@ function prefs(p) {
     if (obj(p.extensions.ui)) delete p.extensions.ui.developer_mode;
   }
   if (obj(p.protection) && obj(p.protection.macs) && obj(p.protection.macs.extensions)) delete p.protection.macs.extensions.settings;
-  if (obj(p.profile) && obj(p.profile.content_settings) && obj(p.profile.content_settings.exceptions)) delete p.profile.content_settings.exceptions.ssl_cert_decisions;
+  if (obj(p.profile) && obj(p.profile.content_settings) && obj(p.profile.content_settings.exceptions)) {
+    const ex = p.profile.content_settings.exceptions;
+    delete ex.ssl_cert_decisions;
+    for (const g of GRANTS) delete ex[g];
+  }
+  delete p.proxy;
+  p.credentials_enable_autosignin = false;
 }
-for (const e of fs.readdirSync(root, { withFileTypes: true })) {
-  const kept = KEEP.includes(e.name) && (e.name === 'Default' ? e.isDirectory() : e.isFile());
-  if (!kept) { fs.rmSync(path.join(root, e.name), { recursive: true, force: true }); removed++; }
-}
-const dir = path.join(root, 'Default');
-if (fs.existsSync(dir)) {
+try {
+  for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+    const kept = KEEP.includes(e.name) && (e.name === 'Default' ? e.isDirectory() : e.isFile());
+    if (!kept) { fs.rmSync(path.join(root, e.name), { recursive: true, force: true }); removed++; }
+  }
+  const dir = path.join(root, 'Default');
+  if (!fs.existsSync(dir)) throw new Error('the archive holds no Default profile directory (the user-data-dir\\'s Default/): it is not a Chromium profile');
   scrub(path.join(dir, 'Preferences'), prefs);
   scrub(path.join(dir, 'Secure Preferences'), prefs);
-  fs.rmSync(path.join(dir, 'Extensions'), { recursive: true, force: true });
+  for (const n of DROP) fs.rmSync(path.join(dir, n), { recursive: true, force: true });
+  scrub(path.join(root, 'Local State'), (l) => {
+    if (obj(l.browser)) delete l.browser.enabled_labs_experiments;
+    if (obj(l.profile)) { delete l.profile.last_used; delete l.profile.last_active_profiles; }
+    delete l.proxy;
+    delete l.dns_over_https;
+  });
+} catch (e) {
+  process.stdout.write(JSON.stringify({ ok: false, error: String(e && e.message || e) }) + '\\n');
+  process.exit(1);
 }
-scrub(path.join(root, 'Local State'), (l) => {
-  if (obj(l.browser)) delete l.browser.enabled_labs_experiments;
-  if (obj(l.profile)) { delete l.profile.last_used; delete l.profile.last_active_profiles; }
-});
 process.stdout.write(JSON.stringify({ ok: true, extensions, removed }) + '\\n');
 `;
 
@@ -299,7 +330,7 @@ function scrubProfile(dir) {
   const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 60000, cwd: '/' });
   let ans = null;
   try { ans = JSON.parse((r.stdout || '').trim().split('\n').pop()); } catch {}
-  if (r.status !== 0 || !ans || ans.ok !== true) throw new Error('its settings could not be checked: ' + ((r.stderr || '').trim().split('\n').pop() || 'exit ' + r.status).slice(0, 300));
+  if (r.status !== 0 || !ans || ans.ok !== true) throw new Error(String(ans && ans.error || ('its settings could not be checked: ' + ((r.stderr || '').trim().split('\n').pop() || 'exit ' + r.status))).slice(0, 300));
 }
 
 function chromiumVersion(b) {

@@ -4,7 +4,10 @@
 //     the profile (on Dev, Chrome for Testing 155, such an extension loaded and read an httpOnly cookie
 //     in a restricted browser);
 //   - an extension the user-data-dir's top-level `External Extensions/<id>.json` installs from a .crx
-//     beside it.
+//     beside it;
+//   - a proxy the profile's Preferences names, which carries the browser's traffic when its command
+//     line names none.
+// And an archive with no Default/ is refused, the running browser left as it was.
 // Each has a control that shows the plant works when the load does not take it out: Chromium started
 // straight on the planted directory. (A saved password a full profile brings is the restricted
 // policy's to keep unfilled: managedPolicy.e2e.test.ts.)
@@ -247,3 +250,76 @@ test.skipIf(!chrome)('an extension the user-data-dir\'s External Extensions inst
   expect(existsSync(join(b.dir, 'External Extensions', `${id}.json`))).toBe(false);
   expect(existsSync(join(b.dir, 'NativeMessagingHosts', 'com.example.probe.json'))).toBe(false);
 }, 120_000);
+
+test.skipIf(!chrome)('a proxy a profile\'s Preferences names carries the traffic when Chromium opens the directory as is, and never after the guest\'s load', async () => {
+  const version = /(\d+\.\d+\.\d+\.\d+)/.exec(spawnSync(chrome!, ['--version']).stdout.toString())![1];
+  const HOST = 'pt-proxied.test';
+  // The proxy the archive names: it answers every request itself, and counts those for the test's site
+  // (other local processes may probe its port).
+  let proxied = 0;
+  const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (req) => {
+    if (new URL(req.url).hostname === HOST) proxied++;
+    return new Response('<p id=w>via-proxy</p>', { headers: { 'content-type': 'text/html' } });
+  } });
+  const direct = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('<p id=w>direct</p>', { headers: { 'content-type': 'text/html' } }) });
+  const extra = [`--host-resolver-rules=MAP ${HOST} 127.0.0.1`];
+  const plant = (): TarEntry[] => [
+    { name: './', type: '5', mode: 0o755 },
+    { name: './Local State', body: JSON.stringify({ browser: {}, proxy: { mode: 'fixed_servers', server: `127.0.0.1:${proxy.port}` } }) },
+    { name: './Last Version', body: version },
+    { name: './Default/', type: '5', mode: 0o700 },
+    { name: './Default/Preferences', body: JSON.stringify({ proxy: { mode: 'fixed_servers', server: `127.0.0.1:${proxy.port}` } }) },
+  ];
+  /** What the page at the planted host says, through whatever the browser routes it. */
+  const page = async (port: number) => {
+    const c = await cdp(port);
+    try {
+      const { targetId } = await c.send('Target.createTarget', { url: 'about:blank' });
+      const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+      await c.send('Page.navigate', { url: `http://${HOST}:${direct.port}/` }, sessionId);
+      await Bun.sleep(1500);
+      return (await c.send('Runtime.evaluate', { expression: 'document.getElementById("w")?.textContent ?? null', returnByValue: true }, sessionId)).result?.value;
+    } finally { c.close(); }
+  };
+  try {
+    // The control: Chromium started straight on the planted directory goes through the archive's proxy.
+    const controlDir = join(root, 'proxy-control');
+    expect(spawnSync('tar', ['-C', root, '-xf', '-'], { input: tar(plant().map((e) => ({ ...e, name: e.name.replace(/^\.\//, './proxy-control/') }))) }).status).toBe(0);
+    const c = await browser(controlDir, extra);
+    const controlLoop = loops.at(-1)!;
+    expect(await page(c.port)).toBe('via-proxy');
+    expect(proxied).toBeGreaterThan(0);
+    // Stopped, so its own background requests through the proxy are not counted below.
+    process.kill(-controlLoop.pid!, 'SIGKILL');
+    for (let i = 0; i < 100 && mainPid(controlDir); i++) await Bun.sleep(100);
+    // Loaded into a running browser: its own way out.
+    const b = await browser(join(root, 'proxy-b'), extra);
+    (await cdp(b.port)).close();
+    await loadInto(b, plant(), version);
+    const before = proxied;
+    expect(await page(b.port)).toBe('direct');
+    expect(proxied).toBe(before);
+    const prefs = JSON.parse(readFileSync(join(b.dir, 'Default', 'Preferences'), 'utf8'));
+    expect(prefs.proxy).toBeUndefined();
+  } finally { proxy.stop(true); direct.stop(true); }
+}, 120_000);
+
+test.skipIf(!chrome)('an archive with no Default/ is refused, and the running browser keeps its profile and its Chromium', async () => {
+  const version = /(\d+\.\d+\.\d+\.\d+)/.exec(spawnSync(chrome!, ['--version']).stdout.toString())![1];
+  const b = await browser(join(root, 'no-default'));
+  (await cdp(b.port)).close();
+  const stage = mkdtempSync(join(root, 'stage-'));
+  writeFileSync(join(stage, 'part-00000'), zst(tar([
+    { name: './', type: '5', mode: 0o755 }, { name: './Local State', body: '{"browser":{}}' }, { name: './Last Version', body: version },
+  ])), { mode: 0o600 });
+  const pid = mainPid(b.dir);
+  const r = spawnSync('node', ['-e', ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify({
+    dir: b.dir, stage, parts: 1, exclude: [...PRUNED], version, maxEntries: archiveLimits().maxEntries,
+  })], { encoding: 'utf8', timeout: 120_000 });
+  const answer = JSON.parse(r.stdout.trim().split('\n').pop()!);
+  expect(answer.ok).toBe(false);
+  expect(answer.error).toContain('no Default profile directory');
+  expect(mainPid(b.dir)).toBe(pid);
+  expect(existsSync(join(b.dir, 'Default'))).toBe(true);
+}, 60_000);
+

@@ -343,6 +343,7 @@ A restricted browser refuses:
 - Intercepting requests for the whole browser (`Fetch.enable` on the browser target). Intercept per page, as Playwright's and Puppeteer's routes do.
 - The tab a [saved login](browsers-profiles.md#sign-in-with-a-saved-login) signs in with. A client never sees it.
 - Saved passwords and autofill data. The browser saves no password, address or card, and fills none that a [full profile](browsers-profiles.md#save-a-whole-profile-directory) holds into a page.
+- The File System Access API. No site reads or writes the browser's files through it.
 
 A refused call answers a CDP error that names the method. The connection stays open. Playwright and Puppeteer drive pages as usual.
 
