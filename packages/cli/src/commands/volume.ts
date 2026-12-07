@@ -23,6 +23,7 @@ import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, type Volume, 
 import { GLOBAL_ARGS, handler, note, promptHidden, sdk, spinner, viaSdk, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
+import { mountCommands } from './volumeMount';
 
 const VOLUME_NAME = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62})$/;
 // NAME:/path. A local path that happens to look like this is written ./NAME:/path.
@@ -1030,11 +1031,12 @@ const detach = defineCommand({
 });
 
 export const volumeCommand = defineCommand({
-  meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes or reach directly.' },
+  meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes, onto your own machine (pt vol mount), or reach directly.' },
   subCommands: {
     create, list, info, mounts, delete: del, rename, mode, limits, source,
     ls, cat, stat, du, cp, mv, rm,
     attach, detach, publish, wait,
+    ...mountCommands,
     log, diff, tag, restore, fork,
     commit: mountOp('commit', 'Commit a mount now and wait until durable (inside a sandbox).'),
     pull: mountOp('pull', 'Commit, then switch a mount to the latest head (inside a sandbox).'),
