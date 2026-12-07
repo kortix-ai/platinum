@@ -1794,7 +1794,50 @@ export class Volumes {
   async limits(): Promise<VolumeLimits> {
     return this.client.request('GET', '/v1/volumes/limits');
   }
+
+  /**
+   * Credentials for the volume S3 API (volumes are buckets, file paths are keys).
+   * With no options: this API key's own credential, every volume it may reach.
+   * With `volume`: a scoped credential for that one bucket, keys under `prefix`,
+   * `access` "read" (default) or "read-write", expiring after `ttlSeconds`
+   * (default 3600, at most 604800), and optionally the largest object and the
+   * Content-Types a write may have. It dies with this key, its expiry, or the volume.
+   */
+  async s3Credentials(opts?: VolumeS3CredentialOptions): Promise<VolumeS3Credentials> {
+    const body: Record<string, unknown> = {};
+    if (opts?.volume !== undefined) body.volume = opts.volume;
+    if (opts?.prefix !== undefined) body.prefix = opts.prefix;
+    if (opts?.access !== undefined) body.access = opts.access;
+    if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+    if (opts?.maxObjectBytes !== undefined) body.max_object_bytes = opts.maxObjectBytes;
+    if (opts?.contentTypes !== undefined) body.content_types = opts.contentTypes;
+    return this.client.request('POST', '/v1/volumes/s3-credentials', body);
+  }
+
+  /** A volume's S3 bucket configuration: CORS rules, lifecycle rules, upload limits ({} for none). */
+  async s3Config(nameOrId: string): Promise<VolumeS3Config> {
+    return this.client.request('GET', `/v1/volumes/${volumeSegment(nameOrId)}/s3-config`);
+  }
+
+  /** Replace a volume's S3 bucket configuration; null or {} clears it. */
+  async setS3Config(nameOrId: string, config: VolumeS3Config | null): Promise<VolumeS3Config> {
+    return this.client.request('PUT', `/v1/volumes/${volumeSegment(nameOrId)}/s3-config`, config ?? {});
+  }
 }
+
+export type VolumeS3CredentialOptions = {
+  volume?: string; prefix?: string; access?: 'read' | 'read-write'; ttlSeconds?: number; maxObjectBytes?: number; contentTypes?: string[];
+};
+export type VolumeS3Credentials = {
+  access_key_id: string; secret_access_key: string; endpoint: string; region: string;
+  /** Scoped credentials only. */
+  bucket?: string; prefix?: string; access?: 'read' | 'read-write'; expires_at?: string; max_object_bytes?: number; content_types?: string[];
+};
+export type VolumeS3Config = {
+  cors?: Array<{ id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number }>;
+  lifecycle?: Array<{ id?: string; enabled?: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number }>;
+  upload?: { max_object_bytes?: number; content_types?: string[] };
+};
 
 // ───────────────────────── sandbox mounts ─────────────────────────
 

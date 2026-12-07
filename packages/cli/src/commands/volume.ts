@@ -473,6 +473,66 @@ const limits = defineCommand({
   run: handler(async (ctx) => render(await call(() => sdk(ctx).volumes.limits()), ctx.output)),
 });
 
+// ── the S3 API ──────────────────────────────────────────────────────────────
+
+const s3Credentials = defineCommand({
+  meta: { name: 'credentials', description: 'S3 credentials: this key\'s own, or with a volume a scoped one (one bucket, a prefix, read or --write, expiring).' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: false, description: 'Volume name or id: a scoped credential for that bucket only' },
+    prefix: { type: 'string', description: 'Keys the scoped credential reaches start with this' },
+    write: { type: 'boolean', description: 'Read-write (default: read-only)' },
+    ttl: { type: 'string', description: 'Seconds until it expires (default 3600, at most 604800)' },
+    'max-bytes': { type: 'string', description: 'The largest object it may write' },
+    'content-types': { type: 'string', description: 'Comma-separated Content-Types it may write (image/*, application/pdf)' },
+  },
+  run: handler(async (ctx, args) => {
+    const scoped = args.name !== undefined;
+    if (!scoped && (args.prefix !== undefined || args.write || args.ttl !== undefined || args['max-bytes'] !== undefined || args['content-types'] !== undefined)) {
+      throw new CliError('--prefix, --write, --ttl, --max-bytes and --content-types scope a credential to one volume', 'pt vol s3 credentials NAME --prefix uploads/');
+    }
+    const num = (v: string | undefined, what: string) => {
+      if (v === undefined) return undefined;
+      if (!/^\d+$/.test(v)) throw new CliError(`${what} is a whole number`);
+      return Number(v);
+    };
+    const c = await call(() => sdk(ctx).volumes.s3Credentials(scoped ? {
+      volume: volumeArg(args.name!), prefix: args.prefix, access: args.write ? 'read-write' : 'read', ttlSeconds: num(args.ttl, '--ttl'),
+      maxObjectBytes: num(args['max-bytes'], '--max-bytes'),
+      contentTypes: args['content-types']?.split(',').map((t: string) => t.trim()).filter(Boolean),
+    } : undefined));
+    render(c, ctx.output);
+  }, { resourceIds: false }),
+});
+
+const s3Config = defineCommand({
+  meta: { name: 'config', description: "Show a volume's S3 bucket configuration (CORS, lifecycle, upload limits), or replace it with --set FILE (- for stdin) or --clear." },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id' },
+    set: { type: 'string', description: 'A JSON file: {"cors": [...], "lifecycle": [...], "upload": {...}}' },
+    clear: { type: 'boolean', description: 'Remove the whole configuration' },
+  },
+  run: handler(async (ctx, args) => {
+    const name = volumeArg(args.name);
+    if (args.set !== undefined && args.clear) throw new CliError('--set and --clear are each other\'s opposite: give one');
+    if (args.set === undefined && !args.clear) { emit(ctx, await call(() => sdk(ctx).volumes.s3Config(name))); return; }
+    let cfg: any = null;
+    if (args.set !== undefined) {
+      const text = readFileSync(args.set === '-' ? 0 : args.set, 'utf8');
+      try { cfg = JSON.parse(text); } catch { throw new CliError(`${args.set} is not JSON`); }
+    }
+    const out = await call(() => sdk(ctx).volumes.setS3Config(name, cfg));
+    note(ctx, paint.green('✓') + ` ${name}: S3 configuration ${cfg ? 'replaced' : 'cleared'}`);
+    emit(ctx, out);
+  }, { resourceIds: false }),
+});
+
+const s3 = defineCommand({
+  meta: { name: 's3', description: 'The volume S3 API (volumes are buckets): credentials, and a bucket\'s CORS, lifecycle and upload limits.' },
+  subCommands: { credentials: s3Credentials, config: s3Config },
+});
+
 // ── files ───────────────────────────────────────────────────────────────────
 
 const ls = defineCommand({
@@ -1032,7 +1092,7 @@ const detach = defineCommand({
 export const volumeCommand = defineCommand({
   meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes or reach directly.' },
   subCommands: {
-    create, list, info, mounts, delete: del, rename, mode, limits, source,
+    create, list, info, mounts, delete: del, rename, mode, limits, source, s3,
     ls, cat, stat, du, cp, mv, rm,
     attach, detach, publish, wait,
     log, diff, tag, restore, fork,
