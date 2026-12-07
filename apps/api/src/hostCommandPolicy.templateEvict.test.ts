@@ -1,4 +1,6 @@
 import { test, expect, mock } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 mock.module('./db/client', () => ({ db: {}, sql: {}, url: '' }));
 const { enqueueHostCommand } = await import('./hostCommandPolicy');
 const { __setConfigValueForTest, cfgBool, K } = await import('./config');
@@ -36,4 +38,20 @@ test('a done eviction that waited reports its wait; an idle one, a failure or an
   expect(templateEvictDeferral('template.evict', { evicted: 'org__template', deferredMs: '900' })).toBeNull();
   expect(templateEvictDeferral('template.evict', null)).toBeNull();
   expect(templateEvictDeferral('template.materialize', { deferredMs: 900 })).toBeNull();
+});
+
+test('the completion route records template_evict_deferred for a finalized done eviction, naming its command', () => {
+  // The giga check template.delete_during_materialize passes only on this event. Recorded before the
+  // duplicate return, a redelivered completion would write it twice; inside the failed branch, never.
+  const src = readFileSync(join(import.meta.dir, 'api/hosts.ts'), 'utf8');
+  const duplicate = src.indexOf('if (duplicateRace) return');
+  const at = src.indexOf("body.status === 'done' ? templateEvictDeferral(origCmd.op, body.result)");
+  const failed = src.indexOf("if (origCmd && body.status === 'failed')", duplicate);
+  expect(duplicate).toBeGreaterThan(-1);
+  expect(at).toBeGreaterThan(duplicate);
+  expect(failed).toBeGreaterThan(at);
+  const block = src.slice(at, failed);
+  expect(block).toContain("kind: 'template_evict_deferred', severity: 'info'");
+  expect(block).toContain('commandId: origCmd.id');
+  expect(block).toContain('deferredMs: evictDeferral.deferredMs');
 });

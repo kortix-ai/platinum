@@ -696,6 +696,10 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 					*stats = MaterializeStats{Outcome: materializeOutcomeFresh}
 				}
 				return nil
+			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && pinnedFresh:
+				// The manifest is the same, but the file is not the one stat saw:
+				// an eviction or a publication replaced or removed it during the HEAD.
+				log.Printf("[cas] template=%s cached rootfs changed during the manifest HEAD — re-materializing", templateID)
 			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && !pinnedFresh:
 				// Keep the existing bytes until the pinned re-fetch succeeds. They are
 				// not trusted for this call, but deleting first would turn a transient
@@ -2004,12 +2008,14 @@ func sweepStaleTmp(rootfsPath string, olderThan time.Duration) {
 }
 
 // A HEAD performed outside the publication fence cannot certify a file that
-// eviction detached while the request was in flight.
+// eviction detached while the request was in flight. A writer registered for
+// the path since then is no reason to refuse: eviction never detaches under a
+// writer, and a publication replaces the inode, which SameFile sees.
 func (m *Materializer) sameCachedFile(path string, before os.FileInfo, sidecar []byte) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	after, err := os.Stat(path)
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || m.inflight[path] != nil {
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return false
 	}
 	current, err := os.ReadFile(path + ".manifest-etag")
