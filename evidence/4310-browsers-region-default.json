@@ -42,7 +42,7 @@
     {
       "id": "verify/giga/checks_browsers_region_default.py::browsers.region_default",
       "kind": "giga",
-      "command": "Benchmaxxer / dynamic on this PR's head and the pre-prod gate; not run when this file was committed. Serial, inside browsers_on, operator key: baseline region-less create; grants and sets browserRegion to a made-up region and requires 400 unknown region (the default routed the create); on a deployment listing a second region, requires a landing there; with the grant taken back requires the baseline landing; restores browserRegion and regions as read",
+      "command": "Benchmaxxer / dynamic + pre-prod gate (not run at commit). Serial, browsers_on, operator key: baseline create; grant and set a made-up browserRegion, require 400 unknown region; with a second listed region require a landing there; grant taken back, require the baseline; restore both fields",
       "result": "pass",
       "fails_without_change": false
     }
