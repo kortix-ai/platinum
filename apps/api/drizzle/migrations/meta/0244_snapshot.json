@@ -1,5 +1,5 @@
 {
-  "id": "9103e509-a50d-4ce6-b5f8-c451cf14d605",
+  "id": "8d989b7a-2ef4-4c68-b39b-534bfd62414b",
   "prevId": "fa7c60bb-e654-40ab-9a9c-858cfbf47e0b",
   "version": "7",
   "dialect": "postgresql",
@@ -18783,6 +18783,92 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.runner_trace_spans": {
+      "name": "runner_trace_spans",
+      "schema": "",
+      "columns": {
+        "trace_id": {
+          "name": "trace_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "span": {
+          "name": "span",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "at": {
+          "name": "at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source": {
+          "name": "source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "clock": {
+          "name": "clock",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "attrs": {
+          "name": "attrs",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recorded_at": {
+          "name": "recorded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "runner_trace_spans_recorded_idx": {
+          "name": "runner_trace_spans_recorded_idx",
+          "columns": [
+            {
+              "expression": "recorded_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "runner_trace_spans_pkey": {
+          "name": "runner_trace_spans_pkey",
+          "columns": [
+            "trace_id",
+            "span"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.runner_vms": {
       "name": "runner_vms",
       "schema": "",
@@ -18923,6 +19009,12 @@
         "guest_vcpu": {
           "name": "guest_vcpu",
           "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "trace_id": {
+          "name": "trace_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -25720,31 +25812,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "flushed_at": {
-          "name": "flushed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "check_at": {
-          "name": "check_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "checks": {
-          "name": "checks",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "lost_at": {
-          "name": "lost_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -25771,38 +25838,6 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "volume_commit_meta_check_idx": {
-          "name": "volume_commit_meta_check_idx",
-          "columns": [
-            {
-              "expression": "check_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"volume_commit_meta\".\"check_at\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "volume_commit_meta_lost_idx": {
-          "name": "volume_commit_meta_lost_idx",
-          "columns": [
-            {
-              "expression": "lost_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"volume_commit_meta\".\"lost_at\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

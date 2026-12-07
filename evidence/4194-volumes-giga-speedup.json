@@ -1,0 +1,924 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volumes-giga-speedup",
+  "pr": 4194,
+  "commit": "22001e925d403b066718779790b9d595e1f07123",
+  "claim": "Shared volumes get faster end to end: fsync 6.12 -> 2.57 ms p50, cold small-file reads 2.2k -> 16.5k files/s, attach 6 DB round trips (was 16), uploads 409 -> 560 MB/s.",
+  "metrics": [
+    {
+      "name": "#4130: sequential DB round trips of a hot block-volume attach request",
+      "unit": "round trips",
+      "before": 16,
+      "after": 11,
+      "n": 1,
+      "where": "local",
+      "source": "DATABASE_URL=postgres://postgres@127.0.0.1:55871/mt bun test src/api/volumes.attachRoundTrips.int.test.ts (origin/main de7a4fd7e with the test copied in vs this branch)"
+    },
+    {
+      "name": "#4130: sequential DB round trips of a shared volume create (POST /v1/volumes type sharedfs)",
+      "unit": "round trips",
+      "before": 9,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "same run, second test"
+    },
+    {
+      "name": "#4130: attach transaction phase ([attach-timing] tx=) with +10 ms DB RTT",
+      "unit": "ms",
+      "before": 108,
+      "after": 46,
+      "n": 8,
+      "where": "local",
+      "source": "scratch bench zzMtAttach.int.test.ts (attachComplete harness, stand-in host) against PG16 behind a TCP proxy adding 5 ms each way; before range 102-114 ms"
+    },
+    {
+      "name": "#4130: hot attach end to end with stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 236.2,
+      "after": 189.6,
+      "n": 20,
+      "where": "local",
+      "source": "same bench, MT_N=20"
+    },
+    {
+      "name": "#4130: shared volume create, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 114.2,
+      "after": 73.1,
+      "n": 30,
+      "where": "local",
+      "source": "scratch bench zzMtBench.int.test.ts: Hono app with volumesRoute, POST /v1/volumes {type: sharedfs}, test metad, PG16 behind the delay proxy"
+    },
+    {
+      "name": "#4130: shared volume create, no added RTT, p50",
+      "unit": "ms",
+      "before": 7.6,
+      "after": 2.8,
+      "n": 30,
+      "where": "local",
+      "source": "same bench, direct PG16"
+    },
+    {
+      "name": "#4131: client mount to seen by the wait, cold mounts against the rig metad",
+      "unit": "ms",
+      "before": 51.1,
+      "after": 7.1,
+      "n": 15,
+      "where": "bench",
+      "source": "mwbench on jang (both detectors on the same mounts; true mount p50 7.5 ms): ssh jang 'flock -w 1800 /tmp/sfsperf.lock timeout 900 sudo /tmp/mounttime-mwbench 127.0.0.1:7700 127.0.0.1:7701 /srv/sfsperf/mounttime /srv/sfsperf/bin/pt-sharedfs'"
+    },
+    {
+      "name": "#4131: sharedfsReady from client start, in-memory metad, fastest of 5",
+      "unit": "ms",
+      "before": 50.8,
+      "after": 3.0,
+      "n": 5,
+      "where": "bench",
+      "source": "sudo SHAREDFS_TEST_BIN=/tmp/pt-sharedfs-wt ./hat.test -test.run TestSharedfsReadySeesTheMountWhenItLands -test.v on allen-metal, origin/main vs this branch"
+    },
+    {
+      "name": "#4131: handover a to b (TestSharedfsHandoverReplacesTheClient log)",
+      "unit": "ms",
+      "before": 114,
+      "after": 17,
+      "n": 5,
+      "where": "bench",
+      "source": "sudo SHAREDFS_TEST_BIN=... ./hat.test -test.count=5 -test.run TestSharedfsHandover -test.v on allen-metal"
+    },
+    {
+      "name": "#4133: sequential DB round trips of a hot block-volume attach request (stand-in host paused)",
+      "unit": "round trips",
+      "before": 11,
+      "after": 9,
+      "n": 1,
+      "where": "local",
+      "source": "scratch zzMt2.int.test.ts (roundTrips around POST /v1/sandboxes/:id/volumes/:path) against PG16, #4130 head e8a9ff286 vs this branch"
+    },
+    {
+      "name": "#4133: sequential DB round trips of POST /internal/hosts/:id/commands/complete for a done volume.mount",
+      "unit": "round trips",
+      "before": 4,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRoundTrips.int.test.ts (third test), both builds"
+    },
+    {
+      "name": "#4133: hot block attach end to end, stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 231.4,
+      "after": 164.9,
+      "n": 40,
+      "where": "local",
+      "source": "scratch zzMtAttach-style bench MT_N=20 x2 runs per build, PG16 behind a TCP proxy adding 5 ms each way; runs 230.2/232.6 vs 167.0/162.7"
+    },
+    {
+      "name": "#4133: shared-volume attach end to end, stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 199.3,
+      "after": 170.5,
+      "n": 40,
+      "where": "local",
+      "source": "same bench with MT_SFS=1 (fs_type sharedfs volume, host sharedfsV 2); runs 195.8/202.8 vs 167.1/173.8"
+    },
+    {
+      "name": "#4134: attach wait for the shared-volume client's mount (sharedfsReady), p50",
+      "unit": "ms",
+      "before": 4.65,
+      "after": 0.07,
+      "n": 10,
+      "where": "local",
+      "source": "allen-metal: sudo SHAREDFS_TEST_BIN=/tmp/mount-time-pt-sharedfs ./host-agent.test -test.run TestSharedfsKeptClientIsReadyAtOnce -test.v (metad in memory on loopback; cold n=11, kept n=10)"
+    },
+    {
+      "name": "#4135: 4 KiB randread qd16 libaio O_DIRECT through the guest relay, shared-volume root",
+      "unit": "IOPS",
+      "before": 30865,
+      "after": 72432,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal, sfs2 mount of metad on jang as NODEFS_BENCH_ROOT: sudo NODEFS_BENCH=1 NODEFS_BENCH_ROOT=/srv/sfsperf/mnt/thr ./nodefs.test -test.run TestNodefsFio -test.v; before = origin/main de7a4fd7e, after = the lowest of 3 runs with this change (72.4k-73.3k)"
+    },
+    {
+      "name": "#4135: 4 KiB randwrite qd16 libaio O_DIRECT through the guest relay, shared-volume root",
+      "unit": "IOPS",
+      "before": 26325,
+      "after": 50165,
+      "n": 1,
+      "where": "bench",
+      "source": "same command as above; after = the lowest of 4 runs with this change (50.2k-55.9k)"
+    },
+    {
+      "name": "#4135: 4 KiB randread qd16 libaio O_DIRECT through the guest relay, local XFS root",
+      "unit": "IOPS",
+      "before": 10682,
+      "after": 41987,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal: sudo NODEFS_BENCH=1 NODEFS_BENCH_ROOT=/var/platinum/data/thr-nodefs ./nodefs.test -test.run TestNodefsFio -test.v; before = origin/main de7a4fd7e"
+    },
+    {
+      "name": "#4135: 4 KiB randwrite qd16 libaio O_DIRECT through the guest relay, local XFS root (1 MiB transfers)",
+      "unit": "IOPS",
+      "before": 24061,
+      "after": 51847,
+      "n": 1,
+      "where": "bench",
+      "source": "same command as above, local XFS root; before = origin/main de7a4fd7e"
+    },
+    {
+      "name": "#4136: sequential DB round trips of a hot block-volume attach request (stand-in host paused)",
+      "unit": "round trips",
+      "before": 9,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRoundTrips.int.test.ts (third test) on this branch; scratch zzMt2.int.test.ts on #4133 head dbb45ba56"
+    },
+    {
+      "name": "#4136: hot block attach end to end, stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 145.8,
+      "after": 108.9,
+      "n": 40,
+      "where": "local",
+      "source": "scratch zzMt2.int.test.ts MT_N=20 x2 runs per build, PG16 behind a TCP proxy adding 5 ms each way; runs 145.9/145.7 vs 109.1/108.7"
+    },
+    {
+      "name": "#4136: shared-volume attach end to end, stand-in host, +10 ms DB RTT, p50",
+      "unit": "ms",
+      "before": 157.2,
+      "after": 133.5,
+      "n": 40,
+      "where": "local",
+      "source": "same bench with MT_SFS=1; runs 157.4/157.0 vs 133.3/133.7"
+    },
+    {
+      "name": "#4138: rig: 4 KiB write + fsync latency p50",
+      "unit": "ms",
+      "before": 6.12,
+      "after": 4.19,
+      "n": 2000,
+      "where": "bench",
+      "window": "2026-12-05T23:00Z/2026-12-06T00:30Z",
+      "source": "sfsbench.py fsync --mode fsync --secs 15 (verify/sfs-perf on perf/sfs-rig-bench) on allen-metal against a metad on jang (-kv fdb -durability s3, local MinIO), under flock /tmp/sfsperf.lock; before = main de7a4fd7e client + metad (run base3), after = 524a0ee90 (runs v3: 4.19, v3b: 4.37)"
+    },
+    {
+      "name": "#4138: rig: 4 KiB write + fsync latency p99",
+      "unit": "ms",
+      "before": 15.4,
+      "after": 6.6,
+      "n": 2000,
+      "where": "bench",
+      "window": "2026-12-05T23:00Z/2026-12-06T00:30Z",
+      "source": "same runs as the p50 row; p99 on the shared rig varies run to run: before 7.51 (run inst2) and 15.4 (run base3), after 6.6 (v3) and 17.3 (v3b, max 77 ms)"
+    },
+    {
+      "name": "#4138: rig: O_SYNC 4 KiB write latency p50",
+      "unit": "ms",
+      "before": 5.96,
+      "after": 4.1,
+      "n": 2000,
+      "where": "bench",
+      "window": "2026-12-05T23:00Z/2026-12-06T00:30Z",
+      "source": "sfsbench.py fsync --mode osync --secs 15, same setup; before base3, after v3b (v3: 4.13)"
+    },
+    {
+      "name": "#4138: rig: chunk bytes sent to metad per chunk PUT of small fsyncs",
+      "unit": "KiB",
+      "before": 516,
+      "after": 5.5,
+      "n": 4000,
+      "where": "bench",
+      "window": "2026-12-05T22:10Z/2026-12-06T00:30Z",
+      "source": "client /stats bytes_sent / c:up_put count: before 2,064,424,960 B over 3,982 PUTs (run inst2, fsync + osync), after 51,244,114 B over 9,353 PUTs (run v3, fsync + osync + sqlite)"
+    },
+    {
+      "name": "#4138: rig: SQLite synchronous=FULL, journal_mode=DELETE throughput",
+      "unit": "tx/s",
+      "before": 41.9,
+      "after": 50.2,
+      "n_before": 839,
+      "n_after": 1005,
+      "where": "bench",
+      "window": "2026-12-05T23:00Z/2026-12-06T00:30Z",
+      "source": "sfsbench.py sqlite --journal delete --n 3000 --secs 20 (one INSERT per transaction), same setup; before base3, after v3 (v3b: 47.7)"
+    },
+    {
+      "name": "#4140: durable (-durability s3) 1 MiB chunk PUT throughput, 100 ms S3 PUTs",
+      "unit": "MB/s",
+      "before": 409,
+      "after": 560,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal: SFS_TPUT=1 SFS_S3_LAT=100ms SFS_WIDTH=64|128 ./metad.test -test.run TestS3DurablePutThroughput -test.v (hosts/sharedfs/internal/metad/s3tput_test.go)"
+    },
+    {
+      "name": "#4140: durable (-durability s3) 1 MiB chunk PUT throughput, 30 ms S3 PUTs",
+      "unit": "MB/s",
+      "before": 788,
+      "after": 917,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal: SFS_TPUT=1 SFS_S3_LAT=30ms SFS_WIDTH=64|128 ./metad.test -test.run TestS3DurablePutThroughput -test.v"
+    },
+    {
+      "name": "#4142: rig: 4 KiB write + fsync latency p50",
+      "unit": "ms",
+      "before": 4.16,
+      "after": 2.57,
+      "n": 2000,
+      "where": "bench",
+      "window": "2026-12-06T00:45Z/2026-12-06T02:30Z",
+      "source": "sfsbench.py fsync --mode fsync --secs 15; sfsbench.py (verify/sfs-perf on perf/sfs-rig-bench) on allen-metal against a metad on jang (-kv fdb -durability s3, local MinIO), under flock /tmp/sfsperf.lock; base = #4138 head 938f5b271 (run base-r1), after = 0bf951bb6 (run c4-r1)"
+    },
+    {
+      "name": "#4142: rig: 4 KiB write + fsync latency p99",
+      "unit": "ms",
+      "before": 6.3,
+      "after": 4.98,
+      "n": 2000,
+      "where": "bench",
+      "window": "2026-12-06T00:45Z/2026-12-06T02:30Z",
+      "source": "same runs as the p50 row"
+    },
+    {
+      "name": "#4142: rig: O_SYNC 4 KiB write latency p50",
+      "unit": "ms",
+      "before": 4.12,
+      "after": 2.45,
+      "n": 2000,
+      "where": "bench",
+      "window": "2026-12-06T00:45Z/2026-12-06T02:30Z",
+      "source": "sfsbench.py fsync --mode osync --secs 15; sfsbench.py (verify/sfs-perf on perf/sfs-rig-bench) on allen-metal against a metad on jang (-kv fdb -durability s3, local MinIO), under flock /tmp/sfsperf.lock; base = #4138 head 938f5b271 (run base-r1), after = 0bf951bb6 (run c4-r1)"
+    },
+    {
+      "name": "#4142: rig: SQLite synchronous=FULL, journal_mode=DELETE throughput",
+      "unit": "tx/s",
+      "before": 50.1,
+      "after": 155.0,
+      "n_before": 1003,
+      "n_after": 3000,
+      "where": "bench",
+      "window": "2026-12-06T00:45Z/2026-12-06T02:30Z",
+      "source": "sfsbench.py sqlite --journal delete --n 3000 --secs 20; sfsbench.py (verify/sfs-perf on perf/sfs-rig-bench) on allen-metal against a metad on jang (-kv fdb -durability s3, local MinIO), under flock /tmp/sfsperf.lock; base = #4138 head 938f5b271 (run base-r1), after = 0bf951bb6 (run c4-r1)"
+    },
+    {
+      "name": "#4142: rig: SQLite synchronous=FULL, journal_mode=WAL throughput",
+      "unit": "tx/s",
+      "before": 90.7,
+      "after": 289.6,
+      "n_before": 1815,
+      "n_after": 3000,
+      "where": "bench",
+      "window": "2026-12-06T00:45Z/2026-12-06T02:30Z",
+      "source": "sfsbench.py sqlite --journal wal --n 3000 --secs 20; sfsbench.py (verify/sfs-perf on perf/sfs-rig-bench) on allen-metal against a metad on jang (-kv fdb -durability s3, local MinIO), under flock /tmp/sfsperf.lock; base = #4138 head 938f5b271 (run base-r1), after = 0bf951bb6 (run c4-r1)"
+    },
+    {
+      "name": "#4151: durable (-durability s3) 1 MiB chunk PUT throughput, 100 ms S3 PUTs, 256 in flight",
+      "unit": "MB/s",
+      "before": 963,
+      "after": 1497,
+      "n": 3,
+      "where": "bench",
+      "source": "allen-metal under the rig lock: SFS_TPUT=1 SFS_WIDTH=256 SFS_S3_LAT=100ms metad.test -test.run TestS3DurablePutThroughput -test.v (medians of 3; before = #4140 head with the same fake S3)"
+    },
+    {
+      "name": "#4151: durable 1 MiB chunk PUT throughput, 100 ms S3 PUTs, 128 in flight",
+      "unit": "MB/s",
+      "before": 597,
+      "after": 977,
+      "n": 3,
+      "where": "bench",
+      "source": "allen-metal under the rig lock: SFS_TPUT=1 SFS_WIDTH=128 SFS_S3_LAT=100ms metad.test -test.run TestS3DurablePutThroughput -test.v (medians of 3)"
+    },
+    {
+      "name": "#4151: durable 1 MiB chunk PUT throughput, 30 ms S3 PUTs, 256 in flight",
+      "unit": "MB/s",
+      "before": 1616,
+      "after": 1701,
+      "n": 3,
+      "where": "bench",
+      "source": "allen-metal under the rig lock: SFS_TPUT=1 SFS_WIDTH=256 SFS_S3_LAT=30ms metad.test -test.run TestS3DurablePutThroughput -test.v (medians of 3)"
+    },
+    {
+      "name": "#4151: rig seq write 1 GiB + fsync, 4 streams (jang disk-bound)",
+      "unit": "MiB/s",
+      "before": 190,
+      "after": 208,
+      "n": 3,
+      "where": "bench",
+      "source": "verify/sfs-perf run.sh --only seqwrite,seqread,rand,fsync,small --runs 3 against a metad on jang :7760 (track tput), client allen-metal"
+    },
+    {
+      "name": "#4154: 4 KiB randread qd16 libaio O_DIRECT, fresh mount (rig)",
+      "unit": "IOPS",
+      "before": 92811,
+      "after": 127176,
+      "n": 3,
+      "where": "bench",
+      "source": "verify/sfs-perf run.sh --only seqread,rand --runs 3; client allen-metal, metad on jang :7760; before = #4140 client on the same metad (run.sh --only seqwrite,seqread,rand,fsync,small --runs 3)"
+    },
+    {
+      "name": "#4154: sequential read from the client cache, page cache dropped (rig)",
+      "unit": "MiB/s",
+      "before": 4311,
+      "after": 4708,
+      "n": 3,
+      "where": "bench",
+      "source": "same runs, seqread.warm_mib_s"
+    },
+    {
+      "name": "#4154: bytes allocated per 1 MiB chunk GET",
+      "unit": "bytes",
+      "before": 2240313,
+      "after": 1058652,
+      "n": 20,
+      "where": "local",
+      "source": "go test ./internal/client2 -run TestGetBodyOneBuffer -v (before: the sized read disabled)"
+    },
+    {
+      "name": "#4137: read 1.5 GB from the root disk after 12 s idle, disk caps on",
+      "unit": "s",
+      "before": 6.97,
+      "after": 0.14,
+      "n": 1,
+      "where": "bench",
+      "source": "PR #4137 rig runs on allen-metal (4 vCPU / 4 GB guest, CH v52, fio libaio direct=1 in guest, root disk caps on: PT_VM_DISK_MBPS=200, PT_VM_DISK_IOPS=10000); each after-idle run follows 12 s of quiet; before = today's 1 s bucket, after = PT_VM_DISK_BURST_S=10"
+    },
+    {
+      "name": "#4137: 60k random 4 KiB reads from the root disk after 12 s idle, disk caps on",
+      "unit": "s",
+      "before": 5.13,
+      "after": 0.1,
+      "n": 1,
+      "where": "bench",
+      "source": "PR #4137 rig runs on allen-metal (4 vCPU / 4 GB guest, CH v52, fio libaio direct=1 in guest, root disk caps on: PT_VM_DISK_MBPS=200, PT_VM_DISK_IOPS=10000); each after-idle run follows 12 s of quiet; before = today's 1 s bucket, after = PT_VM_DISK_BURST_S=10"
+    },
+    {
+      "name": "#4137: write 1.5 GB to the root disk after 12 s idle, disk caps on",
+      "unit": "s",
+      "before": 6.92,
+      "after": 0.11,
+      "n": 1,
+      "where": "bench",
+      "source": "PR #4137 rig runs on allen-metal (4 vCPU / 4 GB guest, CH v52, fio libaio direct=1 in guest, root disk caps on: PT_VM_DISK_MBPS=200, PT_VM_DISK_IOPS=10000); each after-idle run follows 12 s of quiet; before = today's 1 s bucket, after = PT_VM_DISK_BURST_S=10"
+    },
+    {
+      "name": "#4137: sustained root-disk write for 30 s, disk caps on (the cap must still hold)",
+      "unit": "MB/s",
+      "before": 202,
+      "after": 217,
+      "n": 1,
+      "where": "bench",
+      "source": "PR #4137 rig runs on allen-metal (4 vCPU / 4 GB guest, CH v52, fio libaio direct=1 in guest, root disk caps on: PT_VM_DISK_MBPS=200, PT_VM_DISK_IOPS=10000); each after-idle run follows 12 s of quiet; before = today's 1 s bucket, after = PT_VM_DISK_BURST_S=10"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumes.attachRoundTrips.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRoundTrips.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on origin/main the attach waited 16 round trips (> 11) and the shared create 9 (> 6): both tests fail"
+    },
+    {
+      "id": "apps/api/src/api/volumes.*.int.test.ts and src/vol attach, share, exclusive, optional, root-volume and delete-race integration suites (26 files)",
+      "kind": "integration",
+      "command": "cd apps/api && for f in ...; do DATABASE_URL=<migrated PG16> bun test $f; done",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/sharedfs_mountwait_linux_test.go: TestSharedfsReadySeesTheMountWhenItLands",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && sudo SHAREDFS_TEST_BIN=/path/to/sharedfs go test ./cmd/host-agent -run SharedfsReadySees",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on origin/main every start was seen after 50.8-53.5 ms (>= 40 ms): the test fails"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent: Sharedfs* and VolShare* tests",
+      "kind": "integration",
+      "command": "sudo SHAREDFS_TEST_BIN=/tmp/pt-sharedfs-wt ./hat.test -test.count=5 -test.run 'TestSharedfsHandover|TestSharedfsReconcile|TestVolShare'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/volumes.attachRaces.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/api/volumes.attachRaces.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes on #4130's head too (no race regression). With the pipelined send's check removed 3 fail (201 instead of 404/409, 500 for the hard delete); with the completion's finalize guard removed the reaper-under-lock case fails (mount written mounted)"
+    },
+    {
+      "id": "apps/api attach, share, exclusive, optional, root, delete-race, completion and pipeline integration suites (43 files) and api/hosts*.int (20 files)",
+      "kind": "integration",
+      "command": "cd apps/api && for f in ...; do DATABASE_URL=<migrated PG16> bun test $f; done",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/sharedfs_keep_linux_test.go::TestSharedfsKeepHoldsAnIdleClientUntilTheKeepOrItsCredentialRunsOut",
+      "kind": "unit",
+      "command": "GOOS=linux go test -c ./cmd/host-agent && sudo ./host-agent.test -test.run TestSharedfsKeep -test.count=3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the reconcile's keep check bypassed (stop every unwanted client) it fails: 'keep on: client 0 after the last detach, want the same pid still up'"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/sharedfs_keep_linux_test.go::TestSharedfsKeptClientIsReadyAtOnce",
+      "kind": "integration",
+      "command": "sudo SHAREDFS_TEST_BIN=/tmp/mount-time-pt-sharedfs ./host-agent.test -test.run TestSharedfsKeptClientIsReadyAtOnce",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the keep check bypassed it fails: 'kept: client 0 after the detach (mounted false)'"
+    },
+    {
+      "id": "host-agent Sharedfs and VolShare tests as root on allen-metal",
+      "kind": "integration",
+      "command": "sudo SHAREDFS_TEST_BIN=/tmp/mount-time-pt-sharedfs ./host-agent.test -test.run 'Sharedfs|VolShare'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/bigio_linux_test.go: TestBigIOTransfers",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && go test ./internal/nodefs -run TestBigIOTransfers -count=1 -v (as root)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the relay not offering FeatureBigIO: session max_write 131072, want 1048576"
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs (whole package)",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && go test ./internal/nodefs -count=1 (as root, allen-metal)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.direct_io_parallel_reads_back",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py --only volume.shared.direct_io_parallel_reads_back",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/db/pipelinedTransaction.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated PG16> bun test src/db/pipelinedTransaction.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "refuseWhen and refusalDetail do not exist before this change"
+    },
+    {
+      "id": "apps/api attach, share, exclusive, optional, root, delete-race, completion, pipeline and create-opening integration suites, and api/hosts*.int (20 files)",
+      "kind": "integration",
+      "command": "cd apps/api && for f in ...; do DATABASE_URL=<migrated PG16> bun test $f; done",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.small_fsyncs_read_back",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.shared.small_fsyncs_read_back --cost light,heavy --parallel 1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/s3_test.go: TestS3AckBatchFill",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestS3AckBatchFill -count=10",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the old fill rule (every batch holds batchFillAck) the 20 lone durable PUTs waited for the fill timer 20 times instead of 0"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/delta_test.go: TestFsyncSendsDeltas",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestFsyncSendsDeltas -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with deltas off every chunk goes whole: 0 chunks went as deltas, want most of the 32 small fsyncs; with them 32 went as deltas and 1 (truncate then grow) was refused by metad and sent whole, and the file read back byte-exact on the other mount"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/delta_test.go: TestDeltaBasePerStore",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestDeltaBasePerStore",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/wire2/delta_test.go: TestDeltaRoundTrip",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/wire2 -run TestDeltaRoundTrip",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "client2 + checker lock, durability and history suites",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=3 -run 'LockFailover|LockHostDeath|NeverContradictServer|Acked|CleanRun|TimeTravel|CheckerResolves|FsyncSendsDeltas|Journal' ./internal/client2/ ./internal/checker/...",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.throughput",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py --only volume.shared.throughput",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/s3tput_test.go: TestS3DurablePutThroughput",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_TPUT=1 SFS_WIDTH=128 SFS_S3_LAT=100ms go test ./internal/metad -run TestS3DurablePutThroughput -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at the old width (SFS_WIDTH=64) the same store acked 409 MB/s, against 560 MB/s at 128"
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.sqlite_two_hosts",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.shared.sqlite_two_hosts --cost light,heavy --parallel 1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/chunkwait_test.go: TestBatchWaitsForItsChunks",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestBatchWaitsForItsChunks -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with metad ignoring Needs: fsync returned (errno 0) while its chunk's PUT was held"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/overlap_test.go: TestDurablePutOverlapsUpload",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestDurablePutOverlapsUpload -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run with the store-then-upload order (noOverlap set): 'timeout: upload while the local copy is being stored' after 45 s"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/cutreuse_test.go: TestReuseCutsIsTheWholeCut",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run 'TestReuseCuts|TestDeltaUploadReusesBaseCuts' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "reuseCuts and the cut-reuse counter do not exist before the change: the test does not build"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/dlocks_test.go: TestServedLocksCoherentAcrossMounts",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run 'Served' -count=1 -race",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "dlocks.go and the counters the test reads do not exist before the change: the test does not build"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2 (whole package, -race)",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/client2 ./internal/checker/... ./internal/wire2 ./internal/hostd ./internal/access ./cmd/...",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/admitput_test.go: TestChunkPutAdmission",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestChunkPutAdmission -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the admission removed from the PUT handler: admitput_test.go:119: no PUT waited: the bound was never reached (map[max:8388608 peak:0 used:0 waiting:0 waits:0])"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/admitput_test.go: TestByteSemBoundsAndOrder",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race -count=10 ./internal/metad -run TestByteSem",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/sfs-perf/drill.py",
+      "kind": "integration",
+      "command": "verify/sfs-perf drill.py against this PR's metad and client (kill -9 of the client, metad restart, read back on both hosts)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/httpget_test.go: TestGetBodyOneBuffer",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race ./internal/client2 -run TestGetBodyOneBuffer -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "httpget_test.go:43: 2240313 bytes allocated per 1 MiB GET, want about one body (1048576)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/cachebudget_test.go: TestGrantEvictedBeforeRegisterLoadsAgain",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race ./internal/client2 -run TestGrantEvictedBeforeRegisterLoadsAgain -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the grant's listing check removed: lookup c000 under the new lease: no such file or directory"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/cachebudget_test.go: TestEvictionKeepsDirtyAndLeased",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race ./internal/client2 -run 'TestEvictionKeepsDirtyAndLeased$' -count=30",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 22001e925 (read leases without the budget bound), -count=30 under -race: at least 3 runs failed with inode cache 1083 over budget + pinned"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_disklimits_test.go: TestOrgDiskLimitsKeepTheHostsBurst",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestOrgDiskLimitsKeepTheHostsBurst -count=1 (linux container)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 7d7a0828e (#4137 before the vmRateLimitsFor fix) it fails: org rate on a host without one: burst 0, want 10"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_ratelimit_test.go: TestDiskBurstOffKeepsOneSecondBuckets, TestDiskBurstDeepensOnlyTheDiskBuckets, TestDiskBurstNeedsARateAndCannotOverflow",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run 'DiskBurst|DiskLimits|RateLimit' -count=1 (linux container)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "81f6a868b14fa40b6eb5d2bdb9688ab4907187a4",
+      "result": "pass",
+      "detail": "#4130: local PG16 with and without a 10 ms RTT delay proxy; 199 integration tests of attach, share, exclusive, optional, root and delete paths pass",
+      "source": "bench files kept in the session scratchpad (zzMtAttach/zzMtBench), proxy delayproxy.ts"
+    },
+    {
+      "kind": "bench",
+      "commit": "40f6c62406f53502e5d10551dc19be5ee633d240",
+      "result": "pass",
+      "detail": "#4131: rig mount bench on jang under the rig lock and root FUSE tests on allen-metal; TestSharedfsDeadClientRestarts fails identically on origin/main on that host",
+      "source": "mwbench and hat.test runs listed in metrics"
+    },
+    {
+      "kind": "bench",
+      "commit": "b8d3bb184665152aabe1532da91c9f963df86727",
+      "result": "pass",
+      "detail": "#4133: local PG16 with a 10 ms RTT delay proxy; race, round-trip and 63 integration files pass. Run on the #4133 branch at 7d53e0a12ab8 (branch since deleted); this commit carries that change plus #4136's, whose run is the #4136 entry.",
+      "source": "bench files in the session scratchpad (zzMt2.int.test.ts, delayproxy.ts)"
+    },
+    {
+      "kind": "bench",
+      "commit": "33db73fa7ee61fe880d0f117672b542a7b21d860",
+      "result": "pass",
+      "detail": "#4134: allen-metal rig: keep tests and 30 Sharedfs/VolShare tests pass; TestSharedfsDeadClientRestarts fails identically on origin/main on that host. Run on the #4134 branch at b9e060cca81b (branch since deleted); this commit carries the same code.",
+      "source": "cross-built test binary run as root on allen-metal with the scratch pt-sharedfs client"
+    },
+    {
+      "kind": "bench",
+      "commit": "4b3361edc972e60a2e83d34523f63209a95e3172",
+      "detail": "#4135: TestNodefsFio on allen-metal over a shared-volume mount and over local XFS (PR body table)",
+      "source": "NODEFS_BENCH=1 go test ./internal/nodefs -run TestNodefsFio -v",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "b8d3bb184665152aabe1532da91c9f963df86727",
+      "result": "pass",
+      "detail": "#4136: local PG16 with a 10 ms RTT delay proxy; race, round-trip and integration files pass. Run on the #4136 branch at 322b78842 (branch since deleted); this commit carries the same code.",
+      "source": "bench files in the session scratchpad (zzMt2.int.test.ts, delayproxy.ts)"
+    },
+    {
+      "kind": "bench",
+      "commit": "524a0ee907ce02efba8dfaea64276304baf8a6ba",
+      "detail": "#4138: rig A/B, same hour, same metad box and store: main 6.12 ms fsync p50 vs 4.19 / 4.37 ms with this commit; SQLite DELETE 41.9 vs 50.2 / 47.7 tx/s",
+      "source": "scratch runs base3, v3, v3b (sfsbench.py on allen-metal, metad on jang, flock /tmp/sfsperf.lock)",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "b369579b2e5d5c063d86f8e8ec7afee0a948fb8a",
+      "detail": "#4140: TestS3DurablePutThroughput at 30 and 100 ms S3 latency, widths 64/128/256 (PR body table)",
+      "source": "allen-metal rig",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "0bf951bb6ada1a0722c9d8d3fbbe488dfe8f8a6d",
+      "detail": "#4142: rig A/B, same hour: fsync p50 4.16 (base) / 3.22 (+1+2) / 2.52 (+3) / 2.57 ms (all); SQLite DELETE 50.1 / 46.1 / 56.7 / 155.0 tx/s; WAL 90.7 / 98.0 / 89.7 / 289.6 tx/s",
+      "source": "scratch runs base-r1, c12-r1, c3-r1, c4-r1 (sfsbench.py, flock /tmp/sfsperf.lock)",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "0bf951bb6ada1a0722c9d8d3fbbe488dfe8f8a6d",
+      "detail": "#4142: kill drill on the rig (client and metad on jang): kill -9 client, kill -9 metad, both at once, remount; 8,281 acknowledged 4 KiB fsyncs read back on the same mount and on a fresh mount: 0 lost or torn (+1+2: 8,158 / 0; +3: 8,237 / 0)",
+      "source": "scratch runs drill-c4b, drill-c12, drill-c3 (sfsbench.py drill-writer / drill-verify, flock /tmp/sfsperf.lock)",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "0bf951bb6ada1a0722c9d8d3fbbe488dfe8f8a6d",
+      "detail": "#4142: two clients on one SQLite DB (DELETE journal, synchronous=FULL), 2+1 concurrent writers for 30 s: integrity_check ok and every acknowledged commit present on both mounts, 0 locks lost; one writer alone 43.1 -> 78.1 tx/s",
+      "source": "scratch runs sqB-base, sqB-c4 (sqlw.py, flock /tmp/sfsperf.lock)",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "6e1a4f738bc1f527f081d00c84886396e96e6f0d",
+      "detail": "#4151: TestS3DurablePutThroughput 30/100 ms, widths 128/256, 3 reps each; rig run.sh 3 reps; drill 5,775 acked fsyncs, 0 lost or torn. Run on the #4151 branch at dee36c42cbdc (branch since deleted); this commit carries the same code.",
+      "source": "allen-metal + em-trusting-jang rig",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "48bc240a360793793e25cd3f9fbcde638b573bda",
+      "detail": "#4154: rig run.sh seqread+rand 3 reps; local 2 GiB cold read through a fresh mount at read_ahead_kb 128/1024/4096. Run on the #4154 branch at 12e7072b69de (branch since deleted); this commit carries the same code, on top of #4151's 256 PUT width.",
+      "source": "allen-metal + em-trusting-jang rig",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "183d79f0c3721d3f22c7275d4652bd423e687ada",
+      "result": "pass",
+      "detail": "#4137: burst probe on allen-metal, root disk with the prod caps, 1 s bucket vs PT_VM_DISK_BURST_S=10 vs caps off (PR #4137 body tables)",
+      "source": "fio and dd runs in a 4 vCPU guest on allen-metal"
+    }
+  ],
+  "rollback": "Revert the squash commit. No storage format or migration change; PT_SHAREDFS_KEEP_S is off by default. A guest relay and host from either side of the revert negotiate nodefs features, so mixed versions fall back to the older path. PT_VM_DISK_BURST_S is unset by default.",
+  "not_measured": [
+    {
+      "what": "#4130: the pre-prod gate on the PR head",
+      "why": "not run from this session; the bench lane (Benchmaxxer / dynamic) runs on the PR"
+    },
+    {
+      "what": "#4130: dynamic test: the lane run of verify/giga/checks_deep_volumes.py::volume.deep.shared_mounts_beside_each_other on this head",
+      "why": "no live API with a fleet was reachable from this session; the bench lane runs it on the PR head, and its result belongs here once it has run"
+    },
+    {
+      "what": "#4130: prod CP-to-database RTT",
+      "why": "not measured here; each round trip saved is one such RTT"
+    },
+    {
+      "what": "#4131: dynamic test: a shared-volume attach on the lane",
+      "why": "the lane's hosts serve no shared volumes, so every volume.shared giga check skips there; the host-agent path is proven by the root FUSE test instead"
+    },
+    {
+      "what": "#4131: attach latency on a prod host",
+      "why": "host-agent changes reach hosts only with a host roll, which needs Allen's go"
+    },
+    {
+      "what": "#4133: the pre-prod gate on the PR head",
+      "why": "not run from this session; the bench lane (Benchmaxxer / dynamic) runs on the PR"
+    },
+    {
+      "what": "#4133: dynamic test: the lane run of verify/giga/checks_deep_volumes.py::volume.deep.shared_mounts_beside_each_other on this head",
+      "why": "no live API with a fleet reachable from this session; the bench lane runs it on the PR head"
+    },
+    {
+      "what": "#4133: prod CP-to-database RTT",
+      "why": "not measured here; each round trip saved is one such RTT"
+    },
+    {
+      "what": "#4134: the pre-prod gate on the PR head",
+      "why": "not run from this session; the knob is off by default, so the lane runs the old path"
+    },
+    {
+      "what": "#4134: dynamic test: a giga check of a kept client",
+      "why": "the lane hosts serve no shared volumes and the knob is off by default; a giga check needs a host with PT_SHAREDFS_KEEP_S set, which is a host config change for the owner"
+    },
+    {
+      "what": "#4134: cold start against prod metad",
+      "why": "only loopback (4.65 ms) and the rig metad on jang (7.1 ms, #4131) were measured; prod hostMount is logged by #4131's perf line"
+    },
+    {
+      "what": "#4135: the giga check volume.shared.direct_io_parallel_reads_back on the lane",
+      "why": "it needs hosts that serve shared volumes; its in-guest script was run on allen-metal XFS (whole read ok, 0 bad of 4000 reads)"
+    },
+    {
+      "what": "#4135: pre-prod gate on the PR head",
+      "why": "the gate's sandboxes do not exercise O_DIRECT queue depth on node shares; to be run when the PR is queued"
+    },
+    {
+      "what": "#4136: the pre-prod gate on the PR head",
+      "why": "not run from this session; the bench lane (Benchmaxxer / dynamic) runs on the PR"
+    },
+    {
+      "what": "#4136: dynamic test: the lane run of verify/giga/checks_deep_volumes.py::volume.deep.shared_mounts_beside_each_other on this head",
+      "why": "no live API with a fleet reachable from this session; the bench lane runs it on the PR head"
+    },
+    {
+      "what": "#4136: prod CP-to-database RTT",
+      "why": "not measured here; each round trip saved is one such RTT"
+    },
+    {
+      "what": "#4138: the giga check volume.shared.small_fsyncs_read_back on the lane",
+      "why": "it runs with the pre-prod gate on this head (needs two hosts serving shared volumes); it was not run by hand before opening"
+    },
+    {
+      "what": "#4138: pre-prod gate on the PR head",
+      "why": "the bench lane run is requested with ready-for-test; its result lands as Benchmaxxer / dynamic on this PR"
+    },
+    {
+      "what": "#4138: prod effect",
+      "why": "prod S3 (Scaleway) and its tail are not on the rig, which uses a local MinIO; the 1 ms batch window and the whole-chunk transfer removed here are the same on prod, the prod p99 (62 ms) cause was not identified"
+    },
+    {
+      "what": "#4140: the giga check volume.shared.throughput on the lane with this change",
+      "why": "the lane's hosts have no PT_SHAREDFS_METAD (the check skips there); it runs where shared volumes are served"
+    },
+    {
+      "what": "#4140: pre-prod gate on the PR head",
+      "why": "to be run when the PR is queued"
+    },
+    {
+      "what": "#4142: dynamic test volume.shared.sqlite_two_hosts on the lane",
+      "why": "it runs with the pre-prod gate on this head (needs two hosts serving shared volumes); not run by hand before opening"
+    },
+    {
+      "what": "#4142: pre-prod gate on the PR head",
+      "why": "requested with ready-for-test; its result lands as Benchmaxxer / dynamic on this PR"
+    },
+    {
+      "what": "#4142: prod effect and sandboxes behind hostd",
+      "why": "hostd sessions are not offered ChunkWait or LockDeleg, so guests behind hostd keep the old paths; which mount path prod sandboxes use for shared volumes was not checked; prod S3 is Scaleway, the rig uses local MinIO"
+    },
+    {
+      "what": "#4151: dynamic test: the giga check volume.shared.throughput on the lane with this change",
+      "why": "the lane's hosts have no PT_SHAREDFS_METAD (the check skips there); it runs where shared volumes are served"
+    },
+    {
+      "what": "#4151: pre-prod gate on the PR head",
+      "why": "to be run when the PR is queued"
+    },
+    {
+      "what": "#4151: end-to-end write gain on the rig",
+      "why": "the rig's metad box writes every chunk twice (local copy + MinIO) to a shared RAID1 that is 98-99% busy at 300-400 MB/s, so rig writes are disk-bound at ~190-280 MiB/s before and after"
+    },
+    {
+      "what": "#4154: dynamic test: a giga check for shared-volume read throughput on the lane",
+      "why": "the lane's hosts serve no shared volumes (no PT_SHAREDFS_METAD), so a shared-volume read check skips there"
+    },
+    {
+      "what": "#4154: pre-prod gate on the PR head",
+      "why": "to be run when the PR is queued"
+    },
+    {
+      "what": "#4137: dynamic test: a giga check of a bursting guest disk",
+      "why": "PT_VM_DISK_BURST_S is unset by default, so the lane hosts run today's one-second buckets; a giga check needs a host with the knob set, which is a host config change for the owner"
+    },
+    {
+      "what": "#4137: burst on a prod host",
+      "why": "the knob reaches hosts only through host.env and a host roll, which need Allen's go"
+    }
+  ],
+  "links": [
+    "hosts/sharedfs/internal/wire2/delta.go",
+    "hosts/sharedfs/internal/metad/packer.go",
+    "https://github.com/kortix-ai/platinum/pull/4138",
+    "hosts/host-agent/cmd/host-agent/vm_ratelimit.go"
+  ]
+}

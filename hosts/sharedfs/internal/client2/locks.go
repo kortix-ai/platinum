@@ -423,6 +423,11 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 	if _, lost := c.lockState(k); lost {
 		return syscall.EIO // a lost lock: until it is closed (see the top)
 	}
+	served, derr, done := c.dsetlk(ctx, h, ino, owner, lk, flags, wait)
+	if served {
+		return derr // under the file's directory lease (dlocks.go)
+	}
+	defer done()
 	if errno := c.flushFor(ino); errno != 0 { // an inode created under our lease must exist in metad first
 		return errno
 	}
@@ -611,6 +616,9 @@ func (c *Client) holdsLock(ino, owner uint64, space string) bool {
 }
 
 func (c *Client) getlk(ino, owner uint64, lk *fuse.FileLock, flags uint32, out *fuse.FileLock) syscall.Errno {
+	if c.dgetlk(ino, owner, lk, flags, out) {
+		return 0 // under the file's directory lease (dlocks.go)
+	}
 	if errno := c.flushFor(ino); errno != 0 {
 		return errno
 	}
@@ -644,6 +652,9 @@ func (c *Client) getlk(ino, owner uint64, lk *fuse.FileLock, flags uint32, out *
 
 // dropLocks releases owner's locks on ino (one lock space, or both).
 func (c *Client) dropLocks(ino, owner uint64, spaces ...string) {
+	if c.ddrop(ino, owner, spaces...) {
+		return // served under the file's directory lease (dlocks.go)
+	}
 	released := false
 	for _, sp := range spaces {
 		held, lost := c.lockState(lockKey{ino, owner, sp})

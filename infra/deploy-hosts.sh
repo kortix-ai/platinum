@@ -21,6 +21,7 @@
 #   infra/deploy-hosts.sh                    # the configured fleet (see below)
 #   infra/deploy-hosts.sh host-a host-b      # explicit subset (ssh aliases verbatim)
 #   PT_HOST_FLEET="host-a host-b" infra/deploy-hosts.sh   # override the fleet
+#   PT_ROLL_PARALLEL=4 infra/deploy-hosts.sh h1 h2 h3 h4 h5   # opt-in: h1 alone (canary), then 4 at a time
 #
 # Fleet resolution (no-arg case), first match wins:
 #   1. $PT_HOST_FLEET            — space-separated ssh aliases
@@ -88,6 +89,16 @@ case "$LEGACY_VOLUME_CLEANUP" in
   *) echo "PT_LEGACY_VOLUME_CLEANUP must be 0 or 1"; exit 2 ;;
 esac
 [ "$LEGACY_VOLUME_CLEANUP" = 1 ] && log "legacy volume unit cleanup enabled for this roll"
+
+# How many hosts roll at once. 1 (the default) is the one-host-at-a-time loop
+# below, unchanged. N>1 (opt-in, 2..8) rolls the first host alone as a canary,
+# then the rest N at a time (infra/scripts/roll-batches.sh). Anything else is
+# refused before a host is touched.
+ROLL_PARALLEL="${PT_ROLL_PARALLEL:-1}"
+case "$ROLL_PARALLEL" in
+  1|2|3|4|5|6|7|8) ;;
+  *) echo "PT_ROLL_PARALLEL must be a whole number from 1 to 8 (got '$ROLL_PARALLEL'); nothing was rolled"; exit 2 ;;
+esac
 
 # Pre-flight: dist binaries must be the linux/amd64 ones that
 # deploy-bundle.sh built. If they're missing or wrong-arch, refuse —
@@ -203,6 +214,21 @@ fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
   return 0
 }
 # ── end FLEET PROFILE GATE ─────────────────────────────────────────────────
+
+# ── canary, then batches (PT_ROLL_PARALLEL=N>1, opt-in) ─────────────────────
+# Each host is rolled by THIS script run again with that one host: the same
+# fleet profile gate, rsync, drain, restart, health gate, version proof and
+# soak as the loop below, in a process of its own, so concurrent hosts share no
+# shell state. The child sees one host and takes the loop below. The first host
+# rolls and soaks alone; the rest go N at a time, and a batch must pass on every
+# host before the next starts. A failure exits 1 naming the host(s).
+if [ "$ROLL_PARALLEL" -gt 1 ] && [ "${#HOSTS[@]}" -gt 1 ]; then
+  # shellcheck source=infra/scripts/roll-batches.sh
+  . "$REPO_ROOT/infra/scripts/roll-batches.sh"
+  roll_canary_then_batches "$ROLL_PARALLEL" "$REPO_ROOT/infra/$(basename "$0")" "${HOSTS[@]}"
+  ok "deploy-hosts.sh complete — all hosts rolled and passed the health gate"
+  exit 0
+fi
 
 for H in "${HOSTS[@]}"; do
   echo "▶▶ $H"

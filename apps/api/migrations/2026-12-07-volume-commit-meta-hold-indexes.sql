@@ -1,6 +1,6 @@
 -- volume_commit_meta: the rows the held-metadata verifier is due to check, and the rows a check found
 -- lost (src/vol/meta.ts verifyHeldMeta). Both partial, so each holds only those rows. drizzle
--- 0244_volume_commit_meta_hold added the columns and records these indexes in its snapshot.
+-- 0247_volume_commit_meta_hold added the columns and records these indexes in its snapshot.
 --
 -- volume_commit_meta exists (src/db/lint-migrations.ts): CONCURRENTLY, so this lives here, applied by
 -- psql outside any transaction after db:migrate, after dropping an INVALID copy an interrupted build

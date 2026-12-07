@@ -67,6 +67,10 @@ const site = Bun.serve({
     const html = (b: string, status = 200) => new Response(b, { status, headers: { 'content-type': 'text/html' } });
     if (u.pathname === '/frame') return html(FRAME);
     if (u.pathname.startsWith('/cdn-cgi/challenge-platform/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
+    if (u.pathname === '/widget') {
+      // A Turnstile widget in a sign-in form: its frame (Cloudflare's, here this site's other origin) shows its checkbox.
+      return html(`<!doctype html><title>Sign in</title><body><form><input name="user"><div class="cf-turnstile" data-sitekey="0x4AAAAAAAwidgetwidget00"><iframe src="http://localhost:${site.port}/frame" style="width:300px;height:65px;border:0"></iframe></div></form></body>`);
+    }
     if (u.pathname === '/plain') {
       // A normal page of a site behind Cloudflare: its bot-management script, no challenge.
       return html('<!doctype html><title>Shop</title><body><h1>Shop</h1><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>');
@@ -103,13 +107,13 @@ async function launch(display?: string): Promise<string> {
 }
 
 /** The agent as main() builds it (auto, solving), with a solver that answers as for a managed exit. */
-async function agentOn(ws: string, o: { click: boolean; display?: string; holdFile?: string }) {
+async function agentOn(ws: string, o: { click: boolean; display?: string; holdFile?: string; wait?: Record<string, number> }) {
   const seen = { solves: [] as any[], events: [] as any[], log: [] as string[] };
   const a = new Agent({
-    url: ws, auto: true, wait: { cloudflare_challenge: 3000 },
-    solve: async (ch: any) => { seen.solves.push(ch); return { error: 'bound to the browser\'s IP', code: 'needs_own_exit' }; },
+    url: ws, auto: true, wait: o.wait ?? { cloudflare_challenge: 3000 },
+    solve: async (ch: any) => { seen.solves.push({ ...ch, at: Date.now() }); return { error: 'bound to the browser\'s IP', code: 'needs_own_exit' }; },
     moveExit: async () => ({ moved: false, code: 'exit_move_off' }),
-    report: (e: any) => seen.events.push(e), log: (...m: unknown[]) => seen.log.push(m.join(' ')),
+    report: (e: any) => seen.events.push({ ...e, at: Date.now() }), log: (...m: unknown[]) => seen.log.push(m.join(' ')),
     click: o.click, display: o.display ?? null, holdFile: o.holdFile ?? join(tmpdir(), `pt-no-hold-${process.pid}`),
     challengeFrame: new RegExp(`^http://localhost:${site.port}/frame`),
   });
@@ -208,6 +212,21 @@ suite('the click rung on Cloudflare\'s challenge page, in a real Chromium, with 
       expect(Date.now() - t0).toBeGreaterThan(7000);
       expect(await passEvent(seen), JSON.stringify({ events: seen.events, log: seen.log })).toMatchObject({ rung: 'click', clicks: 1 });
     } finally { c2.close(); }
+  }, 60_000);
+
+  test('a Turnstile widget that shows its checkbox ends the wait at once: no click, the solver is asked about 2 s in, not after the 6 s wait', async () => {
+    const ws = await launch();
+    const c = await cdp(ws);
+    try {
+      const { seen } = await agentOn(ws, { click: false, wait: { turnstile: 6000 } });
+      await visit(c, '/widget', 'never', 9000);
+      const det = seen.events.find((e) => e.event === 'captcha.detected' && e.type === 'turnstile');
+      const ask = seen.solves.find((x) => x.type === 'turnstile');
+      expect(det).toBeTruthy();
+      expect(ask).toBeTruthy();
+      // The frame shows its checkbox 1.5 s after it loads; the wait looks every 0.5 s.
+      expect(ask.at - det.at).toBeLessThan(4000);
+    } finally { c.close(); }
   }, 60_000);
 
   test.skipIf(!x11)('headful: the display\'s own pointer clicks, the press carries real screen coordinates, the page passes', async () => {

@@ -7,7 +7,7 @@ The check drives the one thing a user sees: a create one step past the roomiest 
 refused 503 code=capacity while the setting is unset, and placed and running once the org has
 ramOvercommit 2. GET /v1/capacity (ramMb.maxOneHost) is the scheduler's own room predicate, so the step
 past it is read, not guessed, and read again right before each create. A host with more room than the
-largest sandbox (64 GiB) is first brought under it with ballast sandboxes of the org's own, each placed and
+largest plain sandbox (32 GiB) is first brought under it with ballast sandboxes of the org's own, each placed and
 running under the unchanged line.
 
 It runs serially (alone after the parallel pass): ballast fills the general pool's sellable RAM for a few
@@ -28,8 +28,11 @@ from core import Fail, Skip, check, request_pause
 
 SETTLE_S = 45          # app_config refreshes every 20 s, the region supply every 30 s
 STEP_MB = 1024         # the ask is this much past the roomiest host's room
-MAX_ONE_MB = 65536     # the create schema's ram_mb maximum
-MAX_BALLAST = 24       # 24 x 64 GiB: a general pool of up to ~1.5 TiB of free sellable RAM
+# The largest ram_mb a plain create may ask for (api/sandboxes.ts overRamSchemaMax: 32,768 MB unless the root
+# disk is a volume). The schema's 65,536 is refused 400 spec_over_tier_cap: release gate e314e579b
+# (2026-12-06) failed this check on "ballast 1 (65536 MB ...) -> 400 ... (32768 MB".
+MAX_ONE_MB = 32768
+MAX_BALLAST = 48       # 48 x 32 GiB: a general pool of up to ~1.5 TiB of free sellable RAM
 FACTOR = 2
 FIELDS = ("ramOvercommit", "maxRamMb", "maxTotalRamMb")
 RUN_LIMITS = {"maxRamMb": MAX_ONE_MB, "maxTotalRamMb": 16 * 1024 * 1024}
@@ -161,7 +164,7 @@ def org_ram_overcommit(ctx):
         start_room = _max_one_host(ctx)
         ctx.metric("max_one_host_mb_start", start_room)
 
-        # 1-2. Unset: one step past the roomiest host (brought under 64 GiB by ballast) is refused for RAM.
+        # 1-2. Unset: one step past the roomiest host (brought under 32 GiB by ballast) is refused for RAM.
         #      Room another check is still giving back can grow under the read: a create that fits is
         #      deleted, and the ballast and the read are taken again.
         made = [0]

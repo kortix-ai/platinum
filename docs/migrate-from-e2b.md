@@ -258,7 +258,7 @@ The image's own `CMD` or `ENTRYPOINT` runs at boot. See [Build from an image](te
 
 ### Translate the Dockerfile into steps
 
-Use this when you have no registry. Write each instruction as a [declarative builder](declarative-builder.md) step.
+Use this when you have no registry. Write each instruction as a [build step](templates.md#build-a-template-from-steps).
 
 | `e2b.Dockerfile` or E2B template | Platinum step (TypeScript / Python) |
 |---|---|
@@ -362,5 +362,5 @@ When the template is `ready`, create sandboxes with `template: "my-agent"`. This
 - [Managed processes](processes.md): servers, builds, and other long-running work
 - [Filesystem](filesystem.md): search, replace, and watch files
 - [Networking](networking.md): preview URLs, raw TCP ports, and outbound rules
-- [Templates](templates.md) and the [declarative builder](declarative-builder.md)
+- [Templates](templates.md)
 - [TypeScript SDK](sdk/typescript.md), [Python SDK](sdk/python.md), and [CLI](cli.md) references

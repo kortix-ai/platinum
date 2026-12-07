@@ -1,0 +1,163 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-api-caps-caches",
+  "pr": 4044,
+  "commit": "fb07135000581ba68fb92de846c6ba51453611c7",
+  "claim": "POST /v1/sandboxes takes a runner shorthand with named caches, org-wide caps and GET /v1/runners/live; a runner keeps its 2 mining-pool deny entries after POST /network {} (0 before).",
+  "rollback": "Revert this PR. Drizzle 0223 only adds two nullable columns to runner_sticky_leases, so it stays in place after a revert and old code ignores them.",
+  "metrics": [
+    {
+      "name": "mining-pool deny entries left on a runner VM after POST /v1/sandboxes/:id/network {}",
+      "unit": "count",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/runners/apiRunner.int.test.ts -t 'after create, the network routes' against a throwaway Postgres 17 on 127.0.0.1:55537 (db:migrate + apps/api/migrations), with the isApiRunner/runnerPolicy block in api/sandboxes.ts disabled (before: stored deny []) and as committed (after: ['192.0.2.10/32','192.0.2.11/32'])"
+    },
+    {
+      "name": "runner creates admitted past the org's API runner cap of 2 while its other regions hold runners",
+      "unit": "count",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/runners/apiRunner.int.test.ts -t \"count the org's runners in its other regions\" on the same throwaway Postgres, with planRunner's peers() replaced by NO_PEERS (before: 201) and as committed (after: 429 runner_limit_reached, cap 2)"
+    },
+    {
+      "name": "idempotent retries of a runner create refused 429 while their own sandbox holds the last slot",
+      "unit": "count",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/runners/apiRunner.int.test.ts -t 'an idempotent retry of a runner create gets its sandbox back' on the same throwaway Postgres, with both replayIsLive lookups in withRunnerCreate disabled (before: 429 runner_limit_reached) and as committed (after: 200 replayed)"
+    },
+    {
+      "name": "apps/api/src/runners/apiRunner.int.test.ts tests passing in CI api-int on this commit",
+      "unit": "count",
+      "after": 16,
+      "n": 1,
+      "where": "ci",
+      "source": "gh run view 47347242324 --job 145090394689 --log (Tests, api-int, head fb0713500): the apiRunner.int group lists 16 (pass) lines and 0 fail; apiCaches.int and apiRunners.int report ok in the same job"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/apiRunner.int.test.ts::after create, the network routes cannot take the mining-pool deny entries off a runner",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55537/platinum_test_run bun test src/runners/apiRunner.int.test.ts -t 'after create, the network routes' (1 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the runnerPolicy block in api/sandboxes.ts applyNetworkPolicy disabled, the stored deny list after POST /network {} was [] where the test expects the 2 pool entries first: 0 pass, 1 fail."
+    },
+    {
+      "id": "apps/api/src/runners/apiRunner.int.test.ts::the runner caps count the org's runners in its other regions, and refuse when one cannot be counted",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/runners/apiRunner.int.test.ts -t \"count the org's runners in its other regions\" (1 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the other regions' counts replaced by none, the create past the cap of 2 answered 201 with no code, where the test expects 429 runner_limit_reached: 0 pass, 1 fail."
+    },
+    {
+      "id": "apps/api/src/runners/apiRunner.int.test.ts::an idempotent retry of a runner create gets its sandbox back, even when that sandbox holds the last runner slot",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/runners/apiRunner.int.test.ts -t 'an idempotent retry of a runner create gets its sandbox back' (1 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With both replayIsLive lookups disabled the retry got 429 runner_limit_reached instead of 200: 0 pass, 1 fail. Disabling only the lookup before planning still passed, because the cap-refusal fallback replays it."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.api_live_and_shorthand",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json (target local4044 = http://127.0.0.1:3781) python3 verify/giga/giga.py run --target local4044 --check runners.api_live_and_shorthand, against this branch's CP (bun src/server.ts, :3781) on the throwaway Postgres (1 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a CP from the base branch feat/runners-compute-split-oidc (fe39386ad) on the same database, GET /v1/runners/live answered 503 runners_unconfigured, so the check failed (0 pass, 1 fail)."
+    },
+    {
+      "id": "apps/api/src/runners/apiCaches.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/runners/apiCaches.int.test.ts (13 pass) and src/runners/apiRunners.int.test.ts (9 pass), throwaway Postgres",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_oidc.py::auth.oidc_trust_lifecycle",
+      "kind": "giga",
+      "command": "folded from #4042 (4042-oidc-ci-login.json), run on #4042's own lane: GIGA_TARGETS=targets.json (local4042 = http://127.0.0.1:3842, an owner key with scope *) python3 verify/giga/giga.py run --target local4042 --check auth.oidc_trust_lifecycle against a CP from this branch on :3842 (5 of 5 PASS)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With server.ts from feat/runners-compute-split-ttl (no OIDC routes): FAIL, POST /v1/auth/oidc/trusts -> HTTP 404 no such route. With only trustMaker reverted to auth.userId ?? auth.apiKeyId: FAIL, created_by 'usr_giga4042', wanted the key's key_ id."
+    },
+    {
+      "id": "verify/giga/checks_clients.py::clients.sdk_sandbox_ttl",
+      "kind": "giga",
+      "command": "folded from #4041 (4041-runner-oidc-ttl-clients.json), run on #4041's own lane: python3 verify/giga/giga.py run --target local4041 --check clients.sdk_sandbox_ttl (6 of 6 pass against this commit's CP, run locally)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the base branch's Python SDK, 6 of 6 runs failed: _Sandboxes.update() got an unexpected keyword argument 'ttl_seconds'."
+    },
+    {
+      "id": "verify/giga/checks_ci_buildkite.py::ci_buildkite.cache_paths_match_api",
+      "kind": "giga",
+      "command": "folded from #4036 (4036-buildkite-scaler.json), run on #4036's own lane: cd verify/giga && python3 giga.py run --target rig --check ci_buildkite.cache_paths_match_api (rig control plane, dev org key, bun 1.4.5 on PATH; without bun or packages/ci-buildkite on the giga box (lane, 70d89d925) it holds only the live API to the 11-refused/4-accepted table over HTTP, metric \u2026",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With src/ and examples from 610cf29f8 the scaler started with all 11 paths the API refused (/var, /root, /usr, /etc, /run, traversal, empty segment, trailing slash) and the example's 2 /var paths; FAIL, rig run 20261204T235531-bfb302"
+    },
+    {
+      "id": "verify/giga/checks_ci_gitlab.py::ci_gitlab.refused_token_gets_no_vm",
+      "kind": "giga",
+      "command": "folded from #4038 (4038-gitlab-executor.json), run on #4038's own lane: cd verify/giga && python3 giga.py run --target stub --check ci_gitlab.refused_token_gets_no_vm (HTTP only, no bun or package files needed; run against a local stub API on 127.0.0.1 that answers 401 to the exchange and to a non-key bearer, not yet against a live control plane: the lane runs it as this PR's named check)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "fb07135000581ba68fb92de846c6ba51453611c7",
+      "result": "pass",
+      "detail": "Tests run 47347242324 on this commit: api-int, api-unit, test-guards, sdk, runner-cache and 9 other test jobs passed; gate failed only on the missing evidence and lane run.",
+      "source": "gh run view 47347242324 --json jobs"
+    },
+    {
+      "kind": "giga",
+      "commit": "fb07135000581ba68fb92de846c6ba51453611c7",
+      "result": "pass",
+      "detail": "runners.api_live_and_shorthand passed in 36 ms against this commit's CP: live counts 0 of limit 2 API runners, 0 caches, and {runner, cpu: 4} refused 400 runner_field_conflict.",
+      "source": "python3 verify/giga/giga.py run --target local4044 --check runners.api_live_and_shorthand (run 20261204T235552-acdb15, header sha git:fb0713500058)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the dynamic test on the bench lane",
+      "why": "The lane runs runners.api_live_and_shorthand on this head after the push; it was run here against a local CP only, because the rig CP runs main."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge for this split; the lane is the first shared run of this head."
+    },
+    {
+      "what": "cross-region cap against two real regional control planes and the added round trip",
+      "why": "Only a faked sibling region (runnerPeers.test.ts) and a seam in apiRunner.int were tested; no second regional CP exists on the rig."
+    },
+    {
+      "what": "named cache fork growth (vol/forkGrow.int.test.ts)",
+      "why": "It needs MinIO; it ran only in CI api-int, which passed on this commit."
+    },
+    {
+      "what": "a real runner VM boot through the runner shorthand",
+      "why": "Not run on the rig: allen-metal is shared with the other evidence agents and the rig CP runs main, not this branch."
+    },
+    {
+      "what": "the folded tree as a whole on the lane",
+      "why": "Each folded PR's dynamic check passed on that PR's own lane before the fold; the bench runs them all together on this head once."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4044",
+    "https://github.com/kortix-ai/platinum/actions/runs/47347242324"
+  ]
+}

@@ -278,3 +278,49 @@ func TestS3StalledPutIsRetried(t *testing.T) {
 		t.Fatalf("GET past a held request: %v in %v", err, time.Since(t0))
 	}
 }
+
+// An fsync of one chunk (-durability s3) waits for its upload batch, and
+// that batch must not sit out a fill window when no other PUT is on its way:
+// lone PUTs never wait for the fill timer. PUTs that arrive together still
+// share packs.
+func TestS3AckBatchFill(t *testing.T) {
+	_, url := newFakeS3(t)
+	cs, quit := s3Store(t, t.TempDir(), url, "s3", 0)
+	defer close(quit)
+	for i := 0; i < 20; i++ {
+		b := randChunk(64 << 10)
+		if err := cs.putReplicated(shaHex(b), b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := cs.fillWaits.Load(); n != 0 {
+		t.Fatalf("lone durable PUTs waited for the fill timer %d times", n)
+	}
+	if n := cs.arriving.Load(); n != 0 {
+		t.Fatalf("arriving = %d after every PUT returned", n)
+	}
+	packs := cs.packPuts.Load()
+	const burst = 32
+	errs := make(chan error, burst)
+	// as the PUT handler does: counted from the request's arrival, its
+	// body still on its way
+	arrived := make([]func(), burst)
+	for i := range arrived {
+		arrived[i] = cs.arrival()
+	}
+	for i := 0; i < burst; i++ {
+		b := randChunk(64 << 10)
+		go func() { defer arrived[i](); errs <- cs.putReplicatedA(shaHex(b), b, false, nil, arrived[i]) }()
+	}
+	for i := 0; i < burst; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := cs.packPuts.Load() - packs; n > burst/4 {
+		t.Fatalf("a burst of %d PUTs took %d packs: arrivals were not batched", burst, n)
+	}
+	if n := cs.arriving.Load(); n != 0 {
+		t.Fatalf("arriving = %d after every PUT returned", n)
+	}
+}

@@ -2392,6 +2392,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		return "", fmt.Errorf("re-apply network policy on start: %w", policyErr)
 	}
 	meterBindTap(sandboxID, meta.Tap, meta.IP)
+	rcRelayEnsure(sandboxID, meta.IP)
 	step("tap-ready")
 
 	// Unlink stale unix sockets left behind by the previous CH process.

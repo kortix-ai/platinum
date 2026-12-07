@@ -540,7 +540,7 @@ export interface Metrics {
    * Held commit metadata (volume_commit_meta) whose stored object a check
    * found missing or holding other bytes in the last 24 h: the bucket lost
    * an acknowledged write (vol/meta.ts verifyHeldMeta writes the held copy
-   * back). Optional: 0 before 0244.
+   * back). Optional: 0 before 0247.
    */
   volMetaLost?: number;
   /**
@@ -2178,7 +2178,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
             FROM jsonb_each(COALESCE((SELECT CASE WHEN jsonb_typeof(value->'capped') = 'object' THEN value->'capped' END FROM region_state WHERE key = 'runners.controller'), '{}'::jsonb)) AS e(k, v)
            WHERE (v->>'seen_at')::timestamptz > now() - interval '5 minutes'
            ORDER BY (v->>'waiting')::int DESC LIMIT 3) d), '') AS n`],
-    // One probe of the partial lost_at index (0244): rows a check found lost.
+    // One probe of the partial lost_at index (0247): rows a check found lost.
     ['volMetaLost', sql`SELECT count(*)::int AS n FROM volume_commit_meta WHERE lost_at > now() - interval '24 hours'`],
     ['volObjectsMissing', sql`SELECT COALESCE((SELECT CASE WHEN jsonb_typeof(value->'missing') = 'array' THEN jsonb_array_length(value->'missing') END
           FROM region_state WHERE key = 'vol.scrub'), 0)::int AS n`],

@@ -853,9 +853,35 @@ func (v *Volume) batch(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	for i := range r.Ops {
 		bytes += len(r.Ops[i].Data) + 200 + len(r.Ops[i].Name) + len(r.Ops[i].Name2)
 	}
-	g := &gbatch{cid: cid, ep: ep, r: r, opKey: v.k.op(cid, ep, r.ID), bytes: bytes, done: make(chan struct{})}
-	v.submitBatch(g)
-	return g.res, g.attempts
+	var cs *ChunkStore
+	if len(r.Needs) > 0 {
+		var err error
+		if cs, err = v.chunks(); err != nil {
+			return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EIO, Detail: err.Error()}}, 0
+		}
+		cs.needWaits.Add(1)
+		if !needsWaitTxn(v.srv.kv) && !cs.needsStored(r.Needs, needsWait) {
+			return needsFailed(), 0
+		}
+	}
+	attempts := 0
+	for try := 0; ; try++ {
+		g := &gbatch{cid: cid, ep: ep, r: r, opKey: v.k.op(cid, ep, r.ID), bytes: bytes, done: make(chan struct{}), cs: cs}
+		if !needsWaitTxn(v.srv.kv) {
+			g.cs = nil // stored already (above)
+		}
+		v.submitBatch(g)
+		attempts += g.attempts
+		if g.res != needsResp {
+			return g.res, attempts
+		}
+		// its chunks were not there when its transaction was ready to
+		// commit: wait outside any transaction, then run it again
+		cs.needSlow.Add(1)
+		if try > 0 || !cs.needsStored(r.Needs, needsWait) {
+			return needsFailed(), attempts
+		}
+	}
 }
 
 // prefetch reads every key the batch's ops will read, in a few rounds, and
@@ -1349,9 +1375,34 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 		}
 		out := resultL(res, err)
 		out.ID = r.ID
+		if r.PlusRaw && out.Errno == 0 && len(out.Inodes) > 0 {
+			moveInlineToPayload(out)
+		}
 		v.srv.stats.record("readdirplus", time.Since(t0), 1, out.Errno)
 		return out
 	}
+}
+
+// moveInlineToPayload: a readdirplus answer to a client that takes the
+// inline bytes raw (ReqL.PlusRaw): every inode's Inline goes, in order, into
+// the frame payload, its length into InlineLens, and leaves the JSON.
+func moveInlineToPayload(out *wire2.RespL) {
+	n := 0
+	for i := range out.Inodes {
+		n += len(out.Inodes[i].Inline)
+	}
+	if n == 0 {
+		return
+	}
+	data := make([]byte, 0, n)
+	lens := make([]int, len(out.Inodes))
+	for i := range out.Inodes {
+		in := &out.Inodes[i]
+		lens[i] = len(in.Inline)
+		data = append(data, in.Inline...)
+		in.Inline = nil
+	}
+	out.Data, out.InlineLens = data, lens
 }
 
 // kicks: in-process wake-ups keyed by a string (a holder session's recall
