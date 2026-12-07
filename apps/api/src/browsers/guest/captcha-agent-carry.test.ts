@@ -12,8 +12,8 @@ const widget = (frameId: string, loaderId: string, extra: Record<string, unknown
 /** An agent on one page session P (target T1) whose CDP answers from `doc` (the frames it holds now), a solver the test
  *  answers by hand, and every page write (Runtime.callFunctionOn) recorded with the frame its world was made in. */
 function rig() {
-  // `drawn`: whether a reCAPTCHA widget has drawn its response field (READY).
-  const doc = { loader: 'L1', frames: [{ id: 'T1', loaderId: 'L1' }, { id: 'C1', loaderId: 'LC1' }] as Array<{ id: string; loaderId: string }>, caps: [] as any[], drawn: true };
+  // `drawn`: whether a reCAPTCHA widget has drawn its response field; `script`: whether the page loads reCAPTCHA's script (READY).
+  const doc = { loader: 'L1', frames: [{ id: 'T1', loaderId: 'L1' }, { id: 'C1', loaderId: 'LC1' }] as Array<{ id: string; loaderId: string }>, caps: [] as any[], drawn: true, script: true };
   const asked: Array<{ challenge: any; answer: (a: any) => void }> = [];
   const reports: any[] = [];
   const writes: string[] = [];
@@ -28,7 +28,7 @@ function rig() {
     }
     if (method === 'Page.createIsolatedWorld') { world = params.frameId; return { executionContextId: 1 }; }
     if (method === 'Runtime.callFunctionOn') { writes.push(world); drawnAtWrite.push(doc.drawn); return { result: { value: { fields: 1, called: 1 } } }; }
-    if (method === 'Runtime.evaluate' && String(params.expression).includes('g-recaptcha-response')) return { result: { value: doc.drawn } };
+    if (method === 'Runtime.evaluate' && String(params.expression).includes('g-recaptcha-response')) return { result: { value: doc.drawn || !doc.script } };
     return { result: { objectId: 'o' }, node: { backendNodeId: 1 }, object: { objectId: 'o' } };
   } };
   a.scan = async () => doc.caps;
@@ -154,6 +154,37 @@ describe('a token goes in only once its widget can take it', () => {
     expect(asked).toHaveLength(1);
     a.stop();
   }, READY_WAIT_MS + 5000);
+
+  test('a field that never comes: the token is dropped once (page_navigated) after the carry, and that widget is not solved again on its page', async () => {
+    const { a, doc, asked, reports, writes, until } = rig();
+    doc.caps = [widget('C1', 'LC1', { type: 'recaptcha_v2', sitekey: '6LcarryCARRYcarryCARRYcarry0000000000000' })];
+    doc.drawn = false;
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    await first;
+    for (const end = Date.now() + CARRY_MS + 1000; Date.now() < end && !reports.some((e) => e.code === 'page_navigated');) await new Promise((r) => setTimeout(r, 100));
+    expect(reports.filter((e) => e.code === 'page_navigated').map((e) => e.solve_id)).toEqual(['cap_1']);
+    expect(await a.pass('P')).toEqual([]);
+    expect(asked).toHaveLength(1);
+    expect(writes).toEqual([]);
+    a.stop();
+  }, CARRY_MS + READY_WAIT_MS + 10_000);
+
+  test('a reCAPTCHA-shaped widget no script will draw (no reCAPTCHA script on the page) takes the token at once, through its callback', async () => {
+    const { a, doc, asked, writes, until } = rig();
+    doc.caps = [widget('C1', 'LC1', { type: 'recaptcha_v2', sitekey: '6LcarryCARRYcarryCARRYcarry0000000000000' })];
+    doc.drawn = false;
+    doc.script = false;
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    const [r] = await first;
+    expect(r).toMatchObject({ outcome: 'solved', solve_id: 'cap_1' });
+    expect(r.carried).toBeUndefined();
+    expect(writes).toEqual(['C1']);
+    a.stop();
+  });
 
   test('Turnstile is not held for a field: its field is made when missing (no wait added to its path)', async () => {
     const { a, doc, asked, writes, until } = rig();

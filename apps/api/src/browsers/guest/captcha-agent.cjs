@@ -905,10 +905,12 @@ const CARRY_TYPES = new Set(['turnstile', 'recaptcha_v2']);
 const CARRY_MS = 8000;
 /** A reCAPTCHA v2 widget takes its token in the response field its script draws with it: a token put in before that
  *  field exists goes nowhere (a solve answered 260 ms after the detection on Google's demo page, Dev 2026-12-07, and a
- *  carried one the moment the next page's markup showed the widget). Such a token is kept (CARRY_MS) until the field is
- *  there, looked for every READY_STEP_MS for READY_WAIT_MS at a time. Turnstile's field is made when missing
- *  (injectTurnstile). */
-const READY = { recaptcha_v2: `!!document.querySelector('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')` };
+ *  carried one the moment the next page's markup showed the widget). While the page loads reCAPTCHA's script and its
+ *  field is not drawn yet, such a token is kept (CARRY_MS) until the field is there, looked for every READY_STEP_MS for
+ *  READY_WAIT_MS at a time; a widget no script will draw takes it at once (its callback, as before). Turnstile's field is
+ *  made when missing (injectTurnstile). */
+const READY = { recaptcha_v2: `!!document.querySelector('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')
+  || !document.querySelector('script[src*="/recaptcha/api.js"], script[src*="/recaptcha/enterprise.js"]')` };
 const READY_WAIT_MS = 2000;
 const READY_STEP_MS = 200;
 /** After a clearance is set and the page loaded again, how long before a challenge still there counts as rejected. */
@@ -1299,14 +1301,16 @@ class Agent {
       if (this.onlyType && cap.type !== this.onlyType) continue;
       const key = capKey(sessionId, cap);
       if (this.busy.has(key)) continue;
-      if (!opts.manual && (AUTO_SKIP.has(cap.type) || (t && t.done.has(key)))) continue;
+      if (!opts.manual && AUTO_SKIP.has(cap.type)) continue;
+      // A solve kept for this widget (its document went away, or it could not take the token yet): put in here, no
+      // second solve. A widget done on this document still gets one kept for it.
+      const ck = carryKey(sessionId, cap);
+      const carried = opts.manual ? null : this.takeCarry(ck, cap);
+      if (!carried && !opts.manual && t && t.done.has(key)) continue;
       if (opts.manual && cap.type === 'recaptcha_v3' && !opts.action && this.onlyType !== 'recaptcha_v3') continue;
       // The same widget, asked for in this tab and not answered yet (its document went away meanwhile): that solve
       // lands here when it answers (carry), so none is asked twice.
-      const ck = carryKey(sessionId, cap);
-      if (!opts.manual && this.inflight.has(ck)) continue;
-      // A solve of it that answered after its document went away: put in here, no second solve.
-      const carried = opts.manual ? null : this.takeCarry(ck, cap);
+      if (!carried && !opts.manual && this.inflight.has(ck)) continue;
       this.busy.add(key);
       try { results.push(carried ? await this.land(sessionId, cap, key, carried) : await this.work(sessionId, cap, key, opts)); }
       finally { this.busy.delete(key); }
@@ -2266,6 +2270,8 @@ class Agent {
     // document it was asked for, or (CARRY_TYPES) into the same widget on the tab's next document of its host, once
     // that widget can take it.
     if (gone || early) {
+      // Done on this document (a widget that never takes the token is not solved again here); the kept token still goes in.
+      if (early) this.markDone(sessionId, key, nav);
       if (ck) return this.landNow(sessionId, ck, cap, view, t0, ans.id, hostOf(top));
       const r = { ...view, outcome: 'failed', code: 'page_navigated', ms: Date.now() - t0, solve_id: ans.id };
       this.report({ event: 'captcha.failed', ...r, reason: 'the page changed while the CAPTCHA was solved: the token was not used' });
