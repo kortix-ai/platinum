@@ -304,8 +304,8 @@ function Viewer({ url }: { url: string }) {
         {live.tabs.map((t) => (
           <button key={t.id} className={'lv-tab' + (t.id === live.watched ? ' on' : '')} title={tabName(t) + '\n' + t.url + (t.id === live.agent ? '\nThe agent is using this tab' : '')}
             aria-current={t.id === live.watched ? 'true' : undefined} onClick={() => live.show(t.id)}>
-            <span className="lv-tab-ic"><Fav url={t.url} />{t.id === live.agent && <span className="lv-tab-mark" role="img" aria-label="the agent is using this tab" />}</span>
-            <span className="lv-trunc">{tabName(t)}</span>
+            <span className="lv-tab-ic"><Fav url={t.url} />{t.id === live.agent && <span className="lv-tab-mark" aria-hidden />}</span>
+            <span className="lv-trunc">{tabName(t)}{t.id === live.agent && <span className="lv-sr">, the agent is using this tab</span>}</span>
           </button>
         ))}
       </nav>
@@ -328,7 +328,10 @@ function Viewer({ url }: { url: string }) {
         {info && !control && <span className="lv-badge" title="This link can watch but not act">View only</span>}
         {control && (
           <button className={'lv-btn lv-seg lv-take' + (interact ? ' on' : '')} aria-pressed={interact} disabled={!isLive}
-            title="Send your mouse and keyboard to the page" onClick={() => setInteract(!interact)}>Take control</button>
+            title={interact ? 'Stop sending your mouse and keyboard (Esc)' : 'Send your mouse and keyboard to the page'} onClick={() => setInteract(!interact)}>
+            {/* Both labels in one cell (live.css .lv-take), only the current one shown and named: the button never changes width. */}
+            <span aria-hidden={interact || undefined}>Take control</span><span aria-hidden={!interact || undefined}>Release</span>
+          </button>
         )}
       </div>
       <div ref={screenRef} className={'lv-screen' + (interact ? ' driving' : '') + (screenLive ? ' lv-display' : '')} style={fillStyle(bands, edges)}>

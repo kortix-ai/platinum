@@ -49,17 +49,19 @@ test('the dashboard view keeps every control and label of its frame (the web E2E
 
 test('/live: the same Chrome frame in both schemes; an omnibox with a lock for https around the address or URL', () => {
   const css = read('app/live/live.css');
-  // Everything but the screen's driving ring is the frame.
-  const frame = css.replace(/\.lv-screen\.driving::after \{[^}]*\}/, '');
-  assert.doesNotMatch(frame, BRAND);
+  // All of it is the frame now (no ring around the page, 12-07).
+  assert.doesNotMatch(css, BRAND);
   assert.match(css, /@media \(prefers-color-scheme: dark\) \{\n  \.lv-root \{/);
   assert.match(css, /\.lv-tab\.on::after \{ right: -8px; background: radial-gradient\(circle at 100% 0, transparent 7\.5px, var\(--lv-toolbar\) 8px\); \}/);
   const page = read('app/live/live-page.tsx');
-  const omni = page.slice(page.indexOf('<div className="lv-omni">'), page.indexOf('<button className={\'lv-btn lv-seg\' + (live.follow'));
+  const from = page.indexOf('<div className="lv-omni">'), to = page.indexOf("<button className={'lv-btn lv-seg lv-icon-btn' + (live.follow");
+  assert.ok(from >= 0 && to > from, 'the omnibox, then the Follow agent button');
+  const omni = page.slice(from, to);
   assert.match(omni, /cur && isSecure\(cur\.url\) \? <LockSimple size=\{15\} \/>/);
   // The address field (a drive link) and the URL (a view or control link) are both inside it, as before.
   assert.match(omni, /<input className="lv-address"[\s\S]*aria-label="Address"/);
   assert.match(omni, /<span className="lv-trunc lv-url">/);
-  // Take control keeps its toggle; only a class for its look was added.
+  // Take control keeps its toggle; driving it reads Release, in the same cell (no change of width).
   assert.match(page, /className=\{'lv-btn lv-seg lv-take' \+ \(interact \? ' on' : ''\)\} aria-pressed=\{interact\} disabled=\{!isLive\}/);
+  assert.match(page, /<span aria-hidden=\{interact \|\| undefined\}>Take control<\/span><span aria-hidden=\{!interact \|\| undefined\}>Release<\/span>/);
 });

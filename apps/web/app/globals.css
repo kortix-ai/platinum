@@ -1516,13 +1516,12 @@ html.pt-boot-light .brw-fav.tinted, .pt-light .brw-fav.tinted { background: hsl(
 /* ── full-size browser view (BrowserView.tsx) ───────────────────────────────
  * Over the whole dashboard (above the drawer, below dialogs and toasts), on the zinc ramp, so the light
  * theme (html.pt-boot-light re-declares --color-zinc-*) reskins it too. Square corners, like the rest. */
-.bv { --bv-stage: #050506; --bv-line: var(--color-zinc-800); --bv-strip: var(--color-zinc-900); --bv-bar: var(--color-zinc-950);
+.bv { --bv-line: var(--color-zinc-800); --bv-strip: var(--color-zinc-900); --bv-bar: var(--color-zinc-950);
   --bv-accent: var(--cr-blue); --bv-hover: color-mix(in oklab, var(--color-zinc-100) 7%, transparent);
   /* the dashboard's accent inside the view (its cards' buttons, focus rings): the frame's blue, not Platinum violet */
   --ui-accent: var(--cr-blue); --ui-on-accent: var(--cr-on-blue); --ui-ring: color-mix(in srgb, var(--cr-blue) 18%, transparent);
   position: fixed; inset: 0; z-index: 64; display: flex; flex-direction: column; min-width: 0;
   background: var(--bv-bar); color: var(--color-zinc-200); font-size: 13px; animation: brw-fade .16s; }
-html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
 .bv:fullscreen { width: 100vw; height: 100vh; }
 .bv .bv-wide { display: inline; }
 .bv-head { height: 48px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; padding: 0 10px 0 6px; border-bottom: 1px solid var(--bv-line); min-width: 0; }
@@ -1737,6 +1736,10 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
   font: inherit; font-size: 16px; color: var(--cr-text); }
 .bv-ntp-input::placeholder { color: var(--cr-text-2); }
 .bv-ntp-input:disabled { color: var(--cr-text-2); }
+/* read by a screen reader, not drawn (the agent's tab) */
+.bv-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+/* forced colours drop shadows: a focused address bar or start-page box keeps an outline there */
+@media (forced-colors: active) { .bv-omni.focus, .bv-ntp-box:focus-within { outline: 2px solid CanvasText; } }
 .bv-progress { position: relative; height: 2px; margin-top: 10px; overflow: hidden; background: var(--bv-line); }
 .bv-progress::after { content: ''; position: absolute; top: 0; bottom: 0; width: 34%; background: var(--bv-accent); animation: bv-slide 1.1s cubic-bezier(.45,0,.25,1) infinite; }
 @keyframes bv-slide { from { left: -34%; } to { left: 100%; } }

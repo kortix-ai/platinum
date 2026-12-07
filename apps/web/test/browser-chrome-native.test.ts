@@ -27,14 +27,17 @@ test('the agent\'s tab: no blue bar, no robot or person glyph; a small dot on it
   const view = read('app/dashboard/BrowserView.tsx');
   const strip = between(view, 'function TabStrip(', '// The address bar:');
   assert.doesNotMatch(strip, /bv-tab-agent|bv-tab-badge|bv-tab-you|n: 'agent'|n: 'you'/);
-  assert.match(strip, /t\.id === live\.agent && h\('span', \{ className: 'bv-tab-mark', role: 'img', 'aria-label': 'the agent is using this tab' \}\)/);
+  // Drawn on the favicon, read after the name.
+  assert.match(strip, /t\.id === live\.agent && h\('span', \{ className: 'bv-tab-mark', 'aria-hidden': true \}\)/);
+  assert.match(strip, /h\('span', \{ className: 'bv-tab-name brw-trunc' \}, name, t\.id === live\.agent && h\('span', \{ className: 'bv-sr' \}, ', the agent is using this tab'\)\)/);
   assert.match(strip, /\(t\.id === live\.agent \? '\\nThe agent is using this tab' : t\.by === 'person' \? '\\nYou opened this tab' : ''\)/);
   const css = read('app/globals.css');
   assert.doesNotMatch(css, /\.bv-tab-agent \{|\.bv-tab-badge \{/);
   assert.match(css, /\.bv-tab-mark \{[^}]*background: var\(--cr-text-2\);/);
   const page = read('app/live/live-page.tsx');
   assert.doesNotMatch(page, /lv-agent-line/);
-  assert.match(page, /\{t\.id === live\.agent && <span className="lv-tab-mark" role="img" aria-label="the agent is using this tab" \/>\}/);
+  assert.match(page, /\{t\.id === live\.agent && <span className="lv-tab-mark" aria-hidden \/>\}/);
+  assert.match(page, /\{tabName\(t\)\}\{t\.id === live\.agent && <span className="lv-sr">, the agent is using this tab<\/span>\}/);
 });
 
 test('the toolbar never moves when control changes hands: one chip as wide in every state, who is in control under it', () => {
@@ -51,8 +54,11 @@ test('the toolbar never moves when control changes hands: one chip as wide in ev
   const toolbar = between(view, "h('div', { className: 'bv-toolbar' },", '// ── the page ──');
   assert.doesNotMatch(toolbar, /Agent in control|n: 'agent'|bv-control/);
   // Who is in control: one line under the toolbar, the same height in every state (a note takes the line).
-  assert.match(view, /h\(InfoBar, \{ controller, handoff, now, metaAsCtrl, phase, note:/);
+  assert.match(view, /h\(InfoBar, \{ controller, handoff, now, metaAsCtrl, phase, canTake: canDrive && phase === 'live' && !hidden, note:/);
   assert.match(view, /'An agent is controlling this browser'/);
+  // The take hint only when the chip can act; one status element whatever the bar says.
+  assert.match(view, /controller === 'agent' && canTake \? ' · Take control to use the mouse and keyboard' : ''/);
+  assert.equal((between(view, 'function InfoBar(', 'function NewTabSurface(').match(/role: 'status'/g) || []).length, 1);
   assert.match(css, /\.bv-info \{ height: 36px; flex-shrink: 0;/);
   assert.doesNotMatch(css, /\.bv-note \{ display: flex;/, 'no second bar appears under the toolbar for a note');
 });
@@ -70,8 +76,11 @@ test('the page: no black and no ring around it, from the toolbar down', () => {
 test('an empty tab is a neutral start page: the window\'s colour and one search box that opens what is typed', () => {
   const view = read('app/dashboard/BrowserView.tsx');
   const ntp = between(view, 'function NewTabSurface(', '// What the live picture needs said');
-  assert.match(ntp, /const to = addressTarget\(text\);\n    if \(!to\) return;\n    if \(await live\.navigate\(to\.url\)\) setText\(''\);/);
-  assert.match(ntp, /h\('form', \{ className: 'bv-ntp-box', role: 'search', onSubmit: go \}/);
+  assert.match(ntp, /const to = addressTarget\(text\);\n    if \(!to \|\| busy\.current\) return;/);
+  assert.match(ntp, /if \(await live\.navigate\(to\.url\)\) \{ setText\(''\); onDone\?\.\(\); \}/);
+  // A press anywhere in the box puts the caret in it.
+  assert.match(ntp, /onMouseDown: \(e\) => \{ if \(e\.target !== input\.current\) \{ e\.preventDefault\(\); input\.current\?\.focus\(\); \} \}/);
+  assert.match(ntp, /h\('form', \{ className: 'bv-ntp-box', role: 'search', onSubmit: go,/);
   assert.match(ntp, /placeholder: 'Search or type a URL'/);
   // Neutral: no wordmark, no product name, no logo in what it renders (its comments may say so).
   const code = ntp.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');

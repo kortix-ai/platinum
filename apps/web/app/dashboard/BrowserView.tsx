@@ -82,7 +82,7 @@ function ScreenLayer({ screen, live, drive, onPress, onEscape }) {
   return h(React.Fragment, null,
     h(ScreenView, { url: screen.url, onState: screen.onState, boxRef,
       // Until it is live the canvas under it takes the clicks (a press there takes control).
-      style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, pointerEvents: shown ? 'auto' : 'none', background: shown ? '#000' : 'transparent' } }),
+      style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, pointerEvents: shown ? 'auto' : 'none', background: 'transparent' } }),
     shown && (drive ? h(ScreenInput, { live, boxRef, onEscape })
       : h('div', { style: { position: 'absolute', inset: 0 }, onMouseDown: (e) => { if (e.button === 0) onPress(); } })));
 }
@@ -554,7 +554,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             h('button', { type: 'button', className: 'bv-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow, disabled: !canDrive,
               'aria-label': 'Follow agent', title: 'Follow agent: show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 18 })),
             h(ControlChip, { controller, enabled: canDrive && phase === 'live' && !hidden, onTake: take, onRelease: () => release(), onEndTheirs: endTheirs })),
-          h(InfoBar, { controller, handoff, now, metaAsCtrl, phase, note: notice || slow || (live.note && canDrive && live.note !== live.navError ? live.note : '') })),
+          h(InfoBar, { controller, handoff, now, metaAsCtrl, phase, canTake: canDrive && phase === 'live' && !hidden, note: notice || slow || (live.note && canDrive && live.note !== live.navError ? live.note : '') })),
 
         // ── the page ──
         h('div', { ref: stageRef, className: 'bv-stage' },
@@ -573,7 +573,8 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             screen && h(ScreenLayer, { screen, live, drive: you, onPress: () => { if (pressTakes({ type: 'mousePressed', controller, phase })) void take(); }, onEscape: () => { void release(); } }),
             phase === 'live' && controller === 'agent' && !blank && !hidden && h('div', { className: 'bv-takehint' }, h(Svg, { n: 'pointer', s: 13 }), 'Click the page to take control')),
           note && h(ScreenNotice, { note, live, canFront: controller !== 'other' }),
-          ntp ? h(NewTabSurface, { own: isNewTabPage(cur.url), live, enabled: canOpen, onFocus: () => addrRef.current?.focus() })
+          ntp ? h(NewTabSurface, { key: cur.id, own: isNewTabPage(cur.url), live, enabled: canOpen, onFocus: () => addrRef.current?.focus(),
+              onDone: () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); } })
             : hidden ? h(HiddenCard, { hidden, live, onNew: newTab }) : h(StageCard, { phase, b, live, blank, now, enteredAt, retryAt, onResume: () => doAct('resume'), onDelete: () => doAct('delete'), onBack: onClose, onReconnect: () => { tries.current = 0; live.restart(); }, readErr })),
 
         // ── status bar ──
@@ -587,7 +588,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
           h('span', { className: 'bv-status-hint' },
             hidden ? 'This tab is not shown in the live view' : you ? (metaAsCtrl ? 'You are in control · ⌘ is sent as Ctrl · Esc gives control back · Shift+Esc sends Esc'
               : 'You are in control · Esc gives control back · Shift+Esc sends Esc to the page')
-              : controller === 'other' ? 'Someone else is driving' : ntp ? 'New Tab · type an address above to open a page'
+              : controller === 'other' ? 'Someone else is driving' : ntp ? 'New Tab · search or type a URL to open a page'
               : phase === 'live' ? 'Watching · click the page to take control' : ''))),
 
       // ── details and activity ──
@@ -671,8 +672,8 @@ function TabStrip({ live, enabled, canNew, onNew, onClose, isHidden }) {
         } },
         h('span', { className: 'bv-tab-ic' },
           off ? h('span', { className: 'bv-tab-off', 'aria-label': 'not shown' }, h(Svg, { n: 'padlock', s: 12 })) : h(Fav, { url: t.url, tint: true }),
-          t.id === live.agent && h('span', { className: 'bv-tab-mark', role: 'img', 'aria-label': 'the agent is using this tab' })),
-        h('span', { className: 'bv-tab-name brw-trunc' }, name),
+          t.id === live.agent && h('span', { className: 'bv-tab-mark', 'aria-hidden': true })),
+        h('span', { className: 'bv-tab-name brw-trunc' }, name, t.id === live.agent && h('span', { className: 'bv-sr' }, ', the agent is using this tab')),
         h('button', { type: 'button', className: 'bv-tab-x', tabIndex: -1, disabled: !enabled, 'aria-label': 'Close ' + name,
           onClick: (e) => { e.stopPropagation(); onClose(t.id); } }, h(Svg, { n: 'x', s: 11 })));
     }),
@@ -767,43 +768,50 @@ function ControlChip({ controller, enabled, onTake, onRelease, onEndTheirs }) {
 // Who is in control, as Chrome says its own automation ("Chrome is being controlled by automated test software"): a bar
 // under the toolbar, one line, the same height in every state, so neither the address bar nor the page moves when
 // control changes hands. A note (a notice, a slow read, the socket's note) takes the line while it lasts.
-function InfoBar({ controller, handoff, now, note, metaAsCtrl, phase }) {
+function InfoBar({ controller, handoff, now, note, metaAsCtrl, phase, canTake }) {
   const left = activeHandoff(handoff, now) ? timeLeft(handoff.expires_at, now) : '';
-  if (note) {
-    return h('div', { className: 'bv-info bv-note', role: 'status' }, h(Svg, { n: 'info', s: 15 }), h('span', { className: 'bv-info-t' }, note));
+  // One status element whatever it says, so a screen reader hears each change; the countdown sits outside it.
+  let cls = controller, icon = null, text, time = '', how = '';
+  if (note) { cls = 'bv-note'; icon = h(Svg, { n: 'info', s: 15 }); text = note; }
+  // Nobody controls a browser that is not up or not reached yet: its state, on the same line.
+  else if (controller === 'agent' && phase !== 'live' && phase !== 'empty') { cls = 'idle'; text = PHASE_TEXT[phase] || ''; }
+  else {
+    text = controller === 'you' ? 'You’re controlling this browser' : controller === 'other' ? 'Someone else is controlling this browser'
+      : 'An agent is controlling this browser';
+    time = left ? ' · ' + left + ' left' : '';
+    how = controller === 'you' ? (metaAsCtrl ? ' · Esc gives it back · ⌘ is sent as Ctrl' : ' · Esc gives it back')
+      : controller === 'agent' && canTake ? ' · Take control to use the mouse and keyboard' : '';
   }
-  // Nobody controls a browser that is not up (paused, starting, failed…): its state, on the same line.
-  if (controller === 'agent' && !['live', 'empty', 'connecting', 'lost'].includes(phase)) {
-    return h('div', { className: 'bv-info idle' }, h('span', { className: 'bv-info-t', role: 'status' }, PHASE_TEXT[phase] || ''));
-  }
-  const who = controller === 'you' ? 'You’re controlling this browser' : controller === 'other' ? 'Someone else is controlling this browser'
-    : 'An agent is controlling this browser';
-  const how = controller === 'you' ? (metaAsCtrl ? ' · Esc gives it back · ⌘ is sent as Ctrl' : ' · Esc gives it back')
-    : controller === 'other' ? '' : ' · Take control to use the mouse and keyboard';
-  return h('div', { className: 'bv-info ' + controller },
-    h('span', { className: 'bv-info-t' }, h('span', { className: 'bv-info-who', role: 'status' }, who),
-      left && h('span', { className: 'bv-info-time' }, ' · ' + left + ' left'), how));
+  return h('div', { className: 'bv-info ' + cls },
+    icon,
+    h('span', { className: 'bv-info-t' }, h('span', { className: 'bv-info-who', role: 'status' }, text),
+      time && h('span', { className: 'bv-info-time' }, time), how));
 }
 
 // An empty tab (browser-tabs.ts isEmptyTab), as Chrome's new tab is before you type: an untitled blank page,
 // or Chromium's New Tab page (never shown: a live link takes no command on Chromium's own pages). The address
 // bar is focused. What is typed there goes in the tab; from Chromium's New Tab page (`own`), it opens in a tab
 // of its own, and the New Tab stays for whoever opened it.
-function NewTabSurface({ own, live, enabled, onFocus }) {
+function NewTabSurface({ own, live, enabled, onFocus, onDone }) {
   // Chrome's New Tab, neutral (owner, 12-07): the window's colour and one search box, no logo, tiles or colour of ours.
   // Enter opens what is typed as the address bar does (browser-view.ts addressTarget: a URL, else a web search), in
-  // this tab, or from Chromium's own New Tab page (`own`) in a tab of its own (live-session.ts navigate).
+  // this tab, or from Chromium's own New Tab page (`own`) in a tab of its own (live-session.ts navigate). A press
+  // anywhere in the box puts the caret in it; a press beside it, in the address bar (as Chrome's New Tab does).
   const [text, setText] = useState('');
+  const busy = useRef(false);
+  const input = useRef(null);
   const go = async (e) => {
     e.preventDefault();
     const to = addressTarget(text);
-    if (!to) return;
-    if (await live.navigate(to.url)) setText('');
+    if (!to || busy.current) return;
+    busy.current = true;
+    try { if (await live.navigate(to.url)) { setText(''); onDone?.(); } } finally { busy.current = false; }
   };
   return h('div', { className: 'bv-overlay bv-ntp', onMouseDown: (e) => { if (e.target === e.currentTarget) { e.preventDefault(); onFocus(); } } },
-    h('form', { className: 'bv-ntp-box', role: 'search', onSubmit: go },
+    h('form', { className: 'bv-ntp-box', role: 'search', onSubmit: go,
+      onMouseDown: (e) => { if (e.target !== input.current) { e.preventDefault(); input.current?.focus(); } } },
       h(Svg, { n: 'search', s: 20 }),
-      h('input', { className: 'bv-ntp-input', value: text, onChange: (e) => setText(e.target.value), disabled: !enabled, spellCheck: false, autoComplete: 'off',
+      h('input', { ref: input, className: 'bv-ntp-input', value: text, onChange: (e) => setText(e.target.value), disabled: !enabled, spellCheck: false, autoComplete: 'off',
         autoCapitalize: 'off', 'aria-label': own ? 'Search or type a URL (opens in a new tab)' : 'Search or type a URL', placeholder: 'Search or type a URL',
         onKeyDown: (e) => e.stopPropagation() })));
 }

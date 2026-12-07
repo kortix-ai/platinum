@@ -218,10 +218,10 @@ test('Open, the panel\'s screen and Launch & open: the full-size view in a tab o
 test('the New Tab page renders: an empty New Tab, live, the omnibox focused, Take control on; + and the omnibox go on the drive link', () => {
   const view = src('BrowserView.tsx');
   assert.match(view, /const ntp = !!cur && phase === 'live' && isEmptyTab\(cur\);/);
-  assert.match(view, /ntp \? h\(NewTabSurface, \{ own: isNewTabPage\(cur\.url\), live, enabled: canOpen,/);
+  assert.match(view, /ntp \? h\(NewTabSurface, \{ key: cur\.id, own: isNewTabPage\(cur\.url\), live, enabled: canOpen,/);
   // No frame (there is none), the New Tab surface instead of a card.
   assert.match(view, /\+ \(!hidden && !ntp && \(phase === 'live'/);
-  assert.match(view, /onFocus: \(\) => addrRef\.current\?\.focus\(\) \}\)/);
+  assert.match(view, /onFocus: \(\) => addrRef\.current\?\.focus\(\),\n\s*onDone: \(\) => \{ if \(interactRef\.current\) cvRef\.current\?\.focus\(\{ preventScroll: true \}\); \} \}\)/);
   assert.match(view, /useEffect\(\(\) => \{ if \(ntp\) setTimeout\(\(\) => addrRef\.current\?\.focus\(\), 0\); \}, \[ntp, live\.watched\]\);/);
   // Take control: on while live and shown (the New Tab is live and not hidden); its keys go to the omnibox.
   assert.match(view, /h\(ControlChip, \{ controller, enabled: canDrive && phase === 'live' && !hidden,/);
