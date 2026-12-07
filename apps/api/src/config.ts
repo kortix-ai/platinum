@@ -380,8 +380,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // blocked host on the datacenter address (blockRecoveryDirectAllowed).
   'browserBlockRecovery', 'browserBlockDirect',
   // Browsers: a warm pool of ready browsers for one org (browserWarmPoolEnabled, browsers/warmPool.ts),
-  // and its own size, in place of browsers.warm_pool_size (browserWarmPoolSizeFor).
-  'browserWarmPool', 'browserWarmPoolSize',
+  // and its own size, in place of browsers.warm_pool_size (browserWarmPoolSizeFor), and its own size of
+  // single buckets, in place of either (browserWarmPoolBucketSize).
+  'browserWarmPool', 'browserWarmPoolSize', 'browserWarmPoolSizes',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
   'browserVcpu',
   // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
@@ -556,6 +557,14 @@ export function validateOrgOverrides(v: unknown): string | null {
         // A whole number; one above BROWSER_WARM_POOL_ORG_SIZE_MAX is stored but read as that
         // (browserWarmPoolSizeFor). The admin PATCH refuses it outright.
         if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.browserWarmPoolSize must be a non-negative whole number, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'browserWarmPoolSizes') {
+        // Bucket name to a whole number; one above BROWSER_WARM_POOL_ORG_SIZE_MAX is stored but read as
+        // that. Its names' shape only on the admin PATCH: a bucket a newer control plane knows must not
+        // invalidate the whole map here.
+        const bad = warmPoolSizesError(raw, Number.MAX_SAFE_INTEGER, false);
+        if (bad) return `${at}.browserWarmPoolSizes ${bad}`;
         continue;
       }
       if (field === 'ramOvercommit') {
@@ -1307,10 +1316,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.recording_max_mb': { type: 'number', default: 1024, min: 16, max: 8192, category: 'limits', description: 'Browsers: the largest one session recording grows, in MiB. At it the recording ends (end_reason "limit") and the next one starts at once. Applies to browsers created after the change.' },
   'browsers.live_image': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: live images (browsers/liveImage.ts). On: a headless create whose launch identity is a live class\'s (the default fingerprint\'s Linux UA, en-US and en-US,en, the managed proxy\'s two switches or none; no saved profile, restricted CDP, request signing, console events, extensions or custom proxy) starts from a template whose memory image holds a running Chromium and CDP proxy, so the create resumes them instead of starting them (Dev prototype 2026-12-04, managed US, renderers and network service killed at the restore as here: first CDP 2.99 s to 1.51 s, DOMContentLoaded 4.82 s to 3.03 s). Every other create, and every create while it is off, takes the regular template as before. It takes effect only where every ready host is Intel with RDRAND (any other CPU is refused outright: BoringSSL mixes no fresh input into the browser process\'s random state there, which a live image hands every clone alike), and only from a live template no older than browsers.live_image_max_age_hours that a ready host has captured. Only the browsers service may create from a live template. Off by default everywhere. Per-org: limits.org_overrides[orgId].browserLiveImage = true turns one org on while this is off, false turns one org off. While on for any org the home region keeps one live template per class (derived from the current headless template, re-baked before it ages out) and retires the old ones.' },
   'browsers.live_image_max_age_hours': { type: 'number', default: 24, min: 1, max: 168, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of hours, got ${j(v)}`), category: 'limits', description: 'Browsers: the oldest a live template may be and still serve creates (browsers.live_image), from its bake: a running Chromium resumed from it sees a wall clock that jumped by this much at most, and the identifiers its profile made at the bake (browsers/liveImage.ts) are shared by its clones for at most this long. The home region bakes the next one an hour before the current one reaches it. A create finding none younger takes the regular template.' },
-  'browsers.warm_pool_size': { type: 'number', default: 0, min: 0, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of browsers, got ${j(v)}`), category: 'limits', description: 'Browsers: ready browsers each granted org keeps in its warm pool (browsers/warmPool.ts), per bucket (browsers.warm_pool_buckets) and region. One org gets its own size, up to 64, with limits.org_overrides[orgId].browserWarmPoolSize (an org that creates in bursts). 0 (the default) turns the pool off everywhere, whatever the org grants or sizes say. A pooled browser is an ordinary browser of the org made ahead: restored, its exit acquired and checked, Chromium answering, its fingerprint drawn from its own seed. A POST /v1/browsers of a granted org (limits.org_overrides[orgId].browserWarmPool = true) that asks for nothing a pooled browser lacks takes one and answers at once; any other create, or one finding none ready, takes the regular path. Unclaimed, it is platform inventory (its sandbox carries metadata.pool): never billed to the org, hidden from its reads, lists, counts and events. Billing starts at the claim. Each one is a 2 vCPU / 2 GiB browser sandbox of the org, so it counts against the org\'s resource pool while it waits.' },
+  'browsers.warm_pool_size': { type: 'number', default: 0, min: 0, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of browsers, got ${j(v)}`), category: 'limits', description: 'Browsers: ready browsers each granted org keeps in its warm pool (browsers/warmPool.ts), per bucket (browsers.warm_pool_buckets) and region. One org gets its own size, up to 64, with limits.org_overrides[orgId].browserWarmPoolSize (an org that creates in bursts), and its own size of single buckets with limits.org_overrides[orgId].browserWarmPoolSizes, e.g. {"headless": 50, "headful": 0}; a bucket it does not name takes its browserWarmPoolSize, else this. A bucket no create claims from shrinks to browsers.warm_pool_idle_floor after browsers.warm_pool_idle_minutes (one the org sized by name after 48 hours). 0 (the default) turns the pool off everywhere, whatever the org grants or sizes say. A pooled browser is an ordinary browser of the org made ahead: restored, its exit acquired and checked, Chromium answering, its fingerprint drawn from its own seed. A POST /v1/browsers of a granted org (limits.org_overrides[orgId].browserWarmPool = true) that asks for nothing a pooled browser lacks takes one and answers at once; any other create, or one finding none ready, takes the regular path. Unclaimed, it is platform inventory (its sandbox carries metadata.pool): never billed to the org, hidden from its reads, lists, counts and events. Billing starts at the claim. Each one is a 2 vCPU / 2 GiB browser sandbox of the org, so it counts against the org\'s resource pool while it waits.' },
   'browsers.warm_pool_buckets': { type: 'string', default: 'headless,headless:US,headful,headful:US', validate: (v) => (typeof v === 'string' && v.length <= 400 && v.split(',').every((b) => /^(headless|headful)(:[A-Z]{2})?(:restricted)?$/.test(b.trim())) ? null : 'must be a comma list of headless or headful, each optionally :CC (a managed-proxy country, two capital letters), then optionally :restricted'), category: 'limits', description: 'Browsers: the buckets of the warm pool (browsers.warm_pool_size). headless or headful, with no proxy; with :CC, on the managed residential proxy in that country; with :restricted, cdp_access "restricted" (the CDP filter written and proven at the fill, as a cold create does). A create is served from a bucket only when it asks for exactly that kind, network and CDP access.' },
   'browsers.warm_pool_ttl_minutes': { type: 'number', default: 20, min: 2, max: 240, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of minutes, got ${j(v)}`), category: 'limits', description: 'Browsers: the longest a pooled browser waits for a create (browsers/warmPool.ts). Older, it is deleted and replaced, never reused: a managed exit can move while its browser waits, and the fingerprint follows the exit as the check found it at the fill.' },
   'browsers.warm_pool_fills': { type: 'number', default: 2, min: 1, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of fills, got ${j(v)}`), category: 'limits', description: 'Browsers: warm-pool fills each granted org may have in flight at once (browsers/warmPool.ts keeper); the keeper never runs more than this or 6, whichever is larger, in all. A fill is a whole browser create (2-3 s), so this sets how fast a pool refills. At 2 (the default), a client that creates and deletes plain browsers back to back, about one every 0.5 s while the pool serves it, empties a bucket faster than it refills and meets a cold create every third time (Dev 2026-12-06, pool size 2: 67 of 100 creates served from the pool, total p50 0.45 s, p95 4.1 s). Each fill is a create under the org\'s own admission and capacity, so raise it with browsers.warm_pool_size for an org whose creates come in runs.' },
+  'browsers.warm_pool_idle_minutes': { type: 'number', default: 30, min: 0, max: 1440, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of minutes, got ${j(v)}`), category: 'limits', description: 'Browsers: a bucket of an org\'s warm pool (browsers.warm_pool_buckets) that no create has claimed from in this region for this long keeps only browsers.warm_pool_idle_floor ready browsers instead of its size (browsers/warmPool.ts): the region leader retires the rest, oldest first, so a bucket nobody uses does not hold its size in idle browsers. Its next claim brings it back to its size at once (the keeper refills at browsers.warm_pool_fills). A bucket with no claim on record (a new grant, a new bucket) starts at the floor. Claims are counted per region: each region\'s keeper sees its own. A bucket the org sized by name (limits.org_overrides[orgId].browserWarmPoolSizes) keeps its size for 48 hours after its last claim in the region (or after the keeper first saw that size there), so it is ready for a burst hours after the last, and a region the org no longer creates in gives it back. 0: no bucket shrinks.' },
+  'browsers.warm_pool_idle_floor': { type: 'number', default: 1, min: 1, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of browsers, got ${j(v)}`), category: 'limits', description: 'Browsers: the ready browsers an idle bucket of an org\'s warm pool keeps (browsers.warm_pool_idle_minutes), at most its size. Its first claim after the idle time is served from these while the keeper refills the bucket to its size. At least 1: that claim is what wakes the bucket.' },
   'browsers.answer_at_restore': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: a POST /v1/browsers with a managed proxy whose browser was restored from the template image answers once its sandbox runs and its CDP proxy listens, as a create with no proxy already does, instead of after the exit check (browsers/service.ts; Dev 2026-12-04: the exit check is 1.2-1.5 s of the create). The CDP proxy holds every client connection until the check has passed (and Chromium answers), at most 30 s, so no client reaches a browser whose exit is unchecked. The answer then reads status "starting" and no exit_ip; GET shows running and the exit once the check is done. A dead or out-of-country exit is no longer the create\'s error: held connections are refused (the edge answers 502), the browser becomes failed with the reason in last_error, and its sandbox is deleted. Off by default. Per-org: limits.org_overrides[orgId].browserAnswerAtRestore = true turns one org on while this is off, false turns one org off.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   'flags.durable_snapshots': { type: 'boolean', default: false, category: 'flags', description: 'User snapshots outlive their sandbox: deleting a sandbox keeps its snapshots (still billed as snapshot storage) until each is deleted, and POST /v1/sandboxes/from-snapshot creates sandboxes from them. Off by default; an org\'s own durableSnapshots wins either way (durableSnapshotsEnabled).' },
@@ -1888,6 +1899,8 @@ export const K = {
   BROWSERS_WARM_POOL_BUCKETS: 'browsers.warm_pool_buckets',
   BROWSERS_WARM_POOL_TTL_MINUTES: 'browsers.warm_pool_ttl_minutes',
   BROWSERS_WARM_POOL_FILLS: 'browsers.warm_pool_fills',
+  BROWSERS_WARM_POOL_IDLE_MINUTES: 'browsers.warm_pool_idle_minutes',
+  BROWSERS_WARM_POOL_IDLE_FLOOR: 'browsers.warm_pool_idle_floor',
   BROWSERS_ANSWER_AT_RESTORE: 'browsers.answer_at_restore',
   BROWSERS_CAMO_WAVE3: 'browsers.camo_wave3',
   BROWSERS_CAMO_WAVE4: 'browsers.camo_wave4',
@@ -2920,8 +2933,9 @@ export function browserLiveImageAnywhere(): boolean {
  */
 export function browserWarmPoolEnabled(orgId: string): boolean {
   try {
-    if (!((cfgJson<Record<string, { browserWarmPool?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserWarmPool === true)) return false;
-    return browserWarmPoolSizeFor(orgId) > 0;
+    const entry = (cfgJson<Record<string, { browserWarmPool?: unknown; browserWarmPoolSizes?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId];
+    if (!(entry?.browserWarmPool === true)) return false;
+    return warmPoolSized(orgId, entry);
   } catch { return false; }
 }
 
@@ -2965,13 +2979,56 @@ export function browserWarmPoolSizeFor(orgId: string): number {
   return global;
 }
 
-/** The orgs granted the warm pool (browserWarmPool = true) whose size (browserWarmPoolSizeFor) is above
- *  0; none while browsers.warm_pool_size is 0. The keeper fills pools for these and retires every other
- *  pooled browser. */
+/** A bucket's name in limits.org_overrides[org].browserWarmPoolSizes: browsers.warm_pool_buckets' syntax. */
+const WARM_POOL_BUCKET_NAME = /^(headless|headful)(:[A-Z]{2})?(:restricted)?$/;
+
+/** Why `v` is not a browserWarmPoolSizes map (bucket name to a whole number from 0 to `max`), or null.
+ *  `names`: each name in browsers.warm_pool_buckets' syntax too (the admin PATCH). */
+export function warmPoolSizesError(v: unknown, max: number, names = true): string | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return `must be an object of bucket name to size, got ${j(v)}`;
+  for (const [bucket, n] of Object.entries(v as Record<string, unknown>)) {
+    if (names && !WARM_POOL_BUCKET_NAME.test(bucket)) return `has "${bucket}", not a bucket (headless or headful, then optionally :CC, then optionally :restricted)`;
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0 || n > max) return `.${bucket} must be an integer from 0 to ${Math.min(max, BROWSER_WARM_POOL_ORG_SIZE_MAX)}, got ${j(n)}`;
+  }
+  return null;
+}
+
+/**
+ * One org's size of one bucket of its warm pool (browsers/warmPool.ts bucketName): its own for that bucket
+ * (limits.org_overrides[org].browserWarmPoolSizes[bucket], 0 to BROWSER_WARM_POOL_ORG_SIZE_MAX, a larger
+ * stored value read as the maximum), else browserWarmPoolSizeFor (its own size for every bucket, else
+ * browsers.warm_pool_size). `own`: the bucket is sized by name, so the keeper holds it at that size for
+ * 48 hours after its last claim (an org that creates in bursts hours apart needs them ready then); any
+ * other bucket shrinks after browsers.warm_pool_idle_minutes (browsers/warmPool.ts NAMED_IDLE_MS). 0 whenever browsers.warm_pool_size
+ * is 0, the switch of every pool.
+ */
+export function browserWarmPoolBucketSize(orgId: string, bucket: string): { size: number; own: boolean } {
+  const base = browserWarmPoolSizeFor(orgId);
+  let global = 0;
+  try { global = Math.max(0, Math.floor(cfgNumber(K.BROWSERS_WARM_POOL_SIZE))) || 0; } catch { return { size: 0, own: false }; }
+  if (!(global > 0)) return { size: 0, own: false };
+  try {
+    const own = (cfgJson<Record<string, { browserWarmPoolSizes?: Record<string, unknown> }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserWarmPoolSizes?.[bucket];
+    if (typeof own === 'number' && Number.isSafeInteger(own) && own >= 0) return { size: Math.min(own, BROWSER_WARM_POOL_ORG_SIZE_MAX), own: true };
+  } catch { /* the org's size */ }
+  return { size: base, own: false };
+}
+
+/** Whether a granted org has any bucket above 0: its size for every bucket, or one bucket's own. */
+function warmPoolSized(orgId: string, entry: { browserWarmPoolSizes?: unknown } | undefined): boolean {
+  if (browserWarmPoolSizeFor(orgId) > 0) return true;
+  const own = entry?.browserWarmPoolSizes;
+  if (!own || typeof own !== 'object') return false;
+  return Object.keys(own).some((b) => browserWarmPoolBucketSize(orgId, b).size > 0);
+}
+
+/** The orgs granted the warm pool (browserWarmPool = true) with a size above 0 for any bucket
+ *  (browserWarmPoolSizeFor, browserWarmPoolBucketSize); none while browsers.warm_pool_size is 0. The keeper
+ *  fills pools for these and retires every other pooled browser. */
 export function browserWarmPoolOrgs(): string[] {
   try {
-    const map = cfgJson<Record<string, { browserWarmPool?: unknown }>>(K.ORG_OVERRIDES) || {};
-    return Object.entries(map).filter(([org, e]) => e?.browserWarmPool === true && browserWarmPoolSizeFor(org) > 0).map(([org]) => org);
+    const map = cfgJson<Record<string, { browserWarmPool?: unknown; browserWarmPoolSizes?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return Object.entries(map).filter(([org, e]) => e?.browserWarmPool === true && warmPoolSized(org, e)).map(([org]) => org);
   } catch { return []; }
 }
 
@@ -4218,6 +4275,10 @@ export async function patchOrgOverride(
     if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > BROWSER_WARM_POOL_ORG_SIZE_MAX) {
       throw new Error(`set.browserWarmPoolSize must be an integer from 0 to ${BROWSER_WARM_POOL_ORG_SIZE_MAX} (unset it for browsers.warm_pool_size), got ${JSON.stringify(v)}`);
     }
+  }
+  if (set.browserWarmPoolSizes !== undefined) {
+    const bad = warmPoolSizesError(set.browserWarmPoolSizes, BROWSER_WARM_POOL_ORG_SIZE_MAX);
+    if (bad) throw new Error(`set.browserWarmPoolSizes ${bad} (unset a bucket for browserWarmPoolSize)`);
   }
   // orgExecOutputMaxBytes reads anything at or under 16 as "unset" and clamps
   // past the ceiling, so an operator would see one number stored and get

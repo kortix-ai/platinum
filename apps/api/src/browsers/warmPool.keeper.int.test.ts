@@ -30,9 +30,11 @@ beforeEach(() => {
   __setConfigValueForTest('browsers.warm_pool_size', 8);
   __setConfigValueForTest('browsers.warm_pool_buckets', 'headless');
   __setConfigValueForTest('limits.org_overrides', { [ORG]: { browserWarmPool: true } });
+  // The fill budget here, not idle buckets (warmPool.idle.int.test.ts): no bucket shrinks.
+  __setConfigValueForTest('browsers.warm_pool_idle_minutes', 0);
 });
 afterEach(() => {
-  for (const k of ['flags.browsers_enabled', 'browsers.warm_pool_size', 'browsers.warm_pool_buckets', 'limits.org_overrides', 'browsers.warm_pool_fills']) __setConfigValueForTest(k, undefined);
+  for (const k of ['flags.browsers_enabled', 'browsers.warm_pool_size', 'browsers.warm_pool_buckets', 'limits.org_overrides', 'browsers.warm_pool_fills', 'browsers.warm_pool_idle_minutes']) __setConfigValueForTest(k, undefined);
   __resetWarmPoolForTests();
 });
 
