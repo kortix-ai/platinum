@@ -253,6 +253,14 @@ def cmd_run(a):
 # it times (browsers.memory_pressure stays serial). Its lists and totals are scoped to its own run tag, browser or
 # external_id. A check not listed here runs alone, as before; a new serial check is not pooled until it is listed.
 # Gate 2026-12-06 02:32 (b1cc11a2c): these were 14.3 of the 19.0 serial minutes.
+# 2026-12-07: answer_at_restore and the two credentials checks joined, read the same way: each makes and reads only
+# its own browser or its own randomly named saved login, sets no flag or org override, and times nothing it asserts.
+# files_large_upload joined the same way: its own browser and uploads only, no flag, and its upload time is not asserted.
+# The other serial browser checks stay alone: each sets an org override or global config (action_speed, captcha_*,
+# exit_race*, instant_release, proxy_saver, proxy_targeting, warm_pool*, live_display, pause_keeps_tabs), reads the
+# org's totals (cost_*), asserts a time a neighbour skews (restart_on_request, memory_pressure), or needs two of its
+# own creates restored from one host's image (humanoid_day); resume_twice (passes only with fork_stop_keeps_memory
+# off) and proxy_targeting_contract name a global flag, which test_serial_pool's guard refuses in a listed check.
 SERIAL_POOL_SAFE = frozenset({
     "browsers.recovers_when_stuck", "browsers.profile_exclusive", "browsers.profile_external_id",
     "browsers.live_image_randomness", "browsers.live_image", "browsers.restricted_cdp", "browsers.restricted_cdp_contract",
@@ -265,19 +273,9 @@ SERIAL_POOL_SAFE = frozenset({
     "browsers.start_url_contract", "browsers.restore_wake_list", "browsers.console_events", "browsers.extensions",
     "browsers.survive", "browsers.profiles", "browsers.tenancy", "browsers.profile_tenancy", "browsers.web_bot_auth",
     "browsers.web_bot_auth_own_key", "browsers.signing_keys", "browsers.camouflage_wave4", "browsers.camouflage_page",
-    "browsers.restored_start",
+    "browsers.restored_start", "browsers.root_no_barrier", "browsers.answer_at_restore", "browsers.credentials_contract",
+    "browsers.credentials_login", "browsers.files_large_upload",
 })
-
-
-class _PoolCtx:
-    """What checks_browsers.browsers_on() reads of a check context, for the pool's own hold on the flag."""
-
-    def __init__(self, target):
-        self.t = target
-        self.req = target.req
-
-    def note(self, msg):
-        print(f"[serial-pool] {msg}", flush=True)
 
 
 def serial_pool(checks, target, run_id, width, walls_path=None):
@@ -294,7 +292,10 @@ def serial_pool(checks, target, run_id, width, walls_path=None):
     if walls is not None:
         # A chain the file does not know goes first, as in longest_first.
         order.sort(key=lambda ch: -sum(walls.get(c.id, float("inf")) for c in ch))
-    hold = cb.browsers_on(_PoolCtx(target))
+    # A real check context (core.Ctx: req, note, t), not a stand-in: the first gate with the pool (861bcd04b,
+    # 2026-12-06) died on `'Target' object has no attribute 'req'` and none of the 69 pooled checks ran.
+    hold_ctx = core.Ctx(target, run_id)
+    hold = cb.browsers_on(hold_ctx)
     try:
         hold.__enter__()
     except (core.Skip, core.Fail) as e:
@@ -304,6 +305,8 @@ def serial_pool(checks, target, run_id, width, walls_path=None):
         for c in checks:
             yield core.run_check(c, target, run_id)
         return
+    for n in hold_ctx.notes:
+        print(f"[serial-pool] {n}", flush=True)
     print(f"[serial-pool] {len(checks)} checks in {len(order)} chains, {width} at a time, browsers held on", flush=True)
     try:
         with cf.ThreadPoolExecutor(max(1, width)) as ex:

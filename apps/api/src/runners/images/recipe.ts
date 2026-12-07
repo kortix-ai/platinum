@@ -61,7 +61,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IMAGES } from '../labels';
-import { bundle, BUNDLE_DST, unpackCmd, type BundleFile } from './bundle';
+import { bundle, BUNDLE_DST, stripShellComments, unpackCmd, type BundleFile } from './bundle';
 import { cacheCaPem, CACHE_CA_PATH, mirrorConfig, needsInternalCa, runnerChoice, sha8 } from './options';
 import { archNames, NODE_SHA256, PINNED, PYTHON_CACHE, TOOLCHAIN, TOOLS, type Arch, type ToolVersions } from './versions';
 
@@ -209,6 +209,8 @@ export type RecipeOptions = {
 };
 
 const file = (f: string) => readFileSync(join(import.meta.dir, f));
+/** A shell script as the image ships it, comments and blank lines dropped (bundle.ts stripShellComments). */
+const script = (f: string) => stripShellComments(file(f).toString('utf8'));
 
 /** The recipe for one image key of labels.ts IMAGES. */
 export function recipe(image: string, o: RecipeOptions = {}): Recipe {
@@ -255,7 +257,7 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   steps.push({ op: 'apt', packages: [
     'ca-certificates', 'curl', 'wget', 'gnupg', 'jq', 'unzip', 'zip', 'zstd', 'xz-utils',
     'sudo', 'rsync', 'make', 'build-essential', 'pkg-config', 'openssh-client', 'iproute2',
-    'procps', 'file', 'time', 'lsb-release', 'tzdata', 'locales', 'kmod', 'util-linux',
+    'procps', 'file', 'time', 'lsb-release', 'tzdata', 'locales', 'kmod', 'util-linux', 'socat',
     'python3', 'python3-pip', 'python3-venv', 'postgresql-client', 'nftables', 'xfsprogs',
     'docker.io', 'iptables', 'libkrb5-3', 'zlib1g', ...rel.pkgs,
   ] });
@@ -545,39 +547,40 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
 
   // The image's own files, unpacked together near the end (bundle.ts): one
   // copy step instead of one per file keeps the template spec small, and
-  // nothing before the unpack reads them.
+  // nothing before the unpack reads them. Shell scripts go in without their
+  // comments (script()), which were most of the bundle.
   const files: BundleFile[] = [
     // The entrypoint the controller starts, and what it sources.
-    { path: RUN_JOB, mode: '0755', body: file('run-job.sh') },
-    { path: '/opt/ci/run-job.sticky.sh', mode: '0644', body: file('run-job.sticky.sh') },
-    { path: '/opt/ci/run-job.archive.sh', mode: '0644', body: file('run-job.archive.sh') },
+    { path: RUN_JOB, mode: '0755', body: script('run-job.sh') },
+    { path: '/opt/ci/run-job.sticky.sh', mode: '0644', body: script('run-job.sticky.sh') },
+    { path: '/opt/ci/run-job.archive.sh', mode: '0644', body: script('run-job.archive.sh') },
     // Git warm cache: a no-op unless the controller turns it on for the VM.
-    { path: '/opt/ci/run-job.git.sh', mode: '0644', body: file('run-job.git.sh') },
+    { path: '/opt/ci/run-job.git.sh', mode: '0644', body: script('run-job.git.sh') },
     // Action archive and release caches: likewise off unless turned on. The
     // Node preload and Node wrapper for JavaScript actions' release
     // downloads, used only with CI_RELEASE_REDIRECT=1; the wrapper is built
     // static below, so it runs in container jobs too (the runner mounts its
     // Node there).
-    { path: '/opt/ci/run-job.actions.sh', mode: '0644', body: file('run-job.actions.sh') },
+    { path: '/opt/ci/run-job.actions.sh', mode: '0644', body: script('run-job.actions.sh') },
     { path: '/opt/ci/release-redirect.cjs', mode: '0644', body: file('release-redirect.cjs') },
     { path: RELEASE_REDIRECT_SRC, mode: '0644', body: file('release-redirect-node.c') },
     // ESLint result cache: the preload and its wiring; a no-op unless the controller lists the VM's repository.
     { path: '/opt/ci/eslint-cache.cjs', mode: '0644', body: file('eslint-cache.cjs') },
-    { path: '/opt/ci/run-job.eslint.sh', mode: '0644', body: file('run-job.eslint.sh') },
+    { path: '/opt/ci/run-job.eslint.sh', mode: '0644', body: script('run-job.eslint.sh') },
     // Bakes the seed actions' archives in, below.
-    { path: '/opt/ci/bake-actions.sh', mode: '0755', body: file('bake-actions.sh') },
+    { path: '/opt/ci/bake-actions.sh', mode: '0755', body: script('bake-actions.sh') },
     // TCP buffers and congestion control as on GitHub's runner; run-job.sh applies them.
     { path: '/etc/sysctl.d/60-ci-net.conf', mode: '0644', body: TCP_SYSCTL },
     { path: '/etc/modules-load.d/ci-bbr.conf', mode: '0644', body: TCP_MODULES },
     { path: '/opt/ci/loopback-rcvbuf.py', mode: '0755', body: file('loopback-rcvbuf.py') },
-    { path: WAIT_WARM_IMAGES, mode: '0755', body: file('wait-warm-images.sh') },
+    { path: WAIT_WARM_IMAGES, mode: '0755', body: script('wait-warm-images.sh') },
     // Test analytics: the uploader and the post-job hook (ACTIONS_RUNNER_HOOK_JOB_COMPLETED) that runs it.
-    { path: TESTS_UPLOAD, mode: '0755', body: file('../tests/vm/upload.sh') },
-    { path: TESTS_JOB_COMPLETED, mode: '0755', body: file('../tests/vm/job-completed.sh') },
+    { path: TESTS_UPLOAD, mode: '0755', body: script('../tests/vm/upload.sh') },
+    { path: TESTS_JOB_COMPLETED, mode: '0755', body: script('../tests/vm/job-completed.sh') },
     // The runner's docker-buildx, ahead of the real one: passes everything
     // through, and on a VM with a sticky disk gives setup-buildx-action's
     // builder the disk's BuildKit state.
-    { path: BUILDX_SHIM, mode: '0755', body: file('docker-buildx-shim.sh') },
+    { path: BUILDX_SHIM, mode: '0755', body: script('docker-buildx-shim.sh') },
     // What is in the image, for the smoke check and for anyone debugging a job.
     { path: IMAGE_JSON, mode: '0644', body: JSON.stringify({
       image, arch, release: rel.version, stamp: stamp ?? null, runner: RUNNER.version, runnerFlavor: RUNNER.flavor,

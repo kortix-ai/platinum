@@ -111,6 +111,8 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Networking | `expose(port, public=, ttl_seconds=)` · `unexpose` · `exposed_url` · `revoke_expose_token` · `set_egress_policy` · `add_ssh_keys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) · `events(limit=, before=)` (failed starts, retries, disk pressure) |
 | Browsers | `browsers.create/list/get/pause/resume/delete` · `cdp_url(id, ttl_seconds=, rotate=)` — connect Playwright or Puppeteer to the `cdp_url` (a credential) |
+| Runners | `runners.create(size=, image=, caches=, ttl_seconds=)` (returns a `Runner` with a sandbox handle) · `finish(id, success=)` · `delete` · `caches.list/delete` |
+| Auth | `auth.oidc_exchange(jwt)` · `Platinum.from_oidc(jwt)` — a short-lived key from a CI job's OIDC token |
 | Volumes | `volumes.create/get/list/open/delete/rename` · per volume: `fork` · `tag`/`tags`/`untag` · `history` · `restore` · `diff` |
 | Secrets | `secrets.create/list/get/update/rotate/delete/bind/unbind` — the egress proxy spends them for a sandbox; the sandbox never sees the value |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `regions.list()` · `me()` · `health.check()` |

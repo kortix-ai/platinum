@@ -346,7 +346,7 @@ The image's own `CMD` or `ENTRYPOINT` runs at boot. See [Build from an image](te
 
 ### Translate the Image chain into steps
 
-Use this when your Modal code builds the image with methods. Write each method as a [declarative builder](declarative-builder.md) step.
+Use this when your Modal code builds the image with methods. Write each method as a [build step](templates.md#build-a-template-from-steps).
 
 | Modal | Platinum step (TypeScript / Python) |
 |---|---|
@@ -471,7 +471,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60
   }'
 ```
 
-An identical spec reuses the cached build. An inline build must finish within 240 s. For a large image, build a named template first. See [Build inline at sandbox create](declarative-builder.md#build-inline-at-sandbox-create).
+An identical spec reuses the cached build. An inline build must finish within 240 s. For a large image, build a named template first. See [Build inline at sandbox create](templates.md#build-inline-at-sandbox-create).
 
 ## Differences
 
@@ -506,5 +506,5 @@ An identical spec reuses the cached build. An inline build must finish within 24
 - [Filesystem](filesystem.md): search, replace, and watch files
 - [Networking](networking.md): preview URLs, raw TCP ports, and outbound rules
 - [Volumes](volumes.md) and [Secrets](secrets.md)
-- [Templates](templates.md) and the [declarative builder](declarative-builder.md)
+- [Templates](templates.md)
 - [TypeScript SDK](sdk/typescript.md), [Python SDK](sdk/python.md), and [CLI](cli.md) references

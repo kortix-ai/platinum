@@ -71,6 +71,11 @@ export const apiKeys = pgTable('api_keys', {
   // parent_key_id chain leads to it. Both null for every ordinary key.
   sandboxId: text('sandbox_id'),
   parentKeyId: text('parent_key_id'),
+  // Keys minted by POST /v1/auth/oidc/exchange: the trust that admitted the CI
+  // token (oidc_trusts.id). Short-lived, with their own per-org cap, and never
+  // able to manage trusts or mint further keys (oidc/service.ts). Null for
+  // every other key.
+  oidcTrustId: text('oidc_trust_id'),
 }, (t) => ({
   // Bootstrap-register + /vsock-cert ask "does this host already hold a live
   // minted credential?" on a cold path. Partial: only host keys are ever
@@ -78,6 +83,8 @@ export const apiKeys = pgTable('api_keys', {
   hostIdIdx: index('api_keys_host_id_idx').on(t.hostId).where(sql`${t.hostId} is not null`),
   cacheNodeIdIdx: index('api_keys_cache_node_id_idx').on(t.cacheNodeId).where(sql`${t.cacheNodeId} is not null`),
   storageNodeIdIdx: index('api_keys_storage_node_id_idx').on(t.storageNodeId).where(sql`${t.storageNodeId} is not null`),
+  // Revoking a deleted trust's keys and counting an org's live OIDC keys.
+  oidcTrustIdIdx: index('api_keys_oidc_trust_id_idx').on(t.oidcTrustId).where(sql`${t.oidcTrustId} is not null`),
   // AT MOST ONE machine binding, expressed as a count rather than as pairwise
   // NOTs. The pairwise form was already the whole constraint with two columns;
   // with three it would need three clauses, and a fourth binding would need
@@ -1275,6 +1282,26 @@ export const sandboxIdempotencyKeys = pgTable('sandbox_idempotency_keys', {
   createdAtIdx:    index('sbx_idem_created_at_idx').on(t.createdAt),
 }));
 
+// The opt-in Idempotency-Key on POST /v1/sandboxes/:id/processes: one row per
+// (sandbox, caller, key), written BEFORE the process is started. `handle` is
+// NULL until the start is answered; a retry finds the row and is answered the
+// original handle (replayed: true), or, while handle is still NULL (a start in
+// flight, or one whose outcome was lost), 409 idempotency_in_progress: never a
+// second process. Swept after 24 h (reconciler.ts), like sandbox_idempotency_keys.
+export const sandboxProcessIdempotencyKeys = pgTable('sandbox_process_idempotency_keys', {
+  sandboxId:   text('sandbox_id').notNull(),
+  actorKey:    text('actor_key').notNull(),
+  key:         text('key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  handle:      text('handle'),
+  pid:         integer('pid'),
+  pty:         boolean('pty').notNull().default(false),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk:           primaryKey({ name: 'sandbox_process_idempotency_keys_pkey', columns: [t.sandboxId, t.actorKey, t.key] }),
+  createdAtIdx:    index('sbx_proc_idem_created_at_idx').on(t.createdAt),
+}));
+
 // In-flight admissions for POST /v1/sandboxes when the create skips the
 // per-org spawn lock (limits.spawn_skip_lock_unlimited_orgs). One row per
 // create that the in-flight cap admitted and whose sandbox row is not
@@ -1944,9 +1971,11 @@ export const volumeRecipeWrites = pgTable('volume_recipe_writes', {
 }));
 
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
-// map segments, index and ino pages), held until the same bytes are in S3.
-// Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
-// rows are deleted once flushed. Bodies are raw (never the codec envelope)
+// map segments, index and ino pages), held until the same bytes are in S3
+// and then until the bucket has shown them back twice (vol/meta.ts
+// verifyHeldMeta): read and rehashed about 1 h and 24 h after the flush, and
+// dropped 48 h after it. Readers fall back to it on an S3 miss (GET
+// /internal/hosts/:id/vol/meta). Bodies are raw (never the codec envelope)
 // and sha256(body) = sha, checked on the way in.
 export const volumeCommitMeta = pgTable('volume_commit_meta', {
   commitId: text('commit_id').notNull().references(() => volumeCommits.id, { onDelete: 'cascade' }),
@@ -1956,9 +1985,21 @@ export const volumeCommitMeta = pgTable('volume_commit_meta', {
   sha: text('sha').notNull(),
   body: bytea('body').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  // When the commit's flush was confirmed. NULL: not in S3 yet (the only
+  // state before 0247, when rows were deleted at the flush).
+  flushedAt: timestamp('flushed_at', { withTimezone: true }),
+  // When verifyHeldMeta looks at the row next; NULL while unflushed.
+  checkAt: timestamp('check_at', { withTimezone: true }),
+  // Reads of the stored object that hashed right since the flush.
+  checks: integer('checks').notNull().default(0),
+  // The last time a check found the stored object missing or wrong (and
+  // wrote the held bytes back). NULL: never.
+  lostAt: timestamp('lost_at', { withTimezone: true }),
 }, (t) => ({
   pk: primaryKey({ columns: [t.commitId, t.kind, t.sha] }),
   orgKindShaIdx: index('volume_commit_meta_org_kind_sha_idx').on(t.orgId, t.kind, t.sha),
+  checkIdx: index('volume_commit_meta_check_idx').on(t.checkAt).where(sql`${t.checkAt} is not null`),
+  lostIdx: index('volume_commit_meta_lost_idx').on(t.lostAt).where(sql`${t.lostAt} is not null`),
   kindCk: check('volume_commit_meta_kind_ck', sql`${t.kind} in ('image','index','maps','idx')`),
 }));
 
@@ -5167,7 +5208,7 @@ export { browsers, browserProfiles, browserSigningKeys, browserRecordings, brows
 export {
   runnerInstallations, runnerRepos, runnerRuns, runnerJobs, runnerVms,
   runnerWebhookDeliveries, runnerSpawnFailures, runnerAbuseFlags, runnerStickyDisks, runnerStickyLeases,
-  runnerMetricPoints, runnerImages, runnerImageRequests,
+  runnerMetricPoints, runnerImages, runnerImageRequests, runnerTraceSpans,
 } from '../runners/schema';
 export { runnerTestTokens, runnerTestUploads, runnerTestCases, runnerTestResults, runnerTestSettings } from '../runners/tests/schema';
 export { runnerIncidents, runnerIncidentUpdates } from '../runners/ops/schema';
@@ -5180,6 +5221,10 @@ export { browserEvents } from '../browsers/eventSchema';
 // Volume caches (/v1/caches). Same self-contained shape; the re-export is what
 // makes drizzle-kit and the migrator see the table.
 export { volumeCacheEntries } from '../volcache/schema';
+
+// OIDC trusts (POST /v1/auth/oidc/exchange). Same self-contained shape; the
+// re-export is what makes drizzle-kit and the migrator see the table.
+export { oidcTrusts } from '../oidc/schema';
 
 // Append-only record of every sandbox tombstone, written by the
 // trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code

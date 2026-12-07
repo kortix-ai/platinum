@@ -11,8 +11,9 @@
 //
 // A runner VM is a sandbox placed on the calling host whose create carried
 // the runner's metadata key (image.ts RUNNER_NAME_KEY, written with the
-// sandbox row, so it is there before the guest's first packet), or one a
-// runner_vms row names. Flows of any other sandbox are ignored.
+// sandbox row, so it is there before the guest's first packet), an API runner
+// VM (metadata runner=api, apiRunners.ts), or one a runner_vms row names.
+// Flows of any other sandbox are ignored.
 //
 // The sampler sees addresses, not names: a pool is matched by the addresses
 // its listed hosts resolve to (blocklist.ts). The region leader resolves them
@@ -24,6 +25,7 @@ import { sql } from '../db/client';
 import { poolAddresses, resolvePools } from './blocklist';
 import { onEgressSample } from './abuseResponse';
 import { RUNNER_NAME_KEY } from './image';
+import { API_RUNNER_KEY, API_RUNNER_VALUE } from './apiRunners';
 import type { Egress } from './blocklist';
 
 const ASK_MAX = 1000;
@@ -47,7 +49,7 @@ export async function runnerSandboxesOn(hostId: string, ids: readonly string[]):
   const rows = await sql<Array<{ id: string }>>`
     SELECT s.id FROM sandboxes s
      WHERE s.id IN ${sql([...ids])} AND s.host_id = ${hostId}
-       AND (s.metadata ? ${RUNNER_NAME_KEY} OR EXISTS (SELECT 1 FROM runner_vms v WHERE v.sandbox_id = s.id))`;
+       AND (s.metadata ? ${RUNNER_NAME_KEY} OR s.metadata->>${API_RUNNER_KEY} = ${API_RUNNER_VALUE} OR EXISTS (SELECT 1 FROM runner_vms v WHERE v.sandbox_id = s.id))`;
   return new Set(rows.map(r => r.id));
 }
 

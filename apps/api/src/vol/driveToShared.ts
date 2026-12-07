@@ -71,6 +71,7 @@ import { newMountId } from './paths';
 import { volumeFormat, type Author } from './service';
 import { admitSharedfsWriter, fleetMovesAgents, GUEST_SHARE_CAP, GUEST_UPGRADE_CAP, hostSharedfsV, SHAREDFS_V_MOVES_AGENT, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
 import { sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFiles';
+import { sfsChanges } from './sharedfsHistory';
 import { gatewayVolumeSide, type VolEntry, type VolumeSide } from './source/volumeSide';
 
 const AUTHOR: Author = { kind: 'system', id: 'drive-to-shared' };
@@ -962,7 +963,17 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
     const gone = lease.lost();
     if (gone) throw leaseLost(gone);
     const head = await retrying(() => sfsFiles.head(volumeId));
-    if (head !== copied) throw new Error(`the shared copy changed after the final pass (head ${copied ?? 'none'}, now ${head ?? 'none'})`);
+    if (head !== copied) {
+      // A head stamp is the store's, not this volume's: on a PostgreSQL store every commit to ANY volume takes
+      // the next group stamp (metad kv_pgclock.go), so the stamp moves with no write here. Only a change to this
+      // copy between the two stamps refuses the flip: its own log says (sharedfsHistory sfsChanges). Release
+      // gate 861bcd04b (2026-12-06) refused a live move on a stamp one group later and nothing changed.
+      const ch = copied && head ? await retrying(() => sfsChanges(volumeId, copied, head)) : null;
+      if (!ch || ch.changed || ch.deleted || ch.truncated) {
+        const what = ch ? `: ${ch.changed} changed, ${ch.deleted} deleted${ch.truncated ? ', not all counted' : ''}` : '';
+        throw new Error(`the shared copy changed after the final pass (head ${copied ?? 'none'}, now ${head ?? 'none'}${what})`);
+      }
+    }
     attaches = await db.transaction(async (tx: any) => {
       const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');

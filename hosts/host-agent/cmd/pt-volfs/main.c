@@ -46,7 +46,7 @@
 #include <ext2fs/ext2_fs.h>
 #include <ext2fs/ext2fs.h>
 
-#define PT_VOLFS_VERSION "2"
+#define PT_VOLFS_VERSION "3"
 #define IMG_FD 3
 #define MAX_FRAME (64u << 20)
 #define MAX_CMD (16u << 20)
@@ -1330,6 +1330,8 @@ struct jrnl {
 	uint32_t incompat;
 	uint32_t csum_seed;
 	uint8_t *buf;
+	blk64_t *home; /* the journal's own fs blocks, sorted (jinc only) */
+	uint32_t nhome;
 };
 
 static int jmap_cb(ext2_filsys f, blk64_t *blocknr, e2_blkcnt_t blockcnt, blk64_t ref_blk,
@@ -1499,6 +1501,87 @@ static int revoked(struct revoke *r, uint64_t blk, uint32_t seq)
 	return 0;
 }
 
+/* Whether blk is in r at all (the same table as a block -> newest seq map). */
+static int seqmap_has(struct revoke *r, uint64_t blk)
+{
+	if (!r->cap)
+		return 0;
+	size_t i = revoke_slot(r, blk);
+	while (r->blk[i]) {
+		if (r->blk[i] == blk + 1)
+			return 1;
+		i = (i + 1) & (r->cap - 1);
+	}
+	return 0;
+}
+
+/*
+ * An incremental replay (a replay mark). Every crash cut of a running guest
+ * replays its journal from the guest's own log tail, and the guest moves its
+ * tail only as it checkpoints: each cut replayed again every transaction the
+ * cuts before it had replayed. With a mark the host names where the last
+ * replay of this mount ended (seq, blk) and, for every fs block that replay
+ * left a logged version of in the image it committed, that version's
+ * transaction (the carry). The log is then replayed from the mark only, and
+ * the carry is judged as the whole replay would judge it:
+ *
+ *   - a carried block the new transactions log again is theirs (pass 2);
+ *   - one whose transaction is now behind the guest's tail is no longer in
+ *     the log, so the whole replay would leave it as the device has it;
+ *   - one a revoke anywhere in the log revokes at its transaction is not
+ *     replayed either;
+ *   - every other one is: the whole replay writes the same version, which
+ *     the image the mark belongs to already holds (eligible: the host lays
+ *     it back from that image wherever the device has it otherwise).
+ *
+ * The mark is used only when the log still has transaction seq starting at
+ * blk (and the journal is the same one: its uuid). Anything else (the guest
+ * checkpointed past it, emptied or recreated its journal, a log that does
+ * not walk to it) replays the whole log and carries nothing. A logged block
+ * that lands inside the journal itself (only a hostile log does that) makes
+ * the replay depend on its order over the whole log: a replay from a mark
+ * refuses it (EAGAIN, the host replays the whole log), and a whole one makes
+ * no mark.
+ */
+struct jinc {
+	int on; /* a mark was sent */
+	uint8_t uuid[16];
+	uint32_t seq, blk;
+	uint32_t ncarry;
+	uint64_t *cblk;
+	uint32_t *cseq;
+	/* found by the replay */
+	int found;           /* pass 0 met a transaction seq starting at blk */
+	uint32_t found_blk;
+	uint32_t end_blk;    /* where the first transaction not replayed starts */
+	int used;            /* replayed from the mark */
+	int next;            /* the replay's own mark is valid */
+	int in_journal;      /* a logged block lands inside the journal */
+	uint32_t tail_seq, end_seq;
+	struct revoke wrote; /* pass 2 targets -> newest seq */
+};
+
+static int cmp_blk64(const void *a, const void *b)
+{
+	blk64_t x = *(const blk64_t *)a, y = *(const blk64_t *)b;
+	return x < y ? -1 : x > y;
+}
+
+static int in_journal(const struct jrnl *j, uint64_t blk)
+{
+	uint32_t lo = 0, hi = j->nhome;
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (j->home[mid] == blk)
+			return 1;
+		if (j->home[mid] < blk)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return 0;
+}
+
 /*
  * One pass over the log starting at (start, seq), as the kernel's
  * do_one_pass (fs/jbd2/recovery.c). pass 0 finds the end, pass 1 collects
@@ -1512,9 +1595,13 @@ static int revoked(struct revoke *r, uint64_t blk, uint32_t seq)
  * needing recovery rather than marked clean over a partial replay.
  */
 static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, uint32_t *end_seq,
-		       struct revoke *rv, uint32_t *replayed)
+		       struct revoke *rv, uint32_t *replayed, struct jinc *inc)
 {
-	uint32_t blk = start;
+	uint32_t blk = start, start_seq = seq;
+	if (pass == 0 && inc && inc->on && seq == inc->seq) {
+		inc->found = 1;
+		inc->found_blk = blk;
+	}
 	uint8_t *data = j->buf + j->bs;
 	size_t tsz = tag_size(j->incompat);
 	size_t tail = (j->incompat & JBD2_CSUM_V2V3) ? 4 : 0;
@@ -1575,6 +1662,16 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 						put_be32(data, JBD2_MAGIC);
 					if (target >= ext2fs_blocks_count(fs->super))
 						return jfail("journal replay: a logged block is past the end of the filesystem");
+					if (inc) {
+						if (in_journal(j, target)) {
+							if (inc->used) {
+								errmsg = "journal replay: a logged block lands inside the journal; the whole log is replayed";
+								return EAGAIN;
+							}
+							inc->in_journal = 1;
+						}
+						revoke_add(&inc->wrote, target, seq);
+					}
 					errcode_t err = io_channel_write_blk64(fs->io, target, 1, data);
 					if (err)
 						return err;
@@ -1602,6 +1699,14 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 				break; /* the commit did not land whole: the log ends before it */
 			last_time = t;
 			seq++;
+			/* The next transaction starts right after this commit block. */
+			if (inc) {
+				inc->end_blk = blk;
+				if (inc->on && !inc->found && seq == inc->seq) {
+					inc->found = 1;
+					inc->found_blk = blk;
+				}
+			}
 		} else if (type == JBD2_REVOKE) {
 			if (pass == 2)
 				continue;
@@ -1628,8 +1733,11 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 			break;
 		}
 	}
-	if (pass == 0)
+	if (pass == 0) {
 		*end_seq = seq;
+		if (inc && seq == start_seq)
+			inc->end_blk = start; /* no transaction committed */
+	}
 	else if (seq != *end_seq)
 		return jfail("journal replay: a later pass ended before the end of the log");
 	return 0;
@@ -1733,7 +1841,7 @@ static int fc_scan(struct jrnl *j, uint32_t end_seq, errcode_t *ioerr)
  * anything for the transaction after the log fails the replay before it
  * writes a block, retried, and its journal stays as the guest left it.
  */
-static errcode_t replay_journal(uint32_t *replayed)
+static errcode_t replay_journal(uint32_t *replayed, struct jinc *inc)
 {
 	struct ext2_inode jinode;
 	struct jrnl j = {0};
@@ -1763,6 +1871,17 @@ static errcode_t replay_journal(uint32_t *replayed)
 				    NULL, jmap_cb, &j);
 	if (err)
 		goto out;
+	if (inc) {
+		j.home = malloc((size_t)(j.total ? j.total : 1) * sizeof(blk64_t));
+		if (!j.home) {
+			err = EXT2_ET_NO_MEMORY;
+			goto out;
+		}
+		for (uint32_t i = 0; i < j.total; i++)
+			if (j.map[i])
+				j.home[j.nhome++] = j.map[i];
+		qsort(j.home, j.nhome, sizeof(blk64_t), cmp_blk64);
+	}
 	err = jget(&j, 0, sb, "journal replay: the journal has no superblock");
 	if (err)
 		goto out;
@@ -1776,8 +1895,10 @@ static errcode_t replay_journal(uint32_t *replayed)
 	}
 	seq = be32(sb + 24);
 	start = be32(sb + 28);
+	if (inc)
+		inc->tail_seq = inc->end_seq = seq;
 	if (start == 0)
-		goto clean; /* an empty log */
+		goto clean; /* an empty log: no mark, nothing carried */
 	/* The kernel's journal_check_superblock and journal_load_superblock. */
 	maxlen = be32(sb + 16);
 	j.first = be32(sb + 20);
@@ -1837,7 +1958,7 @@ static errcode_t replay_journal(uint32_t *replayed)
 		err = jfail("journal replay: the log start is out of range");
 		goto out;
 	}
-	err = jpass(&j, 0, start, seq, &end_seq, &rv, &dummy);
+	err = jpass(&j, 0, start, seq, &end_seq, &rv, &dummy, inc);
 	if (err)
 		goto out;
 	/*
@@ -1862,11 +1983,43 @@ static errcode_t replay_journal(uint32_t *replayed)
 		err = EOPNOTSUPP;
 		goto out;
 	}
-	err = jpass(&j, 1, start, seq, &end_seq, &rv, &dummy);
-	if (!err)
-		err = jpass(&j, 2, start, seq, &end_seq, &rv, replayed);
+	/*
+	 * A mark is used only for the same journal (v2 superblock, its uuid),
+	 * 4 KiB blocks (the host's unit), and a log that still has its
+	 * transaction where it says. The revokes are always collected over the
+	 * whole log: they judge the carry as they judge every logged block.
+	 */
+	int v2 = be32(sb + 4) == JBD2_SB_V2;
+	if (inc && inc->on && v2 && j.bs == 4096 && !memcmp(sb + 48, inc->uuid, 16) && inc->found &&
+	    inc->found_blk == inc->blk)
+		inc->used = 1;
+	err = jpass(&j, 1, start, seq, &end_seq, &rv, &dummy, NULL);
+	if (!err && inc && inc->used)
+		err = jpass(&j, 2, inc->blk, inc->seq, &end_seq, &rv, replayed, inc);
+	else if (!err)
+		err = jpass(&j, 2, start, seq, &end_seq, &rv, replayed, inc);
 	if (err)
 		goto out;
+	if (inc) {
+		inc->end_seq = end_seq;
+		inc->next = v2 && j.bs == 4096 && !inc->in_journal;
+		if (inc->next)
+			memcpy(inc->uuid, sb + 48, 16);
+		/*
+		 * The carry, judged as the whole replay judges each block: still in
+		 * the log (at or after the tail), not revoked at its transaction,
+		 * not logged again since the mark. What is not eligible is dropped
+		 * (cseq = 0 marks it) and leaves the next mark.
+		 */
+		for (uint32_t i = 0; i < inc->ncarry; i++) {
+			uint64_t b = inc->cblk[i];
+			uint32_t t = inc->cseq[i];
+			int ok = inc->used && b < ext2fs_blocks_count(fs->super) && (int32_t)(t - inc->tail_seq) >= 0 &&
+				 (int32_t)(t - inc->seq) < 0 && !revoked(&rv, b, t) && !seqmap_has(&inc->wrote, b);
+			if (!ok)
+				inc->cblk[i] = UINT64_MAX;
+		}
+	}
 	/*
 	 * Mark the log empty as the kernel leaves it after recovery and a clean
 	 * unmount (jbd2_journal_recover, journal_reset, jbd2_mark_journal_empty):
@@ -1919,6 +2072,7 @@ clean:
 		err = io_channel_flush(fs->io);
 out:
 	free(j.map);
+	free(j.home);
 	free(j.buf);
 	free(sb);
 	free(rv.blk);
@@ -2570,24 +2724,99 @@ static errcode_t cmd_fsck(void)
 	return 0;
 }
 
-static errcode_t cmd_replay(struct out *o)
+/*
+ * REPLAY: with no payload the reply is u32 replayed (version 2). A payload
+ * asks for marks (struct jinc):
+ *   u8 has_mark . [16 uuid . u32 seq . u32 blk . u32 n . n x (u64 blk . u32 seq)]
+ * and the reply is
+ *   u32 replayed . u8 flags (1 used the mark, 2 next mark valid) . u32 tail_seq
+ *   . u32 end_seq . [16 uuid . u32 next_seq . u32 next_blk . u32 n . n x (u64 blk
+ *   . u32 seq)] . u32 m . m x u64 eligible
+ */
+static errcode_t cmd_replay(struct in *r, struct out *o)
 {
 	uint32_t replayed = 0;
 	errcode_t err;
+	struct jinc inc = {0}, *incp = NULL;
 	if (fs)
 		return EXT2_ET_INVALID_ARGUMENT;
+	if (r->n > 0) {
+		incp = &inc;
+		inc.on = in_u8(r) != 0;
+		if (inc.on) {
+			memcpy(inc.uuid, in_take(r, 16), 16);
+			inc.seq = in_u32(r);
+			inc.blk = in_u32(r);
+			inc.ncarry = in_u32(r);
+			if (r->bad || (uint64_t)inc.ncarry * 12 != r->n)
+				return EINVAL;
+			inc.cblk = malloc((size_t)(inc.ncarry ? inc.ncarry : 1) * sizeof(uint64_t));
+			inc.cseq = malloc((size_t)(inc.ncarry ? inc.ncarry : 1) * sizeof(uint32_t));
+			if (!inc.cblk || !inc.cseq) {
+				free(inc.cblk);
+				free(inc.cseq);
+				return EXT2_ET_NO_MEMORY;
+			}
+			for (uint32_t i = 0; i < inc.ncarry; i++) {
+				inc.cblk[i] = in_u64(r);
+				inc.cseq[i] = in_u32(r);
+			}
+		}
+		if (r->bad || r->n) {
+			free(inc.cblk);
+			free(inc.cseq);
+			return EINVAL;
+		}
+	}
 	err = ext2fs_open2("image", NULL, EXT2_FLAG_64BITS | EXT2_FLAG_SKIP_MMP | EXT2_FLAG_IGNORE_CSUM_ERRORS,
 			   0, 0, &img_io_manager, &fs);
 	if (err) {
 		fs = NULL;
 		return err;
 	}
-	err = replay_journal(&replayed);
+	err = replay_journal(&replayed, incp);
 	/* Opened read-only: closing writes nothing back over the replay. */
 	ext2fs_close_free(&fs);
 	fs = NULL;
 	if (!err)
 		out_u32(o, replayed);
+	if (!err && incp && !inc.used)
+		for (uint32_t i = 0; i < inc.ncarry; i++)
+			inc.cblk[i] = UINT64_MAX; /* a whole replay carries nothing over */
+	if (!err && incp) {
+		out_u8(o, (uint8_t)((inc.used ? 1 : 0) | (inc.next ? 2 : 0)));
+		out_u32(o, inc.tail_seq);
+		out_u32(o, inc.end_seq);
+		uint32_t m = 0;
+		for (uint32_t i = 0; i < inc.ncarry; i++)
+			m += inc.cblk[i] != UINT64_MAX;
+		if (inc.next) {
+			out_put(o, inc.uuid, 16);
+			out_u32(o, inc.end_seq);
+			out_u32(o, inc.end_blk);
+			out_u32(o, (uint32_t)(inc.wrote.n + m));
+			for (size_t i = 0; i < inc.wrote.cap; i++)
+				if (inc.wrote.blk[i]) {
+					out_u64(o, inc.wrote.blk[i] - 1);
+					out_u32(o, inc.wrote.seq[i]);
+				}
+			for (uint32_t i = 0; i < inc.ncarry; i++)
+				if (inc.cblk[i] != UINT64_MAX) {
+					out_u64(o, inc.cblk[i]);
+					out_u32(o, inc.cseq[i]);
+				}
+		}
+		out_u32(o, m);
+		for (uint32_t i = 0; i < inc.ncarry; i++)
+			if (inc.cblk[i] != UINT64_MAX)
+				out_u64(o, inc.cblk[i]);
+		if (o->oom)
+			err = EXT2_ET_NO_MEMORY;
+	}
+	free(inc.cblk);
+	free(inc.cseq);
+	free(inc.wrote.blk);
+	free(inc.wrote.seq);
 	return err;
 }
 
@@ -2620,7 +2849,7 @@ static int dispatch(uint8_t op, struct in *r, struct out *o)
 			err = io_channel_flush(fs->io);
 		break;
 	case OP_FSCK: err = cmd_fsck(); break;
-	case OP_REPLAY: err = cmd_replay(o); break;
+	case OP_REPLAY: err = cmd_replay(r, o); break;
 	case OP_CLOSE:
 		err = 0;
 		if (fs) {

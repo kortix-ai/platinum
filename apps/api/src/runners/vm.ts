@@ -135,23 +135,38 @@ export function runnerExit(procs: Array<{ cmd: string[]; running: boolean; exit_
 // ── demand ─────────────────────────────────────────────────────────────────
 
 /** One pool of an org (the runners a (scope, label) shares): its queued jobs, and the VMs that can still take one. */
-export type Demand = { pool: string; label: string; queued: number; unbound: number; oldestQueuedAt: number };
+export type Demand = { pool: string; label: string; queued: number; unbound: number; oldestQueuedAt: number; priority?: boolean };
 
 /**
- * How many VMs to start for each pool: its shortfall (queued jobs
- * no unbound VM covers), oldest waiting job first, within the room the
- * org's cap (`orgLive` of `ORG_MAX_RUNNERS`) and the process's spawn cap
- * (`spawnRoom`) leave.
+ * How many VMs to start for each pool: its shortfall (queued jobs no unbound
+ * VM covers), within the room the org's cap (`orgLive` of `ORG_MAX_RUNNERS`)
+ * and the process's spawn cap (`spawnRoom`) leave. The room is dealt one VM at
+ * a time round the pools with a shortfall, oldest waiting job first in each
+ * round, so no pool starves another. Oldest-first alone gave a pool all of it:
+ * 2026-12-06 at 5 spawns/min region-wide, a 4-vCPU pool whose oldest job stayed
+ * queued took every spawn for 20 min while 59 platinum-2vcpu jobs (Kortix dev
+ * deploys among them) waited with no VM.
+ *
+ * A `-priority` label's pool (labels.ts) is served first, in full, before the
+ * round goes on: the same day a Production deploy's job sat 5 min and its host
+ * roll's 15 min behind 90-odd CI jobs of the same 4-vCPU label.
  */
 export function planSpawns(demand: Demand[], orgLive: number, spawnRoom: number, orgCap = ORG_MAX_RUNNERS): Array<{ pool: string; label: string; n: number }> {
   let room = Math.max(0, Math.min(orgCap - orgLive, spawnRoom));
-  const out: Array<{ pool: string; label: string; n: number }> = [];
-  for (const d of [...demand].sort((a, b) => a.oldestQueuedAt - b.oldestQueuedAt)) {
-    if (room <= 0) break;
-    const n = Math.min(Math.max(0, d.queued - d.unbound), room);
-    if (n > 0) { out.push({ pool: d.pool, label: d.label, n }); room -= n; }
+  const line = [...demand].sort((a, b) => Number(!!b.priority) - Number(!!a.priority) || a.oldestQueuedAt - b.oldestQueuedAt)
+    .map((d) => ({ d, want: Math.max(0, d.queued - d.unbound), n: 0 }))
+    .filter((x) => x.want > 0);
+  for (const x of line) {
+    if (!x.d.priority) break;
+    x.n = Math.min(x.want, room); room -= x.n;
   }
-  return out;
+  while (room > 0 && line.some((x) => x.n < x.want)) {
+    for (const x of line) {
+      if (room <= 0) break;
+      if (x.n < x.want) { x.n++; room--; }
+    }
+  }
+  return line.filter((x) => x.n > 0).map((x) => ({ pool: x.d.pool, label: x.d.label, n: x.n }));
 }
 
 /** VMs of a pool beyond its queued jobs: idle ones this many can go. */
@@ -159,3 +174,23 @@ export const surplusOf = (queued: number, unbound: number): number => Math.max(0
 
 /** The cooldown after `failures` failed spawns in a row. */
 export const cooldownMs = (failures: number): number => Math.min(SPAWN_COOLDOWN_MAX_MS, SPAWN_COOLDOWN_BASE_MS * 2 ** Math.max(0, failures - 1));
+
+/**
+ * The next org of a pass (controller.ts pass): an org a wake named goes ahead
+ * of the rest of the line, once per pass. A wake for an org that already went
+ * ahead in this pass waits in `woken` for the next pass, so a steady stream of
+ * wakes cannot hold back the orgs in the line (or the pass's end). Mutates
+ * `line`, `woken` and `jumped`; null once the line is empty and no wake can jump.
+ */
+export function nextOrgOfPass(line: string[], woken: Set<string>, jumped: Set<string>): { orgId: string; woken: boolean } | null {
+  for (const w of woken) {
+    if (jumped.has(w)) continue;
+    woken.delete(w);
+    jumped.add(w);
+    const i = line.indexOf(w);
+    if (i >= 0) line.splice(i, 1);
+    return { orgId: w, woken: true };
+  }
+  const orgId = line.shift();
+  return orgId === undefined ? null : { orgId, woken: false };
+}

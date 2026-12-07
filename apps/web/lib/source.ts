@@ -5,7 +5,7 @@ import type { Root } from 'fumadocs-core/page-tree';
 import {
   Archive, ArrowCircleUp, ArrowClockwise, Barricade, BracketsAngle, BracketsCurly, Browser, Camera, Certificate, Cloud, Code, Cpu, CreditCard, Cube, Database, DesktopTower, DownloadSimple, FilePy, FileTs, Gear, Gift, GithubLogo, Globe, Hammer, HardDrive, HardDrives, Key, Laptop, Layout, Lifebuoy, LockKey, MapTrifold, Memory, Network, OpenAiLogo, Package, Path, Play, Plug, PuzzlePiece, Rocket, Scroll, ShieldCheck, Sparkle, SquaresFour, Stack, Terminal, TerminalWindow, Toolbox, TreeStructure, WebhooksLogo,
 } from '@phosphor-icons/react/dist/ssr';
-import { AppWindow, ArrowsLeftRight, Cylinder, Files, ListChecks, SlidersHorizontal, ArrowsOut, Buildings, Command, CubeFocus, Flag, ListBullets, Power, Timer, TreeView, Lightning, Robot, Scales, Wrench } from '@phosphor-icons/react/dist/ssr';
+import { AppWindow, ArrowsLeftRight, GitBranch, Cylinder, Files, ListChecks, SlidersHorizontal, ArrowsOut, Buildings, Command, CubeFocus, Flag, ListBullets, Power, Timer, TreeView, Lightning, Robot, Scales, Wrench } from '@phosphor-icons/react/dist/ssr';
 import { Recycle, ShareNetwork, Blueprint, Circuitry, Graph, Vault, FloppyDisk, Plugs, Folders, GearFine, ClockCounterClockwise, Wall, Lighthouse, MagicWand } from '@phosphor-icons/react/dist/ssr';
 import { ClaudeMark } from '@/components/doc-marks';
 import { createElement } from 'react';
@@ -145,6 +145,7 @@ export const GROUP_ICONS: Record<string, typeof Flag> = {
   Sandboxes: CubeFocus,
   Browsers: AppWindow,
   Volumes: Cylinder,
+  'CI runners': GitBranch,
   'Run code': Lightning,
   'Templates & builds': Wrench,
   'SDKs & CLI': Command,
@@ -152,7 +153,7 @@ export const GROUP_ICONS: Record<string, typeof Flag> = {
   'Agent frameworks': Robot,
   Migrate: ArrowsLeftRight,
   Compare: Scales,
-  // the eyebrow over a one-page group's page (Volumes, Browsers, Runners, Inference)
+  // the eyebrow over a one-page group's page (Inference)
   Products: SquaresFour,
 };
 

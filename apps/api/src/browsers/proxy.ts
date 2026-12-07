@@ -41,7 +41,8 @@
 // cannot be reached with 500 proxy_unreachable. A managed one whose lookup and
 // resolvers get no answer is asked once more through the same exit
 // (EXIT_CHECK_URL): no answer there either is a dead exit, 500
-// proxy_exit_unreachable; so is an exit that reaches neither resolver. A managed one
+// proxy_exit_unreachable; so is an exit that reaches neither resolver. The create then gives that exit
+// up for one fresh session and runs this step once more (service.ts exitStep), not for a profile's. A managed one
 // with a country serves only from an exit the lookup places in that country
 // (GEO_FALLBACK_URL when the lookup names none): an exit a lookup places elsewhere is
 // given up for a new residential session (browsers/exitSession.ts) up to EXIT_TRIES

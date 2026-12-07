@@ -396,6 +396,30 @@ import type { SamplePrices } from './billingMeter';
 // removes. The key is deliberately NOT in the config REGISTRY: it is runtime
 // state, not an operator setting, and loadConfig ignores unknown keys. Same
 // pattern alert-cron uses for alert.last_delivered and the fleet-breach streak.
+/**
+ * The API runner VMs (metadata runner=api) among `ids`: one primary-key
+ * lookup. Empty for none, so a region with no runners pays one trivial
+ * statement per settlement chunk.
+ */
+async function apiRunnerIdsOf(ids: string[]): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const rows = await billingReadDb().execute(sql`
+    SELECT id FROM ${sandboxes} WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`,`)})
+       AND metadata->>'runner' = 'api'`) as unknown as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * A cycle debit's API runner share: `runnerMicros` maps each runner VM it paid
+ * for to the µ$ of it, rounded as the debit is (billingSettlementShip.ts).
+ * Only runner VMs are listed, so an ordinary org's debit carries nothing more.
+ */
+export function runnerShare(runners: Map<string, number>): { runnerMicros?: Record<string, number> } {
+  const out: Record<string, number> = {};
+  for (const [id, m] of runners) { const r = Math.round(m); if (r > 0) out[id] = r; }
+  return Object.keys(out).length ? { runnerMicros: out } : {};
+}
+
 type SettlementClaim = {
   id: string; observed: string; storageObserved: string; next: string; nextStorage: string;
   orgId: string; openVer: number; needsResumeFence: boolean;
@@ -1220,11 +1244,23 @@ export async function sampleUptime(
       // roughly 7% at the default of 16 — and it is only paid when there is
       // more than one chunk to make.
       for (const claims of settlementChunks(allClaims, settleOrgsPerTx)) {
+      // Which of this chunk's charged sandboxes are API runner VMs (metadata
+      // runner=api): their share of each cycle debit is recorded on it, for the
+      // free runner minutes (runners/allowance.ts). Looked up by primary key,
+      // once per chunk and before its transaction, for enforced orgs only: the
+      // candidate scan above stays index-only (it never reads metadata).
+      let runnerIds: Set<string>;
+      try { runnerIds = await apiRunnerIdsOf(claims.filter((c) => enforced.get(c.orgId)).map((c) => c.id)); }
+      catch (e: any) {
+        // Nothing is claimed yet: these sandboxes are billed next cycle, as a failed chunk's are.
+        console.warn(`[billing] runner lookup err (${claims.length} sandboxes deferred, nothing billed or charged): ${e.message}`);
+        continue;
+      }
       const pending: SampleRow[] = [];
       // Keyed by (org, period), not org: one batch can settle usage that ended
       // in two different months, and each month is its own accrual row and its
       // own ledger debit.
-      const batchOwed = new Map<string, { orgId: string; periodMs: number; micros: number; boxes: number }>();
+      const batchOwed = new Map<string, { orgId: string; periodMs: number; micros: number; boxes: number; runners: Map<string, number> }>();
       let claimedIds: string[] = [];
       let batchDebited = 0;
       let batchKeys: string[] = [];
@@ -1462,11 +1498,12 @@ export async function sampleUptime(
             for (const row of rowsBySandbox.get(c.id) ?? []) {
               const periodMs = periodOf(row.tsMs);
               const k = `${c.orgId} ${periodMs}`;
-              const agg = batchOwed.get(k) ?? { orgId: c.orgId, periodMs, micros: 0, boxes: 0 };
+              const agg = batchOwed.get(k) ?? { orgId: c.orgId, periodMs, micros: 0, boxes: 0, runners: new Map<string, number>() };
               // Counted once per (sandbox, period), matching what `boxes`
               // reports: how many sandboxes this debit is paying for.
               if (!seen.has(periodMs)) { agg.boxes++; seen.add(periodMs); }
               agg.micros += row.micros;
+              if (runnerIds.has(c.id)) agg.runners.set(c.id, (agg.runners.get(c.id) ?? 0) + row.micros);
               batchOwed.set(k, agg);
             }
           }
@@ -1515,7 +1552,7 @@ export async function sampleUptime(
             owedRows.push({
               key: `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}:p${periodStart}`,
               kind: 'sampler', target: 'debit', orgId, periodStart, micros: agg.micros, bumpDebited: accWrite,
-              metadata: { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart },
+              metadata: { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart, ...runnerShare(agg.runners) },
             });
           }
           batchKeys = await recordSettlementRows(tx, owedRows);

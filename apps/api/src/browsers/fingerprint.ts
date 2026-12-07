@@ -641,6 +641,17 @@ export function viewportError(v: Viewport): string | null {
   return null;
 }
 
+/** The window a headless page's viewport `vp` needs: the viewport and Chromium's frame above it. */
+export const viewportWindow = (vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT) => ({ width: vp.width, height: vp.height + frameHeight });
+
+/** The viewport's window fits the fingerprint's own screen, inside its work area: withViewport keeps
+ *  that screen, so the viewport changes only the window (what a warm-pool claim can apply to a running
+ *  browser, warmPool.ts). */
+export function viewportFitsScreen(fp: Pick<Fingerprint, 'screen' | 'workArea'>, vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): boolean {
+  const w = viewportWindow(vp, frameHeight);
+  return fp.screen.width >= w.width && fp.screen.height - fp.workArea.top - fp.workArea.bottom >= w.height;
+}
+
 /**
  * The fingerprint with its window sized so the page's viewport is `vp`, on a screen that holds
  * that window in its work area: the drawn screen when it does, else the smallest of the platform's
@@ -648,7 +659,7 @@ export function viewportError(v: Viewport): string | null {
  * Everything else drawn stays, so a profile's machine changes only in what the viewport needs.
  */
 export function withViewport(fp: Fingerprint, vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Fingerprint {
-  const window = { width: vp.width, height: vp.height + frameHeight };
+  const window = viewportWindow(vp, frameHeight);
   const insets = fp.workArea.top + fp.workArea.bottom;
   const fits = (s: { width: number; height: number }) => s.width >= window.width && s.height - insets >= window.height;
   const common = SCREENS[fp.platform].map(([s]) => s).sort((a, b) => a.width * a.height - b.width * b.height);

@@ -110,6 +110,7 @@ export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
   'record', 'viewport', 'extensions', 'credentials', 'exclusive', 'start_url', 'captcha', 'persist', 'mode',
+  'block_ads',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 /**
@@ -119,8 +120,10 @@ export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]
  *    profile per user account; any other org's create with it answers 403.
  *  - mode: auto mode (#4119), behind a per-org grant (403 auto_mode_not_enabled for any other org)
  *    and refused with a profile; an API client's choice to hand the browser its own network.
+ *  - block_ads: the built-in ad and tracker host block (#4208), an agent's choice for faster page
+ *    reads; a person in the panel watches pages as sites serve them.
  */
-export const API_ONLY_CREATE_FIELDS = ['exclusive', 'mode'] as const;
+export const API_ONLY_CREATE_FIELDS = ['exclusive', 'mode', 'block_ads'] as const;
 
 export type Display = 'headless' | 'headful';
 export type Network = 'direct' | 'managed' | 'custom';

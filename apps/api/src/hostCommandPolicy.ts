@@ -1194,6 +1194,21 @@ export async function enqueueHostCommand<O extends string>(
 }
 
 /**
+ * The INSERT enqueueHostCommand would run, unsent, for a transaction that
+ * sends it in its own batch (db/pipeline.ts). The row is built exactly as
+ * enqueueHostCommand builds it, reads and all (a no-TAP volume op takes
+ * none). Like any transactional enqueue, the caller wakes the host after
+ * COMMIT. Not for cas.gc: its unique-index arbitration needs answers between
+ * statements (insertCommand).
+ */
+export async function hostCommandInsert<O extends string>(argsIn: EnqueueIn<O>, tx: any): Promise<{ id: string; insert: PromiseLike<unknown> }> {
+  const args = argsIn as EnqueueArgs;
+  if (args.op === 'cas.gc') throw new Error('cas.gc is enqueued with enqueueHostCommand');
+  const command = await commandRow(args, tx);
+  return { id: command.id, insert: tx.insert(hostCommands).values(command) };
+}
+
+/**
  * User DELETE admission whose unchanged tombstone is already built. The host
  * comes from the sandbox AFTER that statement executes, not from a cached row
  * or from a reply we must wait for. These remain TWO statements: the command's

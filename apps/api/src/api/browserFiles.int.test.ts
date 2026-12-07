@@ -62,12 +62,20 @@ let writeMs = 0;
 const staged = new Map<string, Uint8Array>();
 /** An upload's parts as written, and the part count of each join. */
 const partFiles = new Map<string, Uint8Array>();
+/** Part writes the guest has begun (each reads its whole range first, then takes `writeMs`). */
+let partWritesStarted = 0;
 const joins: number[] = [];
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const answer = (o: object) => ({ ok: true, exit_code: (o as any).ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
 const realInvm = await import('../invmAgent');
+// Taken before mock.module, which rebinds the module's exports (realInvm's included) to the mock's.
+const realMaxWrite = realInvm.maxWriteFilePayloadBytes;
+/** The transport's single write the guest steps see (null: the real one; the load lane runs 128 MiB). */
+let writeMax: number | null = null;
+const oneWrite = () => writeMax ?? realMaxWrite();
 mock.module('../invmAgent', () => ({
   ...realInvm,
+  maxWriteFilePayloadBytes: oneWrite,
   execInvm: async (sandboxId: string, cmd: string[]) => {
     if (cmd[0] === 'node' && cmd[2] === FILES_GUEST_SCRIPT) {
       guestSteps.push({ sandboxId, argv: cmd.slice(3) });
@@ -108,11 +116,12 @@ mock.module('../invmAgent', () => ({
     return { size: b.length, mode: 0o644, body: new Blob([b]).stream(), stream: new Blob([b]).stream(), returned: b.length, eof: true };
   },
   writeFileStream: async (sid: string, path: string, body: ReadableStream<Uint8Array>, size: number) => {
+    if (path.startsWith('/var/lib/pt-browser-files/parts/')) partWritesStarted++;
     const b = new Uint8Array(await new Response(body).arrayBuffer());
     await Bun.sleep(writeMs);
     expect(b.length).toBe(size);
     // No single write is over what the host transport carries.
-    expect(size).toBeLessThanOrEqual(realInvm.maxWriteFilePayloadBytes());
+    expect(size).toBeLessThanOrEqual(oneWrite());
     if (path.startsWith('/var/lib/pt-browser-files/parts/')) { partFiles.set(path, b); return { ok: true, size }; }
     disk(sid).uploads.set(path.slice(path.lastIndexOf('/') + 1), b);
     return { ok: true, size };
@@ -376,6 +385,71 @@ dbTest('an upload over one transport write goes up in parts and lands whole, byt
   // The listing reports the real cap: what one upload may be, not one transport write.
   const l = await json(orgA, 'GET', `/v1/browsers/${b.id}/uploads`);
   expect(l.body.max_file_bytes).toBe(100 * 2 ** 20);
+}, 60_000);
+
+/** A request body that sends `bytes` in 64 KiB chunks, holding everything from `holdAt` on until `release()` answers true (or 3 s). */
+const heldBody = (bytes: Uint8Array, holdAt: number, release: () => boolean, endAt = bytes.length) => new ReadableStream<Uint8Array>({
+  async start(controller) {
+    const send = (from: number, to: number) => { for (let i = from; i < to; i += 65536) controller.enqueue(bytes.slice(i, Math.min(to, i + 65536))); };
+    send(0, holdAt);
+    for (let t = 0; t < 60 && !release(); t++) await Bun.sleep(50);
+    send(holdAt, endAt);
+    controller.close();
+  },
+});
+
+dbTest('a raw upload over one transport write sends its first part to the guest while the rest of the body still arrives', async () => {
+  const b = await newBrowser({ name: 'files-overlap' });
+  const one = realInvm.maxWriteFilePayloadBytes();
+  const big = noise(one + 3 * 2 ** 20);
+  let firstPartWhileReceiving = false;
+  const body = heldBody(big, one, () => (firstPartWhileReceiving = partFiles.size > 0));
+  const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=ov.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
+  expect(res.status).toBe(201);
+  expect(await res.json()).toMatchObject({ name: 'ov.bin', size: big.length, sha256: sha(big) });
+  expect(sha(disk(b.sandbox_id).uploads.get('ov.bin')!)).toBe(sha(big));
+  expect(firstPartWhileReceiving).toBe(true);
+  expect(partFiles.size).toBe(0);
+}, 60_000);
+
+dbTest('with the transport\'s single write raised to 128 MiB (the load lane), a raw upload over 16 MiB still sends a 16 MiB part to the guest while the rest of the body arrives', async () => {
+  const b = await newBrowser({ name: 'files-overlap-wide' });
+  const part = 16 * 2 ** 20;
+  const big = noise(part + 4 * 2 ** 20);
+  let firstPartWhileReceiving = false;
+  const joinsBefore = joins.length;
+  writeMax = 128 * 2 ** 20 - 4096;
+  try {
+    const body = heldBody(big, part, () => (firstPartWhileReceiving = partFiles.size > 0));
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=wide.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ name: 'wide.bin', size: big.length, sha256: sha(big) });
+    expect(sha(disk(b.sandbox_id).uploads.get('wide.bin')!)).toBe(sha(big));
+    expect(firstPartWhileReceiving).toBe(true);
+    // This upload's own join, of its two 16 MiB-at-most parts.
+    expect(joins.length).toBe(joinsBefore + 1);
+    expect(joins.at(-1)).toBe(2);
+    expect(partFiles.size).toBe(0);
+  } finally { writeMax = null; }
+}, 60_000);
+
+dbTest('a raw upload over one transport write whose body ends short is a length mismatch, and no part is left behind, not even one still being written', async () => {
+  const b = await newBrowser({ name: 'files-overlap-short' });
+  const one = realInvm.maxWriteFilePayloadBytes();
+  const big = noise(one + 3 * 2 ** 20);
+  const started = partWritesStarted;
+  writeMs = 300;
+  try {
+    // The body ends short while the guest is still writing part 0.
+    const body = heldBody(big, one, () => partWritesStarted > started, one + 2 ** 20);
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=short.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
+    expect(res.status).toBe(400);
+    expect((await res.json() as { code: string }).code).toBe('content_length_mismatch');
+    expect(partWritesStarted).toBeGreaterThan(started);
+    await Bun.sleep(400);
+    expect(disk(b.sandbox_id).uploads.has('short.bin')).toBe(false);
+    expect(partFiles.size).toBe(0);
+  } finally { writeMs = 0; }
 }, 60_000);
 
 dbTest('a multipart upload of a file over a few hundred KB completes (its byte range stops before the body ends)', async () => {

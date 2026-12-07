@@ -57,4 +57,32 @@ rm -f "$W/host.env"
 out=$(run)
 [ -z "$out" ] && pass "nothing set anywhere carries nothing" || fail "carried from nowhere: $out"
 
+# 5) every PT_VM_* / PT_NET_* key the host-agent reads survives a reinstall:
+# the per-VM caps, the split NIC cap, fair sharing (vm_fairshare.go) and the
+# flood guard (floodguard.go) together. The list is read from the agent's
+# source, so a key added there is covered without a line here.
+AGENT=../hosts/host-agent/cmd/host-agent
+keys=$(find "$AGENT" -maxdepth 1 -name '*.go' ! -name '*_test.go' -exec cat {} + \
+  | grep -oE '"PT_(VM|NET)_[A-Z0-9_]+"' | tr -d '"' | sort -u)
+need="PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_VM_NET_RX_MBPS PT_VM_NET_TX_MBPS
+PT_NET_FAIR_LINK_MBPS PT_NET_FAIR_GUEST_PCT PT_NET_FAIR_FLOOR_MBPS PT_NET_FAIR_TX_MBPS
+PT_VM_FLOOD_NEWCONN_PS PT_VM_FLOOD_SYN_PS PT_VM_FLOOD_UDP_PPS PT_VM_FLOOD_ICMP_PPS PT_VM_FLOOD_OTHER_PPS PT_VM_FLOOD_MODE"
+absent=""
+for k in $need; do grep -qxF "$k" <<<"$keys" || absent="$absent $k"; done
+[ -z "$absent" ] && pass "the agent's source lists the per-VM, fair-share and flood-guard keys ($(wc -l <<<"$keys") keys)" || fail "keys not found in $AGENT:$absent"
+: > "$W/host.env"; i=0
+for k in $keys; do i=$((i+1)); printf '%s=%s\n' "$k" "$((i+7))" >> "$W/host.env"; done
+out=$(run)
+missing=""; i=0
+for k in $keys; do i=$((i+1)); grep -qxF "$k=$((i+7))" <<<"$out" || missing="$missing $k"; done
+[ -z "$missing" ] && pass "a reinstall keeps every PT_VM_*/PT_NET_* key the agent reads, with its value" || fail "dropped:$missing in: $out"
+[ "$(grep -c . <<<"$out")" = "$(wc -l <<<"$keys")" ] && pass "each one written exactly once" || fail "count: $out"
+
+# 6) defaults on a new host: the fleet profile sets the three per-VM caps and
+# nothing else, so fair sharing, the split cap and the flood guard stay off
+rm -f "$W/host.env"
+out=$(env -i PATH="$PATH" HOME="$W" bash -euo pipefail "$W/run.sh" | grep -E '^PT_(VM|NET)_' || true)
+[ "$out" = "$(printf 'PT_VM_NET_MBPS=500\nPT_VM_DISK_MBPS=200\nPT_VM_DISK_IOPS=10000')" ] \
+  && pass "a new host gets the fleet caps and no fair-share or flood-guard setting" || fail "new-host defaults: $out"
+
 echo; echo "  host-install PT_VM_*/PT_NET_* carry: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

@@ -43,7 +43,8 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
   switch (b.status) {
     case 'starting': case 'resuming': case 'pausing': case 'unresponsive': case 'paused': case 'failed':
       return b.status;
-    case 'deleted': return 'gone';
+    // `deleting`: an instant release, deleted with its sandbox still going: gone, to this view.
+    case 'deleted': case 'deleting': return 'gone';
     case 'running':
       if (live.state === 'live') return 'live';
       if (live.state === 'empty') return 'empty';
@@ -57,7 +58,7 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
 /**
  * What the live view does with its socket for a browser read with this status (use-live.ts `active`):
  *   true    connect: running
- *   false   close it: Chromium is gone (paused, deleted, failed, stopped) or going (pausing)
+ *   false   close it: Chromium is gone (paused, deleted, failed, stopped) or going (pausing, deleting)
  *   'keep'  neither: not read yet, or any other read (unresponsive, starting, resuming, one this view does not know) opens no
  *           socket and closes none. A read is one look: a single slow probe of Chromium inside the guest reads
  *           `unresponsive`, and that closed a working socket (Dev, 12-05: closed 26.9 s, open again 29.2 s, "+"
@@ -68,7 +69,7 @@ export function liveWanted(status: string | null | undefined): boolean | 'keep' 
   // waits for a read that says running, while the link itself is minted beside that read (live-prime.ts).
   if (status === 'running') return true;
   if (!status) return 'keep';
-  return ['paused', 'pausing', 'deleted', 'failed', 'stopped'].includes(status) ? false : 'keep';
+  return ['paused', 'pausing', 'deleting', 'deleted', 'failed', 'stopped'].includes(status) ? false : 'keep';
 }
 
 /** A read said Chromium did not answer, while the live socket still shows the page: a hint, not a stop. */
@@ -432,4 +433,73 @@ export function searchWithView(search: string, id: string | null): string {
   if (id) q.set(VIEW_PARAM, id); else q.delete(VIEW_PARAM);
   const out = q.toString();
   return out ? `?${out}` : '';
+}
+
+// ── the CAPTCHA chip in the address bar (BrowserView.tsx Omnibox) ─────────────
+// What the browser's newest CAPTCHA solve says (GET /v1/browsers/:id/captcha?limit=1, the report the API keeps
+// for a browser created with `captcha`, apps/api browsers/captcha.ts captchaReport): a solve under way is
+// "Solving CAPTCHA…", one that worked "CAPTCHA solved" for a moment, one that failed "CAPTCHA needs you" (a
+// press takes control). Shown for the tab the solve was on (its host), as Chrome shows a chip for the page.
+// A browser without solving has no agent watching its pages and no report: no chip. The words never name
+// a CAPTCHA vendor or the solver.
+
+/** The newest solve, as the report lists it (`solves[0]`). */
+export type CaptchaSolve = {
+  id: string; status: string; host?: string | null; code?: string | null;
+  created_at?: string | null; settled_at?: string | null;
+};
+export type CaptchaChipKind = 'solving' | 'solved' | 'needs';
+/** The words of each state; `needs` is also the button's name. */
+export const CAPTCHA_CHIP_TEXT: Record<CaptchaChipKind, string> = {
+  solving: 'Solving CAPTCHA…', solved: 'CAPTCHA solved', needs: 'CAPTCHA needs you',
+};
+/** "CAPTCHA solved" shows this long after the view first saw it. */
+export const CAPTCHA_SOLVED_MS = 3000;
+/** A solve settled longer ago than this is not news when the view first reads it (it opened later). */
+export const CAPTCHA_FRESH_MS = 30_000;
+/** A failed solve asks for the person this long (the CAPTCHA stays on its page until someone solves it). */
+export const CAPTCHA_NEEDS_MS = 120_000;
+/** A solve pending longer than the API keeps one (captcha.ts PENDING_MAX_MS) is not under way any more. */
+export const CAPTCHA_PENDING_MAX_MS = 6 * 60_000;
+/** While a solve is pending its report is read again this often: the view's own pace while a browser changes
+ *  state (BrowserView reads the browser every 2 s then), never faster. */
+export const CAPTCHA_PENDING_READ_MS = 2000;
+/** After the browser's tabs move (a page loads, a title changes), reads this long after: the agent waits up to
+ *  10 s for a free pass before it asks for a solve (none for reCAPTCHA v2, 6 s for Turnstile, docs/browsers-captcha.md),
+ *  so a solve it asked for is listed by one of them. Never closer than the view's 2 s pace; a new move starts over. */
+export const CAPTCHA_AFTER_MOVE_MS = [2500, 5000, 8000, 11_000] as const;
+
+/** Whether a browser has a CAPTCHA report to read: one created with solving, auto or manual. */
+export const captchaReadable = (b: { captcha?: { solve?: string } | null } | null | undefined) =>
+  !!b && (b.captcha?.solve === 'auto' || b.captcha?.solve === 'manual');
+
+/** A host as a person reads it: lowercase, no port, no `www.`. */
+const siteOf = (h: string | null | undefined) => String(h || '').toLowerCase().replace(/:\d+$/, '').replace(/^www\./, '');
+
+/**
+ * The chip for the shown tab, or none. `host` is the shown tab's (browser-tabs.ts hostOf), `seenAt` when this
+ * view first saw the solve in its current status (its own clock: a solve's "solved" moment is the view's, so a
+ * clock that differs from the API's does not cut it short), `driving` whether the person is in control.
+ */
+export function captchaChip(last: CaptchaSolve | null | undefined, o: { now: number; host: string; seenAt: number; driving: boolean }): CaptchaChipKind | null {
+  if (!last) return null;
+  // On another site than the shown tab: that tab's chip, not this one's.
+  if (last.host && o.host && siteOf(last.host) !== siteOf(o.host)) return null;
+  const created = Date.parse(last.created_at || '');
+  if (last.status === 'pending') return Number.isNaN(created) || o.now - created < CAPTCHA_PENDING_MAX_MS ? 'solving' : null;
+  const settled = Date.parse(last.settled_at || last.created_at || '');
+  const age = Number.isNaN(settled) ? Infinity : o.now - settled;
+  if (last.status === 'solved' || last.status === 'passed') {
+    return age < CAPTCHA_FRESH_MS && o.now - o.seenAt < CAPTCHA_SOLVED_MS ? 'solved' : null;
+  }
+  // Failed: the person is asked, unless they are already driving.
+  if (last.status === 'failed') return !o.driving && age < CAPTCHA_NEEDS_MS ? 'needs' : null;
+  return null;
+}
+
+/** The newest solve of a report (GET /v1/browsers/:id/captcha), or null for a report without one. */
+export function newestSolve(report: unknown): CaptchaSolve | null {
+  const s = (report as { solves?: unknown } | null)?.solves;
+  const first = Array.isArray(s) ? s[0] : null;
+  return first && typeof first.id === 'string' && typeof first.status === 'string' ? first as CaptchaSolve : null;
 }

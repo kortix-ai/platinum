@@ -7,11 +7,11 @@
 
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
-import { KILL_CHROMIUM } from './image';
+import { KILL_CHROMIUM, NO_DAD, ROOT_NO_BARRIER } from './image';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
@@ -57,6 +57,45 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_SUPERVISOR]).exitCode).toBe(0);
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_EXPANDED]).exitCode).toBe(0);
   expect(BROWSER_TEMPLATE).toMatch(/^browser-3d8e0ae1-[0-9a-f]{8}$/);
+});
+
+test('a restored browser does no IPv6 DAD whatever its host agent runs: the supervisor turns it off before the capture hold', () => {
+  // In the template's memory image before the capture, so the restore's link bounce re-adds the
+  // link-local address final, not tentative. After the supervisor's head (cdpWaitCmd knows it by it).
+  for (const [sup, exp] of [[BROWSER_SUPERVISOR, BROWSER_EXPANDED], [HEADFUL_SUPERVISOR, HEADFUL_EXPANDED]]) {
+    expect(sup.split('\n')[2]).toBe(NO_DAD);
+    expect(exp.indexOf(NO_DAD)).toBeLessThan(exp.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]; then'));
+    expect(exp.indexOf(NO_DAD)).toBeLessThan(exp.indexOf('/usr/bin/chromium'));
+  }
+  // What it does: every interface's accept_dad, `all` and `default` included, set to 0; with no
+  // IPv6 at all (no such directory) it changes nothing and the supervisor goes on.
+  const conf = mkdtempSync(join(tmpdir(), 'nodad-'));
+  for (const i of ['all', 'default', 'eth0', 'lo']) { mkdirSync(join(conf, i)); writeFileSync(join(conf, i, 'accept_dad'), '1\n'); }
+  const run = (root: string) => Bun.spawnSync(['sh', '-c', `${NO_DAD.replace('/proc/sys/net/ipv6/conf', root)}; echo next`]);
+  const ran = run(conf);
+  expect(ran.exitCode).toBe(0);
+  expect(ran.stdout.toString()).toBe('next\n');
+  for (const i of ['all', 'default', 'eth0', 'lo']) expect(readFileSync(join(conf, i, 'accept_dad'), 'utf8').trim()).toBe('0');
+  const none = run(join(conf, 'missing'));
+  expect([none.exitCode, none.stdout.toString(), none.stderr.toString()]).toEqual([0, 'next\n', '']);
+  rmSync(conf, { recursive: true, force: true });
+});
+
+test('a restored browser\'s root disk has no journal barriers: the supervisor remounts it before the capture hold, never fatally', () => {
+  // In the template's memory image before the capture (a mount's options are kernel state, so every
+  // restore keeps them), and before any Chromium: its first page's request waited on fsyncs.
+  for (const [sup, exp] of [[BROWSER_SUPERVISOR, BROWSER_EXPANDED], [HEADFUL_SUPERVISOR, HEADFUL_EXPANDED]]) {
+    expect(sup.split('\n')[3]).toBe(ROOT_NO_BARRIER);
+    expect(exp.indexOf(ROOT_NO_BARRIER)).toBeLessThan(exp.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]; then'));
+    expect(exp.indexOf(ROOT_NO_BARRIER)).toBeLessThan(exp.indexOf('/usr/bin/chromium'));
+  }
+  expect(ROOT_NO_BARRIER).toStartWith('mount -o remount,barrier=0 / ');
+  // A mount that refuses (no privilege, another filesystem) says so and the supervisor goes on.
+  const dir = mkdtempSync(join(tmpdir(), 'nobarrier-'));
+  writeFileSync(join(dir, 'mount'), '#!/bin/sh\necho "mount: permission denied" >&2\nexit 32\n', { mode: 0o755 });
+  const ran = Bun.spawnSync(['sh', '-c', `${ROOT_NO_BARRIER}; echo next`], { env: { PATH: `${dir}:/usr/bin:/bin` } });
+  expect([ran.exitCode, ran.stdout.toString(), ran.stderr.toString()]).toEqual([0, '[pt-browser] the root disk keeps its journal barriers\nnext\n', '']);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('every Chromium starts on about:blank, never its New Tab page, whatever the browser\'s CDP access', () => {
@@ -1073,11 +1112,13 @@ test('the shipped init script: wave 3 strict, the script every other browser get
 describe('the CAPTCHA agent is seen running in every mode it starts in', () => {
   // Dev 2026-12-06: every mode "auto" create failed with 502 after 23 s, because the agent of an auto
   // browser logs "watching pages (egress …)" and the create waited only for the two other lines.
-  const agent = require('./guest/captcha-agent.cjs') as { startLine: (cfg: { mode: string }, egress: string | null) => string };
+  const agent = require('./guest/captcha-agent.cjs') as { startLine: (cfg: { mode: string; recover?: boolean }, egress: string | null) => string };
   const grepPattern = /grep -aqE '([^']+)'/.exec(captchaAgentInstallCmd(20)[2]!)![1]!;
-  const modes: Array<[string, { mode: string }, string | null]> = [
+  const modes: Array<[string, { mode: string; recover?: boolean }, string | null]> = [
     ['manual (solve: manual)', { mode: 'manual' }, null],
     ['CAPTCHAs only (solve: auto)', { mode: 'auto' }, null],
+    ['first-page block recovery, solve: auto', { mode: 'auto', recover: true }, null],
+    ['first-page block recovery, solve: manual', { mode: 'manual', recover: true }, null],
     ['mode "auto" with CAPTCHA solving', { mode: 'auto' }, 'direct'],
     ['mode "auto" on the exit, CAPTCHAs off', { mode: 'off' }, 'residential'],
   ];

@@ -24,7 +24,7 @@ import { sandboxes, templates } from '../../db/schema';
 import { getAdminOrgId, type AuthCtx } from '../../auth';
 import { internalRequest } from '../../compat/core/dispatch';
 import { BUILDABLE, IMAGES, sizeFor, type Vcpu } from '../labels';
-import { readyRunnerTemplates, runnerPool } from '../image';
+import { readyRunnerTemplates, runnerPool, runnerPoolFallback } from '../image';
 import { GIT_MIN, IMAGE_JSON, RUN_JOB, WAIT_WARM_IMAGES, recipe, runnerTemplateName, type RunnerSpec } from './recipe';
 import { DEFAULT_RUNNER_FLAVOR } from './options';
 import { latestVersions, type ToolVersions } from './versions';
@@ -270,7 +270,7 @@ export function platinumBackend(): ImageBackend {
         template: templateId, cpu: size.vcpu, ram_mb: size.ramMb, disk_gb: size.diskGb + (o.extraDiskGb ?? 0),
         metadata: { runner_image_smoke: image }, auto_stop_minutes: 0, auto_archive_days: 0, ttl_seconds: 3600,
         backup_interval_min: 0, auto_resume: false,
-        ...(pool ? { pool, pool_fallback: 'any' } : {}),
+        ...(pool ? { pool, pool_fallback: runnerPoolFallback() } : {}),
       });
       const id = made.body?.id;
       if (made.status >= 400 || typeof id !== 'string') return { ok: false, output: `create answered ${made.status}: ${JSON.stringify(made.body).slice(0, 400)}` };

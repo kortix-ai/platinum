@@ -7,11 +7,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IMAGES } from '../labels';
-import { bundle, BUNDLE_DST, readBundle, tar, unpackCmd } from './bundle';
-import { BUILDX_SHIM, recipe, RUN_JOB, WAIT_WARM_IMAGES } from './recipe';
+import { bundle, BUNDLE_DST, readBundle, stripShellComments, tar, unpackCmd } from './bundle';
+import { BUILDX_SHIM, recipe, RUN_JOB, TESTS_JOB_COMPLETED, TESTS_UPLOAD, WAIT_WARM_IMAGES } from './recipe';
 
-/** The most a runner template's spec may serialise to (104 KB with the baked action archives' script, 2.5 KB). */
-const SPEC_BUDGET = 104 * 1024;
+/** The most a runner template's spec may serialise to. The shell scripts ship without their comments
+ *  (bundle.ts stripShellComments), which leaves the baked action archives' script room under 100 KB again. */
+const SPEC_BUDGET = 100 * 1024;
 
 type Step = { op: string; dst?: string; cmd?: string; content_b64?: string; mode?: string };
 const stepsOf = (r: ReturnType<typeof recipe>) => r.spec.steps as Step[];
@@ -46,7 +47,7 @@ describe('image bundle', () => {
     }
     expect(got.get(RUN_JOB)!.mode).toBe('0755');
     expect(got.get(BUILDX_SHIM)!.mode).toBe('0755');
-    expect(got.get(RUN_JOB)!.body.equals(readFileSync(join(import.meta.dir, 'run-job.sh')))).toBe(true);
+    expect(got.get(RUN_JOB)!.body.toString()).toBe(stripShellComments(readFileSync(join(import.meta.dir, 'run-job.sh'), 'utf8')));
     // 22.04's Python is not externally managed: no pip.conf there.
     expect(readBundle(gzOf(recipe('2204'))).has('/etc/pip.conf')).toBe(false);
     // The shim is the runner's, and ~/.docker is made the runner's before the unpack.
@@ -100,5 +101,105 @@ describe('image bundle', () => {
     expect(() => tar([{ path: '/a', mode: '644', body: '' }])).toThrow();
     const noise = randomBytes(300 * 1024);
     expect(() => bundle([{ path: '/big', mode: '0644', body: noise }])).toThrow(/copy limit/);
+  });
+});
+
+// Every shell script in the bundle, by its path in the image: its source beside this file.
+const SCRIPTS: Record<string, string> = {
+  [RUN_JOB]: 'run-job.sh',
+  '/opt/ci/run-job.sticky.sh': 'run-job.sticky.sh',
+  '/opt/ci/run-job.archive.sh': 'run-job.archive.sh',
+  '/opt/ci/run-job.git.sh': 'run-job.git.sh',
+  '/opt/ci/run-job.actions.sh': 'run-job.actions.sh',
+  '/opt/ci/run-job.eslint.sh': 'run-job.eslint.sh',
+  '/opt/ci/bake-actions.sh': 'bake-actions.sh',
+  [WAIT_WARM_IMAGES]: 'wait-warm-images.sh',
+  [TESTS_UPLOAD]: '../tests/vm/upload.sh',
+  [TESTS_JOB_COMPLETED]: '../tests/vm/job-completed.sh',
+  [BUILDX_SHIM]: 'docker-buildx-shim.sh',
+};
+
+/** What bash makes of a script: its text as a function body, printed back by
+ *  `declare -f`. Comments and blank lines are gone; every command, string and
+ *  here-document is there as parsed, so two scripts that print the same run the same. */
+function parsed(script: string): string {
+  const p = Bun.spawnSync(['bash', '-c', 'eval "__script() {\n$1\n}" && declare -f __script', 'parsed', script]);
+  expect(p.stderr.toString()).toBe('');
+  expect(p.exitCode).toBe(0);
+  return p.stdout.toString();
+}
+
+describe('shell scripts ship without their comments', () => {
+  test('bash parses every shipped script to the same commands as its source', () => {
+    for (const image of Object.keys(IMAGES)) {
+      const got = readBundle(gzOf(recipe(image)));
+      // A shell script added to the bundle must be listed here, so it is checked too.
+      const shell = [...got].filter(([p, f]) => p.endsWith('.sh') || f.body.subarray(0, 11).toString() === '#!/bin/bash').map(([p]) => p);
+      expect(shell.sort()).toEqual(Object.keys(SCRIPTS).sort());
+      for (const [dst, src] of Object.entries(SCRIPTS)) {
+        const source = readFileSync(join(import.meta.dir, src), 'utf8');
+        const shipped = got.get(dst)!.body.toString();
+        expect(shipped).toBe(stripShellComments(source));
+        expect(shipped.length).toBeLessThan(source.length);
+        expect(Bun.spawnSync(['bash', '-n', '-c', shipped]).exitCode).toBe(0);
+        expect(parsed(shipped)).toBe(parsed(source));
+        if (source.startsWith('#!')) expect(shipped.split('\n')[0]).toBe(source.split('\n')[0]!);
+      }
+    }
+  });
+
+  test('comment and blank lines go; here-documents, continuations, a shebang and trailing comments stay', () => {
+    const src = [
+      '#!/bin/bash',
+      '# a comment',
+      '',
+      '  # indented comment',
+      'echo hi # trailing comment',
+      'cat <<EOF',
+      '# data, not a comment',
+      '',
+      'EOF',
+      'cat <<-\'END\' >/dev/null; cat <<"TWO"',
+      '\t# tab-indented data',
+      '\tEND',
+      '# second heredoc data',
+      'TWO',
+      'cat <<\\X',
+      '# escaped tag data',
+      'X',
+      'echo a \\',
+      '',
+      'echo b',
+      'echo $((1<<2))',
+      '# dropped',
+      '',
+    ].join('\n');
+    const want = [
+      '#!/bin/bash',
+      'echo hi # trailing comment',
+      'cat <<EOF',
+      '# data, not a comment',
+      '',
+      'EOF',
+      'cat <<-\'END\' >/dev/null; cat <<"TWO"',
+      '\t# tab-indented data',
+      '\tEND',
+      '# second heredoc data',
+      'TWO',
+      'cat <<\\X',
+      '# escaped tag data',
+      'X',
+      'echo a \\',
+      '',
+      'echo b',
+      'echo $((1<<2))',
+      '',
+    ].join('\n');
+    expect(stripShellComments(src)).toBe(want);
+    expect(parsed(stripShellComments(src))).toBe(parsed(src));
+    // A sourced file has no shebang: its first-line comment goes too.
+    expect(stripShellComments('# sourced\nf() { :; }\n')).toBe('f() { :; }\n');
+    // The check catches what the strip cannot see: a '#' line inside a multi-line string is data.
+    expect(parsed('echo "a\n# b"\n')).not.toBe(parsed('echo "a\n"\n'));
   });
 });
