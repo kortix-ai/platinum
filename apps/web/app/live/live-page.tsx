@@ -123,6 +123,19 @@ function Viewer({ url }: { url: string }) {
     if (live.state === 'closed') { tell('disconnected'); setInteract(false); }
   }, [live.state]);   // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A handoff's own link (own_handoff): the person was handed the browser to act in it, so their mouse and keys
+  // go to the page at once, without a second "Take control" inside the frame (Kortix's take-over on Dev, 12-07:
+  // two presses before the first key reached the page). Once per handoff: Esc or Take control turns it off and
+  // it stays off. A drive or control link without a handoff of its own still starts watching.
+  const tookFor = useRef<string | null>(null);
+  const handedId = control && info?.own_handoff && !ended ? info.handoff?.id ?? null : null;
+  useEffect(() => {
+    if (!handedId || tookFor.current === handedId) return;
+    tookFor.current = handedId;
+    setInteract(true);
+    cvRef.current?.focus({ preventScroll: true });
+  }, [handedId]);
+
   // Headless Chromium takes input in its front tab only: taking control brings the watched tab forward.
   useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);   // eslint-disable-line react-hooks/exhaustive-deps
 
