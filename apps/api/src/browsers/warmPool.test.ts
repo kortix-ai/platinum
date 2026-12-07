@@ -30,7 +30,7 @@ describe('which creates a pool serves', () => {
 
   test('anything that changes the browser itself takes the regular path', () => {
     const refused: Record<string, unknown>[] = [
-      { profileId: 'bpf_x' }, { fingerprint: { country: 'DE' } }, { fingerprint: false }, { viewport: { width: 800, height: 600 } },
+      { profileId: 'bpf_x' }, { fingerprint: { country: 'DE' } }, { fingerprint: false },
       { start_url: 'https://example.com' }, { extensions: [{ id: 'ext' }] }, { credentialIds: ['crd_1'] }, { web_bot_auth: true },
       { solve_captchas: true }, { captcha: { solve: 'auto' }, solve_captchas: true }, { mode: 'auto' }, { record: true }, { cdp_access: 'restricted' },
       { console_events: true }, { persist: true }, { exclusive: true }, { prepare: () => {} }, { loadProfile: () => {} },
@@ -67,6 +67,19 @@ describe('which creates a pool serves', () => {
       [{ captcha: { solve: 'auto' }, auto: { mode: 'auto' } }, 'linux'],
     ];
     for (const [input, platform] of refused) expect([input, poolBucketOf(input, ALL, platform)]).toEqual([input, null]);
+  });
+
+  // A viewport: the claim sizes the running browser's windows (service.ts claimFromPool, which also keeps
+  // only pooled browsers whose screen holds the window). Headless and not restricted only.
+  test('a headless viewport is served; a restricted browser\'s, or one that is not an object, is the regular path', () => {
+    expect(poolBucketOf({ viewport: { width: 1280, height: 720 } }, ALL)).toEqual({ kind: 'headless', country: null });
+    expect(poolBucketOf({ viewport: { width: 1280, height: 720 }, proxy: { type: 'managed', country: 'US' }, captcha: { solve: 'auto' } }, ALL))
+      .toEqual({ kind: 'headless', country: 'US' });
+    const R = parseBuckets('headless,headless:restricted');
+    expect(poolBucketOf({ viewport: { width: 1280, height: 720 }, cdp_access: 'restricted' }, R)).toBeNull();
+    expect(poolBucketOf({ viewport: { width: 1280, height: 720 }, headful: true }, ALL)).toBeNull();
+    expect(poolBucketOf({ viewport: '1280x720' }, ALL)).toBeNull();
+    expect(poolBucketOf({ viewport: null }, ALL)).toEqual({ kind: 'headless', country: null });
   });
 
   test('only the configured buckets are served', () => {
