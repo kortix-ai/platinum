@@ -22,7 +22,10 @@ import { previewTokenSecret } from './hmac';
 // allow caching", sandboxProxy.revocation.test.ts).
 const lookups = new Map<string, Promise<boolean>>();
 
-function tokenRevoked(token: string): Promise<boolean> {
+/** Whether `token` is on token_revocations: one query per token at a time, no answer kept, a
+ *  rejection when the database did not answer in 2 s. The direct-routing admission asks it too
+ *  (directRouting.ts), so the two paths judge revocation the same way. */
+export function tokenRevoked(token: string): Promise<boolean> {
   const running = lookups.get(token);
   if (running) return running;
   const lookup = (async () => {
@@ -65,4 +68,25 @@ export async function previewRevocationDenial(req: Request, isPublic: boolean, s
     // Never turn an unavailable revocation catalogue into authorized traffic.
     return denied(503, 'revocation-unavailable');
   }
+}
+
+/** Which of `tokens` are on token_revocations, in one query (directRouting.ts sync). Rejects when
+ *  the database did not answer in 2 s: never an empty set taken for "none revoked". */
+export async function revokedAmong(tokens: string[]): Promise<Set<string>> {
+  const uniq = [...new Set(tokens)].filter((t) => t.length <= 8192);
+  if (!uniq.length) return new Set();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const query = sql`SELECT token FROM token_revocations WHERE token = ANY(${uniq})`;
+  try {
+    const rows = await Promise.race([
+      query,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('preview revocation lookup timed out'));
+          try { void Promise.resolve(query.cancel?.()).catch(() => {}); } catch {}
+        }, 2000);
+      }),
+    ]);
+    return new Set(rows.map((r: any) => String(r.token)));
+  } finally { clearTimeout(timer); }
 }

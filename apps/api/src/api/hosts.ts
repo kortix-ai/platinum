@@ -64,6 +64,7 @@ import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
+import { admitDirect, syncDirect } from '../directRouting';
 import { touchActivity } from '../sandboxProxy';
 import { bumpRequests } from '../requestMeter';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
@@ -6445,6 +6446,48 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       for (let i = 0; i < Math.min(n, 10_000); i++) bumpRequests(r.sbx_id, r.org_id, r.user_id ?? null, r.internal_org === true);
     }
     return c.json({ bindings: bindingsFromRows(rows) });
+  })
+  // DIRECT ROUTING (apps/edge/src/directRouting.ts, apps/api/src/directRouting.ts): the host's
+  // EDGE asks, with the host's own key, whether a direct request for one of its sandboxes is
+  // admitted (direct-admit), and reports its open direct sockets, the requests it served and the
+  // sandboxes it saw active (direct-sync), answered with the sockets to close. Only about
+  // sandboxes placed on the caller's host: the host id comes from the key (`self`) or is pinned to
+  // it, and every decision compares the sandbox's host_id with it.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/direct-admit', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // One ask per new direct connection, and per admission TTL for plain HTTP on one token.
+    if (!rateAllow(`direct-admit:${hostId}`, envFloat('PT_DIRECT_ADMIT_RATE_PER_S', 100), envInt('PT_DIRECT_ADMIT_BURST', 400))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ ok: false, reason: 'rate-limited', cache_ms: 0 }, 429);
+    }
+    const r = await admitDirect(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/direct-sync', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // Every 2 s from each host with direct traffic.
+    if (!rateAllow(`direct-sync:${hostId}`, envFloat('PT_DIRECT_SYNC_RATE_PER_S', 2), envInt('PT_DIRECT_SYNC_BURST', 8))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const r = await syncDirect(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
   })
   // RUNNER CACHE BINDING (apps/runner-cache): the host's runner cache asks,
   // with the host's own key, which runner VM is at a guest address on this

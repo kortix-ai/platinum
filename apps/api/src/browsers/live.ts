@@ -53,6 +53,8 @@ import { restoreFittedWindows } from './fitWindow';
 import { HANDOFF_HOLD_MARGIN_MS } from './recordingGuest';
 import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
 import { originGuard, type OriginLimit } from './liveOrigins';
+import { LIVE_TOKEN_PREFIX } from '../../../edge/src/directRouting';
+import { closeDirectForHandoff } from '../directClose';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
 export const LIVE_TTL_MIN_S = 60;
@@ -81,7 +83,8 @@ export const HANDOFF_SETTLE_MS = HANDOFF_FENCE_AFTER_MS + HANDOFF_CLOCK_MARGIN_M
 export type LiveClaims = { s: string; b: string; o: string; m: LiveMode; k: string; g: number; x: number; h?: string; a?: string[] };
 /** A token past this is refused (and never minted: a link's origin rules ride in it). */
 export const LIVE_TOKEN_MAX = 4096;
-const PREFIX = 'lv1';
+// The host edge's direct listener refuses this shape outright (apps/edge/src/directRouting.ts).
+const PREFIX = LIVE_TOKEN_PREFIX;
 
 const b64u = (b: Buffer) => b.toString('base64url');
 function key(): Buffer | null {
@@ -455,6 +458,16 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   if (!(await insertHandoff(rec))) {
     const cur = await readHandoff(sid, row.id);
     throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
+  }
+  // An agent's direct socket (directRouting.ts) is relayed by the host edge, which cannot hold its
+  // commands as a control plane does: it is closed before anything else, and so before the
+  // person's input can open (directClose.ts). From the row above on, no new one is admitted.
+  // A close the edge does not confirm fails the start: never a handoff over an open direct socket.
+  try { await closeDirectForHandoff(sid); }
+  catch (e) {
+    console.warn('[browsers] handoff: direct sockets not closed:', (e as Error).message);
+    await endHandoff(sid, hid, 'failed', 'the browser\'s direct connections could not be closed', { auth, via: 'api' }).catch(() => null);
+    throw new BrowserError(503, 'handoff_unavailable', 'the handoff could not start: the browser\'s direct connections could not be closed; try again', 5);
   }
   // Before the person's input opens (openHandoffInput, below): the solver holds off from here. A guest
   // that cannot take the hold fails the start (the handoff ends as failed, so its link opens nothing)
