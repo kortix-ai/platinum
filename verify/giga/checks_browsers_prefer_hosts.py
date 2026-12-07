@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 
 import gutil as g
+from checks_browsers import browsers_on
 from core import Fail, Skip, check, request_pause
 
 BROWSERS = 3
@@ -86,27 +87,29 @@ def prefer_hosts(ctx):
             raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {c}: {str(b)[:200]}")
         return b
 
-    made = []
-    old = (patch({"set": {FIELD: [hosts[0]]}}).get("old") or {}).get(FIELD)
-    ctx.metric("prefer_hosts_old", old if isinstance(old, list) else "unset")
-    try:
-        for want in (hosts[0], hosts[1]):
-            if want != hosts[0]:
-                patch({"set": {FIELD: [want]}})
-            request_pause(ctx, SETTLE_S)
-            got = []
-            for _ in range(BROWSERS):
-                bid, host = _browser_host(ctx, {})
-                made.append(bid)
-                got.append(host)
-            ctx.metric(f"prefer_hosts_on_preferred_{len(made) // BROWSERS}", sum(1 for h in got if h == want))
-            off = [h for h in got if h != want]
-            if off:
-                raise Fail(f"browserPreferHosts [{want}]: {len(off)} of {BROWSERS} new browsers landed elsewhere: {got}")
-    finally:
-        with ctx.cleanup_phase():
-            for bid in made:
-                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-            for sid in list(ctx.sandboxes):
-                ctx.delete(sid)
-            patch({"set": {FIELD: old}} if isinstance(old, list) else {"unset": [FIELD]})
+    # Browsers may be switched off on the target (flags.browsers_enabled, global): a create would 404.
+    with browsers_on(ctx):
+        made = []
+        old = (patch({"set": {FIELD: [hosts[0]]}}).get("old") or {}).get(FIELD)
+        ctx.metric("prefer_hosts_old", old if isinstance(old, list) else "unset")
+        try:
+            for want in (hosts[0], hosts[1]):
+                if want != hosts[0]:
+                    patch({"set": {FIELD: [want]}})
+                request_pause(ctx, SETTLE_S)
+                got = []
+                for _ in range(BROWSERS):
+                    bid, host = _browser_host(ctx, {})
+                    made.append(bid)
+                    got.append(host)
+                ctx.metric(f"prefer_hosts_on_preferred_{len(made) // BROWSERS}", sum(1 for h in got if h == want))
+                off = [h for h in got if h != want]
+                if off:
+                    raise Fail(f"browserPreferHosts [{want}]: {len(off)} of {BROWSERS} new browsers landed elsewhere: {got}")
+        finally:
+            with ctx.cleanup_phase():
+                for bid in made:
+                    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+                for sid in list(ctx.sandboxes):
+                    ctx.delete(sid)
+                patch({"set": {FIELD: old}} if isinstance(old, list) else {"unset": [FIELD]})

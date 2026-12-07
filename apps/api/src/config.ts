@@ -409,6 +409,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Browsers: the hosts one org's browser creates and warm-pool fills try first, in place of
   // browsers.prefer_hosts (browserPreferHostsFor, browsers/preferHosts.ts). [] = no preference for it.
   'browserPreferHosts',
+  // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
+  'browserRegion',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
   'browserVcpu',
   // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
@@ -601,6 +603,12 @@ export function validateOrgOverrides(v: unknown): string | null {
       if (field === 'browserPreferHosts') {
         const bad = preferHostsError(raw);
         if (bad) return `${at}.browserPreferHosts ${bad}`;
+        continue;
+      }
+      if (field === 'browserRegion') {
+        // A public region's name ("us-east"); whether the org may use it is read at the create
+        // (orgMayUseRegion), so a grant taken away later turns the default off instead of failing creates.
+        if (typeof raw !== 'string' || !/^[a-z][a-z0-9-]{1,31}$/.test(raw)) return `${at}.browserRegion must be a region name like "us-east", got ${j(raw)}`;
         continue;
       }
       if (field === 'browserWarmPoolSize') {
@@ -3094,6 +3102,22 @@ export function browserPreferHostsFor(orgId: string | null | undefined): string[
     const list = own !== undefined ? own : cfgJson<unknown>(K.BROWSERS_PREFER_HOSTS);
     return preferHostsError(list) ? [] : (list as string[]);
   } catch { return []; }
+}
+
+/** The shape of a region name in limits.org_overrides[org].browserRegion. */
+export const BROWSER_REGION_RE = /^[a-z][a-z0-9-]{1,31}$/;
+
+/**
+ * The region one org's browser creates land in when they name none: limits.org_overrides[org].browserRegion,
+ * or null (unset, malformed, or a config read that fails), when a create lands where it always has (its
+ * template's region, regions.ts landingRegionFor). Never throws.
+ */
+export function browserRegionFor(orgId: string | null | undefined): string | null {
+  if (!orgId) return null;
+  try {
+    const own = (cfgJson<Record<string, { browserRegion?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserRegion;
+    return typeof own === 'string' && BROWSER_REGION_RE.test(own) ? own : null;
+  } catch { return null; }
 }
 
 /** A browser's RAM per vCPU (browsers/image.ts browserSpec: 1 GiB per vCPU, as the default 2 vCPU, 2 GiB). */
