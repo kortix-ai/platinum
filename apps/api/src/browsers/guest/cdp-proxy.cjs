@@ -489,14 +489,26 @@ async function fitOne(n, r, at = Date.now()) {
   log(`fit ${n}: viewport ${x.viewport[0]}x${x.viewport[1]} window ${x.window.width}x${x.window.height} (asked ${r.width}x${r.height})`);
 }
 
-/** FIT_STATE as it is now: what a proxy started again needs (the ended handoffs are kept to refuse a late fit). */
+/** Whether what a handoff's fits owed may have been lost: FIT_STATE was there but could not be read, or held a
+ *  record that was not one. Only then does a restore of a handoff this proxy has no record of fall back to the
+ *  fingerprint's window (restoreFit): a missing FIT_STATE is nothing owed, since every window's bounds are saved
+ *  before it moves, and a fit whose save failed does not move it. */
+let fitStateLost = false;
+
+/** Window bounds as Chromium takes them: whole numbers, a size Chromium can draw. */
+const windowBounds = (b) => !!b && typeof b === 'object' && [b.left, b.top, b.width, b.height].every(Number.isSafeInteger)
+  && Math.abs(b.left) <= 100000 && Math.abs(b.top) <= 100000 && b.width >= 1 && b.width <= 100000 && b.height >= 1 && b.height <= 100000;
+
+/** FIT_STATE as it is now: what a proxy started again needs (the ended handoffs are kept to refuse a late fit).
+ *  False when it could not be written. */
 function saveFits() {
   const out = {};
-  for (const [id, st] of fits) out[id] = { closed: st.closed, deadline: st.deadline, windows: [...st.windows] };
+  for (const [id, st] of fits) out[id] = { closed: st.closed, deadline: st.deadline, windows: [...st.windows], ...(st.lost ? { lost: true } : {}) };
   try {
     fs.writeFileSync(FIT_STATE + '.new', JSON.stringify(out), { mode: 0o600 });
     fs.renameSync(FIT_STATE + '.new', FIT_STATE);
-  } catch (e) { log(`fit: state not saved: ${e.message}`); }
+    return true;
+  } catch (e) { log(`fit: state not saved: ${e.message}`); return false; }
 }
 
 /** A handoff's restore before its end, on the requests' queue: a fit running then ends before its window goes back. */
@@ -508,7 +520,8 @@ function arm(id, st) {
   }, Math.min(Math.max(0, st.deadline - FIT_EARLY_MS - Date.now()), 2 ** 31 - 1));
 }
 
-/** Windows that did not go back are tried again every FIT_RETRY_MS, for as long as they are left. */
+/** Windows that did not go back (or a fallback that did not finish) are tried again every FIT_RETRY_MS, for as
+ *  long as they are left. */
 function retryLater(id, st) {
   if (st.retry) return;
   st.retry = setTimeout(() => {
@@ -522,25 +535,39 @@ function retryLater(id, st) {
 function fitState(id, deadline) {
   let st = fits.get(id);
   if (st) return st;
-  st = { windows: new Map(), closed: deadline === null, deadline, timer: null, retry: null };
+  st = { windows: new Map(), closed: deadline === null, deadline, timer: null, retry: null, lost: false };
   fits.set(id, st);
   arm(id, st);
   // Only one handoff at a time is a browser's: the ended ones are kept only to refuse a late fit.
-  for (const [k, s] of fits) { if (fits.size <= 32) break; if (s.closed && !s.windows.size && k !== id) fits.delete(k); }
+  for (const [k, s] of fits) { if (fits.size <= 32) break; if (s.closed && !s.windows.size && !s.lost && k !== id) fits.delete(k); }
   return st;
 }
 
-// A proxy started again: the handoffs it had, their timers, and the windows it still owes.
-try {
-  for (const [id, x] of Object.entries(JSON.parse(fs.readFileSync(FIT_STATE, 'utf8')))) {
-    if (!/^[\w-]{1,80}$/.test(id) || !x || !Array.isArray(x.windows)) continue;
-    const st = { windows: new Map(x.windows), closed: !!x.closed, deadline: Number.isFinite(x.deadline) ? x.deadline : null, timer: null, retry: null };
+// A proxy started again: the handoffs it had, their timers, and the windows it still owes. A window whose saved
+// bounds are not bounds is never sent to Chromium; it and a file that cannot be read count as lost (fitStateLost).
+(() => {
+  let saved;
+  try { saved = JSON.parse(fs.readFileSync(FIT_STATE, 'utf8')); } catch (e) {
+    if (e && e.code === 'ENOENT') return;
+    fitStateLost = true; log(`fit: ${FIT_STATE} could not be read (${e.message}): a restore with no record falls back to the fingerprint's window`); return;
+  }
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) { fitStateLost = true; log(`fit: ${FIT_STATE} is not a state`); return; }
+  for (const [id, x] of Object.entries(saved)) {
+    if (!/^[\w-]{1,80}$/.test(id) || !x || typeof x !== 'object' || !Array.isArray(x.windows)) { fitStateLost = true; continue; }
+    const windows = new Map();
+    for (const w of x.windows) {
+      if (Array.isArray(w) && w.length === 2 && Number.isSafeInteger(w[0]) && windowBounds(w[1])) {
+        windows.set(w[0], { left: w[1].left, top: w[1].top, width: w[1].width, height: w[1].height });
+      } else fitStateLost = true;
+    }
+    const st = { windows, closed: !!x.closed, deadline: Number.isFinite(x.deadline) ? x.deadline : null, timer: null, retry: null, lost: x.lost === true };
     fits.set(id, st);
     arm(id, st);
-    if (st.closed && st.windows.size) retryLater(id, st);
+    if (st.closed && (st.windows.size || st.lost)) retryLater(id, st);
   }
+  if (fitStateLost) log(`fit: ${FIT_STATE} held records that are not ones: a restore with no record falls back to the fingerprint's window`);
   if (fits.size) log(`fit: ${fits.size} handoff(s) read back from ${FIT_STATE}`);
-} catch { /* none saved */ }
+})();
 
 /** The page windows Chromium has now, by windowId (null when it could not say: no session). */
 async function pageWindows() {
@@ -561,30 +588,34 @@ async function pageWindows() {
  * A handoff's windows back to their bounds before its first fit; it takes no fit from now on. How many went back.
  * A window only leaves the list once it is back, or gone (its tab closed, Chromium started again): one Chromium
  * refused, or with no session to send on, stays, is tried again every FIT_RETRY_MS, and makes this throw, so the
- * control plane hears it did not go back. A restore the control plane asks for (`asked`) of a handoff this proxy
- * has no record of (one whose record was lost) puts every page window still off the fingerprint's back to it, as
- * a warm-pool claim's refit does.
+ * control plane hears it did not go back.
+ * A restore the control plane asks for (`asked`) of a handoff this proxy has no record of, while what it owed may
+ * have been lost (fitStateLost), puts every page window still off the fingerprint's window back to it, as a
+ * warm-pool claim's refit does. The handoff is closed to fits at once, but owes that (`lost`) until it is done:
+ * one that could not finish throws and is tried again, never counted done. With FIT_STATE intact, a handoff with
+ * no record owes nothing (the fit was refused before any window moved): no window is touched.
  */
 async function restoreFit(id, asked = false) {
   const known = fits.has(id);
   const st = fitState(id, null);
   st.closed = true;
   clearTimeout(st.timer); st.timer = null;
-  let n = 0;
   // The window a page window starts with: the fingerprint's (refit keeps fp current), else Chromium's --window-size.
   const own = fp && fp.window && fp.workArea ? { left: 0, top: fp.workArea.top, width: fp.window.width, height: fp.window.height }
     : BUILDER_WINDOW.length === 2 && BUILDER_WINDOW.every((x) => x > 0) ? { left: 0, top: 0, width: BUILDER_WINDOW[0], height: BUILDER_WINDOW[1] } : null;
-  if (!known && asked && own) {
-    const want = own;
+  if (!known && asked && fitStateLost && own) st.lost = true;
+  if (st.lost && !own) { st.lost = false; log(`fit: ${id}'s windows have no size to go back to (no fingerprint, no --window-size)`); }
+  let n = 0;
+  if (st.lost) {
+    const fail = (why) => { saveFits(); retryLater(id, st); throw new Error(`${id}'s windows not put back to the fingerprint's (${why}); trying again`); };
     const wins = await pageWindows();
-    if (!wins) { saveFits(); throw new Error(`no session to put ${id}'s windows back on`); }
+    if (!wins) fail('no session yet');
     for (const [windowId, b] of wins) {
-      if (b.width === want.width && b.height === want.height) continue;
-      if (!await injector.send('Browser.setWindowBounds', { windowId, bounds: want })) { saveFits(); throw new Error(`Chromium refused window ${windowId}'s bounds`); }
+      if (b.width === own.width && b.height === own.height) continue;
+      if (!await injector.send('Browser.setWindowBounds', { windowId, bounds: own })) fail(`Chromium refused window ${windowId}'s bounds`);
       n++;
     }
-    saveFits();
-    return n;
+    st.lost = false;
   }
   // Always on the requests' queue (fitOne, the timers), so no fit is half done.
   for (const [windowId, bounds] of [...st.windows]) {
@@ -1014,7 +1045,7 @@ function startInjector() {
         // One handoff at a time is a browser's: another one's windows are over (its end did not reach this proxy),
         // and back first, ended ones still owed included: this fit keeps their original bounds, not their fitted
         // ones, and none of theirs goes back over it later. One that cannot go back refuses this fit.
-        for (const [id, other] of fits) if (id !== r.handoff && (!other.closed || other.windows.size)) await restoreFit(id);
+        for (const [id, other] of fits) if (id !== r.handoff && (!other.closed || other.windows.size || other.lost)) await restoreFit(id);
         const known = fits.get(r.handoff);
         if (known && known.closed) throw new Error(`handoff ${r.handoff} has ended`);
         const remains = (known && known.deadline !== null ? known.deadline : Number(r.deadline)) - Date.now();
@@ -1038,7 +1069,12 @@ function startInjector() {
         const st = fitState(r.handoff, Number(r.deadline));
         const first = !st.windows.has(win.windowId);
         // Kept before the window moves: a proxy that dies mid-resize still knows what to put back.
-        if (first) { st.windows.set(win.windowId, { left: b.left, top: b.top, width: b.width, height: b.height }); saveFits(); }
+        if (first) {
+          if (!windowBounds(b)) throw new Error('Chromium did not say the window\'s bounds');
+          st.windows.set(win.windowId, { left: b.left, top: b.top, width: b.width, height: b.height });
+          // A window whose bounds are not on disk does not move: a proxy started again would not owe it.
+          if (!saveFits()) { st.windows.delete(win.windowId); throw new Error('the window\'s bounds could not be kept'); }
+        }
         // Where it is, unless the new size would leave the work area.
         const left = Math.max(avail.left, Math.min(b.left, avail.left + avail.width - want.width));
         const top = Math.max(avail.top, Math.min(b.top, avail.top + avail.height - want.height));

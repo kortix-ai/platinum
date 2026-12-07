@@ -35,3 +35,11 @@ test('a guest without its CDP proxy (exit 4) or one that never answers: false', 
   _test.setExec(() => new Promise(() => {}));
   expect(await restoreFittedWindows('sbx_A', 'hnd_A', 600)).toBe(false);
 });
+
+test('a guest from before window fitting (exit 9) has nothing to put back: true at once, asked once, no 3 s wait', async () => {
+  const calls = answers(Array.from({ length: 20 }, () => ({ exit_code: 9, stdout: '' })));
+  const t0 = Date.now();
+  expect(await restoreFittedWindows('sbx_A', 'hnd_A', 2000)).toBe(true);
+  expect(calls).toHaveLength(1);
+  expect(Date.now() - t0).toBeLessThan(500);
+});

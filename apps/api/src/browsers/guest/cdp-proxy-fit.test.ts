@@ -176,15 +176,68 @@ test('a handoff\'s end is counted from when the control plane asked (the request
   expect(windows.get('page-1')!.bounds).toEqual(ORIGINAL);
 }, 15_000);
 
-test('a restore of a handoff the proxy has no record of puts page windows back to the fingerprint\'s window', async () => {
+test('a restore of a handoff the proxy has no record of, with FIT_STATE intact, touches no window (popups, agent-sized ones)', async () => {
   const g = guestDir();
   const proxy = startProxy(g);
   expect(await until(() => /injector attached/.test(logOf(g)))).toBe(true);
   await page(g, 'page-1', 1);
-  // A window the person's fit left at another size, whose record was lost.
+  // The handoff was marked fitted but its fit was refused before any window moved; this window is the agent's own.
   windows.get('page-1')!.bounds = { left: 0, top: fp.workArea.top, width: 1000, height: 687 };
-  const r = await ask(g, proxy.pid, { op: 'restore', handoff: 'hnd_lost' }, 'e0000001');
+  const r = await ask(g, proxy.pid, { op: 'restore', handoff: 'hnd_never' }, 'e0000001');
+  expect(r.code).toBe(0);
+  expect(r.out).toContain('restored 0 window');
+  expect(sized).toEqual([]);
+  expect(windows.get('page-1')!.bounds.width).toBe(1000);
+}, 15_000);
+
+test('only a FIT_STATE that was lost (there but not a state) makes a restore with no record put page windows back to the fingerprint\'s window', async () => {
+  const g = guestDir();
+  writeFileSync(join(g.state, 'state.json'), '{"hnd_cut": {"closed": false, "windows": [[1, {"left"');
+  const proxy = startProxy(g);
+  expect(await until(() => /injector attached/.test(logOf(g)))).toBe(true);
+  expect(logOf(g)).toContain('could not be read');
+  await page(g, 'page-1', 1);
+  windows.get('page-1')!.bounds = { left: 0, top: fp.workArea.top, width: 1000, height: 687 };
+  const r = await ask(g, proxy.pid, { op: 'restore', handoff: 'hnd_lost' }, 'e0000002');
   expect(r.code).toBe(0);
   expect(r.out).toContain('restored 1 window');
   expect(windows.get('page-1')!.bounds).toEqual(ORIGINAL);
+}, 15_000);
+
+test('a fallback restore that fails is never counted done later: it exits 7, the proxy tries again by itself, and a restore asked again does the fallback', async () => {
+  const g = guestDir();
+  writeFileSync(join(g.state, 'state.json'), 'not json');
+  const proxy = startProxy(g);
+  expect(await until(() => /injector attached/.test(logOf(g)))).toBe(true);
+  await page(g, 'page-1', 1);
+  windows.get('page-1')!.bounds = { left: 0, top: fp.workArea.top, width: 1000, height: 687 };
+  refuseBounds = true;
+  const r = await ask(g, proxy.pid, { op: 'restore', handoff: 'hnd_lost' }, 'f0000001');
+  expect(r.code).toBe(7);
+  // The control plane's retry while Chromium still refuses: still not done (on the reviewed head: exit 0, nothing put back).
+  const again = await ask(g, proxy.pid, { op: 'restore', handoff: 'hnd_lost' }, 'f0000002');
+  expect(again.code).toBe(7);
+  expect(windows.get('page-1')!.bounds.width).toBe(1000);
+  // A fit of the ended handoff is refused meanwhile.
+  expect((await ask(g, proxy.pid, { op: 'fit', ...H, handoff: 'hnd_lost', width: 900, height: 600 }, 'f0000003')).out).toContain('has ended');
+  refuseBounds = false;
+  expect(await until(() => windows.get('page-1')!.bounds.width === ORIGINAL.width, 4000)).toBe(true);
+  expect(windows.get('page-1')!.bounds).toEqual(ORIGINAL);
+  const done = await ask(g, proxy.pid, { op: 'restore', handoff: 'hnd_lost' }, 'f0000004');
+  expect(done.code).toBe(0);
+}, 25_000);
+
+test('saved bounds read back are checked: a window whose bounds are not bounds is never sent to Chromium', async () => {
+  const g = guestDir();
+  const good = { left: 0, top: fp.workArea.top, width: 1300, height: 700 };
+  writeFileSync(join(g.state, 'state.json'), JSON.stringify({ hnd_bad: { closed: false, deadline: Date.now() + 120_000,
+    windows: [[1, { left: 0, top: 0, width: -5, height: 'x' }], [2, good], ['3', good], [4, { left: 0, top: 0, width: 1e9, height: 600 }]] } }));
+  const proxy = startProxy(g);
+  expect(await until(() => /injector attached/.test(logOf(g)))).toBe(true);
+  await page(g, 'page-1', 1);
+  await page(g, 'page-2', 2);
+  sized.length = 0;
+  const r = await ask(g, proxy.pid, { op: 'restore', handoff: 'hnd_bad' }, 'a0000001');
+  expect(r.code).toBe(0);
+  expect(sized).toEqual([{ windowId: 2, bounds: good }]);
 }, 15_000);

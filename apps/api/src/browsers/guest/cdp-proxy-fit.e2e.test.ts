@@ -54,7 +54,7 @@ async function ask(pid: number, request: object, nonce: string) {
 }
 
 test.skipIf(!chrome)('a person\'s window: the page reads their area 1:1, clamped, the screen never moves, and it all goes back', async () => {
-  mkdirSync(L, { recursive: true }); writeFileSync(log, '');
+  mkdirSync(L, { recursive: true }); mkdirSync(join(root, 'fit-state'), { recursive: true }); writeFileSync(log, '');
   const env = { ...process.env, ...fingerprintEnv(fp) } as Record<string, string>;
   const flags = ownDevtoolsPort(CHROMIUM_FLAGS).map((f) => (f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f)).map((f) => `'${f}'`).join(' ');
   const c = Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env, stdout: 'ignore', stderr: 'ignore' });
@@ -62,7 +62,7 @@ test.skipIf(!chrome)('a person\'s window: the page reads their area 1:1, clamped
   const dev = await devtoolsOf(profile);
   const port = 26000 + Math.floor(Math.random() * 2000);
   const proxy = Bun.spawn(['sh', '-c', `exec node '${PROXY}' >>'${log}' 2>&1`], {
-    env: { ...env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(dev.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP_FILE: join(L, 'fp'), PT_CDP_FILTER_FILE: '/nonexistent' },
+    env: { ...env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(dev.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP_FILE: join(L, 'fp'), PT_CDP_FILTER_FILE: '/nonexistent', PT_FIT_STATE_DIR: join(root, 'fit-state') },
   });
   stop.push(() => proxy.kill(9));
   expect(await until(() => /injector attached/.test(logOf()), 20_000)).toBe(true);

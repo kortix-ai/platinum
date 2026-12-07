@@ -52,14 +52,14 @@ export type FitExec = (sandboxId: string, cmd: string[], timeoutMs: number) => P
 let exec: FitExec = (sandboxId, cmd, timeoutMs) => execInvm(sandboxId, cmd, timeoutMs);
 
 /** One request to the guest: its answer line, or why there is none. */
-async function ask(sandboxId: string, request: object, waitMs: number): Promise<{ line: string } | { refused: string }> {
+async function ask(sandboxId: string, request: object, waitMs: number): Promise<{ line: string } | { refused: string; code?: number }> {
   const nonce = randomBytes(8).toString('hex');
   const r = await exec(sandboxId, fitWindowCmd(nonce, JSON.stringify(request), waitMs), waitMs + 2000);
   const code = r?.exit_code ?? 1;
   const line = String(r?.stdout ?? '').trim().split('\n').pop() ?? '';
   if (code === 0) return { line };
-  if (code === 7) return { refused: line.replace(/^.*?fit [0-9a-f]+ refused: /, '') || 'the browser refused it' };
-  return { refused: EXITS[code] ?? `the browser's window could not be fitted (exit ${code})` };
+  if (code === 7) return { refused: line.replace(/^.*?fit [0-9a-f]+ refused: /, '') || 'the browser refused it', code };
+  return { refused: EXITS[code] ?? `the browser's window could not be fitted (exit ${code})`, code };
 }
 
 /** The answer line of a fit: `fit <nonce>: viewport WxH window WxH (asked WxH)`. */
@@ -85,7 +85,8 @@ export async function fitWindow(sandboxId: string, a: FitAsk): Promise<Fitted | 
 
 /**
  * Puts back every window handoff `handoffId` fitted, and closes it to fits, within `ms` at most. True only when
- * the guest said every window is back (or gone): a refusal (a window Chromium would not size, no session yet) is
+ * the guest said every window is back (or gone), or when its guest predates window fitting (exit 9: it never
+ * fitted one, so the end does not wait on it): a refusal (a window Chromium would not size, no session yet) is
  * asked again every RESTORE_RETRY_MS while `ms` lasts. Never throws: false (logged) when the guest did not say so in
  * time; the guest keeps trying by itself (cdp-proxy.cjs FIT_RETRY_MS), and puts them back before the handoff's own
  * end either way.
@@ -106,6 +107,8 @@ export async function restoreFittedWindows(sandboxId: string, handoffId: string,
         console.log(`[browsers] ${sandboxId}: handoff ${handoffId}: ${out.line.replace(/^.*?fit [0-9a-f]+: /, '')} in ${Date.now() - t0} ms (${tries} tries)`);
         return true;
       }
+      // A guest from before window fitting (exit 9) never fitted a window: nothing to put back, and no wait.
+      if ('code' in out && out.code === 9) return true;
       why = out.refused;
     } finally { clearTimeout(timer); }
     if (end - Date.now() <= RESTORE_RETRY_MS) break;
