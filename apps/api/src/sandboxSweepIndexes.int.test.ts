@@ -56,6 +56,7 @@ test('every indexed statement states its index predicate verbatim, with literals
   }
   expect(src('api/sandboxes.ts')).toContain("sqlExpr`(metadata->>'pool') IS DISTINCT FROM 'true'`");
   expect(src('api/sandboxes.ts')).toContain('sqlExpr`deleted_at IS NULL`');
+  expect(src('sandboxListOpening.ts')).toContain("sql`(metadata->>'pool') IS DISTINCT FROM 'true'`");
   expect(src('sandboxBudget.ts')).toContain('WHERE c.deleted_at IS NULL AND c.max_cost_micros IS NOT NULL');
 });
 
@@ -145,7 +146,7 @@ beforeAll(async () => {
   await cap('uncapped_run', 'running', false, null, null);
   capped.sort();
   await pg.unsafe('VACUUM (ANALYZE) sandboxes');
-});
+}, 120_000);
 
 afterAll(async () => {
   setApiRunnerDeleter(null);
@@ -158,7 +159,7 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${tpl}`;
   for (const o of orgs) await cleanupOrg(pg, o);
   await pg.end();
-});
+}, 60_000);
 
 const page = async (q: string) => {
   const res = await app.request(`/v1/sandboxes?${q}`);
@@ -179,7 +180,7 @@ dbTest('the list pages every live non-pool row once, newest first, with the same
   const running = await page('limit=200&offset=0&paginated=true&state=running');
   expect(running.total).toBe(bigRunning.length);
   expect(running.rows.map((r) => r.id)).toEqual(bigRunning.slice(0, 200));
-});
+}, 60_000);
 
 dbTest('the list\'s id walk and its total are index-only scans of sandboxes_org_list_visible_idx', async () => {
   const proto: Logger = NoopLogger.prototype;

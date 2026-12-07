@@ -87,6 +87,14 @@
       "without_change": "Migration emptied, fresh DB: 1 pass, 6 fail. List plan: Expected 2 index-only scans of sandboxes_org_list_visible_idx, Received 0. Guard: Received [Nested Loop, Index Scan sandboxes_live_template_idx, ...]. Suspension stop: Received [Index Scan sandboxes_org_live_count_idx, ...]. regionRunnerCounts, budget reap: index absent. With the change: 7 pass."
     },
     {
+      "id": "apps/api/src/sandboxListOpening.int.test.ts: the speculative first page hides the org's warm-pool browsers, as every later page does",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55497/pt_dbsw_opening /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/sandboxListOpening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sandboxListOpening.ts at the parent commit (no pool predicate): 6 pass, 1 fail; page 1 listed the org's pool browser (Received + 1 row) and counted it in total. With the change: 7 pass."
+    },
+    {
       "id": "apps/api/src/runners/apiRunners.int.test.ts: the pass reads sandboxes.expires_at (paying org lives to its TTL, free org cut at the job limit)",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55497/pt_dbsw_apirunners /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/runners/apiRunners.int.test.ts",
