@@ -24,7 +24,7 @@
 import { createHash } from 'node:crypto';
 import { and, asc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes } from '../db/schema';
+import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
@@ -35,6 +35,12 @@ import { creditGateBlockReason } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
+import { ulid } from 'ulid';
+import { spawnFewerRoundTripsEnabled } from '../config';
+import { creditGateCached } from '../creditGateCache';
+import { BROWSER_PORT } from './image';
+import type { RawBrowserEvent } from './events';
+import { inOrder } from '../db/pipeline';
 import { PT_REGION } from '../cpRegion';
 
 /** The keeper's region in its log lines: each region's leader keeps its own region's pools. */
@@ -173,6 +179,12 @@ export type ClaimFields = {
   viewport?: { width: number; height: number };
   /** Only these pooled browsers may be taken (a viewport: those whose screen holds its window). */
   ids?: string[];
+  /** A step the claim still applies before its hand-out (block_ads' hosts write, service.ts claimFromPool):
+   *  browser.ready is recorded once it has, not with the claim, so a failed one reads created, then failed. */
+  readyEventLater?: boolean;
+  /** Check the org's credit gate (billingGate.ts creditGateBlockReason) in the claim's transaction, sent with
+   *  the claim: refused, nothing is claimed and the create takes the regular path, which refuses (402). */
+  creditGate?: boolean;
   /** The region the create asked for (browsers.region, null for none), as its create inserts it: the
    *  fill named its own region (service.ts poolRegion), which is not the caller's ask. */
   region?: string | null;
@@ -186,16 +198,20 @@ export type ClaimFields = {
  * does not count against it until its claim). False: no claim (the create takes the regular path,
  * which refuses with its own code), no fill, and the keeper retires that bucket's pooled browsers.
  */
-export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false): Promise<boolean> {
+export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false, claim = false): Promise<boolean> {
   if (region && !orgMayUseRegion(orgId, region)) return false;
   if (b.country && !residentialProxyEnabled()) return false;
   // The org's browser size (config.ts browserVcpuFor), as its sandbox create will ask.
   const size = browserSpec(b.kind, browserVcpuFor(orgId)).sandbox;
+  // A claim's own transaction checks the room with the claimed browser in it, and the credit gate beside
+  // it (claimPooled, ClaimFields.creditGate), so neither is read here: no round trip before the claim.
+  // An org whose creates take the gate's recent admit (spawnFewerRoundTrips, creditGateCache.ts) is
+  // checked against that here, as its create would be.
   const [gate, paid, budget, room] = await Promise.all([
-    isAdmin ? null : creditGateBlockReason(orgId),
+    isAdmin ? null : claim ? (spawnFewerRoundTripsEnabled(orgId) ? creditGateCached(orgId) : null) : creditGateBlockReason(orgId),
     b.country ? residentialProxyPaidFor(orgId) : true,
     b.country ? residentialBudgetRefusal() : null,
-    orgPoolViolation(db, orgId, size.cpu, size.ram_mb, size.disk_gb),
+    claim ? null : orgPoolViolation(db, orgId, size.cpu, size.ram_mb, size.disk_gb),
   ]);
   return !gate && paid && !budget && !room;
 }
@@ -209,69 +225,113 @@ export async function poolAdmits(orgId: string, b: PoolBucket, region: string | 
  * waits for the other. Null when none is ready. A unique-key conflict (another create with the same
  * Idempotency-Key) throws, and nothing is claimed.
  */
-export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string; captchaToken?: string } | null> {
+export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string; captchaToken?: string; events: RawBrowserEvent[] } | null> {
   const caps = effectiveOrgPool(orgId, await regionSupply());
+  if (f.ids && !f.ids.length) return null;
+  const now = new Date();
+  const nowIso = now.toISOString();
+  // Handed out by the claim itself, or (an agent to install, a viewport to apply) only once the caller has.
+  const handOut = !f.captcha && !f.viewport;
+  // A viewport's claim: those whose screen is the one its create would draw (service.ts claimFromPool). A
+  // plain one: those on their machine's own screen (no viewport hint, usualViewport), as its create draws.
+  const only = f.ids ? sql` AND p.id IN (${sql.join(f.ids.map((x) => sql`${x}`), sql`, `)})` : sql` AND p.viewport IS NULL`;
+  const port = String(BROWSER_PORT);
+  // Its events, as a create records them (events.ts recordBrowserEvent): browser.created, and browser.ready
+  // when the claim hands it out; written with the claim, and sent to the org's webhooks once it commits. None
+  // for a viewport's claim: its caller has it only once the viewport is applied (service.ts claimFromPool).
+  const evs = f.viewport ? sql`(SELECT NULL::text, 0, NULL::text, NULL::text WHERE false)`
+    : handOut && !f.readyEventLater ? sql`(VALUES (${`bev_${ulid()}`}, 1, 'browser.created', 'starting'), (${`bev_${ulid()}`}, 2, 'browser.ready', 'running'))`
+    : sql`(VALUES (${`bev_${ulid()}`}, 1, 'browser.created', 'starting'))`;
   return db.transaction(async (tx) => {
-    // The org's admission lock, the one a cold create's admission takes (sandbox_spawn_check_pool):
-    // claims and creates of one org go one at a time, so the room checked below is the room there is.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`);
-    const now = new Date();
-    // Handed out by the claim itself, or (an agent to install, a viewport to apply) only once the caller has.
-    const handOut = !f.captcha && !f.viewport;
-    if (f.ids && !f.ids.length) return null;
-    const only = f.ids ? sql` AND p.id IN (${sql.join(f.ids.map((x) => sql`${x}`), sql`, `)})` : sql``;
-    const pick = sql`(SELECT p.id FROM ${browsers} p JOIN ${sandboxes} s ON s.id = p.sandbox_id
-      WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
-        AND p.ready_at IS NOT NULL AND p.chromium_answered_at IS NOT NULL
-        AND s.deleted_at IS NULL AND s.state = 'running' AND s.metadata->>'pool' = 'true'${only}
-      ORDER BY p.ready_at, p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED)`;
-    const [row] = await tx.update(browsers).set({
-      poolKey: null, name: f.name, metadata: f.metadata, idleTimeoutMinutes: f.idleTimeoutMinutes,
-      idempotencyKey: f.idempotencyKey, actorKey: f.actorKey, createdBy: f.createdBy,
-      createdAt: f.createdAt, readyAt: handOut ? now : null, updatedAt: now, lastError: null,
-      ...(f.viewport ? { viewport: f.viewport } : {}),
-      ...(f.region !== undefined ? { region: f.region } : {}),
-    }).where(and(sql`${browsers.id} = ${pick}`, eq(browsers.orgId, orgId)))
-      .returning({ id: browsers.id, sandboxId: browsers.sandboxId });
-    if (!row?.sandboxId) return null;
-    const moved = await tx.execute(sql`
-      UPDATE ${sandboxes} SET metadata = (metadata - 'pool') || ${JSON.stringify(f.sandboxMetadata)}::jsonb,
-             auto_stop_minutes = ${f.idleTimeoutMinutes}::int, created_by = ${f.createdBy}::text, last_activity_at = ${now.toISOString()}::timestamptz
-       WHERE id = ${row.sandboxId} AND org_id = ${orgId} AND metadata->>'pool' = 'true'
-         AND deleted_at IS NULL AND state = 'running'
-      RETURNING id`) as unknown as Array<{ id: string }>;
-    // The row picked above checked the same under the same lock order; a sandbox that lost the mark, or
-    // was deleted or stopped meanwhile, is not handed out (rolled back, the row stays pooled, and the
-    // create takes the regular path).
-    if (!moved.length) throw new PoolClaimRace();
+    // One statement does the claim (each step needs the one before it, so separate statements were one
+    // round trip each: Prod EU 16 ms, US 8.4 ms): the oldest ready row of the pool `key` (SKIP LOCKED: two
+    // creates never take the same browser, and neither waits for the other) becomes the caller's; its
+    // sandbox leaves the pool (the pool mark off, the caller's idle timeout and run-time limit on) with its
+    // CDP port exposed as a create's expose writes it (api/sandboxes.ts exposePorts: private, a token's
+    // generation), so the claim's URL is only minted; its billing watermark moves to the claim (held while
+    // an agent or a viewport goes in first); its events are recorded.
+    const claim = sql`
+      WITH pick AS (
+        SELECT p.id FROM ${browsers} p JOIN ${sandboxes} s ON s.id = p.sandbox_id
+         WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
+           AND p.ready_at IS NOT NULL AND p.chromium_answered_at IS NOT NULL
+           AND s.deleted_at IS NULL AND s.state = 'running' AND s.metadata->>'pool' = 'true'${only}
+         ORDER BY p.ready_at, p.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED
+      ), b AS (
+        UPDATE ${browsers} SET pool_key = NULL, name = ${f.name}, metadata = ${f.metadata ? JSON.stringify(f.metadata) : null}::jsonb,
+               idle_timeout_minutes = ${f.idleTimeoutMinutes}::int, idempotency_key = ${f.idempotencyKey}, actor_key = ${f.actorKey},
+               created_by = ${f.createdBy}, created_at = ${f.createdAt.toISOString()}::timestamptz,
+               ready_at = ${handOut ? nowIso : null}::timestamptz, updated_at = ${nowIso}::timestamptz, last_error = NULL
+               ${f.viewport ? sql`, viewport = ${JSON.stringify(f.viewport)}::jsonb` : sql``}
+               ${f.region !== undefined ? sql`, region = ${f.region}` : sql``}
+          FROM pick WHERE ${browsers}.id = pick.id AND ${browsers}.org_id = ${orgId}
+        RETURNING ${browsers}.id, ${browsers}.sandbox_id
+      ), s AS (
+        UPDATE ${sandboxes} x SET
+               metadata = ((x.metadata - 'pool') || ${JSON.stringify(f.sandboxMetadata)}::jsonb)
+                 || jsonb_build_object('exposures', COALESCE(x.metadata->'exposures', '{}'::jsonb) || jsonb_build_object(${port}::text,
+                      jsonb_build_object('public', false, 'has_token', true, 'generation', GREATEST(
+                        COALESCE((x.metadata->'exposures'->${port}->>'generation')::int, 0),
+                        COALESCE((x.metadata->'revoked_generations'->>${port})::int, 0))))),
+               exposed_ports = CASE WHEN COALESCE(x.exposed_ports, '[]'::jsonb) @> ${`[${port}]`}::jsonb THEN x.exposed_ports
+                                    ELSE COALESCE(x.exposed_ports, '[]'::jsonb) || ${`[${port}]`}::jsonb END,
+               auto_stop_minutes = ${f.idleTimeoutMinutes}::int, created_by = ${f.createdBy}::text, last_activity_at = ${nowIso}::timestamptz
+          FROM b WHERE x.id = b.sandbox_id AND x.org_id = ${orgId} AND x.metadata->>'pool' = 'true'
+           AND x.deleted_at IS NULL AND x.state = 'running'
+        RETURNING x.id, x.region
+      ), w AS (
+        UPDATE sandbox_billing_watermark SET billed_through = ${nowIso}::timestamptz,
+               storage_billed_through = ${nowIso}::timestamptz, updated_at = now()${handOut ? sql`` : sql`, held = TRUE`}
+          FROM s WHERE sandbox_billing_watermark.sandbox_id = s.id
+        RETURNING 1
+      ), ev AS (
+        INSERT INTO browser_events (id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at)
+        SELECT e.id, ${orgId}, b.id, COALESCE((SELECT max(x.seq) FROM browser_events x WHERE x.browser_id = b.id), 0) + e.seq,
+               e.type, e.status, b.sandbox_id, COALESCE(s.region, ${f.region ?? null}), NULL, date_trunc('milliseconds', clock_timestamp())
+          FROM b JOIN s ON s.id = b.sandbox_id, ${evs} AS e(id, seq, type, status)
+        RETURNING id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at
+      )
+      SELECT b.id, b.sandbox_id, (SELECT count(*) FROM s)::int AS moved,
+             COALESCE((SELECT json_agg(ev ORDER BY ev.seq) FROM ev), '[]'::json) AS events
+        FROM b`;
     // The claimed sandbox now counts against the org's resource pool (it lost the mark): with it, and with
     // every create admitted and in flight, the pool must still be within its caps, as a create's admission
     // would require; else nothing is claimed and the create takes the regular path, which refuses (429).
-    const [room] = await tx.execute(sql`
+    // Its own statement, after the claim's (it reads what the claim wrote), sent with it.
+    const room = sql`
       SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
-        ${caps.maxTotalCpu}::bigint, ${caps.maxTotalRamMb}::bigint, ${caps.maxTotalDiskGb}::bigint)`) as unknown as Array<{ admitted: boolean }>;
-    if (!room?.admitted) throw new PoolClaimRace();
-    // Not handed out yet: held from here until the caller's ready mark lifts it (the sampler skips a held
-    // watermark), so the agent's install is never billed, and a failed one costs nothing.
-    await tx.execute(sql`
-      UPDATE sandbox_billing_watermark SET billed_through = ${now.toISOString()}::timestamptz,
-             storage_billed_through = ${now.toISOString()}::timestamptz, updated_at = now()${handOut ? sql`` : sql`, held = TRUE`}
-       WHERE sandbox_id = ${row.sandboxId}`);
-    // The CAPTCHA solving the create asked for, as a create inserts it: with the claim, never apart from it.
+        ${caps.maxTotalCpu}::bigint, ${caps.maxTotalRamMb}::bigint, ${caps.maxTotalDiskGb}::bigint)`;
+    // The org's admission lock, the one a cold create's admission takes (sandbox_spawn_check_pool):
+    // claims and creates of one org go one at a time, so the room checked is the room there is. The three
+    // go in one round trip, in this order on the wire (db/pipeline.ts inOrder); the credit gate, a read
+    // the claim does not change, beside them.
+    const [lockP, claimP, roomP] = inOrder(tx, [sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`, claim, room]);
+    const [, [row], [checked], refused] = await Promise.all([
+      lockP, claimP as Promise<Array<{ id: string; sandbox_id: string; moved: number; events: RawBrowserEvent[] }>>,
+      roomP as Promise<Array<{ admitted: boolean }>>,
+      f.creditGate ? creditGateBlockReason(orgId, tx as never) : null]);
+    if (refused) throw new PoolClaimRace();
+    if (!row?.sandbox_id) throw new PoolClaimRace();
+    // A sandbox that lost the mark, or was deleted or stopped meanwhile, is not handed out; nor one the
+    // org has no room for: rolled back, the row stays pooled, and the create takes the regular path.
+    if (!row.moved || !checked?.admitted) throw new PoolClaimRace();
+    // The CAPTCHA solving the create asked for, as a create inserts it: with the claim, never apart from it
+    // (its token names the browser, so it is minted once the claim has picked one).
     if (f.captcha) {
       const cap = f.captcha.mint(row.id);
       await tx.update(browsers).set({ captcha: f.captcha.settings as never, captchaTokenHash: cap.hash }).where(eq(browsers.id, row.id));
-      return { id: row.id, sandboxId: row.sandboxId, captchaToken: cap.token };
+      return { id: row.id, sandboxId: row.sandbox_id, captchaToken: cap.token, events: row.events };
     }
-    return { id: row.id, sandboxId: row.sandboxId };
+    return { id: row.id, sandboxId: row.sandbox_id, events: row.events };
   }).catch((e) => { if (e instanceof PoolClaimRace) return null; throw e; });
 }
 class PoolClaimRace extends Error {}
 
-/** The org's claimable pooled browsers of the key (as claimPooled picks them, unlocked) and the machine
- *  each was drawn from: a viewport's claim keeps those whose screen holds its window. */
-export async function pooledMachines(orgId: string, key: string): Promise<Array<{ id: string; machine: unknown }>> {
-  return db.select({ id: browsers.id, machine: browsers.fingerprint }).from(browsers)
+/** The org's claimable pooled browsers of the key (as claimPooled picks them, unlocked), the machine each
+ *  was drawn from, and the viewport its fill drew its screen for (usualViewport; null: its machine's own):
+ *  a viewport's claim keeps those whose screen is the one its create would draw. */
+export async function pooledMachines(orgId: string, key: string): Promise<Array<{ id: string; machine: unknown; viewport: { width: number; height: number } | null }>> {
+  return db.select({ id: browsers.id, machine: browsers.fingerprint, viewport: browsers.viewport }).from(browsers)
     .where(and(eq(browsers.orgId, orgId), eq(browsers.poolKey, key), isNull(browsers.deletedAt), isNull(browsers.failedAt),
       isNotNull(browsers.readyAt), isNotNull(browsers.chromiumAnsweredAt)))
     .orderBy(asc(browsers.readyAt), asc(browsers.id)).limit(64);
@@ -464,3 +524,47 @@ export function startBrowserWarmPool(isLeader: () => boolean): void {
   };
   setInterval(tick, 500).unref?.();
 }
+
+// ── an org's usual viewport ─────────────────────────────────────────────────
+//
+// A claim with a viewport takes only a pooled browser whose screen is the one a create with that viewport
+// draws (fingerprint.ts withViewport): a 1920x1080 viewport's window needs a 2560x1440 screen, which ~15%
+// of machines draw, so a benchmark creating with it found the pool 2-9 times in 30 (EU, 2026-12-07). Each
+// viewport create of a pooled org notes its viewport here (region_state, per region), and a fill of a
+// headless bucket draws its screen for the org's (service.ts fillPoolBrowser, onViewportScreen).
+
+/** The region_state row: { "<org>": { w, h, at } }, the last viewport each pooled org's creates asked for. */
+export const VIEWPORTS_KEY = 'browsers.warm_pool.viewports';
+/** A viewport noted longer ago than this is no org's usual one any more. */
+const VIEWPORT_KEEP_MS = 24 * 60 * 60_000;
+/** How often one process writes an org's unchanged viewport again (to keep it fresh), and reads the row. */
+const VIEWPORT_NOTE_MS = 60_000, VIEWPORT_READ_MS = 30_000;
+const viewportNoted = new Map<string, { w: number; h: number; at: number }>();
+let viewportsRead: { at: number; value: Promise<Record<string, { w: number; h: number; at: number }>> } | null = null;
+
+/** A create of a pooled org asked for `vp`: noted for its pool's fills, off the create's path (not awaited). */
+export function noteViewport(orgId: string, vp: { width: number; height: number }): void {
+  const last = viewportNoted.get(orgId), now = Date.now();
+  if (last && last.w === vp.width && last.h === vp.height && now - last.at < VIEWPORT_NOTE_MS) return;
+  const entry = { w: vp.width, h: vp.height, at: now };
+  viewportNoted.set(orgId, entry);
+  void db.execute(sql`INSERT INTO region_state (key, value, updated_by) VALUES (${VIEWPORTS_KEY}, ${JSON.stringify({ [orgId]: entry })}::jsonb, 'browsers-warm-pool')
+    ON CONFLICT (key) DO UPDATE SET value = region_state.value || EXCLUDED.value, updated_at = now()`)
+    .catch((e) => console.warn(`[browsers] warm pool: noting ${orgId}'s viewport: ${(e as Error).message}`));
+}
+
+/** The viewport the org's creates asked for last (within VIEWPORT_KEEP_MS), or null. */
+export async function usualViewport(orgId: string, now = Date.now()): Promise<{ width: number; height: number } | null> {
+  if (!viewportsRead || now - viewportsRead.at > VIEWPORT_READ_MS) {
+    const value = db.select({ value: regionState.value }).from(regionState).where(eq(regionState.key, VIEWPORTS_KEY)).limit(1)
+      .then(([r]) => (r?.value ?? {}) as Record<string, { w: number; h: number; at: number }>);
+    viewportsRead = { at: now, value };
+    value.catch(() => { if (viewportsRead?.value === value) viewportsRead = null; });
+  }
+  const e = (await viewportsRead.value)[orgId];
+  if (!e || !Number.isInteger(e.w) || !Number.isInteger(e.h) || now - Number(e.at) > VIEWPORT_KEEP_MS) return null;
+  return { width: e.w, height: e.h };
+}
+
+/** Tests: forget what was noted and read. */
+export function __resetViewportsForTests(): void { viewportNoted.clear(); viewportsRead = null; }

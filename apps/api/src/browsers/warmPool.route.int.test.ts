@@ -110,8 +110,11 @@ dbTest('a plain create of a granted org is served from its pool: the pooled brow
   expect(r.status).toBe(201);
   expect(r.body).toMatchObject({ id: p.id, sandbox_id: p.sandboxId, status: 'running', name: 'served', metadata: { team: 'a' }, cdp_access: 'full' });
   expect(r.body.cdp_url).toMatch(/^wss?:\/\//);
-  // No sandbox create; the port exposed for the claim, after the pool mark was gone.
-  expect(calls).toEqual(['POST /:sid/expose']);
+  // No sandbox create, and no expose call: the claim wrote the port's exposure itself, as an expose writes
+  // it (private, a token's generation), with the pool mark gone.
+  expect(calls).toEqual([]);
+  const [sbx] = await pg`SELECT exposed_ports, metadata->'exposures'->'3000' AS e, metadata->>'pool' AS pool FROM sandboxes WHERE id = ${p.sandboxId}`;
+  expect(sbx).toEqual({ exposed_ports: [3000], e: { public: false, has_token: true, generation: 0 }, pool: null });
   expect(await poolKeyOf(p.id)).toBeNull();
   const [e] = await pg`SELECT array_agg(type ORDER BY seq) AS types FROM browser_events WHERE browser_id = ${p.id}`;
   expect(e.types).toEqual(['browser.created', 'browser.ready']);
@@ -124,8 +127,8 @@ dbTest('block_ads is served from the pool: the claim writes the ad hosts into th
   expect(r.status).toBe(201);
   expect(r.body).toMatchObject({ id: p.id, sandbox_id: p.sandboxId, status: 'running', block_ads: true });
   expect(guest.filter((g) => g[3]?.includes('pt-saver-ads')).map((g) => g[0])).toEqual([p.sandboxId]);
-  // Still a claim: no sandbox create.
-  expect(calls).toEqual(['POST /:sid/expose']);
+  // Still a claim: no sandbox create (nor an expose call: the claim exposed the port).
+  expect(calls).toEqual([]);
   // The write fails: the create answers its code and the claimed browser is not handed out.
   const q = await pooled();
   adsExit = 1;
@@ -138,6 +141,9 @@ dbTest('block_ads is served from the pool: the claim writes the ad hosts into th
     // Not left running and claimed behind the 500: failed and deleted, its sandbox with it.
     const [b] = await pg`SELECT failed_at, deleted_at, last_error FROM browsers WHERE id = ${q.id}`;
     expect([!!b.failed_at, !!b.deleted_at, b.last_error]).toEqual([true, true, 'the ad and tracker block could not be written in the browser']);
+    // Never ready: created, then failed (browser.ready waits for the write).
+    const [ev] = await pg`SELECT array_agg(type ORDER BY seq) AS types FROM browser_events WHERE browser_id = ${q.id}`;
+    expect(ev.types).toEqual(['browser.created', 'browser.failed']);
   } finally { adsExit = 0; }
 });
 
