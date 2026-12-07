@@ -129,20 +129,20 @@ describe('every verdict is the default order\'s', () => {
     TOKENS.push(revoked);
     await pg!`INSERT INTO token_revocations (token, revoked_at, reason) VALUES (${revoked}, now(), 'fast cdp test')`;
     const forged = `${tokenA.split('.')[0]}.${'A'.repeat(43)}`;
-    const cases: Array<[string, Request]> = [
-      ['revoked', cdpRequest(a, revoked)],
-      ['other sandbox', cdpRequest(b, tokenA)],
-      ['forged', cdpRequest(a, forged)],
-      ['no token', cdpRequest(a, null)],
-      ['public', cdpRequest(pub, null)],
-      ['valid', cdpRequest(a, tokenA)],
+    const cases: Array<[string, () => Request]> = [
+      ['revoked', () => cdpRequest(a, revoked)],
+      ['other sandbox', () => cdpRequest(b, tokenA)],
+      ['forged', () => cdpRequest(a, forged)],
+      ['no token', () => cdpRequest(a, null)],
+      ['public', () => cdpRequest(pub, null)],
+      ['valid', () => cdpRequest(a, tokenA)],
     ];
     const seen: Record<string, string[]> = {};
     for (const fast of [false, true]) {
       for (const [name, req] of cases) {
         forgetRoute(a); forgetRoute(b); forgetRoute(pub);
         relay.markFresh();
-        (seen[name] ??= []).push(await upgrade(req.clone(), fast));
+        (seen[name] ??= []).push(await upgrade(req(), fast));
       }
     }
     expect(seen).toEqual({
