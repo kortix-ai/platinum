@@ -165,11 +165,17 @@ function parsePresigned(req: Request, url: URL, now: number): SigV4Request | nul
   if (t - now > 5 * 60_000 || now > t + +expires * 1000) return null;
   const headers = canonicalHeaders(req, signedHeaders, ['host']);
   if (headers === null) return null;
-  // A presigned URL signs no body: whoever holds it may send any.
-  const canonical = [req.method, url.pathname || '/', canonicalQuery(q, 'X-Amz-Signature'), headers, signedHeaders, 'UNSIGNED-PAYLOAD'].join('\n');
+  // A presigned URL signs no body (whoever holds it may send any), unless it
+  // names one: X-Amz-Content-Sha256 (S3 SDKs put UNSIGNED-PAYLOAD there) as a
+  // hex sha256 is the payload hash it was signed with, and the body is checked
+  // against it (verifiedBody).
+  const named = q.getAll('X-Amz-Content-Sha256');
+  if (named.length > 1 || (named.length === 1 && named[0] !== 'UNSIGNED-PAYLOAD' && !/^[0-9a-f]{64}$/.test(named[0]!))) return null;
+  const payload = named[0] ?? 'UNSIGNED-PAYLOAD';
+  const canonical = [req.method, url.pathname || '/', canonicalQuery(q, 'X-Amz-Signature'), headers, signedHeaders, payload].join('\n');
   const scope = `${scopeDate}/${region}/s3/aws4_request`;
   return {
-    accessKeyId, region, payload: 'UNSIGNED-PAYLOAD', presigned: true, scopeDate, amzDate, signature,
+    accessKeyId, region, payload, presigned: true, scopeDate, amzDate, signature,
     stringToSign: `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonical)}`,
   };
 }

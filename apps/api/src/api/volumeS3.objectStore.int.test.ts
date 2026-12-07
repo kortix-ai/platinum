@@ -51,7 +51,7 @@ async function orgWithKey(scopes: string[] = ['*']): Promise<Org> {
            VALUES (${keyId}, ${org}, ${prefix}, ${createHash('sha256').update(token).digest('hex')}, ${pg.json(scopes)}, 's3 object store test')`;
   const cred = (await volumeS3Credential(keyId))!;
   const auth = { orgId: org, apiKeyId: keyId, role: 'org', scopes };
-  const rest = (method: string, path: string, json?: unknown) => app.fetch(internalRequest(path, {
+  const rest = async (method: string, path: string, json?: unknown) => app.fetch(internalRequest(path, {
     method, ...(json !== undefined ? { body: JSON.stringify(json), headers: { 'content-type': 'application/json' } } : {}),
   }, auth as any));
   return { org, keyId, rest, s3: client(cred.access_key_id, cred.secret_access_key) };
@@ -206,7 +206,7 @@ dbTest('CORS: a preflight from an allowed origin is answered before auth by the 
   const b = await bucketOf(o, `s3cors-${process.pid}`);
   // No rules yet: refused (before: every OPTIONS was a 403 AccessDenied for want of a signature).
   const url = new URL((await o.s3.sign(`${S3}/${b}/up/file1`, { method: 'PUT', aws: { signQuery: true } })).url);
-  const pre = (origin: string, method = 'PUT', headers = 'content-type') => app.fetch(new Request(url, { method: 'OPTIONS', headers: { origin, 'access-control-request-method': method, 'access-control-request-headers': headers } }));
+  const pre = (origin: string, method = 'PUT', headers = 'content-type') => app.fetch(new Request(url.toString(), { method: 'OPTIONS', headers: { origin, 'access-control-request-method': method, 'access-control-request-headers': headers } }));
   expect((await pre('https://app.example')).status).toBe(403);
   const cors = `<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example</AllowedOrigin><AllowedOrigin>https://*.preview.example</AllowedOrigin><AllowedMethod>PUT</AllowedMethod><AllowedMethod>GET</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>600</MaxAgeSeconds></CORSRule></CORSConfiguration>`;
   const set = await call(o.s3, 'PUT', `/${b}?cors`, { body: cors });
@@ -218,7 +218,7 @@ dbTest('CORS: a preflight from an allowed origin is answered before auth by the 
   expect((await pre('https://evil.example')).status).toBe(403);
   expect((await pre('https://app.example', 'DELETE')).status).toBe(403);
   // The presigned PUT itself, from the page: written, and its answer readable by that origin.
-  const put = await app.fetch(new Request(url, { method: 'PUT', body: 'hi', headers: { origin: 'https://app.example', 'content-type': 'text/plain', 'content-length': '2' } }));
+  const put = await app.fetch(new Request(url.toString(), { method: 'PUT', body: 'hi', headers: { origin: 'https://app.example', 'content-type': 'text/plain', 'content-length': '2' } }));
   expect([put.status, put.headers.get('access-control-allow-origin'), put.headers.get('access-control-expose-headers')]).toEqual([200, 'https://app.example', 'ETag']);
   expect((await call(o.s3, 'HEAD', `/${b}/up/file1`)).headers.get('content-type')).toBe('text/plain');
   expect((await call(o.s3, 'DELETE', `/${b}?cors`)).status).toBe(204);

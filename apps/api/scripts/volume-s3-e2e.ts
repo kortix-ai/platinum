@@ -107,7 +107,13 @@ try {
   await section('content_type_and_metadata', async () => {
     await send(s3, 'PutObject', { Bucket: B, Key: 'att/5c1e9b', Body: '{"x":1}', ContentType: 'application/json', Metadata: { owner: 'u-1', session: 's 9' } });
     const h1 = await send(s3, 'HeadObject', { Bucket: B, Key: 'att/5c1e9b' });
-    check('content_type_and_metadata', h1.ContentType === 'application/json' && h1.Metadata?.owner === 'u-1' && h1.Metadata?.session === 's 9', { content_type: h1.ContentType, metadata: h1.Metadata });
+    // Over the wire: the SDK reads ContentLength from the GET's own header (an app's size guard does).
+    // 300 KB: a body that does not end before the answer starts (a tiny one is sent sized either way).
+    await send(s3, 'PutObject', { Bucket: B, Key: 'att/sized', Body: randomBytes(300_000), ContentType: 'image/webp' });
+    const g1 = await send(s3, 'GetObject', { Bucket: B, Key: 'att/sized' });
+    await g1.Body.transformToByteArray();
+    check('content_type_and_metadata', h1.ContentType === 'application/json' && h1.Metadata?.owner === 'u-1' && h1.Metadata?.session === 's 9'
+      && g1.ContentType === 'image/webp' && g1.ContentLength === 300_000, { content_type: h1.ContentType, metadata: h1.Metadata, get_300kb_content_length: g1.ContentLength ?? null });
   });
   // 2. Publish once: If-None-Match: * twice.
   await section('create_only_put_repeat', async () => {

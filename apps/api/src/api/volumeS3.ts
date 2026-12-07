@@ -821,7 +821,34 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   if (head || o.folder || len === 0) return new Response(head ? null : '', { status: range ? 206 : 200, headers });
   const res = await api(ctx, 'GET', '/files/content', { path: o.path, at: o.st.at }, range ? { headers: { range: `bytes=${range.start}-${range.end}` } } : {});
   if (!res.ok) throw await fromApi(res);
-  return new Response(res.body, { status: range ? 206 : 200, headers });
+  // Bun's server sends a streamed body chunked, dropping the Content-Length
+  // set on it, and S3 clients read an object's size from that header (the SDK's
+  // ContentLength; an app's "at most N bytes" guard before reading the body).
+  // A body up to GET_BUFFER_MAX_BYTES is read whole first and sent with its
+  // length, within GET_BUFFERED_MAX_BYTES across the process; a larger one, or
+  // one past that budget, streams (HEAD and Content-Range still carry its size).
+  const release = len <= GET_BUFFER_MAX_BYTES ? takeGetBuffer(len) : null;
+  if (!release) return new Response(res.body, { status: range ? 206 : 200, headers });
+  try {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength !== len) throw new S3Err(500, 'InternalError', `the volume answered ${bytes.byteLength} of ${len} bytes`);
+    return new Response(bytes, { status: range ? 206 : 200, headers });
+  } finally {
+    release();
+  }
+}
+
+/** The largest GET body sent with its Content-Length (read whole before it is sent). */
+export const GET_BUFFER_MAX_BYTES = 8 * 1024 * 1024;
+/** GET bodies held whole at once, across the process. */
+export const GET_BUFFERED_MAX_BYTES = 256 * 1024 * 1024;
+let getBuffered = 0;
+/** A share of the buffered-GET budget (call the release once sent), or null when the budget is spent. */
+function takeGetBuffer(n: number): (() => void) | null {
+  if (getBuffered + n > GET_BUFFERED_MAX_BYTES) return null;
+  getBuffered += n;
+  let done = false;
+  return () => { if (!done) { done = true; getBuffered -= n; } };
 }
 
 async function putObject(ctx: Ctx): Promise<Response> {
