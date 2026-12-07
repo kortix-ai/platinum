@@ -71,7 +71,7 @@ each chunk's signature checked; a chunk at most 16 MiB, clients send 8 KiB to
   header, an aws-chunked trailer (`x-amz-trailer`), or, on a presigned URL, the
   query parameter an SDK hoists it into. A mismatch is `BadDigest`; two at once
   `InvalidRequest`. `crc64nvme` is accepted unchecked and not stored.
-  A presigned PUT made by the AWS SDK for JavaScript v3 (3.729 on) with its
+  A presigned PUT made by the JavaScript S3 SDK v3 (3.729 on) with its
   default `requestChecksumCalculation` declares the CRC32 of an empty body in
   its query, so a browser sending real bytes on it gets `BadDigest`: presign
   with `requestChecksumCalculation: 'WHEN_REQUIRED'`.

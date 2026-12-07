@@ -247,7 +247,7 @@ const SUBRESOURCES_SERVED = new Set([
   'response-content-type', 'response-content-disposition', 'response-content-encoding', 'response-content-language',
   'response-cache-control', 'response-expires',
   'X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires', 'X-Amz-SignedHeaders', 'X-Amz-Signature', 'X-Amz-Security-Token',
-  // What S3 clients (AWS SDK for JavaScript v3 from 3.729) put on a presigned
+  // What S3 clients (the JavaScript S3 SDK v3 from 3.729) put on a presigned
   // URL: the payload mode, and the checksum headers hoisted into the query.
   // A query checksum is a declared checksum, verified as a header's is (sigv4.ts).
   'X-Amz-Content-Sha256', 'x-amz-checksum-mode', 'x-amz-sdk-checksum-algorithm',
