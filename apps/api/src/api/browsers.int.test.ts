@@ -13,7 +13,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeHost, cleanupOrg } from '../test/factories';
-import { BROWSER_SANDBOX, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, HEADFUL_SANDBOX, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, envFor } from '../browsers/image';
+import { BROWSER_SANDBOX, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, HEADFUL_SANDBOX, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, browserSpec, envFor } from '../browsers/image';
 import { fingerprintFor } from '../browsers/fingerprint';
 
 // Profiles are sealed under secrets.ts's key.
@@ -2377,6 +2377,62 @@ dbTest('a release builds its browser templates before it takes traffic: every mi
     expect(t.kinds).toEqual({ headless: 'building', headful: 'building' });
     expect(clock - start).toBe(30_000);
   } finally {
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    for (const m of moved) await pg`UPDATE templates SET name = regexp_replace(name, '-moved$', '') WHERE id = ${m.id}`;
+    await setFlag(true);
+  }
+}, 30_000);
+
+dbTest('a release prebuilds the 4 vCPU templates too while an org has 4 vCPU browsers, and none while no org does', async () => {
+  const { prebuildBrowserTemplates } = await import('../browsers/service');
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  const SIZED = [browserSpec('headless', 4).template, browserSpec('headful', 4).template];
+  // Every current template out of the way, as after a release that changed both recipes.
+  const moved = await pg`UPDATE templates SET name = name || '-moved' WHERE org_id IS NULL AND name IN (${BROWSER_TEMPLATE}, ${HEADFUL_TEMPLATE}, ${SIZED[0]}, ${SIZED[1]}) RETURNING id`;
+  let clock = 0;
+  const now = () => clock;
+  const drive = (then: () => Promise<void>) => async (ms: number) => { clock += ms; await then(); };
+  await Bun.sleep(300); // a build an earlier test started in the background has landed: not this test's
+  for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+  builds.length = 0;
+  try {
+    await setFlag(true);
+    await overrides({ [orgA]: { browserVcpu: 4, maxCpu: 4, maxRamMb: 4096 } }); await loadConfig();
+
+    // An org has 4 vCPU browsers: each kind at each size is built and waited for, as the keeper keeps them.
+    let polls = 0;
+    const r = await prebuildBrowserTemplates({ timeoutMs: 600_000, pollMs: 5_000, now, sleep: drive(async () => {
+      if (++polls === 2) for (const b of builds) await pg`UPDATE templates SET state = 'ready' WHERE id = ${b.id}`;
+    }) });
+    expect(r.outcome).toBe('ready');
+    expect(r.kinds).toEqual({ headless: 'ready', 'headless@4': 'ready', headful: 'ready', 'headful@4': 'ready' });
+    expect(builds.map((b) => [b.route, b.body.name]).sort()).toEqual([BROWSER_TEMPLATE, HEADFUL_TEMPLATE, ...SIZED].map((n) => ['/from-spec', n]).sort());
+    expect(polls).toBe(2);
+
+    // A sized build still running holds the release like any other, and ends the wait at the timeout.
+    const sizedRow = builds.find((b) => b.body.name === SIZED[0])!;
+    await pg`UPDATE templates SET state = 'building' WHERE id = ${sizedRow.id}`;
+    const t = await prebuildBrowserTemplates({ timeoutMs: 30_000, pollMs: 5_000, now, sleep: drive(async () => {}) });
+    expect(t.outcome).toBe('timeout');
+    expect(t.kinds['headless@4']).toBe('building');
+    // A failed one ends it at once, named by its size.
+    await pg`UPDATE templates SET state = 'failed' WHERE id = ${sizedRow.id}`;
+    const f = await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => { throw new Error('waited'); }) });
+    expect(f.outcome).toBe('failed');
+    expect(f.kinds['headless@4']).toMatch(/^failed/);
+    expect(f.kinds.headless).toBe('ready');
+
+    // No org has 4 vCPU browsers: the default size alone, nothing sized built.
+    await overrides({}); await loadConfig();
+    for (const b of builds.filter((x) => SIZED.includes(x.body.name))) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    const built = builds.length;
+    const d = await prebuildBrowserTemplates({ timeoutMs: 600_000, now, sleep: drive(async () => { throw new Error('waited'); }) });
+    expect(d).toMatchObject({ outcome: 'ready', kinds: { headless: 'ready', headful: 'ready' } });
+    expect(Object.keys(d.kinds).sort()).toEqual(['headful', 'headless']);
+    expect(builds.length).toBe(built);
+  } finally {
+    await overrides({}); await loadConfig();
     for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
     builds.length = 0;
     for (const m of moved) await pg`UPDATE templates SET name = regexp_replace(name, '-moved$', '') WHERE id = ${m.id}`;

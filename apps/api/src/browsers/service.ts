@@ -358,10 +358,14 @@ function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx, vcpu: BrowserVcpu = 
 /** Start the build of every kind's current template that needs one (startUpgradeBuild), as `as`
  *  when given: switching Browsers on passes its admin, so the build's audit row names them. */
 export async function buildBrowserTemplates(as?: AuthCtx): Promise<void> {
-  // The 4 vCPU templates (browserSpec) only while an org has 4 vCPU browsers (config.ts browserVcpuFor):
-  // each is a whole template build and a capture on every host.
-  const sizes: BrowserVcpu[] = browserVcpu4Anywhere() ? [DEFAULT_BROWSER_VCPU, 4] : [DEFAULT_BROWSER_VCPU];
+  const sizes = browserSizesInUse();
   await Promise.all((Object.keys(BROWSER_KINDS) as BrowserKind[]).flatMap((kind) => sizes.map((v) => startUpgradeBuild(kind, as, v))));
+}
+
+/** The sizes whose templates are kept built: the 4 vCPU ones (browserSpec) only while an org has 4 vCPU
+ *  browsers (config.ts browserVcpuFor), since each is a whole template build and a capture on every host. */
+function browserSizesInUse(): BrowserVcpu[] {
+  return browserVcpu4Anywhere() ? [DEFAULT_BROWSER_VCPU, 4] : [DEFAULT_BROWSER_VCPU];
 }
 
 /** One pass of the keeper: every kind's current template is built before any create asks for it.
@@ -392,23 +396,28 @@ export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<b
  * release keeps serving meanwhile, on its own templates, which a new name never touches. It never
  * holds a release for long: a refused or failed build, Browsers off, or `timeoutMs` passed end the
  * wait, and the release goes out as it did before, its keeper building after the swap. Elsewhere
- * it does nothing (only the home region builds). What it found, per kind.
+ * it does nothing (only the home region builds). Every size the keeper keeps (browserSizesInUse): an
+ * org with 4 vCPU browsers otherwise got cold boots for the ~65 s its sized template took to build
+ * after the swap (Dev b755233ee, 2026-12-07, 5.1 and 5.3 s creates). What it found, per kind and
+ * size ("headless", "headless@4").
  */
 export type PrebuildOutcome = 'ready' | 'skipped' | 'failed' | 'timeout';
 export async function prebuildBrowserTemplates(opts: {
   timeoutMs: number; pollMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void>;
-}): Promise<{ outcome: PrebuildOutcome; why: string; kinds: Partial<Record<BrowserKind, string>> }> {
+}): Promise<{ outcome: PrebuildOutcome; why: string; kinds: Record<string, string> }> {
   if (!isHomeRegion()) return { outcome: 'skipped', why: `not the home region (${PT_HOME_REGION}): it builds the browser templates`, kinds: {} };
   if (!cfgBool(K.BROWSERS_ENABLED)) return { outcome: 'skipped', why: 'Browsers are off', kinds: {} };
   const now = opts.now ?? Date.now, sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
   const kindsAll = Object.keys(BROWSER_KINDS) as BrowserKind[];
+  const sizes = browserSizesInUse();
   const t0 = now();
   for (;;) {
-    const kinds: Partial<Record<BrowserKind, string>> = {};
-    for (const kind of kindsAll) {
-      let t = await currentTemplate(kind);
-      if (t?.state !== 'ready') { await startUpgradeBuild(kind); t = await currentTemplate(kind); }
-      kinds[kind] = t?.state ?? (refusals.get(kind) ? `refused: ${refusals.get(kind)!.reason}` : `failed: ${(await lastFailure(kind))?.reason ?? 'no build'}`);
+    const kinds: Record<string, string> = {};
+    for (const kind of kindsAll) for (const vcpu of sizes) {
+      const key = sizeKey(kind, vcpu);
+      let t = await currentTemplate(kind, vcpu);
+      if (t?.state !== 'ready') { await startUpgradeBuild(kind, undefined, vcpu); t = await currentTemplate(kind, vcpu); }
+      kinds[key] = t?.state ?? (refusals.get(key) ? `refused: ${refusals.get(key)!.reason}` : `failed: ${(await lastFailure(kind, vcpu))?.reason ?? 'no build'}`);
     }
     const states = Object.values(kinds);
     if (states.every((s) => s === 'ready')) return { outcome: 'ready', why: `ready after ${Math.round((now() - t0) / 1000)} s`, kinds };
@@ -440,13 +449,13 @@ export function startBrowserTemplateKeeper(isLeader: () => boolean): void {
   setInterval(tick, TEMPLATE_TICK_MS).unref?.();
 }
 
-/** Why the current template of a kind is not there when its build failed: the newest row of its
- *  name is a failed one, or (this process's own) the templates route refused the last attempt. */
-async function lastFailure(kind: BrowserKind): Promise<{ id: string | null; reason: string } | null> {
+/** Why the current template of a kind (at a size) is not there when its build failed: the newest row
+ *  of its name is a failed one, or (this process's own) the templates route refused the last attempt. */
+async function lastFailure(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<{ id: string | null; reason: string } | null> {
   const [last] = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
-    .from(templates).where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template)))
+    .from(templates).where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template)))
     .orderBy(desc(templates.createdAt)).limit(1);
-  const refused = refusals.get(sizeKey(kind, DEFAULT_BROWSER_VCPU));
+  const refused = refusals.get(sizeKey(kind, vcpu));
   if (refused && refused.at >= (last?.createdAt.getTime() ?? 0)) return { id: null, reason: refused.reason };
   return last?.state === 'failed' ? { id: last.id, reason: lastLogLine(last.buildLogs) } : null;
 }
