@@ -707,7 +707,7 @@ const TRACK = `(() => { if (!window.__ptPtr) { const p = window.__ptPtr = { n: 0
 
 // reCAPTCHA v2 has no wait: it never passes by itself (its checkbox needs a click, the invisible one the site's
 // execute). Turnstile has none either: where it passes by itself, it does so later than a solve answers. On Dev
-// through the managed US exit (2026-12-07, no agent, 13 passes on 3 sites), every pass came 6.8 to 12.6 s after its
+// through the managed US exit (2026-12-07, no agent, 13 passes on 3 sites), every pass came 6.5 to 12.6 s after its
 // sitekey was in the page; the solver answers a Turnstile in about 1.5 s. A 6 s wait (timed from the detection, a
 // moment after the sitekey shows) caught 4 of 20 passes on one of those sites, each about 6 s in, and cost every
 // other widget there 6 s before its solve. A widget is now solved as soon as it is found, the speed bought with the
