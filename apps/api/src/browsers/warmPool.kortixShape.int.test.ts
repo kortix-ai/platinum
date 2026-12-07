@@ -167,3 +167,35 @@ dbTest('a pool filled for one place serves no create naming another, nor one nam
   const tz = await create({ ...kortixBody(), fingerprint: { country: 'US', timezone: 'America/Chicago' } });
   expect(pooled.has(tz.body.id)).toBe(false);
 }, 60_000);
+
+dbTest('a plain create after one that named a place takes the pool back: its next fills are plain and serve plain creates', async () => {
+  // Release gate 1bac6d44d (2026-12-07): one create naming a timezone keyed the org's no-proxy fills to that place
+  // for a day, and every plain create after it (browsers.warm_pool's captcha claims) went cold for 240 s.
+  await create(kortixBody());
+  for (let i = 0; i < 50 && !(await usualPlace(org)); i++) { __resetPlacesForTests(); await Bun.sleep(20); }
+  expect(await usualPlace(org)).toEqual({ country: 'US' });
+  const { fingerprint: _f, ...none } = kortixBody();
+  const plain = await create(none);
+  expect(plain.status, JSON.stringify(plain.body)).toBe(201);
+  // The plain create notes no place: before this fix the place stayed for PLACE_KEEP_MS (a day).
+  for (let i = 0; i < 50 && (await usualPlace(org)); i++) { __resetPlacesForTests(); await Bun.sleep(20); }
+  expect(await usualPlace(org)).toBeNull();
+  const pooled = new Set<string>();
+  for (let i = 0; i < 4; i++) pooled.add(await fillPoolBrowser(org, BUCKET));
+  let served = 0;
+  for (let i = 0; i < 4; i++) {
+    const r = await create(none);
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect(r.body.captcha?.solve).toBe('auto');
+    if (pooled.has(r.body.id)) served++;
+  }
+  expect(served).toBe(4);
+}, 60_000);
+
+dbTest('an org whose creates never named a place writes no place record for its plain creates', async () => {
+  const { fingerprint: _f, ...none } = kortixBody();
+  for (let i = 0; i < 3; i++) expect((await create(none)).status).toBe(201);
+  await Bun.sleep(200);
+  const [row] = await pg`SELECT value->${org} AS e FROM region_state WHERE key = 'browsers.warm_pool.places'`;
+  expect(row?.e ?? null).toBeNull();
+}, 60_000);

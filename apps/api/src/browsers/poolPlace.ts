@@ -35,16 +35,32 @@ export const PLACES_KEY = 'browsers.warm_pool.places';
 const PLACE_KEEP_MS = 24 * 60 * 60_000;
 /** How often one process writes an org's unchanged place again (to keep it fresh), and reads the row. */
 const PLACE_NOTE_MS = 60_000, PLACE_READ_MS = 30_000;
-const noted = new Map<string, { place: Place; at: number }>();
+const noted = new Map<string, { place: Place | null; at: number }>();
 let read: { at: number; value: Promise<Record<string, { place?: Place; at?: number }>> } | null = null;
 
-/** A create of a pooled org named `place`: noted for its pool's keys and fills, not awaited. */
-export function notePlace(orgId: string, place: Place): void {
+/**
+ * A no-proxy create of a pooled org named `place`, or none (null): noted for its pool's keys and fills, not
+ * awaited. The last create wins: a plain create after one that named a place takes the pool back to plain
+ * fills. Before, only a place was ever noted, so one create naming a timezone, locale or country keyed the
+ * org's no-proxy fills to that place for PLACE_KEEP_MS (a day) and every plain create after it went cold
+ * (release gate 1bac6d44d, 2026-12-07: browsers.warm_pool's captcha creates, 0 served in 240 s).
+ * A null is written only over a place on record: an org whose creates never named one writes nothing.
+ */
+export function notePlace(orgId: string, place: Place | null): void {
   const last = noted.get(orgId), now = Date.now();
   if (last && samePlace(last.place, place) && now - last.at < PLACE_NOTE_MS) return;
   noted.set(orgId, { place, at: now });
-  void db.execute(sql`INSERT INTO region_state (key, value, updated_by) VALUES (${PLACES_KEY}, ${JSON.stringify({ [orgId]: { place, at: now } })}::jsonb, 'browsers-warm-pool')
+  if (place || last?.place) { writePlace(orgId, place, now); return; }
+  // No place, and none this process noted: written only if the shared record holds one (another process's).
+  void usualPlace(orgId, now).then((p) => { if (p) writePlace(orgId, null, now); })
+    .catch((e) => console.warn(`[browsers] warm pool: reading ${orgId}'s place: ${(e as Error).message}`));
+}
+
+function writePlace(orgId: string, place: Place | null, at: number): void {
+  void db.execute(sql`INSERT INTO region_state (key, value, updated_by) VALUES (${PLACES_KEY}, ${JSON.stringify({ [orgId]: { place, at } })}::jsonb, 'browsers-warm-pool')
     ON CONFLICT (key) DO UPDATE SET value = region_state.value || EXCLUDED.value, updated_at = now()`)
+    // This process's keeper reads the change at its next key, not after PLACE_READ_MS.
+    .then(() => { read = null; })
     .catch((e) => console.warn(`[browsers] warm pool: noting ${orgId}'s place: ${(e as Error).message}`));
 }
 

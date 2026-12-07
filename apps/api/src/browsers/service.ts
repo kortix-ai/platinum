@@ -1050,9 +1050,10 @@ export async function createBrowser(
   // A viewport create its pool could serve (a headless bucket's, never a restricted one's): its pool's fills
   // draw their screens for it (warmPool.ts usualViewport). Noted off this create's path.
   if (input.viewport && !input.pool && bucket?.kind === 'headless' && !bucket.restricted) noteViewport(auth.orgId, input.viewport);
-  // The place its fingerprint names with no proxy (poolPlace.ts): its pool's no-proxy buckets are keyed and
-  // filled for it. Noted off this create's path.
-  if (!input.pool && bucket?.place) notePlace(auth.orgId, bucket.place);
+  // The place its fingerprint names with no proxy, or none (poolPlace.ts): its pool's no-proxy buckets are
+  // keyed and filled for the last one noted, so a plain create takes them back from a place. Off this
+  // create's path.
+  if (!input.pool && bucket && !bucket.country) notePlace(auth.orgId, bucket.place ?? null);
   const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
   // A fill is this region's (poolRegion: fillPoolBrowser names it), made here and never forwarded: the
   // in-process sandbox create has no caller's credential to forward. One that would land elsewhere
