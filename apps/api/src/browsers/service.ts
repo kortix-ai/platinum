@@ -16,6 +16,7 @@ import { forfeitUnbilled, startBilling } from '../billingHold';
 import { isUpstream } from './upstream';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
+import { browserSealedById } from './sealedSandbox';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { invalidateSbx, mintExposedPortUrl } from '../api/sandboxes';
@@ -39,7 +40,7 @@ import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -751,8 +752,10 @@ const wsScheme = (url: string) => url.replace(/^https:/, 'wss:').replace(/^http:
 async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<{ cdp_url: string; expires_at: string }> {
   let minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
   if (!minted) {
-    // The exposure was revoked through the sandbox API: put it back (needs running).
-    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false });
+    // The exposure was revoked (an unexpose, the operator's sweep): put it back (needs running), as
+    // this browser's own (service metadata), the one expose the sandbox API takes on a browser's sandbox.
+    const [own] = await db.select({ browserId: sql<string | null>`${sandboxes.metadata} ->> 'browser_id'` }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false }, undefined, own?.browserId ? { browser_id: own.browserId } : undefined);
     if (ex.status === 409) throw new BrowserError(409, 'browser_not_running', 'the CDP port is not exposed; resume the browser first');
     if (ex.status >= 400) throw passthrough(ex);
     minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
@@ -1170,6 +1173,8 @@ type ExitOptions = {
   readonly rotate?: (sandboxId: string) => Promise<void>;
   /** The exit is a saved profile's sticky session (exitSession.ts): kept unless it is elsewhere. */
   readonly sticky?: boolean;
+  /** The exit quality filter (exitQuality.ts, exitHostingFilterEnabled; proxy.ts applyProxy opts.hosting). */
+  readonly hosting?: boolean;
   /** A managed proxy without a profile: gives the sandbox's exit up for a fresh one (exitSession.ts
    *  freshResidentialExit), for exitStep's second exit. */
   readonly fresh?: (sandboxId: string) => Promise<void>;
@@ -1261,7 +1266,7 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
       : undefined;
     const applied = await applyProxy(sandboxId, proxy, {
       geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
-      saver: opts.saver ?? false, ads: opts.ads ?? false,
+      saver: opts.saver ?? false, ads: opts.ads ?? false, ...(opts.hosting ? { hosting: true } : {}),
     });
     // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
     // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
@@ -1549,6 +1554,8 @@ async function initializeSteps(
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
       rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky, saver, ads,
+      // The exit quality filter (exitQuality.ts) for the org: a hosting or proxy network's exit is moved from.
+      hosting: proxy?.type === 'managed' && exitHostingFilterEnabled(auth.orgId),
       // A second exit for a create whose first gave nothing (exitStep): never a profile's, which keeps its own.
       ...(proxy?.type === 'managed' && !sticky ? { fresh: async (sid: string) => { session = await freshResidentialExit(sid); } } : {}),
       race: { settled: null },
@@ -1731,7 +1738,8 @@ async function initializeSteps(
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (holdLeft) { await retried(() => dropExitHold(sid)); holdLeft = false; }
         if (!exposed && !restricted && !input.pool) {
-          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
+          // As this browser's own (service metadata): the sandbox API refuses any other expose of a browser's port.
+          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false }, undefined, { browser_id: id });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
@@ -1782,7 +1790,9 @@ async function initializeSteps(
       // (its exit is its account's identity), one given saved logins, or auto's own egress ladder.
       const recover = blockRecoveryEnabled(auth.orgId) && !input.profileId && !input.credentialIds?.length
         && (!input.auto || input.auto.egress === 'fixed');
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover }); }
+      // Its exit ladder (browserBlockLadder): up to three checked exits for the browser's first site.
+      const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1961,11 +1971,12 @@ async function claimFromPool(
       // First-page block recovery (blockRecovery.ts) as a cold create decides it: the org's grant, read now. A
       // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
       const recover = blockRecoveryEnabled(auth.orgId);
+      const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
       // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
       // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
       const t1 = Date.now();
-      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover });
-      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover });
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder });
       console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
@@ -2550,15 +2561,9 @@ export async function runningBrowserSandbox(auth: AuthCtx, id: string, hint: str
   return { sandboxId: row.sandboxId, orgId: row.orgId };
 }
 
-/** Whether the profile a browser was started from is sealed (exportable: false), now: read off its
- *  sandbox's browser_profile_id. A browser started from no profile, or from one since deleted, is not. */
-export async function browserProfileSealed(sandboxId: string): Promise<boolean> {
-  const [s] = await db.select({ m: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  const pid = (s?.m as { browser_profile_id?: unknown } | null | undefined)?.browser_profile_id;
-  if (typeof pid !== 'string') return false;
-  const [p] = await dbGlobal.select({ exportable: browserProfiles.exportable }).from(browserProfiles).where(eq(browserProfiles.id, pid)).limit(1);
-  return !!p && !p.exportable;
-}
+/** Whether a browser holds a sealed profile's state (sealedSandbox.ts browserSealedById): its row's
+ *  mark, its profile sealed since, or deleted while sealed. For another module's guest steps (files.ts). */
+export const browserSealed = (browserId: string): Promise<boolean> => browserSealedById(browserId);
 
 /** The machine a browser presents (its row's fingerprint, fingerprint.ts Machine), for a save to
  *  pin on its profile. Null for a browser made before the row recorded it. 404 like a get. */

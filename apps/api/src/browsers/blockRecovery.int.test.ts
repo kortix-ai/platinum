@@ -13,7 +13,7 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { K, loadConfig, setConfig, __resetPolicyForTest } from '../config';
 import { GUEST_PREFIX, captchaGuestRoute, mintCaptchaToken } from './captcha';
-import { __setBlockRecoveryDepsForTests, routeStateKey } from './blockRecovery';
+import { __setBlockRecoveryDepsForTests, exitsStateKey, routeStateKey } from './blockRecovery';
 import type { ExitRaceOutcome } from './exitRace';
 import { platformApiHost } from '../api/network';
 
@@ -62,6 +62,7 @@ const api = (fx: Fx) => async (path: string, body: unknown) => {
 const row = async (id: string) => (await pg`SELECT captcha, proxy FROM browsers WHERE id = ${id}`)[0] as { captcha: any; proxy: any };
 const memory = async (orgId: string, host: string) => (await pg`SELECT value FROM region_state WHERE key = ${routeStateKey(orgId, host)}`)[0]?.value as any;
 const YELP = 'https://www.yelp.com/search?find_desc=pizza';
+const exitsOf = async (orgId: string, host: string) => (await pg`SELECT value FROM region_state WHERE key = ${exitsStateKey(orgId, host)}`)[0]?.value as any;
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -83,7 +84,7 @@ afterAll(async () => {
   __setBlockRecoveryDepsForTests(null);
   if (DB_READY) {
     for (const org of orgs) {
-      for (const h of ['www.yelp.com', 'www.ebay.com']) await pg`DELETE FROM region_state WHERE key = ${routeStateKey(org, h)}`;
+      for (const h of ['www.yelp.com', 'www.ebay.com']) await pg`DELETE FROM region_state WHERE key IN (${routeStateKey(org, h)}, ${exitsStateKey(org, h)})`;
       await pg`DELETE FROM browsers WHERE org_id = ${org}`;
       await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
       await cleanupOrg(pg, org);
@@ -174,6 +175,49 @@ describe('first-page block recovery, through the guest routes', () => {
     const fx2 = await fixture({ orgId: fx.orgId, captcha: false });
     expect((await api(fx2)('/recover', { url: YELP, signal: 'datadome_banned', status: 403, whole: true })).status).toBe(401);
     expect(net.pushed).toEqual([]);
+  });
+
+  dbTest('the exit ladder: a rung per refusal, each recorded on the row; the refused addresses and the exit that passed kept per org and host; the org\'s next browser races that exit first, another org never sees it', async () => {
+    const fx = await fixture();
+    await grant(fx.orgId, { browserBlockRecovery: true, browserBlockLadder: true });
+    const EBAY = 'https://www.ebay.com/sch/i.html?_nkw=x';
+    const ask = (f: Fx, attempt: number) => api(f)('/recover', { url: EBAY, signal: 'akamai_edge', status: 403, whole: true, attempt, budget_ms: 8000 });
+    const r1 = await ask(fx, 1);
+    expect(r1.body).toEqual({ action: 'reload', route: 'residential', exit_ip: '198.51.100.1', remembered: false });
+    const key1 = net.raced[0]![0]!;
+    expect((await row(fx.browserId)).captcha.recovery).toEqual({ host: 'www.ebay.com', route: 'residential', key: key1, provider: 'brightdata', n: 1, open: true, ip: '198.51.100.1' });
+    // The rung's own repeat (its answer cut by the push): the same switch, no second move.
+    expect((await ask(fx, 1)).body).toEqual(r1.body);
+    expect((await row(fx.browserId)).captcha.exit_moves).toBe(1);
+    // Refused again: reported, then the next rung.
+    expect((await api(fx)('/recover/result', { url: EBAY, ok: false })).status).toBe(200);
+    expect((await row(fx.browserId)).captcha.recovery).toMatchObject({ n: 1, open: false });
+    const r2 = await ask(fx, 2);
+    expect(r2.body).toMatchObject({ action: 'reload', route: 'residential', remembered: false });
+    const key2 = net.raced.at(-1)![0]!;
+    expect((await row(fx.browserId)).captcha).toMatchObject({ exit_moves: 2, recovery: { n: 2, open: true, key: key2 } });
+    // Every address the host refused, kept for the org and host: the browser's first exit and the first rung's.
+    const ip2 = r2.body.exit_ip as string;
+    expect((await exitsOf(fx.orgId, 'www.ebay.com')).failed.map((f: { ip: string }) => f.ip).sort()).toEqual(['198.51.100.1', '203.0.113.7']);
+    expect((await api(fx)('/recover/result', { url: EBAY, ok: true })).status).toBe(200);
+    const mem = await exitsOf(fx.orgId, 'www.ebay.com');
+    expect(mem).toMatchObject({ orgId: fx.orgId, host: 'www.ebay.com', passed: [{ key: key2, provider: 'brightdata', ip: ip2 }] });
+    expect(mem.passed[0].until).toBeGreaterThan(Date.now() + 50 * 60_000);
+    // Once per rung: the closed record takes no second result.
+    expect((await api(fx)('/recover/result', { url: EBAY, ok: true })).status).toBe(409);
+
+    // The org's next browser refused by the same host: the exit that passed, raced first.
+    const fx2 = await fixture({ orgId: fx.orgId });
+    const before = net.raced.length;
+    expect((await ask(fx2, 1)).body).toMatchObject({ action: 'reload', route: 'residential', remembered: true });
+    expect(net.raced[before]).toEqual([key2]);
+    // Another org with the ladder: nothing of it (fresh keys, its own memory).
+    const fx3 = await fixture();
+    await grant(fx3.orgId, { browserBlockRecovery: true, browserBlockLadder: true });
+    const r3 = await ask(fx3, 1);
+    expect(r3.body).toMatchObject({ action: 'reload', remembered: false });
+    expect(net.raced.at(-1)).not.toContain(key2);
+    expect(await exitsOf(fx3.orgId, 'www.ebay.com')).toMatchObject({ passed: [], failed: [{ ip: '203.0.113.7' }] });
   });
 
   dbTest('a body the agent could not have sent is refused', async () => {

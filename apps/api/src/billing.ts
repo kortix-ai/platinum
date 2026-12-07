@@ -36,7 +36,7 @@ import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
-import { noteBillingSamplerHere, refreshBillingCycleGauges } from './billingCycleGauges';
+import { noteBillingSamplerHere, refreshBillingCycleGaugesIfDue } from './billingCycleGauges';
 import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
 import { pruneResidentialSessions } from './residentialGrants';
@@ -196,10 +196,12 @@ export function startBillingSampler(): void {
             .finally(() => { workerStorageRunning = false; });
         }
       }
-      // The two /metrics billing gauges too slow to compute per scrape, read once
-      // this cycle's settlement has landed (billingCycleGauges.ts). Beside the
-      // loop, not awaited: a slow read must never delay the next settlement.
-      void refreshBillingCycleGauges(db);
+      // The two /metrics billing gauges too slow to compute per scrape, read
+      // after a cycle's settlement has landed (billingCycleGauges.ts), at most
+      // every GAUGES_REFRESH_MS and on the billing loops' own read client, never
+      // a request connection (a ~22 s read there, every cycle, on 2026-12-07).
+      // Beside the loop, not awaited: a slow read must never delay the next settlement.
+      void refreshBillingCycleGaugesIfDue(billingReadDb());
       // Absorbed work per org (internalCosts.ts): not metering, so it runs in
       // every billing mode.
       if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
