@@ -3736,6 +3736,17 @@ export async function sandboxEnvCached(
  * per call, but writes are rare and exec is the hot path, so the cost lands on
  * the right side.
  */
+/** Tests only: hold a row for this sandbox in the cache as loadSbxCached would (the `${orgId}:${id}` bucket). */
+export function __primeSbxCacheForTests(orgId: string, id: string): void {
+  sbxCache.set(`${orgId}:${id}`, { row: undefined, expires: Date.now() + 60_000 });
+}
+/** Tests only: whether any org bucket still holds a cached row for this sandbox. */
+export function __sbxCachedForTests(id: string): boolean {
+  const suffix = `:${id}`;
+  for (const k of sbxCache.keys()) if (k.endsWith(suffix)) return true;
+  return false;
+}
+
 export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
