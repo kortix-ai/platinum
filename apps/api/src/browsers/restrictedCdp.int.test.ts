@@ -31,6 +31,8 @@ let captchaGate: Promise<void> | null = null;
 // A warm pool's agent (image.ts captchaAgentIdleCmd at the fill, captchaAgentClaimCmd at the claim): what each exits.
 let captchaIdleExit = 0;
 let captchaClaimExit = 0;
+// A warm-pool fill's name probe (image.ts poolNameProbeCmd): what it exits.
+let nameProbeExit = 0;
 // A warm-pool claim's viewport (image.ts claimViewportCmd): what it exits.
 let viewportExit = 0;
 // The create's install of the guest's network rules (image.ts restrictedNetCmd) fails.
@@ -122,6 +124,10 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes(`: >${CONSOLE_EVENTS_FILE} && chmod 644 ${CONSOLE_EVENTS_FILE}`)) { steps.push({ op: 'console-events' }); return { ok: true, exit_code: markFails ? 1 : 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('until [ -d /var/lib/pt-browser-launch ]')) { steps.push({ op: 'launch-dir' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes(`mv -f ${CDP_FILTER_FILE}.new ${CDP_FILTER_FILE}`)) { steps.push({ op: 'move', body: cmd[2] }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[0] === 'node' && cmd[1] === '-e' && cmd[2]?.includes('Target.createBrowserContext') && cmd[2]?.includes('ERR_NAME_NOT_RESOLVED')) {
+      steps.push({ op: 'name-probe', body: cmd[3] });
+      return { ok: true, exit_code: nameProbeExit, stdout: nameProbeExit ? 'no name resolved in 8000 ms: net::ERR_NAME_NOT_RESOLVED (33 tries)\n' : 'resolved after 1 tries\n' };
+    }
     steps.push({ op: 'cdp-probe' });
     return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
   },
@@ -184,7 +190,7 @@ afterAll(async () => {
 const reset = () => {
   creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; netFails = false; markFails = false; via = 'cold-boot';
   stateExit = 0; stateGen = String(RESTRICTED_GENERATION); upgradeExit = 0; upgradeSays = `upgraded ${RESTRICTED_GENERATION}`;
-  upgradeThrows = false; sweepExit = 0; captchaExit = 0; captchaGate = null; viewportExit = 0; captchaIdleExit = 0; captchaClaimExit = 0;
+  upgradeThrows = false; sweepExit = 0; captchaExit = 0; captchaGate = null; viewportExit = 0; captchaIdleExit = 0; captchaClaimExit = 0; nameProbeExit = 0;
 };
 
 dbTest('restricted: the filter goes in before Chromium is first asked, and is proven before a profile loads', async () => {
@@ -614,6 +620,50 @@ dbTest('a warm-pool fill is claimable only once its create path has returned', a
   expect(row.ready_at).toBeTruthy();
   expect(row.chromium_answered_at).toBeNull();
   await pg`UPDATE browsers SET deleted_at = now() WHERE id = ${String(out.body.id)}`;
+});
+
+// Lane 2026-12-07 (1fa9ae80b's gate): a plain claim 1.2 s after its fill's restore navigated to example.com
+// and got net::ERR_NAME_NOT_RESOLVED. A fill now marks its browser claimable only once Chromium's own
+// resolver has answered a name (image.ts poolNameProbeCmd); one that never does is retired.
+dbTest('a fill proves its browser resolves a name before it is claimable; one that never does is retired, never handed out', async () => {
+  const { fillPoolBrowser } = await import('./service');
+  const { __setConfigValueForTest } = await import('../config');
+  __setConfigValueForTest(K.BROWSERS_WARM_POOL_SIZE, 1);
+  __setConfigValueForTest(K.BROWSERS_WARM_POOL_BUCKETS, 'headless');
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserWarmPool: true } });
+  __setConfigValueForTest(K.BILLING_ENFORCED, false);
+  try {
+    await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
+    await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+    // Resolves: probed after Chromium answers, then claimable.
+    reset();
+    via = 'restore';
+    const ok = await fillPoolBrowser(org, { kind: 'headless', country: null });
+    const ops = steps.map((x) => x.op);
+    expect(ops).toContain('name-probe');
+    expect(ops.lastIndexOf('cdp-probe')).toBeLessThan(ops.indexOf('name-probe'));
+    expect(steps.find((x) => x.op === 'name-probe')!.body).toBe('https://example.com/');
+    expect((await pg`SELECT chromium_answered_at FROM browsers WHERE id = ${ok}`)[0].chromium_answered_at).not.toBeNull();
+    await pg`UPDATE browsers SET deleted_at = now() WHERE id = ${ok}`;
+    // Never resolves: the fill fails, the browser is retired (deleted, never marked answered), nothing to claim.
+    reset();
+    via = 'restore';
+    nameProbeExit = 7;
+    await expect(fillPoolBrowser(org, { kind: 'headless', country: null })).rejects.toThrow('resolved no name (exit 7)');
+    const [bad] = await pg`SELECT id, pool_key, chromium_answered_at, deleted_at, last_error FROM browsers WHERE org_id = ${org} AND pool_key IS NOT NULL ORDER BY created_at DESC LIMIT 1`;
+    expect(bad.chromium_answered_at).toBeNull();
+    expect(bad.deleted_at).not.toBeNull();
+    expect(bad.last_error).toContain('resolved no name');
+    nameProbeExit = 0;
+    reset();
+    const cold = await call('POST', '/v1/browsers', {});
+    expect(cold.status).toBe(201);
+    expect(cold.body.id).not.toBe(bad.id);
+    await call('DELETE', `/v1/browsers/${cold.body.id}`);
+  } finally {
+    nameProbeExit = 0;
+    for (const k of [K.BROWSERS_WARM_POOL_SIZE, K.BROWSERS_WARM_POOL_BUCKETS, K.ORG_OVERRIDES, K.BILLING_ENFORCED]) __setConfigValueForTest(k, undefined);
+  }
 });
 
 // The lane check's own path: the org's pool on, a fill made as the keeper makes it, then a plain create

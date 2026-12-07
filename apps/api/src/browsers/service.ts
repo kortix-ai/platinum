@@ -42,7 +42,7 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
-  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, claimViewportCmd,
+  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
 import {
   checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
@@ -1960,6 +1960,9 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
       captchaSolvingEnabled(orgId) ? preinstallCaptchaAgent(sid) : Promise.resolve(null),
     ]);
     if (idle === false) console.warn(`[browsers] warm pool: ${id}'s CAPTCHA agent did not idle; a claim with CAPTCHA solving installs it`);
+    // Last: Chromium's own resolver answers a name (image.ts poolNameProbeCmd). A browser claimed 1.2 s
+    // after its restore went out resolving none (lane, 2026-12-07). One that never resolves is retired below.
+    await proveNamesResolve(sid);
     const now = new Date();
     await db.update(browsers).set({ chromiumAnsweredAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNotNull(browsers.poolKey), isNull(browsers.deletedAt)));
@@ -1968,6 +1971,15 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
     throw e;
   }
   return id;
+}
+
+/** A pooled browser's Chromium resolves a name (image.ts poolNameProbeCmd), or the fill fails with why. */
+async function proveNamesResolve(sandboxId: string): Promise<void> {
+  const t0 = Date.now();
+  const r = await execInvm(sandboxId, poolNameProbeCmd(), POOL_NAME_PROBE_WAIT_MS + 10_000).catch((e) => ({ exit_code: -1, stdout: (e as Error).message }));
+  const said = String((r as any)?.stdout ?? '').trim().split('\n').pop() ?? '';
+  if ((r?.exit_code ?? 1) !== 0) throw new Error(`its browser resolved no name (exit ${r?.exit_code ?? 'none'}): ${said.slice(0, 200)}`);
+  if (!/after 1 tries/.test(said)) console.log(`[browsers] warm pool: ${sandboxId} ${said} (${Date.now() - t0} ms)`);
 }
 
 /** Deletes a browser still in its org's pool (never a claimed one: the row must still carry its key),

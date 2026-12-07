@@ -1575,6 +1575,54 @@ export function cdpProbeCmd(waitS: number, attemptMs = 2_000): string[] {
     + 'w.onerror=w.onclose=()=>fin()};f()"'];
 }
 
+/** What a warm-pool fill's browser must resolve before it is claimable (poolNameProbeCmd): a name every
+ *  browser's network reaches, the one the giga check's first navigation asks for. */
+export const POOL_NAME_PROBE_URL = 'https://example.com/';
+/** How long a fill gives its browser to resolve that name (a fresh restore's resolver: a few hundred ms). */
+export const POOL_NAME_PROBE_WAIT_MS = 8_000;
+/**
+ * A warm-pool fill's last proof (browsers/service.ts fillPoolBrowser): Chromium's own resolver answers a
+ * name. A browser claimed 1.2 s after its restore went out unable to resolve one (lane, 2026-12-07: its
+ * first navigation, net::ERR_NAME_NOT_RESOLVED). As root, on Chromium's own DevTools port (no client,
+ * the CDP proxy not involved), in a browser context of its own, disposed after (the browser keeps
+ * nothing of it): a new tab navigates to `url`; a name-resolution error is tried again every 250 ms until
+ * `waitMs`, and any other outcome means the name resolved (what the page then answered is not the
+ * question). Exit 0: resolved (its line says after how many tries); 7: never resolved; 2: no DevTools;
+ * 3: the probe failed otherwise.
+ */
+export function poolNameProbeCmd(url: string = POOL_NAME_PROBE_URL, waitMs: number = POOL_NAME_PROBE_WAIT_MS, port: number = CHROMIUM_CDP_PORT): string[] {
+  const script = [
+    "const [url, waitMs, port] = process.argv.slice(1); const end = Date.now() + Number(waitMs);",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "const NAME = /ERR_NAME_NOT_RESOLVED|ERR_NAME_RESOLUTION_FAILED/;",
+    "(async () => {",
+    "  let v = null;",
+    "  for (;;) { try { v = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json(); break; } catch { if (Date.now() > end) { console.log('no DevTools'); process.exit(2); } await sleep(100); } }",
+    "  const ws = new WebSocket(v.webSocketDebuggerUrl);",
+    "  await new Promise((r, j) => { ws.onopen = r; ws.onerror = () => j(new Error('DevTools socket')); });",
+    "  let id = 0; const pend = new Map();",
+    "  ws.onmessage = (m) => { const x = JSON.parse(m.data); if (x.id && pend.has(x.id)) { pend.get(x.id)(x); pend.delete(x.id); } };",
+    "  const call = (method, params = {}, sessionId) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) })); });",
+    "  const ctx = ((await call('Target.createBrowserContext', { disposeOnDetach: true })).result || {}).browserContextId;",
+    "  let code = 7, line = '', last = '';",
+    "  for (let n = 1; ; n++) {",
+    "    const t = ((await call('Target.createTarget', { url: 'about:blank', ...(ctx ? { browserContextId: ctx } : {}) })).result || {}).targetId;",
+    "    const s = ((await call('Target.attachToTarget', { targetId: t, flatten: true })).result || {}).sessionId;",
+    "    const r = await call('Page.navigate', { url }, s);",
+    "    const err = (r.result && r.result.errorText) || (r.error && r.error.message) || '';",
+    "    await call('Target.closeTarget', { targetId: t });",
+    "    if (!NAME.test(err)) { code = 0; line = `resolved after ${n} tries` + (err ? ` (then ${err})` : ''); break; }",
+    "    last = err;",
+    "    if (Date.now() > end) { line = `no name resolved in ${waitMs} ms: ${last} (${n} tries)`; break; }",
+    "    await sleep(250);",
+    "  }",
+    "  if (ctx) await call('Target.disposeBrowserContext', { browserContextId: ctx });",
+    "  console.log(line); process.exit(code);",
+    "})().catch((e) => { console.log('the probe failed: ' + e.message); process.exit(3); });",
+  ].join('\n');
+  return ['node', '-e', script, url, String(waitMs), String(port)];
+}
+
 /** The exit hold (browsers.answer_at_restore, service.ts): while this file exists the CDP proxy
  *  holds every client upgrade (guest/cdp-proxy.cjs EXIT_HOLD_FILE, the same path). A create that
  *  answers before its exit check writes it before it answers (proxyListeningCmd) and removes it once
