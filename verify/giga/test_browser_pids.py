@@ -9,9 +9,11 @@ import unittest
 import checks_browsers as b
 
 
-def proc_entry(root, pid, comm, argv):
+def proc_entry(root, pid, comm, argv, ppid=1):
     d = os.path.join(root, str(pid))
     os.makedirs(d)
+    with open(os.path.join(d, "status"), "w") as f:
+        f.write(f"Name:\t{comm}\nPPid:\t{ppid}\n")
     with open(os.path.join(d, "comm"), "w") as f:
         f.write(comm + "\n")
     with open(os.path.join(d, "cmdline"), "wb") as f:
@@ -27,9 +29,9 @@ class BrowserPids(unittest.TestCase):
         self.t = tempfile.TemporaryDirectory()
         self.proc = self.t.name
         proc_entry(self.proc, 330, "chromium", ["/usr/bin/chromium", "--remote-debugging-port=9222", "--headless"])
-        proc_entry(self.proc, 351, "chromium", ["/usr/bin/chromium", "--type=renderer", "--lang=en-US"])
-        proc_entry(self.proc, 352, "chromium", ["/usr/bin/chromium", "--type=zygote"])
-        proc_entry(self.proc, 417, "chromium", [])            # a zombie: comm kept, cmdline gone
+        proc_entry(self.proc, 351, "chromium", ["/usr/bin/chromium", "--type=renderer", "--lang=en-US"], ppid=352)
+        proc_entry(self.proc, 352, "chromium", ["/usr/bin/chromium", "--type=zygote"], ppid=330)
+        proc_entry(self.proc, 417, "chromium", [], ppid=330)  # a zombie: comm kept, cmdline gone
         proc_entry(self.proc, 500, "node", ["node", "/opt/browser/cdp-proxy.js"])
         proc_entry(self.proc, 501, "node", ["node", "/opt/other.js"])
 
@@ -37,6 +39,10 @@ class BrowserPids(unittest.TestCase):
         self.t.cleanup()
 
     def test_the_browser_process_is_the_one_chromium_without_a_type_and_a_zombie_is_not_counted(self):
+        self.assertEqual(run(b._chromium_pid_cmd(self.proc)), ["330"])
+
+    def test_a_child_forked_but_not_yet_execed_is_not_a_second_browser_process(self):
+        proc_entry(self.proc, 418, "chromium", ["/usr/bin/chromium", "--remote-debugging-port=9222", "--headless"], ppid=330)
         self.assertEqual(run(b._chromium_pid_cmd(self.proc)), ["330"])
 
     def test_two_live_browser_processes_are_still_both_reported(self):

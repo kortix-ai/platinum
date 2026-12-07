@@ -353,9 +353,13 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 }
 
 // fill queues a background write of one block. It never blocks: when the
-// queue is at its byte bound the fill is dropped and counted.
+// queue is at its byte bound the fill is dropped and counted. An L2 that says
+// it has no ring gets no fill: it would refuse the write anyway.
 func (t *l2Tier) fill(org, sha string, raw []byte) {
 	if t.c == nil {
+		return
+	}
+	if r, ok := t.c.(L2Ready); ok && !r.Ready() {
 		return
 	}
 	t.fillsIn.Add(1)

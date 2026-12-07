@@ -32,19 +32,39 @@ export async function startTestMetad(o: { requireCred?: boolean } = {}): Promise
   const b = spawnSync('go', ['build', '-o', bin, './cmd/sharedfs'], { cwd: SFS_DIR, encoding: 'utf8' });
   if (b.status !== 0) throw new Error(`go build: ${b.stderr}`);
   const token = `test-${crypto.randomUUID()}`;
-  const [ops, http, files] = [await freePort(), await freePort(), await freePort()];
-  const p: ChildProcess = spawn(bin, ['metad', '-kv', 'mem', '-listen', `127.0.0.1:${ops}`, '-http', `127.0.0.1:${http}`,
-    '-files', `127.0.0.1:${files}`, '-chunks', join(dir, 'chunks'), '-fsync=false',
-    ...(o.requireCred ? ['-allow', 'cred,127.0.0.1/32,::1/128'] : [])], {
-    env: { ...process.env, SFS_FILES_TOKEN: token }, stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  let log = '';
-  p.stderr!.on('data', (d) => { log += String(d); });
-  const url = `http://127.0.0.1:${files}`;
-  for (let i = 0; ; i++) {
-    try { if ((await fetch(`${url}/healthz`)).ok) break; } catch { /* not up yet */ }
-    if (i > 100) { p.kill('SIGKILL'); throw new Error(`metad did not start: ${log}`); }
-    await Bun.sleep(100);
+  // A port freePort found is free only when asked: another test process on
+  // the runner can bind it before metad does, and metad then exits on
+  // "address already in use". Start it again on new ports. Ready means this
+  // process logged both its file API and its ops/http listeners on the ports
+  // it was given, and the file API answers: a healthz alone could reach
+  // another process's metad on a port this one failed to bind.
+  let p: ChildProcess;
+  let url = '';
+  for (let attempt = 1; ; attempt++) {
+    const [ops, http, files] = [await freePort(), await freePort(), await freePort()];
+    p = spawn(bin, ['metad', '-kv', 'mem', '-listen', `127.0.0.1:${ops}`, '-http', `127.0.0.1:${http}`,
+      '-files', `127.0.0.1:${files}`, '-chunks', join(dir, 'chunks'), '-fsync=false',
+      ...(o.requireCred ? ['-allow', 'cred,127.0.0.1/32,::1/128'] : [])], {
+      env: { ...process.env, SFS_FILES_TOKEN: token }, stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let log = '';
+    let exited = false;
+    p.stderr!.on('data', (d) => { log += String(d); });
+    p.on('exit', () => { exited = true; });
+    url = `http://127.0.0.1:${files}`;
+    const listening = () => log.includes(`file API listening on 127.0.0.1:${files}`) && log.includes(`metad listening ops=127.0.0.1:${ops} http=127.0.0.1:${http}`);
+    let up = false;
+    for (let i = 0; i <= 100 && !exited; i++) {
+      if (listening()) {
+        try { if ((await fetch(`${url}/healthz`)).ok) { up = !exited; break; } } catch { /* not up yet */ }
+      }
+      await Bun.sleep(100);
+    }
+    if (up) break;
+    p.kill('SIGKILL');
+    if (attempt < 5 && log.includes('address already in use')) continue;
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error(`metad did not start: ${log}`);
   }
   __setSharedfsFilesForTests({ url, token });
   if (o.requireCred) __setSharedfsAccessSecretForTests(token);

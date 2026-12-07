@@ -8,7 +8,9 @@
 // digits) and a commit is a snapshot: a name that pins one stamp, made in
 // one small transaction whatever the volume holds. A commit's id IS its
 // stamp, so `at=<commit id>` reads files as of it, as `at=<stamp>` already
-// did. A tag is a snapshot named `tag:<name>`. Restore and fork never copy
+// did. Each files API write is a commit as it lands, and mounted writers'
+// work one once it settles (sharedfsCheckpoint.ts). A tag is a snapshot
+// named `tag:<name>`. Restore and fork never copy
 // a chunk: restore republishes the earlier chunk lists, a fork reads its
 // source as of the stamp (the source keeps those rows pinned).
 //
@@ -244,6 +246,9 @@ export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string
     id: g.stamp, volume_id: vol.id, seq: null, on_head: true, kind,
     parent_id: parent, base_id: null, merged_from: [],
     author: { kind: AUTHOR[kind] ?? 'api_key', id: null, mount_id: null },
+    // A shared volume's version is a snapshot of its file system, with no
+    // commit record to hold them: its writes refuse both (422).
+    on_behalf_of: null, message: null,
     created_at: groupTime(g),
     logical_bytes: Number(withStats?.bytes ?? extra.size?.bytes ?? 0), file_count: Number(withStats?.files ?? extra.size?.files ?? 0),
     overwritten_count: 0, tags: g.snaps.filter(isTag).map(tagName).sort(),

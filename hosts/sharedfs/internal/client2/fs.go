@@ -894,6 +894,15 @@ type handle struct {
 	write  bool
 	append bool
 	done   atomic.Bool
+	// locked: a lock was taken through this handle; lockLost: one of them
+	// was lost, and writes through it fail EIO until it is closed (locks.go)
+	locked   atomic.Bool
+	lockLost atomic.Bool
+}
+
+// writeLost: writes through h fail EIO (a lock taken through it was lost).
+func (h *handle) writeLost() bool {
+	return h.lockLost.Load() || (h.locked.Load() && h.n.c.handleLockLost(h))
 }
 
 var (
@@ -921,7 +930,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
 	h.fd.c.revalOther(ctx, "write", h.fd.ino)
 	defer track("write").done()
-	if h.fd.isLost() {
+	if h.fd.isLost() || h.writeLost() {
 		return 0, syscall.EIO
 	}
 	var n int
@@ -964,7 +973,7 @@ func (h *handle) Flush(ctx context.Context) syscall.Errno {
 func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	h.fd.c.revalOther(ctx, "fsync", h.fd.ino)
 	defer track("fsync_fh").done()
-	if h.fd.isLost() {
+	if h.fd.isLost() || h.writeLost() {
 		return syscall.EIO
 	}
 	if errno := h.fd.publish(); errno != 0 {
@@ -978,6 +987,9 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	defer track("release").done()
 	if h.done.Swap(true) {
 		return 0
+	}
+	if h.locked.Load() {
+		h.n.c.forgetHandleLocks(h)
 	}
 	fd := h.fd
 	if h.write {

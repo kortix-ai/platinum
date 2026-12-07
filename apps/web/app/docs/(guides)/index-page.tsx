@@ -1,70 +1,85 @@
-// The /docs landing — a designed page, not a rendered markdown file.
-// Machined-metal directory: engraved section labels, hairline cards with
-// corner ticks, one purple accent per card. Server component, zero JS.
+// The /docs landing: a designed page, not a rendered markdown file. One card, like a guide page: the hero with the
+// install lines, the product map (one card per product, its icon in an accent circle like the page eyebrow), then
+// every sidebar group as a compact column of links. Server component, zero JS.
 import Link from 'next/link';
+import type { ComponentType } from 'react';
+import {
+  ArrowRight, Browser, BracketsAngle, Buildings, Command, CubeFocus, GithubLogo, HardDrive, Lightbulb, Lightning,
+  Robot, ArrowsLeftRight, Sparkle, Stack, Wrench,
+} from '@phosphor-icons/react/dist/ssr';
 
-const START = [
-  {
-    href: '/docs/quickstart',
-    k: '01',
-    title: 'Quickstart',
-    desc: 'API key to a running sandbox and first exec, in under a minute.',
-  },
-  {
-    href: '/docs/sandboxes',
-    k: '02',
-    title: 'Sandboxes',
-    desc: 'Create, run, and manage the core unit.',
-  },
-  {
-    href: '/docs/api',
-    k: '03',
-    title: 'API Reference',
-    desc: 'Every endpoint, with a live request playground.',
-  },
+type Icon = ComponentType<{ size?: number; weight?: 'regular' | 'bold' | 'fill' }>;
+
+// One card per product, in the sidebar's order. test/docs-sidebar.test.ts checks every one-page sidebar group is here.
+const PRODUCTS: { href: string; title: string; desc: string; icon: Icon }[] = [
+  { href: '/docs/sandboxes', title: 'Sandboxes', desc: 'A microVM per agent: its own kernel and disk. Stop, resume, snapshot and fork it.', icon: CubeFocus },
+  { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.', icon: Stack },
+  { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent, versioned disks you mount into any sandbox.', icon: HardDrive },
+  { href: '/docs/browsers', title: 'Browsers', desc: 'Headless Chromium you drive with Playwright over CDP.', icon: Browser },
+  { href: '/docs/runners', title: 'Runners', desc: 'GitHub Actions jobs, each in its own fresh sandbox.', icon: GithubLogo },
+  { href: '/docs/inference', title: 'Inference', desc: 'OpenAI-compatible models behind one API key.', icon: Sparkle },
 ];
 
+const GROUP_ICON: Record<string, Icon> = {
+  Sandboxes: CubeFocus, 'Run code': Lightning, 'Templates & builds': Wrench, 'SDKs & CLI': Command, Account: Buildings,
+  Examples: Lightbulb, 'Agent frameworks': Robot, Migrate: ArrowsLeftRight,
+};
+
+// The sidebar's dropdown groups, in its order, under its names (docs/meta.json), each link titled as its page is in
+// the sidebar: test/docs-sidebar.test.ts fails when the two drift apart. Get started, Compare, API reference and
+// Self-hosting are left out: the hero covers the first and third, and the others are for readers who know where to look.
 const SECTIONS: { label: string; items: { href: string; title: string; desc: string }[] }[] = [
   {
     label: 'Sandboxes',
     items: [
-      { href: '/docs/sandboxes', title: 'Sandboxes', desc: 'Create, list, resize, archive, and delete.' },
+      { href: '/docs/sandboxes', title: 'Create & manage', desc: 'Create, stop, resume, resize, archive, and delete.' },
+      { href: '/docs/snapshots', title: 'Snapshots & forks', desc: 'Snapshot, restore, clone, fork, and back up a sandbox.' },
+      { href: '/docs/networking', title: 'Ports & preview URLs', desc: 'Expose ports with signed preview URLs; control egress.' },
+      { href: '/docs/secrets', title: 'Secrets', desc: 'Credentials a sandbox can spend but never holds.' },
       { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
-      { href: '/docs/networking', title: 'Networking', desc: 'Expose ports with signed preview URLs; control egress.' },
     ],
   },
   {
-    label: 'Templates & state',
+    label: 'Run code',
     items: [
-      { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.' },
-      { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define an image as code and build it from the SDK.' },
-      { href: '/docs/snapshots', title: 'Snapshots', desc: 'Snapshot, restore, clone, fork, and back up state.' },
-      { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent, versioned disks you mount into any sandbox.' },
-    ],
-  },
-  {
-    label: 'Work inside',
-    items: [
-      { href: '/docs/exec', title: 'Processes & code', desc: 'Run commands and code inside a sandbox.' },
+      { href: '/docs/exec', title: 'Commands & code', desc: 'Run one-shot commands and code snippets.' },
+      { href: '/docs/processes', title: 'Managed processes', desc: 'Keep servers and builds running after the request returns.' },
       { href: '/docs/filesystem', title: 'Filesystem', desc: 'Read, write, search, and watch files.' },
       { href: '/docs/terminal', title: 'Terminal & SSH', desc: 'Interactive shell access and SSH key injection.' },
     ],
   },
   {
-    label: 'Platform',
+    label: 'Templates & builds',
     items: [
-      { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
-      { href: '/docs/billing', title: 'Billing', desc: 'Credits, metering, and spend limits.' },
-      { href: '/docs/audit', title: 'Audit log', desc: 'Who did what in your organization, and when.' },
-      { href: '/docs/api-keys', title: 'API keys', desc: 'Mint keys, scopes, and bearer auth.' },
+      { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.' },
     ],
   },
   {
-    label: 'Clients',
+    label: 'SDKs & CLI',
     items: [
       { href: '/docs/sdk/typescript', title: 'TypeScript SDK', desc: 'Client reference for @platinum-dev/sdk.' },
       { href: '/docs/sdk/python', title: 'Python SDK', desc: 'Sync and async clients for platinum-sdk.' },
-      { href: '/docs/cli', title: 'CLI', desc: 'Sandboxes, templates, volumes, and snapshots from the pt command line.' },
+      { href: '/docs/cli', title: 'CLI', desc: 'The pt command: sandboxes, templates, volumes, and more.' },
+      { href: '/docs/agents', title: 'MCP server & skill', desc: 'Connect a tool-calling agent with MCP, the skill, or llms.txt.' },
+    ],
+  },
+  {
+    label: 'Account',
+    items: [
+      { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
+      { href: '/docs/audit', title: 'Audit log', desc: 'Who did what in your organization, and when.' },
+      { href: '/docs/billing', title: 'Billing', desc: 'Credits, metering, and spend limits.' },
+      { href: '/docs/referrals', title: 'Referral program', desc: 'Earn 10% of what the people you refer pay, for 12 months.' },
+    ],
+  },
+  {
+    label: 'Migrate',
+    items: [
+      { href: '/docs/sdk/browserbase-steel', title: 'From Browserbase / Steel', desc: 'Run their browser SDKs on Platinum browsers: change the base URL.' },
+      { href: '/docs/sdk/browser-vendors', title: 'From other browser SDKs', desc: 'Run the Kernel, Browser Use, Hyperbrowser or Anchor SDK on Platinum browsers: change the base URL.' },
+      { href: '/docs/sdk/daytona', title: 'From Daytona', desc: 'Run the Daytona SDK against Platinum, unchanged.' },
+      { href: '/docs/migrate-from-e2b', title: 'From E2B', desc: 'Map E2B calls and templates to Platinum.' },
+      { href: '/docs/migrate-from-modal', title: 'From Modal', desc: 'Map Modal sandbox calls and images to Platinum.' },
     ],
   },
 ];
@@ -73,43 +88,60 @@ export function DocsIndex() {
   return (
     <main className="pt-index">
       <header className="pt-index-hero">
-        <div className="pt-index-eyebrow">Documentation</div>
-        <h1 className="pt-index-title">The sandbox cloud for AI agents.</h1>
+        <span className="pt-docs-eyebrow pt-index-chip">
+          <span className="pt-docs-eyebrow-icon" aria-hidden><BracketsAngle /></span>
+          <span>Documentation</span>
+        </span>
+        <h1 className="pt-index-title">The sandbox cloud <strong>for AI agents.</strong></h1>
         <p className="pt-index-lede">
-          Give an agent its own microVM: own kernel, own disk, hardware-isolated. Boot one in
-          under a second, run any code, and keep the state between calls. From the SDK, API, or CLI.
+          Give an agent its own microVM: own kernel, own disk, hardware-isolated. Run any code, keep the state between
+          calls, and drive it from the SDK, the API or the CLI.
         </p>
+        <div className="pt-index-actions">
+          <Link href="/docs/quickstart" className="pt-index-btn pt-index-btn-primary">
+            Quickstart <ArrowRight size={14} weight="bold" aria-hidden />
+          </Link>
+          <Link href="/docs/api" className="pt-index-btn">API reference</Link>
+        </div>
+        <div className="pt-index-install" aria-label="Install">
+          <code><span className="pt-index-prompt">$</span> npm i @platinum-dev/sdk</code>
+          <code><span className="pt-index-prompt">$</span> pip install platinum-sdk</code>
+          <code><span className="pt-index-prompt">$</span> npm i -g @platinum-dev/cli</code>
+        </div>
       </header>
 
-      <div className="pt-index-start">
-        {START.map((c) => (
-          <Link key={c.href} href={c.href} className="pt-card pt-card-start">
-            <span className="pt-card-k">{c.k}</span>
-            <span className="pt-card-title">{c.title}</span>
-            <span className="pt-card-desc">{c.desc}</span>
-            <span className="pt-card-arrow" aria-hidden>
-              →
-            </span>
-          </Link>
-        ))}
-      </div>
+      <section className="pt-index-section" aria-label="Products">
+        <h2 className="pt-index-h2">Products</h2>
+        <div className="pt-index-products">
+          {PRODUCTS.map(({ href, title, desc, icon: Icon }) => (
+            <Link key={href} href={href} className="pt-product">
+              <span className="pt-product-icon" aria-hidden><Icon size={18} /></span>
+              <span className="pt-product-title">{title}</span>
+              <span className="pt-product-desc">{desc}</span>
+              <ArrowRight className="pt-product-arrow" size={16} aria-hidden />
+            </Link>
+          ))}
+        </div>
+      </section>
 
-      {SECTIONS.map((s) => (
-        <section key={s.label} className="pt-index-section">
-          <div className="pt-index-label">
-            <span>{s.label}</span>
-            <span className="pt-index-rule" aria-hidden />
-          </div>
-          <div className="pt-index-grid">
-            {s.items.map((c) => (
-              <Link key={c.href} href={c.href} className="pt-card">
-                <span className="pt-card-title">{c.title}</span>
-                <span className="pt-card-desc">{c.desc}</span>
-              </Link>
-            ))}
-          </div>
-        </section>
-      ))}
+      <section className="pt-index-section" aria-label="Browse the docs">
+        <h2 className="pt-index-h2">Browse the docs</h2>
+        <div className="pt-index-groups">
+          {SECTIONS.map((s) => {
+            const Icon = GROUP_ICON[s.label];
+            return (
+              <nav key={s.label} className="pt-index-group" aria-label={s.label}>
+                <h3>{Icon ? <Icon size={14} /> : null}{s.label}</h3>
+                <ul>
+                  {s.items.map((c) => (
+                    <li key={c.href}><Link href={c.href} title={c.desc}>{c.title}</Link></li>
+                  ))}
+                </ul>
+              </nav>
+            );
+          })}
+        </div>
+      </section>
     </main>
   );
 }

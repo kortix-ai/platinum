@@ -163,6 +163,13 @@ def check(id, category, kind="correctness", cost="light", serial=False, needs=()
     return deco
 
 
+# Targets whose network gives a guest no route back to its own public preview (no hairpin), by name: the PR
+# lane's and the preprod gate's load lane (both run `--target lane` or `lane-ns`). Named here so the tree a
+# run checks out decides it (the worker's steps.sh and preprod-gate.sh copy in a live targets.json, which is
+# not the tree's); a boolean meta.preview_route in targets.json overrides it. Every other target has one.
+NO_PREVIEW_ROUTE = frozenset({"lane", "lane-ns"})
+
+
 @dataclass
 class Target:
     """One deployment. The key comes from the environment or a file, never argv."""
@@ -194,6 +201,14 @@ class Target:
         if pinned and pinned != self.version:
             return None
         return str(ent.get("reason") or "not applicable on this target") + (f" [while {pinned}]" if pinned else "")
+
+    def preview_route(self) -> bool:
+        """Whether a guest here reaches its own sandbox's public preview URL (meta.preview_route, else
+        NO_PREVIEW_ROUTE by name; true for any target that says nothing)."""
+        declared = self.meta.get("preview_route")
+        if isinstance(declared, bool):
+            return declared
+        return self.name not in NO_PREVIEW_ROUTE
 
     def lacks(self, needs):
         """Why this target cannot serve a check that needs these capabilities (Check.needs), or None.

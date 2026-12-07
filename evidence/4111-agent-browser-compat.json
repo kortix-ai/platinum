@@ -1,0 +1,136 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "agent-browser-compat",
+ "pr": 4111,
+ "commit": "f41576e2cd75dc91de0becace49163a8d369ed51",
+ "claim": "With flags.browser_agent_compat a CDP client's input on a tab behind another takes 4-22 ms, not 5002-5054 ms; an upload of a path the browser lacks errors instead of a 0-byte file.",
+ "metrics": [
+  {
+   "name": "mouse move on a tab behind another, through the guest CDP proxy, real Chrome 157",
+   "unit": "ms",
+   "before": 5054,
+   "after": 22,
+   "n": 3,
+   "where": "local",
+   "source": "cd apps/api && PT_TEST_CHROME=~/.agent-browser/browsers/chrome-157.0.8103.50/chrome bun test src/browsers/guest/cdp-proxy.input-focus.e2e.test.ts x3: 9/5054, 22/5005, 4/5002 ms (with / without the flag); before and after are the worst of 3"
+  },
+  {
+   "name": "agent-browser click on a tab behind another tab (pinned session, Dev, flag off)",
+   "unit": "ms",
+   "before": 5073,
+   "n_before": 2,
+   "where": "dev",
+   "source": "~/.cache/brw-merge/agent-browser-compat/behind.py on api-dev.platinum.dev: session s --pin-tab connect, open, session b tab new + tab front, s eval visibilityState -> hidden, s click #b twice: 5073 ms and 5073 ms (agent-browser 0.45.0)"
+  },
+  {
+   "name": "agent-browser screenshot of a tab behind another tab (Dev, flag off)",
+   "unit": "ms",
+   "before": 3664,
+   "n_before": 1,
+   "where": "dev",
+   "source": "same run as the click metric: s screenshot x.png -> 3664 ms while the tab was hidden; 97-190 ms for a tab in front in the matrix runs"
+  },
+  {
+   "name": "bytes the page read after agent-browser upload of a 16-byte file only on the client (full CDP, Dev)",
+   "unit": "bytes",
+   "before": 0,
+   "n_before": 4,
+   "where": "dev",
+   "source": "matrix.py run/r2 full-hl, full-hf, run/r3 full-prof, run/r4 full-console: upload #up <local up.txt> rc=0, then get text #upo -> file:up.txt:0; with the file first written by PUT /v1/sandboxes/{sandbox_id}/files at the same path the page read 16 (upload_probe.py)"
+  },
+  {
+   "name": "first CDP WebSocket upgrade after a restored create (raw client, Dev, flag off)",
+   "unit": "ms",
+   "before": 1625,
+   "n_before": 1,
+   "where": "dev",
+   "source": "probe/phases.py: POST /v1/browsers {idle_timeout_minutes:30, managed US proxy} answered 6042 ms, then DNS 11 / TCP 21 / TLS 40 / upgrade 1625 ms; the next two upgrades 148 and 115 ms; first_connect.mjs saw ws open 6470 ms once (create 2569 ms)"
+  },
+  {
+   "name": "matrix configs whose first agent-browser connect timed out (5 s CLI deadline, Dev, flag off)",
+   "unit": "configs",
+   "before": 2,
+   "n_before": 7,
+   "where": "dev",
+   "source": "matrix.py run/r2 (7 configs: full/restricted x headless/headful, profile, console_events; managed US proxy): full-prof and full-console -> CDP connect timed out after 5105 ms; giga compat.agent_browser on Dev runs 20261205T131136-cb720f and 20261205T131225-870650 failed the same way"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.upload-path.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.upload-path.test.ts (4 tests: missing path refused with the fix named, existing file passes, directory/mixed/non-string refused, spaced JSON, flag off passes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against gh/main's cdp-proxy.cjs the 3 flag-on tests fail: the missing path reached the scripted Chromium and the client got a result, not error -32000; the flag-off test passes either way."
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.input-focus.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.input-focus.test.ts (6 tests)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against gh/main's cdp-proxy.cjs 5 of 6 fail: no Emulation.setFocusEmulationEnabled reached the scripted Chromium before the first input or screenshot."
+  },
+  {
+   "id": "apps/api/src/browsers/agentCompat.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/abcompat_1796476119 (createdb + bun run db:migrate) bun test src/browsers/agentCompat.int.test.ts (3 tests)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On gh/main's service.ts the flag-on test fails: no PT_BROWSER_AGENT_COMPAT in the create env, and the restored create answered before the delayed CDP probe did."
+  },
+  {
+   "id": "apps/api/src/browsers/agentCompat.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/agentCompat.test.ts (flag default off, org override both ways, boolean-only, patchable)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_compat_agent_browser.py::compat.agent_browser",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_AGENT_BROWSER=<agent-browser 0.45.0> python3 -I giga.py run --target dev --check compat.agent_browser; oracle: python3 -m pytest -q test_compat_agent_browser.py -> 8 passed",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.input-focus.e2e.test.ts",
+   "kind": "e2e",
+   "command": "cd apps/api && PT_TEST_CHROME=~/.agent-browser/browsers/chrome-157.0.8103.50/chrome bun test src/browsers/guest/cdp-proxy.input-focus.e2e.test.ts (real Chrome behind the proxy)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Through the proxy without the flag the move on the hidden tab took 5002-5054 ms and the page stayed hidden; the test asserts under 1000 ms and visible."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "f41576e2cd75dc91de0becace49163a8d369ed51",
+   "result": "pass",
+   "detail": "The giga oracle tests for compat.agent_browser pass at this commit (8 passed). The live check against Dev, which runs main without this change, failed at connect with CDP connect timed out twice: the bug this change fixes.",
+   "source": "cd verify/giga && python3 -m pytest -q test_compat_agent_browser.py; GIGA_TARGETS=targets.json (dev, key from ~/.config/pt-climb/dev.key) python3 -I giga.py run --target dev --check compat.agent_browser (runs 20261205T131136-cb720f, 20261205T131225-870650)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "after numbers on Dev with the flag on",
+   "why": "Dev runs main; the change reaches Dev at merge. Then PATCH /internal/admin/org-overrides/{orgId} with set.browserAgentCompat=true and the giga check measure the three fixes there."
+  },
+  {
+   "what": "dynamic test compat.agent_browser on the bench lane",
+   "why": "The check needs agent-browser 0.45.0 at /opt/giga-sdk/agent-browser (or GIGA_AGENT_BROWSER); no runner has it yet, so there it Skips."
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "Runs when the bench lane reaches this PR."
+  }
+ ],
+ "rollback": "Turn flags.browser_agent_compat off or unset the org's browserAgentCompat override (new browsers only), or revert the PR. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4111",
+  "docs/browsers-agent-browser.md",
+  "verify/giga/checks_compat_agent_browser.py",
+  "apps/api/src/browsers/guest/cdp-proxy.cjs"
+ ]
+}

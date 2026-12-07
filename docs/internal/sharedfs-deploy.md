@@ -35,6 +35,9 @@ writes that are only in its journal.
 
 ## Running metad
 
+This section is metad on Postgres. metad on its own FoundationDB cluster (build, boxes, backups,
+cutover) is `docs/internal/sharedfs-fdb-runbook.md`.
+
 `/etc/platinum/sharedfs-metad.env`, mode 0600:
 
 ```
@@ -146,10 +149,13 @@ What you must configure, or it is not safe:
    between two hosts was not measured: the rig's tunnels between hosts stalled under load.
 2. **The writer cap is per process** (`admit.go:8-21`): N metads admit N×100 writing mounts per
    volume. The control plane's fleet-wide cap is what holds.
-3. **The control plane's file API is one URL** (`apps/api/src/vol/sharedfsFiles.ts:48`). Run
-   `-files` on every metad and point `PT_SHAREDFS_FILES_URL` at one of them, or at an address that
-   moves. If it is down, the dashboard and API file calls answer 503 while mounts keep working.
-   The CP does not fail over yet.
+3. **The control plane's file API takes a list.** Run `-files` on every metad and set
+   `PT_SHAREDFS_FILES_URL` to all of them, comma separated (`apps/api/src/vol/sharedfsFiles.ts`,
+   `withFailover`). A call moves to the next address when a connect fails (or, with more than one
+   address, a TCP probe does after 15 s without an answer), and the failed address is skipped for
+   30 s. A read is also resent after any failure before its answer; a write only when it cannot have
+   reached the first address. With every address down, file calls answer 503 while mounts keep
+   working.
 4. **Postgres connections:** the code defaults are 16 + 4 per metad (`SFS_PG_CONNS`, `SFS_PG_HICONNS`,
    `kv_pg.go:211-215`), but the unit sets 6 + 2 for a store shared with the control plane. Run ONE
    metad until the CP's pool and metad's are sized together, and alert at 85 of 97 backends.
@@ -292,6 +298,24 @@ To ship a new metad: install the binary (`install` to a temp name, then `mv -f`)
 `systemctl restart platinum-sharedfs-metad`, one metad at a time. Clients reconnect and resend
 unanswered ops with their ids, which metad deduplicates. Ship metad before the clients that need
 it.
+
+### Silencing a planned metad restart
+
+A metad restart or store cutover pages `sharedfs_metad_unreachable`, `sharedfs_metad_down:<addr>`
+and `sharedfs_mount_down:<host>` while clients reconnect. To hold those three back, write a window
+to the region's database before the restart:
+
+```sql
+INSERT INTO region_state (key, value, updated_by)
+VALUES ('alert.sharedfs_maintenance', jsonb_build_object('until', (now() + interval '20 minutes')::text, 'reason', 'metad cutover'), '<you>')
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by;
+```
+
+alert-cron logs each held alert. Every other shared-volume alert (lost ops, chunk disk, S3,
+error rates) still pages. The window ends at `until`, and never more than 2
+hours after the row was written, so a forgotten row cannot hide an outage. End it early with
+`DELETE FROM region_state WHERE key = 'alert.sharedfs_maintenance';`. Code:
+`apps/api/src/sharedfsHealth.ts` (`MAINTENANCE_STATE_KEY`).
 
 ## History GC
 

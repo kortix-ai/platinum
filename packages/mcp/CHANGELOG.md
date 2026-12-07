@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
+  saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
+  loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:
+  these tools read cookies over CDP.
+- A browser a create returned before its Chromium answered reads `starting` from the API, not `unresponsive`. A page
+  tool on it connects and says it was still starting, not that its browser server restarted and its tabs are gone.
+- Runner tools: `runner_create` (manage), `runner_run` (exec: a managed process waited to its exit, the output's tail
+  returned, killed when the call is cancelled), `runner_finish` (manage; reports each cache's outcome) and
+  `runner_caches_list` (read). None register under `--confine-sandbox`.
+- `sandbox_create` takes `pool`, `ssh_keys` and `ttl_seconds`.
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
+  `console_events: true` to turn them on.
+- `browser_create`'s managed proxy takes `state` (ISO 3166-2), `city`, `asn`, `network: 'mobile'` and `strict_target`;
+  the result names the exit's city and says when the exit lookup placed it outside the state, city or ASN asked for.
+- `browser_downloads` and `browser_download_read` (exec) list and read the files a browser's pages downloaded (text, or
+  base64 for a binary file, paged); `browser_upload` (write) puts a file into a browser and, with `selector` (exec too), on
+  a file input of the current tab.
+- `browser_create` takes `start_url`: the browser comes back already on that page (the navigation committed), so no
+  `browser_navigate` is needed first.
+- `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
+  hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
+- `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with
+  `@platinum-dev/captcha-turnstile` over CDP input. It returns `{ ok, kind, ms, clicks }`, never the token, and refuses
+  a browser created with `web_bot_auth`.
+- `browser_create` takes `headful: true`: a real Chromium window on a virtual 1920x1080 display instead of headless
+  Chromium. Browser rows carry `headful`.
 - Browser tools. `browser_create`, `browser_list`, `browser_get`, `browser_pause`, `browser_resume` and `browser_delete`
   manage Platinum browsers. `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`,
   `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for` and the `browser_tab_*` tools drive one

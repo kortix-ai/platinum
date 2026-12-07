@@ -471,6 +471,10 @@ func (kv *memKV) update(fn func(Tx) (any, error), hi bool) (any, []byte, int, er
 	for attempts := 1; ; attempts++ {
 		res, stamp, err, retry := kv.attempt(fn, hi)
 		if !retry {
+			txStats.updates.Add(1) // /stats "txn": transactions per op on this store too
+			if attempts > 1 {
+				txStats.retries.Add(int64(attempts - 1))
+			}
 			return res, stamp, attempts, err
 		}
 	}
@@ -568,6 +572,20 @@ func (kv *memKV) Watch(key, cur []byte) (<-chan struct{}, func()) {
 }
 
 func (kv *memKV) Close() {}
+
+// Clone: tests only: a copy of every key and of the version, as a store
+// copy that carries the heads over and starts its target at or above the
+// source's version (metad-kvcopy) leaves it.
+func (kv *memKV) Clone() KV {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	c := NewMemKV()
+	for k, v := range kv.data {
+		c.data[k] = append([]byte(nil), v...)
+	}
+	c.dirty, c.version = true, kv.version
+	return c
+}
 
 func (kv *memKV) ReadVersion() (int64, error) {
 	kv.mu.Lock()

@@ -26,6 +26,31 @@ func init() {
 	register("metad-gc", runMetadGC)
 	register("metad-reach", runMetadReach)
 	register("metad-stamp", runMetadStamp)
+	register("metad-kvcopy", runMetadKVCopy)
+	register("metad-init", runMetadInit)
+}
+
+// runMetadInit marks a blank store as a new deployment's, once: metad
+// refuses to start on a store that holds no volume and no marker (a wrong
+// DSN or cluster file, a wiped store). A store that holds anything is
+// refused here; metad marks one with volumes itself.
+func runMetadInit(args []string) error {
+	fs := flag.NewFlagSet("metad-init", flag.ExitOnError)
+	kvName := fs.String("kv", "pg", "store: pg | fdb")
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN) or FDB cluster file")
+	prefix := fs.String("prefix", "sfs", "key prefix")
+	fs.Parse(args)
+	kv, err := metad.OpenKV(*kvName, *cluster)
+	if err != nil {
+		return err
+	}
+	defer kv.Close()
+	id, err := metad.InitStore(kv, *prefix)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("initialized a new store: prefix %q is store %s\n", *prefix, id)
+	return nil
 }
 
 // runMetadReach prints the chunks (sha256 hex of raw bytes) the volumes'
@@ -41,15 +66,47 @@ func runMetadReach(args []string) error {
 	vols := fs.String("vol", "", "volume(s), comma separated")
 	all := fs.Bool("all", false, "every volume of the store")
 	count := fs.Bool("count", false, "print only the counts")
+	verify := fs.Bool("verify", false, "with -all: check that every chunk named can be read from the bucket (recipe and packs, loose object, or KV blob); fails when one cannot")
+	verifyRead := fs.Int("verify-read", 2000, "with -verify: also read this many chunks whole and check their hash")
+	s3End := fs.String("s3-endpoint", "", "with -verify: metad's -s3-endpoint; creds from env S3_ACCESS_KEY/S3_SECRET_KEY")
+	s3Region := fs.String("s3-region", "us-east-1", "with -verify: metad's -s3-region")
+	s3Bucket := fs.String("s3-bucket", "", "with -verify: metad's -s3-bucket")
+	s3Prefix := fs.String("s3-prefix", "", "with -verify: metad's -s3-prefix")
+	volRoot := fs.String("vol-root", "", "with -verify: metad's -vol-root")
 	fs.Parse(args)
 	if *vols == "" && !*all {
 		return fmt.Errorf("-vol or -all required")
+	}
+	if *verify && !*all {
+		return fmt.Errorf("-verify needs -all")
 	}
 	kv, err := metad.OpenKV(*kvName, *cluster)
 	if err != nil {
 		return err
 	}
 	defer kv.Close()
+	if *verify {
+		var legacy []string
+		if *vols != "" {
+			legacy = strings.Split(*vols, ",")
+		}
+		s3, err := metad.NewS3(*s3End, *s3Region, *s3Bucket, *s3Prefix, os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY"))
+		if err != nil {
+			return err
+		}
+		st, err := metad.VerifyChunks(kv, *prefix, legacy, s3, *volRoot, *verifyRead)
+		if err != nil {
+			return err
+		}
+		for _, m := range st.FirstMissing {
+			fmt.Fprintf(os.Stderr, "reach verify: unreadable: %s\n", m)
+		}
+		fmt.Fprintf(os.Stderr, "reach verify: inodes=%d chunks=%d blobs=%d read=%d missing=%d\n", st.Inodes, st.Chunks, st.Blobs, st.Read, st.Missing)
+		if st.Missing > 0 {
+			return fmt.Errorf("%d chunk(s) the metadata names cannot be read", st.Missing)
+		}
+		return nil
+	}
 	if *all {
 		var legacy []string
 		if *vols != "" {
@@ -358,4 +415,77 @@ func cgroupMemMax() int64 {
 		}
 	}
 	return 0
+}
+
+// runMetadKVCopy moves a stopped PostgreSQL store to another backend
+// (metad.CopyFromPg), then checks every volume of the two through metad's
+// read paths (metad.VerifyStores). Stop every metad of the source first;
+// start them on the target only after it reports verified. Without -apply
+// it checks the source, the target and their versions and counts.
+func runMetadKVCopy(args []string) error {
+	fs := flag.NewFlagSet("metad-kvcopy", flag.ExitOnError)
+	from := fs.String("from", os.Getenv("SFS_PG_DSN"), "source PostgreSQL DSN (default $SFS_PG_DSN)")
+	toKV := fs.String("to-kv", "fdb", "target store: fdb | pg")
+	to := fs.String("to", "", "target FDB cluster file (default /etc/foundationdb/fdb.cluster) or pg DSN")
+	apply := fs.Bool("apply", false, "copy and verify (default: check and count, change nothing)")
+	verifyOnly := fs.Bool("verify-only", false, "only compare the two stores (a copy made before)")
+	quiet := fs.Duration("quiet", 2*time.Minute, "refuse a source with a lease, lock or clock mark younger than this")
+	prefixes := fs.String("prefix", "", "metad prefixes to verify, comma-separated (default: those of the copied volumes)")
+	noFork := fs.Bool("no-fork", false, "skip the fork check of the verify")
+	par := fs.Int("parallel", 4, "volumes verified at once")
+	noVerify := fs.Bool("no-verify", false, "with -apply: stop after the copy and its byte read-back (digest), without the semantic verify (it reads every volume through metad: minutes on a large store)")
+	fs.Parse(args)
+	dst, err := metad.OpenKV(*toKV, *to)
+	if err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	defer dst.Close()
+	var pf []string
+	if *prefixes != "" {
+		pf = strings.Split(*prefixes, ",")
+	}
+	if !*verifyOnly {
+		st, err := metad.CopyFromPg(context.Background(), *from, dst, metad.CopyOptions{Apply: *apply, Quiet: *quiet})
+		// a refusal before the source was read (a metad connected) has no
+		// stamp: an advance printed from it would be below the source
+		if st.Mode != "" {
+			fmt.Printf("source: mode %s, stamp %d, %d volumes %v; %d kv rows, %d kvd rows folded into %d keys (%d kvd only), %d heads, %d backend keys skipped\n",
+				st.Mode, st.SrcStamp, st.Volumes, st.Prefixes, st.KVRows, st.KVDRows, st.DeltaKeys, st.DeltaOnly, st.Heads, st.Skipped)
+			fmt.Printf("target: version %d (advance to %d: fdbcli --exec 'advanceversion %d')\n", st.DstVersion, st.AdvanceTo(), st.AdvanceTo())
+		}
+		if err != nil {
+			return err
+		}
+		what := "dry run: would copy"
+		if *apply {
+			what = "copied and read back"
+		}
+		fmt.Printf("%s %d keys, %d bytes, digest %s\n", what, st.Keys, st.Bytes, st.Digest)
+		if !*apply {
+			return nil
+		}
+		if *noVerify {
+			fmt.Println("copied: the target holds exactly the exported keys (digest read back); semantic verify skipped (-no-verify)")
+			return nil
+		}
+		if pf == nil {
+			pf = st.Prefixes
+		}
+	}
+	src, err := metad.OpenKV("pg", *from)
+	if err != nil {
+		return fmt.Errorf("source: %w", err)
+	}
+	defer src.Close()
+	rep, err := metad.VerifyStores(src, dst, metad.VerifyOptions{Prefixes: pf, NoFork: *noFork, Parallel: *par})
+	fmt.Printf("verify: %d volumes, %d dirs, %d inodes, %d snapshots, %d forks, %d counters, %d rows: %d differences\n",
+		rep.Volumes, rep.Dirs, rep.Inodes, rep.Snapshots, rep.Forks, rep.Counters, rep.Rows, rep.Differences)
+	for _, s := range rep.Samples {
+		fmt.Println("  " + s)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println("verified: the target serves the same volumes")
+	return nil
 }

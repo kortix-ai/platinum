@@ -1295,7 +1295,8 @@ def policy_replace(ctx):
 def policy_hostnames(ctx):
     """allow_out hostnames + deny 0.0.0.0/0: the named host is reachable on 443 (SNI) and 80 (Host),
     *.github.com matches api.github.com but not github.com, everything else is blocked; a blocked
-    HTTP request is 403 with X-Platinum-Egress: blocked; DNS keeps working."""
+    HTTP request is 403 with X-Platinum-Egress: blocked; DNS resolves the allowed names and refuses
+    every other one (the host resolver, docs/networking.md "DNS under a default-deny policy")."""
     sid, _ = _new(ctx)
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/network",
                          {"allow_out": ["example.com", "*.github.com"], "deny_out": ["0.0.0.0/0"]})
@@ -1304,13 +1305,14 @@ def policy_hostnames(ctx):
     items = [["tls", "example.com", 443], ["tls", "api.github.com", 443], ["tls", "github.com", 443],
              ["tls", "www.cloudflare.com", 443], ["tls", V4_A, 443]]
     _until_reach(ctx, sid, items, [True, True, False, False, False], 25, "hostname allow-list")
-    r = _probe(ctx, sid, [["http", "http://example.com/"], ["http", "http://example.org/"], ["dns", "example.org"]])
+    # The blocked request goes to an address: example.org does not resolve under this policy.
+    r = _probe(ctx, sid, [["http", "http://example.com/"], ["http", f"http://{V4_A}/"], ["dns", "example.org"], ["dns", "example.com"]])
     if r[0].get("status") != 200:
         raise Fail(f"allowed host on port 80 -> {r[0]}")
     if r[1].get("status") != 403 or (r[1].get("egress") or "").lower() != "blocked":
         raise Fail(f"blocked HTTP request -> status {r[1].get('status')} X-Platinum-Egress={r[1].get('egress')!r} (docs: 403 + blocked)")
-    if not r[2].get("addrs"):
-        raise Fail(f"DNS under a hostname allow-list: {r[2]}")
+    if r[2].get("addrs") or not r[3].get("addrs"):
+        raise Fail(f"DNS under a hostname allow-list: example.org (not listed) {r[2]}, example.com (listed) {r[3]}")
     # Docs: Platinum resolves an allowed name itself, so a guest that dials another address while
     # claiming the name still lands on the named host (or nowhere), never on the address it dialed.
     spoof, real = _probe(ctx, sid, [["https_at", V4_A, "example.com"], ["https_at", V4_A, "one.one.one.one"]])

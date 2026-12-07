@@ -24,6 +24,13 @@ async function bulkOrg(): Promise<string> {
 }
 const FP = createHash('sha256').update(`chunks-int-${randomBytes(8).toString('hex')}`).digest('hex');
 const sha = (s: string) => createHash('sha256').update(`${FP}/${s}`).digest('hex');
+/** A sha that is, or is not, a catalog hook (first byte below 04). */
+function shaOf(s: string, hook: boolean): string {
+  for (let i = 0; ; i++) {
+    const h = sha(`${s}#${i}`);
+    if ((h < '04') === hook) return h;
+  }
+}
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -38,7 +45,6 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!DB_READY) return pg.end();
-  await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
   await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
@@ -48,7 +54,6 @@ afterAll(async () => {
   for (const h of [hostA, hostB]) await pg`DELETE FROM hosts WHERE id = ${h}`;
   await cleanupOrg(pg, orgId);
   for (const o of bulkOrgs) {
-    await pg`DELETE FROM volume_chunks WHERE org_id = ${o}`;
     await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${o}`;
     await cleanupOrg(pg, o);
   }
@@ -83,7 +88,8 @@ async function reported(orgId_: string, upload: string, refs: ReturnType<typeof 
 dbTest('a claim writes nothing: every new chunk is mine, a concurrent claim on this process waits, the first report wins and is inserted stored', async () => {
   const { claimChunks, resetClaimed } = await import('./chunks');
   resetClaimed();
-  const [c1, c2, c3] = ['c1', 'c2', 'c3'].map(sha);
+  // c1 is a hook: the only kind a claim holds for its first claimer.
+  const c1 = shaOf('c1', true), [c2, c3] = ['c2', 'c3'].map(sha);
   const p1 = sha('p1'), p2 = sha('p2');
   const a = await claimChunks(orgId, 'vc_up1', [{ sha: c1, raw: 1000 }, { sha: c2, raw: 1000 }], []);
   expect(new Map(a.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'mine'], [c2, 'mine']]));
@@ -94,7 +100,6 @@ dbTest('a claim writes nothing: every new chunk is mine, a concurrent claim on t
   const b = await claimChunks(orgId, 'vc_up2', [{ sha: c1, raw: 1000 }, { sha: c3, raw: 1000 }], []);
   expect(new Map(b.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'pending'], [c3, 'mine']]));
   expect(await refsRows(orgId, [c1, c2, c3])).toBe(0);
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${c1}, ${c2}, ${c3})`)[0]!.n).toBe(0);
   expect(await reported(orgId, 'vc_up1', [ref(c1, p1)])).toBe(1);
   // One tuple per chunk, in the refs table: inserted once, never updated.
   const xmax = async () => (await pg`SELECT xmax::text AS x, encode(pack_sha, 'hex') AS p FROM volume_chunk_refs WHERE org_id = ${orgId} AND sha = decode(${c1}, 'hex')`)[0];
@@ -112,6 +117,27 @@ dbTest('a claim writes nothing: every new chunk is mine, a concurrent claim on t
   const c9 = sha('c9');
   expect(await reported(orgId, 'vc_up4', [ref(c9, p2)])).toBe(1);
   expect((await claimChunks(orgId, 'vc_up5', [{ sha: c9, raw: 1000 }], []))[0]!.state).toBe('stored');
+});
+
+dbTest('a chunk that is not a hook is never held for another upload: its report need not record it, so nothing would end the wait', async () => {
+  const { claimChunks, resetClaimed } = await import('./chunks');
+  resetClaimed();
+  const anchor = shaOf('nh-anchor', false), inner = shaOf('nh-inner', false), hook = shaOf('nh-hook', true);
+  const pack = sha('nh-pack');
+  const ask = [{ sha: anchor, raw: 1000 }, { sha: inner, raw: 1000 }, { sha: hook, raw: 1000 }];
+  const a = await claimChunks(orgId, 'vc_nh1', ask, []);
+  expect(a.every((x) => x.state === 'mine')).toBe(true);
+  // A second upload before the first reports: only the hook waits.
+  const b = await claimChunks(orgId, 'vc_nh2', ask, []);
+  expect(new Map(b.map((x) => [x.sha, x.state]))).toEqual(new Map([[anchor, 'mine'], [inner, 'mine'], [hook, 'pending']]));
+  // The first upload stores all three in one pack: its report records the
+  // anchor (first in the pack) and the hook, and leaves the inner chunk out.
+  // The inner chunk used to stay held, answered pending to every writer for
+  // PENDING_TAKEOVER_MS, each of which waited out its PendingWait for it.
+  await reported(orgId, 'vc_nh1', [ref(anchor, pack), { ...ref(inner, pack), off: 300 }, { ...ref(hook, pack), off: 600 }]);
+  expect(await refsRows(orgId, [anchor, inner, hook])).toBe(2);
+  const c = await claimChunks(orgId, 'vc_nh3', ask, []);
+  expect(new Map(c.map((x) => [x.sha, x.state]))).toEqual(new Map([[anchor, 'stored'], [inner, 'mine'], [hook, 'stored']]));
 });
 
 dbTest('before the org\'s filter is loaded a claim looks every chunk up; after, only the ones it holds', async () => {
@@ -158,34 +184,6 @@ dbTest('a stale positive costs a lookup that finds nothing; a stale negative cos
   expect(await claimChunks(orgId, 'vc_s3', [{ sha: neg, raw: 1000 }], [])).toEqual([{ sha: neg, state: 'mine' }]);
   await chunkFilter.catchUpNow();
   expect(await claimChunks(orgId, 'vc_s3', [{ sha: neg, raw: 1000 }], [])).toEqual([{ sha: neg, state: 'stored', ref: ref(neg, negPack) }]);
-});
-
-dbTest('pending rows an earlier control plane claimed are still answered, and the report records the chunk in the refs table', async () => {
-  const { claimChunks, legacyFilter: chunkFilter, PENDING_TAKEOVER_MS } = await import('./chunks');
-  const fresh = sha('lp-fresh'), stale = sha('lp-stale'), own = sha('lp-own');
-  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len, updated_at) VALUES
-           (${orgId}, ${fresh}, 'pending', 'vc_old_a', 500, now()),
-           (${orgId}, ${stale}, 'pending', 'vc_old_b', 500, now() - make_interval(secs => ${PENDING_TAKEOVER_MS / 1000 + 5})),
-           (${orgId}, ${own}, 'pending', 'vc_lp', 500, now())`;
-  // Looked up (the filter is not loaded): another upload's live claim is
-  // pending, a dead one's is mine without a takeover write, its own is mine.
-  chunkFilter.reset();
-  const got = await claimChunks(orgId, 'vc_lp', [fresh, stale, own].map((s) => ({ sha: s, raw: 500 })), []);
-  expect(new Map(got.map((x) => [x.sha, x.state]))).toEqual(new Map([[fresh, 'pending'], [stale, 'mine'], [own, 'mine']]));
-  const [st] = await pg`SELECT owner FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${stale}`;
-  expect(st!.owner).toBe('vc_old_b');
-  // The filter reads pending rows too: once read, a live one is still looked up and waited on.
-  await chunkFilter.settled();
-  expect(chunkFilter.state(orgId)).toBe('ready');
-  expect((await claimChunks(orgId, 'vc_lp2', [{ sha: fresh, raw: 500 }], []))[0]!.state).toBe('pending');
-  // Whoever reports first records the chunk in the refs table, which a claim
-  // answers from; the old pending row is left to the reaper.
-  // Each in a pack of its own: the catalog keeps a pack's anchor (catalogKeep).
-  expect(await reported(orgId, 'vc_lp', [ref(stale, sha('lp-pack-a'), 500), ref(own, sha('lp-pack-b'), 500)])).toBe(2);
-  expect(await refsRows(orgId, [stale, own])).toBe(2);
-  const rows = await pg`SELECT state FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${stale}, ${own})`;
-  expect(rows.map((r: any) => r.state)).toEqual(['pending', 'pending']);
-  expect((await claimChunks(orgId, 'vc_lp3', [{ sha: own, raw: 500 }], []))[0]!.state).toBe('stored');
 });
 
 // Prod 2026-11-08/09: 79% of the reported chunks were not recorded. A report
@@ -268,18 +266,6 @@ dbTest('a stored row of another length is not the chunk: the writer stores its o
   expect(await claimChunks(orgId, 'vc_l2', [{ sha: c, raw: 200 }], [])).toEqual([]);
 });
 
-dbTest('pending claims past their end of life are reaped; stored rows stay', async () => {
-  const { reapPendingChunks, PENDING_REAP_MS } = await import('./chunks');
-  const old = sha('old-pending'), kept = sha('kept-stored');
-  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len) VALUES (${orgId}, ${old}, 'pending', 'vc_r1', 10)`;
-  await reported(orgId, 'vc_r1', [ref(kept, sha('kp'), 10)]);
-  await pg`UPDATE volume_chunks SET updated_at = now() - make_interval(secs => ${PENDING_REAP_MS / 1000 + 60}) WHERE org_id = ${orgId} AND sha IN (${old}, ${kept})`;
-  expect(await reapPendingChunks()).toBeGreaterThanOrEqual(1);
-  const rows = await pg`SELECT sha, state FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${old}, ${kept})`;
-  expect(rows.map((r: any) => r.sha)).toEqual([]);
-  expect(await refsRows(orgId, [kept])).toBe(1);
-});
-
 dbTest('only a host that commits a format 2 volume may use its catalog', async () => {
   const { hostClaimChunks, hostChunksStored } = await import('./hostApi');
   const v2 = await volume(2, hostA);
@@ -290,7 +276,15 @@ dbTest('only a host that commits a format 2 volume may use its catalog', async (
   expect((ok.body.chunks as any[])[0].state).toBe('mine');
   expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
   expect((await hostClaimChunks(hostA, body(v1))).status).toBe(409);
-  expect((await hostClaimChunks(hostA, { volumeId: v2, upload: 'x', chunks: [{ sha: 'nothex', raw: 1 }] })).status).toBe(400);
+  // A chunk it cannot look up is left out of the answer (the writer stores
+  // it); the rest of the claim is answered. A claim of a hook with raw 0 was
+  // refused whole (prod 2026-11-26..28).
+  const good = sha(`route-good-${v2}`);
+  const mixed = await hostClaimChunks(hostA, { volumeId: v2, upload: newCommitId(),
+    chunks: [{ sha: 'nothex', raw: 1 }, { sha: sha('raw-zero'), raw: 0 }, { sha: good, raw: 4096 }] });
+  expect(mixed.status).toBe(200);
+  expect((mixed.body.chunks as any[]).map((c) => [c.sha, c.state])).toEqual([[good, 'mine']]);
+  expect((await hostClaimChunks(hostA, { volumeId: v2, upload: 'x', chunks: 'nope' })).status).toBe(400);
   // A mount on another host makes that host an authority too.
   const sbxMount = `vm_${randomBytes(8).toString('hex')}`;
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, state)
@@ -496,8 +490,8 @@ dbTest('with every catalog connection busy: requests are unaffected, a claim ans
   // A row the claim would drop: its pack is gone.
   const kept = sha('left-undone');
   const pack = sha('left-undone-pack');
-  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len, pack_sha, frame_off, frame_stored, frame_raw, frame_at, updated_at)
-           VALUES (${orgId}, ${kept}, 'stored', 'x', 100, ${pack}, 0, 10, 100, 0, now())`;
+  await pg`INSERT INTO volume_chunk_refs (org_id, sha, pack_sha, frame_off, frame_stored, frame_raw, frame_at, raw_len)
+           VALUES (${orgId}, decode(${kept}, 'hex'), decode(${pack}, 'hex'), 0, 10, 100, 0, 100)`;
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   const held = Array.from({ length: CATALOG_DB_MAX }, () => catalogDb().transaction(async () => { await gate; }));
@@ -520,8 +514,7 @@ dbTest('with every catalog connection busy: requests are unaffected, a claim ans
   release();
   await Promise.all(held);
   await Bun.sleep(300); // the queued transaction has its connection now
-  const rows = await pg`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${kept}`;
-  expect(rows.length).toBe(1);
+  expect(await refsRows(orgId, [kept])).toBe(1);
 }, 30_000);
 
 // The filter's table read sends one row per org a page range holds, its prefixes end to end (2026-11-16: a

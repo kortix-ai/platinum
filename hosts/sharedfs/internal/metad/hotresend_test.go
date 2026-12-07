@@ -22,11 +22,22 @@ func (c *tc) sendIDData(r wire2.ReqL) *wire2.RespL {
 		c.t.Error(err)
 		return nil
 	}
+	return c.wait(ch, r.Op)
+}
+
+// hotQueueOnly: every conditional publish of the test goes through the
+// hot-file queue, a lone one too (no shared group, sgroup.go casSolo).
+func hotQueueOnly(t *testing.T) {
+	testNoCasSolo.Store(true)
+	t.Cleanup(func() { testNoCasSolo.Store(false) })
+}
+
+func (c *tc) wait(ch chan *wire2.RespL, op string) *wire2.RespL {
 	select {
 	case resp := <-ch:
 		return resp
 	case <-time.After(30 * time.Second):
-		c.t.Errorf("timeout waiting for %s", r.Op)
+		c.t.Errorf("timeout waiting for %s", op)
 		return nil
 	}
 }
@@ -41,6 +52,7 @@ func (c *tc) sendIDData(r wire2.ReqL) *wire2.RespL {
 // reported as lost, so the client's view (and the checker's model) misses
 // a version of the file.
 func TestHotCASResendOfWinGetsTheWin(t *testing.T) {
+	hotQueueOnly(t)
 	for _, stage := range []string{"admit", "txn"} { // fast-fail path, doomed path
 		t.Run(stage, func(t *testing.T) {
 			e := newEnv(t, nil)
@@ -107,6 +119,7 @@ func TestHotCASReplayedWinDoesNotAnswerParkedLoser(t *testing.T) {
 	old := hotTurn
 	hotTurn = time.Second // a turn outlasts the test's steps: the loser stays parked
 	t.Cleanup(func() { hotTurn = old })
+	hotQueueOnly(t)
 	e := newEnv(t, nil)
 	a := e.dial("hv", "A", false, "")
 	b := e.dial("hv", "B", false, "")

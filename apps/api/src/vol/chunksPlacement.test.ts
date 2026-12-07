@@ -130,9 +130,18 @@ describe('chunk catalog bodies', () => {
   const s = 'a'.repeat(64);
   test('claims are bounded and shas are hex', () => {
     expect(ChunkClaimBody.safeParse({ volumeId: 'v', upload: 'vc_1', chunks: [{ sha: s, raw: 10 }] }).success).toBe(true);
-    expect(ChunkClaimBody.safeParse({ volumeId: 'v', upload: 'vc_1', chunks: [{ sha: 'A'.repeat(64), raw: 10 }] }).success).toBe(false);
-    expect(ChunkClaimBody.safeParse({ volumeId: 'v', upload: 'vc_1', chunks: [{ sha: s, raw: 0 }] }).success).toBe(false);
+    expect(ChunkClaimBody.parse({ volumeId: 'v', upload: 'vc_1', chunks: [{ sha: 'A'.repeat(64), raw: 10 }] }).chunks).toEqual([]);
+    expect(ChunkClaimBody.parse({ volumeId: 'v', upload: 'vc_1', chunks: [{ sha: s, raw: 0 }] }).chunks).toEqual([]);
     expect(ChunkClaimBody.safeParse({ volumeId: 'v', upload: 'vc_1', chunks: Array.from({ length: 4097 }, () => ({ sha: s, raw: 1 })) }).success).toBe(false);
+  });
+
+  test('a bad chunk is left out of its claim, never refuses the rest', () => {
+    const b = 'b'.repeat(64);
+    const got = ChunkClaimBody.parse({
+      volumeId: 'v', upload: 'vc_1',
+      chunks: [{ sha: s, raw: 10 }, { sha: b, raw: 0 }, { sha: 'A'.repeat(64), raw: 5 }, { sha: b, raw: 1e9 }, null, { sha: b, raw: 7 }],
+    });
+    expect(got.chunks).toEqual([{ sha: s, raw: 10 }, { sha: b, raw: 7 }]);
   });
 
   test('a stored ref must lie inside its frame', () => {

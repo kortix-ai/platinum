@@ -31,8 +31,8 @@ import { mountKey, notifyVol } from './events';
 import { createPhaseClock } from '../createPhaseClock';
 import { classifyMountFailure, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import {
-  hostCanMount, hostServesSharedfs, hostVolFacts, isHeld, mountsWithNames, OPTIONAL_DEPARTING_WAIT_MS, optionalSubimageWaitMs, prepareOne, privateMountRefusal,
-  runsPrivate, volMountPayload, type HeldRequest, type MountRow, type MountSpec,
+  assertMountedImagesCurrent, hostCanMount, hostServesSharedfs, hostVolFacts, isHeld, mountedImages, mountsWithNames, OPTIONAL_DEPARTING_WAIT_MS,
+  optionalSubimageWaitMs, prepareOne, privateMountRefusal, runsPrivate, volMountPayload, type HeldRequest, type MountRow, type MountSpec,
 } from './mounts';
 import type { ShareMode } from './nodeShare';
 
@@ -98,8 +98,12 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
   // A guest built before volumes cannot mount anything, and no retry changes
   // the guest: held failed once and never retried (retry_at null), with the fix
   // in the message. prod saw ~2,100 retries a week from ~18 such sandboxes.
-  const noSupport = code === 'template_lacks_volume_support';
-  const d: HoldDecision = noSupport
+  // So is a guest whose agent predates shared volumes (vol/sharedfs.ts GUEST_LACKS_SHARE).
+  const noShare = code === 'template_lacks_shared_volume_support';
+  const noSupport = code === 'template_lacks_volume_support' || noShare;
+  const d: HoldDecision = noShare
+    ? { state: 'failed', code, error: (await import('./sharedfs')).GUEST_LACKS_SHARE_MSG, detail: {} }
+    : noSupport
     ? { state: 'failed', code, error: "this sandbox's template was built before volumes were available; build a new template from any image and create the sandbox from it", detail: {} }
     : { state: 'pending', code, error: String(f.error ?? 'the host could not attach the mount').slice(0, 1000), detail: {} };
   const attempts = Number(row.m.attempts ?? 0) + 1;
@@ -199,6 +203,14 @@ async function retryHeld(mountId: string): Promise<boolean> {
     if (prepared.sharedfs && !hostServesSharedfs(await hostVolFacts(sbx.hostId))) {
       throw withHoldCode(new VolConflict(503, 'sharedfs_unavailable', "this sandbox's host does not serve shared volumes right now"), 'host_cannot_mount');
     }
+    if (prepared.sharedfs) {
+      // A guest that cannot mount shares never will: held failed for good.
+      const sfs = await import('./sharedfs');
+      if (!(await sfs.guestCanShare(m.sandboxId, sbx.templateId))) {
+        await rehold(m, { state: 'failed', code: sfs.GUEST_LACKS_SHARE, error: sfs.GUEST_LACKS_SHARE_MSG, detail: {} }, null, { final: true });
+        return false;
+      }
+    }
     const { shareColumns } = await import('./nodeShare');
     const { enqueueHostCommand } = await import('../hostCommandPolicy');
     const hostId = sbx.hostId;
@@ -209,6 +221,11 @@ async function retryHeld(mountId: string): Promise<boolean> {
       if (!cur || cur.unmountedAt || !isHeld(cur) || (cur.state !== 'pending' && cur.state !== 'failed')) return false;
       // The one-writer checks a hot attach makes, under the same lock.
       await (await import('./rootVolume')).assertAttachBeside(tx, prepared.vol);
+      // The image it was prepared with is still its version's, read as an
+      // attach reads it (mounts.ts mountedImages): the held row names no
+      // version, so a redaction does not see it as a blocker until this
+      // transaction gives it one.
+      await assertMountedImagesCurrent(tx, mountedImages([prepared]));
       const sfs = prepared.sharedfs ? await import('./sharedfs') : null;
       if (sfs) await sfs.admitSharedfsWriter(tx, prepared.vol.id, prepared.readOnly, [m.id]);
       const share = sfs ? { ...sfs.SHAREDFS_SHARE_COLUMNS } : shareColumns(spec.share);

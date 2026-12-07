@@ -157,7 +157,9 @@ func PgStats() map[string]any {
 		"watch_keys": pgStats.watchKeys.Load(), "watch_full": pgStats.watchFull.Load(),
 		"notify_sent": pgStats.notifySent.Load(), "notify_got": pgStats.notifyGot.Load(), "watch_live": pgWatchLive.Load(),
 		"lock_wait": pgLockWait.pcts(), "prerun": pgPreRun.pcts(), "prerun_stale_tags": pgStaleTagsOut(), "group_fns": pgsGroupSize.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
-		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load()}
+		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load(),
+		"read_trips": pgTrips.read.Load(), "lock_trips": pgTrips.start.Load(), "commit_trips": pgTrips.commit.Load(),
+		"groups": pgTrips.groups.Load(), "group_fast": pgTrips.fast.Load(), "group_fast_miss": pgTrips.fastMiss.Load()}
 }
 
 const pgSchema = `
@@ -344,7 +346,7 @@ func (k *pgKV) Close() { k.w.close(); k.pool.Close(); k.hi.Close() }
 
 // ---------------- key classes ----------------
 
-var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true, "qa": true, "opdone": true} // qa: quota.go; opdone: TrimOps
+var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true, "qa": true, "opdone": true, "lkn": true} // qa: quota.go; opdone: TrimOps; lkn: locks.go
 
 // bell: a recall doorbell (lease.go rqbell), the key every client session's
 // recall watcher watches; a commit that writes one notifies the watchers.
@@ -493,6 +495,11 @@ type pgTx struct {
 	needPart        int            // a head read of a partition not locked: retry with it
 	groupHead       int64          // pgs: set these partitions' head rows to groupHead at commit
 	groupParts      []int
+	// pgs: gstart opens the transaction in the first batch in place of
+	// BEGIN (a group's BEGIN, heads and stamp ride its pre-run's first
+	// reads); guard is sent at the head of the commit batch (the partition
+	// lock and the check that the heads did not move, kv_pgs.go)
+	gstart, guard func(b *pgx.Batch) func(br pgx.BatchResults) error
 }
 
 type pgFut struct {
@@ -789,8 +796,11 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	b := &pgx.Batch{}
 	first := !t.began
+	var readStart func(br pgx.BatchResults) error
 	if first {
-		if pgGroup {
+		if t.gstart != nil {
+			readStart = t.gstart(b)
+		} else if pgGroup {
 			// heads are rows written by the groups: exact for the snapshot, no lock
 			b.Queue(t.readIso)
 			b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads`)
@@ -856,8 +866,8 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	for _, r := range pend {
 		switch r.kind {
-		case 'h':
-			// answered from xmin
+		case 'h', 'H':
+			// answered from xmin / the group's start
 		case 'g', 'x':
 			if !multi {
 				b.Queue(`SELECT v FROM kv WHERE k=$1`, r.key)
@@ -891,7 +901,12 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	br := t.conn.SendBatch(t.ctx, b)
 	err := func() error {
-		if first {
+		if first && readStart != nil {
+			if err := readStart(br); err != nil {
+				return err
+			}
+			t.began = true
+		} else if first {
 			if _, err := br.Exec(); err != nil {
 				return err
 			}
@@ -960,6 +975,14 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	if err != nil {
 		pe := wrapPg(err, tail != nil)
+		if errors.Is(err, errHeadMoved) {
+			// the guard failed: the batch stopped there, nothing committed
+			pe = &pgErr{err: err, code: "head", retry: true}
+		} else if errors.Is(err, errLockTime) {
+			// lock_timeout at the head of the batch: nothing committed;
+			// a deadline, as a group out of its time (groupUpdate)
+			pe = &pgErr{err: err, code: "55P03", retry: true}
+		}
 		t.berr = pe
 		for _, r := range pend {
 			if !r.done {
@@ -974,6 +997,8 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 	r.done = true
 	switch r.kind {
+	case 'H':
+		return nil // a group's head: answered by its start (kv_pgs.go headFut)
 	case 'h':
 		if pgCommitOrder {
 			p := partOf(r.key)
@@ -1207,11 +1232,18 @@ var pgLockHold, pgLockWait, pgSnapWait, pgPreRun tring
 
 // pgTrips: round trips to Postgres (reads inside transactions, commit
 // batches, group starts) and functions run (pgs), for per-op counts
-// pre: read round trips of group pre-runs (before the lock); preOK /
-// preStale: pre-run fns accepted as run / re-run under the lock.
+// pre: read round trips of group pre-runs (before the lock; the first one
+// also opens the group's transaction); start: lock round trips (a group
+// whose heads moved before its commit); preOK / preStale: pre-run fns
+// accepted as run / re-run under the lock. groups: group transactions of
+// volume partitions; fast: those committed in the commit batch that took
+// the lock; fastMiss: those whose heads had moved (the batch rolled back,
+// the group went on under the lock). Round trips per group: (pre + read +
+// start + commit) / groups.
 var pgTrips struct {
 	read, commit, start, fns, reruns, deferred, multiGets atomic.Int64
 	pre, preOK, preStale, preSame                         atomic.Int64
+	groups, fast, fastMiss                                atomic.Int64
 }
 
 func pgStatsLogger() {
@@ -1223,11 +1255,12 @@ func pgStatsLogger() {
 		log.Printf("pgstat updates=%d retries=%d ser_fail=%d d_updates=%d d_retries=%d d_serfail=%d deadlock=%d unknown=%d multipart=%d "+
 			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d group_deferred=%d "+
 			"polls=%d watch_keys=%d watch_full=%d notify_sent=%d notify_got=%d watch_live=%d "+
-			"prerun_trips=%d prerun_ok=%d prerun_stale=%d prerun_same_head=%d lock_trips=%d group_starts=%d",
+			"prerun_trips=%d prerun_ok=%d prerun_stale=%d prerun_same_head=%d read_trips=%d lock_trips=%d commit_trips=%d groups=%d group_fast=%d group_fast_miss=%d",
 			u, r, sf, u-lastU, r-lastR, sf-lastS, pgStats.deadlock.Load(), pgStats.unknown.Load(), pgStats.multiPart.Load(),
 			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load(), pgTrips.deferred.Load(),
 			pgStats.polls.Load(), pgStats.watchKeys.Load(), pgStats.watchFull.Load(), pgStats.notifySent.Load(), pgStats.notifyGot.Load(), pgWatchLive.Load(),
-			pgTrips.pre.Load(), pgTrips.preOK.Load(), pgTrips.preStale.Load(), pgTrips.preSame.Load(), pgTrips.read.Load(), pgTrips.start.Load())
+			pgTrips.pre.Load(), pgTrips.preOK.Load(), pgTrips.preStale.Load(), pgTrips.preSame.Load(), pgTrips.read.Load(), pgTrips.start.Load(), pgTrips.commit.Load(),
+			pgTrips.groups.Load(), pgTrips.fast.Load(), pgTrips.fastMiss.Load())
 		lastU, lastR, lastS = u, r, sf
 	}
 }
@@ -1293,6 +1326,10 @@ func (t *pgTx) commit() (uint64, []string, error) {
 	var cparts []int
 	var lockedAtUs int64
 	tail := func(b *pgx.Batch) func(br pgx.BatchResults) error {
+		var readGuard func(br pgx.BatchResults) error
+		if t.guard != nil {
+			readGuard = t.guard(b)
+		}
 		n := 0
 		for _, c := range t.cleared {
 			b.Queue(`DELETE FROM kv WHERE k>=$1 AND k<$2`, c[0], c[1])
@@ -1428,6 +1465,11 @@ func (t *pgTx) commit() (uint64, []string, error) {
 		}
 		b.Queue(`COMMIT`)
 		return func(br pgx.BatchResults) error {
+			if readGuard != nil {
+				if err := readGuard(br); err != nil {
+					return err
+				}
+			}
 			for i := 0; i < nPre; i++ {
 				if _, err := br.Exec(); err != nil {
 					return err

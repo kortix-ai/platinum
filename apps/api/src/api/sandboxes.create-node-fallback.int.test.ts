@@ -14,6 +14,7 @@ import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
 import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
 import { GUEST_VOL_CAP } from '../vol/mounts';
+import { GUEST_SHARE_CAP } from '../vol/sharedfs';
 import { sandboxesRoute } from './sandboxes';
 import * as hostCommandPolicy from '../hostCommandPolicy';
 import { sql } from 'drizzle-orm';
@@ -51,7 +52,7 @@ beforeAll(async () => {
                             metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', sharedfsV: 1 })}
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
-  await pg`UPDATE templates SET org_id = ${ORG}, guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${TPL}`;
+  await pg`UPDATE templates SET org_id = ${ORG}, guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_SHARE_CAP])}, guest_caps_at = now() WHERE id = ${TPL}`;
   const id = newVolumeId(), head = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)

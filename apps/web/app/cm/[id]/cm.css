@@ -62,3 +62,44 @@
 .landing-root .pt-cm-foot::before { content: ''; position: absolute; top: 0; left: 24px; right: 24px; border-top: var(--pt-hair); }
 .landing-root .pt-cm-foot a { color: var(--pt-400); text-decoration: none; }
 .landing-root .pt-cm-foot a:hover { color: var(--pt-100); }
+
+/* ── on the site's cell grid (2026-11-30, the owner's call) ─────────────────────────────────────────────────────
+   The page keeps its quiet single column, but as cells: the logo bar, the copy, the card's photo and the footer are
+   rounded cells 1px apart on the lighter ground, like every other page. Inter throughout, as on the landing; only
+   the code keeps its own face. */
+.landing-root.pl-root.pt-cm { gap: 1px; padding: 1px; background: var(--pl-gap); }
+.landing-root.pl-root.pt-cm, .landing-root.pl-root.pt-cm :not(pre, code, pre *, code *, svg, svg *, .pt-brand-link *, .pt-frame *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pl-root.pt-cm > :is(.pt-cm-top, .pt-cm-foot) {
+  max-width: none; margin: 0; background: var(--pl-cell); border-radius: var(--pl-r);
+  padding-left: clamp(20px, 4vw, 48px); padding-right: clamp(20px, 4vw, 48px);
+}
+.landing-root.pl-root.pt-cm > .pt-cm-col { max-width: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.landing-root.pl-root.pt-cm .pt-cm-grid { flex: 1; gap: 1px; grid-template-columns: minmax(0, 1fr); }
+.landing-root.pl-root.pt-cm .pt-cm-main {
+  background: var(--pl-cell); border-radius: var(--pl-r); padding: clamp(40px, 6vw, 80px) clamp(20px, 4vw, 48px);
+}
+@media (min-width: 1024px) {
+  .landing-root.pl-root.pt-cm .pt-cm-grid { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: stretch; }
+  .landing-root.pl-root.pt-cm .pt-cm-main { display: flex; flex-direction: column; justify-content: center; }
+  .landing-root.pl-root.pt-cm .pt-cm-main > * { max-width: 600px; width: 100%; }
+  .landing-root.pl-root.pt-cm .pt-cm-photo {
+    background: var(--pl-cell); border-radius: var(--pl-r); overflow: clip;
+    padding: clamp(32px, 4vw, 48px); justify-items: center; align-content: center;
+  }
+}
+/* the "For n8n" band reads as the landing's eyebrow */
+.landing-root.pl-root.pt-cm .pt-band { border: 0; padding: 0; margin: 0 0 14px; }
+.landing-root.pl-root.pt-cm .pt-band::after { display: none; }
+.landing-root.pl-root.pt-cm .pt-band .pt-label { font-size: 15px; letter-spacing: 0; text-transform: none; color: var(--pt-400); }
+.landing-root.pl-root.pt-cm .pt-band .pt-label::before { content: '// '; color: var(--pt-accent); }
+.landing-root.pl-root.pt-cm .pt-cm-h1 { font-weight: 600; letter-spacing: -0.035em; }
+/* the two choices and the small labels read as sentences, not as stamped caps */
+.landing-root.pl-root.pt-cm :is(.pt-cm-act-t, .pt-cm-act-s, .pt-cm-or, .pt-cm-photo figcaption, .pt-cm-foot) { text-transform: none; letter-spacing: 0; }
+.landing-root.pl-root.pt-cm .pt-cm-act-t { font-size: 15px; }
+.landing-root.pl-root.pt-cm .pt-cm-act-s { font-size: 13px; }
+.landing-root.pl-root.pt-cm .pt-cm-or { font-size: 13px; color: var(--pt-500); }
+.landing-root.pl-root.pt-cm .pt-cm-photo figcaption { font-size: 12px; }
+.landing-root.pl-root.pt-cm .pt-cm-foot { font-size: 13px; padding-top: 20px; padding-bottom: 20px; }
+.landing-root.pl-root.pt-cm .pt-cm-foot::before { display: none; }

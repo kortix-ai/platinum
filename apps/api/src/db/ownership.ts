@@ -45,6 +45,23 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',
+  // what an org's auto browsers learned per site: used by its browsers in every region.
+  // Through dbGlobal (browsers/auto.ts).
+  'browser_site_routes',
+  // an org's own Web Bot Auth signing keys: used by its browsers in any region and
+  // served in its public key directory from any region. Through dbGlobal
+  // (browsers/signingKeys.ts).
+  'browser_signing_keys',
+  // an org's Chrome extensions: attached to its browsers in any region. Through dbGlobal
+  // (browsers/extensions.ts).
+  'browser_extensions',
+  // an org's browser login credentials (sealed username, password, TOTP secret): used by its
+  // browsers in any region. Through dbGlobal (browsers/credentials.ts).
+  'browser_credentials',
+  // OIDC trusts: which CI tokens may be exchanged for an org's short-lived
+  // API key. Global beside the api_keys the exchange mints, through dbGlobal
+  // (oidc/service.ts).
+  'oidc_trusts',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
@@ -93,7 +110,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
   'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
-  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
+  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'sandbox_process_idempotency_keys', 'snapshots',
   // each running cell's celld /state, as this region's hosts report it (cellStates.ts)
   'cell_states',
   // in-flight create admissions: counted with this region's sandboxes rows
@@ -101,6 +118,12 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
+  // a browser's CAPTCHA solves: with the browser, and with the billing_events they charge
+  'browser_captcha_solves',
+  // a browser's lifecycle events: written with the browser row they number
+  'browser_events',
+  // a browser's recordings and their chunks: with the browser, in its region's bucket
+  'browser_recordings', 'browser_recording_chunks',
   // a runner VM is its sandbox plus a GitHub job: written where the sandbox is.
   // The org's GitHub link and repositories sit with them, so one transaction
   // covers a webhook delivery; runners run in the region that holds the link.
@@ -108,6 +131,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'runner_webhook_deliveries', 'runner_spawn_failures', 'runner_abuse_flags',
   // a runner VM's CPU and memory samples, read from its sandbox row
   'runner_metric_points',
+  // a job's start trace: written beside the job and the VM that ran it
+  'runner_trace_spans',
   // a sticky disk and its leases name volumes, which are regional: with the VMs that mount them
   'runner_sticky_disks', 'runner_sticky_leases',
   // test analytics: written by the runner VMs' uploads, read beside their jobs
@@ -142,7 +167,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // Volumes v1: commit chain, mounts, write intents, the merge FIFO and derived
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
-  'volume_drive_log', 'volume_retention_marks',
+  'volume_drive_log', 'volume_retention_marks', 'volume_commit_redactions',
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_pending_commits', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
   // A volume's connected bucket, its per-object sync records and its sync runs.
   'volume_sources', 'volume_source_objects', 'volume_source_runs',

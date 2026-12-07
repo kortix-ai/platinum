@@ -2,6 +2,7 @@
 // grouped by resource, with method chips. Data comes straight from the same
 // source the sidebar uses, so it can never list a dead endpoint.
 import Link from 'next/link';
+import { BracketsAngle } from '@phosphor-icons/react/dist/ssr';
 import { source } from '@/lib/source';
 
 const METHOD_ORDER = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
@@ -13,6 +14,8 @@ const GROUP_TITLES: Record<string, string> = {
   inference: 'Inference',
   platform: 'Platform',
 };
+/** A group's heading: its title, or its key with a capital. */
+const groupTitle = (key: string) => GROUP_TITLES[key] ?? key.charAt(0).toUpperCase() + key.slice(1);
 
 export function ApiIndex() {
   const ops = source
@@ -45,8 +48,11 @@ export function ApiIndex() {
   return (
     <main className="pt-index">
       <header className="pt-index-hero">
-        <div className="pt-index-eyebrow">API Reference</div>
-        <h1 className="pt-index-title">API reference</h1>
+        <span className="pt-docs-eyebrow pt-index-chip">
+          <span className="pt-docs-eyebrow-icon" aria-hidden><BracketsAngle /></span>
+          <span>API reference</span>
+        </span>
+        <h1 className="pt-index-title">Every endpoint, <strong>with a live playground.</strong></h1>
         <p className="pt-index-lede">
           Every endpoint of the Platinum REST API, generated from the OpenAPI spec. Open any
           operation and send a real request from the playground.
@@ -54,12 +60,11 @@ export function ApiIndex() {
       </header>
 
       {ordered.map(([key, list]) => (
-        <section key={key} className="pt-index-section">
-          <div className="pt-index-label">
-            <span>{GROUP_TITLES[key] ?? key}</span>
-            <span className="pt-index-rule" aria-hidden />
+        <section key={key} className="pt-api-cell" aria-label={groupTitle(key)}>
+          <h2 className="pt-index-h2 pt-api-h2">
+            {groupTitle(key)}
             <span className="pt-api-count">{list.length}</span>
-          </div>
+          </h2>
           <div className="pt-api-list">
             {list.map((op) => (
               <Link key={op.url} href={op.url} className="pt-api-row">

@@ -1,0 +1,179 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "net-fair-share",
+  "pr": 4023,
+  "commit": "8fe95049b1835082b0cbd39936a60215a5f496e8",
+  "claim": "With PT_NET_FAIR_LINK_MBPS set, a guest alone downloads at up to 85% of the host link (rig: 512 to 853 Mb/s) and busy guests split it equally; unset, nothing changes.",
+  "rollback": "Remove PT_NET_FAIR_LINK_MBPS from /etc/platinum/host.env and restart this build: the pt-br0 RX root goes at once and the pt-fair-tx IFB goes with the last guest that redirects into it; or infra/net-fairshare.sh teardown at a drain; then revert the PR.",
+  "metrics": [
+    {
+      "name": "one runner VM alone, 1 GB download from ping.online.net, PT_VM_NET_MBPS=500, fair-share link 1050",
+      "unit": "Mb/s",
+      "before": 512.0,
+      "after": 852.9,
+      "n": 3,
+      "where": "bench",
+      "source": "rig allen-metal, 2 vCPU / 8 GiB runner VM, median of 3: main host-agent 9ae94c6053f7 in ~/ci-wf/wf/net/net-fair-share/runs/base-single-020924.txt (511.5, 512.0, 512.4), the branch's first build with PT_NET_FAIR_LINK_MBPS=1050 in runs/fair-single-023655.txt (852.9 x3)"
+    },
+    {
+      "name": "one runner VM alone, runnersbench download",
+      "unit": "MB/s",
+      "before": 60.2,
+      "after": 104.7,
+      "n": 3,
+      "where": "bench",
+      "source": "same runs as the 1 GB download metric, test rb: base-single-020924.txt (60.35, 60.18, 59.76) and fair-single-023655.txt (105.25, 103.80, 104.69), median"
+    },
+    {
+      "name": "one runner VM alone, iperf3 RX, 4 streams",
+      "unit": "Mb/s",
+      "before": 506,
+      "after": 853,
+      "n": 3,
+      "where": "bench",
+      "source": "same runs, test ip-rx: base-single-020924.txt (506, 505, 506) and fair-single-023655.txt (853 x3), median"
+    },
+    {
+      "name": "one runner VM alone, iperf3 TX, 4 streams (the TX ceiling stays at PT_VM_NET_MBPS)",
+      "unit": "Mb/s",
+      "before": 505,
+      "after": 478,
+      "n": 3,
+      "where": "bench",
+      "source": "same runs, test ip-tx: base-single-020924.txt (504, 505, 505, 0 retransmits) and fair-single-023655.txt (478 x3, 1650-2251 retransmits), median"
+    },
+    {
+      "name": "branch with PT_NET_FAIR_LINK_MBPS unset against main, 1 GB download from ping.online.net",
+      "unit": "Mb/s",
+      "before": 512.0,
+      "after": 512.4,
+      "n": 3,
+      "where": "bench",
+      "source": "rig allen-metal: main in runs/base-single-020924.txt (511.5, 512.0, 512.4) against the branch build with the flag unset in runs/off-single-023043.txt (512.4, 512.0, 512.8), median"
+    },
+    {
+      "name": "three runner VMs downloading at once, per VM (the guest budget of 892 Mb/s is split)",
+      "unit": "Mb/s",
+      "before": 497.9,
+      "after": 281.4,
+      "n": 9,
+      "where": "bench",
+      "source": "rig allen-metal, 3 VMs x 3 rounds of 30 s: main in runs/base-cdl-contend-022047.txt (494.4-498.7), fair-share in runs/fair-cdl-contend-024137.txt (231.9-307.4), median of the 9 per-VM rates"
+    },
+    {
+      "name": "runner VM booted after a fair-share rollback with older guests live, iperf3 RX",
+      "unit": "Mb/s",
+      "before": 270,
+      "after": 503,
+      "n_before": 3,
+      "n_after": 1,
+      "where": "bench",
+      "source": "combined check on jang with #4025 merged in: 3a32eb4ac (merge 6ba19120d) in ~/ci-wf/wf/net/net-combined/runs/stale-off-rx.txt (270, 270, 271: stuck in the stale HTB default class), 8fe95049b (merge 49fb768f3) in runs/v2-B3-new-rx.txt (503, its own CH cap)"
+    },
+    {
+      "name": "prod-like HTTPS check-in p99 while 3 VMs saturate an emulated 1050 Mb/s port",
+      "unit": "ms",
+      "before": 309.6,
+      "after": 108.8,
+      "n": 3,
+      "where": "bench",
+      "source": "python3 -I ~/ci-wf/wf/net/net-hb-saturation/analyze.py runs/main-050132 and runs/fair-share-044959: cf p99 per 100 s burst, main 479.5 / 296.9 / 309.6, fair-share 38.1 / 123.8 / 108.8, median of the 3 bursts"
+    },
+    {
+      "name": "worst CP-side heartbeat age during the same saturation bursts",
+      "unit": "s",
+      "before": 5.0,
+      "after": 5.03,
+      "n": 3,
+      "where": "bench",
+      "source": "same analyze.py runs, max of hb_allen/hb_jang age_max_s over the 3 bursts; agent_heartbeat_failures 0 in both; the beat runs every 5 s"
+    },
+    {
+      "name": "three VMs at once with #4025 also on, iperf3 RX per VM, Jain index 1.000",
+      "unit": "Mb/s",
+      "after": 270,
+      "n": 3,
+      "where": "bench",
+      "source": "combined check on jang, 8fe95049b merged with 163bd52aa (merge 49fb768f3), PT_NET_FAIR_LINK_MBPS=1000: ~/ci-wf/wf/net/net-combined/runs/v2-both-on-rx.txt (271, 270, 270), iperf3 20 s 2 streams to a private sink"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_fairshare_test.go::TestFairShareRaisesCHBucketOnlyWhenActive",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestFairShareRaisesCHBucketOnlyWhenActive -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With vm_ratelimit.go from origin/main: 'active: bucket 500, want the 892 guest budget'; CH's --net still had bw_size=62500000, so tc could never give a guest more than 500 Mb/s."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_fairshare_review_test.go::TestFairOffRollbackDropsRxRootAndRetriesIFB",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestFairOffRollbackDropsRxRootAndRetriesIFB -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With vm_fairshare.go from 3a32eb4ac (before the rollback fix) the package does not build: undefined fairOffPending and fairRemoveRxRoot, the rollback retry this test drives does not exist."
+    },
+    {
+      "id": "infra/test/host-install-net-carry.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/host-install-net-carry.test.sh (10 passed, 0 failed)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With infra/scripts/host-install.sh from origin/main: 4 passed, 6 failed (odd keys, env setting lost, env overrode the host): a reinstall dropped PT_NET_FAIR_* from host.env."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent: Fair|PrepareTapNetwork|TapNet",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'Fair|PrepareTapNetwork|TapNet' -count=1 -v (22 pass; TestFairShareNetns skips without root)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_network.py::network.fair_share_concurrent_downloads",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check network.fair_share_concurrent_downloads (rig run 20261205T000432-248793, pool fast: solo 513.0 Mb/s, three at once 483.0/511.9/512.1, Jain 0.999)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check against a host running this branch with PT_NET_FAIR_LINK_MBPS set",
+      "why": "The rig hosts run main's host-agent 9ae94c6053f7 with the flag unset, so the rig run above covers the flag-off contract only; the lane runs the check on this head. The flag-on numbers come from the earlier rig runs in metrics."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run for this PR; the bench lane runs the light suite and this feature's giga check on its head."
+    },
+    {
+      "what": "prod download throughput with the flag on",
+      "why": "Prod PT_VM_NET_MBPS and its uplink rate are not verified and nothing was changed on prod; the 105 MB/s prod figure in the PR body is a projection, not a measurement."
+    },
+    {
+      "what": "cache restore and docker pull through fair sharing on allen-metal",
+      "why": "Not run on allen-metal; the only docker pull with the flag on was the combined check on jang (node:22, 409 MB, 12.8 s) with no main baseline beside it."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8fe95049b1835082b0cbd39936a60215a5f496e8",
+      "result": "pass",
+      "detail": "Tests run 47338569036 on this commit: go (hosts/host-agent), infra-sh, api-unit, api-int, test-guards and every go and go-volimg job passed; the gate job failed only for the missing evidence file and the lane run.",
+      "source": "gh run view 47338569036 --json jobs"
+    },
+    {
+      "kind": "bench",
+      "commit": "8fe95049b1835082b0cbd39936a60215a5f496e8",
+      "result": "pass",
+      "detail": "On jang, this commit merged with #4025 (49fb768f3): 3 VMs got RX 270/271/270 and TX 270/270/270 Mb/s (Jain 1.000), one VM alone 812 RX / 478 TX; after fair share was turned off with 3 VMs live, all 3 kept TX 270-271 Mb/s and HTTPS 200.",
+      "source": "~/ci-wf/wf/net/net-combined/runs/v2-both-on-*.txt, v2-both-on-single-*.txt, rollback-v2-A2-flood-off.txt and rollback-v2-B2-fair-off.txt; iperf3 via fr.sh against the private sink 10.250.78.2; final-jang.txt against baseline-jang.txt for the end state"
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4023",
+    "hosts/host-agent/cmd/host-agent/vm_fairshare.go",
+    "infra/net-fairshare.sh"
+  ]
+}

@@ -1,0 +1,161 @@
+// A browser that holds a sealed profile's state (browsers.sealed_at, browsers/profiles.ts) runs in a
+// sandbox whose disk holds that state: Chromium's profile directory, cookies included. The browsers
+// API never hands it out, so the sandbox API must not either: every sandbox route that reads,
+// writes or copies its disk, or runs code in it, is refused for that sandbox, whatever the key (an
+// org admin key and the operator's token included), as a sealed profile's download is.
+//
+// What stays open is what the browsers service itself sends through the sandbox route (service.ts
+// sbxCall): reads, pause and resume, stop and start, delete, and the private exposure of the
+// browser's own CDP port. Its guest steps (the profile's load and save, the CDP filter, probes) go
+// to the guest agent directly (invmAgent.ts), never through these routes.
+//
+// A browser is known as such by its sandbox's metadata.browser_id, which only the service writes
+// (api/sandboxes.ts serviceMetadataOf), so any other sandbox costs nothing here. Its seal is its row's
+// sealed_at, or (marked here the first time it is asked) the profile its sandbox started from
+// (metadata.browser_profile_id) having been sealed since. That profile is read from this region's
+// copy of browser_profiles, so a profile sealed in another region reaches this region's browsers
+// after the replication lag (longer while the subscription stalls); this region's own seals mark at
+// once (profiles.ts markBrowsersOf). A seal is never undone, so a sealed answer is kept for good in
+// this process; an unsealed one is kept only on the narrow expose read, for UNSEALED_TTL_MS.
+//
+// A mark is not retroactive: what the sandbox API did in a browser's sandbox before it was marked
+// (a process started, a file written, an SSH key, an exposure) stays. Every call that reaches the
+// guest records the browser as touched (sandbox_touched_at), and a sealed profile never loads into a
+// touched browser. A browser created from a sealed profile is marked before its sandbox exists.
+
+import { sql } from 'drizzle-orm';
+import { db } from '../db/client';
+
+/** The browser's own CDP port (image.ts BROWSER_PORT). */
+const BROWSER_CDP_PORT = 3000;
+export const PROFILE_SEALED_CODE = 'profile_sealed';
+
+interface SealedRoute {
+  /** Matched against the path after the router's mount prefix, `/:id/...`. */
+  test: RegExp;
+  /** Only these methods; every method when absent. */
+  methods?: ReadonlyArray<string>;
+  /** What the caller tried, in words, for the error. */
+  what: string;
+}
+
+// Every route here reads, writes or copies the disk, or runs code in the guest. Not here, and so
+// open: GET /:id and the list, the control-plane reads (metrics, usage, events, network, children),
+// pause, resume, stop, start, restart, archive, resize, migrate, delete, the network policy, and
+// expose, which is checked on its body (sealedExposeRefusal): the browser's own CDP port must stay.
+const SEALED_ROUTES: ReadonlyArray<SealedRoute> = [
+  { test: /^\/[^/]+\/(exec|run-code)$/, what: 'running a command' },
+  { test: /^\/[^/]+\/processes(\/|$)/, what: 'running a process' },
+  { test: /^\/[^/]+\/schedules(\/|$)/, what: 'scheduling a process' },
+  { test: /^\/[^/]+\/terminal(\/|$)/, what: 'an interactive terminal' },
+  { test: /^\/[^/]+\/files(\/|$)/, what: 'filesystem access' },
+  { test: /^\/[^/]+\/ssh-keys$/, what: 'installing SSH keys' },
+  // The env reaches every process the guest starts after it (LD_PRELOAD, NODE_OPTIONS): code, in effect.
+  { test: /^\/[^/]+\/env$/, what: 'changing the environment' },
+  { test: /^\/[^/]+\/snapshots?(\/|$)/, what: 'snapshots' },
+  { test: /^\/[^/]+\/restore$/, what: 'restoring a snapshot onto it' },
+  { test: /^\/[^/]+\/(fork|clone)$/, what: 'copying it (fork or clone)' },
+  { test: /^\/[^/]+\/(backup|restore-from-backup)$/, what: 'backups' },
+  // Operator routes: a guest-staged binary run as PID 1, a guest file read.
+  { test: /^\/[^/]+\/agent\/upgrade$/, what: 'upgrading the guest agent' },
+  { test: /^\/[^/]+\/logs$/, what: 'reading its log files' },
+  // The volume routes (api/volumes.ts): attach, detach, commit, pull, and the layout.
+  { test: /^\/[^/]+\/volumes(\/|$)/, methods: ['POST', 'PUT', 'PATCH', 'DELETE'], what: 'attaching volumes' },
+  { test: /^\/[^/]+\/layout$/, what: 'mounting volumes' },
+];
+
+/** What a request to a sealed browser's sandbox would do, in words, or null when the route stays open. */
+export function sealedRouteFor(method: string, path: string): string | null {
+  const m = method.toUpperCase();
+  for (const r of SEALED_ROUTES) if (r.test.test(path) && (!r.methods || r.methods.includes(m))) return r.what;
+  return null;
+}
+
+export function sealedRefusal(what: string): { status: 403; body: { error: string; code: typeof PROFILE_SEALED_CODE } } {
+  return {
+    status: 403,
+    body: {
+      error: `this sandbox runs a browser that holds a sealed profile's state (exportable: false): ${what} is refused for every key, `
+        + 'so that state never leaves it. Use /v1/browsers for this browser.',
+      code: PROFILE_SEALED_CODE,
+    },
+  };
+}
+
+/** POST /:id/expose on a sealed browser's sandbox: only the browser's own CDP port, privately, over
+ *  http, as the browsers service asks for it. Anything else (Chromium's own DevTools port) is refused. */
+export function sealedExposeRefusal(body: { port?: unknown; public?: unknown; protocol?: unknown; direct?: unknown; proxy_protocol?: unknown }) {
+  const own = body.port === BROWSER_CDP_PORT && body.public !== true
+    && (body.protocol === undefined || body.protocol === 'http') && body.direct !== true && body.proxy_protocol === undefined;
+  return own ? null : sealedRefusal('exposing a port other than the browser\'s own CDP port, privately');
+}
+
+const sealedSandboxes = new Set<string>();
+/** Browsers' sandboxes this process has seen touched (sandbox_touched_at set): never written again. */
+const touchedSandboxes = new Set<string>();
+/** Without the row's metadata (the narrow re-expose read, about 10 a second on prod), an unsealed
+ *  answer is kept for this long, so a re-expose costs no read; a later seal is honoured after it. */
+const UNSEALED_TTL_MS = 5_000;
+const unsealedUntil = new Map<string, number>();
+const keep = <T>(set: Set<T>, v: T) => { if (set.size >= 100_000) set.clear(); set.add(v); };
+
+/**
+ * Whether this sandbox runs a browser that holds a sealed profile's state. `metadata`: the sandbox
+ * row's, already read by the caller (a sandbox that is no browser's then costs nothing); left out,
+ * one read here, and an unsealed answer is kept UNSEALED_TTL_MS.
+ *
+ * The browser is found by the id its sandbox was created with (metadata.browser_id, which the create
+ * writes, while the browser's row, marked or not, already exists), so its sandbox is covered from its
+ * first moment, before the create answers and the row records it; else by the sandbox the row records.
+ *
+ * `touch`: the caller is about to let a call reach the guest (sealedRouteFor, an expose of another
+ * port). An unsealed browser is recorded as touched (browsers.sandbox_touched_at) in the same statement
+ * that checks it is still unsealed, so a seal and a touch never both win: a sealed profile never loads
+ * into a browser something else already reached (profiles.ts).
+ */
+export async function browserSandboxSealed(sandboxId: string, metadata?: unknown, opts: { touch?: boolean } = {}): Promise<boolean> {
+  if (sealedSandboxes.has(sandboxId)) return true;
+  if (metadata !== undefined && !(metadata && typeof metadata === 'object' && typeof (metadata as Record<string, unknown>).browser_id === 'string')) return false;
+  if (metadata === undefined && !opts.touch && (unsealedUntil.get(sandboxId) ?? 0) > Date.now()) return false;
+  const rows = await db.execute(sql`
+    SELECT b.id, b.sealed_at IS NOT NULL AS marked, COALESCE(p.exportable, true) AS exportable
+      FROM sandboxes s
+      JOIN browsers b ON b.org_id = s.org_id AND (b.id = s.metadata ->> 'browser_id' OR b.sandbox_id = s.id)
+      LEFT JOIN browser_profiles p ON p.id = s.metadata ->> 'browser_profile_id' AND p.org_id = b.org_id
+     WHERE s.id = ${sandboxId}
+     ORDER BY (b.id = s.metadata ->> 'browser_id') DESC NULLS LAST
+     LIMIT 1`) as unknown as { id: string; marked: boolean; exportable: boolean }[];
+  const r = rows[0];
+  if (r && (r.marked || !r.exportable)) {
+    // Its profile was sealed after it started: marked now, for good.
+    if (!r.marked) await db.execute(sql`UPDATE browsers SET sealed_at = COALESCE(sealed_at, now()) WHERE id = ${r.id}`);
+    keep(sealedSandboxes, sandboxId);
+    return true;
+  }
+  if (r && opts.touch && !touchedSandboxes.has(sandboxId)) {
+    const touched = await db.execute(sql`
+      UPDATE browsers SET sandbox_touched_at = COALESCE(sandbox_touched_at, now()) WHERE id = ${r.id} AND sealed_at IS NULL
+      RETURNING id`) as unknown as { id: string }[];
+    // Sealed between the read and the touch: refused.
+    if (!touched.length) { keep(sealedSandboxes, sandboxId); return true; }
+    keep(touchedSandboxes, sandboxId);
+  }
+  if (metadata === undefined && !opts.touch) {
+    if (unsealedUntil.size >= 100_000) unsealedUntil.clear();
+    unsealedUntil.set(sandboxId, Date.now() + UNSEALED_TTL_MS);
+  }
+  return false;
+}
+
+/** A warm-pool browser's sandbox (browsers/warmPool.ts), by its row's metadata: no caller's until a
+ *  create claims it (the claim takes the mark off). Every route that reaches its guest, takes a volume
+ *  or opens a terminal answers it 404, as for a sandbox that is not there. */
+export function pooledBrowserSandbox(metadata: unknown): boolean {
+  const m = metadata as Record<string, unknown> | null | undefined;
+  return !!m && typeof m === 'object' && m.pool === true && typeof m.browser_id === 'string';
+}
+
+/** A browser was just marked sealed: this process refuses its sandbox's routes at once. */
+export function noteSealedSandbox(sandboxId: string | null | undefined): void {
+  if (sandboxId) { sealedSandboxes.add(sandboxId); unsealedUntil.delete(sandboxId); }
+}

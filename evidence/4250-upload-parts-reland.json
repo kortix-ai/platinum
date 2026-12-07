@@ -1,0 +1,74 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "upload-parts-reland",
+  "pr": 4250,
+  "commit": "f480c1f1b324876e0574595fe0ef26219a356d0e",
+  "claim": "On a 128 MiB transport (the load lane, production) a raw upload over 16 MiB now goes to the guest in 16 MiB parts while it arrives, as on Dev: 100 MB from Europe on Dev 3540 to 2230 ms p50.",
+  "metrics": [
+    {
+      "name": "100 MB raw upload from a client in Europe, replacing the same name (Dev, 16 MiB transport)",
+      "unit": "ms p50",
+      "before": 3540,
+      "after": 2230,
+      "n_before": 9,
+      "n_after": 9,
+      "where": "dev",
+      "source": "python3 ~/.cache/brw-merge/kortix-e2e/tools/upl-proof.py https://api-dev.platinum.dev 3, key on stdin: before a86afb48b (04:31Z), after 88212ac9c = #4245 (05:05Z), whose path on Dev's 16 MiB transport this PR keeps"
+    },
+    {
+      "name": "browsers.files_large_upload upload_40mb on the load lane, one write after the whole body (#4245 on a 128 MiB transport)",
+      "unit": "ms",
+      "before": 374,
+      "n_before": 1,
+      "where": "lane",
+      "source": "pre-prod gate run 6fbc33093ace-20261207T051815Z, giga-full.jsonl on the bench: timings.upload_40mb [374.5], cut_body_part_in_guest false"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browserFiles.int.test.ts::with the transport's single write raised to 128 MiB (the load lane), a raw upload over 16 MiB still sends a 16 MiB part to the guest while the rest of the body arrives",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/kx_files_test bun test src/api/browserFiles.int.test.ts (bun 1.4.2): 12 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "browserFiles.ts and files.ts from 7d23cb65d (#4245): 11 pass, 1 fail; the guest got no part during the 3 s hold, the 20 MiB body went as one write after it ended"
+    },
+    {
+      "id": "verify/giga/checks_browser_large_upload.py::browsers.files_large_upload",
+      "kind": "giga",
+      "command": "Dev 88212ac9c (#4245; Dev's 16 MiB transport takes the same path with or without this fix): PASS, cut_body_part_in_guest true. On a 128 MiB transport it runs alone on the idle load lane against this head before merge",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "load lane, gate run 6fbc33093ace-20261207T051815Z (#4245 on a 128 MiB transport): FAIL, no part of the cut 40 MB body reached the guest in 20 s"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "88212ac9cc33c78a92df92637363f801a142a3fb",
+      "result": "pass",
+      "detail": "Dev on #4245's path (16 MiB transport, unchanged here): 36/36 100 MB uploads 201 with the bytes' sha256; browsers.files_large_upload PASS with a part in the guest before the cut",
+      "source": "https://github.com/kortix-ai/platinum/pull/4245#issuecomment-7472400872"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "browsers.files_large_upload alone on the idle load lane against this head, and its upload_40mb against the gate's 374 ms",
+      "why": "required before merge: the lane owner runs it; this is the first change that sends a 128 MiB transport's uploads over 16 MiB through parts and a join"
+    },
+    {
+      "what": "a 100 MB upload on a 128 MiB transport with a real guest disk",
+      "why": "no such target reachable from a development agent; during the join the guest holds the parts and the joined file, twice the upload's size"
+    },
+    {
+      "what": "a pre-prod gate run with this change",
+      "why": "the gate runs on the release that carries the merge; a development agent does not dispatch it"
+    }
+  ],
+  "rollback": "Revert this PR: a raw upload on a 128 MiB transport goes back to one write after its whole body; Dev goes back to #4249's state.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4245",
+    "https://github.com/kortix-ai/platinum/pull/4249",
+    "apps/api/src/browsers/files.ts"
+  ]
+}

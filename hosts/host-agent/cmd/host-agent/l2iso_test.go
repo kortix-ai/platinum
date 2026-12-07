@@ -71,6 +71,7 @@ func (r *nftRecorder) install(t *testing.T) {
 		detectIP6Uplink, runIP, guestIP6Uplink = oldDetect, oldIP, oldUplink
 		l2Mu.Lock()
 		antispoofInstalled = false
+		antispoofExempt = nil
 		l2LastUncovered = ""
 		managedTaps = map[string]struct{}{}
 		l2Mu.Unlock()
@@ -343,27 +344,55 @@ func TestEnsureL2IsolationRecreatesDriftedXtenantChain(t *testing.T) {
 }
 
 // Coverage false: a bridge port with no binding is a guest this agent cannot
-// account for. Anti-spoof must DISARM, not blackhole it.
-func TestEnsureAntispoofDisarmsWhenAPortIsUncovered(t *testing.T) {
+// account for. Anti-spoof must not blackhole it, and must not disarm the bound
+// TAPs either: only the uncovered port is exempt.
+func TestEnsureAntispoofExemptsOnlyTheUncoveredPort(t *testing.T) {
+	t.Setenv("PT_L2_ISOLATION", "enforce")
 	r := newRecorder()
 	r.install(t)
-	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	armedJSON := strings.Replace(bridgeTableJSON,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
+		armedAntispoofRules(l2Mode())+`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+	r.tables["bridge pt_l2_v1"] = armedJSON
 	setBrif(t, "pt-tap-1", "pt-clo-99")
 	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
 
 	ensureAntispoof()
 	scripts := r.allScripts()
-	if !strings.Contains(scripts, "flush chain bridge pt_l2_v1 antispoof") {
-		t.Fatalf("expected the anti-spoof chain to be emptied, got %q", scripts)
+	if strings.Count(scripts, "add rule bridge pt_l2_v1 antispoof") != len(l2iso.AntispoofRules(l2Mode())) {
+		t.Fatalf("the bound TAPs must keep anti-spoof, got %q", scripts)
 	}
+	if !strings.Contains(scripts, `add element bridge pt_l2_v1 antispoof_exempt { "pt-clo-99" }`) {
+		t.Fatalf("the uncovered port must be the only exempt one: %q", scripts)
+	}
+	if !antispoofCovers("pt-tap-1") {
+		t.Fatal("a bound TAP must stay covered while another port is exempt")
+	}
+	if antispoofCovers("pt-clo-99") {
+		t.Fatal("the exempt port is not covered")
+	}
+	if antispoofEnforcing() {
+		t.Fatal("org secrets need every port covered: an exempt guest can forge a neighbour")
+	}
+}
+
+// A failed element apply leaves no trustworthy plan, so the chain is emptied as
+// before and no TAP counts as covered.
+func TestEnsureAntispoofDisarmsWhenTheSetApplyFails(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	setBrif(t, "pt-tap-1")
+	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
+	r.nextErr[`add element bridge pt_l2_v1 tap_ip { "pt-tap-1" . 10.42.0.5 }`] = fmt.Errorf("exit status 1")
+
+	ensureAntispoof()
+	scripts := r.allScripts()
 	if strings.Contains(scripts, "add rule bridge pt_l2_v1 antispoof") {
-		t.Fatalf("no anti-spoof rule may be installed while a port is uncovered: %q", scripts)
+		t.Fatalf("no anti-spoof rule may be installed after a failed set apply: %q", scripts)
 	}
-	l2Mu.Lock()
-	armed := antispoofInstalled
-	l2Mu.Unlock()
-	if armed {
-		t.Fatal("antispoofInstalled must be false while disarmed")
+	if antispoofCovers("pt-tap-1") {
+		t.Fatal("no TAP is covered while disarmed")
 	}
 }
 

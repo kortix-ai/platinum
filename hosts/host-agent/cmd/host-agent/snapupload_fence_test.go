@@ -256,7 +256,7 @@ func TestStartCannotOvertakeAQueuedStagingClone(t *testing.T) {
 	go func() {
 		awaitSnapStaging(id)
 		_ = os.WriteFile(filepath.Join(jail, "rootfs.ext4"), []byte("GUEST WROTE THIS AFTER RESTART"), 0o600)
-		_ = rewriteSnapConfigForRestore(filepath.Join(jail, "stop-snap", "config.json"))
+		_ = rewriteSnapConfigForRestore(filepath.Join(jail, "stop-snap", "config.json"), vmRateLimitsFromEnv())
 		close(started)
 	}()
 

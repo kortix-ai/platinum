@@ -95,14 +95,17 @@ const route = (path: string): string => {
 };
 
 test('clone and fork re-check the pool under the spawn lock before their sandbox insert', () => {
-  for (const path of ['/:id/clone', '/:id/fork']) {
-    const r = route(path);
+  // Clone and from-snapshot share their insert (restoreSnapshotAsNewSandbox):
+  // both routes must go through it, and it must hold the property.
+  const shared = SRC.slice(SRC.indexOf('async function restoreSnapshotAsNewSandbox('), SRC.indexOf('\nasync function forkRootVolumeSandbox('));
+  for (const path of ['/:id/clone', '/from-snapshot']) expect({ path, shared: route(path).includes('restoreSnapshotAsNewSandbox(') }).toEqual({ path, shared: true });
+  for (const [path, r] of [['restoreSnapshotAsNewSandbox', shared], ['/:id/fork', route('/:id/fork')]] as const) {
     const tx = r.indexOf('db.transaction(async (tx) => {\n', r.indexOf('writeWithVsockCid('));
     expect(tx).toBeGreaterThan(-1);
     const recheck = r.indexOf('await lockedPoolRecheck(tx, sbx);', tx);
     const ins = r.indexOf('tx.insert(sandboxes)', tx);
     expect({ path, recheckBeforeInsert: recheck > tx && recheck < ins }).toEqual({ path, recheckBeforeInsert: true });
-    expect(r).toMatch(/await releaseCapacity\([^)]*\)\.catch\(\(\) => \{\}\);\n\s*(\/\/[^\n]*\n\s*)?if \(error instanceof PoolRefusedError\) return c\.json\(/);
+    expect(r).toMatch(/await releaseCapacity\([^)]*\)\.catch\(\(\) => \{\}\);\n\s*(\/\/[^\n]*\n\s*)?if \(error instanceof PoolRefusedError\) return (\{ ok: false, res: )?c\.json\(/);
   }
   const fn = SRC.slice(SRC.indexOf('async function lockedPoolRecheck('), SRC.indexOf('async function lockedPoolRecheck(') + 800);
   expect(fn).toContain('`sbx-spawn:${sbx.orgId}:${normalizeToPublicRegion(sbx.region) ?? \'any\'}`');

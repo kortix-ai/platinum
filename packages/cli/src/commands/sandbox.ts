@@ -2,8 +2,8 @@ import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, noFlag, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
-import { render, paint, type Column } from '../output';
+import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
+import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
@@ -246,6 +246,7 @@ const create = defineCommand({
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     pool: { type: 'string', description: "Host pool to place on (e.g. fast); default: the general fleet" },
     'pool-fallback': { type: 'string', description: "With --pool: 'any' (default) falls back to the general fleet when the pool is full, 'none' fails instead" },
+    ttl: { type: 'string', description: 'Hard lifetime: deleted (not stopped) after this long. Seconds or 30m, 1h, 1d (max 24h)' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id; name=ENV_VAR for a placeholder-mode secret). Repeatable; comma-separated also works' },
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
@@ -272,6 +273,7 @@ const create = defineCommand({
     if (args.parent) body.parent_id = args.parent;
     if (args.pool) body.pool = args.pool;
     if (args['pool-fallback']) body.pool_fallback = args['pool-fallback'];
+    if (args.ttl !== undefined) body.ttl_seconds = parseTtl(args.ttl);
     if (args.env) {
       const env: Record<string, string> = {};
       for (const kv of String(args.env).split(',')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
@@ -453,6 +455,21 @@ const rename = defineCommand({
     const r = await ctx.client.patch(`/v1/sandboxes/${args.id}`, { name: args.clear ? null : String(args.name) });
     note(ctx, paint.green('✓') + ` renamed ${args.id}${args.clear ? ' (cleared)' : ` → ${args.name}`}`);
     render(r, ctx.output);
+  }),
+});
+
+const ttl = defineCommand({
+  meta: { name: 'ttl', description: 'Set a hard lifetime counted from now: the sandbox (or runner) is deleted after it. Extends or shortens.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Sandbox id' },
+    lifetime: { type: 'positional', required: true, description: 'Seconds or 30m, 1h, 1d (max 24h)' },
+  },
+  run: handler(async (ctx, args) => {
+    const ttlSeconds = parseTtl(args.lifetime, 'lifetime');
+    const r = await viaSdk(() => sdk(ctx).sandboxes.update(String(args.id), { ttl_seconds: ttlSeconds }));
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    note(ctx, paint.green('✓') + ` ${termSafe(String(args.id))} is deleted at ${termSafe(String(r.expires_at ?? `${ttlSeconds}s from now`))}`);
   }),
 });
 
@@ -983,7 +1000,7 @@ function residentialFlag(args: Record<string, unknown>): boolean | { country?: s
 // REPLACE semantics, matching the API: what you pass is the complete new
 // policy, and `pt sandbox network <id>` with no flags clears everything.
 const network = defineCommand({
-  meta: { name: 'network', description: "Set a running sandbox's egress policy (addresses, domains, header transforms)." },
+  meta: { name: 'network', description: "Set a sandbox's egress policy (addresses, domains, header transforms); a stopped sandbox applies it at its next start." },
   args: {
     ...GLOBAL_ARGS,
     id: { type: 'positional', required: true },
@@ -992,12 +1009,29 @@ const network = defineCommand({
     'no-internet': { type: 'boolean', description: 'Block all outbound (same as --deny-out all)' },
     header: { type: 'string', description: "Repeatable 'host:Name:Value' — inject a header on requests to host" },
     show: { type: 'boolean', description: 'Print the policy in force and exit' },
+    blocked: { type: 'boolean', description: 'Print the connections the policy blocked (newest first) and exit' },
     'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
     'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
+    if (args.blocked) {
+      const b = await ctx.client.get(`/v1/sandboxes/${args.id}/network/blocked`);
+      if (ctx.output !== 'table') return render(b, ctx.output);
+      if (!b.live) {
+        note(ctx, b.reason === 'host_unsupported'
+          ? "this sandbox's host does not record blocked connections yet"
+          : `not running (${termSafe(b.state)}): blocked connections are kept only while the sandbox runs`);
+        return;
+      }
+      if (!b.entries.length) return note(ctx, 'no blocked connections');
+      render(b.entries, ctx.output, BLOCKED_COLUMNS);
+      if (b.evicted) note(ctx, `${b.evicted} older entr${b.evicted === 1 ? 'y' : 'ies'} evicted (capacity ${b.capacity})`);
+      return;
+    }
     if (args.show) {
-      render(await ctx.client.get(`/v1/sandboxes/${args.id}/network`), ctx.output);
+      const v = await ctx.client.get(`/v1/sandboxes/${args.id}/network`);
+      render(v, ctx.output);
+      if (v?.pending) note(ctx, 'pending: applies at next start');
       return;
     }
     const split = (v: unknown) => (v ? String(v).split(',').map((s) => s.trim()).filter(Boolean) : undefined);
@@ -1028,9 +1062,16 @@ const network = defineCommand({
     if (noFlag(args, 'internet')) body.allow_internet_access = false;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.residential_proxy = residential;
-    render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
+    const res = await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body);
+    render(res, ctx.output);
+    if (res?.pending) note(ctx, 'pending: applies at next start');
   }),
 });
+
+const BLOCKED_COLUMNS: Column[] = [
+  { key: 'destination' }, { key: 'port' }, { key: 'protocol' }, { key: 'via' },
+  { key: 'count' }, { key: 'last_seen' },
+];
 
 // `pt sandbox secrets <id>` — which org secrets this box may spend, and whether
 // the datapath is actually carrying them.
@@ -1241,7 +1282,7 @@ export const shellCommand = defineCommand({
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
-    list, ls: list, get, children, create, rename, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
+    list, ls: list, get, children, create, rename, ttl, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,

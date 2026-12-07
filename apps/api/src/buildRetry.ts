@@ -377,6 +377,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'volume.index') return true;
   // A conversion that failed is reported to whoever asked for it, and started again by them.
   if (op === 'volume.gateway.convert') return true;
+  // A redaction that failed is recorded on the redaction and answered to its caller (vol/redact.ts).
+  if (op === 'volume.gateway.redact') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 
@@ -476,8 +478,14 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.
+  //
+  // template_lacks_shared_volume_support: a share attach to a guest whose
+  // agent predates shared volumes (vol/sharedfs.ts GUEST_LACKS_SHARE); a host
+  // before the code sent the guest's raw answer, 'unknown op'. The caller gets
+  // the fix and the CP refuses that sandbox's next attach up front.
+  if (op === 'volume.share.attach' && /^guest vol_share_mount: unknown op\b/.test(msg)) return true;
   if (op.startsWith('volume.')
-    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large)\b/.test(msg)) return true;
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|template_lacks_shared_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large)\b/.test(msg)) return true;
 
   // The same refusal at create time: a sandbox created WITH a volume on such a
   // template fails its create, and that one refusal was filed twice as paging

@@ -133,6 +133,41 @@ type VolfsOptions struct {
 	// CPUSeconds caps the helper's CPU time (RLIMIT_CPU); 0 leaves it
 	// unbounded. The journal it replays is guest-written.
 	CPUSeconds uint64
+	// ReplayMarks asks a ReplayJournal for marks: the replay starts at
+	// ReplayFrom when the log still has it, and Volfs.ReplayOut says where
+	// it ended (JournalMark). A helper too old for marks replays the whole
+	// log and leaves ReplayOut nil.
+	ReplayMarks bool
+	ReplayFrom  *JournalMark
+}
+
+// JournalMark is where a journal replay ended, for the next replay of the
+// same journal to start there instead of at the guest's log tail (pt-volfs
+// struct jinc). It belongs to the image the replay was committed in: Carry
+// names every fs block that replay left a logged version of, with that
+// version's transaction, and the next replay takes back each one the whole
+// log would still replay from that image.
+type JournalMark struct {
+	UUID  [16]byte
+	Seq   uint32 // the first transaction not replayed
+	Block uint32 // the journal block it starts at
+	Carry []JournalCarry
+}
+
+// JournalCarry is one block a mark carries.
+type JournalCarry struct {
+	Block uint64
+	Seq   uint32
+}
+
+// ReplayOutcome is what a replay with marks did.
+type ReplayOutcome struct {
+	// FromMark: the replay started at ReplayFrom; otherwise it replayed
+	// the whole log and Eligible is empty.
+	FromMark        bool
+	TailSeq, EndSeq uint32
+	Next            *JournalMark // nil: the next replay replays the whole log
+	Eligible        []uint64     // ReplayFrom's carry the whole log would still replay
 }
 
 // sizedIO is an ImageIO that knows its size: every frame the helper sends is
@@ -166,6 +201,8 @@ type Volfs struct {
 	settle bool
 	Info   FSOpenInfo
 	Replay uint32 // journal blocks replayed at start
+	// ReplayOut: what a replay with marks did (VolfsOptions.ReplayMarks).
+	ReplayOut *ReplayOutcome
 }
 
 const (
@@ -292,12 +329,28 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		}
 	}()
 	if opts.ReplayJournal {
-		resp, err := v.call(opReplay, nil)
+		var payload []byte
+		if opts.ReplayMarks {
+			payload = encodeReplayMark(opts.ReplayFrom)
+		}
+		resp, err := v.call(opReplay, payload)
 		if err != nil {
 			v.Kill()
 			return nil, err
 		}
+		if len(resp) < 4 {
+			v.Kill()
+			return nil, errors.New("volfs: short REPLAY reply")
+		}
 		v.Replay = binary.LittleEndian.Uint32(resp)
+		if opts.ReplayMarks && len(resp) > 4 {
+			out, err := decodeReplayOutcome(resp[4:])
+			if err != nil {
+				v.Kill()
+				return nil, err
+			}
+			v.ReplayOut = out
+		}
 	}
 	rw := byte(0)
 	if opts.RW {
@@ -900,4 +953,59 @@ func (v *Volfs) Flush() error {
 func (v *Volfs) Fsck() error {
 	_, err := v.call(opFsck, nil)
 	return err
+}
+
+// encodeReplayMark is REPLAY's payload asking for marks (from may be nil).
+func encodeReplayMark(from *JournalMark) []byte {
+	if from == nil {
+		return []byte{0}
+	}
+	b := make([]byte, 0, 1+16+12+12*len(from.Carry))
+	b = append(b, 1)
+	b = append(b, from.UUID[:]...)
+	b = binary.LittleEndian.AppendUint32(b, from.Seq)
+	b = binary.LittleEndian.AppendUint32(b, from.Block)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(from.Carry)))
+	for _, c := range from.Carry {
+		b = binary.LittleEndian.AppendUint64(b, c.Block)
+		b = binary.LittleEndian.AppendUint32(b, c.Seq)
+	}
+	return b
+}
+
+// decodeReplayOutcome reads REPLAY's reply past its count.
+func decodeReplayOutcome(b []byte) (*ReplayOutcome, error) {
+	r := &reader{b: b}
+	flags := r.take(1)
+	out := &ReplayOutcome{TailSeq: r.u32(), EndSeq: r.u32()}
+	if r.err || len(flags) != 1 {
+		return nil, errors.New("volfs: short REPLAY mark")
+	}
+	out.FromMark = flags[0]&1 != 0
+	if flags[0]&2 != 0 {
+		mk := &JournalMark{}
+		copy(mk.UUID[:], r.take(16))
+		mk.Seq, mk.Block = r.u32(), r.u32()
+		n := r.u32()
+		if r.err || uint64(n)*12 > uint64(len(r.b)) {
+			return nil, errors.New("volfs: bad REPLAY mark")
+		}
+		mk.Carry = make([]JournalCarry, n)
+		for i := range mk.Carry {
+			mk.Carry[i] = JournalCarry{Block: r.u64(), Seq: r.u32()}
+		}
+		out.Next = mk
+	}
+	m := r.u32()
+	if r.err || uint64(m)*8 != uint64(len(r.b)) {
+		return nil, errors.New("volfs: bad REPLAY carry")
+	}
+	out.Eligible = make([]uint64, m)
+	for i := range out.Eligible {
+		out.Eligible[i] = r.u64()
+	}
+	if r.err {
+		return nil, errors.New("volfs: short REPLAY carry")
+	}
+	return out, nil
 }

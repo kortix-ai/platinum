@@ -8,14 +8,14 @@
 import { and, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommitIntents, volumeMergeJobs } from '../db/schema';
-import { newCommitId, normalizeVolPath, apiPath } from './paths';
-import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
+import { COMMIT_ID_RE, newCommitId, normalizeVolPath, apiPath } from './paths';
+import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, mergePending, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
 import { limitRefusal, SINGLE_PUT_MAX_BYTES, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
-import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
+import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue, type Attribution, type OnBehalfOf } from './validate';
 import { entryOut, listEntryOut } from './listEntry';
 
 export const MERGE_WAIT_MS = 30_000;
@@ -57,12 +57,23 @@ export async function awaitMerge(volumeId: string, jobId: string, commitId: stri
   return { outcome: 'merged', head_commit_id: done.job.resultCommitId!, overwritten, skipped, overwritten_count: side?.overwrittenCount ?? 0 };
 }
 
+type Preset = { base: CommitRecord; commitId: string; uploadIntent?: boolean };
+
 /**
  * One gateway mutation as one commit: open an intent on the gateway host, let
  * the gateway build the image, CAS it onto the head, and wait for a merge when
  * the head moved underneath.
  */
-async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string; uploadIntent?: boolean }, adding = 0, onHead?: CommitRecord): Promise<CommitResultApi & { extra: MutationResult }> {
+async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: Preset, adding = 0, onHead?: CommitRecord): Promise<CommitResultApi & { extra: MutationResult }> {
+  return (await mutateRecorded(vol, author, run, preset, adding, onHead)).result;
+}
+
+/**
+ * mutate, with the row of the commit its answer names (`record`): the commit
+ * it recorded, the one recorded before under the same id, or the base it left
+ * alone. Null only when submitCommit could not say.
+ */
+async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: Preset, adding = 0, onHead?: CommitRecord): Promise<{ result: CommitResultApi & { extra: MutationResult }; record: CommitRecord | null }> {
   const t0 = Date.now();
   const base = preset?.base ?? onHead ?? await headOf(vol);
   assertIndexed(base); // the gateway applies a write to its base's index
@@ -70,9 +81,12 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
   const gw = await ensureGateway(vol);
   // An upload commit was budgeted (and its intent opened) when it was
   // planned; this only renews that intent. A write reserves its bytes now.
+  // A write's intent opens on the base image it read (409 base_changed when a
+  // redaction scrubbed it since); an upload's was opened on its plan's, and
+  // submitCommit compares that one (commitUpload).
   const intent = preset
     ? await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id })
-    : await reserveStoredBytes(vol, adding, { hostId: gw.id, commitId, baseCommitId: base.id });
+    : await reserveStoredBytes(vol, adding, { hostId: gw.id, commitId, baseCommitId: base.id, baseImageSha: base.imageSha });
   const tPrep = Date.now() - t0;
   let res: MutationResult;
   try { res = await run(base, commitId); }
@@ -84,36 +98,49 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
     duration_ms: Date.now() - t0, extra: res,
   });
   if (res.commit.imageSha === base.imageSha && res.commit.indexSha === base.indexSha) {
-    await finishIntent(intent.intentId, 'released').catch(() => {});
     // On a head that moved, "nothing changed" is only true of the base.
-    if (onHead && (await headOf(vol)).id !== base.id) throw headMoved(vol);
-    return out({ commit_id: base.id, outcome: 'noop', head_commit_id: vol.headCommitId ?? base.id });
+    const moved = onHead !== undefined && (await headOf(vol)).id !== base.id;
+    // An upload that changed nothing ends done, as submitCommit's noop ends
+    // it: a repeated commit call then answers noop again (recordedAnswer).
+    if (moved) {
+      await releaseUploadIntent(intent.intentId, null, 'head_moved').catch(() => {});
+      throw headMoved(vol);
+    }
+    await finishIntent(intent.intentId, preset?.uploadIntent ? 'done' : 'released').catch(() => {});
+    return { result: out({ commit_id: base.id, outcome: 'noop', head_commit_id: vol.headCommitId ?? base.id }), record: base };
   }
   let sub: Awaited<ReturnType<typeof submitCommit>>;
   try {
     sub = await submitCommit({
-      volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, intentId: intent.intentId,
+      volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, baseImageSha: base.imageSha, intentId: intent.intentId,
       requireActiveIntent: preset?.uploadIntent === true, requireHead: onHead !== undefined,
       imageSha: res.commit.imageSha, indexSha: res.commit.indexSha, sizeBytes: Number(res.commit.sizeBytes),
       logicalBytes: Number(res.logicalBytes ?? 0), fileCount: Number(res.fileCount ?? 0), stats: res.stats ?? {},
       authorKind: author.kind, authorId: author.id, headKind: 'api',
+      onBehalfOf: author.onBehalfOf ?? null, message: author.message ?? null,
     });
   } catch (e) {
-    if (onHead) await finishIntent(intent.intentId, 'released').catch(() => {});
+    // Bound to the head: released, and why, in one statement (a call that
+    // waits for this upload to end reads both at once). base_changed: the
+    // build carries the old image, and so would every retry of it; its
+    // intent ends with it.
+    if (onHead) await releaseUploadIntent(intent.intentId, null, isHeadMoved(e) ? 'head_moved' : undefined).catch(() => {});
+    else if (e instanceof VolConflict && e.code === 'base_changed') await finishIntent(intent.intentId, 'released').catch(() => {});
     throw e;
   }
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
   const overwrittenCount = Math.max(overwritten.length, Number(res.overwrittenCount ?? 0));
   console.log(`[perf] vol mutate ${vol.id} ${sub.outcome} prep=${tPrep}ms gateway=${tRun - tPrep}ms submit=${Date.now() - t0 - tRun}ms total=${Date.now() - t0}ms`);
+  const record = sub.record ?? null;
   if (sub.outcome !== 'queued' || !sub.mergeJobId) {
-    return out({ commit_id: sub.commitId, outcome: sub.outcome, head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount });
+    return { result: out({ commit_id: sub.commitId, outcome: sub.outcome, head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount }), record };
   }
   const merged = await awaitMerge(vol.id, sub.mergeJobId, sub.commitId, MERGE_WAIT_MS);
   // What this request replaced on purpose (overwrite) stays in the answer
   // next to what its merge replaced.
-  return out(merged
+  return { result: out(merged
     ? { commit_id: sub.commitId, ...merged, overwritten: [...overwritten, ...merged.overwritten], overwritten_count: overwrittenCount + merged.overwritten_count }
-    : { commit_id: sub.commitId, outcome: 'queued', head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount });
+    : { commit_id: sub.commitId, outcome: 'queued', head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount }), record };
 }
 
 /**
@@ -213,8 +240,36 @@ export function contentResponse(upstream: Response, headers: Headers): Response 
 
 // ── mutations ─────────────────────────────────────────────────────────────
 
-const headMoved = (vol: VolumeRecord) => new VolConflict(409, 'head_moved', 'the volume head moved', { head_commit_id: vol.headCommitId });
+const headMoved = (vol: VolumeRecord, headId?: string | null, busy = false) =>
+  new VolConflict(409, 'head_moved', busy ? 'a merge is pending on the volume; it moves the head when it lands' : 'the volume head moved',
+    { head_commit_id: headId ?? vol.headCommitId, ...(busy ? { merge_pending: true } : {}) });
 const isHeadMoved = (e: unknown) => e instanceof VolConflict && e.code === 'head_moved';
+
+/**
+ * The refusal of a base_id that is not the head: head_moved when it names a
+ * commit of this volume, else 404 commit_not_found, as GET commits/{ref}
+ * answers an unknown commit. Only a commit id is a base: a tag or "head"
+ * could name another commit by the time the upload commits.
+ */
+async function notOnHead(vol: VolumeRecord, baseId: string, headId: string): Promise<VolConflict> {
+  const c = COMMIT_ID_RE.test(baseId) ? await commitById(baseId) : null;
+  if (!c || c.volumeId !== vol.id || c.purgedAt) {
+    return new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit ${JSON.stringify(baseId)}`, { ref: baseId });
+  }
+  return headMoved(vol, headId);
+}
+
+/**
+ * An upload commit's head_moved: nothing changed and the upload is released
+ * (upload_released), so the client plans again on the new head.
+ * merge_pending: a merge was queued or running, so the head had not moved
+ * yet but will: wait for it to land, then plan again.
+ */
+const uploadHeadMoved = (vol: VolumeRecord, headId: string | null | undefined, busy = false) =>
+  new VolConflict(409, 'head_moved', busy
+    ? 'a merge is pending on the volume; nothing changed and the upload is released: plan it again once the merge has landed'
+    : 'the volume head moved past the commit the upload names as base_id; nothing changed and the upload is released: plan it again',
+  { head_commit_id: headId ?? vol.headCommitId, upload_released: true, ...(busy ? { merge_pending: true } : {}) });
 
 /** How long a conditional write keeps trying while other writes keep moving the head. */
 export const IF_MATCH_WAIT_MS = MERGE_WAIT_MS;
@@ -354,6 +409,13 @@ export type UploadPlan = {
   overwrite: boolean;
   files: Array<{ path: string; size: number; mode?: number; mtime?: number; blocks: string[] }>;
   dirs: string[];
+  /**
+   * Paths the commit removes before it writes `dirs` and `files`, in the same
+   * commit: remove a and write b is a rename. A folder goes with its
+   * contents. A path missing at the plan's base refuses the commit (409
+   * path_not_found) and nothing changes.
+   */
+  removes: string[];
 };
 
 /** Validate and normalize a plan body; throws VolConflict(400) on any bad field. */
@@ -362,11 +424,14 @@ export function normalizePlan(body: any): UploadPlan {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('body must be an object');
   if (body.files !== undefined && !Array.isArray(body.files)) throw bad('files must be an array');
   if (body.dirs !== undefined && !Array.isArray(body.dirs)) throw bad('dirs must be an array');
+  if (body.removes !== undefined && body.removes !== null && !Array.isArray(body.removes)) throw bad('removes must be an array');
   const files = body.files ?? [];
   const dirs = body.dirs ?? [];
+  const removes = body.removes ?? [];
   // An empty plan still takes one of the org's upload slots until it lapses.
-  if (!files.length && !dirs.length) throw bad('an upload names at least one file or directory');
+  if (!files.length && !dirs.length && !removes.length) throw bad('an upload names at least one file, directory or remove');
   if (files.length > UPLOAD_MAX_FILES) throw bad(`at most ${UPLOAD_MAX_FILES} files per upload`);
+  if (removes.length > UPLOAD_MAX_FILES) throw bad(`at most ${UPLOAD_MAX_FILES} removes per upload`);
   let blocks = 0;
   const outFiles = files.map((f: any, i: number) => {
     if (!f || typeof f !== 'object' || Array.isArray(f)) throw bad('each file must be an object');
@@ -394,7 +459,22 @@ export function normalizePlan(body: any): UploadPlan {
     assertNotLostFound(p);
     return apiPath(p);
   });
-  return { overwrite: boolField(body.overwrite, 'overwrite'), files: outFiles, dirs: outDirs };
+  // A path is removed or written, never both: which one would win is not
+  // what the caller meant.
+  const written = new Set<string>([...outFiles.map((f: { path: string }) => f.path), ...outDirs]);
+  const named = new Set<string>();
+  const outRemoves = removes.map((r: any, i: number) => {
+    if (typeof r !== 'string') throw bad(`removes[${i}] must be a string`);
+    const p = normalizeVolPath(r);
+    if (!p) throw bad(`removes[${i}] must name a file or folder, not the root`);
+    assertNotLostFound(p);
+    const out = apiPath(p);
+    if (named.has(out)) throw bad(`removes[${i}]: ${out} is named twice`);
+    if (written.has(out)) throw bad(`removes[${i}]: ${out} is also written by this upload`);
+    named.add(out);
+    return out;
+  });
+  return { overwrite: boolField(body.overwrite, 'overwrite'), files: outFiles, dirs: outDirs, removes: outRemoves };
 }
 
 /** Other gateway hosts a plan may try when the volume's gateway is at its upload limit. */
@@ -429,7 +509,10 @@ export function missingBytes(plan: Pick<UploadPlan, 'files'>, missing: string[])
   return n + (want.size - seen.size) * BLOCK_BYTES;
 }
 
-type UploadIntent = { id: string; hostId: string; commitId: string; state: string; createdAt: Date; leaseExpiresAt: Date; pendingBytes: number };
+type UploadIntent = {
+  id: string; hostId: string; commitId: string; baseCommitId: string | null; state: string; createdAt: Date; leaseExpiresAt: Date; pendingBytes: number;
+  onBehalfOf: OnBehalfOf | null; message: string | null; baseCheck: string | null;
+};
 
 /**
  * A plan's blocks and its commit must reach the gateway that holds it in
@@ -439,8 +522,9 @@ type UploadIntent = { id: string; hostId: string; commitId: string; state: strin
  */
 async function uploadIntent(vol: VolumeRecord, uploadId: string): Promise<UploadIntent | undefined> {
   const [row] = await db.select({
-    id: volumeCommitIntents.id, hostId: volumeCommitIntents.hostId, commitId: volumeCommitIntents.commitId, state: volumeCommitIntents.state,
+    id: volumeCommitIntents.id, hostId: volumeCommitIntents.hostId, commitId: volumeCommitIntents.commitId, baseCommitId: volumeCommitIntents.baseCommitId, state: volumeCommitIntents.state,
     createdAt: volumeCommitIntents.createdAt, leaseExpiresAt: volumeCommitIntents.leaseExpiresAt, pendingBytes: volumeCommitIntents.pendingBytes,
+    onBehalfOf: volumeCommitIntents.onBehalfOf, message: volumeCommitIntents.message, baseCheck: volumeCommitIntents.baseCheck,
   }).from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.volumeId, vol.id), eq(volumeCommitIntents.uploadId, uploadId))).limit(1);
   return row;
@@ -468,14 +552,24 @@ async function renewUploadLease(it: UploadIntent | undefined): Promise<void> {
  * Returns the intent's state afterwards: 'released' when this (or an earlier
  * cancel) ended it, 'done' when its commit landed first.
  */
-export async function endUploadIntent(intentId: string, staged: number | null): Promise<string | undefined> {
+export async function endUploadIntent(intentId: string, staged: number | null, reason?: 'head_moved'): Promise<string | undefined> {
+  if (await releaseUploadIntent(intentId, staged, reason)) return 'released';
+  const [row] = await db.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents).where(eq(volumeCommitIntents.id, intentId)).limit(1);
+  return row?.state;
+}
+
+/**
+ * Release an active intent in one statement: what it staged (null keeps the
+ * reservation as planned) and, when given, why (base_check 'head_moved', which
+ * every later commit call of the upload answers). False when it was not active.
+ */
+async function releaseUploadIntent(intentId: string, staged: number | null, reason?: 'head_moved'): Promise<boolean> {
   const ended = await db.update(volumeCommitIntents).set({
     state: 'released', finishedAt: new Date(),
     ...(staged === null ? {} : { pendingBytes: sql`LEAST(${volumeCommitIntents.pendingBytes}, ${Math.max(0, Math.floor(staged))})` }),
+    ...(reason ? { baseCheck: reason } : {}),
   }).where(and(eq(volumeCommitIntents.id, intentId), eq(volumeCommitIntents.state, 'active'))).returning({ state: volumeCommitIntents.state });
-  if (ended.length) return 'released';
-  const [row] = await db.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents).where(eq(volumeCommitIntents.id, intentId)).limit(1);
-  return row?.state;
+  return ended.length > 0;
 }
 
 /** A plan that was cancelled or lapsed: its blocks and commit are refused, as the gateway would. */
@@ -498,8 +592,11 @@ function orgUploadsFull(e: GatewayError): GatewayError {
  * another). A caller that decided what to write from a listing at one
  * commit uses it with commitUpload's, so the files land on exactly that
  * commit or not at all (vol/source/volumeSide.ts).
+ *
+ * `opts.attribution`: the on_behalf_of and message the plan named, kept on
+ * its intent until the commit lands (commitUpload).
  */
-export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { baseId?: string } = {}) {
+export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { baseId?: string; attribution?: Attribution } = {}) {
   // A plan stages its blocks in the org namespace before any commit exists,
   // so it is bounded by what the volume could ever hold, and the blocks it
   // can write are reserved against the stored-bytes budget until it commits
@@ -519,21 +616,23 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
     // Nothing a plan without overwrite writes replaces anything, so what the
     // volume holds now plus the plan is a floor of what it would hold: past
     // the size it cannot commit, and is refused before any block is sent.
-    const used = Number(vol.logicalBytes ?? 0);
-    if (!plan.overwrite && used + total > maxBytes) {
-      throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used, requested: total },
-        `the volume holds ${used} of ${maxBytes} bytes; the upload adds ${total}. Remove files or use another volume`);
-    }
+    // A plan with removes frees bytes first: its gateway counts them at the
+    // plan's base, and the same check runs on its answer (below).
+    if (!plan.removes.length) assertFits(vol, plan, total, 0);
   }
   const base = await headOf(vol);
-  if (opts.baseId && base.id !== opts.baseId) throw headMoved(vol);
+  if (opts.baseId && base.id !== opts.baseId) throw await notOnHead(vol, opts.baseId, base.id);
+  // A pending merge moves the head when it lands, and refuses every commit
+  // bound to the head until then: the upload could not land. Nothing staged.
+  if (opts.baseId && await mergePending(vol.id)) throw headMoved(vol, base.id, true);
   const commitId = newCommitId();
   const gw = await ensureGateway(vol);
   // The blocks start arriving before the commit exists; the intent is what
   // keeps the sweep off them. It opens before the gateway plans (reserving
   // nothing yet, but refusing an org already past its budget), and reserves
-  // once the gateway has said which blocks the store lacks.
-  const { intentId } = await reserveStoredBytes(vol, 0, { hostId: gw.id, commitId, baseCommitId: base.id, leaseMs: UPLOAD_LEASE_MS });
+  // once the gateway has said which blocks the store lacks. On the base image
+  // read above: one a redaction scrubbed since is refused (base_changed).
+  const { intentId } = await reserveStoredBytes(vol, 0, { hostId: gw.id, commitId, baseCommitId: base.id, baseImageSha: base.imageSha, leaseMs: UPLOAD_LEASE_MS });
   const body = { json: { base: refOf(base), commitId, ...plan }, write: true, timeoutMs: 120_000 };
   let hostId = gw.id;
   let r: any;
@@ -560,13 +659,37 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
     throw e;
   }
   const uploadId = String(r.uploadId);
+  // A gateway that predates removes decodes the plan without them and would
+  // commit the files alone. This one says how many removes it took; with no
+  // such count the plan is cancelled before any block is sent.
+  if (plan.removes.length && Number(r.removes) !== plan.removes.length) {
+    await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId, timeoutMs: 30_000 }).catch(() => {});
+    await finishIntent(intentId, 'released').catch(() => {});
+    throw new VolConflict(409, 'removes_unsupported',
+      'the volume\'s gateway does not take removes in an upload yet; nothing was planned or changed. Remove the paths with DELETE files, or retry later',
+      { removes: plan.removes.length });
+  }
+  if (plan.removes.length && maxBytes > 0) {
+    try {
+      assertFits(vol, plan, total, Number(r.removedBytes ?? 0), r.removedBytesPartial === true);
+    } catch (e) {
+      await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId, timeoutMs: 30_000 }).catch(() => {});
+      await finishIntent(intentId, 'released').catch(() => {});
+      throw e;
+    }
+  }
   const missing = (r.missing ?? []) as string[];
   const reserve = missingBytes(plan, missing);
   try {
     await db.transaction(async (tx: any) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
       await assertStoredBudget(vol, reserve, tx);
-      await tx.update(volumeCommitIntents).set({ uploadId, hostId, pendingBytes: reserve }).where(eq(volumeCommitIntents.id, intentId));
+      await tx.update(volumeCommitIntents).set({
+        uploadId, hostId, pendingBytes: reserve,
+        onBehalfOf: opts.attribution?.onBehalfOf ?? null, message: opts.attribution?.message ?? null,
+        // The plan binds its commit to its base: see commitUpload.
+        baseCheck: opts.baseId ? 'bound' : null,
+      }).where(eq(volumeCommitIntents.id, intentId));
     });
   } catch (e) {
     await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId, timeoutMs: 30_000 }).catch(() => {});
@@ -580,7 +703,36 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
     // Block encodings the plan's gateway accepts besides raw; an older
     // gateway names none, and its clients send raw.
     codecs: (Array.isArray(r.codecs) ? r.codecs : []).filter((c: unknown) => BLOCK_CODECS.has(String(c))) as string[],
+    // How many removes the plan holds, confirmed by its gateway: a client
+    // that sent removes and reads no count here talks to an API that
+    // predates them, and cancels the plan rather than commit without them.
+    removes: plan.removes.length,
+    // The base the plan was checked against, echoed only when the request
+    // named one: a client that sent base_id and reads none here talks to an
+    // API that did not check it, and cancels the plan.
+    ...(opts.baseId ? { base_id: opts.baseId } : {}),
   };
+}
+
+/**
+ * The size check of a plan without overwrite: what the volume holds, less
+ * what its removes free (`freed`), plus what it writes, must fit. `freed` is
+ * a floor its gateway counted at the plan's base, in the unit of the held
+ * bytes (the filesystem's allocated blocks): a sparse file's holes free
+ * nothing, and a hardlinked file counts nothing. So the check may refuse a
+ * plan that would fit, and never admits one that it would refuse with the
+ * exact count; the commit's own filesystem bounds what lands either way.
+ * `partial`: a bound stopped the gateway's count, and the removes free at
+ * least `freed`.
+ */
+function assertFits(vol: VolumeRecord, plan: UploadPlan, total: number, freed: number, partial = false) {
+  const maxBytes = Number(vol.maxBytes ?? 0);
+  const used = Number(vol.logicalBytes ?? 0);
+  if (maxBytes <= 0 || plan.overwrite || Math.max(0, used - freed) + total <= maxBytes) return;
+  throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used, requested: total },
+    freed > 0 || partial
+      ? `the volume holds ${used} of ${maxBytes} bytes; the upload frees ${partial ? 'at least ' : ''}${freed} and adds ${total}. Remove files or use another volume`
+      : `the volume holds ${used} of ${maxBytes} bytes; the upload adds ${total}. Remove files or use another volume`);
 }
 
 /** Block encodings the CP forwards (x-pt-block-codec). */
@@ -606,33 +758,87 @@ export async function uploadCommitId(vol: VolumeRecord, uploadId: string): Promi
 /**
  * `opts.baseId`: the commit must land with that commit as its parent, on
  * the head (head_moved otherwise, and nothing changes), never merged.
+ *
+ * The commit records one on_behalf_of and message pair, never a mix: the
+ * commit call's pair when it names either one (a field it leaves out is
+ * then null), else the pair its plan named.
+ *
+ * The answer carries the pair of the commit it names in commit_id, read from
+ * that commit's row on every outcome and never taken from this call:
+ *  - the commit this call landed: the pair above;
+ *  - a commit an earlier call of the same upload landed (a repeated call):
+ *    that call's pair, so a caller that sent another pair sees that it was
+ *    not used;
+ *  - nothing changed: no commit is recorded, and the pair is that of the
+ *    commit left alone (the upload's base).
+ *
+ * Two commit calls of one upload, at once or one after the other, make one
+ * commit. The gateway builds an upload's commit once (it checks the upload
+ * has not ended again under the volume's lock), and submitCommit refuses a
+ * second build of a recorded commit id. A call that finds the upload
+ * committed by another call answers what that call answered (recordedAnswer).
  */
 export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string, opts: { baseId?: string } = {}) {
   // The gateway answers with the plan's base and the commit id minted at plan
   // time; mutate() then CASes against exactly that base.
   const it = await uploadIntent(vol, uploadId);
-  if (it?.state === 'done') {
+  // The upload was planned on one commit and is built on it: a commit call
+  // that names another base asks for something it cannot be.
+  if (opts.baseId && it && it.baseCommitId !== opts.baseId) throw baseMismatch(opts.baseId, it.baseCommitId);
+  // A plan that named base_id binds its commit to that base, whether or not
+  // the commit call names it again.
+  const baseId = opts.baseId ?? (it?.baseCheck === 'bound' ? it.baseCommitId ?? undefined : undefined);
+  if (it && it.state !== 'active') {
     // Committed already (a retry whose first answer was lost): the same
     // answer, not a 404 that would make the client plan it all again.
-    const c = await commitById(it.commitId);
-    if (c && c.volumeId === vol.id) {
-      return {
-        commit_id: c.id, outcome: c.onHead ? 'fast' as const : 'queued' as const, head_commit_id: (await headOf(vol)).id,
-        // The file count is the gateway's, not recorded: left out.
-        overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 0, extra: null as MutationResult | null, files: undefined as number | undefined,
-      };
-    }
+    const again = await recordedAnswer(vol, it);
+    if (again) return again;
+    // Released on head_moved: every later call answers what that call did.
+    if (it.baseCheck === 'head_moved') throw uploadHeadMoved(vol, (await headOf(vol)).id);
+    throw uploadEnded();
   }
-  if (it && it.state !== 'active') throw uploadEnded();
   // The intent keeps the sweep off the plan's staged blocks: it must outlive
   // the gateway building the commit, however near its lease was to lapsing.
   if (it) await renewUploadCommitLease(it.id);
+  // The head left the base already, or a pending merge will move it: release
+  // the upload before the gateway builds anything (its slot and the bytes it
+  // reserved). submitCommit's check on the head (requireHead, below) still
+  // decides a race.
+  if (baseId && it) {
+    const busy = await mergePending(vol.id);
+    const now = await headOf(vol);
+    if (busy || now.id !== baseId) {
+      if ((await dropPlan(vol, uploadId, it, 'head_moved')).state === 'done') {
+        // Another call of this upload landed it between this call's read of
+        // the upload and its read of the head: answer what that call answered.
+        const again = await recordedAnswer(vol, { ...it, state: 'done' });
+        if (again) return again;
+      }
+      throw uploadHeadMoved(vol, now.id, busy);
+    }
+  }
   let built: MutationResult;
   try {
     built = await gatewayCall(vol, 'POST', `uploads/${encodeURIComponent(uploadId)}/commit`, {
       json: {}, write: true, timeoutMs: UPLOAD_COMMIT_TIMEOUT_MS, hostId: it?.hostId,
     });
   } catch (e) {
+    // Another commit call of this upload built its commit while this one
+    // waited for the volume's lock on the gateway: once that call has
+    // recorded it, answer what it answered. Checked first: a committed plan
+    // is never released, whatever else the answer says (an intent ended
+    // released here would make the first call's commit be refused).
+    if (it && e instanceof GatewayError && e.extra?.committed === true) {
+      const ended = await waitUntil(headKey(vol.id), COMMITTED_WAIT_MS, async () => {
+        const now = await uploadIntent(vol, uploadId);
+        return now && now.state !== 'active' ? now : null;
+      });
+      const again = ended ? await recordedAnswer(vol, ended) : null;
+      if (again) return again;
+      // The call that built it was refused on head_moved and released it.
+      if (ended?.baseCheck === 'head_moved') throw uploadHeadMoved(vol, (await headOf(vol)).id);
+      throw uploadEnded();
+    }
     // Refused for good (a path conflict or a full volume against the plan's
     // base): the gateway dropped the plan, so its slot is free and only what
     // it staged stays reserved. An incomplete upload or a transient error
@@ -645,17 +851,96 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     }
     throw e;
   }
-  const base = built.base?.commitId ? await commitById(built.base.commitId) : null;
-  if (!base || base.volumeId !== vol.id) throw new VolConflict(503, 'unavailable', 'the upload does not name its base commit');
-  if (opts.baseId && base.id !== opts.baseId) {
-    if (it) await finishIntent(it.id, 'released').catch(() => {});
-    throw headMoved(vol);
+  const row = built.base?.commitId ? await commitById(built.base.commitId) : null;
+  if (!row || row.volumeId !== vol.id) throw new VolConflict(503, 'unavailable', 'the upload does not name its base commit');
+  // The base as the gateway built on it: the image its plan was given. A
+  // redaction that scrubbed the base since gave the row another image, and
+  // submitCommit refuses the commit with 409 base_changed (mutate releases
+  // its intent): the build carries the old image's residue.
+  const base: CommitRecord = { ...row, imageSha: built.base?.imageSha || row.imageSha };
+  if (baseId && base.id !== baseId) {
+    if (it) await releaseUploadIntent(it.id, null, 'head_moved').catch(() => {});
+    throw uploadHeadMoved(vol, (await headOf(vol)).id);
   }
-  const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, opts.baseId ? base : undefined);
-  return { ...res, files: Number(built.files ?? 0) };
+  const named = (author.onBehalfOf ?? null) !== null || (author.message ?? null) !== null;
+  const said = named
+    ? { ...author, onBehalfOf: author.onBehalfOf ?? null, message: author.message ?? null }
+    : { ...author, onBehalfOf: it?.onBehalfOf ?? null, message: it?.message ?? null };
+  let landed: Awaited<ReturnType<typeof mutateRecorded>>;
+  try {
+    landed = await mutateRecorded(vol, said, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, baseId ? base : undefined);
+  } catch (e) {
+    // With a base the commit lands on the head or not at all (mutate
+    // released the intent, with the reason): never a side commit to merge.
+    // requireHead refuses on a pending merge too: say so.
+    if (baseId && isHeadMoved(e)) {
+      throw uploadHeadMoved(vol, (e as VolConflict).extra.head_commit_id as string | undefined, await mergePending(vol.id).catch(() => false));
+    }
+    throw e;
+  }
+  const { result: res, record } = landed;
+  // The pair comes from the row of the commit the answer names, never from
+  // `said`: when that commit id is recorded already, submitCommit answers
+  // from the recorded row, and that row holds the pair it was recorded with.
+  // A commit that changed nothing is the commit it left alone. submitCommit
+  // hands the row back, so no read after the commit landed can fail it.
+  const rec = record && record.id === res.commit_id ? record : await commitById(res.commit_id);
+  if (!rec) throw new VolConflict(503, 'unavailable', 'the commit this upload answers with is missing', { commit_id: res.commit_id });
+  return { ...res, files: Number(built.files ?? 0), ...recordedPair(rec) };
+}
+
+/**
+ * What a commit call of an upload that has ended answers: what the call that
+ * ended it answered, so a client that retries a call whose answer was lost
+ * reads the same commit and outcome, never a 404 that makes it plan again.
+ *  - fast: the commit is on the head;
+ *  - merged: it landed as a side commit and its merge is done
+ *    (head_commit_id is the merge's commit);
+ *  - queued: its merge has not landed;
+ *  - noop: the upload changed nothing (its intent ended done with no commit
+ *    of its id), and commit_id is the base it left alone.
+ * Null when the upload ended without a commit: cancelled, lapsed or refused.
+ * The file count is the gateway's and is not recorded: left out.
+ */
+async function recordedAnswer(vol: VolumeRecord, it: UploadIntent) {
+  if (it.state !== 'done') return null;
+  const answer = (c: CommitRecord, outcome: CommitResultApi['outcome'], headCommitId: string) => ({
+    commit_id: c.id, outcome, head_commit_id: headCommitId,
+    overwritten: [] as Array<{ path: string; reason: string }>, skipped: [] as Array<{ path: string; reason: string }>, overwritten_count: 0,
+    duration_ms: 0, extra: null as MutationResult | null, files: undefined as number | undefined,
+    ...recordedPair(c),
+  });
+  const c = await commitById(it.commitId);
+  if (c) {
+    if (c.volumeId !== vol.id) return null;
+    if (c.onHead) return answer(c, 'fast', (await headOf(vol)).id);
+    const [job] = await db.select({ state: volumeMergeJobs.state, resultCommitId: volumeMergeJobs.resultCommitId })
+      .from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, c.id)).limit(1);
+    if (job?.state === 'done' && job.resultCommitId) return answer(c, 'merged', job.resultCommitId);
+    return answer(c, 'queued', (await headOf(vol)).id);
+  }
+  // Done with no commit of its id: nothing changed. Only within the plan's
+  // lifetime: a commit row is deleted days after retention purges it, and
+  // a call that late is not a retry of this upload's commit.
+  if (!it.baseCommitId || Date.now() - it.createdAt.getTime() > UPLOAD_MAX_LIFETIME_MS) return null;
+  const base = await commitById(it.baseCommitId);
+  if (!base || base.volumeId !== vol.id) return null;
+  return answer(base, 'noop', (await headOf(vol)).id);
+}
+
+/** The on_behalf_of and message a commit was recorded with, as the API names them. */
+function recordedPair(c: CommitRecord): { on_behalf_of: OnBehalfOf | null; message: string | null } {
+  return { on_behalf_of: (c.onBehalfOf as OnBehalfOf | null) ?? null, message: c.message ?? null };
 }
 
 const UPLOAD_COMMIT_TIMEOUT_MS = 600_000;
+
+/**
+ * How long a commit call the gateway refused as committed waits for the
+ * call that built the commit to record it: that call has the commit built
+ * and only records it (one transaction). Past it, the call answers 404.
+ */
+export const COMMITTED_WAIT_MS = 10_000;
 
 export async function renewUploadCommitLease(intentId: string): Promise<void> {
   // A bound Date is not serialisable inside raw sql; an ISO string cast is.
@@ -672,20 +957,60 @@ export async function renewUploadCommitLease(intentId: string): Promise<void> {
 export async function cancelUpload(vol: VolumeRecord, uploadId: string) {
   const it = await uploadIntent(vol, uploadId);
   if (!it) throw new VolConflict(404, 'not_found', 'upload not found');
-  if (it.state === 'done') throw new VolConflict(409, 'conflict', 'the upload already committed');
+  const cancelled = { upload_id: uploadId, cancelled: true, staged_bytes: null as number | null };
+  // An upload whose commit changed nothing made no commit: cancelling it
+  // changes nothing, as it did when such an upload ended released.
+  if (it.state === 'done') {
+    if (await madeNoCommit(vol, it)) return cancelled;
+    throw new VolConflict(409, 'conflict', 'the upload already committed');
+  }
   let staged: number | null = null;
   if (it.state === 'active') {
-    try {
-      const r = await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId: it.hostId, timeoutMs: 30_000 });
-      staged = Number(r?.stagedBytes ?? 0);
-    } catch (e) {
-      // Gone already (lapsed, or its gateway restarted), or on a host that
-      // cannot be reached: it cannot commit any more either way.
-      if (!(e instanceof GatewayError) || (e.status !== 404 && e.status !== 503)) throw e;
+    const dropped = await dropPlan(vol, uploadId, it);
+    staged = dropped.staged;
+    if (dropped.state === 'done') {
+      if (await madeNoCommit(vol, it)) return cancelled;
+      throw new VolConflict(409, 'conflict', 'the upload already committed');
     }
-    if (await endUploadIntent(it.id, staged) === 'done') throw new VolConflict(409, 'conflict', 'the upload already committed');
   }
-  return { upload_id: uploadId, cancelled: true, staged_bytes: staged };
+  return { ...cancelled, staged_bytes: staged };
+}
+
+/**
+ * End an active plan without a commit: its gateway forgets it (its slot is
+ * free) and only what it staged stays reserved. Returns what it staged (null
+ * when its gateway could not say) and the intent's state afterwards, as
+ * endUploadIntent does ('done' when its commit landed first).
+ */
+async function dropPlan(vol: VolumeRecord, uploadId: string, it: UploadIntent, reason?: 'head_moved'): Promise<{ staged: number | null; state: string | undefined }> {
+  let staged: number | null = null;
+  try {
+    const r = await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId: it.hostId, timeoutMs: 30_000 });
+    staged = Number(r?.stagedBytes ?? 0);
+  } catch (e) {
+    // Gone already (lapsed, or its gateway restarted), or on a host that
+    // cannot be reached: it cannot commit any more either way. A release on
+    // head_moved ends the intent whatever the gateway answered: the upload
+    // cannot land, and its intent refuses its blocks and commit from now on
+    // (the gateway forgets the plan when it lapses; staged null keeps the
+    // whole reservation until then). A cancel reports the error instead.
+    const gone = e instanceof GatewayError && (e.status === 404 || e.status === 503);
+    if (!gone && !reason) throw e;
+  }
+  return { staged, state: await endUploadIntent(it.id, staged, reason) };
+}
+
+/** A commit call whose base_id is not the commit its upload was planned on. */
+function baseMismatch(baseId: string, planBaseId: string | null): VolConflict {
+  return new VolConflict(400, 'base_mismatch',
+    `the upload was planned on ${planBaseId ?? 'another commit'} and can only commit on it; base_id names ${baseId}. Send the plan's base_id, or plan again`,
+    { base_id: baseId, plan_base_id: planBaseId });
+}
+
+/** An upload that ended done with no commit of its id: its commit was a noop. */
+async function madeNoCommit(vol: VolumeRecord, it: UploadIntent): Promise<boolean> {
+  const c = await commitById(it.commitId);
+  return !c || c.volumeId !== vol.id;
 }
 
 /** Uploads planned on this volume that have not committed, been cancelled or lapsed. */

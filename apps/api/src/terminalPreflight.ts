@@ -8,8 +8,10 @@
 // 'forbidden', which told a caller which ids exist. These are the HTTP answers
 // the Hono route (api/sandboxes.ts) already gives, in its order.
 import { runtimeRefusal } from './runtimeGate';
+import { sealedRefusal } from './browsers/sealedSandbox';
 
-export type TerminalRow = { orgId: string; state: string; runtime: string | null; deletedAt: Date | string | null };
+/** `sealed`: the sandbox runs a browser that holds a sealed profile's state (browsers/sealedSandbox.ts). */
+export type TerminalRow = { orgId: string; state: string; runtime: string | null; deletedAt: Date | string | null; sealed?: boolean };
 
 const json = (status: number, body: Record<string, unknown>) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -26,6 +28,11 @@ export function terminalPreflight(
   }
   const refusal = runtimeRefusal(`/${sandboxId}/terminal`, sbx.runtime);
   if (refusal) return json(refusal.status, refusal.body);
+  // A sealed browser's sandbox: no shell, for any key (the Hono route's gate says the same).
+  if (sbx.sealed === true) {
+    const sealed = sealedRefusal('an interactive terminal');
+    return json(sealed.status, sealed.body);
+  }
   if (sbx.state !== 'running') {
     return json(409, { error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state });
   }

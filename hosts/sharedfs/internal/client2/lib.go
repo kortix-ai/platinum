@@ -5,6 +5,7 @@ package client2
 // data cache and publish (data.go), fsync = flushFor.
 
 import (
+	"bytes"
 	"io"
 	"syscall"
 	"time"
@@ -20,13 +21,62 @@ func (c *Client) LibMkdir(parent uint64, name string) (uint64, syscall.Errno) {
 	return in.Ino, 0
 }
 
-// LibCreateFile: open(O_CREAT|O_EXCL|O_WRONLY), write data, close.
+// LibCreateFile: open(O_CREAT|O_EXCL|O_WRONLY), write data, close. In
+// shared mode data of at most InlineMax bytes goes with the create (one
+// metad transaction: createEntryWith).
 func (c *Client) LibCreateFile(parent uint64, name string, data []byte) (uint64, syscall.Errno) {
-	in, _, errno := c.createEntry(wire2.OCreate, parent, name, 0o644, 0, 0, true, "", 0)
+	in, _, wrote, errno := c.createEntryWith(wire2.OCreate, parent, name, 0o644, 0, 0, true, "", 0, &newContent{data: data})
 	if errno != 0 {
 		return 0, errno
 	}
+	if wrote {
+		return in.Ino, 0
+	}
 	return in.Ino, c.LibWriteFile(in.Ino, data, false)
+}
+
+// LibCreateFrom: open(O_CREAT|O_EXCL|O_WRONLY, mode), copy r in, set the
+// mtime (unix ns; 0 = leave it), close. A body of at most InlineMax bytes
+// goes with the create and its mtime (one metad transaction in shared
+// mode); a longer one is written as LibWriteFrom writes it. Returns the
+// inode and the bytes written. A failure after the create leaves the file
+// (as LibCreate then LibWriteFrom would): the caller removes it.
+func (c *Client) LibCreateFrom(parent uint64, name string, mode uint32, mtimeNs int64, r io.Reader) (uint64, int64, syscall.Errno) {
+	head := make([]byte, wire2.InlineMax+1)
+	n, err := io.ReadFull(r, head)
+	switch err {
+	case nil:
+	case io.EOF, io.ErrUnexpectedEOF:
+		r = nil // all of it is in head
+	default:
+		return 0, 0, syscall.EIO
+	}
+	head = head[:n]
+	var nc *newContent
+	if r == nil {
+		nc = &newContent{data: head, mtime: mtimeNs}
+	}
+	in, _, wrote, errno := c.createEntryWith(wire2.OCreate, parent, name, mode, 0, 0, true, "", 0, nc)
+	if errno != 0 {
+		return 0, 0, errno
+	}
+	if wrote {
+		return in.Ino, int64(n), 0
+	}
+	body := io.Reader(bytes.NewReader(head))
+	if r != nil {
+		body = io.MultiReader(body, r)
+	}
+	written, errno := c.LibWriteFrom(in.Ino, body)
+	if errno != 0 {
+		return in.Ino, written, errno
+	}
+	if mtimeNs > 0 {
+		if _, errno := c.LibSetMtime(in.Ino, mtimeNs); errno != 0 {
+			return in.Ino, written, errno
+		}
+	}
+	return in.Ino, written, 0
 }
 
 // LibWriteFile: open(O_WRONLY[|O_TRUNC]), write data at 0, close (publish).
@@ -80,6 +130,13 @@ func (c *Client) LibRenameFlags(p1 uint64, n1 string, p2 uint64, n2 string, flag
 	return c.renameEntry(p1, n1, p2, n2, flags)
 }
 
+// LibRenameIf is LibRename over a target that must still be ifDest ("*":
+// it exists; "<ino>.<ver>": that inode at that version), checked in
+// metad's rename transaction: ESTALE (nothing done) when it is not.
+func (c *Client) LibRenameIf(p1 uint64, n1 string, p2 uint64, n2 string, ifDest string) syscall.Errno {
+	return c.renameEntryIf(p1, n1, p2, n2, 0, ifDest)
+}
+
 // LibCreate: open(O_CREAT|O_EXCL) of an empty file, closed at once.
 func (c *Client) LibCreate(parent uint64, name string, mode uint32) (uint64, syscall.Errno) {
 	in, _, errno := c.createEntry(wire2.OCreate, parent, name, mode, 0, 0, true, "", 0)
@@ -109,6 +166,7 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 	err := fd.ensureCurrent()
 	fd.addOpen()
 	fd.writers++
+	fd.streamed = true
 	fd.mu.Unlock()
 	defer func() {
 		fd.mu.Lock()
@@ -132,6 +190,7 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 				return off, ioErrno(err)
 			}
 			off += int64(n)
+			fd.writeBehind(off)
 		}
 		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 			break

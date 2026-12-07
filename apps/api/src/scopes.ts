@@ -249,6 +249,22 @@ export function requiredScope(method: string, path: string): { resource: Resourc
     if (placed) return { resource: placed, action: 'read' };
   }
   if (resource === 'sandboxes' && /\/terminal$/.test(path)) return { resource, action: 'write' };
+  // Named runner caches (api/runnerCaches.ts) are written only by runner VMs,
+  // which are sandboxes: graded as sandboxes, so a key that creates runners can
+  // list and drop their caches without '*'. So are the live runner counts
+  // (GET /v1/runners/live), which another region's runner create asks with
+  // the creating key itself (runners/runnerPeers.ts).
+  if (resource === null && /^\/v1\/runners\/(?:caches(?:\/[^/]+)?|live)$/.test(path)) {
+    return { resource: 'sandboxes', action: method === 'GET' || method === 'HEAD' ? 'read' : 'write' };
+  }
+  // Browser credentials (browsers/credentials.ts) are login secrets: storing, listing, changing and
+  // deleting them is a secrets capability, never a browsers one. A browsers:write key attaches one
+  // to a browser and signs in with it (/v1/browsers/:id/credentials, /v1/browsers/:id/login, graded
+  // below as browsers:write); it cannot read, write or list them. Changing where a password may be
+  // typed (origins, login_url) also needs secrets:use, checked in the handler as for org secrets.
+  if (resource === 'browsers' && /^\/v1\/browsers\/credentials(?:\/|$)/.test(path)) {
+    return { resource: 'secrets', action: method === 'GET' || method === 'HEAD' ? 'read' : 'write' };
+  }
   // Binding a secret to a sandbox arms the egress proxy to write the plaintext
   // onto that sandbox's requests. It is a POST/DELETE, so the generic rule below
   // would grade it `secrets:write` — the exact conflation this scope exists to

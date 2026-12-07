@@ -18,13 +18,13 @@ func TestPgRoundTrips(t *testing.T) {
 	x := e.dial("v", "X", false, "")
 	top := x.ok(mkdir(root, "top")).Inode.Ino
 	mid := x.ok(mkdir(top, "mid")).Inode.Ino
-	snap := func() [4]int64 {
-		return [4]int64{pgTrips.read.Load(), pgTrips.commit.Load(), pgTrips.start.Load(), pgTrips.fns.Load()}
+	snap := func() [5]int64 {
+		return [5]int64{pgTrips.read.Load(), pgTrips.commit.Load(), pgTrips.start.Load(), pgTrips.fns.Load(), pgTrips.pre.Load()}
 	}
-	report := func(what string, n int, a, b [4]int64) {
-		r, c, s, f := b[0]-a[0], b[1]-a[1], b[2]-a[2], b[3]-a[3]
-		t.Logf("%s: per op %.2f read round trips inside the lock, %.2f group starts, %.2f commits (%.2f fns per op; total %.2f)",
-			what, float64(r)/float64(n), float64(s)/float64(n), float64(c)/float64(n), float64(f)/float64(n), float64(r+s+c)/float64(n))
+	report := func(what string, n int, a, b [5]int64) {
+		r, c, s, f, p := b[0]-a[0], b[1]-a[1], b[2]-a[2], b[3]-a[3], b[4]-a[4]
+		t.Logf("%s: per op %.2f pre-run round trips, %.2f read round trips inside the lock, %.2f lock round trips, %.2f commits (%.2f fns per op; total %.2f)",
+			what, float64(p)/float64(n), float64(r)/float64(n), float64(s)/float64(n), float64(c)/float64(n), float64(f)/float64(n), float64(p+r+s+c)/float64(n))
 	}
 	const n = 200
 	dirs := make([]uint64, n)

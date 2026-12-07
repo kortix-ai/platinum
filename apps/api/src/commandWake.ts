@@ -52,6 +52,10 @@ export function wakeHost(hostId: string): void {
   // nudge to peerWake.ts, which knows whether that applies. Absent in tests and
   // on a single-region CP, where behaviour is exactly as before.
   if (remoteHook) { try { remoteHook(hostId); } catch { /* a nudge must never fail an enqueue */ } }
+  // The same host may be long-polling another process of THIS region (the
+  // other blue-green colour, a second CP): dbWake.ts hands the wake to every
+  // process through Postgres, and each resolves its own waiters (wakeLocal).
+  if (crossProcessHook) { try { crossProcessHook(hostId); } catch { /* a nudge must never fail an enqueue */ } }
 }
 
 /**
@@ -80,6 +84,14 @@ let remoteHook: ((hostId: string) => void) | null = null;
 /** Installed once at startup by peerWake.ts; null = no cross-region hand-off. */
 export function setRemoteWakeHook(fn: ((hostId: string) => void) | null): void {
   remoteHook = fn;
+}
+
+// The cross-process hand-off within a region, injected for the same reason.
+let crossProcessHook: ((hostId: string) => void) | null = null;
+
+/** Installed once at startup by dbWake.ts; null = none (behaviour as before). */
+export function setCrossProcessWakeHook(fn: ((hostId: string) => void) | null): void {
+  crossProcessHook = fn;
 }
 
 /**

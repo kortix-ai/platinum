@@ -35,7 +35,7 @@ func TestPgLeaseBatchPreRunTrips(t *testing.T) {
 		f0 := c.ok(wire2.Req{Op: wire2.OAllocInos}).First
 		cs[i] = cl{c, d, gen, f0}
 	}
-	pre0, st0 := pgTrips.pre.Load(), pgTrips.start.Load()
+	pre0, st0 := pgTrips.pre.Load(), pgTrips.groups.Load()
 	var wg sync.WaitGroup
 	for i := range cs {
 		wg.Add(1)
@@ -57,7 +57,7 @@ func TestPgLeaseBatchPreRunTrips(t *testing.T) {
 		}(cs[i])
 	}
 	wg.Wait()
-	pre, st := pgTrips.pre.Load()-pre0, pgTrips.start.Load()-st0
+	pre, st := pgTrips.pre.Load()-pre0, pgTrips.groups.Load()-st0
 	per := float64(pre) / float64(max(st, 1))
 	t.Logf("groups %d, prerun trips %d (%.1f per group)", st, pre, per)
 	if per > 8 {

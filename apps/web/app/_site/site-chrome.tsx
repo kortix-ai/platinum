@@ -10,6 +10,7 @@
 import '../_landing/landing.css';
 import '@/components/ui/ui.css';
 import './site.css';
+import '../_landing/grid.css';
 import type { ReactNode } from 'react';
 import BrandMenu from '@/components/brand-menu';
 import { hasPosts } from '@/lib/blog-source';
@@ -17,6 +18,7 @@ import { PRODUCTS, SIGN_IN, START, STATUS_PATH, footerColumns, headerLinks, type
 import { FooterStatus, ThemeSwitch } from './footer-bits';
 import { MobileMenu, ProductsMenu } from './site-nav';
 import { VOXELS } from '../design-system/voxels';
+import Row from '../_landing/row';
 
 /** Each product's voxel piece, drawn live (the --vox-* tones follow the theme), keyed by product id. */
 const PRODUCT_ART = Object.fromEntries(PRODUCTS.map((p) => [p.id, VOXELS.find((v) => v.id === p.art)?.art ?? null]));
@@ -83,20 +85,35 @@ export function SiteFooter() {
 
 /**
  * A Site page with the shared header and footer. `className` lands on the .landing-root (a page's own scope, e.g.
- * `pt-blog`); `main` styles the content column.
+ * `pt-blog`); `main` styles the content column. `grid`: the page is laid out on the landing's cell grid
+ * (app/_landing/grid.css), so `main` is the grid and the footer sits in its last row. Either way the footer is the landing's: in a cell on
+ * the grid.
  */
-export function SiteShell({ current, className, mainClassName, children }: {
+export function SiteShell({ current, className, mainClassName, grid = false, children }: {
   current?: SiteSection;
   className?: string;
   mainClassName?: string;
+  grid?: boolean;
   children: ReactNode;
 }) {
   return (
-    <div className={`landing-root pt-site${className ? ` ${className}` : ''}`}>
+    <div className={`landing-root pt-site${grid ? ' pl-root' : ''}${className ? ` ${className}` : ''}`}>
       <a href="#main" className="pt-site-skip">Skip to content</a>
       <SiteHeader current={current} />
-      <main id="main" className={mainClassName ?? 'pt-site-main'}>{children}</main>
-      <SiteFooter />
+      {grid ? (
+        <main id="main" className={`pl-grid${mainClassName ? ` ${mainClassName}` : ''}`}>
+          {children}
+          <Row className="pl-row-foot"><SiteFooter /></Row>
+        </main>
+      ) : (
+        <>
+          <main id="main" className={mainClassName ?? 'pt-site-main'}>{children}</main>
+          {/* the landing's footer, in its cell on the grid, on every page */}
+          <div className="landing-root pl-root pl-foot-band">
+            <div className="pl-grid"><Row className="pl-row-foot"><SiteFooter /></Row></div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

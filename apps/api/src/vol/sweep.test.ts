@@ -243,7 +243,7 @@ describe('sharded sweep equals the whole-org sweep', () => {
         const got = clone(base);
         const out = await sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: l.shards, shardsPerPass: l.perPass, mapCacheShas: l.cache, parallel: 4 });
         expect(keys(got)).toEqual(keys(want));
-        const { bill, census, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...counters } = out;
+        const { bill, census, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...counters } = out;
         expect(counters).toEqual(ref.res);
         expect(complete).toBe(true);
         // The census adds up to the bill whatever the layout.
@@ -431,9 +431,13 @@ describe('fail closed, resume', () => {
 
   test('a missing map of a live volume aborts before any shard deletes', async () => {
     const base = world(5, 6, 10);
-    base.maps.delete(base.vols[0]!.roots[1]!.segments[0]!);
+    const seg = base.vols[0]!.roots[1]!.segments[0]!;
+    base.maps.delete(seg);
     const got = clone(base);
-    await expect(sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: 256, shardsPerPass: 16 })).rejects.toBeInstanceOf(SweepAbort);
+    const run = sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: 256, shardsPerPass: 16 });
+    await expect(run).rejects.toBeInstanceOf(SweepAbort);
+    // The reason names the volume and the root that reference it, ahead of the sha.
+    await expect(run).rejects.toThrow(`volume ${base.vols[0]!.id} root ${base.vols[0]!.roots[1]!.key}: maps/${seg} is referenced but missing`);
     expect(keys(got)).toEqual(keys(base));
   });
 

@@ -18,7 +18,7 @@
 
 import {
   PlatinumError, ValidationError, NotFoundError, CommitFailedError, RateLimitError, PlatinumTimeoutError,
-  PlatinumConnectionError, errorFromResponse,
+  PlatinumConnectionError, ConflictError, errorFromResponse,
 } from './errors.js';
 // Type-only: keeps this module out of a runtime import cycle with index.ts.
 import type { Platinum } from './index.js';
@@ -35,6 +35,21 @@ export type SyncMode = 'drive' | 'git';
  * fork, exclusive mounts). Fixed at create; a create without one makes `sharedfs` while a host serves shared volumes, `block` otherwise.
  */
 export type VolumeType = 'sharedfs' | 'block';
+
+/**
+ * A block volume's own history retention, in place of the default policy (the
+ * newest 50 commits and every commit of the last 7 days, thinned to one per 10
+ * minutes once older than an hour).
+ * - `never_expire`: no commit ever expires or is thinned. The volume's
+ *   stored-bytes budget is the larger of the operator's limit (400 GiB by
+ *   default) and 4 x its size; `max_stored_bytes` (1 GiB up to that limit)
+ *   only lowers it.
+ * - `window`: the default rule with these numbers (`days` 1-3650, `keep_last` 1-100000).
+ * A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
+ */
+export type VolumeRetention =
+  | { mode: 'never_expire'; max_stored_bytes?: number | null }
+  | { mode: 'window'; days: number; keep_last: number };
 
 export interface VolumeData {
   id: string;
@@ -60,6 +75,8 @@ export interface VolumeData {
    * control planes.
    */
   durability?: 'async' | 'fsync';
+  /** The volume's own history retention; null: the default policy. Set at create or with `setRetention`. Absent from older control planes. */
+  retention?: VolumeRetention | null;
   /**
    * GET and PATCH of one volume: what `durability` gets on the live writable
    * mounts. `'fsync'` when every one runs `'peer'`, `'async'` when any runs
@@ -246,15 +263,57 @@ export interface VolumeCommit {
   base_id: string | null;
   merged_from: string[];
   author: { kind: 'sandbox' | 'api_key' | 'user' | 'system' | string; id: string | null; mount_id?: string | null };
+  /** Who `author` wrote this commit for, as a REST write, upload, copy, move, removal, new folder or restore named it
+   *  (`on_behalf_of`); null when none was named. Stored as the caller sent it, beside `author`, never in its place.
+   *  A merge commit carries its side commits' pair when all carry the same one, else null. Null on a shared volume's own
+   *  commits; a volume moved from block to shared keeps the pair on its earlier block commits. */
+  on_behalf_of?: { kind: string; id: string; label: string } | null;
+  /** Why, as the same request named it (`message`); null when none was named. */
+  message?: string | null;
   created_at: string;
   logical_bytes: number;
   file_count: number;
   overwritten_count: number;
   tags: string[];
+  /** When the version was redacted (`Volume.redact`): its files are deleted and every other read of it is a 410
+   *  `version_redacted`; `message` is the fixed text. Null otherwise; absent from older control planes. */
+  redacted_at?: string | null;
   stats?: {
     changed_paths: number; deleted_paths: number; dirty_blocks: number;
     uploaded_blocks: number; uploaded_bytes: number; duration_ms: number;
   };
+}
+
+/**
+ * One redaction of a block volume's versions (`Volume.redact`). It never holds file content: `removed_paths`
+ * lists the paths each redacted version added or changed.
+ */
+export interface VolumeRedaction {
+  id: string;
+  volume_id: string;
+  /** `running`: the host computes or scrubs. `cleaning`: redacted; the last bucket writes are retried. `failed`: see `error`; nothing changed. */
+  state: 'running' | 'cleaning' | 'done' | 'failed';
+  dry_run: boolean;
+  commits: string[];
+  reason: string;
+  requested_by: { api_key_id: string | null; user_id: string | null };
+  created_at: string;
+  finished_at: string | null;
+  removed_paths: Array<{ commit_id: string; paths: string[] }>;
+  plan: {
+    versions: Array<{ commit_id: string; base_id: string | null; sub_path: string }>;
+    /** Kept versions that hold the content: any `live` entry refuses the redaction; residue and clean-journal units are zeroed. */
+    holders: Array<{ commit_id: string; live: Array<{ path: string | null; owner: 'file' | 'journal' | 'metadata' | string; units: number }>; residue_units: number; journal_units: number }>;
+    /** The versions that get a new image with the units zeroed; every file reads as before. */
+    scrub: string[];
+    units: number | null;
+    journal_units: number | null;
+    forks: Array<{ volume_id: string; name: string; commit_id: string }>;
+    blockers: Record<string, unknown> | null;
+    /** The refusal a real run would get (a dry run) or got. */
+    refusal: Record<string, unknown> | null;
+  };
+  error: Record<string, unknown> | null;
 }
 
 /** `Volume.commit()`: the barrier a reader waits on, and each mount's commit. */
@@ -832,6 +891,7 @@ export interface UploadFileOptions { mode?: number; mtime?: number; }
 export class VolumeUploader {
   /** @internal */ readonly _entries: Array<Promise<PlannedFile | PlannedFile[] | string[]>> = [];
   /** @internal */ readonly _dirs: string[] = [];
+  /** @internal */ readonly _removes: string[] = [];
 
   /**
    * Upload one file to `dst`. `src` is a local file path, or the bytes
@@ -886,6 +946,19 @@ export class VolumeUploader {
   /** Create an empty directory (and its parents) at `dst`. */
   mkdir(dst: string): this {
     this._dirs.push(absPath(dst, 'dst'));
+    return this;
+  }
+
+  /**
+   * Remove `path` in the same commit as the files and folders of this
+   * upload. Removes run first, so removing `/a` and writing `/b` is a rename;
+   * a folder is removed with its contents. A path the volume does not hold
+   * refuses the whole commit (409 `path_not_found`) and nothing changes. The
+   * removes go with the first 10,000 files: an upload that fits one plan is
+   * one commit.
+   */
+  remove(path: string): this {
+    this._removes.push(absPath(path, 'path'));
     return this;
   }
 }
@@ -969,6 +1042,15 @@ export interface VolumeUploadOptions {
   concurrency?: number;
   /** Aborts the upload and cancels its plan. */
   signal?: AbortSignal;
+  /**
+   * A commit id: the upload lands only with that commit as its parent, on the
+   * volume's head, never merged with another write. When the head is another
+   * commit the upload raises a `ConflictError` with code `head_moved` and
+   * nothing changes: read the head and upload again. An API that does not
+   * check it raises `base_id_unsupported` and its plan is cancelled. Needs an
+   * upload that fits one plan (10,000 files).
+   */
+  base_id?: string;
 }
 
 /** An upload plan that is still open (`files.uploads()`). */
@@ -1113,6 +1195,27 @@ export class Volume {
     const c = await this.client.request<VolumeCommit>('POST', `${this.base}/restore`, { to: ref });
     this._data = { ...this._data, head_commit_id: c.id };
     return c;
+  }
+
+  /**
+   * Remove the content the versions `commits` added or changed, for good. Every other version reads as before.
+   * `dryRun: true` returns the plan and changes nothing; otherwise `confirmDataLoss: true` is required.
+   * Refusals throw with their code: 409 `content_still_live` (a kept version serves the content: its `holders`),
+   * `content_in_fork`, `redaction_blocked`, `redaction_in_progress`, `volume_changed`, 410 `version_redacted`,
+   * 422 `not_redactable`, `nothing_to_redact` (a named version changed only content its base already serves: add its
+   * `added_by` to `commits`), `redaction_too_large`.
+   * A redaction still running after 10 minutes comes back with `state: 'running'`: poll `redaction(id)`.
+   */
+  async redact(commits: string[], opts: { reason: string; dryRun?: boolean; confirmDataLoss?: boolean }): Promise<VolumeRedaction> {
+    return this.client.request<VolumeRedaction>('POST', `${this.base}/redactions`, {
+      commits, reason: opts.reason,
+      ...(opts.dryRun ? { dry_run: true } : {}), ...(opts.confirmDataLoss ? { confirm_data_loss: true } : {}),
+    });
+  }
+
+  /** A redaction of this volume by id. */
+  async redaction(id: string): Promise<VolumeRedaction> {
+    return this.client.request<VolumeRedaction>('GET', `${this.base}/redactions/${encodeURIComponent(id)}`);
   }
 
   /** A new volume starting at `at` (default head). Zero bytes are copied. */
@@ -1394,6 +1497,12 @@ export class Volume {
       cur.push(f); curBlocks += blocks;
     }
     if (cur.length || batches.length === 0) batches.push(cur);
+    const baseId = opts?.base_id;
+    if (baseId !== undefined) {
+      if (typeof baseId !== 'string' || !baseId) throw bad('base_id must be a commit id', 'base_id');
+      // A second plan would be built on the first one's commit, not on base_id.
+      if (batches.length > 1) throw bad(`base_id needs an upload that is one commit: at most ${PLAN_MAX_FILES} files`, 'base_id');
+    }
 
     const signal = opts?.signal;
     const concurrency = Math.max(1, opts?.concurrency ?? BLOCK_PUT_CONCURRENCY);
@@ -1453,10 +1562,26 @@ export class Volume {
       let result: CommitResult & { files?: number } | undefined;
       let left = Infinity;
       for (let stale = 0; !result;) {
-        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
-          overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
+        const removes = i === 0 ? up._removes : [];
+        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[]; removes?: number; base_id?: string }>('POST', `${this.base}/files/upload`, {
+          overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [], ...(removes.length ? { removes } : {}),
+          ...(baseId !== undefined ? { base_id: baseId } : {}),
         }, long), PLAN_WAIT_BUDGET_MS, signal, 3);
         const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
+        // An API that predates removes plans the files alone: it does not
+        // count the removes it took. Its plan is cancelled, never committed.
+        if (removes.length && plan.removes !== removes.length) {
+          await this.cancelPlan(uploadId);
+          throw new ConflictError(409, { code: 'removes_unsupported', removes: removes.length },
+            'this API does not take removes in an upload; nothing was planned or changed', 'removes_unsupported');
+        }
+        // An API that does not echo base_id did not check it, and its commit
+        // could merge with another write. Its plan is cancelled, never committed.
+        if (baseId !== undefined && plan.base_id !== baseId) {
+          await this.cancelPlan(uploadId);
+          throw new ConflictError(409, { code: 'base_id_unsupported', base_id: baseId },
+            'this API does not check base_id on an upload; nothing was planned or changed', 'base_id_unsupported');
+        }
         stale = (plan.missing ?? []).length < left ? 0 : stale + 1;
         left = (plan.missing ?? []).length;
         try {
@@ -1464,7 +1589,7 @@ export class Volume {
           for (let attempt = 0; ; attempt++) {
             try {
               result = await withCommitRetry(() => whileRefused(() => this.client.requestOnce<CommitResult & { files?: number }>('POST',
-                `${this.base}/files/upload/${uploadId}/commit`, {}, long), RETRY_WAIT_CAP_MS * UPLOAD_RETRIES, signal));
+                `${this.base}/files/upload/${uploadId}/commit`, baseId !== undefined ? { base_id: baseId } : {}, long), RETRY_WAIT_CAP_MS * UPLOAD_RETRIES, signal));
               break;
             } catch (e) {
               // A block that went missing between plan and commit (for example a
@@ -1558,16 +1683,40 @@ export class VolumeListing implements AsyncIterable<Volume>, PromiseLike<VolumeP
   }
 }
 
+/** The `type` and `sync_mode` of a create or open body, each only when given. */
+function typeBody(opts?: { type?: VolumeType; syncMode?: SyncMode }): Record<string, string> {
+  return { ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}) };
+}
+
 export class Volumes {
   constructor(private readonly client: Platinum) {}
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for your organization, `syncMode` is ignored: a new volume is `drive`, and an existing one opens in the mode it has. */
-  async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
+  /**
+   * The volume called `name`, created if it does not exist.
+   *
+   * A new volume is `sharedfs` unless `type` is `block` or `syncMode` is `git` (`drive` alone does not ask
+   * for block here); with no `type` and no host serving shared volumes it is `block`. `type: 'sharedfs'`
+   * where no host serves them is a 503 `sharedfs_unavailable`, and with `syncMode: 'git'` a 400.
+   *
+   * An existing volume opens as it is: `type` is ignored, so a volume of the other type comes back without
+   * an error (check `volume.type`). With `syncMode`, an existing volume in the other mode is a 409
+   * `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for
+   * your organization, `syncMode` is ignored.
+   *
+   * `retention` is the new volume's history retention (see `create`), for a `block` volume: with no `type`
+   * it makes the new volume `block`, and with `type: 'sharedfs'` it is a 400. An open never changes it. It
+   * compares the mode, a window's `days` and `keep_last`, and `max_stored_bytes` only when you name it:
+   * another setting is a 409 `retention_mismatch` (change it with `setRetention`), and an existing shared
+   * volume is a 400.
+   */
+  async open(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; retention?: VolumeRetention }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
-    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, opts?.syncMode ? { sync_mode: opts.syncMode } : {}));
+    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, {
+      ...typeBody(opts), ...(opts?.retention ? { retention: opts.retention } : {}),
+    }));
   }
 
   /**
@@ -1577,11 +1726,13 @@ export class Volumes {
    * Throws `VolumeExistsError` when the name is taken.
    * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
    * objects are imported in the background: watch `volume.source()`.
+   * With `retention`, the volume keeps its history by that rule (block only: it asks for a block volume).
    */
-  async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput }): Promise<Volume> {
+  async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput; retention?: VolumeRetention }): Promise<Volume> {
     volumeSegment(name);
     return this.wrap(await this.client.request('POST', '/v1/volumes', {
-      name, ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
+      name, ...typeBody(opts), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
+      ...(opts?.retention ? { retention: opts.retention } : {}),
     }));
   }
 
@@ -1593,6 +1744,15 @@ export class Volumes {
   /** Switch a volume between `drive` and `git`. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing. */
   async setSyncMode(nameOrId: string, syncMode: SyncMode): Promise<Volume> {
     return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { sync_mode: syncMode }));
+  }
+
+  /**
+   * Change a block volume's history retention; null goes back to the default policy. It applies at the
+   * next retention run (hourly): from `never_expire` to a window, that run expires the history outside it,
+   * and its data is deleted 48 hours later.
+   */
+  async setRetention(nameOrId: string, retention: VolumeRetention | null): Promise<Volume> {
+    return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { retention }));
   }
 
   async get(nameOrId: string): Promise<Volume> {

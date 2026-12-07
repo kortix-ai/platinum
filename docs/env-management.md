@@ -177,6 +177,7 @@ unaffected. Keys that belong there, and only these:
 | `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
 | `EDGE_HINT_SECRET` | matching CP/host regional hint secret, or unset (derived from `EDGE_HMAC_SECRET` on both ends) | authenticate regional edge route hints |
 | `PT_SIG_RETIRED_KEYS` | prior public verification keys | preserve old snapshot verification when adopting the canonical signing identity |
+| `PT_SHAREDFS_WRITERS_PER_VOLUME` | unset (the global `vol.sharedfs_writers_per_volume` row applies) | the shared-volume writer cap follows the region's metadata store; set it on a region whose metad runs a store that takes more writers |
 
 Do not set `PT_SENTRY_ENV` per node. It names the lane (`production` in every
 region), and the code reads it as the lane marker: the alert-cron's capacity

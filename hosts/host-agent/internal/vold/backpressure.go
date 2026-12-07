@@ -8,7 +8,9 @@ package vold
 //     (UnsavedSince), across a daemon restart too (epochRec.FirstWrite).
 //     It goes to the control plane in the heartbeat (volSave, host-agent).
 //   - Alert: past Policy.RpoAlertS, vold.rpo_breach with the mount, the
-//     volume and the last commit error, at most once an hour per mount.
+//     volume and the last commit error, at most once an hour per mount;
+//     while the first commit try is still retrying, only rpoInFlightGrace
+//     past it (breachDue).
 //   - Bounded RPO (M0, Policy.RpoTargetS, docs/internal/vol-rpo.md): the
 //     mount projects its unsaved age (the oldest unsaved write's age plus
 //     its dirty bytes over how fast its commits drain them, noteDrain) and
@@ -46,6 +48,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -183,6 +186,35 @@ func (m *Mount) noteDrain(n int64, d time.Duration) {
 	}
 	ewma(&m.drainBps)
 	ewma(&hostDrainBps)
+}
+
+// noteFixed records the part of a landed commit that does not scale with
+// its bytes (its freeze, journal replay, compose, index and head CAS): an
+// EWMA like noteDrain's.
+//
+// The projection was the oldest write's age plus the dirty bytes over the
+// drain, as if a commit were all upload. A commit whose fixed part is tens
+// of seconds (a crash cut replaying a full ext4 journal, a large index)
+// then let the guest write until the projection said half the target, and
+// the next commit carried both its fixed part and that upload: rig
+// 2026-12-07, a 2M-file tree under churn, journal replays of 10-56 s and
+// writes unsaved for up to 138 s with the brake mostly light.
+func (m *Mount) noteFixed(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	v := int64(d)
+	if old := m.fixedNs.Load(); old > 0 {
+		v = (3*old + v) / 4
+	}
+	m.fixedNs.Store(v)
+}
+
+// fixedCost is the fixed part of this mount's commits the projection adds,
+// at most half the target: on its own it brings the brake to its
+// proportional range, never to its hard end, which only the bytes do.
+func (m *Mount) fixedCost(target time.Duration) time.Duration {
+	return min(time.Duration(m.fixedNs.Load()), target/2)
 }
 
 // SetRpoTarget replaces the mount's bounded RPO target live, without a
@@ -444,7 +476,7 @@ func (m *Mount) rpoCheck(now time.Time) {
 	since := monoclock.Time(at)
 	age := m.judgedAge(now, since, at)
 	dirty := m.dirtyBytes()
-	usable := bpUsable(m.d.cfg.GuestDiskBps)
+	usable := bpUsable(m.d.cfg.guestDiskBps(m.SandboxID()))
 	// Why the writes are unsaved, read once for every alert of this check
 	// (and only when one is raised), so they all tell the same story.
 	var whyText string
@@ -459,7 +491,9 @@ func (m *Mount) rpoCheck(now time.Time) {
 	if p.rpoTarget() > 0 {
 		target := time.Duration(p.rpoTarget()) * time.Second
 		var proj time.Duration
-		rate, proj = rpoRate(age, dirty, m.drain(), usable, target)
+		// The oldest unsaved write lands once a commit has run its fixed
+		// part and uploaded the bytes before it: both are in the projection.
+		rate, proj = rpoRate(age+m.fixedCost(target), dirty, m.drain(), usable, target)
 		if lo := rpoLo(m.drain(), usable); p.BackpressureBytes > 0 && dirty > p.BackpressureBytes && (rate == 0 || rate > lo) {
 			rate = lo // more dirty than the host should hold, whatever the age
 		}
@@ -467,7 +501,7 @@ func (m *Mount) rpoCheck(now time.Time) {
 			alertS = p.rpoTarget()
 		}
 		if proj > target*3/4 && age <= target {
-			m.alertOnce(&m.rpoRiskAlert, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s, %d dirty bytes, drain estimate %d B/s, %s): %s",
+			m.warnOnce(&m.rpoRiskAlert, &m.riskWarned, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s, %d dirty bytes, drain estimate %d B/s, %s): %s",
 				target, proj.Round(time.Second), dirty, m.drain(), throttleText(rate), why()), age)
 		}
 	} else {
@@ -481,18 +515,80 @@ func (m *Mount) rpoCheck(now time.Time) {
 		rate = 0 // nothing writes a closed device
 	}
 	m.setRate(rate, age)
+	if rate > 0 {
+		m.bpPeakAge.Store(max(m.bpPeakAge.Load(), int64(age)))
+		m.bpPeakDirty.Store(max(m.bpPeakDirty.Load(), dirty))
+	}
 	// Said when writes are really held (the target's brake or harder, or
 	// the old cliff's rate), not for the light touch at half the target.
 	if rate > 0 && rate <= max(bpLegacyRate, rpoLo(m.drain(), usable)) {
-		m.alertOnce(&m.bpAlert, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %s): %s",
+		m.warnOnce(&m.bpAlert, &m.bpWarned, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %s): %s",
 			age.Round(time.Second), dirty, throttleText(rate), why()), age)
 	}
-	// The breach is judged by the worst the age could be.
-	if worst := now.Sub(since); alertS > 0 && worst > time.Duration(alertS)*time.Second {
+	// The breach is judged by the worst the age could be, and pages only
+	// once the commit path has had its say (breachDue).
+	if worst := now.Sub(since); alertS > 0 && m.breachDue(worst, time.Duration(alertS)*time.Second, at) {
 		// One message that does not change with the duration, so the
 		// alerts group instead of paging per mount per minute.
 		m.alertOnce(&m.rpoAlert, now, "vold.rpo_breach", fmt.Errorf("a volume mount has writes older than its RPO that are not saved: %s", why()), worst)
 	}
+}
+
+// rpoCheckDuring runs rpoCheck every rpoCheckEvery until the returned func
+// is called. The commit loop calls rpoCheck itself between commits; while it
+// waits on one (a large save takes tens of seconds) nothing else did, so the
+// throttle kept the rate it had when the commit began: usually none, and a
+// guest writing at device speed filled the next epoch unbraked for the whole
+// upload (rig 2026-12-07: the brake engaged only once the commit landed, at
+// 22 s unsaved and 4.3 GB dirty). The loop does not run rpoCheck while this
+// one does, so the two never overlap.
+func (m *Mount) rpoCheckDuring() func() {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(rpoCheckEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				m.rpoCheck(now)
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+
+// rpoInFlightGrace is how far past the RPO a commit try still in flight,
+// with no try failed since the oldest unsaved write, may run before the
+// breach alerts. It covers the store's retries of one stalled object (three
+// short rounds and three cut at the per-request deadline, about 50 s for a
+// small one: volimg putDeadline). On 2026-12-03 one map segment PUT hung
+// ~70 s before a 500, the next round landed a second later and nothing was
+// lost, yet the breach paged. The breach is still counted at once by the
+// control plane (aec_vol_rpo_mounts_breached); only the page waits.
+const rpoInFlightGrace = time.Minute
+
+// breachDue reports whether unsaved writes worst old, past the alert
+// threshold limit, are a breach to alert: no commit try in flight (nothing
+// is saving them), a try failed since the oldest unsaved write at (its
+// retries were spent), or the try in flight has run rpoInFlightGrace past
+// the limit.
+func (m *Mount) breachDue(worst, limit time.Duration, at int64) bool {
+	if worst <= limit {
+		return false
+	}
+	if m.commitSince.Load() == 0 || worst > limit+rpoInFlightGrace {
+		return true
+	}
+	f := m.failedAt.Load()
+	return f != 0 && f >= at
 }
 
 // judgedAge is the unsaved age the throttle and the at-risk warning go by.
@@ -526,7 +622,9 @@ func (m *Mount) setRate(rate int64, age time.Duration) {
 	now := monoclock.Now()
 	if rate > 0 {
 		m.bpZeroAt.Store(0)
-		m.bp.Store(true)
+		if !m.bp.Swap(true) {
+			m.bpSince.Store(now)
+		}
 		return
 	}
 	if !m.bp.Load() {
@@ -539,7 +637,16 @@ func (m *Mount) setRate(rate int64, age time.Duration) {
 	}
 	if now-z >= int64(bpLiftAfter) && m.bp.CompareAndSwap(true, false) {
 		m.bpZeroAt.Store(0)
-		log.Printf("[vold] %s RPO backpressure lifted (unsaved %s)", m.key(), age.Round(time.Second))
+		var lasted time.Duration
+		if s := m.bpSince.Swap(0); s > 0 {
+			lasted = time.Duration(now - s)
+		}
+		log.Printf("[vold] %s RPO backpressure lifted (unsaved %s; held %s, at most %s unsaved and %d dirty bytes)", m.key(),
+			age.Round(time.Second), lasted.Round(time.Second), time.Duration(m.bpPeakAge.Swap(0)).Round(time.Second), m.bpPeakDirty.Swap(0))
+		// The next episode is a new one: its warnings are raised again
+		// (still at most once an hour, warnOnce).
+		m.riskWarned.Store(false)
+		m.bpWarned.Store(false)
 	}
 }
 
@@ -552,6 +659,25 @@ func (m *Mount) alertOnce(last *atomic.Int64, now time.Time, where string, err e
 	n := monoclock.FromTime(now)
 	if l := last.Load(); n-l > int64(time.Hour) && last.CompareAndSwap(l, n) {
 		m.d.alert(where, err, m.rpoTags(age))
+	}
+}
+
+// warnOnce raises a warning (Daemon.warn) once per backpressure episode
+// (warned, cleared when the throttle lifts) and at most once an hour per
+// mount (last). The at-risk and backpressure states are the brake doing its
+// job on a guest that writes faster than its saves drain (prod EU
+// 2026-11-26..28: ~180 such events from ~120 volumes, CI caches and
+// workspaces filling GBs at once, nearly all saved inside the target): the
+// metrics (aec_vol_rpo_mounts_at_risk, _backpressure) count them, and only
+// the breach (rpoCheck) is an alert.
+func (m *Mount) warnOnce(last *atomic.Int64, warned *atomic.Bool, now time.Time, where string, err error, age time.Duration) {
+	if warned.Load() {
+		return
+	}
+	n := monoclock.FromTime(now)
+	if l := last.Load(); n-l > int64(time.Hour) && last.CompareAndSwap(l, n) {
+		warned.Store(true)
+		m.d.warn(where, err, m.rpoTags(age))
 	}
 }
 
@@ -749,4 +875,15 @@ func minSeq(seq int64, id int) int64 {
 		return int64(id)
 	}
 	return seq
+}
+
+// guestDiskBps is the rate of sandboxID's guest disk: its own when the
+// daemon knows one (GuestDiskBpsFor), else the host's GuestDiskBps.
+func (c Config) guestDiskBps(sandboxID string) int64 {
+	if c.GuestDiskBpsFor != nil && sandboxID != "" {
+		if v := c.GuestDiskBpsFor(sandboxID); v > 0 {
+			return v
+		}
+	}
+	return c.GuestDiskBps
 }

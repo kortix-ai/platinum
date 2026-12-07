@@ -1,0 +1,1022 @@
+/* ───────────────────────────────────────────────────────────────────────
+ * Platinum landing — design tokens + utility classes.
+ *
+ * Scoped under .landing-root so the existing dashboard/admin styles in
+ * globals.css (which use the same names: .frame, .btn-primary, etc.) stay
+ * untouched. Don't promote any of this to globals.css until the dashboard
+ * is redesigned to match.
+ *
+ * Theme: sharp edges (radius 0), off-white metallic for headlines + accents.
+ * Purple is reserved to a single moment: the rim light + env-map stripe on
+ * the 3D hex (defined inline in hex-3d.tsx). Nowhere else.
+ * ─────────────────────────────────────────────────────────────────────── */
+
+.landing-root {
+  /* ── tonal palette ─────────────────────────────────────────────────── */
+  --pt-50:  #fafafb;
+  --pt-100: #f4f4f7;   /* high-key platinum highlight */
+  --pt-200: #e8e8ec;   /* primary text */
+  --pt-300: #c8c8ce;   /* dim platinum */
+  --pt-400: #a8a8af;   /* secondary text */
+  --pt-500: #86868d;
+  --pt-600: #5e5e64;
+  --pt-700: #3c3c42;
+  --pt-800: #1e1e22;   /* hairline border */
+  --pt-850: #16161a;
+  --pt-900: #0e0e11;   /* surface */
+  --pt-950: #0a0a0c;   /* deep bg */
+
+  --pt-machined: #36363c;  /* border on hover */
+  --pt-accent:   #a78bfa;  /* very rare — currently only the hex rim light */
+
+  /* sticky tab bar backdrop — FULLY opaque (content must never show through) */
+  --pt-bar: #0a0a0c;
+
+  /* code token colors — highlight.ts rewrites Shiki's inline hex to these
+   * vars so the snippets follow the light/dark theme */
+  --sh-fg:  #e8e8ec;
+  --sh-kw:  #f4f4f7;
+  --sh-str: #a78bfa;
+  --sh-dim: #86868d;
+  --sh-arg: #c8c8ce;
+
+  /* hairlines */
+  --pt-hair: 1px solid var(--pt-800);
+  --pt-hair-hover: 1px solid var(--pt-machined);
+
+  background: var(--pt-950);
+  color: var(--pt-200);
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  -webkit-font-smoothing: antialiased;
+  letter-spacing: -0.005em;
+}
+
+/* Force sharp edges on EVERYTHING inside the landing — the brand is
+ * machined-metal, anything rounded breaks it. */
+.landing-root *,
+.landing-root *::before,
+.landing-root *::after { border-radius: 0 !important; }
+
+/* ── metallic text — platinum sheen via gradient ─────────────────────── */
+.landing-root .pt-metal {
+  background: linear-gradient(180deg,
+    #fafafb 0%,
+    #e4e4e8 28%,
+    #b8b8bc 58%,
+    #d8d8de 78%,
+    #f4f4f7 100%);
+  -webkit-background-clip: text;
+          background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+/* ── hairline frames ─────────────────────────────────────────────────── */
+.landing-root .pt-frame   { border: var(--pt-hair); }
+.landing-root .pt-frame-t { border-top:    var(--pt-hair); }
+.landing-root .pt-frame-b { border-bottom: var(--pt-hair); }
+.landing-root .pt-frame-l { border-left:   var(--pt-hair); }
+.landing-root .pt-frame-r { border-right:  var(--pt-hair); }
+/* opt-in only — plain .pt-frame cards must NOT light up their border on hover */
+.landing-root .pt-frame-hover:hover { border-color: var(--pt-machined); }
+
+/* ── buttons — sharp, mono, no surprises ─────────────────────────────── */
+.landing-root .pt-btn-primary {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: 0.4rem; height: 40px; padding: 0 1.1rem;
+  background: var(--pt-100);
+  color: var(--pt-950);
+  font-size: 13px; font-weight: 500;
+  letter-spacing: -0.01em;
+  transition: background 0.16s ease;
+  cursor: pointer;
+}
+/* hover changes colour only: nothing on the site moves on hover (DESIGN_SYSTEM.md hard rules; the -1px lift is gone) */
+.landing-root .pt-btn-primary:hover { background: var(--pt-50); }
+
+.landing-root .pt-btn-secondary {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: 0.4rem; height: 40px; padding: 0 1.1rem;
+  background: transparent;
+  color: var(--pt-200);
+  border: var(--pt-hair);
+  font-size: 13px; font-weight: 500;
+  transition: border-color 0.16s ease, color 0.16s ease;
+  cursor: pointer;
+}
+.landing-root .pt-btn-secondary:hover { border-color: var(--pt-machined); color: var(--pt-100); }
+
+/* ── range slider — sharp, thin track, machined thumb (economics calc) ───
+ * The input is 14px tall (a real hit target). WebKit: the runnable track
+ * fills that height and is transparent, so the visible 2px line is the input's
+ * own centered background-image (set inline); the 13px thumb centers in the
+ * 14px track. Firefox: a native 2px track + progress fill, thumb auto-centers.
+ * Both put the thumb dead-center on the line. */
+.landing-root .pt-range {
+  -webkit-appearance: none; appearance: none;
+  width: 100%; height: 14px; cursor: pointer; outline: none;
+  background-color: transparent;
+}
+.landing-root .pt-range::-webkit-slider-runnable-track {
+  height: 14px; background: transparent; border: none;
+}
+.landing-root .pt-range::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 13px; height: 13px; border-radius: 0;
+  background: #fff; border: none;
+  margin-top: 0.5px; /* (14 − 13) / 2 → centered in the runnable track */
+}
+.landing-root .pt-range::-moz-range-track { height: 2px; background: var(--pt-800); border: none; }
+.landing-root .pt-range::-moz-range-progress { height: 2px; background: var(--pt-300); border: none; }
+.landing-root .pt-range::-moz-range-thumb {
+  width: 13px; height: 13px; border-radius: 0;
+  background: #fff; border: none; cursor: pointer;
+}
+.landing-root .pt-range:focus-visible::-webkit-slider-thumb { outline: 1px solid var(--pt-accent); }
+/* Firefox draws the thumb from ::-moz-range-thumb, so without this a keyboard user there saw no focus at all */
+.landing-root .pt-range:focus-visible::-moz-range-thumb { outline: 1px solid var(--pt-accent); }
+/* light theme: the white thumb vanishes on paper — make it black */
+[data-pt-theme='light'] .landing-root .pt-range::-webkit-slider-thumb { background: #0a0a0a; }
+[data-pt-theme='light'] .landing-root .pt-range::-moz-range-thumb { background: #0a0a0a; }
+
+/* ── segmented spec picker (economics vCPU / RAM / disk) ─────────────────
+ * One machined control per dimension: segments share collapsed hairlines
+ * (−1px) and are all the same width, so each row reads as one instrument.
+ * The selected value is a solid platinum chip (inverted, like pt-btn-primary)
+ * — an unambiguous mark, not a faint accent. Idle segments are flat outlines. */
+.landing-root .pt-seg {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 8px 6px;
+  font-size: 12px;
+  line-height: 1;
+  border: 1px solid var(--pt-800);
+  background: transparent;
+  color: var(--pt-400);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 3px;
+  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+.landing-root .pt-seg:not(:first-child) { margin-left: -1px; }
+.landing-root .pt-seg:hover { color: var(--pt-100); border-color: var(--pt-machined); position: relative; z-index: 1; }
+.landing-root .pt-seg[data-on='true'] {
+  position: relative;
+  z-index: 2;
+  color: var(--pt-950);
+  background: var(--pt-100);
+  border-color: var(--pt-100);
+}
+/* units are text: --pt-500 is the dimmest tone that reads 4.5:1 in both themes (--pt-600 is 3.1 / 2.7) */
+.landing-root .pt-seg-unit { font-size: 9px; color: var(--pt-500); }
+.landing-root .pt-seg[data-on='true'] .pt-seg-unit { color: var(--pt-700); }
+
+/* ── tab bar (right column header) ───────────────────────────────────── */
+.landing-root .pt-tab {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 60px; flex: 1;
+  font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--pt-500);
+  border-bottom: 1px solid transparent;
+  transition: color 0.14s ease, border-color 0.14s ease;
+  cursor: pointer;
+}
+.landing-root .pt-tab:hover { color: var(--pt-200); }
+.landing-root .pt-tab[data-active='true'] {
+  color: var(--pt-100);
+  border-bottom-color: var(--pt-100);
+}
+
+/* ── copy button (install snippet tab bar, right edge) ───────────────── */
+.landing-root .pt-copy-btn {
+  color: var(--pt-500);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease;
+}
+.landing-root .pt-copy-btn:hover { color: var(--pt-200); }
+.landing-root .pt-copy-btn[data-copied='true'] { color: var(--pt-200); }
+
+/* ── section label (uppercase mono caption) ──────────────────────────── */
+.landing-root .pt-label {
+  font-size: 10px; letter-spacing: 0.22em; text-transform: uppercase;
+  color: var(--pt-500); font-weight: 500;
+}
+
+/* ── hero headline — one confident statement, two tones ──────────────── */
+.landing-root .pt-hero-h1 {
+  font-size: clamp(28px, 3vw, 40px);
+  font-weight: 500;
+  line-height: 1.22;
+  letter-spacing: -0.015em;
+  margin-bottom: 44px;
+}
+
+/* ── grain — sits over the 3D hex, gives the metal that micro-scratch
+ *    feel. Inline SVG so no extra request, just a few KB. ────────────── */
+.landing-root .pt-grain {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.92' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.6 0'/></filter><rect width='200' height='200' filter='url(%23n)' opacity='0.4'/></svg>");
+  background-size: 200px 200px;
+  mix-blend-mode: overlay;
+  opacity: 0.22;
+  pointer-events: none;
+}
+
+/* ── radial fade behind the 3D hex (subtle vignette + glow) ──────────── */
+.landing-root .pt-vignette {
+  background:
+    radial-gradient(ellipse at 50% 45%, rgba(167, 139, 250, 0.06) 0%, transparent 55%),
+    radial-gradient(ellipse at 50% 50%, rgba(255, 255, 255, 0.04) 0%, transparent 65%);
+}
+
+
+/* ── code block (right column install snippets) — sits directly in its
+ *    frame. A real terminal: lines don't wrap; if one is wider than the
+ *    frame it scrolls HORIZONTALLY inside its own box (never the page body,
+ *    never vertically). max-width:100% keeps the block from pushing the
+ *    mobile viewport wide. ─────────────────────────────────────────────── */
+.landing-root .pt-code {
+  margin: 0;
+  padding: 20px 22px;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--pt-200);
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
+  white-space: pre;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+}
+.landing-root .pt-code::-webkit-scrollbar { height: 0; }
+.landing-root .pt-code .pt-kw { color: var(--pt-100); font-weight: 500; }
+.landing-root .pt-code .pt-mute { color: var(--pt-500); }
+.landing-root .pt-code .pt-str { color: var(--pt-accent); }
+.landing-root .pt-code .pt-flag { color: var(--pt-500); }
+.landing-root .pt-code .pt-prop { color: var(--pt-300); }
+
+/* ── section header band — label left, tiny meta right, hairline under.
+ * Gives every section a full-width header row (Linear/Mastra-style form). ─ */
+.landing-root .pt-band {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 16px; padding-bottom: 12px; margin-bottom: 34px;
+  border-bottom: var(--pt-hair);
+}
+.landing-root .pt-band-meta {
+  font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--pt-500); white-space: nowrap;
+}
+
+/* ── console preview — the dense product-UI moment: a static miniature of
+ * the dashboard on the right pane. Small type, machined rows, one frame. ─ */
+.landing-root .pt-console { overflow: hidden; }
+.landing-root .pt-console-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: var(--pt-hair);
+}
+.landing-root .pt-console-title {
+  font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--pt-500);
+}
+.landing-root .pt-console-url {
+  font-size: 9.5px; letter-spacing: 0.06em; color: var(--pt-700);
+  border: var(--pt-hair); padding: 3px 10px;
+}
+/* ── console showcase — self-driving dashboard ──────────────────────── */
+.landing-root .pt-console { position: relative; }
+
+/* the driving cursor: outer span = measured position (slow travel), inner
+ * svg = click press (fast scale) so the two transforms never fight */
+.landing-root .pt-cursor {
+  position: absolute; left: 0; top: 0; z-index: 6;
+  pointer-events: none; opacity: 0;
+  transition: transform 0.8s cubic-bezier(0.3, 0.65, 0.25, 1), opacity 0.3s ease;
+  will-change: transform; /* own compositor layer — travel never repaints the table */
+}
+.landing-root .pt-cursor[data-live='true'] { opacity: 1; }
+.landing-root .pt-cursor svg {
+  display: block;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.7));
+  transition: transform 0.12s ease;
+  transform-origin: 2px 1px;
+}
+.landing-root .pt-cursor[data-press='true'] svg { transform: scale(0.8); }
+
+/* create modal — sharp, hairline, machined */
+.landing-root .pt-console-backdrop {
+  position: absolute; inset: 0; z-index: 5;
+  background: rgba(6, 6, 9, 0.55);
+  animation: pt-fade-in 0.16s ease both;
+}
+.landing-root .pt-modal {
+  position: absolute; z-index: 5; left: 50%; top: 50%;
+  width: min(320px, 86%);
+  transform: translate(-50%, -54%);
+  background: var(--pt-950);
+  border: 1px solid var(--pt-700);
+  animation: pt-modal-in 0.2s ease both;
+}
+.landing-root .pt-modal.is-closing,
+.landing-root .pt-console-backdrop.is-closing { opacity: 0; transition: opacity 0.13s ease; }
+@keyframes pt-fade-in { from { opacity: 0; } }
+@keyframes pt-modal-in {
+  from { opacity: 0; transform: translate(-50%, -54%) scale(0.965); }
+  to   { opacity: 1; transform: translate(-50%, -54%); }
+}
+.landing-root .pt-modal-head {
+  padding: 10px 14px;
+  border-bottom: var(--pt-hair);
+  font-size: 10.5px; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--pt-100);
+}
+.landing-root .pt-modal-row {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 14px;
+}
+.landing-root .pt-modal-row:first-of-type { padding-top: 13px; }
+.landing-root .pt-modal-label {
+  font-size: 9.5px; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--pt-500);
+}
+.landing-root .pt-modal-val {
+  font-size: 10.5px; color: var(--pt-200);
+  border: var(--pt-hair); padding: 3px 9px;
+}
+.landing-root .pt-modal-val .chev { color: var(--pt-600); margin-left: 8px; font-size: 8px; }
+.landing-root .pt-modal-foot {
+  display: flex; justify-content: flex-end; gap: 8px;
+  padding: 11px 14px; margin-top: 4px;
+  border-top: var(--pt-hair);
+}
+.landing-root .pt-modal-btn {
+  font-size: 9.5px; letter-spacing: 0.12em; text-transform: uppercase;
+  padding: 5px 12px;
+  color: var(--pt-400); border: var(--pt-hair);
+}
+.landing-root .pt-modal-btn.primary {
+  background: var(--pt-100); color: var(--pt-950); border-color: var(--pt-100);
+}
+
+/* + New flashes when the cursor clicks it */
+.landing-root .pt-console-btn[data-flash='true'] {
+  background: var(--pt-100); color: var(--pt-950); border-color: var(--pt-100);
+}
+/* creating: dim pulsing dot until the box is up (0.4 s) */
+.landing-root .pt-console-row .c-state[data-state='creating'] { color: var(--pt-500); }
+.landing-root .pt-console-row .c-state[data-state='creating'] i {
+  background: var(--pt-500);
+  animation: pt-dot-pulse 0.45s ease infinite;
+}
+@keyframes pt-dot-pulse { 50% { opacity: 0.25; } }
+/* hover-revealed row delete — a real machined mini-button, not a bare glyph,
+ * so the cursor visibly has something to press */
+.landing-root .pt-console-row .c-rm {
+  display: inline-block;
+  color: var(--pt-200);
+  border: 1px solid var(--pt-600);
+  font-size: 9px; line-height: 1;
+  padding: 3px 5px;
+  animation: pt-fade-in 0.15s ease both;
+}
+.landing-root .pt-console-row .c-rm[data-flash='true'] {
+  background: var(--pt-100); color: var(--pt-950); border-color: var(--pt-100);
+}
+
+/* the sandbox row the loop creates/pauses/resumes/removes */
+.landing-root .pt-console-row.is-dyn { animation: pt-row-in 0.32s ease both; }
+/* animation:none is load-bearing — the entry animation's fill would
+ * otherwise pin opacity at 1 and win over the fade-out transition */
+.landing-root .pt-console-row.is-removing { animation: none; opacity: 0; transition: opacity 0.4s ease; }
+@keyframes pt-row-in {
+  from { opacity: 0; transform: translateY(-5px); }
+  to   { opacity: 1; transform: none; }
+}
+
+.landing-root .pt-console-body { display: flex; }
+.landing-root .pt-console-nav {
+  flex: 0 0 132px;
+  border-right: var(--pt-hair);
+  padding: 10px 0;
+  display: flex; flex-direction: column;
+}
+.landing-root .pt-console-navitem {
+  font-size: 9.5px; letter-spacing: 0.12em; text-transform: uppercase;
+  color: var(--pt-600);
+  padding: 7px 14px;
+}
+.landing-root .pt-console-navitem[data-active='true'] {
+  color: var(--pt-100);
+  background: var(--pt-900);
+  box-shadow: inset 1px 0 0 var(--pt-300);
+}
+.landing-root .pt-console-main { flex: 1; min-width: 0; }
+.landing-root .pt-console-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: var(--pt-hair);
+}
+.landing-root .pt-console-h { font-size: 12px; color: var(--pt-100); font-weight: 500; }
+.landing-root .pt-console-btn {
+  font-size: 9px; letter-spacing: 0.12em; text-transform: uppercase;
+  color: var(--pt-200);
+  border: 1px solid var(--pt-700);
+  padding: 4px 10px;
+}
+.landing-root .pt-console-row {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr 0.6fr 0.95fr 0.45fr 0.65fr 0.45fr;
+  gap: 10px;
+  align-items: baseline;
+  padding: 9px 16px;
+  border-bottom: 1px dashed var(--pt-800);
+  font-size: 10.5px;
+}
+.landing-root .pt-console-thead {
+  font-size: 8.5px; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--pt-700);
+  border-bottom: var(--pt-hair);
+  padding-top: 10px; padding-bottom: 8px;
+}
+.landing-root .pt-console-row .c-id  { color: var(--pt-200); }
+.landing-root .pt-console-row .c-tpl { color: var(--pt-500); }
+.landing-root .pt-console-row .c-region,
+.landing-root .pt-console-row .c-cpu,
+.landing-root .pt-console-row .c-ram { color: var(--pt-600); }
+.landing-root .pt-console-row .c-age { color: var(--pt-700); text-align: right; }
+.landing-root .pt-console-row .c-state {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 9.5px; letter-spacing: 0.08em; text-transform: uppercase;
+}
+.landing-root .pt-console-row .c-state i {
+  width: 5px; height: 5px; display: inline-block;
+}
+.landing-root .pt-console-row .c-state[data-state='running'] { color: var(--pt-200); }
+.landing-root .pt-console-row .c-state[data-state='running'] i { background: var(--pt-200); }
+.landing-root .pt-console-row .c-state[data-state='paused'] { color: var(--pt-600); }
+.landing-root .pt-console-row .c-state[data-state='paused'] i { border: 1px solid var(--pt-600); }
+.landing-root .pt-console-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 16px;
+  font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase;
+  color: var(--pt-700);
+}
+/* small panes: collapse the rail to a spine, drop dense columns. Age STAYS —
+ * it's the showcase's delete-click target, and "now" on the fresh row is the
+ * one dense-column worth keeping. */
+@media (max-width: 720px) {
+  .landing-root .pt-console-nav { flex-basis: 0; padding: 0; overflow: hidden; border-right: none; }
+  .landing-root .pt-console-navitem { display: none; }
+  .landing-root .pt-console-row { grid-template-columns: 1.2fr 1fr 1.1fr 0.45fr; }
+  .landing-root .pt-console-row .c-region,
+  .landing-root .pt-console-row .c-cpu,
+  .landing-root .pt-console-row .c-ram { display: none; }
+}
+
+/* ── feature grid — the FEATURES section as a specimen grid.
+ * Hairline cells, solid voxel art (dashboard empty-state language), word +
+ * one-line description beneath; hover lifts the whole piece one tonal step,
+ * the word going full metallic. ──────────────────────────────────────── */
+.landing-root .pt-fgrid {
+  max-width: 940px;
+  border-top: var(--pt-hair);
+  border-left: var(--pt-hair);
+  /* true square cells, engine-proof: an invisible zero-width spacer with
+   * padding-bottom:100% (resolves against the COLUMN width in every engine)
+   * pins row 1 to one column-width; 1fr auto-rows make every row equal it.
+   * aspect-ratio on stretched grid items is NOT reliable cross-browser —
+   * Safari collapses the row to content height and the cells squash. */
+  grid-auto-rows: 1fr;
+}
+.landing-root .pt-fgrid::before {
+  content: '';
+  width: 0;
+  padding-bottom: 100%;
+  grid-row: 1 / 1;
+  grid-column: 1 / 1;
+}
+.landing-root .pt-fgrid > *:first-child {
+  grid-row: 1 / 1;
+  grid-column: 1 / 1;
+}
+.landing-root .pt-fcard {
+  padding: 16px 18px 18px;
+  background: var(--pt-950);
+  display: flex; flex-direction: column;
+}
+.landing-root .pt-fcard-idx {
+  font-size: 9px; letter-spacing: 0.2em;
+  color: var(--pt-700);
+  margin-bottom: 10px;
+}
+/* voxel tones — mirror the dashboard's --ea-vox-* set, tuned for pt-950.
+ * The whole piece brightens one step on cell hover; fills/strokes are
+ * var()-driven so the transition rides the polygons themselves. */
+.landing-root .pt-fcard-art {
+  --vox-edge: #5c5c65;
+  --vox-l: #1a1a1f; --vox-r: #232329; --vox-t: #33333b;
+  --vox-edge-p: #7a7a85;
+  --vox-l-p: #2c2c33; --vox-r-p: #3a3a43; --vox-t-p: #4e4e58;
+  --vox-shadow: rgba(0, 0, 0, 0.55);
+}
+/* the 404 hero rides the BRIGHT (hover-tier) tones as its resting state — it
+ * is a standalone piece with nothing to hover, not one cell in a grid */
+.landing-root .pt-fcard:hover .pt-fcard-art,
+.landing-root .pt-ds-vox-cell:hover .pt-fcard-art,   /* /design-system's voxel set brightens as the landing's cells do */
+.landing-root .pt-nf-art {
+  --vox-edge: #8a8a95;
+  --vox-l: #232329; --vox-r: #303038; --vox-t: #45454e;
+  --vox-edge-p: #a8a8b4;
+  --vox-l-p: #34343c; --vox-r-p: #44444e; --vox-t-p: #5b5b66;
+}
+.landing-root .pt-fcard-art polygon,
+.landing-root .pt-fcard-art line,
+.landing-root .pt-fcard-art polyline {
+  transition: fill 0.25s ease, stroke 0.25s ease;
+}
+/* the art absorbs the cell's spare height; the svg is absolutely positioned
+ * so its intrinsic 160×112 never leaks into grid track sizing (that leak is
+ * what made rows outgrow the square) — it just letterboxes into whatever
+ * the square leaves over */
+.landing-root .pt-fcard-art { flex: 1 1 auto; min-height: 0; position: relative; }
+.landing-root .pt-fcard-art svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.landing-root .pt-fcard-word {
+  margin-top: 10px;
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  /* Solid colour that brightens on hover. NO background-clip:text metallic — the
+   * clip-reset from the `background` shorthand is what painted the light-theme
+   * bar and the hover flash. A plain colour transition can never do either. */
+  color: var(--pt-300);
+  transition: color 0.2s ease;
+}
+.landing-root .pt-fcard:hover .pt-fcard-word { color: var(--pt-100); }
+.landing-root .pt-fcard-desc {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--pt-600);
+  transition: color 0.22s ease;
+}
+.landing-root .pt-fcard:hover .pt-fcard-desc { color: var(--pt-500); }
+
+/* ── use-case grid — horizontal specimen cards (art left, words right),
+ * a different silhouette from the square FEATURES grid. Shares the voxel
+ * tone system: the art rides .pt-fcard-art vars, hover steps it brighter. */
+.landing-root .pt-ugrid {
+  max-width: 940px;
+  border-top: var(--pt-hair);
+  border-left: var(--pt-hair);
+}
+.landing-root .pt-ucard {
+  display: flex; align-items: center; gap: 18px;
+  padding: 22px 22px 22px 12px;
+  background: var(--pt-950);
+}
+/* the art shares .pt-fcard-art for the tone vars, but must NOT inherit the
+ * absolute-svg positioning the square feature cells use */
+.landing-root .pt-ucard-art { flex: 0 0 172px; min-height: unset; }
+.landing-root .pt-ucard-art svg { position: static; display: block; width: 100%; height: auto; }
+.landing-root .pt-ucard-body { min-width: 0; }
+.landing-root .pt-ucard-title {
+  font-size: 16px; font-weight: 500; letter-spacing: -0.01em;
+  /* solid brighten (same rationale as .pt-fcard-word) — no clip-text metallic */
+  color: var(--pt-300);
+  transition: color 0.2s ease;
+}
+.landing-root .pt-ucard:hover .pt-ucard-title { color: var(--pt-100); }
+.landing-root .pt-ucard-desc {
+  margin-top: 6px;
+  font-size: 11.5px; line-height: 1.55;
+  color: var(--pt-600);
+  transition: color 0.22s ease;
+}
+.landing-root .pt-ucard:hover .pt-ucard-desc { color: var(--pt-500); }
+/* the ucard hover must brighten the shared voxel vars too */
+.landing-root .pt-ucard:hover .pt-fcard-art {
+  --vox-edge: #8a8a95;
+  --vox-l: #232329; --vox-r: #303038; --vox-t: #45454e;
+  --vox-edge-p: #a8a8b4;
+  --vox-l-p: #34343c; --vox-r-p: #44444e; --vox-t-p: #5b5b66;
+}
+.landing-root .pt-ucard .pt-fcard-art rect,
+.landing-root .pt-ucard .pt-fcard-art circle {
+  transition: fill 0.25s ease, stroke 0.25s ease;
+}
+@media (max-width: 639px) {
+  .landing-root .pt-ucard { flex-direction: column; align-items: flex-start; gap: 8px; padding: 16px; }
+  .landing-root .pt-ucard-art { flex: none; width: 172px; }
+}
+
+/* the sixth cell — periodic-table hallmark stamped on an iso ingot
+ * (HallmarkArt): same voxel tones + hover step as the five primitives */
+.landing-root .pt-fcard-hallmark { justify-content: center; }
+.landing-root .pt-fcard-hallmark .pt-fcard-art { width: 100%; }
+.landing-root .pt-fcard-hallmark text { transition: fill 0.25s ease; }
+
+@media (max-width: 640px) {
+  /* icon + title only — the description is hidden so the illustration owns the
+   * cell. The art stays full-width (svg is absolute → do NOT center the column,
+   * that collapses it); only the title centers under it. */
+  .landing-root .pt-fcard { padding: 16px 12px 16px; }
+  .landing-root .pt-fcard-idx { display: none; }
+  .landing-root .pt-fcard-desc { display: none; }
+  .landing-root .pt-fcard-art { margin-top: 2px; }
+  .landing-root .pt-fcard-word { font-size: 16px; margin-top: 8px; text-align: center; }
+}
+
+/* ── scrollbar inside the right pane ─────────────────────────────────── */
+.landing-root .pt-scroll::-webkit-scrollbar { width: 6px; }
+.landing-root .pt-scroll::-webkit-scrollbar-track { background: transparent; }
+.landing-root .pt-scroll::-webkit-scrollbar-thumb { background: var(--pt-800); }
+.landing-root .pt-scroll::-webkit-scrollbar-thumb:hover { background: var(--pt-machined); }
+
+/* ── WebGL journey stage + overlays (left pane) ──────────────────────── */
+.landing-root .pt-journey-stage {
+  background: transparent;
+  z-index: 1;
+}
+
+/* quiet CTA — understated underline link, not a loud button */
+.landing-root .pt-cta-quiet {
+  display: inline-flex; align-items: center;
+  font-size: 12px; letter-spacing: 0.02em; color: var(--pt-400);
+  border-bottom: 1px solid var(--pt-700); padding-bottom: 3px;
+  transition: color 0.16s ease, border-color 0.16s ease;
+}
+.landing-root .pt-cta-quiet:hover { color: var(--pt-100); border-color: var(--pt-300); }
+
+/* scene quote — bottom-right, muted, crossfades per scene (JS-driven opacity).
+ * Single line, never wraps. */
+.landing-root .pt-quote {
+  font-size: 15px;
+  letter-spacing: 0.005em;
+  color: var(--pt-300);
+  text-align: right;
+  white-space: nowrap;
+  line-height: 1.3;
+  pointer-events: none;
+  /* dark halo so the light text stays legible over the bright Planck foam */
+  text-shadow: 0 1px 6px rgba(7, 6, 13, 0.85), 0 0 2px rgba(7, 6, 13, 0.9);
+  transition: opacity 0.45s ease, transform 0.45s ease;
+}
+
+.landing-root .pt-hud {
+  position: absolute; inset: 0; z-index: 2; pointer-events: none;
+}
+/* readout sits in the same 60px top band as the left-pane wordmark and the
+ * right-pane nav, vertically centred and mirrored across the divider. */
+.landing-root .pt-hud-readout {
+  position: absolute; right: 28px; top: 0; height: 60px;
+  display: flex; flex-direction: column; justify-content: center; align-items: flex-end;
+  text-align: right;
+}
+.landing-root .pt-hud-value {
+  font-size: 15px; color: var(--pt-100); letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums; line-height: 1.2;
+}
+/* real digits raised via CSS — keeps every digit on the same baseline
+ * (the old Unicode superscripts mixed glyph blocks, so ¹ and ⁷ misaligned). */
+.landing-root .pt-hud-exp {
+  font-size: 0.66em; position: relative; top: -0.42em; letter-spacing: 0.04em;
+}
+.landing-root .pt-hud-unit { color: var(--pt-500); }
+
+.landing-root .pt-caption {
+  position: absolute; left: 34px; top: 88px; z-index: 2;
+  max-width: 64%; pointer-events: none;
+}
+.landing-root .pt-caption-index { font-size: 10px; letter-spacing: 0.22em; color: var(--pt-500); }
+.landing-root .pt-caption-title {
+  font-size: clamp(20px, 2.4vw, 28px); font-weight: 500;
+  margin-top: 7px; letter-spacing: -0.012em; line-height: 1.05;
+}
+.landing-root .pt-caption-sub { font-size: 12.5px; color: var(--pt-400); margin-top: 6px; line-height: 1.5; max-width: 34ch; }
+.landing-root .pt-caption-score {
+  margin-top: 14px; font-size: 10px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--pt-500);
+}
+.landing-root .pt-caption-score span { color: var(--pt-accent); font-size: 15px; margin-left: 8px; letter-spacing: 0; }
+
+/* ── mobile scroll-runway wrappers (inert on desktop) ─────────────────── */
+/* These live in the right pane's DOM (right-pane.tsx). On desktop they must
+ * not perturb the split layout, so the runway is hidden and the content
+ * wrapper is display:contents (transparent to layout). The mobile media
+ * query below activates them. */
+.landing-root .pt-mobile-runway  { display: none; }
+.landing-root .pt-mobile-content { display: contents; }
+
+/* ── ≤1279px: the section nav can exceed the pane — let it scroll sideways
+ * instead of clipping tabs or wrapping the CTA. ────────────────────────── */
+@media (max-width: 1279px) {
+  .landing-root .pt-tabbar { overflow-x: auto; overflow-y: hidden; }
+  .landing-root .pt-tabbar::-webkit-scrollbar { height: 0; }
+  .landing-root .pt-tabbar > * { flex: 0 0 auto !important; }
+  .landing-root .pt-tabbar-spacer { display: none !important; }
+  .landing-root .pt-tab { padding: 0 18px !important; }
+}
+
+/* ── ≤640px: economics instrument reflows ─────────────────────────────── */
+@media (max-width: 640px) {
+  /* comparison rows: name + cost on one line, bar full-width below */
+  .landing-root .pt-econ-row { flex-wrap: wrap; gap: 6px 12px; }
+  .landing-root .pt-econ-name {
+    width: auto; flex: 1 1 auto;
+    display: flex; align-items: baseline; gap: 10px;
+  }
+  .landing-root .pt-econ-cost { width: auto; }
+  .landing-root .pt-econ-bar { flex-basis: 100%; order: 3; }
+  /* keep band stacks; the figure never clips */
+  .landing-root .pt-keep { flex-direction: column; align-items: flex-start; gap: 12px; }
+  /* rate card cells tighten so $0.0324 fits */
+  .landing-root .pt-rates > * { padding-left: 14px !important; padding-right: 14px !important; }
+  .landing-root .pt-rate-v { font-size: 14px !important; }
+}
+
+/* ── responsive: stack the split layout on tablet/phone ───────────────────
+ * The desktop split (fixed left journey + scrolling right column) doesn't
+ * fit a phone. Instead we PIN the journey as a full-screen backdrop and let
+ * the right pane — still the scroll container, so it keeps driving the
+ * journey's progress via Lenis — scroll a transparent "runway" over it. The
+ * animation plays across that runway; once it's done, the opaque content
+ * slides up and covers the journey. Result: scroll → watch the journey →
+ * keep scrolling → read the content. */
+@media (max-width: 1279px) {
+  /* MOBILE + TABLET = one normal top-to-bottom page. Content first; the
+   * journey pane is demoted to a closing full-height section at the BOTTOM.
+   * No pinned backdrop, no 320vh runway intro — the window owns the scroll.
+   * (User call 2026-07-22: break to mobile EARLIER and put the left side at
+   * the end of the page.) */
+  .landing-root {
+    /* !important: the root carries inline height:100vh + overflow:hidden for
+     * the desktop split-screen — the window must own the scroll here. */
+    display: flex !important;
+    flex-direction: column !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* content flows first in the document */
+  .landing-root .pt-right {
+    order: 1;
+    position: static !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .landing-root .pt-mobile-runway { display: none; }
+  .landing-root .pt-mobile-content { display: block; background: var(--pt-950); }
+
+  /* the journey closes the page */
+  .landing-root .pt-left {
+    order: 2;
+    position: relative !important;
+    width: 100% !important;
+    height: 90dvh !important;
+    border-right: none !important;
+    border-top: var(--pt-hair);
+  }
+  /* legacy covered-class must never hide the bottom section */
+  .landing-root .pt-left.pt-journey-covered { display: flex; }
+
+  /* tab bar: compact 5 tabs AND the Sign-in CTA stays — phone login. */
+  .landing-root .pt-tabbar { overflow-x: hidden; }
+  .landing-root .pt-tabbar .pt-tab {
+    flex: 1 1 0 !important;
+    padding: 0 2px !important;
+    height: 52px;
+    font-size: 9.5px;
+    letter-spacing: 0.04em;
+  }
+  /* the last tab of any element type: page tabs are <a>, section tabs <button> */
+  .landing-root .pt-tabbar .pt-tab:nth-last-child(1 of .pt-tab) { border-right: none; }
+  .landing-root .pt-tabbar-cta {
+    height: 52px !important;
+    padding: 0 12px !important;
+    font-size: 9.5px !important;
+    letter-spacing: 0.08em !important;
+  }
+
+  .landing-root .pt-quote { font-size: 13px; }
+}
+
+/* The journey pane's bottom bar (page.tsx .pt-pane-bar): the quiet CTA left, the scene quote and the theme toggle
+   right, one row. The quote never wraps, and at the bottom of the page, where a phone sees this bar, it reads
+   "Reduced to first principles.", which needs a 414 px row. Narrower, the toggle was pushed past the screen edge:
+   x = 375-397 on a 390 px iPhone 13 and on a 360 px Galaxy S8 (prod 2026-11-15), and it is the only theme switch a
+   phone has. Below 414 px the bar is two rows: the CTA, then the quote and the toggle on the right. */
+@media (max-width: 413.98px) {
+  .landing-root .pt-pane-bar { flex-wrap: wrap; row-gap: 14px; }
+  .landing-root .pt-pane-bar > :first-child { flex-basis: 100%; }
+  .landing-root .pt-pane-bar > :last-child { margin-left: auto; }
+}
+
+/* ── LIGHT THEME ──────────────────────────────────────────────────────────
+ * html[data-pt-theme='light'] (set pre-paint by the inline script in
+ * page.tsx, toggled by theme-toggle.tsx, persisted in localStorage).
+ * The tonal scale INVERTS so every existing var() usage keeps its semantic
+ * role: pt-200 stays "primary text", pt-950 stays "deep bg", the CTA chip
+ * (bg pt-100 / text pt-950) becomes a black button on paper — better-auth
+ * style. The LEFT journey pane deliberately stays dark: it is the brand
+ * artifact, and the split-screen contrast is intentional.
+ * ─────────────────────────────────────────────────────────────────────── */
+[data-pt-theme='light'] .landing-root {
+  --pt-50:  #09090b;
+  --pt-100: #131316;
+  --pt-200: #1f1f24;
+  --pt-300: #3a3a41;
+  --pt-400: #55555d;
+  --pt-500: #71717a;
+  --pt-600: #9a9aa2;
+  --pt-700: #c4c4ca;
+  --pt-800: #e3e3e7;
+  --pt-850: #ededf0;
+  --pt-900: #f4f4f6;
+  --pt-950: #fafafb;
+
+  --pt-machined: #b4b4bc;
+  --pt-accent:   #6d4fd6;   /* deeper violet — AA on paper */
+
+  --pt-bar: #fafafb;
+
+  --sh-fg:  #1f1f24;
+  --sh-kw:  #09090b;
+  --sh-str: #6d4fd6;
+  --sh-dim: #71717a;
+  --sh-arg: #3a3a41;
+}
+
+/* metallic text flips to gunmetal so headlines stay engraved, not glowing */
+[data-pt-theme='light'] .landing-root .pt-metal {
+  background: linear-gradient(180deg,
+    #3a3a42 0%,
+    #131317 30%,
+    #4e4e58 58%,
+    #222228 78%,
+    #0e0e11 100%);
+  -webkit-background-clip: text;
+          background-clip: text;
+}
+
+/* voxel art re-tuned for paper — light faces, darker edges, soft shadow */
+[data-pt-theme='light'] .landing-root .pt-fcard-art {
+  --vox-edge: #9a9aa2;
+  --vox-l: #e8e8ec; --vox-r: #dedee3; --vox-t: #f2f2f5;
+  --vox-edge-p: #6d6d76;
+  --vox-l-p: #d4d4da; --vox-r-p: #c8c8cf; --vox-t-p: #e2e2e7;
+  --vox-shadow: rgba(0, 0, 0, 0.12);
+}
+[data-pt-theme='light'] .landing-root .pt-fcard:hover .pt-fcard-art,
+[data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-fcard-art,
+[data-pt-theme='light'] .landing-root .pt-ds-vox-cell:hover .pt-fcard-art,
+[data-pt-theme='light'] .landing-root .pt-nf-art {
+  --vox-edge: #7c7c85;
+  --vox-l: #dedee3; --vox-r: #d2d2d8; --vox-t: #ececf0;
+  --vox-edge-p: #52525b;
+  --vox-l-p: #c8c8cf; --vox-r-p: #bcbcc4; --vox-t-p: #d8d8de;
+}
+
+/* ── theme toggle (bottom row of the left pane, better-auth position) ── */
+/* Just the icon — no box, no border. Muted by default, brightens on hover. */
+.landing-root .pt-theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: none;
+  background: transparent;
+  color: var(--pt-500);
+  cursor: pointer;
+  line-height: 0;
+  transition: color 0.16s ease;
+  flex-shrink: 0;
+}
+.landing-root .pt-theme-toggle:hover { color: var(--pt-100); }
+.landing-root .pt-theme-toggle svg { display: block; }
+
+/* LEFT journey pane under the light theme: the WebGL/noise canvases are
+ * luminance-inverted (invert + hue-rotate ≈ flip lightness, keep hue) so the
+ * scene renders as engraving-on-paper instead of glow-on-black; the DOM
+ * overlays (wordmark, HUD, CTA, quote, toggle) are NOT filtered — they just
+ * inherit the light tokens like the rest of the page. */
+[data-pt-theme='light'] .landing-root .pt-left canvas,
+[data-pt-theme='light'] .landing-root .pt-left .pt-field-still,
+[data-pt-theme='light'] .landing-root .pt-left .pt-vignette {
+  filter: invert(1) hue-rotate(180deg);
+}
+
+/* The aside never had its own background (the dark root showed through the
+ * semi-transparent journey canvas). Under light mode that becomes white bleed
+ * washing out the whole scene — paint it with its (re-pinned, always dark)
+ * deep-bg token explicitly. */
+.landing-root .pt-left { background: var(--pt-950); }
+
+/* hallmark ingot engraving — bright metal on dark, gunmetal on paper */
+.landing-root { --ingot-a: #fafafb; --ingot-b: #c2c2c8; --ingot-c: #ececf0; }
+[data-pt-theme='light'] .landing-root { --ingot-a: #2e2e35; --ingot-b: #5c5c65; --ingot-c: #3a3a41; }
+
+
+/* ── READABILITY PASS ─────────────────────────────────────────────────────
+ * Base font flips to Inter for prose comprehension; JetBrains Mono stays on
+ * the machined surfaces — headlines, labels, tabs, buttons, numbers, code,
+ * HUD, console — so the brand look survives while body text becomes text. */
+.landing-root {
+  font-family: var(--font-inter), Inter, system-ui, -apple-system, sans-serif;
+  letter-spacing: 0;
+}
+.landing-root h1, .landing-root h2, .landing-root h3,
+.landing-root .pt-hero-h1, .landing-root .pt-metal,
+.landing-root .pt-label, .landing-root .pt-band,
+.landing-root .pt-tab, .landing-root .pt-tabbar-cta,
+.landing-root .pt-btn-primary, .landing-root .pt-btn-secondary, .landing-root .pt-cta-quiet,
+.landing-root .pt-code, .landing-root pre, .landing-root code,
+.landing-root .pt-hud, .landing-root .pt-quote,
+.landing-root .pt-copy-btn,
+.landing-root .pt-fcard-word, .landing-root .pt-ucard-title,
+.landing-root .pt-console, .landing-root .pt-console *,
+.landing-root .pt-left header,
+.landing-root .tabular-nums {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  letter-spacing: -0.005em;
+}
+
+/* text-contrast lift: the two most-used body tones step up one notch in both
+ * themes (hairlines/borders unaffected — they use 700/800). */
+.landing-root { --pt-400: #b6b6bd; --pt-500: #9a9aa1; }
+[data-pt-theme='light'] .landing-root { --pt-400: #46464e; --pt-500: #5a5a63; }
+
+/* scene-quote halo flips with the theme (was a dark glow for light-on-dark;
+ * on paper the dark text needs a paper halo, not a smudge) */
+[data-pt-theme='light'] .landing-root .pt-quote {
+  text-shadow: 0 1px 6px rgba(250, 250, 251, 0.9), 0 0 2px rgba(250, 250, 251, 0.95);
+}
+
+/* ── CONTRAST/SIZE PASS 2 — text is never murky gray ──────────────────────
+ * Body tones land near-primary in both themes; card descriptions get a size
+ * and line-height step. Hierarchy survives via weight + the 100/200 split,
+ * not via dimness. */
+.landing-root { --pt-300: #d6d6db; --pt-400: #c2c2c9; --pt-500: #a4a4ac; }
+[data-pt-theme='light'] .landing-root { --pt-300: #26262c; --pt-400: #34343c; --pt-500: #4a4a53; }
+.landing-root .pt-fcard-desc,
+.landing-root .pt-ucard-desc {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--pt-300);
+}
+
+/* competitor names in the pricing table link to the vendor's own pricing
+ * page — quiet by default, underline + ↗ reveal on hover */
+.landing-root .pt-econ-link { color: inherit; text-decoration: none; }
+.landing-root .pt-econ-link:hover { text-decoration: underline; text-underline-offset: 3px; color: var(--pt-100); }
+.landing-root .pt-econ-ext { opacity: 0; font-size: 10px; margin-left: 4px; color: var(--pt-500); transition: opacity 0.12s ease; }
+.landing-root .pt-econ-link:hover .pt-econ-ext { opacity: 1; }
+
+/* ── FAQ accordion (native details/summary — no JS) ─────────────────────── */
+.landing-root .pt-faq { border-top: 1px solid var(--pt-800); }
+.landing-root .pt-faq summary::-webkit-details-marker { display: none; }
+.landing-root .pt-faq-q {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 4px;
+  font-size: 15px;
+  color: var(--pt-100);
+  cursor: pointer;
+  list-style: none;
+}
+.landing-root .pt-faq-q:hover { color: var(--pt-50); }
+.landing-root .pt-faq-mark {
+  color: var(--pt-500);
+  display: inline-flex;
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+.landing-root .pt-faq[open] .pt-faq-mark { transform: rotate(90deg); }
+.landing-root .pt-faq-a {
+  padding: 0 4px 20px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--pt-300);
+  max-width: 640px;
+}
+
+/* ── 404 (app/not-found.tsx) ─────────────────────────────────────────────
+ * The voxel tones come from the hover-tier rules above; only the ground
+ * shadow and the layout are local. */
+.landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.55); }
+[data-pt-theme='light'] .landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.12); }
+.landing-root .pt-nf-art svg { display: block; width: 100%; height: auto; }
+
+/* a tab that only fits a wide bar: the phone bar keeps its
+ * five; the README band carries the same link there */
+@media (max-width: 639px) { .landing-root .pt-tabbar .pt-tab-wide { display: none !important; } }
+
+/* Code block tabs on narrow phones (<= 400 px): no icons and tighter padding, so COPY is never cut to "COI". */
+@media (max-width: 400px) {
+  .landing-root .pt-code-tab svg { display: none; }
+  .landing-root .pt-code-tab { padding-left: 12px !important; padding-right: 12px !important; }
+}

@@ -43,6 +43,14 @@ const (
 // a client stops reconnecting and fails every call (client2: ENODEV).
 const CodeVolumeDeleted = "volume_deleted"
 
+// CodeStoreMismatch (ErrorMsg.Code, with FError): metad refused the hello
+// because its store is not the one the client has seen: another store
+// (Hello.Store), one whose volume head is below the client's position
+// (Hello.FromStamp), or one without the volume the client has been reading.
+// The client keeps its state, adopts nothing of that store, and keeps
+// retrying (client2: calls fail with EIO meanwhile).
+const CodeStoreMismatch = "store_mismatch"
+
 // AccessHeader carries a client's credential (Hello.Cred, as it is now) on
 // its chunk HTTP requests (:7601), so metad can tell whose they are: a
 // metad that checks it refuses one for another org's store, and with
@@ -72,8 +80,13 @@ type Hello struct {
 	Create    bool   `json:"create"`
 	Subscribe bool   `json:"subscribe"`
 	// FromStamp: resume the stream after this versionstamp (hex, 20 hex chars = 10 bytes).
-	// "" = from now (head at Hello time).
+	// "" = from now (head at Hello time). Above the volume's head, the
+	// hello is refused (CodeStoreMismatch), and the volume is not created
+	// for a hello that has one.
 	FromStamp string `json:"from_stamp,omitempty"`
+	// Store: the store id (HelloOK.Store) this client was given before; a
+	// metad serving another store refuses the hello (CodeStoreMismatch).
+	Store string `json:"store,omitempty"`
 	// Catchup: a short-lived reader of the log from FromStamp (a client
 	// recovering from FResync by diff): it is never resynced for lag; it
 	// closes once it has read through the head it wants.
@@ -114,6 +127,17 @@ type HelloOK struct {
 	// Org: the volume's recorded org (metad volorg.go): a client that was
 	// not told one stores its chunks in that org's store.
 	Org string `json:"org,omitempty"`
+	// Store: the id of the store metad serves (its marker row); "" from a
+	// metad that predates it.
+	Store string `json:"store,omitempty"`
+	// ChunkWait: lease batches may carry ReqL.Needs (metad commits one only
+	// once the chunks it names are stored). Absent: a batch is sent only
+	// after its chunks' PUTs were answered.
+	ChunkWait bool `json:"cw,omitempty"`
+	// LockDeleg: a lease holder may serve the locks of a file it alone
+	// locks (ReqL.LockDeleg, client2 dlocks.go): another client's lock or
+	// lock test on that file recalls the lease first.
+	LockDeleg bool `json:"ld,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when
@@ -243,7 +267,12 @@ type Req struct {
 	// this inode, else ESTALE and nothing done (a client's cleanup of a
 	// name it created under a lease it lost must not remove or move
 	// another client's file that now has the name)
-	IfIno  uint64   `json:"ifi,omitempty"`
+	IfIno uint64 `json:"ifi,omitempty"`
+	// IfDest (rename): what the target name must be, checked in the
+	// rename's own transaction: "*" = it exists, "<ino>.<ver>" = it names
+	// that inode at that version. Else ESTALE and nothing done (a
+	// conditional write's check and its rename are one step).
+	IfDest string   `json:"ifd,omitempty"`
 	Ver    uint64   `json:"v,omitempty"`
 	Chunks []string `json:"c,omitempty"`
 	// Patch publish (BaseRoot != ""): the new version's chunk list is the
@@ -370,14 +399,18 @@ type Statfs struct {
 	Max int64 `json:"max,omitempty"`
 }
 
-// Quota answers OQuota. Max == 0: the volume has no byte quota (the client
+// Quota answers OQuota. Max == 0 without NoRoom: the volume has no byte quota (the client
 // stops counting until it asks again). Otherwise the client may grow files
 // until its consumed counter reaches Grant, for TTLMs from the request.
 type Quota struct {
-	Max   int64 `json:"max,omitempty"`
-	Used  int64 `json:"used"`  // the volume's logical bytes
-	Grant int64 `json:"grant"` // the client's limit on its consumed counter
-	TTLMs int64 `json:"ttl,omitempty"`
+	Max int64 `json:"max,omitempty"`
+	// NoRoom: the quota is 0 (an org with no storage left): Max 0 refuses
+	// all growth, it is not "no quota" (an older metad never sends it: a
+	// client of one treats Max 0 as none, as before).
+	NoRoom bool  `json:"z,omitempty"`
+	Used   int64 `json:"used"`  // the volume's logical bytes
+	Grant  int64 `json:"grant"` // the client's limit on its consumed counter
+	TTLMs  int64 `json:"ttl,omitempty"`
 	// Held: the budget other clients hold and have not used yet. A grant
 	// short of what was asked while Held covers the shortfall is not a full
 	// volume: that budget comes back as its holders renew (0 from an older

@@ -1,0 +1,180 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "residential-provider-agnostic",
+  "pr": 3915,
+  "commit": "668f9f30e3bd9dfa374b4e2506779e87e07f804b",
+  "claim": "Residential proxy lists 3 providers in order, not 1; residential.monthly_cap_gb caps all of them together; a capped IPRoyal refuses instead of failing over; a profile's session keeps one provider.",
+  "metrics": [
+    {
+      "name": "residential providers a deployment can select by env alone, with no host change",
+      "unit": "providers",
+      "before": 1,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "bun selectable.ts per provider name (iproyal, brightdata, massive): RESIDENTIAL_PROXY_PROVIDER=name plus that provider's env keys, then residentialProxyUrl('sbx_a', {country:'us'}) must return an http:// URL; before = apps/api/src/residentialProxy.ts at 4b824f31d (#3911), after = this commit"
+    },
+    {
+      "name": "grant refreshes that moved a sandbox off its provider while that provider was healthy",
+      "unit": "refreshes",
+      "after": 0,
+      "n": 24,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialProviders.test.ts, 'a provider DOWN moves a session once...': 12 refreshes 5 minutes apart before a Bright Data failure and 12 after its recovery, each asserted to return the same URL"
+    },
+    {
+      "name": "time an unhealthy provider is skipped before new sandboxes get it again",
+      "unit": "s",
+      "after": 600,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialProviders.test.ts, fake clock: unhealthy and skipped for a new session at COOLDOWN_MS - 1 ms after the last failed pass, healthy and chosen for a new session at COOLDOWN_MS; the moved session stays on IPRoyal"
+    },
+    {
+      "name": "bytes one health probe attempt sends, largest of the three adapters (Massive)",
+      "unit": "bytes",
+      "after": 234,
+      "n": 3,
+      "where": "local",
+      "source": "bun probebytes.ts: probeResidentialProxy through each adapter's URL redirected to a loopback CONNECT server that counts received bytes; iproyal 178, brightdata 226, massive 234 (CONNECT www.cloudflare.com:443 plus Proxy-Authorization)"
+    },
+    {
+      "name": "sessions moved off a capped IPRoyal (sub-user empty) to another provider",
+      "unit": "sessions",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialProvider.int.test.ts, 'a capped IPRoyal does not move sandboxes...': a sandbox on IPRoyal, IPRoyal exhausted, Bright Data healthy. before = this commit with the exhausted rule removed from chooseResidentialProvider, which is how 79ad1dd2c treated the 407 (unhealthy): the grant moved it to Bright Data; after: refused and still recorded on IPRoyal"
+    },
+    {
+      "name": "residential grants served with the month's metered residential bytes past residential.monthly_cap_gb",
+      "unit": "grants",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialProvider.int.test.ts, 'at the deployment's residential spend ceiling...': 2 GB in sandbox_egress_hourly this month against a 1 GB cap. before = the budget check removed (79ad1dd2c had none across providers): the grant was served; after: none, and a new residential create answered 503 residential_proxy_budget_exhausted"
+    },
+    {
+      "name": "providers serving the two browsers of one profile after a failover and a recovery",
+      "unit": "providers",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialProvider.int.test.ts, 'two browsers of one profile share one provider...': the first browser starts while Bright Data is down, the second after it recovers. before = the record per sandbox (as 79ad1dd2c): iproyal and brightdata; after: both on the profile's recorded provider with the same session URL"
+    },
+    {
+      "name": "provider changes over 24 grant refreshes alternating between two nodes that disagree on health",
+      "unit": "changes",
+      "before": 17,
+      "after": 1,
+      "n": 24,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialProviders.test.ts, 'two nodes that disagree on health never bounce a session...' ([metric] provider_changes line). before = down read as not healthy and no move hold, the rule of 79ad1dd2c"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/residentialProvider.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum bun test src/residentialProvider.int.test.ts (Postgres 18, bun run db:migrate plus migrations/*.sql), 7/7, 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "each fix reverted alone: exhausted rule -> 'a capped IPRoyal' fails; budget check -> 'spend ceiling' fails; per-session record -> 'two browsers of one profile' fails; preferred on every grant -> 'per-org provider picks a NEW session' fails; no hysteresis -> that and 'two browsers' fail; no IPRoyal record for old sandboxes -> 'a sandbox from before' fails"
+    },
+    {
+      "id": "apps/api/src/residentialProviders.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/residentialProviders.test.ts (31/31; the probe talks to a loopback server only)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "exhausted rule reverted -> 'an EXHAUSTED provider refuses' fails; probe exhaustion check -> 'a capped IPRoyal (407...)' fails; preferred on every grant -> 'FIRST provider only' fails; no hysteresis -> 4 fail (two nodes: 17 changes, not 1); the old .env.example -> 'a copy configures no residential provider' fails"
+    },
+    {
+      "id": "apps/api/src/residentialBudget.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/residentialBudget.test.ts (5/5: the month's sum, closed hours read once, month rollover, 0 = no cap, an unread spend throws)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sources at 79ad1dd2c: the file does not load, Cannot find module './residentialBudget'; no ceiling across providers exists"
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.reserved-metadata.test.ts + sandboxes.copy-markers.test.ts + config.validate.test.ts (the residentialProvider and residentialProviderMovedAt cases)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.reserved-metadata.test.ts src/api/sandboxes.copy-markers.test.ts src/config.validate.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sources reverted to 4b824f31d: 3 fail. stripReservedMetadata and carriedMetadata kept residentialProvider, and limits.org_overrides accepted residentialProvider: true"
+    },
+    {
+      "id": "verify/giga/checks_residential_provider.py::network.residential_provider_recorded",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m pytest -q test_residential_provider.py (7/7): the check against an offline fake target, now also with the 503 residential_proxy_budget_exhausted refusal; not run against a live API",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/residentialProxy.test.ts, residentialGrants.test.ts, residentialRefill.test.ts, residentialProxy.int.test.ts, residentialProxy.paid.int.test.ts, residentialSession.profile.int.test.ts, egressMetering.int.test.ts, browsers.int.test.ts, admin.billing.int.test.ts, openapi/generate.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum bun test (each file in its own process), unchanged",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/destructivePaths.guard.test.ts, noDestructionWithoutProof.test.ts, dbEgress.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/destructivePaths.guard.test.ts src/noDestructionWithoutProof.test.ts src/dbEgress.guard.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "668f9f30e3bd9dfa374b4e2506779e87e07f804b",
+      "result": "pass",
+      "detail": "tsc --noEmit -p apps/api clean; emit-openapi --check up to date, sdk-ts/sdk-py regenerated; 748 of 749 apps/api unit files pass (the other, vol/sweepIncremental.test.ts, hits its 600 s timeout here, alone too, and imports nothing this PR changes); 24 residential, egress, browsers, config and billing files pass on Postgres 18",
+      "source": "the commands in tests[] on this commit, Linux, bun 1.4.2 (/opt/pt/mise/installs/bun/1.4.2), a private Postgres 18 at 127.0.0.1:55493"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live run of network.residential_provider_recorded",
+      "why": "a residential exit sends traffic through a provider, and this change was made without calling any provider; the PR lane and the pre-prod gate run the check on this head and the release"
+    },
+    {
+      "what": "pre-prod gate and a live-dev eval on this commit",
+      "why": "stacked on #3911 and deployed nowhere; Dev has only IPRoyal configured, so the multi-provider path needs a second provider's credential first"
+    },
+    {
+      "what": "Bright Data and Massive endpoints answering these URLs",
+      "why": "no account exists for either; the URL grammar was checked against their docs (links) and a loopback CONNECT server, never a real endpoint"
+    },
+    {
+      "what": "the spend ceiling across regions",
+      "why": "each control-plane database meters its own sandboxes, so a region with its own database applies residential.monthly_cap_gb to its own bytes; one deployment database was measured"
+    },
+    {
+      "what": "a real IPRoyal sub-user draining to 407",
+      "why": "the exhausted path was driven with a fake balance reader and a fake 407; no provider was called"
+    }
+  ],
+  "rollback": "git revert of this PR; no migration. Leftover metadata.residentialProvider(MovedAt) and region_state residential.session.* rows are read by nothing after it. Without a revert: unset RESIDENTIAL_PROXY_PROVIDERS (IPRoyal alone); residential.monthly_cap_gb = 0 lifts the ceiling.",
+  "links": [
+    "OPS.md",
+    "apps/api/src/residentialProxy.ts",
+    "apps/api/src/residentialHealth.ts",
+    "apps/api/src/residentialGrants.ts",
+    "verify/giga/checks_residential_provider.py",
+    "https://docs.brightdata.com/proxy-networks/config-options",
+    "https://docs.brightdata.com/general/account/ssl-certificate",
+    "https://docs.brightdata.com/api-reference/proxy/rotate_ips",
+    "https://docs.brightdata.com/proxy-networks/faqs",
+    "https://docs.joinmassive.com/residential/authentication.md",
+    "https://docs.joinmassive.com/residential/sticky-sessions.md",
+    "apps/api/src/residentialBudget.ts",
+    "https://docs.joinmassive.com/residential/accounting.md"
+  ]
+}

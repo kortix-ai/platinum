@@ -62,6 +62,22 @@ dbTest('the default cap is a safety limit of 10,000 live writers', () => {
   expect(sharedfsWriterCap()).toBe(10_000);
 });
 
+dbTest('a control plane\'s PT_SHAREDFS_WRITERS_PER_VOLUME is the cap it enforces', async () => {
+  const old = process.env.PT_SHAREDFS_WRITERS_PER_VOLUME;
+  process.env.PT_SHAREDFS_WRITERS_PER_VOLUME = '3';
+  try {
+    const vol = await sharedVolume();
+    await rows(vol, 2, 'mounted');
+    await admit(vol); // 2 live < 3
+    await rows(vol, 1, 'pending');
+    const e = await refusal(vol);
+    expect([e?.status, e?.code]).toEqual([409, 'sharedfs_writers_full']);
+    expect(e?.extra).toMatchObject({ writers: 3, cap: 3 });
+  } finally {
+    if (old === undefined) delete process.env.PT_SHAREDFS_WRITERS_PER_VOLUME; else process.env.PT_SHAREDFS_WRITERS_PER_VOLUME = old;
+  }
+});
+
 dbTest('parked mounts do not hold writer slots; live ones still meet the cap', async () => {
   const cap = sharedfsWriterCap();
   // a Kortix drive: 1,458 parked read/write mounts (stopped boxes), 3 live

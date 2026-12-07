@@ -19,6 +19,8 @@ import { renderUsageEmail, type UsageEmailProps } from './usageLimit';
 import { renderBalanceEmail, type BalanceEmailProps } from './balance';
 import { renderInviteEmail } from './invite';
 import { renderVerifyEmail } from './verify';
+import { renderResetPasswordEmail } from './reset';
+import { renderReferralPayoutEmail } from './referralPayout';
 
 const manageUrl = 'https://platinum.dev/dashboard?tab=billing';
 const recipientEmail = 'friend@example.com';
@@ -49,6 +51,11 @@ const ALL: Array<[string, string]> = [
     recipientEmail, expiresAt: new Date('2026-08-04T00:00:00.000Z'),
   }).html],
   ['verify', renderVerifyEmail({ verifyUrl: 'https://platinum.dev/verify?token=t', recipientEmail, expiresInHours: 24 }).html],
+  ['reset', renderResetPasswordEmail({ resetUrl: 'https://platinum.dev/reset?token=t', recipientEmail, expiresInHours: 1 }).html],
+  ['referral payout', renderReferralPayoutEmail({
+    amount: '$30.00', method: 'paypal', methodLabel: 'PayPal', payoutEmail: recipientEmail,
+    requestId: 'rpo_1', dashboardUrl: 'https://platinum.dev/dashboard#referrals', recipientEmail,
+  }).html],
 ];
 
 describe('the frame is fluid, not fixed-width', () => {
@@ -157,6 +164,30 @@ describe('the brand lockup matches the shared component', () => {
       // Square and wordmark must be the SAME colour, as in the component.
       const lockup = html.slice(html.indexOf('brand bar'), html.indexOf('<!-- '  , html.indexOf('brand bar') + 20));
       expect((lockup.match(/#e8e8ec/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    });
+  }
+});
+
+describe('every email renders in the one Refined frame', () => {
+  for (const [name, html] of ALL) {
+    test(`${name}: the lockup sits above the card, not inside it`, () => {
+      const lockup = html.indexOf('>PLATINUM</td>');
+      const card = html.indexOf('<!-- card -->');
+      expect(card).toBeGreaterThan(-1);
+      expect(lockup).toBeGreaterThan(-1);
+      expect(lockup).toBeLessThan(card);
+    });
+
+    test(`${name}: sentences are set in Inter, headings in mono`, () => {
+      expect(html).toMatch(/<h1 class="pt-title" style="font-family:'Obel Mono'/);
+      expect(html).toMatch(/<p style="font-family:Inter,/);
+    });
+
+    test(`${name}: no uppercase eyebrow over the heading; a quiet link fallback and the Platinum line close it`, () => {
+      const body = html.slice(html.indexOf('<!-- body -->'), html.indexOf('<h1'));
+      expect(body).not.toContain('text-transform:uppercase');
+      expect(html).toContain('Button not working? Paste this link into your browser:');
+      expect(html).toContain('Platinum &middot; <a href="https://platinum.dev"');
     });
   }
 });
