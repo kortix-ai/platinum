@@ -1863,8 +1863,8 @@ class _Browsers:
         ``"network": "mobile"`` (a combination no provider of the deployment serves is refused
         with 400 ``residential_targeting_unsupported``; reads report ``exit_city``,
         ``exit_region``, ``exit_asn`` and ``exit_in_target``; an exit in another network
-        than ``asn`` fails with 502 ``proxy_exit_asn_mismatch``, and ``"strict_target": True``
-        fails one outside the state or city with 502 ``proxy_exit_outside_target``). The timezone and
+        than ``asn`` fails with 500 ``proxy_exit_asn_mismatch``, and ``"strict_target": True``
+        fails one outside the state or city with 500 ``proxy_exit_outside_target``). The timezone and
         languages follow the proxy's ``country``, else the exit country (with a fingerprint on,
         its ``country`` defaults to the proxy's) and WebRTC never sends UDP around the proxy.
         For your own proxy, ``country`` routes nothing: your proxy picks the exit.

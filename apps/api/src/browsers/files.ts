@@ -217,15 +217,22 @@ export function partRanges(size: number, partBytes: number): Array<{ start: numb
   return out;
 }
 
-/** The guest step that joins `parts` (in order) into `dest`: through a temp file in PARTS_DIR, then renamed over
- *  `dest`, so a reader sees the old file or the whole new one. Paths are arguments, never spliced into the script.
- *  `dest`'s directory is made first (root's, 0755): a browser's first upload larger than one write is a join, and
- *  only a one-write upload made UPLOAD_DIR before (Dev 2026-12-07: every such first upload answered 502).
- *  The parts and the temp file are removed whatever happens. Answers the step's one JSON line. */
+/** The guest step that joins `parts` (in order) into `dest`: the first part becomes the temp file and each next part is
+ *  appended to it and removed at once, so the disk holds at most the file plus one part (a join that copied every part
+ *  first needed twice the file free, and a 100 MB upload failed in fresh browsers with ~150 MB free, Dev 12-06). Then
+ *  mode 0644 and a rename over `dest`, so a reader sees the old file or the whole new one. Paths are arguments, never
+ *  spliced into the script. `dest`'s directory is made first (root's, 0755): a browser's first upload larger than one
+ *  write is a join, and only a one-write upload made UPLOAD_DIR before (Dev 2026-12-07: every such first upload
+ *  answered 502). On failure the temp file and every part left are removed, and the answer names the step and the
+ *  free space. Answers the step's one JSON line. */
 export function joinPartsCmd(dest: string, joined: string, parts: string[]): string[] {
   const script = 'dest=$1; tmp=$2; shift 2; '
-    + 'if mkdir -p -m 0755 -- "$(dirname -- "$dest")" && cat -- "$@" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$dest"; '
-    + 'then rm -f -- "$@"; echo \'{"ok":true}\'; else rc=$?; rm -f -- "$tmp" "$@"; echo "{\\"ok\\":false,\\"code\\":\\"join_failed\\",\\"error\\":\\"exit $rc\\"}"; fi';
+    + 'fail() { msg=$1; shift; rm -f -- "$tmp" "$@"; free=$(df -Pk -- "${tmp%/*}" 2>/dev/null | awk \'NR==2{print $4}\'); '
+    + 'printf \'{"ok":false,"code":"join_failed","error":"%s (%s KB free)"}\\n\' "$msg" "${free:-?}"; exit 0; }; '
+    + 'mkdir -p -m 0755 -- "$(dirname -- "$dest")" || fail "upload directory" "$@"; '
+    + 'mv -f -- "$1" "$tmp" || fail "first part" "$@"; shift; '
+    + 'n=1; for p in "$@"; do cat -- "$p" >> "$tmp" || fail "append part $n" "$@"; rm -f -- "$p"; n=$((n+1)); shift; done; '
+    + 'chmod 0644 -- "$tmp" || fail "chmod"; mv -f -- "$tmp" "$dest" || fail "rename"; echo \'{"ok":true}\'';
   return ['sh', '-c', script, 'join', dest, joined, ...parts];
 }
 
@@ -241,7 +248,14 @@ async function writeInParts(
   const joined = `${PARTS_DIR}/${tag}-all`;
   let sha256: string;
   try {
-    await step(sid, ['sh', '-c', 'mkdir -p -m 0700 -- "$1" && echo \'{"ok":true}\'', 'mkdir', PARTS_DIR]);
+    // The parts and the joined file need the file plus one part on the guest's disk: refuse up front, with the numbers,
+    // rather than fail at the join.
+    const prep = await step(sid, ['sh', '-c', 'mkdir -p -m 0700 -- "$1" && printf \'{"ok":true,"free_kb":%s}\\n\' "$(df -Pk -- "$1" | awk \'NR==2{print $4}\')"', 'mkdir', PARTS_DIR]);
+    const need = size + partBytes + 8 * 2 ** 20;
+    if (typeof prep?.free_kb === 'number' && prep.free_kb * 1024 < need) {
+      throw new service.BrowserError(507, 'browser_disk_full', `this browser has ${Math.floor(prep.free_kb / 1024)} MB free on its disk; a ${Math.ceil(size / 2 ** 20)} MB upload needs ${Math.ceil(need / 2 ** 20)} MB. `
+        + 'Delete uploads or downloads first, or create the browser with a larger disk.');
+    }
     let next = 0;
     let stopped = false;
     const worker = async () => {

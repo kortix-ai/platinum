@@ -414,7 +414,7 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `solve_captchas_rate_limited` | 429 | Your organization reached its hourly limit of browsers with `solve_captchas`. Retry after the `Retry-After` seconds, or create one without it. |
 | `browser_init_failed` | 500 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
 | `browser_cdp_restrict_failed` | 500 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
-| `browser_recording_failed` | 502 | `record: true`, and the recorder did not start in the new browser. Create it again. No browser is left behind. |
+| `browser_recording_failed` | 500 | `record: true`, and the recorder did not start in the new browser. Create it again. No browser is left behind. |
 | `browser_recording_unavailable` | 503 | `record: true`, and the region cannot reach the object storage that recordings are kept in. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. From `create`: the browser started, but its CDP URL could not be issued. The browser is kept. Retry with the same `Idempotency-Key`, or [mint a CDP URL](browsers-manage.md#mint-a-fresh-cdp-url) for the id in the message. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |

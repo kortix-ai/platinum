@@ -57,7 +57,7 @@ RUN apt-get update -qq && apt-get install -y -q --no-install-recommends \
 # stub (127.0.0.53) which doesn't exist inside our microVM. Hard-write
 # upstream resolvers; the bridge has internet egress via host nftables NAT.
 RUN rm -f /etc/resolv.conf && \\
-    printf "nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n" > /etc/resolv.conf
+    printf "nameserver 1.1.1.1\\nnameserver 8.8.8.8\\noptions timeout:1 attempts:3\\n" > /etc/resolv.conf
 # Bake PyTorch + torchvision so the first user sandbox doesn't pay a 3 GB
 # pip download at runtime (and so we don't depend on PyPI staying up).
 RUN pip3 install --break-system-packages --no-cache-dir \\

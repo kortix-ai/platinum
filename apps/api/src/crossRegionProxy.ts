@@ -379,6 +379,52 @@ export function servedHere(region: string | null | undefined): boolean {
  *  header the per-sandbox proxy uses, and the target authenticates the caller's
  *  own credential exactly as it would a direct call.
  */
+/** A forwarded browser create's answer is read whole up to this, for the new browser's id (rememberCreated). */
+const CREATED_BODY_MAX = 64 * 1024;
+const BROWSER_ID = /^brw_[0-9A-Z]{26}$/;
+
+/**
+ * A browser create forwarded to its region learns where the new browser lives from the owner's own 2xx
+ * answer: the fact a discovery proves, from the same control plane, so it is remembered the same way
+ * (rememberOwner: where, never who; forwardRemembered checks it again on every use and falls back to
+ * discovery when the owner says 401/403/404). Without it, the browser's first call here (its DELETE,
+ * its cdp-url) paid a discovery GET to every peer before the forward. Prod, 2026-12-07, a us-east
+ * browser released through api.platinum.dev: 310-344 ms on the EU control plane, of which the
+ * discovery GET took 119-133 ms on the US one and the DELETE itself 18-25 ms.
+ */
+function rememberCreated(region: string, origin: string, body: Uint8Array): void {
+  let id: unknown;
+  try { id = (JSON.parse(new TextDecoder().decode(body)) as { id?: unknown } | null)?.id; } catch { return; }
+  if (typeof id === 'string' && BROWSER_ID.test(id)) rememberOwner(id, region, origin);
+}
+
+/**
+ * The first `max` bytes of a body, and whether that was all of it. When it was not, `rest` is the
+ * whole body again (what was read, then the remainder), so nothing is lost.
+ */
+async function readUpTo(body: ReadableStream<Uint8Array>, max: number): Promise<{ bytes: Uint8Array; rest: ReadableStream<Uint8Array> | null }> {
+  const reader = body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); size += value.length;
+    if (size > max) {
+      const head = parts.slice();
+      return { bytes: new Uint8Array(0), rest: new ReadableStream<Uint8Array>({
+        start(ctl) { for (const p of head) ctl.enqueue(p); },
+        async pull(ctl) { const r = await reader.read(); if (r.done) ctl.close(); else ctl.enqueue(r.value); },
+        cancel(why) { return reader.cancel(why); },
+      }) };
+    }
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const p of parts) { bytes.set(p, at); at += p.length; }
+  return { bytes, rest: null };
+}
+
 export async function forwardCreateToRegion(c: Context, origin: string, region?: string | null): Promise<Response> {
   // Never an in-process create (compat/core/dispatch.ts: the browsers service and its warm-pool fills,
   // the vendor layers). It carries no caller's credential and a dispatcher-local URL, so the hop reached
@@ -397,6 +443,10 @@ export async function forwardCreateToRegion(c: Context, origin: string, region?:
   headers.set(PROXY_HEADER, '1');
   headers.set('content-type', 'application/json');
   headers.delete('content-length');       // a re-encoded JSON body may differ in length
+  // A browser create's answer (a few KB) is asked for as it is, so its id can be read (rememberCreated).
+  // The edge in front of this control plane still compresses what it sends the caller.
+  const browserCreate = !!region && /^\/v1\/browsers\/?$/.test(url.pathname);
+  if (browserCreate) headers.set('accept-encoding', 'identity');
   const upstream = await fetch(`${origin}${url.pathname}${url.search}`, {
     method: 'POST', headers, body: await c.req.text(), redirect: 'manual',
     // Preserve wire bytes with their Content-Encoding. Bun otherwise decodes
@@ -414,6 +464,14 @@ export async function forwardCreateToRegion(c: Context, origin: string, region?:
   // the net here must not add an unaudited_mutation row for it. A 5xx may be a gateway between
   // the regions that the owner never saw, so that one is still recorded here.
   if (upstream.status < 500) c.set('audited' as never, true as never);
+  // The new browser's owner, remembered from its answer: a plain (unencoded) 2xx read whole up to
+  // CREATED_BODY_MAX. Anything else streams on as it came, and the browser's first call discovers.
+  if (browserCreate && upstream.ok && upstream.body && !upstream.headers.has('content-encoding')) {
+    const { bytes, rest } = await readUpTo(upstream.body, CREATED_BODY_MAX);
+    if (rest) return new Response(rest, { status: upstream.status, headers: out });
+    rememberCreated(region!, origin, bytes);
+    return new Response(bytes, { status: upstream.status, headers: out });
+  }
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 

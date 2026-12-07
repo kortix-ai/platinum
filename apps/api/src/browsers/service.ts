@@ -13,6 +13,7 @@ import { ulid } from 'ulid';
 import { and, asc, count, desc, eq, inArray, isNotNull, isNull, like, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { forfeitUnbilled, startBilling } from '../billingHold';
+import { isUpstream } from './upstream';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
 import { dbGlobal } from '../db/global';
@@ -101,8 +102,18 @@ const INTERRUPTED = 'browser creation was interrupted before Chromium was ready'
 export const DEFAULT_CDP_TTL_S = 3600;
 
 export class BrowserError extends Error {
+  /** The HTTP status it answers. Never 502 or 504 (upstream.ts): one raised as either is answered
+   *  500 with its code, and `upstream` says so. */
+  public status: number;
+  /** Raised as 502 or 504 (an upstream failed: the proxy's exit, the guest, the sandbox layer). An
+   *  idempotent request keeps the retry the SDKs give a 502/504 (api/browsers.ts refusal). */
+  public readonly upstream: boolean;
   /** `extra`: fields the refusal's body carries beside `error` and `code` (external_id_taken's `profile_id`). */
-  constructor(public status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, unknown>) { super(message); }
+  constructor(status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, unknown>) {
+    super(message);
+    this.upstream = isUpstream(status);
+    this.status = this.upstream ? 500 : status;
+  }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
 // The browser API never answers 502 or 504: the edge in front of the API (Cloudflare) swaps those

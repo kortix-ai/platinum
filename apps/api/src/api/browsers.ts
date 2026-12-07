@@ -33,6 +33,7 @@ import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
+import { upstreamRetryHint } from '../browsers/upstream';
 
 // The browser's fingerprint (browsers/fingerprint.ts): who the browser says it is, drawn from
 // the saved profile (or the browser) so a profile always comes back as the same machine. The
@@ -122,6 +123,7 @@ const bad = (c: any, e: z.ZodError) =>
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
 function refusal(c: any, e: BrowserError) {
   if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
+  upstreamRetryHint(c, e);
   return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
 }
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {

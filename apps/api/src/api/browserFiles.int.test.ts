@@ -62,6 +62,8 @@ let writeMs = 0;
 const staged = new Map<string, Uint8Array>();
 /** An upload's parts as written, and the part count of each join. */
 const partFiles = new Map<string, Uint8Array>();
+/** The guest's free disk the parts step reports (KB); undefined = not reported. */
+let guestFreeKb: number | undefined;
 /** Part writes the guest has begun (each reads its whole range first, then takes `writeMs`). */
 let partWritesStarted = 0;
 const joins: number[] = [];
@@ -95,7 +97,7 @@ mock.module('../invmAgent', () => ({
       if (mode === 'remove') return answer(which.delete(rest[0]!) ? { ok: true } : { ok: false, code: 'not_found', error: 'no such file' });
     }
     // An upload over one transport write: the parts directory, then the join (files.ts writeInParts).
-    if (cmd[0] === 'sh' && cmd[3] === 'mkdir') return answer({ ok: true });
+    if (cmd[0] === 'sh' && cmd[3] === 'mkdir') return answer({ ok: true, ...(guestFreeKb === undefined ? {} : { free_kb: guestFreeKb }) });
     if (cmd[0] === 'sh' && cmd[3] === 'join') {
       const [dest, , ...names] = cmd.slice(4);
       const bufs = names.map((n) => partFiles.get(n));
@@ -462,3 +464,19 @@ dbTest('a multipart upload of a file over a few hundred KB completes (its byte r
   expect(await res.json()).toMatchObject({ name: 'scan 2026.pdf', size: pdf.length, sha256: sha(pdf) });
   expect(sha(disk(b.sandbox_id).uploads.get('scan 2026.pdf')!)).toBe(sha(pdf));
 }, 30_000);
+
+dbTest('an upload the browser has no disk for is refused up front with the numbers (507), and nothing is written', async () => {
+  const b = await newBrowser({ name: 'files-disk-full' });
+  const big = noise(realInvm.maxWriteFilePayloadBytes() + 2 ** 20);
+  guestFreeKb = 10 * 1024; // 10 MB free
+  try {
+    const before = partFiles.size;
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=big2.bin`, { body: big, headers: { 'content-length': String(big.length) } });
+    expect(res.status).toBe(507);
+    const body = await res.json() as any;
+    expect(body.code).toBe('browser_disk_full');
+    expect(body.error).toMatch(/has 10 MB free/);
+    expect(partFiles.size).toBe(before);
+    expect(disk(b.sandbox_id).uploads.has('big2.bin')).toBe(false);
+  } finally { guestFreeKb = undefined; }
+}, 60_000);

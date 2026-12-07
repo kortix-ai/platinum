@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { Hono } from 'hono';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../image';
 import { fingerprintEnv, fingerprintFor } from '../fingerprint';
+import { isUpstream } from '../upstream';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -72,8 +73,13 @@ mock.module('../../invmAgent', () => {
   };
 });
 // The browser row: one running browser of org_a.
+// As service.ts's: one raised as 502 or 504 answers 500, marked upstream (upstream.ts).
 class BrowserError extends Error {
-  constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
+  public status: number;
+  public readonly upstream: boolean;
+  constructor(status: number, public code: string, message: string, public retryAfterS?: number) {
+    super(message); this.upstream = isUpstream(status); this.status = this.upstream ? 500 : status;
+  }
 }
 mock.module('../service', () => ({
   BrowserError,
@@ -582,7 +588,7 @@ test('a record of a download that fails closes its read: no staged link is left'
   mkdirSync(DL, { recursive: true });
   writeFileSync(join(DL, 'audit-fails.txt'), 'x');
   const r = await call('/brw_1/downloads/audit-fails.txt');
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   // Closed before the error was answered, not later by a collector.
   expect(readdirSync(inGuest(`${files.FILES_DIR}/.stage`))).toEqual([]);
   rmSync(join(DL, 'audit-fails.txt'));
@@ -619,9 +625,11 @@ test('a listing and a download take only regular files of Chromium\'s user, and 
   symlinkSync(other, DL);
   try {
     const r = await call('/brw_1/downloads');
-    expect(r.status).toBe(502);
+    // A coded 500, never a 502 the edge would swallow; a GET keeps the SDKs' retry of a 502 (Should-Retry).
+    expect(r.status).toBe(500);
+    expect(r.headers.get('should-retry')).toBe('true');
     expect((await r.json() as any).error).toContain('a link to another place');
-    expect((await call('/brw_1/downloads/secret')).status).toBe(502);
+    expect((await call('/brw_1/downloads/secret')).status).toBe(500);
   } finally { rmSync(DL); Bun.spawnSync(['mv', real, DL]); }
   for (const n of ['link.txt', 'pipe', '.hidden', 'half.pdf.crdownload', 'plain.txt']) rmSync(join(DL, n));
   rmSync(join(DL, 'adir'), { recursive: true });

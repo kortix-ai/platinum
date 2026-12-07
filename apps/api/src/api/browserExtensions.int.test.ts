@@ -262,7 +262,7 @@ dbTest('an install step that fails fails the create with browser_extension_load_
   calls.length = 0; guest.length = 0; installAnswer = '{"ok":false,"error":"ENOSPC: no space left on device"}';
   const e = (await upload(orgA, makeZip(probeExtension()))).body;
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'ext-fails', extensions: [e.id] });
-  expect([r.status, r.body.code]).toEqual([502, 'browser_extension_load_failed']);
+  expect([r.status, r.body.code]).toEqual([500, 'browser_extension_load_failed']);
   expect(r.body.error).toContain('ENOSPC');
   // The bundle left in the guest is deleted, and so is the sandbox.
   expect(guest.some((g) => g.op === 'delete' && g.path?.startsWith(`/tmp/pt-ext-${e.id}-`))).toBe(true);
@@ -302,7 +302,7 @@ dbTest('L8: an extension Chromium did not load fails the create with its reason,
   verifyAnswer = JSON.stringify({ ok: false, missing: [e.chrome_id], loaded: [], why: '', log: "Could not load extension from '/var/lib/pt-browser-ext/x'. Manifest is not valid JSON." });
   try {
     const r = await call(orgA, 'POST', '/v1/browsers', { name: 'ext-not-loaded', extensions: [e.id] });
-    expect([r.status, r.body.code]).toEqual([502, 'browser_extension_load_failed']);
+    expect([r.status, r.body.code]).toEqual([500, 'browser_extension_load_failed']);
     expect(r.body.error).toContain(`Chromium did not load ${e.id}`);
     expect(r.body.error).toContain('Manifest is not valid JSON');
     expect(calls.some((c) => c.method === 'DELETE')).toBe(true);

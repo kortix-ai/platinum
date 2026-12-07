@@ -133,3 +133,28 @@ test('the join step: parts in order replace the file whole, then are removed; a 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('the join appends part by part (removing each), and names the failing step and the free space', async () => {
+  const { joinPartsCmd } = await import('./files');
+  const dir = mkdtempSync(join(tmpdir(), 'pt-join-peak-'));
+  try {
+    const parts = [0, 1, 2, 3].map((i) => { const f = join(dir, `p-${i}`); writeFileSync(f, String(i).repeat(1000)); return f; });
+    const argv = joinPartsCmd(join(dir, 'out.bin'), join(dir, 'tmp.bin'), parts);
+    const r = Bun.spawnSync(argv, { stdout: 'pipe' });
+    expect(JSON.parse(r.stdout.toString().trim())).toEqual({ ok: true });
+    expect(readFileSync(join(dir, 'out.bin'), 'utf8')).toBe('0'.repeat(1000) + '1'.repeat(1000) + '2'.repeat(1000) + '3'.repeat(1000));
+    for (const p of parts) expect(await Bun.file(p).exists()).toBe(false);
+    // A missing middle part: the answer names the step and the free space; nothing is left behind.
+    const more = [0, 1].map((i) => { const f = join(dir, `q-${i}`); writeFileSync(f, 'x'); return f; });
+    const bad = Bun.spawnSync(joinPartsCmd(join(dir, 'out.bin'), join(dir, 'tmp2.bin'), [more[0]!, join(dir, 'missing'), more[1]!]), { stdout: 'pipe' });
+    const a = JSON.parse(bad.stdout.toString().trim());
+    expect(a.ok).toBe(false);
+    expect(a.code).toBe('join_failed');
+    expect(a.error).toMatch(/^append part 1 \(\d+ KB free\)$/);
+    expect(await Bun.file(join(dir, 'tmp2.bin')).exists()).toBe(false);
+    expect(await Bun.file(more[1]!).exists()).toBe(false);
+    expect(readFileSync(join(dir, 'out.bin'), 'utf8').length).toBe(4000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
