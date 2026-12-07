@@ -2274,6 +2274,9 @@ class Agent {
     // when it answers. Otherwise this look's solve is in flight until it answers and, if its document went away (or is
     // going: a navigation started that has not committed), the answer is kept for the tab's next document (keep).
     const ck = this.carry && !opts.manual ? carryKey(sessionId, cap) : null;
+    // Right before the ask (nothing awaited from here to it): a carried token that went into this widget while this
+    // look was busy elsewhere (a move of the exit, the click) is its pass; no solve of its own.
+    if (ck && this.preempted.has(key)) return this.preempted.get(key);
     if (ck && this.inflight.has(ck)) {
       this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: a solve of this widget is already in flight in this tab; no second one`);
       return { ...view, outcome: 'deferred', ms: Date.now() - t0 };
@@ -2392,9 +2395,14 @@ class Agent {
     const e = here ? this.takeCarry(ck, here) : null;
     if (!e) return kept;
     // The widget there may have a look of its own (a reload while the kept solve was asked): it owns the widget; the
-    // carried token goes in ahead of it only while it has not asked the solver (land).
+    // carried token goes in ahead of it only while it has not asked the solver (land). Without one, the widget is this
+    // land's while it runs (busy): no look starts on it and asks for a second solve meanwhile.
     const hk = capKey(sessionId, here);
-    return this.land(sessionId, here, hk, e, { owned: hk !== ownKey && this.busy.has(hk), own: ownKey });
+    if (hk === ownKey) return this.land(sessionId, here, hk, e, { own: ownKey });
+    if (this.busy.has(hk)) return this.land(sessionId, here, hk, e, { owned: true, own: ownKey });
+    this.busy.add(hk);
+    try { return await this.land(sessionId, here, hk, e, { own: ownKey }); }
+    finally { this.busy.delete(hk); }
   }
 
   /** A kept solve put into the same widget on this tab's document: the solve already paid for, and no other. A widget

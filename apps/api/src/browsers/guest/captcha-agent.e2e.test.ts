@@ -69,6 +69,17 @@ const site = Bun.serve({
       return html(`<form><div class="g-recaptcha" data-sitekey="${k}" data-callback="onTok"></div></form><script src="/recaptcha/api.js"></script>
         <script>window.onTok = (t) => { window.__tokA = t; }; const t = setInterval(async () => { if ((await (await fetch('/asked?k=${k}')).text()) === 'yes') { clearInterval(t); setTimeout(() => { location.href = 'http://localhost:${u.port}/rc-b'; }, 900); } }, 50);</script>`);
     }
+    if (u.pathname === '/rcframed' || u.pathname === '/rcinner') {
+      // Re-review A: a reCAPTCHA-shaped widget in a same-origin child frame whose script draws its response field 3 s
+      // after the frame loads; the page loads itself again once the agent asked for its solve (a new child frame, a new
+      // frame id). The first solve answers while the new frame's field is not drawn yet: the carried token waits for it.
+      const k = '6LcarryOWNERcarryOWNERcarryOWNER00000000';
+      if (u.pathname === '/rcinner') return html(`<form><div class="g-recaptcha" data-sitekey="${k}" data-callback="onTok"></div></form><script src="/recaptcha/api.js"></script>
+        <script>window.onTok = (t) => { (parent.__toks = parent.__toks || []).push(t); };
+        setTimeout(() => { const f = document.createElement('textarea'); f.name = 'g-recaptcha-response'; document.forms[0].appendChild(f); }, 3000);</script>`);
+      return html(`<iframe src="/rcinner"></iframe><script>if (!sessionStorage.r) { const t = setInterval(async () => {
+        if ((await (await fetch('/asked?k=${k}')).text()) === 'yes') { clearInterval(t); sessionStorage.r = '1'; location.reload(); } }, 50); }</script>`);
+    }
     if (u.pathname === '/inner') {
       // Finding 2: a Turnstile-shaped widget in a same-origin child frame; its callback records each token in the page.
       const k = u.searchParams.get('k') ?? '';
@@ -110,6 +121,10 @@ const plane = Bun.serve({
       const body = await req.json() as any;
       cp.solves.push({ ...body, at: Date.now() });
       if (cp.mode === 'down') return Response.json({ id: null, status: 'failed', type: 'turnstile', code: 'solver_unavailable', error: 'the solver is unavailable' });
+      if (body.challenge.sitekey === '6LcarryOWNERcarryOWNERcarryOWNER00000000') {
+        await Bun.sleep(1000);
+        return Response.json({ id: `cap_OWN${cp.solves.length}`, status: 'solved', type: 'recaptcha_v2', solution: { token: `OWN-TOKEN-${cp.solves.length}-0123456789` }, price_usd: 0.0008 });
+      }
       if (body.challenge.sitekey === '6LcarryHOSTcarryHOSTcarryHOST00000000000') {
         await Bun.sleep(300);
         return Response.json({ id: `cap_RC${cp.solves.length}`, status: 'solved', type: 'recaptcha_v2', solution: { token: `RC-TOKEN-${cp.solves.length}-0123456789` }, price_usd: 0.0008 });
@@ -373,6 +388,17 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
     expect(cp.solves).toHaveLength(1);
     // The callback ran once: no second token after the first.
     expect(await readOn(c, '/framed', toks)).toBe('SLOW-TS-TOKEN-1-0123456789');
+    c.close();
+  }, 60_000);
+
+  test('a carried token waiting for a new frame\'s field holds that widget: no look started meanwhile asks a second solve; the one token goes in once the field is drawn', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto', {}, CARRY);
+    const r = await visit(c, '/rcframed', toks, 25_000);
+    expect(r.value).toBe('OWN-TOKEN-1-0123456789');
+    await Bun.sleep(3000);
+    expect(cp.solves).toHaveLength(1);
+    expect(await readOn(c, '/rcframed', toks)).toBe('OWN-TOKEN-1-0123456789');
     c.close();
   }, 60_000);
 

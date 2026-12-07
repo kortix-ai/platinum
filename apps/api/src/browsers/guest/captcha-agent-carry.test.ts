@@ -17,7 +17,7 @@ type Frame = { id: string; loaderId: string; url: string };
  *  frames it holds now), a solver the test answers by hand, and every page write (Runtime.callFunctionOn) recorded with
  *  the frame its world was made in. A write that names a host (a carried token) is refused, as the page refuses it, when
  *  the page's host (`doc.pageHost`, else its frame's URL) is another. */
-function rig(o: { carry?: boolean; wait?: Record<string, number> } = {}) {
+function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at: unknown) => Promise<unknown> } = {}) {
   // `drawn`: whether a reCAPTCHA widget has drawn its response field; `script`: whether the page loads reCAPTCHA's script (READY).
   const doc = { frames: [{ id: 'T1', loaderId: 'L1', url: SHOP }, { id: 'C1', loaderId: 'LC1', url: SHOP }] as Frame[], caps: [] as any[],
     drawn: true, script: true, pageHost: null as string | null };
@@ -26,7 +26,7 @@ function rig(o: { carry?: boolean; wait?: Record<string, number> } = {}) {
   const writes: string[] = [];
   const drawnAtWrite: boolean[] = [];
   let world = '';
-  const a = new Agent({ url: 'ws://unused', report: (e: any) => reports.push(e), carry: o.carry ?? true, wait: o.wait ?? {},
+  const a = new Agent({ url: 'ws://unused', report: (e: any) => reports.push(e), carry: o.carry ?? true, wait: o.wait ?? {}, moveExit: o.moveExit,
     solve: (challenge: any) => new Promise((answer) => asked.push({ challenge, answer })) });
   a.c = { close: () => {}, send: async (method: string, params: any) => {
     if (method === 'Page.getFrameTree') {
@@ -343,6 +343,56 @@ describe('one owner per widget: a carried token and a new solve are never both p
     expect(reports.filter((e) => e.event === 'captcha.injected').map((e) => e.solve_id)).toEqual(['cap_2']);
     a.stop();
   }, READY_WAIT_MS + 5000);
+});
+
+describe('one owner per widget, re-review: no look asks while a carried token goes in, nor after it went in', () => {
+  test('A: a carried token holds a widget no look owns while it goes in: a look scheduled meanwhile asks nothing, and one token goes in', async () => {
+    const { a, doc, asked, writes, navigate, until } = rig();
+    doc.caps = [widget('C1', 'LC1', { type: 'recaptcha_v2', sitekey: RC })];
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    // The page loads again; its widget's field is not drawn yet, so the carried token waits for it (land).
+    navigate();
+    doc.caps = [widget('C2', 'LC2', { type: 'recaptcha_v2', sitekey: RC })];
+    doc.drawn = false;
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    await sleep(150);
+    // A look the new page's frame scheduled: the widget is the carried token's while it goes in.
+    const second = a.pass('P');
+    await sleep(100);
+    expect(asked).toHaveLength(1);
+    doc.drawn = true;
+    expect((await first)[0]).toMatchObject({ outcome: 'solved', carried: true, solve_id: 'cap_1' });
+    expect(await second).toEqual([]);
+    expect(writes).toEqual(['C2']);
+    a.stop();
+  });
+
+  test('B: a look away moving the exit (the site\'s third hard challenge) when a carried token goes into its widget asks nothing when it is back', async () => {
+    let release = () => {};
+    let moving = false;
+    const moveExit = () => new Promise((r) => { moving = true; release = () => r({ moved: false, code: 'exit_move_off', error: 'off' }); });
+    const { a, doc, asked, writes, navigate, until } = rig({ wait: { turnstile: 600 }, moveExit });
+    // One hard challenge on the site already: the first look is the second (no move), the new page's look the third.
+    a.hard.set('shop.example', [Date.now()]);
+    doc.caps = [widget('C1', 'LC1')];
+    const first = a.pass('P');
+    await sleep(150);
+    navigate();
+    doc.caps = [widget('C2', 'LC2')];
+    const second = a.pass('P');
+    await until(() => asked.length === 1);
+    // The new page's look is away asking for another exit when the first solve answers and goes into its widget.
+    await until(() => moving);
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    expect((await first)[0]).toMatchObject({ outcome: 'solved', carried: true, solve_id: 'cap_1' });
+    release();
+    await sleep(100);
+    expect(asked).toHaveLength(1);
+    expect((await second)[0]).toMatchObject({ outcome: 'solved', carried: true, solve_id: 'cap_1' });
+    expect(writes).toEqual(['C2']);
+    a.stop();
+  });
 });
 
 describe('a solve in flight holds only the same widget on the same host (finding 3)', () => {
