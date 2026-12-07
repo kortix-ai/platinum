@@ -258,11 +258,15 @@ const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, qu
 /** The template a create runs on. Its region is the one a create that names none inherits. */
 type BrowserTemplate = { id: string; name: string; region: string | null; vcpu?: BrowserVcpu };
 
+/** A kind at a size: the default size is BROWSER_KINDS[kind] itself, a bigger one its own template
+ *  (image.ts browserSpec). */
+const kindSpec = (kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) => (vcpu === DEFAULT_BROWSER_VCPU ? BROWSER_KINDS[kind] : browserSpec(kind, vcpu));
+
 // Each kind (image.ts BROWSER_KINDS) has its own template and its own earlier recipes; the
 // prefixes do not overlap, so one kind's template never serves the other's create.
 async function currentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) {
   const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
-    .where(and(isNull(templates.orgId), eq(templates.name, browserSpec(kind, vcpu).template), inArray(templates.state, ['ready', 'building'])))
+    .where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
 }
@@ -319,7 +323,7 @@ function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx, vcpu: BrowserVcpu = 
   const key = sizeKey(kind, vcpu);
   const running = upgrading.get(key);
   if (running) return running;
-  const name = browserSpec(kind, vcpu).template;
+  const name = kindSpec(kind, vcpu).template;
   const build = (async () => {
     const rows = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
       .from(templates).where(and(isNull(templates.orgId), eq(templates.name, name))).orderBy(desc(templates.createdAt)).limit(FAILED_ROWS_READ);
@@ -434,7 +438,7 @@ async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = fa
   // only at the size it was taken at, sandboxes.ts), so slower to start, never smaller.
   if (vcpu !== DEFAULT_BROWSER_VCPU) {
     const sized = await currentTemplate(kind, vcpu);
-    if (sized?.state === 'ready') return { id: sized.id, name: browserSpec(kind, vcpu).template, region: sized.region, vcpu };
+    if (sized?.state === 'ready') return { id: sized.id, name: kindSpec(kind, vcpu).template, region: sized.region, vcpu };
     if (!sized) void startUpgradeBuild(kind, undefined, vcpu);
   }
   const name = BROWSER_KINDS[kind].template;
@@ -450,7 +454,7 @@ async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = fa
  *  (admin only, checked there too). Optional: the home region builds it by itself. Elsewhere it
  *  only reads it: a build there would pin every create that names no region to that region. */
 export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless', vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<{ status: number; body: any }> {
-  const { template: name, build, route } = browserSpec(kind, vcpu);
+  const { template: name, build, route } = kindSpec(kind, vcpu);
   const t = await currentTemplate(kind, vcpu);
   if (t) return { status: 200, body: { id: t.id, name, state: t.state } };
   if (!isHomeRegion()) {
@@ -937,7 +941,7 @@ export async function createBrowser(
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha || !!input.auto
     || !!input.record || !!input.viewport || !!input.extensions?.length, browserVcpuFor(auth.orgId));
   // The current recipe's template of the kind, at the default size or at the org's own (its own template).
-  const current = template.name === BROWSER_KINDS[kind].template || template.name === browserSpec(kind, template.vcpu).template;
+  const current = template.name === BROWSER_KINDS[kind].template || template.name === kindSpec(kind, template.vcpu).template;
   // The warm pool (warmPool.ts): a create of a granted org that asks for nothing a pooled browser lacks
   // takes a ready one of its pool, which a fill made ahead on this template, in this region, under the
   // org's settings as they are now (the key). None ready, or any other create: the path below, as before.
@@ -946,7 +950,7 @@ export async function createBrowser(
   const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
   // Only on the template of the org's size: a bigger browser's pool waits for its own template (a cold-booted
   // fill at that size would be no faster to claim than to create).
-  const poolKey = bucket && template.name === browserSpec(kind, template.vcpu).template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
+  const poolKey = bucket && template.name === kindSpec(kind, template.vcpu).template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
   // A claim meets the admission a cold create's sandbox create would (warmPool.ts poolAdmits): refused,
   // the create takes the regular path, which answers with its own code (402, 403, 429...).
   if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin')) {
@@ -1528,7 +1532,7 @@ async function initializeSteps(
       ...lifetimeCreateBody(input),
       wait: true,
       // Its size: the kind's at the org's vCPUs (image.ts browserSpec), whichever template serves it.
-      ...browserSpec(kind, template.vcpu).sandbox,
+      ...kindSpec(kind, template.vcpu).sandbox,
       ...(input.region ? { region: input.region } : {}),
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.

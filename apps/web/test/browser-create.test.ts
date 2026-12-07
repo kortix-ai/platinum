@@ -449,7 +449,8 @@ test('the residential note shows the live per-GiB prices, and the same words wit
   assert.match(src, /managed && h\('span', \{ className: 'nb-cost-sub' \}, residentialCostLine\(prices\)\)/);
   assert.ok(!/\$\d+(\.\d+)?/.test(src.replace(/\$\{[^}]*\}/g, '')), 'no price is typed into the panel');
   const limits = read('../../api/src/browsers/limits.ts');
-  assert.match(limits, /prices: browserPrices\(\),/);
+  // At the org's browser size (config.ts browserVcpuFor): the same function, given that size.
+  assert.match(limits, /prices: browserPrices\(size\),/);
   assert.match(limits, /residential_gib_usd: meterPrice\(K\.RESIDENTIAL_PRICE\) \/ 1_000_000/);
   assert.match(limits, /egress_gib_usd: meterPrice\(K\.EGRESS_PRICE\) \/ 1_000_000/);
   assert.match(limits, /running_hour_usd: microsPerHour \/ 1_000_000/);
