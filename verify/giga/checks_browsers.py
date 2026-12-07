@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import ssl
 import struct
@@ -27,6 +28,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
+import gutil as g
 from checks_deep_network import _expose
 from core import Fail, Skip, check, clock
 
@@ -1272,13 +1274,45 @@ def _create_running(ctx, extra=None):
     return made["id"], sid, made.get("cdp_url") or ""
 
 
-def _public_site(ctx, sid, port, wait_s=30):
-    """The https origin (no trailing slash) of a site the check serves in a browser's guest on `port`,
-    reached the way any site on the web is: the sandbox's public preview URL, through the edge. A
-    restricted browser's Chromium may not open a connection to its guest's own loopback or addresses
-    (restrictedNetScript in apps/api/src/browsers/image.ts), so a check's site is never a name mapped
-    to 127.0.0.1. Returns once a request from the guest through that URL gets the site's 200."""
-    url = _expose(ctx, sid, port, public=True)["url"].split("?", 1)[0].rstrip("/")
+def _template_shape(ctx, template):
+    """The target's shape, raised to the template's own minimum where the catalogue lists one: its defaults (a
+    create below them is 400; pt-celld, Dev's net template, is 2 vCPU and 4 GiB)."""
+    cpu, ram, disk = ctx.t.shape
+    code, b, _ = ctx.req("GET", "/v1/templates", timeout=30)
+    rows = (b if isinstance(b, list) else (b or {}).get("templates") or []) if code == 200 else []
+    t = next((r for r in rows if isinstance(r, dict) and r.get("name") == template), {})
+    return max(cpu, t.get("defaultCpu") or 0), max(ram, t.get("defaultRamMb") or 0), max(disk, t.get("defaultDiskGb") or 0)
+
+
+def _public_site(ctx, sid, port, server, args=(), wait_s=30):
+    """(origin, helper): the https origin (no trailing slash) of a site the check serves on `port` from a
+    helper sandbox of its own, and that helper's id. The browser in sandbox `sid` reaches it the way any site
+    on the web is reached: the helper's public preview URL, through the edge. The site never runs in the
+    browser's own guest: the sandbox API refuses every key's expose of a browser's sandbox (403
+    browser_sandbox_expose_refused, #4268), and a restricted browser's Chromium may not open a connection to
+    its guest's own loopback or addresses (restrictedNetScript in apps/api/src/browsers/image.ts), so a
+    check's site is never a name mapped to 127.0.0.1 either.
+
+    `server` is a python3 script, run as `python3 site.py <port> <args...>`, that listens on every interface.
+    The helper is made the way browsers.proxy makes its upstream's (ctx.create on meta.net_template, at that
+    template's minimum shape): tagged metadata.giga_run, so the sweep finds it, and deleted by the runner
+    whatever happens; the caller deletes it sooner, in its own finally. Returns once a request from the
+    browser's guest through that URL gets the site's 200."""
+    template = ctx.t.meta.get("net_template") or ctx.t.template
+    helper, _ = ctx.create(template=template, shape=_template_shape(ctx, template))
+    src = base64.b64encode(server.encode()).decode()
+    argv = " ".join(shlex.quote(str(a)) for a in (port, *args))
+    listening = (f"python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); "
+                 f"sys.exit(s.connect_ex((\"127.0.0.1\",{port})))'")
+    # setsid: the server outlives the exec session that starts it. Then wait until it listens, so the
+    # expose below never fronts a port with nothing behind it.
+    out, _, _ = ctx.exec(helper, f"echo {src} | base64 -d > /tmp/giga-site.py"
+                                 f" && (setsid python3 /tmp/giga-site.py {argv} </dev/null >/tmp/giga-site.out 2>&1 &)"
+                                 f" && {g.sh_wait_port(port)}; {listening} && echo up || (echo down; tail -c 400 /tmp/giga-site.out)",
+                         timeout_ms=30000, check_rc=False)
+    if "up" not in str(out).split():
+        raise Fail(f"the helper's site is not listening on {port}: {str(out)[:300]}")
+    url = _expose(ctx, helper, port, public=True)["url"].split("?", 1)[0].rstrip("/")
     out, _, _ = ctx.exec(sid, f"end=$(($(date +%s) + {wait_s})); while :; do"
                               f" c=$(curl -s -o /dev/null -m 5 -w '%{{http_code}}' '{url}/');"
                               " [ \"$c\" = 200 ] || [ $(date +%s) -ge $end ] && break; sleep 0.5; done; echo \"$c\"",
@@ -1286,14 +1320,15 @@ def _public_site(ctx, sid, port, wait_s=30):
     if out.split()[-1:] != ["200"]:
         guest = out.strip()[-80:]
         # A target whose network gives a guest no route back to its own public address (no hairpin: the PR
-        # lane and the preprod gate's load lane, 2026-12-06) says so (core.Target.preview_route): there this
-        # cannot run from inside the guest. Anywhere else it is a failure. The runner's own GET of the same
-        # URL goes in either message: what the preview answered from outside.
+        # lane and the preprod gate's load lane, 2026-12-06) says so (core.Target.preview_route): there a
+        # browser cannot reach a preview on the target. Anywhere else it is a failure. The runner's own GET
+        # of the same URL goes in either message: what the preview answered from outside.
         _, runner = _runner_gets_200(f"{url}/")
         if not ctx.t.preview_route():
             raise Skip(f"{ctx.t.name} declares no route from a guest to its own public preview ({url}: guest {guest!r}, runner {runner})")
-        raise Fail(f"the guest's site on {port} did not answer 200 through its public preview {url} in {wait_s} s: {guest!r}; the runner's GET: {runner}")
-    return url
+        raise Fail(f"the helper's site on {port}, asked from the browser's guest, did not answer 200 through its public preview "
+                   f"{url} in {wait_s} s: {guest!r}; the runner's GET: {runner}")
+    return url, helper
 
 
 def _runner_gets_200(url, timeout=5, wait_s=20):
@@ -1532,20 +1567,43 @@ _FILES_FORM_READ = (
 )
 _FILES_FORM_PAGE = f"<input type=file id=f><script>{_FILES_FORM_READ}</script>"
 
-# Runs in the guest as root, detached: a site with a download (deterministic bytes from a seed, as
-# _files_bytes makes them) and a form with a file input whose page reads the chosen file (_FILES_FORM_READ).
+# Runs in the site's helper sandbox (_public_site), detached: `python3 site.py <port> <seed> <name>`, a site
+# with a download (deterministic bytes from a seed, as _files_bytes makes them) and a form with a file input
+# whose page reads the chosen file (_FILES_FORM_READ).
 _FILES_SERVER = r"""
-const http = require('http');
-const [seed, name] = [Number(process.argv[2]), process.argv[3]];
-const body = Buffer.alloc(%d); for (let i = 0; i < body.length; i++) body[i] = (i * 31 + seed) & 255;
-http.createServer((q, r) => {
-  if (q.url === '/file') { r.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="' + name + '"' }); return r.end(body); }
-  if (q.url === '/again') { r.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="again.crdownload"' }); return r.end('again'); }
-  if (q.url === '/form') { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(%s); }
-  r.writeHead(200, { 'content-type': 'text/html' }); r.end('<a id=d href=/file>get</a><a id=a href=/again>again</a>');
-}).listen(%d, '0.0.0.0', () => require('fs').writeFileSync('/tmp/giga-files.ready', ''));
-setTimeout(() => process.exit(0), 600000);
-""" % (FILES_BYTES, json.dumps(_FILES_FORM_PAGE), FILES_PORT)
+import http.server, sys
+port, seed, name = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+body = bytes((i * 31 + seed) & 255 for i in range(%d))
+form = %s.encode()
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def do_GET(self):
+        if self.path == '/file':
+            return self.answer(body, 'application/octet-stream', 'attachment; filename="' + name + '"')
+        if self.path == '/again':
+            return self.answer(b'again', 'text/plain', 'attachment; filename="again.crdownload"')
+        if self.path == '/form':
+            return self.answer(form, 'text/html')
+        self.answer(b'<a id=d href=/file>get</a><a id=a href=/again>again</a>', 'text/html')
+
+    def answer(self, data, ctype, disposition=None):
+        self.send_response(200)
+        self.send_header('content-type', ctype)
+        if disposition:
+            self.send_header('content-disposition', disposition)
+        self.send_header('content-length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+http.server.ThreadingHTTPServer(('0.0.0.0', port), H).serve_forever()
+""" % (FILES_BYTES, repr(_FILES_FORM_PAGE))
 
 
 def _files_page_read(value):
@@ -1588,21 +1646,13 @@ def browsers_files(ctx):
 
 def _files(ctx):
     bid, sid, cdp_url = _files_restricted(ctx)
-    c = None
+    c = helper = None
     try:
         tag, seed = os.urandom(4).hex(), int.from_bytes(os.urandom(1), "big")
         name, want = f"giga-{tag} report.bin", _files_bytes(seed)
-        script = base64.b64encode(_FILES_SERVER.encode()).decode()
-        # setsid: the server outlives the exec session that starts it. A restricted browser's Chromium
-        # cannot reach its guest's own loopback, so the site is reached on its public preview URL.
-        out, _, _ = ctx.exec(sid, f"rm -f /tmp/giga-files.ready && echo {script} | base64 -d > /tmp/giga-files.js"
-                             f" && (setsid node /tmp/giga-files.js {seed} '{name}' </dev/null >/tmp/giga-files.out 2>&1 &)"
-                             " && i=0; until [ -f /tmp/giga-files.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done;"
-                             " [ -f /tmp/giga-files.ready ] && echo up || (echo down; tail -c 400 /tmp/giga-files.out)",
-                             timeout_ms=30000, check_rc=False)
-        if "up" not in str(out).split():
-            raise Fail(f"the guest's site is not listening on {FILES_PORT}: {str(out)[:300]}")
-        site = _public_site(ctx, sid, FILES_PORT)
+        # The site runs in a helper sandbox and is reached on its public preview URL: a browser's own
+        # sandbox has no expose, and a restricted browser's Chromium cannot reach its guest's own loopback.
+        site, helper = _public_site(ctx, sid, FILES_PORT, _FILES_SERVER, (seed, name))
 
         # The agent: a page on the site, a click on its download link. It sets no download behavior.
         c = _Cdp(cdp_url)
@@ -1733,6 +1783,8 @@ def _files(ctx):
         if c:
             c.close()
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        if helper:
+            ctx.delete(helper)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
 

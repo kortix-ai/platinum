@@ -1,12 +1,10 @@
 """Local tests for checks_browsers.browsers_files_contract; they do not replace the live checks."""
 import base64
 import hashlib
-import os
 import re
 import shutil
 import socket
 import subprocess
-import tempfile
 import time
 import unittest
 import urllib.request
@@ -112,22 +110,22 @@ window.read().then((v) => { clearTimeout(pending); console.log(v); });
 
 @unittest.skipUnless(NODE, "no node")
 class FilesFormPage(unittest.TestCase):
-    """The page browsers.files serves at /form (the guest's site, _FILES_SERVER) reads the file set on its input."""
+    """The page browsers.files serves at /form (the helper's site, _FILES_SERVER) reads the file set on its input."""
 
     def form_script(self):
-        # The site as the guest runs it, on a free port and its own ready file.
+        # The site as the helper runs it (`python3 site.py <port> <seed> <name>`), on a free port.
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        ready = os.path.join(d, "ready")
-        src = c._FILES_SERVER.replace(f"listen({c.FILES_PORT},", f"listen({port},").replace("/tmp/giga-files.ready", ready)
-        p = subprocess.Popen([NODE, "-e", src, "7", "x.bin"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen(["python3", "-c", c._FILES_SERVER, str(port), "7", "x.bin"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         end = time.monotonic() + 10
-        while not os.path.exists(ready) and time.monotonic() < end:
+        while time.monotonic() < end:
+            with socket.socket() as s:
+                if s.connect_ex(("127.0.0.1", port)) == 0:
+                    break
             time.sleep(0.05)
         html = urllib.request.urlopen(f"http://127.0.0.1:{port}/form", timeout=5).read().decode()
         self.assertIn("<input type=file id=f>", html)
