@@ -50,7 +50,7 @@ const CONNECT_CODES = new Set([
 ]);
 
 /** A transport failure before the request left: nothing reached the server. */
-function failedToConnect(e: PlatinumConnectionError): boolean {
+export function failedToConnect(e: PlatinumConnectionError): boolean {
   for (let c: unknown = (e as { cause?: unknown }).cause, i = 0; c && i < 4; c = (c as { cause?: unknown }).cause, i++) {
     const code = (c as { code?: unknown }).code;
     if (typeof code === 'string' && CONNECT_CODES.has(code)) return true;

@@ -3619,6 +3619,8 @@ export interface components {
             region: string;
             label?: string;
             gpuAvailable?: boolean;
+            /** @description The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it. */
+            api_url?: string;
         };
         TemplateInfo: {
             id: string;

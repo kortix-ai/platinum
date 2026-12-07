@@ -43,6 +43,8 @@ import {
  *  nor PLATINUM_API_URL / PT_API_URL name another one. */
 export const DEFAULT_API_URL = 'https://api.platinum.dev';
 
+export { KNOWN_REGIONAL_HOSTS } from './regional.js';
+
 export interface PlatinumOptions {
   apiUrl?: string;       // default: PLATINUM_API_URL ?? PT_API_URL ?? 'https://api.platinum.dev'
   url?: string;          // alias for apiUrl — the form the README/quickstart/docs use
@@ -55,6 +57,16 @@ export interface PlatinumOptions {
    *  opened), with exponential backoff and jitter within the request's timeout.
    *  Default 3; 0 disables. A streamed body is sent once. */
   retries?: number;
+  /** Send each call about a sandbox or browser straight to the API host of
+   *  its region (e.g. `https://us-east.api.platinum.dev`), and a create that
+   *  names a region to that region's host, instead of through the default
+   *  host, which forwards them. Default: on for the hosted API
+   *  (`https://api.platinum.dev`), off for any other `apiUrl`. `false` (or the
+   *  environment variable PLATINUM_REGIONAL_ROUTING=0) keeps every call on
+   *  `apiUrl`, except a sandbox handle's, which pins to the sandbox's
+   *  `api_url` as before. A call the regional host cannot serve goes to the
+   *  default host once; see `src/regional.ts`. */
+  regionalRouting?: boolean;
 }
 
 /** Browser create and resume wait server-side for the sandbox (up to 120 s)
@@ -1764,6 +1776,10 @@ export interface RegionInfo {
   label?: string;
   /** True if the region has GPU capacity. Host/DC counts are not exposed. */
   gpuAvailable?: boolean;
+  /** The API host that serves this region, e.g. `https://us-east.api.platinum.dev`
+   *  (the default host for a region without one of its own). Regional routing
+   *  reads it; absent from servers that predate it. */
+  api_url?: string;
 }
 
 /** A browser lifecycle event name; also the webhook event name. */
@@ -1826,6 +1842,7 @@ export type { VolumeHolder } from './errors.js';
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
+import { RegionalRoutes, createRegion, regionalFallback, regionalRoutesFor } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
@@ -1892,7 +1909,13 @@ export class Platinum {
   readonly timeoutMs: number;
   readonly retries: number;
 
-  constructor(opts: PlatinumOptions = {}) {
+  /** @internal Where calls go when regional routing is on (null: off). Shared
+   *  by every client of the same default host in this process, so a client
+   *  made per call still routes a resource another client created. */
+  readonly _routes: RegionalRoutes | null;
+
+  /** `routes` is internal: forOrigin() passes its own to the pinned client. */
+  constructor(opts: PlatinumOptions = {}, routes?: RegionalRoutes | null) {
     // Accept both `apiUrl` and `url` — every doc/quickstart uses `url`, so
     // honoring it stops a copy-pasted `new Platinum({url})` from silently
     // falling back to localhost and never reaching prod. `|| undefined`
@@ -1911,6 +1934,9 @@ export class Platinum {
     this._fetch = opts.fetch ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.retries = retriesOption(opts.retries);
+    const routingEnv = typeof process !== 'undefined' ? process.env?.PLATINUM_REGIONAL_ROUTING : undefined;
+    this._routes = routes !== undefined ? routes
+      : regionalRoutesFor(this.apiUrl, DEFAULT_API_URL, opts.regionalRouting, routingEnv);
   }
 
   /**
@@ -1940,7 +1966,9 @@ export class Platinum {
     if (!o || o === this.apiUrl) return this;
     let pinned = this._origins.get(o);
     if (!pinned) {
-      pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs, retries: this.retries });
+      // The pinned client shares this one's routes: a call it cannot get
+      // served there goes to the default host once (regional.ts).
+      pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs, retries: this.retries }, this._routes);
       this._origins.set(o, pinned);
     }
     return pinned;
@@ -1964,15 +1992,30 @@ export class Platinum {
   }
 
   private async call<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined, retries: number): Promise<T> {
-    if (!resendable(opts?.rawBody)) retries = 0;
+    const once = !resendable(opts?.rawBody);
+    if (once) retries = 0;
     // The waits between attempts stay inside the request's own timeout.
     const deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
-    for (let attempt = 0; ; attempt++) {
+    const routes = this._routes;
+    let origin = routes ? await this.originFor(routes, method, path, body) : this.apiUrl;
+    for (let attempt = 0; ; ) {
       try {
-        return await this.send<T>(method, path, body, opts);
+        const answer = await this.send<T>(origin, method, path, body, opts);
+        if (routes && !opts?.rawResponse) routes.learn(path, answer);
+        return answer;
       } catch (e: unknown) {
+        // A regional host that could not serve the call: the default host
+        // gets it once, before (and apart from) the retries below.
+        if (routes && origin !== routes.home && !once) {
+          const why = regionalFallback(e, method, createRegion(method, path, body) !== null);
+          if (why) {
+            routes.failed(origin, path, why);
+            origin = routes.home;
+            continue;
+          }
+        }
         if (attempt < retries && shouldRetry(e, method)) {
-          const wait = retryDelayMs(e, attempt);
+          const wait = retryDelayMs(e, attempt++);
           if (retryRuntime.now() + wait <= deadline && await retryRuntime.sleep(wait, opts?.signal)) continue;
         }
         // A failed call whose outcome may be unknown (lost response, timeout,
@@ -1985,7 +2028,18 @@ export class Platinum {
     }
   }
 
-  private async send<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined): Promise<T> {
+  /** The origin a call starts on when regional routing is on. A pinned
+   *  client stays on its own origin unless that host was unreachable. */
+  private async originFor(routes: RegionalRoutes, method: string, path: string, body: unknown): Promise<string> {
+    if (this.apiUrl !== routes.home) return routes.isDown(this.apiUrl) ? routes.home : this.apiUrl;
+    const region = createRegion(method, path, body);
+    if (region !== null && routes.needsRegions(region)) {
+      await routes.readRegions(() => this.call('GET', '/v1/regions', undefined, { timeoutMs: 5_000 }, 0));
+    }
+    return routes.hostFor(method, path, body);
+  }
+
+  private async send<T>(origin: string, method: string, path: string, body: unknown, opts: RequestOptions | undefined): Promise<T> {
     const q = opts?.query
       ? '?' + Object.entries(opts.query)
           .filter(([, v]) => v !== undefined && v !== '')
@@ -2007,7 +2061,7 @@ export class Platinum {
       headers['content-type'] = 'application/json';
       payload = JSON.stringify(body);
     }
-    const url = this.apiUrl + path + q;
+    const url = origin + path + q;
     // Node's fetch requires `duplex: 'half'` for a ReadableStream request body.
     // Browsers ignore the extension.
     const requestInit = (signal?: AbortSignal) => ({

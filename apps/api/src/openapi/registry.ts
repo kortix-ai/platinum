@@ -1406,6 +1406,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       region: { type: 'string' }, label: { type: 'string' },
       gpuAvailable: { type: 'boolean' },
+      api_url: { type: 'string', description: 'The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.' },
     },
     required: ['region'],
   },
