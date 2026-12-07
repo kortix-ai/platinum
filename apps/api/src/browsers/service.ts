@@ -34,10 +34,12 @@ import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION } from '../cpRegion';
 import { servedHere } from '../crossRegionProxy';
 import { requestResidency, residencyFor } from '../templateResidency';
+import { cpuAllocRatio, hostHealthGate, ramAllocRatioFor } from '../scheduler';
+import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -991,6 +993,10 @@ export async function createBrowser(
   // browser's life. Never beside solve_captchas: its own solver, in the CDP proxy, clicks that checkbox.
   if (input.captcha?.solve === 'auto' && !input.solve_captchas && captchaClickEnabled(auth.orgId)) {
     input = { ...input, captcha: { ...input.captcha, click: true } };
+  }
+  // The auto ladder's slide on DataDome's "slide right" CAPTCHA (captchaSlideEnabled), fixed for the browser's life.
+  if (input.captcha?.solve === 'auto' && captchaSlideEnabled(auth.orgId)) {
+    input = { ...input, captcha: { ...input.captcha, slide: true } };
   }
   if (input.viewport) {
     if (input.headful) throw new BrowserError(400, 'bad_request', 'viewport is for headless browsers: a headful browser\'s window fills its 1920x1080 display');
@@ -2125,6 +2131,55 @@ export async function retirePoolBrowser(orgId: string, id: string, why: string):
   // DESTROY(browser-pool-retire): a pooled browser's own sandbox, no caller's yet (pool_key still set above).
   await deleteSandboxes(poolAuth(orgId), row);
   return true;
+}
+
+/**
+ * Makes room for a create that found none (api/sandboxes.ts, before it gives up with 503 capacity): retires
+ * pooled browsers on one host the create could be placed on (ready, heartbeating, healthy as the scheduler
+ * judges it, scheduler.ts hostHealthGate; of its pool and region; its pinned host only, when it has one)
+ * until that host has the create's vCPU and RAM free: the host needing the fewest. A pooled browser is
+ * platform inventory, never anyone's yet (retirePoolBrowser takes only a row still pooled), so a create
+ * always comes before it. Ready ones first, oldest first (a filling one's fill would fail and back its
+ * bucket off). One another create retired first is skipped and the next taken, so creates evicting at
+ * once take different browsers. 0 when no host would have the room even with all its pooled browsers
+ * gone: nothing is retired then. The caller recomputes the hosts' allocation and places again.
+ */
+export async function evictPooledFor(req: { cpu: number; ramMb: number; pool: string | null; region?: string | null; hostId?: string | null }): Promise<number> {
+  const pool = req.pool ?? GENERAL_POOL;
+  const dcs = req.region ? resolveRegionToDatacenters(req.region) : null;
+  const rows = await db.execute(sql`
+    SELECT b.id, b.org_id, s.host_id, s.cpu, s.ram_mb,
+           FLOOR(h.cpu_total * ${cpuAllocRatio()}::float8) - h.cpu_allocated AS cpu_free,
+           FLOOR(h.ram_total_mb * ${ramAllocRatioFor(pool)}::float8) - h.ram_allocated_mb AS ram_free
+      FROM ${browsers} b JOIN ${sandboxes} s ON s.id = b.sandbox_id JOIN ${hosts} h ON h.id = s.host_id
+     WHERE b.pool_key IS NOT NULL AND b.deleted_at IS NULL AND s.deleted_at IS NULL AND s.metadata->>'pool' = 'true'
+       AND s.host_id IN (SELECT id FROM ${hosts}
+                          WHERE state = 'ready' AND last_heartbeat > now() - interval '30 seconds'
+                            AND COALESCE(pool, ${GENERAL_POOL}) = ${pool} AND ${hostHealthGate()}
+                            AND ${dcs?.length ? sql`region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : regionScope(sql`region`)}
+                            ${req.hostId ? sql`AND id = ${req.hostId}` : sql``})
+     ORDER BY s.host_id, b.ready_at ASC NULLS LAST, b.id`) as unknown as Array<{ id: string; org_id: string; host_id: string; cpu: number; ram_mb: number; cpu_free: number; ram_free: number }>;
+  // The host whose fewest pooled browsers make the room.
+  let best: { host: string; list: typeof rows; need: number } | null = null;
+  for (const host of new Set(rows.map((r) => r.host_id))) {
+    const list = rows.filter((r) => r.host_id === host);
+    let cpu = Number(list[0].cpu_free), ram = Number(list[0].ram_free), need = 0;
+    for (const r of list) {
+      if (cpu >= req.cpu && ram >= req.ramMb) break;
+      need++; cpu += Number(r.cpu); ram += Number(r.ram_mb);
+    }
+    if (cpu >= req.cpu && ram >= req.ramMb && need && (!best || need < best.need)) best = { host, list, need };
+  }
+  if (!best) return 0;
+  let cpu = Number(best.list[0].cpu_free), ram = Number(best.list[0].ram_free), n = 0;
+  for (const r of best.list) {
+    if (cpu >= req.cpu && ram >= req.ramMb) break;
+    if (await retirePoolBrowser(r.org_id, r.id, 'a create needed its room').catch((e) => { console.warn(`[browsers] warm pool: evicting ${r.id}: ${(e as Error).message}`); return false; })) {
+      n++; cpu += Number(r.cpu); ram += Number(r.ram_mb);
+    }
+  }
+  if (n) console.log(`[browsers] warm pool${PT_REGION ? ` (${PT_REGION})` : ''}: evicted ${n} pooled browser(s) on ${best.host} for a create of ${req.cpu} vCPU / ${req.ramMb} MB that found no room`);
+  return n;
 }
 
 // start_url (startUrl.ts): the start tab commits it, or the create fails and the browser is cleaned

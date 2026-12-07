@@ -75,10 +75,12 @@ describe('how long the agent waits, and how often the solver is asked', () => {
     expect(new Agent({ url: 'ws://unused', solve: async () => ({}), wait: { turnstile_click: 9000 } }).waitFor('turnstile')).toBe(0);
   });
 
-  test('a young task is asked about every second, an old one every 3 s: at most 120 asks over the 5 minutes a result is kept', () => {
-    expect(pollDelayMs(0)).toBe(1000);
+  test('asks start every 0.5 s for a task\'s first 10 s, every second to 30 s, then every 3.5 s: at most 120 over the 5 minutes a result is kept', () => {
+    expect(pollDelayMs(0)).toBe(500);
+    expect(pollDelayMs(9_999)).toBe(500);
+    expect(pollDelayMs(10_000)).toBe(1000);
     expect(pollDelayMs(29_999)).toBe(1000);
-    expect(pollDelayMs(30_000)).toBe(3000);
+    expect(pollDelayMs(30_000)).toBe(3500);
     let asks = 0;
     for (let t = 0; t < 300_000; t += pollDelayMs(t)) asks++;
     expect(asks).toBeLessThanOrEqual(120);

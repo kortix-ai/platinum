@@ -395,12 +395,16 @@ class BrowserCaptcha(BaseModel):
 
 
 class Type(Enum):
+    """
+    datadome: DataDome's "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).
+    """
     recaptcha_v2 = 'recaptcha_v2'
     recaptcha_v3 = 'recaptcha_v3'
     turnstile = 'turnstile'
     cloudflare_challenge = 'cloudflare_challenge'
     aws_waf = 'aws_waf'
     geetest = 'geetest'
+    datadome = 'datadome'
 
 
 class Mode(Enum):
@@ -425,7 +429,7 @@ class BrowserCaptchaSolve(BaseModel):
     One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).
     """
     id: str = Field(..., description='cap_<ulid>')
-    type: Type
+    type: Type = Field(..., description='datadome: DataDome\'s "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).')
     host: str | None = Field(None, description="The page's host (never its path).")
     mode: Mode | None = None
     status: Status2
