@@ -213,8 +213,9 @@ export const DESTROY_SITES = {
   'api-runner-over-cap': {
     file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
     why: 'inside the owner\'s own POST /v1/sandboxes { runner } request: the sandbox that request created seconds earlier put '
-       + 'the org over a runner cap on the recheck, so it is deleted through DELETE /v1/sandboxes/:id as the same caller before '
-       + 'the create answers with the refusal (and deleted: true); its id is never handed out as a created runner.',
+       + 'the org over a runner cap on the recheck, or its cache copies could not be bound to it, so it is deleted through '
+       + 'DELETE /v1/sandboxes/:id as the same caller before the create answers with the refusal (and deleted: true); its id is '
+       + 'never handed out as a created runner.',
   },
   'api-runner-stop': {
     file: 'runners/apiRunners.ts', sites: 1, safety: 'single-use',

@@ -32,7 +32,7 @@ describe('the CAPTCHA agent at create', () => {
     const config = async (settings: Record<string, unknown>) => {
       guest.files.clear();
       await installCaptchaAgent('sbx_test', 'ptc_test', settings as never, null);
-      return JSON.parse(guest.files.get(CAPTCHA_CONFIG) ?? '{}');
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
     };
     expect((await config({ solve: 'auto', click: true })).click).toBe(true);
     expect((await config({ solve: 'auto' })).click).toBeUndefined();

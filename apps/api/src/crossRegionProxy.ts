@@ -186,6 +186,18 @@ async function readHostRegion(sandboxId: string): Promise<{ region: string | nul
   return { region, exists };
 }
 
+/**
+ * Store the host region a sandbox's row and host carried at a commit this
+ * process just made (api/sandboxes.ts armExecRoutePrime): exactly what
+ * readHostRegion would have read then, for the same TTL. It replaces an older
+ * entry: the commit is the newest word on where the sandbox runs. Never throws.
+ */
+export function primeSandboxRegion(sandboxId: string, region: string | null): void {
+  if (!region || !myDatacenters()) return;
+  if (regionOf.size >= REGION_CACHE_CAP && !regionOf.has(sandboxId)) return;
+  regionOf.set(sandboxId, { region, exists: true, expires: Date.now() + PLACED_TTL_MS });
+}
+
 /** Test-only. */
 export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); regionInflight.clear(); ownerOf.clear(); browserHere.clear(); ownerTtlMs = PLACED_TTL_MS; }
 

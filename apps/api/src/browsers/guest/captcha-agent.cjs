@@ -13,6 +13,12 @@
 // the process idles (so the supervisor does not start it again each second), and the control plane
 // runs a --once pass for each POST /v1/browsers/:id/captcha/solve.
 //
+// A warm pool's browser (browsers/warmPool.ts): the fill puts this file in place before the browser
+// has an owner, so the supervisor starts it with no config. It then waits for the config, holding no
+// token and touching nothing of the browser (no CDP session, no request), and logs IDLE_LINE. A claim
+// with CAPTCHA solving writes the config (with a nonce) and moves it into place: the agent reads it at
+// once and starts as above, its start line naming that nonce, which the claim waits for.
+//
 // How it looks, and what a page can see of it:
 //   - Its own CDP session on Chromium's DevTools port (127.0.0.1), attached to every page and
 //     out-of-process frame (Target.setAutoAttach, never holding a target: waitForDebuggerOnStart
@@ -751,6 +757,9 @@ const RESET_EVERY_MS = 15_000;
 /** First-page recovery: how long DataDome's device check is given to clear by itself. On Yelp (Dev,
  *  2026-12-06, managed US) it turned into DataDome's CAPTCHA frame (t=fe) 6-7 s after the load. */
 const RECOVER_DD_WAIT_MS = 15_000;
+/** How long after a switch's answer was cut the agent asks again: the push (at most ~3 s with its waits)
+ *  and the control plane's record of the switch are in by then. */
+const RECOVER_ASK_AGAIN_MS = 4_000;
 /** A 429 right after a solve: the wait before the page again, at least (Retry-After is honoured above
  *  it, up to RETRY_MAX_MS). Reddit's 429 says Retry-After: 0; its page loaded again on the same exit 2 of 2
  *  after 3 s and 3 of 3 after 30 s, with the one solve (Dev, 2026-12-06). */
@@ -1049,8 +1058,17 @@ class Agent {
     // A whole-browser switch only for the browser's first site: a clearance another site gave the
     // old exit would not survive it. Elsewhere only the host itself may move (direct).
     const whole = site === this.firstSite;
-    const ans = await this.reportRecover({ url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole })
-      .catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
+    const body = { url: facts.url, signal: c.signal, status: (doc && doc.status) || facts.status || 0, whole };
+    const ask = () => this.reportRecover(body).catch((e) => ({ action: 'none', code: 'recover_unreachable', error: e.message }));
+    let ans = await ask();
+    // The switch's own push re-registers the sandbox's egress proxy, which ends every connection through
+    // it: this very call among them, after the control plane made the switch (Dev 2026-12-07: every switch
+    // made, every answer lost, the page left blocked). Asked again once the push is in, the control plane
+    // answers the switch it made for this host, without making another.
+    if (!ans || !ans.action || ans.code === 'recover_unreachable') {
+      await sleep(RECOVER_ASK_AGAIN_MS);
+      ans = await ask();
+    }
     this.log(`recover: ${host} ${c.signal}${c.t ? ` (t=${c.t})` : ''}:`, ans && ans.action === 'reload' ? `switched (${ans.route}${ans.exit_ip ? ` ${ans.exit_ip}` : ''})` : `kept (${ans && ans.code})`);
     if (!ans || ans.action !== 'reload') return false;
     this.recovering.set(host, c.signal);
@@ -1605,6 +1623,35 @@ function resetChromiumSockets() {
  * captchaAgentInstallCmd): solving only when asked; watching for CAPTCHAs; or, in mode "auto", every
  * page for blocks on its egress.
  */
+/** What the agent logs while it waits for its config (image.ts CAPTCHA_AGENT_IDLE). */
+const IDLE_LINE = 'idle: no config yet';
+/** Beside its config, root's: while it idles, this agent's pid (image.ts CAPTCHA_AGENT_IDLE_FILE); once it
+ *  runs on a config with a nonce, that nonce (CAPTCHA_AGENT_STARTED_FILE). What the fill and a claim check,
+ *  never the log, whose tail a busy browser can push them out of. */
+const stateFiles = (config) => {
+  const dir = require('path').dirname(config);
+  return { idle: require('path').join(dir, 'captcha-agent.idle'), started: require('path').join(dir, 'captcha-agent.started') };
+};
+/** How often it looks for the config besides the directory watch (which can miss an event). */
+const IDLE_POLL_MS = 250;
+/** Resolves once `file` exists: a watch on its directory, and a slower look in case the watch misses. */
+function configAppears(file) {
+  const dir = require('path').dirname(file), base = require('path').basename(file);
+  return new Promise((resolve) => {
+    let w = null, t = null, done = false;
+    const check = () => {
+      if (done || !fs.existsSync(file)) return;
+      done = true; clearInterval(t); try { w && w.close(); } catch { /* closed */ }
+      resolve();
+    };
+    try { w = fs.watch(dir, (_e, name) => { if (!name || name === base) check(); }); } catch { /* the poll alone */ }
+    t = setInterval(check, IDLE_POLL_MS);
+    check();
+  });
+}
+/** A claim's nonce in its config (browsers/captcha.ts), named in the start line the claim waits for. */
+const nonceOf = (cfg) => (typeof cfg.nonce === 'string' && /^[\w-]{1,64}$/.test(cfg.nonce) ? ` (nonce ${cfg.nonce})` : '');
+
 function startLine(cfg, egress) {
   const recover = cfg.recover === true && !egress;
   if (cfg.mode !== 'auto' && !egress) return recover ? 'watching pages (first-page blocks, solving only when asked)' : 'manual mode: solving only when asked';
@@ -1614,6 +1661,14 @@ function startLine(cfg, egress) {
 
 async function main(argv) {
   const log = (...a) => console.log('[pt-captcha]', ...a);
+  // Started before its browser has a config (a warm pool's, above): wait for it. A manual pass needs one.
+  const state = stateFiles(argv[0]);
+  if (argv[1] !== '--once' && !fs.existsSync(argv[0])) {
+    try { fs.writeFileSync(state.idle, `${process.pid}\n`, { mode: 0o644 }); } catch (e) { log('idle: its state file:', e.message); }
+    log(IDLE_LINE);
+    await configAppears(argv[0]);
+    try { fs.unlinkSync(state.idle); } catch { /* gone */ }
+  }
   const cfg = JSON.parse(fs.readFileSync(argv[0], 'utf8'));
   if (!cfg || typeof cfg.endpoint !== 'string' || typeof cfg.token !== 'string') process.exit(3);
   const port = Number(cfg.port || process.env.PT_CHROMIUM_PORT || 9222);
@@ -1624,8 +1679,11 @@ async function main(argv) {
   if (egress) egress = (await cp.state().catch(() => null)) || egress;
   // First-page block recovery watches pages in either CAPTCHA mode (manual solves only when asked).
   const recover = !once && cfg.recover === true && !egress;
+  // The claim's nonce, for the claim that waits on it (image.ts captchaAgentClaimCmd): once this agent runs.
+  const started = () => { if (nonceOf(cfg)) { try { fs.writeFileSync(state.started, `${cfg.nonce}\n`, { mode: 0o644 }); } catch (e) { log('its started file:', e.message); } } };
   if (!once && cfg.mode !== 'auto' && !egress && !recover) {
-    log(startLine(cfg, egress));
+    log(startLine(cfg, egress) + nonceOf(cfg));
+    started();
     setInterval(() => {}, 1 << 30);
     return;
   }
@@ -1647,13 +1705,14 @@ async function main(argv) {
     agent.stop();
     process.exit(0);
   }
-  log(startLine(cfg, egress));
+  log(startLine(cfg, egress) + nonceOf(cfg));
+  started();
   if (agent.click) log(`clicking challenge pages with ${agent.display ? 'the display\'s pointer' : 'Chromium input'}`);
   await new Promise((r) => { const t = setInterval(() => { if (agent.closed) { clearInterval(t); r(); } }, 1000); });
   log('the CDP connection closed; exiting (the supervisor starts it again)');
   process.exit(0);
 }
 
-module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
+module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile,
   CF_FRAME, CAPTCHA_FRAME, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

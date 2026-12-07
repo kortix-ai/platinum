@@ -43,7 +43,7 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
-  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, claimViewportCmd,
+  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
 import {
   checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, viewportFitsScreen, viewportWindow, withViewport,
@@ -60,7 +60,7 @@ import { installExtensions } from './extensionsGuest';
 import { freshResidentialExit, profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
-import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
+import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
 import { solverConfigured } from './captchaSolver';
@@ -374,6 +374,48 @@ export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<b
   // everywhere and none exists.
   await keepLiveTemplates().catch((e) => console.warn(`[browsers] live template keeper failed: ${(e as Error).message}`));
   return true;
+}
+
+/**
+ * A release's browser templates built before the release takes traffic. Until a recipe's template
+ * is ready, a create that needs the current recipe (a proxy, restricted CDP, request signing,
+ * CAPTCHA solving, a recording, a viewport or extensions: readyTemplate's needsCurrent) answers 503
+ * browser_template_unavailable, because the previous recipe's guest may not do what this release's
+ * create asks of it (a restricted filter, the proxy's DNS policy). Built only after the swap, that
+ * was a window of every release that changed a recipe: Prod b3a3f49cb, 2026-12-06, restricted and
+ * proxy creates of the Kortix Dev org refused from 22:54:46 to 22:56:17.
+ *
+ * So infra/deploy-bundle.sh runs this (scripts/prebuild-browser-templates.ts, the new tree, the
+ * node's own env) on every region's first node after the migrations and before any swap. On the
+ * home region it starts each kind's current template the way the leader's keeper would
+ * (startUpgradeBuild: same request, same retry rules) and waits until every kind is ready; the old
+ * release keeps serving meanwhile, on its own templates, which a new name never touches. It never
+ * holds a release for long: a refused or failed build, Browsers off, or `timeoutMs` passed end the
+ * wait, and the release goes out as it did before, its keeper building after the swap. Elsewhere
+ * it does nothing (only the home region builds). What it found, per kind.
+ */
+export type PrebuildOutcome = 'ready' | 'skipped' | 'failed' | 'timeout';
+export async function prebuildBrowserTemplates(opts: {
+  timeoutMs: number; pollMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void>;
+}): Promise<{ outcome: PrebuildOutcome; why: string; kinds: Partial<Record<BrowserKind, string>> }> {
+  if (!isHomeRegion()) return { outcome: 'skipped', why: `not the home region (${PT_HOME_REGION}): it builds the browser templates`, kinds: {} };
+  if (!cfgBool(K.BROWSERS_ENABLED)) return { outcome: 'skipped', why: 'Browsers are off', kinds: {} };
+  const now = opts.now ?? Date.now, sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const kindsAll = Object.keys(BROWSER_KINDS) as BrowserKind[];
+  const t0 = now();
+  for (;;) {
+    const kinds: Partial<Record<BrowserKind, string>> = {};
+    for (const kind of kindsAll) {
+      let t = await currentTemplate(kind);
+      if (t?.state !== 'ready') { await startUpgradeBuild(kind); t = await currentTemplate(kind); }
+      kinds[kind] = t?.state ?? (refusals.get(kind) ? `refused: ${refusals.get(kind)!.reason}` : `failed: ${(await lastFailure(kind))?.reason ?? 'no build'}`);
+    }
+    const states = Object.values(kinds);
+    if (states.every((s) => s === 'ready')) return { outcome: 'ready', why: `ready after ${Math.round((now() - t0) / 1000)} s`, kinds };
+    if (states.some((s) => s !== 'ready' && s !== 'building')) return { outcome: 'failed', why: 'a build was refused or failed: the keeper builds after the swap, as before', kinds };
+    if (now() - t0 >= opts.timeoutMs) return { outcome: 'timeout', why: `still building after ${Math.round(opts.timeoutMs / 1000)} s: the keeper takes over after the swap`, kinds };
+    await sleep(opts.pollMs ?? 5_000);
+  }
 }
 
 /** How often the keeper checks every kind's current template. */
@@ -1552,6 +1594,12 @@ async function initializeSteps(
       res = await createOn(template, withEnvSum(baseEnv));
     }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
+    // An error can come after the sandbox was made (the sandbox route lost its database connection
+    // once the create had committed, and answered 503 with no id): its tag still finds it. It is then
+    // this create's sandbox, failed and cleaned up below like any other; never a browser row deleted
+    // as "refused before any sandbox existed" with its sandbox left running and billed, unseen by
+    // every sweep (they all start from the browser row).
+    if (res.status >= 400 && !sandboxId) sandboxId = (await liveSandboxIds({ id, orgId: auth.orgId, sandboxId: null }))[0] ?? null;
     // The winner goes on the sandbox as soon as both exist (its first grant waits for it); the exit
     // step reads the outcome.
     if (race && sandboxId) {
@@ -1859,7 +1907,13 @@ async function claimFromPool(
       if (!got.captchaToken) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
       // First-page block recovery (blockRecovery.ts) as a cold create decides it: the org's grant, read now. A
       // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
-      await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover: blockRecoveryEnabled(auth.orgId) });
+      const recover = blockRecoveryEnabled(auth.orgId);
+      // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
+      // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
+      const t1 = Date.now();
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover });
+      console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
       throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1927,7 +1981,17 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
   }, null);
   const id = String(out.body.id), sid = String(out.body.sandbox_id);
   try {
-    await waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS);
+    // An org that may ask for CAPTCHA solving gets the agent idle in its pooled browsers, beside Chromium's
+    // start (captcha.ts preinstallCaptchaAgent): a claim with it then only writes the config. Never a
+    // config or a token here. One that does not idle leaves the browser as any other: no fill fails on it.
+    const [, idle] = await Promise.all([
+      waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS),
+      captchaSolvingEnabled(orgId) ? preinstallCaptchaAgent(sid) : Promise.resolve(null),
+    ]);
+    if (idle === false) console.warn(`[browsers] warm pool: ${id}'s CAPTCHA agent did not idle; a claim with CAPTCHA solving installs it`);
+    // Last: Chromium's own resolver answers a name (image.ts poolNameProbeCmd). A browser claimed 1.2 s
+    // after its restore went out resolving none (lane, 2026-12-07). One that never resolves is retired below.
+    await proveNamesResolve(sid);
     const now = new Date();
     await db.update(browsers).set({ chromiumAnsweredAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNotNull(browsers.poolKey), isNull(browsers.deletedAt)));
@@ -1936,6 +2000,15 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
     throw e;
   }
   return id;
+}
+
+/** A pooled browser's Chromium resolves a name (image.ts poolNameProbeCmd), or the fill fails with why. */
+async function proveNamesResolve(sandboxId: string): Promise<void> {
+  const t0 = Date.now();
+  const r = await execInvm(sandboxId, poolNameProbeCmd(), POOL_NAME_PROBE_WAIT_MS + 10_000).catch((e) => ({ exit_code: -1, stdout: (e as Error).message }));
+  const said = String((r as any)?.stdout ?? '').trim().split('\n').pop() ?? '';
+  if ((r?.exit_code ?? 1) !== 0) throw new Error(`its browser resolved no name (exit ${r?.exit_code ?? 'none'}): ${said.slice(0, 200)}`);
+  if (!/after 1 tries/.test(said)) console.log(`[browsers] warm pool: ${sandboxId} ${said} (${Date.now() - t0} ms)`);
 }
 
 /** Deletes a browser still in its org's pool (never a claimed one: the row must still carry its key),

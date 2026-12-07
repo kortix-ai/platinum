@@ -8,15 +8,15 @@ Every check here SKIPS, with the reason, where no host serves shared volumes (a 
 History (commit, tag, restore, fork) and the refusals (a mount pull and the upload protocol
 answer 422 sharedfs_unsupported) are volume.deep.shared_volume_default_live_files_and_mounts.
 
-Cross-host placement: create has no host pin for a tenant, so a sandbox that lands on a host
-that already has its share is deleted and made again. The scheduler ranks a host by the depth of
-its command queue before the RAM lottery (apps/api/src/scheduler.ts hostInFlightDepth), so while
-a host runs a backup or two every create goes to its peer: the retries are spread over
-PLACE_WAIT_S (a backup runs for minutes; two back to back on the lane held one host's queue
-for 181 s), at most PLACE_TRIES per wanted sandbox. The pauses double up to 60 s, so the window,
-not the count, is what ends the wait: 6 tries used to run out at 135 s, before the backups did.
-meta.host_templates ({host_id: template}) makes it deterministic on a rig with a template kept
-on one host each.
+Cross-host placement: create has no host pin for a tenant, and the scheduler ranks a host by the
+depth of its command queue before the RAM lottery (apps/api/src/scheduler.ts hostInFlightDepth),
+so while a host runs a backup or two every create goes to its peer, for minutes (the release
+gate failed small_fsyncs_read_back on 1fa9ae80b and same_file_race on d41fa8081: 7 creates over
+240 s, every one on the peer). A sandbox that lands on the wrong host is therefore MOVED to the
+host that needs it, with the operator token the checks already read placement with (_move:
+stop, POST /v1/sandboxes/:id/migrate, start). Without that token, or once a move is refused,
+it is deleted and made again: the retries are spread over PLACE_WAIT_S, at most PLACE_TRIES per
+wanted sandbox, the pauses doubling up to 60 s.
 The checks run over every host that serves shared volumes, up to meta.shared_hosts_max (4):
 on a fleet of 3+ hosts they cover 3+ hosts with no change.
 """
@@ -27,13 +27,18 @@ import json
 import time
 import uuid
 
+import gutil as g
 from checks_deep_volumes import _VOL, Vols, mount_of, wait_mounted
-from checks_load_cp import _host_of, admin_req
+from checks_load_cp import _host_of, admin_req, admin_token
 from core import Fail, Skip, check, clock
 
 MNT = "/mnt/s"
 PLACE_TRIES = 10
 PLACE_WAIT_S = 240
+# A stopped sandbox's snapshot reaches S3 ~30 s after the stop, and migrate refuses to move it
+# until then ("no usable cross-host snapshot"): that refusal is retried for this long.
+MOVE_WAIT_S = 180
+MOVE_POLL_S = 5.0
 FILES_PER_SANDBOX = 250
 RACE_ROUNDS = 30
 SEQ_MIB = 256
@@ -82,11 +87,55 @@ def _volume(ctx, vols, tag):
     return b.get("id") or name
 
 
+def _migrate(ctx, tok, sid, host):
+    """The operator's POST /v1/sandboxes/:id/migrate of a stopped sandbox onto host: (status, body)."""
+    code, b = g.raw(ctx, "POST", f"/v1/sandboxes/{sid}/migrate", auth=False, timeout=300,
+                    data=json.dumps({"target_host_id": host, "keep_stopped": True}).encode(),
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+    body = g.jbody(b)
+    return code, body if body is not None else (b or b"")[:200]
+
+
+def _move(ctx, tok, sid, host):
+    """Moves a sandbox that landed on another host onto host, as an operator moves one: stop it,
+    migrate it there (its stop snapshot goes through S3 to the target host), start it, and read
+    where it runs. True once it runs on host. False, with a note, when a step is refused or it
+    starts anywhere else: the caller deletes it and creates again.
+    Not /start?host=<id>&move=1: that pin is read only for a sandbox whose root disk is a volume
+    (apps/api/src/api/sandboxes.ts startRootVolumeSandbox), and these boot from the template, so
+    on Dev 2026-12-07 it answered 200 running and left the sandbox on its own host."""
+    t0, end = clock(), time.monotonic() + MOVE_WAIT_S
+    try:
+        g.stop(ctx, sid)
+        while True:
+            code, b = _migrate(ctx, tok, sid, host)
+            if code == 200:
+                break
+            if code == 409 and "cross-host snapshot" in str(b) and time.monotonic() < end:
+                time.sleep(MOVE_POLL_S)
+                continue
+            ctx.note(f"move of {sid} to {host} refused, recreating instead: HTTP {code}: {str(b)[:160]}")
+            return False
+        g.start(ctx, sid)
+    except Fail as e:
+        ctx.note(f"move of {sid} to {host} failed, recreating instead: {str(e)[:200]}")
+        return False
+    on = _host_of(ctx, sid)
+    if on != host:
+        ctx.note(f"{sid} was migrated to {host} but started on {on}, recreating instead")
+        return False
+    ctx.note(f"moved {sid} to {host} in {clock() - t0:.1f} s")
+    return True
+
+
 def _place(ctx, hosts, per_host, **create):
-    """{host: [sid, ...]} with per_host sandboxes on each host."""
+    """{host: [sid, ...]} with per_host sandboxes on each host. A sandbox that lands on a host
+    that does not need it is moved to the one that does (_move) with the target's operator token;
+    without one, or once a move is refused, it is deleted and made again (the module docstring)."""
     want = {h: per_host for h in hosts}
     got = {h: [] for h in hosts}
     pins = ctx.t.meta.get("host_templates") or {}
+    tok = admin_token(ctx)
     landed = []
     for h in hosts:
         tries, end, pause = 0, time.monotonic() + PLACE_WAIT_S, 5.0
@@ -102,6 +151,14 @@ def _place(ctx, hosts, per_host, **create):
                 got[on].append(sid)
                 want[on] -= 1
                 continue
+            if tok and on:
+                if _move(ctx, tok, sid, h):
+                    got[h].append(sid)
+                    want[h] -= 1
+                    continue
+                # One failed move ends moving for this placement (a refusal is refused again, and
+                # each try can cost minutes), and the recreates get their whole window, as before.
+                tok, end = None, time.monotonic() + PLACE_WAIT_S
             ctx.delete(sid)
             if want[h] > 0:
                 # h is ranked behind its peer (a deeper command queue): give it time to drain

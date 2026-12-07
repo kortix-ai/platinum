@@ -253,6 +253,13 @@ def cmd_run(a):
 # it times (browsers.memory_pressure stays serial). Its lists and totals are scoped to its own run tag, browser or
 # external_id. A check not listed here runs alone, as before; a new serial check is not pooled until it is listed.
 # Gate 2026-12-06 02:32 (b1cc11a2c): these were 14.3 of the 19.0 serial minutes.
+# 2026-12-07: answer_at_restore and the two credentials checks joined, read the same way: each makes and reads only
+# its own browser or its own randomly named saved login, sets no flag or org override, and times nothing it asserts.
+# The other serial browser checks stay alone: each sets an org override or global config (action_speed, captcha_*,
+# exit_race*, instant_release, proxy_saver, proxy_targeting, warm_pool*, live_display, pause_keeps_tabs), reads the
+# org's totals (cost_*), asserts a time a neighbour skews (restart_on_request, memory_pressure), or needs two of its
+# own creates restored from one host's image (humanoid_day); resume_twice (passes only with fork_stop_keeps_memory
+# off) and proxy_targeting_contract name a global flag, which test_serial_pool's guard refuses in a listed check.
 SERIAL_POOL_SAFE = frozenset({
     "browsers.recovers_when_stuck", "browsers.profile_exclusive", "browsers.profile_external_id",
     "browsers.live_image_randomness", "browsers.live_image", "browsers.restricted_cdp", "browsers.restricted_cdp_contract",
@@ -265,7 +272,8 @@ SERIAL_POOL_SAFE = frozenset({
     "browsers.start_url_contract", "browsers.restore_wake_list", "browsers.console_events", "browsers.extensions",
     "browsers.survive", "browsers.profiles", "browsers.tenancy", "browsers.profile_tenancy", "browsers.web_bot_auth",
     "browsers.web_bot_auth_own_key", "browsers.signing_keys", "browsers.camouflage_wave4", "browsers.camouflage_page",
-    "browsers.restored_start", "browsers.root_no_barrier",
+    "browsers.restored_start", "browsers.root_no_barrier", "browsers.answer_at_restore", "browsers.credentials_contract",
+    "browsers.credentials_login",
 })
 
 

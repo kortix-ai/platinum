@@ -41,6 +41,7 @@ import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
+import { claimProcKey, recordProcStart, releaseProcKey } from '../procIdempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
@@ -48,10 +49,10 @@ import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, execInvmLargeReply, isStreamedExecReply, type StreamedExecReply, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck, rpcReplyStarted, rpcRequestDelivered } from '../invmAgent';
+import { execInvm, execInvmLargeReply, isStreamedExecReply, type StreamedExecReply, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, forgetProxyRoute, proxyRouteCached, type ReadinessProxyRow, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck, rpcReplyStarted, rpcRequestDelivered } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
-  procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
+  procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait, rpcRequestNotSent,
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
@@ -108,7 +109,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit } from '../config';
+import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -132,7 +133,7 @@ import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit, EXPOSURES_PER_SANDBOX, ExposureLimit } from '../tcpExpose';
 import { refreshTcpIngress } from '../tcpIngress';
-import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
+import { servedHere, forwardCreateToRegion, PROXY_HEADER, primeSandboxRegion } from '../crossRegionProxy';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 
 /** How long a client waits before retrying a create whose template is being copied to its region. */
@@ -1661,13 +1662,15 @@ function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number, 
  * the org's per-sandbox caps. The same checks as /resize, minus the
  * admin bypass (the range is shown to the org).
  */
-function liveLimits(row: { orgId?: string }, root: boolean, tplMin: { cpu?: number | null; ramMb?: number | null } | null) {
+function liveLimits(row: { orgId?: string; metadata?: unknown }, root: boolean, tplMin: { cpu?: number | null; ramMb?: number | null } | null) {
   const lim = row.orgId ? orgSpecLimits(row.orgId) : null;
   const m = sandboxSpecMin();
+  // An API runner VM: its runner size limit too, as /resize holds it to.
+  const runnerMax = row.orgId && isApiRunner(row.metadata) ? apiRunnerCaps(row.orgId).maxVcpu : Infinity;
   return {
     minCpu: Math.max(m.cpu, tplMin?.cpu ?? 0),
     minRamMb: Math.max(m.ramMb, tplMin?.ramMb ?? 0),
-    maxCpu: Math.min(RESIZE_CPU_SCHEMA_MAX, lim?.maxCpu ?? RESIZE_CPU_SCHEMA_MAX),
+    maxCpu: Math.min(RESIZE_CPU_SCHEMA_MAX, lim?.maxCpu ?? RESIZE_CPU_SCHEMA_MAX, runnerMax),
     maxRamMb: Math.min(root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB, lim?.maxRamMb ?? Infinity),
   };
 }
@@ -3759,6 +3762,71 @@ export function invalidateSbx(id: string): void {
   // a lifecycle write must not be signed with the state from before it.
   forgetPreviewRoute(id);
 }
+
+/**
+ * flags.exec_route_prime: what a host's running report hands the exec path. The
+ * transition UPDATE in api/hosts.ts returns the row (every column but env_vars,
+ * as loadSbxCached reads it) and its host's address and region in the same
+ * statement, so storing them costs no round trip.
+ *
+ * WHY. Under a burst a client creates sandboxes and runs one command on each as
+ * soon as the create answers. That first exec found every per-sandbox cache
+ * cold and waited for three reads in a row before it dialled the host: the
+ * host region (sandboxRegionRouter), the row (loadSbxCached), the host address
+ * (vsockProxyURLFor). Prod 2026-12-07, 100 creates each followed by one exec:
+ * exec p50 403 ms, p95 671 ms against ~60 ms alone, on a pool every request
+ * was queueing for.
+ *
+ * CORRECTNESS. Each entry is what its own read would have returned at that
+ * commit, stored for that read's own TTL (CACHE_TTL_MS, 5 s, 30 s). The row goes
+ * through sbxFence like a read: a lifecycle write that ran invalidateSbx after
+ * the UPDATE was armed wins and nothing is stored. A report that moves the
+ * sandbox to any other state drops the row and the address (dropExecRoute).
+ */
+export type ExecRoutePrime = { row: SandboxRow; route: (ReadinessProxyRow & { host_region?: string | null }) | null };
+
+/**
+ * Arm a prime of `id` BEFORE the transaction whose UPDATE may record it
+ * running, and call what this returns once that transaction has settled: with
+ * what the UPDATE returned after COMMIT, with undefined when it wrote nothing,
+ * failed or the org has the setting off. Call it exactly once.
+ */
+export function armExecRoutePrime(id: string): (primed: ExecRoutePrime | undefined) => void {
+  let settle!: (primed: ExecRoutePrime | undefined) => void;
+  const committed = new Promise<ExecRoutePrime | undefined>((r) => { settle = r; });
+  sbxFence.load(id, () => committed, (p) => { if (p) storeExecRoute(id, p); }).catch(() => {});
+  return settle;
+}
+
+function storeExecRoute(id: string, p: ExecRoutePrime): void {
+  const { row, route } = p;
+  if (row.id !== id || row.state !== 'running' || row.deletedAt || sbxCache.size >= 10_000) return;
+  // The org's own bucket, the one an org caller's loadSbxCached reads. The
+  // cross-org '*' bucket is never primed: an admin's exec reads the row.
+  sbxCache.set(`${row.orgId}:${id}`, { row, expires: Date.now() + CACHE_TTL_MS });
+  if (!route) return;
+  // The report is the newest word on where the sandbox runs: it replaces an
+  // address cached before it (a start that moved the sandbox to another host).
+  // A host outside this control plane's region throws: no address is cached.
+  forgetProxyRoute(id);
+  try { primeReadinessProxy(id, route); } catch { /* the dial's own lookup refuses it */ }
+  primeSandboxRegion(id, route.host_region ?? row.region ?? null);
+}
+
+/** A host report moved `id` off running: drop the row and the address an earlier prime may hold. */
+export function dropExecRoute(id: string): void {
+  invalidateSbx(id);
+  forgetProxyRoute(id);
+}
+
+/** Does loadSbxCached hold this request's row right now ([exec-timing]). */
+function sbxRowCached(c: any): boolean {
+  const auth = c.get('auth');
+  return (sbxCache.get(`${isCrossOrgActor(auth) ? '*' : auth.orgId}:${c.req.param('id')}`)?.expires ?? 0) > Date.now();
+}
+
+/** An exec that waited this long (ms, from the request's arrival) before its RPC logs its [exec-timing] line. */
+const execTimingSlowMs = () => envInt('PT_EXEC_TIMING_SLOW_MS', 100);
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
 // this router happens to be mounted. Derived from the matched :id rather than
@@ -8600,7 +8668,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // derived from what is left of it, never from a fresh `timeout_ms + n`.
     const budget = execBudget();
     const body = ExecBody.parse(await c.req.json());
+    // [exec-timing]: where a slow exec's time went (execTimingSlowMs).
+    const tHandler = performance.now();
+    const rowCached = sbxRowCached(c);
     let { sbx, auth, id } = await loadSbxCached(c);
+    const tRow = performance.now();
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running' && resumeRequested(c)) {
       const refused = await resumeForCall(c, id);
@@ -8638,7 +8710,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (envArgv). From the version-keyed env cache, not the row: the row cache
     // carries no env_vars (see sandboxEnvCached). Keys a PATCH removed are unset
     // first: the guest's boot environment still carries them (sandboxEnvExec.ts).
+    const tEnv0 = performance.now();
     const ev = await sandboxEnvCached(sbx);
+    const tEnv = performance.now();
     let cmdToRun = body.cmd;
     try {
       cmdToRun = [...envArgv(ev ?? {}, envUnsetKeys(sbx.metadata, ev ?? {})), ...body.cmd];
@@ -8677,7 +8751,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (hold instanceof Response) return hold;
       return streamExec(c, run, hold);
     }
+    const addrCached = proxyRouteCached(id);
+    const tRun = performance.now();
     const outcome = await runExecUnderBudget(c, run, budget);
+    const tEnd = performance.now();
+    // One line per exec that waited execTimingSlowMs before its RPC, not per
+    // exec (~238k a day on prod) and not per long command: the command's own
+    // time is in run. mw is everything before the handler (auth, gates, the
+    // region router's read, the body); run is the host address lookup (addr=miss
+    // on the proxy path) plus the guest RPC.
+    const reqStart = c.get('reqStart' as never) as number | undefined;
+    const total = tEnd - (reqStart ?? tHandler);
+    if (tRun - (reqStart ?? tHandler) >= execTimingSlowMs()) {
+      const ms = (v: number) => Math.round(v);
+      console.log(`[exec-timing] ${id} org=${sbx.orgId} status=${outcome.status} total=${ms(total)} mw=${ms(reqStart === undefined ? 0 : tHandler - reqStart)} `
+        + `row=${ms(tRow - tHandler)}${rowCached ? '' : '+read'} wait=${ms(tEnv0 - tRow)} env=${ms(tEnv - tEnv0)} pre=${ms(tRun - tEnv)} run=${ms(tEnd - tRun)} addr=${addrCached ? 'hit' : 'miss'}`);
+    }
     if (outcome.stream) return largeExecResponse(c, outcome.stream.reply, outcome.stream.extra);
     return c.json(outcome.body, outcome.status);
   })
@@ -8812,6 +8901,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const unsetKeys = envUnsetKeys(sbx.metadata, merged);
     const procCmd = unsetKeys.length ? [...envArgv({}, unsetKeys), ...body.cmd] : body.cmd;
 
+    // Idempotency-Key (procIdempotency.ts): claimed before the guest is asked,
+    // so a retry of a start whose answer was lost never starts a second process.
+    const idemKey = c.req.header('idempotency-key')?.trim() || null;
+    const idem = idemKey ? { key: idemKey, actor: idemActorKey(auth) } : null;
+    if (idem) {
+      if (idemKeyInvalid(idem.key)) {
+        return err(c, 400, 'idempotency_key_invalid', `Idempotency-Key must be ${IDEM_KEY_MIN}-${IDEM_KEY_MAX} printable ASCII characters`);
+      }
+      const claim = await claimProcKey(sbx.id, idem.actor, idem.key, sha256hex(canonicalJson(body)));
+      if (claim.kind === 'mismatch') {
+        return err(c, 422, 'idempotency_key_reused', 'this Idempotency-Key was already used to start a different process in this sandbox');
+      }
+      if (claim.kind === 'pending') {
+        return err(c, 409, 'idempotency_in_progress',
+          'a start with this Idempotency-Key has no recorded answer yet (still starting, or its outcome was lost); no second process was started',
+          { idempotency_key: idem.key });
+      }
+      if (claim.kind === 'replay') {
+        return c.json({ handle: claim.handle, pid: claim.pid, pty: claim.pty, replayed: true, idempotency_key: idem.key }, 200);
+      }
+    }
+
     let r: Awaited<ReturnType<typeof procStart>>;
     try {
       r = await procStart(sbx.id, {
@@ -8825,15 +8936,31 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // the frame always matches the value the API validated.
         timeoutMs: body.timeout_ms,
       });
-    } catch (e: any) { return guestTransportError(c, e); }
+    } catch (e: any) {
+      // A request that never left for the guest cannot have started anything: its
+      // key is released, so a retry starts it. Any other failure may have started
+      // the process: the claim stays, and a retry is 409, never a second start.
+      if (idem && rpcRequestNotSent(e)) await releaseProcKey(sbx.id, idem.actor, idem.key).catch(() => {});
+      return guestTransportError(c, e);
+    }
     // A fork that failed (`no such file or directory`, exit 127) is the caller's
     // mistake, not a bad gateway — hence the 400 fallback.
-    if (!r.ok) return procError(c, r, { status: 400, code: 'process_start_failed' });
+    if (!r.ok) {
+      if (idem) await releaseProcKey(sbx.id, idem.actor, idem.key).catch(() => {});
+      return procError(c, r, { status: 400, code: 'process_start_failed' });
+    }
+    if (idem && r.handle) {
+      const rec = { handle: r.handle, pid: r.pid ?? null, pty: body.pty === true };
+      // Twice: an unrecorded start leaves the key answering 409 (safe, but no replay).
+      await recordProcStart(sbx.id, idem.actor, idem.key, rec)
+        .catch(() => recordProcStart(sbx.id, idem.actor, idem.key, rec))
+        .catch((e: any) => console.warn(`[proc] ${sbx.id}: recording the start of key ${idem.key} failed: ${e?.message ?? e}`));
+    }
 
     fireForget('audit', audit(auth, 'sandbox.proc_start', id, c));
     // 201: this created a server-side resource with its own URL, and every other
     // create in this file (sandbox, clone, snapshot) answers 201 too.
-    return c.json({ handle: r.handle, pid: r.pid, pty: body.pty === true }, 201);
+    return c.json({ handle: r.handle, pid: r.pid, pty: body.pty === true, ...(idem ? { replayed: false, idempotency_key: idem.key } : {}) }, 201);
   })
 
   // GET /:id/processes — every record the registry holds, INCLUDING exited ones
@@ -11486,6 +11613,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (auth.role !== 'admin') {
       const over = overSpecCap(auth.orgId, newCpu, newRam, newDisk, rootVol);
       if (over) return err(c, 400, 'spec_over_tier_cap', `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`, { field: over.field, requested: over.value, cap: over.cap });
+      // An API runner VM is also held to its runner size limit (apiRunnerCaps), as its
+      // create is (runners/apiRunners.ts apiRunnerAdmission): a resize cannot grow it past.
+      const runnerMax = isApiRunner(sbx.metadata) ? apiRunnerCaps(sbx.orgId).maxVcpu : null;
+      if (runnerMax !== null && newCpu > runnerMax && newCpu > sbx.cpu) {
+        return err(c, 403, 'runner_size_over_cap', `a runner of ${newCpu} vCPUs is over this organization's runner limit (${runnerMax} vCPUs); ask support to raise it`, { field: 'cpu', requested: newCpu, cap: runnerMax });
+      }
     }
     {
       // Growing + booting this box re-enters the org pool at its NEW size (it's stopped

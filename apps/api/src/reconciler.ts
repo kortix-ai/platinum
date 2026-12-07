@@ -2465,6 +2465,19 @@ async function cycle(): Promise<void> {
         if ((reapedKeys as any[]).length > 0) {
           console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
         }
+        // The process start keys (procIdempotency.ts): the same 24 h.
+        const reapedProc = await db.execute(sql`
+          DELETE FROM sandbox_process_idempotency_keys
+           WHERE ctid IN (
+             SELECT ctid FROM sandbox_process_idempotency_keys
+              WHERE created_at < NOW() - INTERVAL '24 hours'
+              LIMIT 5000
+           )
+           RETURNING key
+        `);
+        if ((reapedProc as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedProc as any[]).length} process idempotency keys (>24h)`);
+        }
       } catch (e: any) {
         console.warn(`[reconciler] idempotency-key purge err: ${e?.message ?? e}`);
       }

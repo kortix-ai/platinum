@@ -725,6 +725,40 @@ deploy_node() { prepare_node "$@"; swap_node "$1"; }
 # fails), any two nodes may have different databases, so every node is prepared
 # and migrated, in CP_HOSTS order, before the first one swaps. One region with
 # known nodes is unchanged: its first node migrates, then the nodes roll in order.
+# ── This release's browser templates, before any swap ────────────────────────
+# A release that changed a browser recipe used to build its templates only once its
+# leader was up, and until they were ready every create that needs the current
+# recipe (a proxy, restricted CDP, request signing...) answered 503
+# browser_template_unavailable: Prod b3a3f49cb 2026-12-06, 22:54:46-22:56:17, right
+# after the 22:50 release. After every region migrated and before the first swap,
+# each region's first node runs scripts/prebuild-browser-templates.ts from the
+# staged tree with the control plane's own env (browsers/service.ts
+# prebuildBrowserTemplates): the home region builds the new templates while the old
+# release keeps serving on its own, and waits until they are ready; other regions
+# return at once. Never fatal and bounded: a refused or failed build, Browsers off,
+# or PT_PREBUILD_TIMEOUT_S (default 600) passed, and the release goes out as
+# before, its keeper building after the swap. PT_DEPLOY_PREBUILD_TEMPLATES=0 skips it.
+prebuild_browser_templates() {
+  local h="$1" t
+  [ "${PT_DEPLOY_PREBUILD_TEMPLATES:-1}" = "0" ] && { log "$h: browser template prebuild skipped (PT_DEPLOY_PREBUILD_TEMPLATES=0)"; return 0; }
+  t=$(date +%s)
+  log "$h: this release's browser templates, before the swap"
+  ssh "$h" "sudo -n bash -s -- ${PT_PREBUILD_TIMEOUT_S:-600}" <<'PREBUILD' \
+    || echo "WARNING: $h: the browser template prebuild could not run; the keeper builds after the swap"
+lim="$1"; case "$lim" in ''|*[!0-9]*) lim=600 ;; esac
+if ! command -v systemd-run >/dev/null 2>&1; then echo "[prebuild-browser-templates] no systemd-run here; skipped"; exit 0; fi
+if [ ! -f /opt/platinum/apps/api/scripts/prebuild-browser-templates.ts ]; then echo "[prebuild-browser-templates] not in this tree; skipped"; exit 0; fi
+timeout $((lim + 60)) systemd-run --wait --pipe --collect --quiet \
+  -p EnvironmentFile=/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env \
+  -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=$((lim + 30)) \
+  -E PT_PREBUILD_TIMEOUT_S="$lim" \
+  /root/.bun/bin/bun scripts/prebuild-browser-templates.ts \
+  || echo "[prebuild-browser-templates] ended with $?; the keeper builds after the swap"
+exit 0
+PREBUILD
+  log "$h: browser template prebuild $(since "$t")s"
+}
+
 node_region() {   # prints "<PT_REGION>|<PT_HOME_REGION>" as the node resolves them
   ssh "$1" "sudo -n bash -s" <<'PROBE' 2>/dev/null || true
 v() { val=""; for f in /etc/platinum.env /etc/platinum/node.env; do [ -r "$f" ] || continue; x=$(grep "^$1=" "$f" | tail -1 | cut -d= -f2- | tr -d "\"'"); [ -n "$x" ] && val="$x"; done; printf '%s' "$val"; }
@@ -864,6 +898,7 @@ if [ "$PARALLEL" = 1 ]; then
     exit 1
   fi
   ok "every region migrated ($REGIONS); swapping"
+  for r in $REGIONS; do prebuild_browser_templates "${CP_HOSTS[$(group_leader "$r")]}"; done
   log "phase 2: swap"
   pids=""
   for r in $REGIONS; do
@@ -892,6 +927,7 @@ else
   if [ "$(printf '%s\n' $GROUPS_ORDER | wc -l | tr -d ' ')" -gt 1 ]; then
     ok "every node's database migrated; swapping"
   fi
+  for g in $GROUPS_ORDER; do prebuild_browser_templates "${CP_HOSTS[$(group_leader "$g")]}"; done
   for g in $GROUPS_ORDER; do roll_group "$g"; done
 fi
 

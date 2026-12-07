@@ -240,10 +240,13 @@ async function frameStream(
  */
 const REPLY_STARTED = Symbol('rpcReplyStarted');
 const REQUEST_DELIVERED = Symbol('rpcRequestDelivered');
+const REQUEST_NOT_SENT = Symbol('rpcRequestNotSent');
 const hasMark = (e: unknown, mark: symbol): boolean =>
   !!e && typeof e === 'object' && (e as Record<symbol, unknown>)[mark] === true;
 export function rpcReplyStarted(e: unknown): boolean { return hasMark(e, REPLY_STARTED); }
 export function rpcRequestDelivered(e: unknown): boolean { return hasMark(e, REQUEST_DELIVERED); }
+/** The request never left this process (its session to the guest could not be opened): it cannot have run. */
+export function rpcRequestNotSent(e: unknown): boolean { return hasMark(e, REQUEST_NOT_SENT); }
 function markRpcError(e: unknown, mark: symbol): unknown {
   // Typed large-reply outcomes keep their own code (exec_output_busy / exec_reply_invalid / exec_reply_cut).
   if (e instanceof RpcReplyTooLarge || e instanceof BodyBudgetExhausted || e instanceof ExecOutputBusy
@@ -316,6 +319,16 @@ export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | 
   const now = Date.now();
   if (!row || (_proxyCache.get(sandboxId)?.until ?? 0) > now) return;
   cacheProxyRow(sandboxId, row, now);
+}
+
+/** Drop the cached host address of this sandbox: the host that reported it (api/hosts.ts) moved it off running. */
+export function forgetProxyRoute(sandboxId: string): void {
+  _proxyCache.delete(sandboxId);
+}
+
+/** Is this sandbox's host address cached right now ([exec-timing]: did the dial read it)? */
+export function proxyRouteCached(sandboxId: string): boolean {
+  return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
 }
 
 function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
@@ -2558,7 +2571,9 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
 
 async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
   if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs, large);
-  const sess = await openSession(sandboxId, timeoutMs);
+  let sess: Awaited<ReturnType<typeof openSession>>;
+  try { sess = await openSession(sandboxId, timeoutMs); }
+  catch (e) { throw markRpcError(e, REQUEST_NOT_SENT); }
   let sent = false;
   let handedOff = false;
   try {
