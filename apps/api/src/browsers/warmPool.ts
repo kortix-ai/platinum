@@ -40,6 +40,7 @@ import { spawnFewerRoundTripsEnabled } from '../config';
 import { creditGateCached } from '../creditGateCache';
 import { BROWSER_PORT } from './image';
 import type { RawBrowserEvent } from './events';
+import { placeOf, type Place } from './poolPlace';
 import { inOrder } from '../db/pipeline';
 import { PT_REGION } from '../cpRegion';
 
@@ -48,7 +49,10 @@ const REGION_TAG = PT_REGION ? ` (${PT_REGION})` : '';
 
 /** One pool of an org: the browser's kind, its network (no proxy, or the managed proxy in a country),
  *  and its CDP access (restricted: the filter written and proven at the fill, as a cold create does). */
-export type PoolBucket = { kind: BrowserKind; country: string | null; restricted?: boolean };
+export type PoolBucket = { kind: BrowserKind; country: string | null; restricted?: boolean;
+  /** With no managed proxy: the place its browsers' fingerprints are drawn for (poolPlace.ts), its org's
+   *  creates' own. In the pool's key, not its name. */
+  place?: Place };
 
 export const bucketName = (b: PoolBucket): string => `${b.kind}${b.country ? `:${b.country}` : ''}${b.restricted ? ':restricted' : ''}`;
 const sameBucket = (a: PoolBucket, b: PoolBucket) => a.kind === b.kind && a.country === b.country && !!a.restricted === !!b.restricted;
@@ -107,17 +111,23 @@ export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket
     if (Object.entries(p).some(([k, v]) => k !== 'type' && k !== 'country' && v !== undefined)) return null;
     country = p.country.toUpperCase();
   }
-  // A fingerprint the pooled browser already has: its platform is the pool's, and a country only where
-  // the managed proxy's exit is in it (the fill drew the place from that country and followed the exit).
-  // A timezone or locale of the caller's, or a country without that proxy, is another browser.
+  // A fingerprint the pooled browser already has: its platform is the pool's; behind the managed proxy, a
+  // country only where its exit is in it (the fill drew the place from that country and followed the exit),
+  // and no timezone or locale of the caller's. With no proxy, the place it names (country, locale,
+  // timezone) is the pool's key: only a browser its pool filled for that place is claimed (poolPlace.ts).
+  let place: Place | null = null;
   if (input.fingerprint !== undefined) {
     const f = input.fingerprint as Record<string, unknown>;
     for (const [k, v] of Object.entries(f)) {
       if (v === undefined) continue;
       if (k === 'platform') { if (v !== platform) return null; } else if (k === 'country') {
-        if (typeof v !== 'string' || !country || v.toUpperCase() !== country) return null;
+        if (typeof v !== 'string') return null;
+        if (country && v.toUpperCase() !== country) return null;
+      } else if (k === 'timezone' || k === 'locale') {
+        if (country || typeof v !== 'string') return null;
       } else return null;
     }
+    if (!country) place = placeOf(f);
   }
   // The built-in CAPTCHA solving (captcha.ts), which the claim installs; never with solve_captchas or auto,
   // which a pooled browser cannot take (the first is in the CDP proxy from its start, the second is a mode).
@@ -127,7 +137,7 @@ export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket
   if (input.viewport !== undefined && input.viewport !== null
     && (typeof input.viewport !== 'object' || input.headful || input.cdp_access === 'restricted')) return null;
   const b: PoolBucket = { kind: input.headful ? 'headful' : 'headless', country, ...(input.cdp_access === 'restricted' ? { restricted: true } : {}) };
-  return buckets.some((x) => sameBucket(x, b)) ? b : null;
+  return buckets.some((x) => sameBucket(x, b)) ? (place ? { ...b, place } : b) : null;
 }
 
 /**
@@ -148,6 +158,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
+    // The place its fingerprints are drawn for, with no proxy (poolPlace.ts): another place, another browser.
+    ...(b.place ? { place: [b.place.country ?? '', b.place.locale ?? '', b.place.timezone ?? ''] } : {}),
     // The release: what the create path applies at a create (the fingerprint's drawing, the launch
     // switches, the filter's text) is the release's, so a deploy retires what the previous one filled.
     rel: process.env.PT_SOURCE_VERSION ?? '',

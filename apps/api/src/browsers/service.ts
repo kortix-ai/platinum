@@ -74,6 +74,7 @@ import type { RecorderSettings } from './recordingGuest';
 import type { ProfileStep } from './profiles';
 import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
+import { notePlace, usualPlace } from './poolPlace';
 import { claimPooled, kickWarmPool, noteViewport, poolAdmits, poolBucketOf, poolClass, pooledMachines, usualViewport, type PoolBucket } from './warmPool';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
@@ -1030,6 +1031,9 @@ export async function createBrowser(
   // A viewport create its pool could serve (a headless bucket's, never a restricted one's): its pool's fills
   // draw their screens for it (warmPool.ts usualViewport). Noted off this create's path.
   if (input.viewport && !input.pool && bucket?.kind === 'headless' && !bucket.restricted) noteViewport(auth.orgId, input.viewport);
+  // The place its fingerprint names with no proxy (poolPlace.ts): its pool's no-proxy buckets are keyed and
+  // filled for it. Noted off this create's path.
+  if (!input.pool && bucket?.place) notePlace(auth.orgId, bucket.place);
   const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
   // A fill is this region's (poolRegion: fillPoolBrowser names it), made here and never forwarded: the
   // in-process sandbox create has no caller's credential to forward. One that would land elsewhere
@@ -2062,7 +2066,15 @@ export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string |
   if (t?.state !== 'ready') return null;
   const region = poolRegion(t.region);
   if (!await templateCopiedHere(t.id, region)) return null;
-  return poolClass(orgId, b, t.id, region);
+  return poolClass(orgId, await withUsualPlace(orgId, b), t.id, region);
+}
+
+/** A no-proxy bucket with the place its org's creates name (poolPlace.ts usualPlace), as its fills draw it
+ *  and its claims key it; any other bucket as it is. */
+async function withUsualPlace(orgId: string, b: PoolBucket): Promise<PoolBucket> {
+  if (b.country || b.place) return b;
+  const place = await usualPlace(orgId).catch(() => null);
+  return place ? { ...b, place } : b;
 }
 
 /** Templates with a ready copy in a region (`<template> <region>` to when that was read): a minute, so a
@@ -2109,7 +2121,11 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
   // A headless bucket's fill draws its screen for the viewport the org's creates ask for (usualViewport): a
   // restricted one's is never claimed with a viewport.
   const poolViewport = b.kind === 'headless' && !b.restricted ? await usualViewport(orgId).catch(() => null) : null;
+  // A no-proxy bucket's fill names the place its org's creates name (poolPlace.ts), as their fingerprint:
+  // drawn as their cold creates are, and keyed so only they claim it.
+  b = await withUsualPlace(orgId, b);
   const out = await createBrowser(auth, {
+    ...(b.place ? { fingerprint: { ...b.place } } : {}),
     ...(poolViewport ? { poolViewport } : {}),
     headful: b.kind === 'headful', idle_timeout_minutes: 0, ...(region ? { region } : {}),
     ...(b.country ? { proxy: { type: 'managed', country: b.country } as ProxyRequest } : {}),

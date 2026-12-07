@@ -24,6 +24,7 @@ const NOT_IN_KEY: Record<string, string> = {
   blockRecoveryEnabled: 'read where the CAPTCHA agent goes in, which for a pooled browser is at its claim (claimFromPool reads it again there): nothing of it is in a pooled browser before then',
   captchaClickEnabled: 'CAPTCHA settings only (the click rung), which are never pooled',
   takeLease: 'a held profile only, which is never pooled',
+  notePlace: 'notes the place a create of the org named, for its pool\'s keys and fills (the place is in the key itself, poolClass)',
   noteViewport: 'notes the viewport a create of the org asked for, for its pool\'s fills to draw their screens for (claims check each browser\'s screen); changes no browser',
   sealedExtensionRefusal: 'extensions and sealed profiles only, which are never pooled',
 };
