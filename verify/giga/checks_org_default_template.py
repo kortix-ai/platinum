@@ -13,10 +13,25 @@ ENV_DEFAULT = "pt-base"
 
 
 def _template(ctx, name):
-    code, t, _ = ctx.req("GET", f"/v1/templates/{name}")
-    if code != 200 or not isinstance(t, dict) or not t.get("id"):
-        raise Fail(f"GET /v1/templates/{name} -> HTTP {code}: {str(t)[:160]}")
-    return t
+    """The template of that name this org sees (its own or a global one), paged out of the list: GET
+    /v1/templates/:id takes an id, not a name (release gate ee086e465 answered 404 for the name)."""
+    seen, offset = 0, 0
+    while offset <= 5000:
+        code, b, _ = ctx.req("GET", f"/v1/templates?limit=200&offset={offset}")
+        if code != 200 or not isinstance(b, (dict, list)):
+            raise Fail(f"GET /v1/templates?offset={offset} -> HTTP {code}: {str(b)[:160]}")
+        # A plain list by default; {rows, has_more} on the paginated form.
+        rows = [t for t in (b.get("rows", []) if isinstance(b, dict) else b) if isinstance(t, dict)]
+        more = b.get("has_more") if isinstance(b, dict) else len(rows) >= 200
+        seen += len(rows)
+        mine = [t for t in rows if t.get("name") == name and t.get("id")]
+        if mine:
+            ready = [t for t in mine if t.get("state") in (None, "ready")]
+            return (ready or mine)[0]
+        if not more or not rows:
+            break
+        offset += len(rows)
+    raise Fail(f"no template named {name} among the {seen} this org lists")
 
 
 @check("sandbox.org_default_template", "lifecycle", kind="correctness", cost="light", serial=True)
