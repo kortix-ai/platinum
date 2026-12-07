@@ -1,6 +1,6 @@
 """The dashboard's getting-started guide, as a browser downloads it (apps/web/app/dashboard/agent-guide.tsx).
 
-A pixel cube in the dashboard's corner hands a person one prompt for their coding agent. It opens by itself for
+A pixel cube in the dashboard's corner says one line and copies one prompt for the person's coding agent. It opens by itself for
 someone with no API key yet, and on `/dashboard?new` or ⌘K "Set up with your agent" for anyone. The prompt carries
 no key: the agent runs `pt login`, which asks the person to approve in the browser (lib/agent-guide.ts). The
 guide's strings, its prompt and its storage key survive minification as literals in the /dashboard JavaScript.
@@ -22,11 +22,11 @@ from core import Fail, Skip, check
 # The bubble's heading and button, the ⌘K command, the per-person storage key, and the prompt's login step and
 # its no-key rule.
 MARKERS = (
-    "Not sure where to start?",
+    "Lost? Let your agent set it up.",
     "Copy prompt",
     "Set up with your agent",
     "pt.guide.hidden.",
-    "Set up Platinum for this project, then show me where it helps.",
+    "for this project, then show me where it helps.",
     "Never ask me to paste an API key into this chat.",
 )
 

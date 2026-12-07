@@ -7,10 +7,10 @@ from core import Fail, REGISTRY
 
 PAGE = ('<script src="/_next/static/chunks/a.js" async=""></script>'
         '<script src="/_next/static/chunks/b.js" async=""></script>')
-GUIDE_JS = ('h("h2",{id:"pg-title"},"Not sure where to start?");"Copy prompt";'
+GUIDE_JS = ('h("p",{id:"pg-title"},"Lost? Let your agent set it up.");"Copy prompt";'
             '{label:"Set up with your agent"};e=>`pt.guide.hidden.${e}`;'
-            '["Set up Platinum for this project, then show me where it helps.",'
-            '"   Never ask me to paste an API key into this chat. If you cannot open a browser here,"]')
+            '[`Set up Platinum (${S}) for this project, then show me where it helps.`,'
+            '"   It opens my browser and I approve. Never ask me to paste an API key into this chat."]')
 
 
 def run(js_by_path):
@@ -36,7 +36,7 @@ class DashboardGuide(unittest.TestCase):
         self.assertEqual(run({"a.js": "x=1", "b.js": GUIDE_JS})["dashboard_guide_markers"], len(g.MARKERS))
 
     def test_a_dashboard_without_the_guide_fails(self):
-        with self.assertRaisesRegex(Fail, r"carries \['Not sure where to start\?'"):
+        with self.assertRaisesRegex(Fail, r"carries \['Lost\? Let your agent set it up.'"):
             run({"a.js": "x=1", "b.js": "y=2"})
 
     def test_a_prompt_without_the_no_key_rule_fails(self):

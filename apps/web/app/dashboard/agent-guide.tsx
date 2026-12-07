@@ -1,12 +1,13 @@
 'use client';
-// The getting-started guide: a pixel cube in the bottom-right corner with one prompt to paste into a coding agent.
-// It opens by itself for someone who has not connected anything yet, and on `/dashboard?new` or ⌘K for anyone.
-// Hiding it is for good (per person, this browser). What it decides and the prompt itself: lib/agent-guide.ts.
+// The getting-started guide: a pixel cube in the bottom-right corner that says one line and copies one prompt for
+// the person's coding agent. It opens by itself for someone who has not connected anything yet, and on
+// `/dashboard?new` or ⌘K for anyone. "Don't show again" is for good (per person, this browser); the cube and Escape
+// only fold it. What it decides and the prompt itself: lib/agent-guide.ts.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { X, Copy, Check } from '@phosphor-icons/react';
+import { Copy, Check, X } from '@phosphor-icons/react';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/lib/toast';
-import { apiUrlForHost, buildAgentPrompt, guideHiddenKey, guideOpensOnLoad, guideProducts, type GuideFeatures } from '@/lib/agent-guide';
+import { apiUrlForHost, buildAgentPrompt, guideHiddenKey, guideOpensOnLoad, type GuideFeatures } from '@/lib/agent-guide';
 import './agent-guide.css';
 
 // ── the cube ─────────────────────────────────────────────────────────────────
@@ -79,20 +80,22 @@ function takeNewParam(): boolean {
   return true;
 }
 
-/** `summon` changes when ⌘K asks for the guide. */
+/** `summon` changes when ⌘K asks for the guide; only a change after mount opens it (it survives a sign-out in App). */
 export function AgentGuide({ api, me, summon }: { api: Api; me: Me; summon: number }) {
   const uid = me?.user?.id || '';
   const [shown, setShown] = useState(false);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-  const promptRef = useRef<HTMLPreElement>(null);
+  const [intro, setIntro] = useState(true);   // the first opening waits for the cube to land
+  const copyRef = useRef<HTMLButtonElement>(null);
+  const cubeRef = useRef<HTMLButtonElement>(null);
+  const seenSummon = useRef(summon);
+  const [focusAsk, setFocusAsk] = useState(0);   // bumped when ⌘K asks: the Copy button takes focus
 
   useEffect(() => {
     if (!uid) return;
     let off = false;
-    const summoned = takeNewParam();
-    const show = () => { if (off) return; writeHidden(uid, false); setShown(true); setOpen(true); };
-    if (summoned) { show(); return () => { off = true; }; }
+    if (takeNewParam()) { writeHidden(uid, false); setShown(true); setOpen(true); return; }
     if (readHidden(uid)) return;
     api.get('/v1/auth/api-keys', { quiet: true })
       .then((keys) => {
@@ -105,19 +108,37 @@ export function AgentGuide({ api, me, summon }: { api: Api; me: Me; summon: numb
   }, [api, uid, me?.activeOrgId]);
 
   useEffect(() => {
-    if (!summon || !uid) return;
+    if (summon === seenSummon.current || !uid) return;
+    seenSummon.current = summon;
     writeHidden(uid, false);
-    setShown(true); setOpen(true);
+    setShown(true); setOpen(true); setIntro(false);
+    setFocusAsk((n) => n + 1);
   }, [summon, uid]);
 
+  // Asked for from the keyboard (⌘K): the Copy button takes focus. Otherwise focus stays where the person is.
+  // ⌘K's dialog hands focus back to where it was when it unmounts, after this effect: wait until it is gone
+  // (at most a second), then a frame more, so the Copy button keeps the focus.
+  useEffect(() => {
+    if (!focusAsk) return;
+    const t0 = performance.now();
+    let raf = 0;
+    const tick = (settled: number) => {
+      if (document.querySelector('.dx-cmd') && performance.now() - t0 < 1000) { raf = requestAnimationFrame(() => tick(0)); return; }
+      if (settled < 1) { raf = requestAnimationFrame(() => tick(settled + 1)); return; }
+      copyRef.current?.focus({ preventScroll: true });
+    };
+    raf = requestAnimationFrame(() => tick(0));
+    return () => cancelAnimationFrame(raf);
+  }, [focusAsk]);
+
   const orgs = me?.orgs ?? [];
+  const activeSlug = orgs.find((o) => o.id === me?.activeOrgId)?.slug ?? null;
   const prompt = useMemo(() => buildAgentPrompt({
     features: me?.features,
-    orgSlug: orgs.find((o) => o.id === me?.activeOrgId)?.slug ?? null,
+    orgSlug: activeSlug,
     orgCount: orgs.length,
     apiUrl: typeof window === 'undefined' ? null : apiUrlForHost(window.location.hostname),
-  }), [me?.features, me?.activeOrgId, orgs]);
-  const products = useMemo(() => guideProducts(me?.features), [me?.features]);
+  }), [me?.features, activeSlug, orgs.length]);
 
   const copy = useCallback(async () => {
     try {
@@ -125,53 +146,45 @@ export function AgentGuide({ api, me, summon }: { api: Api; me: Me; summon: numb
       setCopied(true);
       setTimeout(() => setCopied(false), 2400);
     } catch {
-      // No clipboard (an http origin, a refused permission): select the prompt so ⌘C / Ctrl+C takes it.
-      const el = promptRef.current;
-      if (el) window.getSelection()?.selectAllChildren(el);
-      toast.info('Press Ctrl+C or ⌘C to copy the selected prompt.');
+      // No clipboard (an http origin, a refused permission): say so rather than pretend.
+      toast.error('Could not copy. Allow clipboard access for this site and try again.');
     }
   }, [prompt]);
 
+  const fold = () => { setOpen(false); setIntro(false); cubeRef.current?.focus({ preventScroll: true }); };
   const hide = () => {
     writeHidden(uid, true);
-    setShown(false);
-    toast.info('Guide hidden. ⌘K → “Set up with your agent” brings it back.');
+    setShown(false); setOpen(false);
+    toast.info('Hidden. ⌘K → Set up with your agent brings it back.');
   };
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
 
   if (!shown) return null;
   return (
-    <div className="pg-root">
+    <div className={'pg-root' + (intro ? ' is-intro' : '')}
+      onKeyDown={(e) => { if (e.key === 'Escape' && open && !e.defaultPrevented) { e.stopPropagation(); fold(); } }}>
       {open && (
-        <section className="pg-bubble" role="dialog" aria-labelledby="pg-title">
-          <button type="button" className="pg-close" onClick={hide} aria-label="Hide the guide for good">
-            <X size={14} weight="bold" aria-hidden />
+        <aside className="pg-bubble" aria-labelledby="pg-title">
+          <button type="button" className="pg-close" onClick={fold} aria-label="Fold the setup tip">
+            <X size={13} weight="bold" aria-hidden />
           </button>
-          <h2 id="pg-title" className="pg-title">Not sure where to start?</h2>
-          <p className="pg-line">Give this prompt to Claude Code, Codex or Cursor. It sets up Platinum and finds where it helps your project.</p>
-          <pre ref={promptRef} className="pg-prompt" tabIndex={0} aria-label="The prompt">{prompt}</pre>
-          <Button variant="accent" className="pg-copy" onClick={copy}>
-            {copied ? <Check size={15} weight="bold" aria-hidden /> : <Copy size={15} aria-hidden />}
-            {copied ? 'Copied. Paste it into your agent' : 'Copy prompt'}
-          </Button>
-          <p className="pg-note">No API key inside: <code>pt login</code> asks you to approve in this browser.</p>
-          <nav className="pg-docs" aria-label="Docs">
-            {products.map((p) => <a key={p.key} href={p.doc} target="_blank" rel="noopener">{p.label}</a>)}
-          </nav>
-          <svg className="pg-tail" viewBox="0 0 15 15" shapeRendering="crispEdges" aria-hidden>
-            <path className="pg-tail-edge" d="M0 0H15V15H12V12H9V9H6V6H3V3H0Z" />
-            <path className="pg-tail-fill" d="M1 0H14V14H13V11H10V8H7V5H4V2H1Z" />
+          <p id="pg-title" className="pg-title">Lost? Let your agent set it up.</p>
+          <p className="pg-line">Copy one prompt into Claude Code, Codex or Cursor. It does the rest.</p>
+          <div className="pg-actions">
+            <Button ref={copyRef} variant="primary" onClick={copy}>
+              {copied ? <Check size={15} weight="bold" aria-hidden /> : <Copy size={15} aria-hidden />}
+              {copied ? 'Copied' : 'Copy prompt'}
+            </Button>
+            <button type="button" className="pg-hide" onClick={hide}>Don’t show again</button>
+          </div>
+          <span className="sr-only" aria-live="polite">{copied ? 'Prompt copied' : ''}</span>
+          <svg className="pg-tail" viewBox="0 0 12 12" shapeRendering="crispEdges" aria-hidden>
+            <path className="pg-tail-edge" d="M0 0H12V12H9V9H6V6H3V3H0Z" />
+            <path className="pg-tail-fill" d="M1 0H11V11H10V8H7V5H4V2H1Z" />
           </svg>
-        </section>
+        </aside>
       )}
-      <button type="button" className="pg-mascot" onClick={() => setOpen((v) => !v)}
-        aria-expanded={open} aria-label={open ? 'Fold the getting-started guide' : 'Open the getting-started guide'}>
+      <button ref={cubeRef} type="button" className="pg-mascot" onClick={() => (open ? fold() : (setOpen(true), setIntro(false)))}
+        aria-expanded={open} aria-label={open ? 'Fold the setup tip' : 'Open the setup tip'}>
         <Cube happy={copied} />
         <span className="pg-shadow" aria-hidden />
       </button>
