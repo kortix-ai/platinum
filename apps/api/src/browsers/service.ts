@@ -1524,6 +1524,12 @@ async function initializeSteps(
       res = await createOn(template, withEnvSum(baseEnv));
     }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
+    // An error can come after the sandbox was made (the sandbox route lost its database connection
+    // once the create had committed, and answered 503 with no id): its tag still finds it. It is then
+    // this create's sandbox, failed and cleaned up below like any other; never a browser row deleted
+    // as "refused before any sandbox existed" with its sandbox left running and billed, unseen by
+    // every sweep (they all start from the browser row).
+    if (res.status >= 400 && !sandboxId) sandboxId = (await liveSandboxIds({ id, orgId: auth.orgId, sandboxId: null }))[0] ?? null;
     // The winner goes on the sandbox as soon as both exist (its first grant waits for it); the exit
     // step reads the outcome.
     if (race && sandboxId) {

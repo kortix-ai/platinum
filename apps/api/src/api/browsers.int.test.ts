@@ -38,6 +38,8 @@ let notResident = false;
 let unexposed = false;
 // The sandbox route refuses a delete (a host that does not answer): a failed create's cleanup fails.
 let sandboxDeleteRefused = false;
+// The sandbox route makes the sandbox, then answers 503 with no id (its database connection lost after the commit).
+let errorAfterCreate = false;
 let templateId = '';
 // Templates a test made besides templateId, removed once their sandboxes are.
 const moreTemplates: string[] = [];
@@ -96,6 +98,7 @@ mock.module('../compat/core/dispatch', () => ({
                WHERE id = ${id}`;
       if (held === true) await pg`UPDATE sandbox_billing_watermark SET held = true WHERE sandbox_id = ${id}`;
       lastSandbox = id;
+      if (errorAfterCreate) return { status: 503, body: { error: 'database connection reset, retry', code: 'unavailable' } };
       // A create whose hold saw the box running exposes the port and says so.
       return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
@@ -3232,4 +3235,25 @@ dbTest('instant release: a teardown that did not land is retried by retryLostRel
     sandboxDeleteRefused = false;
     await overrides({}); await loadConfig();
   }
+});
+
+dbTest('a sandbox create that answers 503 after making the sandbox: the browser fails and its sandbox is deleted, never left running without a row', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  calls.length = 0;
+  errorAfterCreate = true;
+  let r: Awaited<ReturnType<typeof call>>;
+  try { r = await call(orgA, 'POST', '/v1/browsers', { name: 'error-after-create' }); }
+  finally { errorAfterCreate = false; }
+  expect(r.status).toBeGreaterThanOrEqual(500);
+  const sid = lastSandbox;
+  const [s] = await pg`SELECT deleted_at, metadata->>'browser_id' AS bid FROM sandboxes WHERE id = ${sid}`;
+  expect(s.bid).toBeTruthy();
+  // The sandbox the create made is deleted through the sandbox route, and the browser row stays, failed.
+  expect(s.deleted_at).not.toBeNull();
+  expect(calls.some((x) => x.method === 'DELETE' && x.path === `/${sid}`)).toBe(true);
+  const [b] = await pg`SELECT failed_at, sandbox_id FROM browsers WHERE id = ${s.bid}`;
+  expect(b).toBeTruthy();
+  expect(b.failed_at).not.toBeNull();
+  expect(b.sandbox_id).toBe(sid);
 });
