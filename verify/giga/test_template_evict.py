@@ -1,10 +1,12 @@
 """template.delete_during_materialize (checks_template_evict.py) end to end against a fake API and host.
 
-A serialized host (flags.template_eviction_serialized on) defers the delete's eviction until the
-materialization is done: the check passes. Main's host unlinks the directory under the writer: the
-materialization fails "rename ... no such file or directory", is retried under a new id, and the check
-fails. The flag is turned on for the run and put back as read, also after a failure; without an operator
-key, or on a control plane that has no such flag, nothing is built."""
+A serialized host (flags.template_eviction_serialized on at the DELETE) defers the delete's eviction until the
+materialization is done and the control plane records template_evict_deferred: the check passes. Main's host
+unlinks the directory under the writer: the materialization is retried after "rename ... no such file or
+directory" and the check fails. An eviction the host does not report as meeting the writer (before it, after
+it, or alongside it with nothing reported) proves nothing: the attempt is repeated, sooner or later, and never
+passes. Other templates' evictions on the same host are not the check's. The flag is on only around each
+DELETE, templatePublishPrewarm is off for the run, and both are put back as read, also after a failure."""
 import datetime
 import threading
 import time
@@ -17,6 +19,7 @@ import checks_template_evict as te
 from core import Fail, Skip
 
 HOST = "host_synthetic_a"
+ORG = "org_synthetic"
 RENAME_ENOENT = ("template.materialize: cas.materialize rename: rename /data/templates/org__giga/rootfs.ext4.tmp.1.2 "
                  "/data/templates/org__giga/rootfs.ext4: no such file or directory")
 
@@ -26,41 +29,56 @@ def iso(t):
 
 
 class World:
-    """The API and one host. mode: "serialized" (the fix, when the flag is on at the delete), "main" (recursive
-    unlink), or "fast" (every materialization ends before a delete could be sent)."""
+    """The API and one host. modes: one host behaviour per attempt (the last repeats). "serialized": the fix,
+    when the DELETE's eviction carries the flag; "main": recursive unlink under the writer; "early" / "late":
+    the eviction runs before the writer registers / after it left; "quiet": a host that never defers, its
+    eviction picked while the materialization runs; "fast": the materialization ends before any DELETE."""
 
-    def __init__(self, mode="serialized", flag=None, has_flag=True, put_code=200):
-        self.mode, self.put_code = mode, put_code
+    def __init__(self, modes=("serialized",), flag=None, has_flag=True, put_code=200, prewarm=None, foreign=False):
+        self.modes, self.put_code, self.foreign = list(modes), put_code, foreign
         self.config = {te.FLAG: flag or {"key": te.FLAG, "value": False, "source": "default"}} if has_flag else {}
+        self.overrides = {ORG: dict(prewarm)} if prewarm is not None else {}
         self.config_calls, self.templates, self.deleted, self.rows, self.events = [], 0, [], {}, []
-        self.posts_in_flight_at_delete = []
-        self.release = {}
-        self.n = 0
-        self.lock = threading.Lock()
+        self.release, self.n, self.attempt, self.lock = {}, 0, -1, threading.Lock()
+        self.flag_at_delete = []
 
     def _id(self, p):
         with self.lock:
             self.n += 1
             return f"{p}_{self.n:04d}"
 
+    def mode(self):
+        return self.modes[min(self.attempt, len(self.modes) - 1)]
+
     def flag_on(self):
         return self.config.get(te.FLAG, {}).get("value") is True
 
-    def req(self, method, path, body=None, headers=None, **kw):
+    def req(self, method, path, body=None, headers=None):
         p = path.split("?")[0]
+        if p == "/v1/me":
+            return 200, {"orgId": ORG}, 1.0
         if p == "/internal/admin/config.json":
-            return 200, {"config": list(self.config.values())}, 1.0
+            rows = list(self.config.values()) + [{"key": te.OVERRIDES, "value": self.overrides, "source": "db"}]
+            return 200, {"config": rows}, 1.0
         if p == f"/internal/admin/config/{te.FLAG}":
             self.config_calls.append((method, (body or {}).get("value")))
             if method == "PUT":
                 if self.put_code != 200:
-                    return self.put_code, {"error": "boom"}, 1.0
+                    return self.put_code, {"error": "refused"}, 1.0
                 self.config[te.FLAG] = {"key": te.FLAG, "value": body["value"], "source": "db"}
             else:
                 self.config[te.FLAG] = {"key": te.FLAG, "value": False, "source": "default"}
             return 200, {"ok": True}, 1.0
+        if p == f"/internal/admin/org-overrides/{ORG}":
+            self.config_calls.append(("PATCH", body))
+            entry = self.overrides.setdefault(ORG, {})
+            entry.update(body.get("set") or {})
+            for k in body.get("unset") or []:
+                entry.pop(k, None)
+            return 200, {"ok": True}, 1.0
         if p == "/v1/templates/from-patch":
             self.templates += 1
+            self.attempt += 1
             return 202, {"id": f"tpl_synthetic_{self.templates}"}, 1.0
         if p.endswith("/materialize"):
             return self.materialize(p.split("/")[3])
@@ -69,10 +87,22 @@ class World:
         if p == "/internal/admin/commands.json":
             q = path.split("q=")[1].split("&")[0]
             rows = sorted(self.rows.values(), key=lambda r: r["createdAt"], reverse=True)
-            return 200, {"rows": [r for r in rows if q in (r["op"], r["hostId"])]}, 1.0
+            return 200, {"rows": [dict(r) for r in rows if r["op"] == q]}, 1.0
         if p == f"/internal/admin/hosts/{HOST}/events":
-            return 200, list(self.events), 1.0
+            if self.foreign and self.deleted and "cmd_foreign_1" not in self.rows:
+                self.add_foreign()
+            return 200, [dict(e) for e in self.events], 1.0
         raise AssertionError(f"unexpected {method} {path}")
+
+    def add_foreign(self):
+        """Another template's eviction on the same host, queued after the DELETE: failed, with a race text."""
+        now = time.time()
+        fid = "cmd_foreign_1"
+        self.rows[fid] = {"id": fid, "hostId": HOST, "op": "template.evict", "status": "failed", "attempts": 1,
+                          "createdAt": iso(now), "pickedAt": iso(now), "finishedAt": iso(now),
+                          "errorMessage": "unlinkat /data/templates/org__other: directory not empty"}
+        self.events.append({"ts": iso(now), "kind": "cmd_failed", "context": {"commandId": fid, "op": "template.evict",
+                            "errorMessage": "unlinkat /data/templates/org__other: directory not empty"}})
 
     def materialize(self, tid):
         now = time.time()
@@ -80,40 +110,49 @@ class World:
         row = {"id": cmd, "hostId": HOST, "op": "template.materialize", "status": "in_progress", "attempts": 0,
                "createdAt": iso(now), "pickedAt": iso(now + 0.01), "finishedAt": None, "errorMessage": None}
         self.rows[cmd] = row
-        if self.mode == "fast":
+        if self.mode() == "fast":
             row.update(status="done", finishedAt=iso(now + 0.02))
             return 200, {"template_id": tid, "status": "ready", "queued": 1, "host_id": HOST, "command_id": cmd}, 1.0
-        ev = self.release[tid] = threading.Event()
-        ev.wait(5)
-        if self.mode == "main":  # the waited id was rotated by the retry: the request saw no end
+        self.release.setdefault(tid, threading.Event()).wait(5)
+        if self.mode() == "main":  # the waited id was rotated by the retry: the request saw no end
             return 202, {"template_id": tid, "status": "in_progress", "queued": 1, "host_id": HOST, "command_id": cmd}, 1.0
         return 200, {"template_id": tid, "status": "ready", "queued": 1, "host_id": HOST, "command_id": cmd}, 1.0
 
     def delete(self, tid):
         self.deleted.append(tid)
+        self.flag_at_delete.append(self.flag_on())
         mat = next((r for r in self.rows.values() if r["op"] == "template.materialize" and r["status"] == "in_progress"), None)
-        self.posts_in_flight_at_delete.append(mat is not None)
         now = time.time()
         ev = {"id": self._id("cmd"), "hostId": HOST, "op": "template.evict", "attempts": 0, "createdAt": iso(now),
-              "pickedAt": iso(now + 0.05), "errorMessage": None}
+              "pickedAt": iso(now + 0.05), "errorMessage": None, "status": "done", "finishedAt": iso(now + 0.06)}
+        other = {"id": self._id("cmd"), "hostId": "host_synthetic_b", "op": "template.evict", "attempts": 0,
+                 "createdAt": iso(now), "pickedAt": iso(now + 0.05), "errorMessage": None, "status": "done",
+                 "finishedAt": iso(now + 0.06)}
+        mode = self.mode()
         if mat is None:
-            ev.update(status="done", finishedAt=iso(now + 0.06))
-        elif self.mode == "serialized" and self.flag_on():
+            pass
+        elif mode == "serialized" and self.flag_on():
             mat.update(status="done", finishedAt=iso(now + 2.0))
-            ev.update(status="done", finishedAt=iso(now + 2.1))
-        else:
-            ev.update(status="done", finishedAt=iso(now + 0.06))
+            ev.update(finishedAt=iso(now + 2.05))
+            self.events.append({"ts": iso(now + 2.06), "kind": "template_evict_deferred", "severity": "info",
+                                "context": {"commandId": ev["id"], "op": "template.evict", "deferredMs": 1950}})
+        elif mode in ("serialized", "main"):
             retry = self._id("cmd")
-            self.events.append({"ts": iso(now + 1.0), "host_id": HOST, "kind": "cmd_retry", "severity": "warn",
+            self.events.append({"ts": iso(now + 1.0), "kind": "cmd_retry", "severity": "warn",
                                 "message": f"template.materialize: failed — retry 1/2: {RENAME_ENOENT}",
                                 "context": {"commandId": retry, "retriedFrom": mat["id"], "op": "template.materialize",
                                             "reason": RENAME_ENOENT}})
             del self.rows[mat["id"]]
             mat.update(id=retry, status="done", attempts=1, pickedAt=iso(now + 1.1), finishedAt=iso(now + 3.0))
             self.rows[retry] = mat
-        self.rows[ev["id"]] = ev
-        if tid in self.release:
-            self.release[tid].set()
+        elif mode == "early":  # the writer registers after the eviction already ran
+            mat.update(status="done", pickedAt=iso(now + 0.5), finishedAt=iso(now + 2.0))
+        elif mode == "late":  # the writer had left before the eviction was picked
+            mat.update(status="done", pickedAt=iso(now - 2.0), finishedAt=iso(now))
+        elif mode == "quiet":  # picked while the materialization ran; nothing deferred, nothing lost
+            mat.update(status="done", pickedAt=iso(now - 1.0), finishedAt=iso(now + 1.0))
+        self.rows[ev["id"]], self.rows[other["id"]] = ev, other
+        self.release.setdefault(tid, threading.Event()).set()
         return 200, {"id": tid, "state": "deprecated", "derived_deprecated": 0}, 1.0
 
 
@@ -141,7 +180,7 @@ class FakeCtx:
         self.notes.append(msg)
 
 
-def run(world, key=True):
+def run(world, key=True, first=0.05):
     ctx = FakeCtx(world, key)
     dropped = []
     with mock.patch.object(te, "shared_template", lambda c: ("tpl_synthetic_src", "giga-deep-synthetic")), \
@@ -150,7 +189,8 @@ def run(world, key=True):
             mock.patch.object(te, "wait_template", lambda c, t, s: "ready"), \
             mock.patch.object(te, "drop_template", lambda c, t: dropped.append(t) or (200, {})), \
             mock.patch.object(te.core, "request_pause", lambda *a, **k: None), \
-            mock.patch.object(te, "PATCH_MB", 0), mock.patch.object(te, "DELETE_AFTER_S", (0.2, 0.2, 0.2)), \
+            mock.patch.object(te, "PATCH_MB", 0), mock.patch.object(te, "FIRST_DELAY_S", first), \
+            mock.patch.object(te, "MIN_DELAY_S", 0.0125), mock.patch.object(te, "MAX_DELAY_S", 0.4), \
             mock.patch.object(te, "SETTLE_S", 1):
         try:
             te.delete_during_materialize(ctx)
@@ -159,140 +199,146 @@ def run(world, key=True):
     return ctx, dropped, None
 
 
+PREWARM_OFF, PREWARM_UNSET = ("PATCH", {"set": {te.PREWARM: False}}), ("PATCH", {"unset": [te.PREWARM]})
+
+
 class DeleteDuringMaterialize(unittest.TestCase):
-    def test_serialized_host_passes_and_the_flag_is_put_back(self):
-        w = World("serialized")
+    def test_a_serialized_host_that_reports_its_deferral_passes(self):
+        w = World(["serialized"])
         ctx, dropped, err = run(w)
         self.assertIsNone(err)
-        self.assertEqual(w.config_calls, [("PUT", True), ("DELETE", None)])
-        self.assertEqual(w.posts_in_flight_at_delete, [True])
-        self.assertEqual(ctx.metrics.get("overlap_attempt"), 1)
+        self.assertEqual(w.config_calls, [PREWARM_OFF, ("PUT", True), ("DELETE", None), PREWARM_UNSET])
+        self.assertEqual(w.flag_at_delete, [True])
+        self.assertEqual(ctx.metrics.get("exercised_attempt"), 1)
+        self.assertEqual(ctx.timings.get("evict_deferred"), [1950.0])
         self.assertEqual(dropped, [])  # the DELETE under test removed it
 
-    def test_mains_recursive_unlink_fails_the_check(self):
-        w = World("main")
-        ctx, dropped, err = run(w)
+    def test_mains_recursive_unlink_fails_and_everything_is_put_back(self):
+        w = World(["main"])
+        _, _, err = run(w)
         self.assertIsInstance(err, Fail)
         self.assertIn("cas.materialize rename", str(err))
         self.assertIn("no such file or directory", str(err))
-        self.assertEqual(w.config_calls, [("PUT", True), ("DELETE", None)])
+        self.assertEqual(w.config_calls, [PREWARM_OFF, ("PUT", True), ("DELETE", None), PREWARM_UNSET])
 
     def test_a_flag_the_delete_never_saw_fails_on_a_serialized_host(self):
-        w = World("serialized", put_code=200)
+        w = World(["serialized"])
         with mock.patch.object(World, "flag_on", lambda self: False):
             _, _, err = run(w)
         self.assertIsInstance(err, Fail)
         self.assertIn("rename", str(err))
 
+    def test_an_eviction_alongside_the_writer_with_nothing_reported_never_passes(self):
+        w = World(["quiet"])
+        ctx, _, err = run(w)
+        self.assertIsInstance(err, Fail)
+        self.assertIn("no attempt met a writer", str(err))
+        self.assertEqual(w.templates, 4)
+        self.assertNotIn("exercised_attempt", ctx.metrics)
+
+    def test_an_early_eviction_sends_the_next_delete_later_then_passes(self):
+        w = World(["early", "serialized"])
+        ctx, _, err = run(w, first=0.05)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics.get("exercised_attempt"), 2)
+        self.assertEqual(ctx.metrics.get("delete_after_s"), 0.1)
+
+    def test_a_late_eviction_sends_the_next_delete_sooner(self):
+        w = World(["late", "serialized"])
+        ctx, _, err = run(w, first=0.05)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics.get("delete_after_s"), 0.025)
+
+    def test_another_templates_eviction_on_the_host_is_not_the_checks(self):
+        w = World(["serialized"], foreign=True)
+        _, _, err = run(w)
+        self.assertIsNone(err)
+        self.assertIn("cmd_foreign_1", w.rows)
+
     def test_no_operator_key_skips_before_anything(self):
-        w = World("serialized")
+        w = World()
         ctx, _, err = run(w, key=False)
         self.assertIsInstance(err, Skip)
         self.assertEqual(ctx.calls, [])
 
-    def test_a_control_plane_without_the_flag_fails_before_building(self):
-        w = World("serialized", has_flag=False)
+    def test_a_control_plane_without_the_flag_fails_before_changing_anything(self):
+        w = World(has_flag=False)
         _, _, err = run(w)
         self.assertIsInstance(err, Fail)
         self.assertIn("predates", str(err))
-        self.assertEqual(w.templates, 0)
+        self.assertEqual((w.templates, w.config_calls), (0, []))
 
-    def test_a_refused_flag_write_builds_nothing(self):
-        w = World("serialized", put_code=403)
-        _, _, err = run(w)
-        self.assertIsInstance(err, Fail)
-        self.assertEqual(w.templates, 0)
-
-    def test_no_overlap_in_any_attempt_fails_and_deletes_every_template(self):
-        w = World("fast")
-        ctx, dropped, err = run(w)
-        self.assertIsInstance(err, Fail)
-        self.assertIn("no eviction reached a host while it was materializing", str(err))
-        self.assertEqual(dropped, [f"tpl_synthetic_{i}" for i in (1, 2, 3)])
-        self.assertEqual(w.config_calls, [("PUT", True), ("DELETE", None)])
-
-    def test_a_delete_that_beat_the_enqueue_is_no_overlap(self):
-        w = World("serialized")
-
-        def refused(tid):  # the template was deprecated before the materialization was queued
-            w.release.setdefault(tid, threading.Event()).wait(5)
-            return 409, {"error": "template not ready", "code": "template_not_ready"}, 1.0
-        w.materialize = refused
+    def test_a_refused_flag_write_deletes_the_template_and_puts_everything_back(self):
+        # A write that failed may still have landed (a timeout): the value as read is written back anyway.
+        w = World(put_code=403)
         _, dropped, err = run(w)
         self.assertIsInstance(err, Fail)
-        self.assertIn("after the delete: nothing was queued", str(err))
-        self.assertEqual(dropped, [])
-        self.assertEqual(len(w.deleted), 3)
+        self.assertEqual(dropped, ["tpl_synthetic_1"])
+        self.assertEqual(w.config_calls, [PREWARM_OFF, ("PUT", True), ("DELETE", None), PREWARM_UNSET])
 
-    def test_a_flag_already_on_is_left_as_it_is(self):
-        w = World("serialized", flag={"key": te.FLAG, "value": True, "source": "db"})
+    def test_a_materialization_that_ends_first_is_never_a_pass_and_every_template_goes(self):
+        w = World(["fast"])
+        _, dropped, err = run(w)
+        self.assertIsInstance(err, Fail)
+        self.assertIn("before the delete", str(err))
+        self.assertEqual(dropped, [f"tpl_synthetic_{i}" for i in (1, 2, 3, 4)])
+        self.assertEqual(w.deleted, [])
+
+    def test_values_already_set_are_left_or_put_back_as_stored(self):
+        w = World(["serialized"], flag={"key": te.FLAG, "value": True, "source": "db"}, prewarm={te.PREWARM: False})
         _, _, err = run(w)
         self.assertIsNone(err)
         self.assertEqual(w.config_calls, [])
-
-    def test_a_stored_value_is_put_back_not_deleted(self):
-        w = World("serialized", flag={"key": te.FLAG, "value": False, "source": "db"})
+        w = World(["serialized"], flag={"key": te.FLAG, "value": False, "source": "db"}, prewarm={te.PREWARM: True})
         _, _, err = run(w)
         self.assertIsNone(err)
-        self.assertEqual(w.config_calls, [("PUT", True), ("PUT", False)])
+        self.assertEqual(w.config_calls, [PREWARM_OFF, ("PUT", True), ("PUT", False), ("PATCH", {"set": {te.PREWARM: True}})])
 
 
-class Judge(unittest.TestCase):
+class Parts(unittest.TestCase):
     SEEN = {"materialize": (200, {"status": "ready"}), "delete": (200, {"state": "deprecated"})}
 
-    def rows(self, ev_picked, ev_finished):
+    def rows(self):
         mat = {"id": "cmd_m", "op": "template.materialize", "status": "done", "attempts": 0, "createdAt": iso(100),
                "pickedAt": iso(100), "finishedAt": iso(110)}
-        ev = {"id": "cmd_e", "op": "template.evict", "status": "done", "createdAt": iso(101),
-              "pickedAt": iso(ev_picked), "finishedAt": iso(ev_finished)}
-        return mat, [ev]
+        return mat, [{"id": "cmd_e", "op": "template.evict", "status": "done", "createdAt": iso(101),
+                      "pickedAt": iso(101), "finishedAt": iso(110.2)}]
 
-    def test_an_eviction_that_waited_for_the_writer_is_clean(self):
-        mat, ev = self.rows(101, 110.5)
-        self.assertEqual(te.judge(self.SEEN, mat, ev, []), (True, []))
+    def test_a_reported_deferral_is_a_clean_meeting(self):
+        mat, ev = self.rows()
+        self.assertEqual(te.judge(self.SEEN, mat, ev, [], [{"kind": "template_evict_deferred"}]), (True, []))
 
-    def test_an_eviction_that_reported_before_the_writer_is_clean(self):
-        mat, ev = self.rows(101, 109.9)  # the writer left the directory, then posted its own result
-        self.assertEqual(te.judge(self.SEEN, mat, ev, []), (True, []))
+    def test_overlapping_timestamps_alone_are_no_meeting(self):
+        mat, ev = self.rows()
+        self.assertEqual(te.judge(self.SEEN, mat, ev, [], []), (False, []))
 
-    def test_a_failed_eviction_or_materialization_is_a_problem(self):
-        mat, ev = self.rows(101, 110.5)
-        ev[0].update(status="failed", errorMessage="unlinkat /data/templates/x: directory not empty")
-        overlap, problems = te.judge(self.SEEN, mat, ev, [])
-        self.assertTrue(overlap)
-        self.assertIn("directory not empty", problems[0])
-        mat, ev = self.rows(101, 110.5)
+    def test_a_met_eviction_or_materialization_that_did_not_end_done_is_a_problem(self):
+        mat, ev = self.rows()
+        ev[0].update(status="failed", errorMessage="template.evict deferred: materialize in flight: deadline")
+        self.assertIn("template.evict deferred", te.judge(self.SEEN, mat, ev, [], [{}])[1][0])
+        mat, ev = self.rows()
         mat.update(status="failed", errorMessage="boom")
-        self.assertIn("ended failed", te.judge(self.SEEN, mat, ev, [])[1][0])
-
-    def test_a_caller_502_is_a_problem(self):
-        mat, ev = self.rows(101, 110.5)
+        self.assertIn("ended failed", te.judge(self.SEEN, mat, ev, [], [{}])[1][0])
         seen = dict(self.SEEN, materialize=(502, {"status": "failed", "code": "materialize_failed"}))
-        self.assertIn("answered 502", te.judge(seen, mat, ev, [])[1][0])
+        self.assertIn("answered 502", te.judge(seen, *self.rows(), [], [{}])[1][0])
 
-    def test_an_eviction_before_the_writer_started_is_no_overlap(self):
-        mat, ev = self.rows(99, 99.1)
-        self.assertEqual(te.judge(self.SEEN, mat, ev, []), (False, []))
+    def test_race_and_deferral_events_count_only_for_the_checks_commands(self):
+        evs = [{"ts": iso(105), "kind": "cmd_retry", "context": {"commandId": "cmd_m2", "retriedFrom": "cmd_m", "reason": RENAME_ENOENT}},
+               {"ts": iso(105), "kind": "cmd_failed", "context": {"commandId": "cmd_x", "errorMessage": "directory not empty"}},
+               {"ts": iso(105), "kind": "cmd_failed", "context": {"commandId": "cmd_e", "errorMessage": "permission denied"}},
+               {"ts": iso(106), "kind": "template_evict_deferred", "context": {"commandId": "cmd_e", "deferredMs": 900}},
+               {"ts": iso(106), "kind": "template_evict_deferred", "context": {"commandId": "cmd_y", "deferredMs": 900}}]
+        ids = te.lineage({"cmd_m", "cmd_e"}, evs)
+        self.assertEqual(ids, {"cmd_m", "cmd_m2", "cmd_e"})
+        self.assertEqual(len(te.race_events(evs, ids)), 1)
+        self.assertEqual(len(te.deferrals(evs, {"cmd_e"})), 1)
 
-    def test_race_events_name_only_the_two_ops(self):
-        evs = [{"ts": iso(105), "kind": "cmd_retry", "context": {"op": "template.materialize", "reason": RENAME_ENOENT}},
-               {"ts": iso(105), "kind": "cmd_failed", "context": {"op": "template.evict", "errorMessage": "unlinkat /d: directory not empty"}},
-               {"ts": iso(105), "kind": "cmd_failed", "context": {"op": "sandbox.exec", "errorMessage": "no such file or directory"}},
-               {"ts": iso(90), "kind": "cmd_retry", "context": {"op": "template.materialize", "reason": RENAME_ENOENT}}]
-        self.assertEqual(len(te.race_events(evs, 99)), 2)
-
-    def test_a_retried_materialization_is_followed_to_its_new_id(self):
-        rows = [{"id": "cmd_new", "op": "template.materialize", "createdAt": iso(100)}]
-        evs = [{"ts": iso(101), "kind": "cmd_retry", "context": {"retriedFrom": "cmd_old", "commandId": "cmd_new"}}]
-        self.assertEqual(te.materialize_row(rows, evs, "cmd_old")["id"], "cmd_new")
-
-    def test_only_the_deletes_evictions_count(self):
-        mat = {"createdAt": iso(100)}
-        rows = [{"id": "e_old", "op": "template.evict", "createdAt": iso(101)},
-                {"id": "e_new", "op": "template.evict", "createdAt": iso(102)},
-                {"id": "e_before_mat", "op": "template.evict", "createdAt": iso(99)},
-                {"id": "c", "op": "cas.gc", "createdAt": iso(102)}]
-        self.assertEqual([r["id"] for r in te.evictions(rows, {"e_old"}, mat)], ["e_new"])
+    def test_a_miss_says_which_way_the_next_delete_moves(self):
+        mat, ev = self.rows()
+        self.assertEqual(te.miss(self.SEEN, mat, ev)[1], 1)    # picked at 101 of 100..110: too early
+        ev[0]["pickedAt"] = iso(109)
+        self.assertEqual(te.miss(self.SEEN, mat, ev)[1], -1)   # picked at 109: too late
+        self.assertEqual(te.miss(dict(self.SEEN, delete=None), None, [])[1], -1)
 
 
 if __name__ == "__main__":
