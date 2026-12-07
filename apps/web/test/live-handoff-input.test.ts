@@ -30,7 +30,8 @@ test('drive and control links both take the person\'s input; a view link takes n
 test('the page\'s letterbox is the frame\'s grey and the driving ring the frame\'s blue, in both schemes; no violet left', () => {
   const css = read('app/live/live.css');
   assert.match(css, /\.lv-screen \{[^}]*background: var\(--lv-frame\);/);
-  assert.match(css, /\.lv-screen\.driving \{ box-shadow: inset 0 0 0 2px var\(--lv-blue\); \}/);
+  // The ring is drawn over the page (which now fills the screen and would cover an inset shadow), and takes no pointer.
+  assert.match(css, /\.lv-screen\.driving::after, \.lv-screen:has\(> \.lv-canvas:focus-visible\)::after \{[^}]*pointer-events: none; box-shadow: inset 0 0 0 2px var\(--lv-blue\); \}/);
   // --lv-frame and --lv-blue are defined for light and again for dark.
   assert.equal((css.match(/--lv-frame: #/g) || []).length, 2);
   assert.equal((css.match(/--lv-blue: #/g) || []).length, 2);

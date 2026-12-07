@@ -12,6 +12,10 @@
 // stays for the tabs, the handoff and its Done button. Anything else, or a stream that does not
 // connect, is the CDP screencast.
 //
+// The page is drawn as Chrome draws one under its toolbar (page-fill.ts): as large as the screen allows at the
+// page's own aspect, against the toolbar, never cropped, with the area it leaves painted the colour of the page's
+// edge beside it. The browser's viewport is never changed from here: the frames are asked at the screen's size.
+//
 // The parent window gets `{ type: 'platinum.live', event }` messages: connected, disconnected,
 // handoff_ended (with status). They carry no link and no page content.
 
@@ -22,7 +26,9 @@ import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashbo
 import { ScreenInput, ScreenView } from '../dashboard/screen-view';
 import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
-import { isSecure } from '../dashboard/browser-view';
+import { isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
+import type { Shot } from '../dashboard/live-session';
+import { bandsOf, edgeColor, fillStyle, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
 
 /** Hosts a link's socket may be on: NEXT_PUBLIC_LIVE_WS_HOSTS (comma-separated suffixes), else platinum.dev. */
 const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',').map((s) => s.trim()).filter(Boolean);
@@ -33,6 +39,32 @@ type Info = {
   /** The link's allowed origins as enforced (https://*.example.com: the site and its subdomains), or null. */
   origin_rules?: string[] | null;
 };
+
+/** How often the page's edge colour is read again while the page leaves a band in its screen. */
+const EDGE_MS = 500;
+/** Points read along an edge (page-fill.ts edgeColor). */
+const EDGE_POINTS = 128;
+
+/** The colours of the frame's edges a band touches: one row near the bottom, or a column near each side,
+ *  read at EDGE_POINTS points through a small canvas of its own (the shown canvas is never read back). */
+function readEdges(cv: HTMLCanvasElement, bands: Bands, probe: HTMLCanvasElement): Edges {
+  const W = cv.width, H = cv.height;
+  if (W < 4 || H < 4) return {};
+  const line = (sx: number, sy: number, sw: number, sh: number) => {
+    const across = sw >= sh, w = across ? EDGE_POINTS : 1, h = across ? 1 : EDGE_POINTS;
+    if (probe.width !== w || probe.height !== h) { probe.width = w; probe.height = h; }
+    const ctx = probe.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(cv, sx, sy, sw, sh, 0, 0, w, h);
+    return edgeColor(ctx.getImageData(0, 0, w, h).data);
+  };
+  // Two pixels in: a JPEG's last row and column carry its edge's ringing.
+  if (bands === 'below') return { below: line(0, H - 2, W, 1) };
+  if (bands === 'beside') return { left: line(1, 0, 1, H), right: line(W - 2, 0, 1, H) };
+  return {};
+}
 
 /** How long a refused navigation's message stays up. */
 const BLOCKED_MS = 8000;
@@ -80,6 +112,7 @@ function Viewer({ url }: { url: string }) {
   const interactRef = useRef(false);
   interactRef.current = interact;
   const cvRef = useRef<HTMLCanvasElement | null>(null);
+  const screenRef = useRef<HTMLDivElement | null>(null);
 
   const live = useLiveView({
     key: url,
@@ -148,6 +181,55 @@ function Viewer({ url }: { url: string }) {
     return () => { live.canvases.current.delete(el); };
   }, []);   // eslint-disable-line react-hooks/exhaustive-deps
 
+  // The screen's box, and the shown frame's size: use-live.ts sets the canvas's width and height (reflected
+  // attributes) whenever a frame of another size comes.
+  const [box, setBox] = useState({ w: 0, h: 0 });
+  const [page, setPage] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = screenRef.current, cv = cvRef.current;
+    if (!el || !cv || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(([e]) => setBox((o) => {
+      const w = Math.floor(e.contentRect.width), h = Math.floor(e.contentRect.height);
+      return o.w === w && o.h === h ? o : { w, h };
+    }));
+    ro.observe(el);
+    const read = () => setPage((o) => (o.w === cv.width && o.h === cv.height ? o : { w: cv.width, h: cv.height }));
+    read();
+    const mo = new MutationObserver(read);
+    mo.observe(cv, { attributes: true, attributeFilter: ['width', 'height'] });
+    return () => { ro.disconnect(); mo.disconnect(); };
+  }, []);
+  const rect = pageRect(box.w, box.h, page.w, page.h);
+  const bands = bandsOf(box.w, box.h, rect);
+
+  // Frames as big as the screen is on this display (browser-view.ts screencastSize): Chromium fits the page
+  // inside, so a frame is the picture's own size, sharp on a wide or high-DPI screen and small in a narrow panel.
+  // Not while the display stream is shown: the screencast is off then.
+  const shotRef = useRef<Shot | null>(null);
+  useEffect(() => {
+    if (!box.w || !box.h || screenLive) return;
+    const next = screencastSize({ width: box.w, height: box.h }, window.devicePixelRatio || 1);
+    if (needsRescreen(shotRef.current, next)) { shotRef.current = next; live.screencast(next); }
+  }, [box.w, box.h, screenLive]);
+
+  // The band's paint: the page's edge colour, read again every EDGE_MS while one shows (the page scrolls and
+  // moves), only on a live picture of the screencast (a dimmed or absent one keeps the frame's grey).
+  const [edges, setEdges] = useState<Edges>({});
+  useEffect(() => {
+    if (!isLive || screenLive || bands === 'none') { setEdges((o) => (sameEdges(o, {}) ? o : {})); return; }
+    const probe = document.createElement('canvas');
+    const tick = () => {
+      const cv = cvRef.current;
+      if (!cv || document.hidden) return;
+      let next: Edges = {};
+      try { next = readEdges(cv, bands, probe); } catch { /* a canvas that cannot be read keeps the frame's grey */ }
+      setEdges((o) => (sameEdges(o, next) ? o : next));
+    };
+    tick();
+    const t = setInterval(tick, EDGE_MS);
+    return () => clearInterval(t);
+  }, [isLive, screenLive, bands]);
+
   // Wheel must be non-passive so the embedding page does not scroll.
   useEffect(() => {
     const cv = cvRef.current;
@@ -187,6 +269,7 @@ function Viewer({ url }: { url: string }) {
 
   const cur = live.tabs.find((t) => t.id === live.watched);
   const handoff = info?.handoff;
+  const foot = interact ? 'You are driving. Press Esc to stop.' : control ? 'Press Take control to use your mouse and keyboard.' : '';
   const msg = live.state === 'closed' ? (ended ? 'The handoff has ended. Control went back to the agent.' : live.note || 'disconnected')
     : isLive ? (live.switching ? 'loading tab…' : '') : live.state === 'empty' ? 'No page is open in this browser.' : live.note || 'connecting…';
 
@@ -241,14 +324,15 @@ function Viewer({ url }: { url: string }) {
             title="Send your mouse and keyboard to the page" onClick={() => setInteract(!interact)}>Take control</button>
         )}
       </div>
-      <div className={'lv-screen' + (interact ? ' driving' : '')}>
+      <div ref={screenRef} className={'lv-screen' + (interact ? ' driving' : '')} style={fillStyle(bands, edges)}>
         {screenOn && screenUrl && (
           <ScreenView url={screenUrl} onState={setScreenState} boxRef={screenBox}
             style={{ position: 'absolute', inset: 0, opacity: screenLive ? 1 : 0 }} />
         )}
         {screenLive && control && interact && <ScreenInput live={live} boxRef={screenBox} onEscape={() => setInteract(false)} />}
         <canvas ref={cvRef} className="lv-canvas" tabIndex={control ? 0 : -1} aria-label="the browser's screen"
-          style={{ cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4, ...(screenLive ? { display: 'none' } : {}) }}
+          style={{ left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+            cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4, ...(screenLive ? { display: 'none' } : {}) }}
           onMouseDown={mouse('mousePressed')} onMouseUp={mouse('mouseReleased')} onMouseMove={mouse('mouseMoved')}
           onContextMenu={(e) => { if (interactRef.current) e.preventDefault(); }}
           onKeyDown={key('keyDown')} onKeyUp={key('keyUp')} onPaste={paste} />
@@ -259,10 +343,13 @@ function Viewer({ url }: { url: string }) {
           </div>
         )}
       </div>
-      <footer className="lv-foot">
-        {interact ? 'You are driving. Press Esc to stop.' : control ? 'Press Take control to use your mouse and keyboard.' : ''}
-        {info?.origin_rules?.length ? <span className="lv-sites"> This link opens only {info.origin_rules.join(', ')}.</span> : null}
-      </footer>
+      {/* Only with something to say: an empty bar under the page is not Chrome's. */}
+      {(foot || info?.origin_rules?.length) ? (
+        <footer className="lv-foot">
+          {foot}
+          {info?.origin_rules?.length ? <span className="lv-sites"> This link opens only {info.origin_rules.join(', ')}.</span> : null}
+        </footer>
+      ) : null}
     </main>
   );
 }
