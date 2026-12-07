@@ -1431,6 +1431,13 @@ html.pt-boot-light body { background: #ffffff; }
 .pt-light .billing-checkout:not(:disabled) { color: #18181b; border-color: #71717a; }
 
 /* ── Browsers: live screen, enlarged window, tabs, activity (BrowsersTab.tsx) ── */
+/* The browser UI's blue (owner, 12-07: no Platinum violet anywhere in it): the full-size view's frame blue, here keyed to
+ * the dashboard's theme. The Browsers drawer (the dashboard's Drawer around BrowsersTab.tsx BrowserDrawer, the only
+ * drawer that holds .brw-ids or .brw-view) takes it as its accent: Copy, the open-a-page button, focus rings. */
+:root { --brw-blue: #8ab4f8; --brw-on-blue: #202124; }
+.pt-light, html.pt-boot-light { --brw-blue: #1a73e8; --brw-on-blue: #ffffff; }
+.brw-view, .drawer-panel:has(.brw-ids, .brw-view) {
+  --ui-accent: var(--brw-blue); --ui-on-accent: var(--brw-on-blue); --ui-ring: color-mix(in srgb, var(--brw-blue) 18%, transparent); }
 .brw-trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brw-dot { display: inline-block; width: 7px; height: 7px; border-radius: 99px; flex-shrink: 0; }
 .brw-dot.on { background: #4ade80; animation: brw-pulse 1.8s infinite; }
@@ -1463,9 +1470,9 @@ html.pt-boot-light body { background: #ffffff; }
 .brw-follow { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; font-family: inherit; font-size: 11px; color: #71717a;
   background: none; border: 0; cursor: pointer; }
 .brw-follow:hover { color: #d4d4d8; }
-.brw-follow.on { color: #a78bfa; }
+.brw-follow.on { color: var(--brw-blue); }
 .brw-host { font-size: 11px; color: #71717a; flex-shrink: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.brw-agent { flex-shrink: 0; font-size: 9px; letter-spacing: .14em; text-transform: uppercase; color: #a78bfa; border: 1px solid rgba(167,139,250,.4); padding: 2px 5px; }
+.brw-agent { flex-shrink: 0; font-size: 9px; letter-spacing: .14em; text-transform: uppercase; color: var(--brw-blue); border: 1px solid color-mix(in srgb, var(--brw-blue) 40%, transparent); padding: 2px 5px; }
 .brw-more { margin-top: 6px; padding: 4px 0; font-family: inherit; font-size: 11px; color: #71717a; background: none; border: 0; cursor: pointer; }
 .brw-more:hover { color: #fafafa; }
 .brw-tl { position: relative; }
@@ -1475,7 +1482,7 @@ html.pt-boot-light body { background: #ffffff; }
 @keyframes brw-in { from { opacity: 0; transform: translateY(-4px); } }
 .brw-tl-ic { position: relative; z-index: 1; width: 19px; height: 19px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
   background: #0a0a0a; border: 1px solid #27272a; color: #71717a; }
-.brw-tl-row.first .brw-tl-ic { border-color: #a78bfa; color: #a78bfa; }
+.brw-tl-row.first .brw-tl-ic { border-color: var(--brw-blue); color: var(--brw-blue); }
 .brw-tm { flex-shrink: 0; font-size: 11px; color: #52525b; }
 .brw-ids { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 22px; }
 .brw-ids button { display: inline-flex; align-items: center; gap: 8px; font-family: inherit; font-size: 12px; color: #71717a; background: none; border: 0; cursor: pointer; padding: 0; }
@@ -1491,7 +1498,7 @@ html.pt-boot-light body { background: #ffffff; }
 .brw-open-input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; background: #111113; border: 1px solid #3f3f46; outline: none;
   color: #e4e4e7; font: inherit; font-size: 13px; }
 .brw-open-input::placeholder { color: #71717a; }
-.brw-open-input:focus { border-color: #a78bfa; box-shadow: 0 0 0 3px rgba(167,139,250,.25); }
+.brw-open-input:focus { border-color: var(--brw-blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brw-blue) 25%, transparent); }
 .brw-open-err { font-size: 12px; color: #fca5a5; overflow-wrap: anywhere; }
 /* top toasts */
 .brw-toasts { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 90; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
@@ -1510,7 +1517,9 @@ html.pt-boot-light .brw-fav.tinted, .pt-light .brw-fav.tinted { background: hsl(
  * Over the whole dashboard (above the drawer, below dialogs and toasts), on the zinc ramp, so the light
  * theme (html.pt-boot-light re-declares --color-zinc-*) reskins it too. Square corners, like the rest. */
 .bv { --bv-stage: #050506; --bv-line: var(--color-zinc-800); --bv-strip: var(--color-zinc-900); --bv-bar: var(--color-zinc-950);
-  --bv-accent: var(--color-violet-400); --bv-hover: color-mix(in oklab, var(--color-zinc-100) 7%, transparent);
+  --bv-accent: var(--cr-blue); --bv-hover: color-mix(in oklab, var(--color-zinc-100) 7%, transparent);
+  /* the dashboard's accent inside the view (its cards' buttons, focus rings): the frame's blue, not Platinum violet */
+  --ui-accent: var(--cr-blue); --ui-on-accent: var(--cr-on-blue); --ui-ring: color-mix(in srgb, var(--cr-blue) 18%, transparent);
   position: fixed; inset: 0; z-index: 64; display: flex; flex-direction: column; min-width: 0;
   background: var(--bv-bar); color: var(--color-zinc-200); font-size: 13px; animation: brw-fade .16s; }
 html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
@@ -1541,28 +1550,32 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
  * shown tab joined to the toolbar by two inside curves, round back / forward / reload buttons and a pill address bar.
  * Neutral greys and the system font, light or dark by the system's colour scheme as Chrome's default theme is (not by
  * the dashboard's theme), and none of Platinum's colours: the frame reads as a browser. Generic icons only, no logos.
- * Its own tokens (--cr-*), so nothing in it follows the zinc ramp. The page under it (.bv-stage) keeps the view's. */
-.bv-chrome {
+ * Its own tokens (--cr-*), so nothing in it follows the zinc ramp. They sit on the whole view (.bv), so the page's ring,
+ * the loading bars, the hint and the cards' buttons over the page use the frame's blue too: none of Platinum's colours
+ * anywhere in the browser UI (owner, 12-07). The page's ground (.bv-stage) keeps the view's. */
+.bv {
   --cr-frame: #dee1e6; --cr-toolbar: #ffffff; --cr-text: #202124; --cr-text-2: #5f6368; --cr-icon: #5f6368;
   --cr-sep: #a8abb0; --cr-tab-hover: #ebedf0; --cr-omni: #f1f3f4; --cr-omni-hover: #e8eaed; --cr-omni-focus: #ffffff;
   --cr-hover: rgba(60, 64, 67, .08); --cr-press: rgba(60, 64, 67, .16); --cr-line: #dadce0; --cr-menu: #ffffff;
   --cr-blue: #1a73e8; --cr-blue-text: #1967d2; --cr-blue-soft: #e8f0fe; --cr-on-blue: #ffffff; --cr-amber: #b06000; --cr-red: #d93025;
   --cr-green: #137333; --cr-green-soft: #e6f4ea;
   --cr-shadow: 0 4px 12px rgba(60, 64, 67, .18), 0 1px 3px rgba(60, 64, 67, .3);
-  flex-shrink: 0; background: var(--cr-frame); color: var(--cr-text); color-scheme: light;
-  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, Cantarell, 'Noto Sans', 'Helvetica Neue', Arial, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
-  .bv-chrome {
+  .bv {
     --cr-frame: #202124; --cr-toolbar: #35363a; --cr-text: #e8eaed; --cr-text-2: #9aa0a6; --cr-icon: #e8eaed;
     --cr-sep: #5f6368; --cr-tab-hover: #2b2c2f; --cr-omni: #202124; --cr-omni-hover: #292a2d; --cr-omni-focus: #202124;
     --cr-hover: rgba(232, 234, 237, .1); --cr-press: rgba(232, 234, 237, .16); --cr-line: #1b1c1e; --cr-menu: #2d2e31;
     --cr-blue: #8ab4f8; --cr-blue-text: #8ab4f8; --cr-blue-soft: #394457; --cr-on-blue: #202124; --cr-amber: #fdd663; --cr-red: #f28b82;
     --cr-green: #81c995; --cr-green-soft: #2a3d30;
     --cr-shadow: 0 4px 12px rgba(0, 0, 0, .4), 0 1px 3px rgba(0, 0, 0, .5);
-    color-scheme: dark;
   }
 }
+.bv-chrome {
+  flex-shrink: 0; background: var(--cr-frame); color: var(--cr-text); color-scheme: light;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, Cantarell, 'Noto Sans', 'Helvetica Neue', Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) { .bv-chrome { color-scheme: dark; } }
 .bv-tabs { height: 42px; display: flex; align-items: flex-end; padding: 0 8px 0 10px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .bv-tabs::-webkit-scrollbar { display: none; }
 .bv-tab { position: relative; flex: 0 1 240px; min-width: 56px; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px;
@@ -1677,7 +1690,7 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
 .bv-frame.hidden { visibility: hidden; }
 .bv-canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
 .bv-takehint { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; align-items: center; gap: 7px; padding: 7px 12px;
-  background: rgba(9,9,11,.84); color: #fafafa; font-size: 12px; pointer-events: none; box-shadow: 0 0 0 1px rgba(167,139,250,.55);
+  background: rgba(9,9,11,.84); color: #fafafa; font-size: 12px; pointer-events: none; box-shadow: 0 0 0 1px color-mix(in srgb, var(--bv-accent) 60%, transparent);
   opacity: 0; transition: opacity .15s; }
 .bv-frame:hover .bv-takehint { opacity: 1; }
 .bv-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; }
