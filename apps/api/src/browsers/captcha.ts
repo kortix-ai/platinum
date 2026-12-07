@@ -688,6 +688,12 @@ async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>):
     return;
   }
   if (ev.event === 'captcha.failed' && ev.code) {
+    // A solve the agent dropped because its page went away (page_navigated): its row says so. It stays solved and
+    // billed (the solver charged for it); the code is what tells a paid solve that was used from one that was not.
+    if (ev.code === 'page_navigated' && ev.solve_id) {
+      await db.update(browserCaptchaSolves).set({ errorCode: 'page_navigated', updatedAt: new Date() })
+        .where(and(eq(browserCaptchaSolves.id, ev.solve_id), eq(browserCaptchaSolves.browserId, b.id), eq(browserCaptchaSolves.status, 'solved')));
+    }
     emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
   }
 }

@@ -10,7 +10,9 @@ import { afterEach, expect, mock, test } from 'bun:test';
 import { Hono } from 'hono';
 import { z } from 'zod';
 
-const calls = { regional: [] as string[], loads: 0, checks: 0, creates: 0, audits: [] as string[] };
+const calls = { regional: [] as string[], loads: 0, checks: 0, creates: 0, audits: [] as string[], regions: [] as Array<string | undefined> };
+// The org's default browser region (config.ts browserRegionFor) and whether it may use it (orgMayUseRegion).
+const org = { preset: null as string | null, granted: true };
 
 // Each mock keeps the real module's other exports and replaces only what this file controls. A
 // fixed export list broke this file at load every time the route gained an import (three open PRs
@@ -39,7 +41,7 @@ class BrowserError extends Error {
 mock.module('../browsers/service', () => ({
   ...real.service,
   BrowserError, DEFAULT_CDP_TTL_S: 3600,
-  createBrowser: async () => { calls.creates++; return { status: 201, body: { id: 'brw_local' } }; },
+  createBrowser: async (_auth: unknown, input: { region?: string }) => { calls.creates++; calls.regions.push(input.region); return { status: 201, body: { id: 'brw_local' } }; },
   buildTemplate: async () => ({ status: 200, body: {} }), cdpUrl: async () => ({}), deleteBrowser: async () => ({}),
   getBrowser: async () => ({}), listBrowsers: async () => ({ rows: [], total: 0, has_more: false }),
   pauseBrowser: async () => ({}), resumeBrowser: async () => ({}),
@@ -58,7 +60,17 @@ mock.module('../browsers/proxy', () => ({
   checkProxy: () => { calls.checks++; },
 }));
 mock.module('../audit', () => ({ ...real.audit, audit: async (_c: any, action: string) => { calls.audits.push(action); } }));
-mock.module('../config', () => ({ ...real.config, browsersEnabled: () => true }));
+// An in-process create (the vendor compat layers) is marked by internalAuth; here, by a test header.
+const realInternal = await import('../internalRequest');
+mock.module('../internalRequest', () => ({
+  ...realInternal,
+  internalAuth: (req: Request) => (req.headers.get('x-test-in-process') ? { orgId: 'org_fixture', role: 'member' } : undefined),
+}));
+mock.module('../config', () => ({
+  ...real.config, browsersEnabled: () => true,
+  browserRegionFor: (orgId: string) => (orgId === 'org_fixture' ? org.preset : null),
+  orgMayUseRegion: (_orgId: string, region: string) => org.granted || region === 'eu-west',
+}));
 
 const { browsersRoute } = await import('./browsers');
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -69,7 +81,10 @@ const create = (body: unknown) => app.request('/v1/browsers', {
   method: 'POST', headers: { authorization: 'Bearer pt_live_fixture', 'content-type': 'application/json' }, body: JSON.stringify(body),
 });
 
-afterEach(() => { calls.regional = []; calls.loads = 0; calls.checks = 0; calls.creates = 0; calls.audits = []; });
+afterEach(() => {
+  calls.regional = []; calls.loads = 0; calls.checks = 0; calls.creates = 0; calls.audits = []; calls.regions = [];
+  org.preset = null; org.granted = true;
+});
 
 test('a create naming another region is forwarded whole, with the caller credential, and nothing is made here', async () => {
   const body = { region: 'us-east', name: 'checkout', profile_id: 'bpf_fixture', proxy: { type: 'managed', country: 'us' } };
@@ -103,4 +118,52 @@ test('a body the schema refuses is a 400 before any hop', async () => {
   expect(r.status).toBe(400);
   expect(calls.regional).toEqual([]);
   expect(calls.creates).toBe(0);
+});
+
+// An org's default browser region (limits.org_overrides[org].browserRegion). A client that sends no region
+// (the published SDK adapter's browser create) got the template's home region, eu-west, whatever the org's
+// grants: a US runner's every CDP round trip then crossed the Atlantic.
+test('a create naming no region goes to the org default region, forwarded whole', async () => {
+  org.preset = 'us-east';
+  const body = { name: 'plain' };
+  const r = await create(body);
+  expect(r.status).toBe(201);
+  expect(await r.json()).toEqual({ forwarded_to: 'us-east', authorization: 'Bearer pt_live_fixture', body });
+  expect(calls.regional).toEqual(['us-east']);
+  expect(calls.creates).toBe(0);
+});
+
+test('an org default this control plane serves is the landing region of the local create', async () => {
+  org.preset = 'eu-west';
+  const r = await create({ name: 'plain' });
+  expect(r.status).toBe(201);
+  expect(calls.regional).toEqual(['eu-west']);
+  expect(calls.regions).toEqual(['eu-west']);
+});
+
+test('a region the create names wins over the org default', async () => {
+  org.preset = 'us-east';
+  const r = await create({ region: 'eu-west', name: 'named' });
+  expect(r.status).toBe(201);
+  expect(calls.regional).toEqual(['eu-west']);
+  expect(calls.regions).toEqual(['eu-west']);
+});
+
+test('an org default the org may no longer use is no default: the create lands as before', async () => {
+  org.preset = 'us-east'; org.granted = false;
+  const r = await create({ name: 'plain' });
+  expect(r.status).toBe(201);
+  expect(calls.regional).toEqual([]);
+  expect(calls.regions).toEqual([undefined]);
+});
+
+test('an in-process create (a vendor compat layer) never takes the org default: it lands as before', async () => {
+  org.preset = 'us-east';
+  const r = await app.request('/v1/browsers', {
+    method: 'POST', body: JSON.stringify({ name: 'compat' }),
+    headers: { authorization: 'Bearer pt_live_fixture', 'content-type': 'application/json', 'x-test-in-process': '1' },
+  });
+  expect(r.status).toBe(201);
+  expect(calls.regional).toEqual([]);
+  expect(calls.regions).toEqual([undefined]);
 });

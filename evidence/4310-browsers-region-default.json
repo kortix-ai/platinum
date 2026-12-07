@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browsers-region-default",
+  "pr": 4310,
+  "commit": "1b98ca3b39074065f04be090fec2f2cae3f53b19",
+  "claim": "With an org's browserRegion set, a browser create naming no region lands in that region (forwarded when another control plane serves it); otherwise landing is unchanged.",
+  "metrics": [
+    {
+      "name": "region-less browser creates of an org whose browserRegion is us-east that reach the us-east regional hop, of 1 per case",
+      "unit": "creates",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/browsers.regioncreate.test.ts (bun, commit 0a7af7d9dd3e1fc4003041c45ffecdc59f7af23f): 'a create naming no region goes to the org default region, forwarded whole' asserts regionalCreate called with us-east and the body forwarded whole; with api/browsers.ts reverted to gh/main the same case fails (no hop: created locally with no region)"
+    },
+    {
+      "name": "region-less browser creates for an org granted only us-east, sent to the us-east API on Prod, that were made",
+      "unit": "creates",
+      "before": 0,
+      "n": 1,
+      "where": "prod",
+      "source": "node on the bench-lab US runner, 2026-12-07 ~20:20 UTC: POST https://us-east.api.platinum.dev/v1/browsers body {} with the bench-lab key (regions [\"us-east\"]) answered {\"error\":\"this create lands in region 'eu-west', which this control plane does not serve...\",\"code\":\"cross_region_in_process\"}. Refused with cross_region_in_process (lands in eu-west). After: needs this PR on Prod and the override set; measured by the dynamic test on the lane and by the operator after enabling."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.regioncreate.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browserRegion.test.ts src/api/browsers.regioncreate.test.ts: 11 pass, 0 fail, 42 expects (incl. an in-process compat create that must not take the default)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "api/browsers.ts reverted to gh/main: 6 pass, 2 fail (the org default is not forwarded; the served default is not the local landing)"
+    },
+    {
+      "id": "apps/api/src/browserRegion.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browserRegion.test.ts: browserRegionFor reads the override per org, null for others and for no org; validateOrgOverrides takes a region name and refuses '', upper case, spaces, too short or long, numbers, booleans and lists",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_region_default.py::browsers.region_default",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic + pre-prod gate (not run at commit). Serial, browsers_on, operator key: baseline create; grant and set a made-up browserRegion, require 400 unknown region; with a second listed region require a landing there; grant taken back, require the baseline; restore both fields",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "1b98ca3b39074065f04be090fec2f2cae3f53b19",
+      "result": "pass",
+      "detail": "the touched suites run locally on this exact commit: 15 pass, 0 fail; tsc --noEmit shows no error in config.ts or api/browsers.ts",
+      "source": "the commands in tests[], on the PTXP box"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
+      "why": "not run when this file was committed; the Tests gate refuses the merge until it passes"
+    },
+    {
+      "what": "the pre-prod gate and a live-dev eval on this head",
+      "why": "the override is unset by default, so a deploy changes no create; no environment was called from the developer machine"
+    },
+    {
+      "what": "CDP round-trip latency for a US caller with the default set, on Prod",
+      "why": "needs this PR on Prod and an operator to set the override for an org; measured then (us-east CDP round trip p50 1.72 ms vs a transatlantic path)"
+    }
+  ],
+  "rollback": "PATCH /internal/admin/org-overrides/{org id} with {\"unset\":[\"browserRegion\"]}: creates land as before after the next config refresh (about 20 s). No migration. Revert the commit to remove the code.",
+  "links": [
+    "apps/api/src/api/browsers.ts",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_browsers_region_default.py"
+  ]
+}
