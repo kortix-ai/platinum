@@ -16,6 +16,7 @@ import { forfeitUnbilled, startBilling } from '../billingHold';
 import { isUpstream } from './upstream';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
+import { browserSealedById } from './sealedSandbox';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { invalidateSbx, mintExposedPortUrl } from '../api/sandboxes';
@@ -748,8 +749,10 @@ const wsScheme = (url: string) => url.replace(/^https:/, 'wss:').replace(/^http:
 async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<{ cdp_url: string; expires_at: string }> {
   let minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
   if (!minted) {
-    // The exposure was revoked through the sandbox API: put it back (needs running).
-    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false });
+    // The exposure was revoked (an unexpose, the operator's sweep): put it back (needs running), as
+    // this browser's own (service metadata), the one expose the sandbox API takes on a browser's sandbox.
+    const [own] = await db.select({ browserId: sql<string | null>`${sandboxes.metadata} ->> 'browser_id'` }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false }, undefined, own?.browserId ? { browser_id: own.browserId } : undefined);
     if (ex.status === 409) throw new BrowserError(409, 'browser_not_running', 'the CDP port is not exposed; resume the browser first');
     if (ex.status >= 400) throw passthrough(ex);
     minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
@@ -1719,7 +1722,8 @@ async function initializeSteps(
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (holdLeft) { await retried(() => dropExitHold(sid)); holdLeft = false; }
         if (!exposed && !restricted && !input.pool) {
-          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
+          // As this browser's own (service metadata): the sandbox API refuses any other expose of a browser's port.
+          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false }, undefined, { browser_id: id });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
@@ -2489,15 +2493,9 @@ export async function runningBrowserSandbox(auth: AuthCtx, id: string, hint: str
   return { sandboxId: row.sandboxId, orgId: row.orgId };
 }
 
-/** Whether the profile a browser was started from is sealed (exportable: false), now: read off its
- *  sandbox's browser_profile_id. A browser started from no profile, or from one since deleted, is not. */
-export async function browserProfileSealed(sandboxId: string): Promise<boolean> {
-  const [s] = await db.select({ m: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  const pid = (s?.m as { browser_profile_id?: unknown } | null | undefined)?.browser_profile_id;
-  if (typeof pid !== 'string') return false;
-  const [p] = await dbGlobal.select({ exportable: browserProfiles.exportable }).from(browserProfiles).where(eq(browserProfiles.id, pid)).limit(1);
-  return !!p && !p.exportable;
-}
+/** Whether a browser holds a sealed profile's state (sealedSandbox.ts browserSealedById): its row's
+ *  mark, its profile sealed since, or deleted while sealed. For another module's guest steps (files.ts). */
+export const browserSealed = (browserId: string): Promise<boolean> => browserSealedById(browserId);
 
 /** The machine a browser presents (its row's fingerprint, fingerprint.ts Machine), for a save to
  *  pin on its profile. Null for a browser made before the row recorded it. 404 like a get. */

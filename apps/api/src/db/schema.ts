@@ -5201,7 +5201,7 @@ export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecr
 
 // Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the table.
-export { browsers, browserProfiles, browserSigningKeys, browserRecordings, browserRecordingChunks, browserExtensions, browserCredentials, browserCaptchaSolves, browserSiteRoutes } from '../browsers/schema';
+export { browsers, browserProfiles, sealedProfileTombstones, browserSigningKeys, browserRecordings, browserRecordingChunks, browserExtensions, browserCredentials, browserCaptchaSolves, browserSiteRoutes } from '../browsers/schema';
 
 // Runners (GitHub Actions jobs on sandboxes). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the tables.

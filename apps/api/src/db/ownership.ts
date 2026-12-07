@@ -45,6 +45,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',
+  // a deleted sealed profile's id (browsers/profiles.ts deleteProfile), so its browsers stay sealed once
+  // it is gone. Read and written through dbGlobal only (browsers/sealedSandbox.ts): no region reads a copy.
+  'sealed_profile_tombstones',
   // what an org's auto browsers learned per site: used by its browsers in every region.
   // Through dbGlobal (browsers/auto.ts).
   'browser_site_routes',
