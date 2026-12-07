@@ -282,6 +282,28 @@ func (w *procWriters) stall(from, to time.Time) time.Duration {
 	return max(worst, to.Sub(prev))
 }
 
+// settle waits until both nodes have uploaded what they hold (with
+// -durability peer an ack is two disks; S3 is write-behind): nothing
+// pending upload and nothing left to the peer, twice in a row.
+func settle(t *testing.T, ns [2]*procNode) time.Duration {
+	t0, quiet := time.Now(), 0
+	for time.Since(t0) < 90*time.Second {
+		ok := true
+		for _, n := range ns {
+			st := n.stats()
+			if st == nil || num(st, "s3_pending") != 0 || num(st, "pair_deferred") != 0 {
+				ok = false
+			}
+		}
+		if quiet = map[bool]int{true: quiet + 1, false: 0}[ok]; quiet >= 2 {
+			return time.Since(t0)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("the pair did not finish its uploads in 90 s")
+	return 0
+}
+
 // readBack: every acked write reads back (its bytes hash to its name) from a fresh
 // metad with an empty cache and no peer (S3 alone).
 func readBack(t *testing.T, w *procWriters, bin string, s3 procS3) int {
@@ -385,6 +407,7 @@ func procPeerDown(t *testing.T, durability string) {
 	pw := w.write([]string{ns[0].http}, raw)
 	resp, err := http.Head("http://" + ns[1].http + "/chunk/" + pw.sha + "?local=1")
 	onPeer := err == nil && resp.StatusCode == 200
+	t.Logf("uploads settled %v after the writes stopped", settle(t, ns).Round(time.Millisecond))
 	acked := readBack(t, w, bin, s3)
 	t.Logf("read back from S3 alone: %d acked chunks, each hashing to its name; node 1 stored %v chunks after its restart", acked, peerPuts)
 
@@ -441,6 +464,7 @@ func TestPairProcCrashDuringSwitch(t *testing.T) {
 	w.halt()
 	n, failed, slowest := w.window(time.Time{}, time.Now())
 	stall := w.stall(bothDown, up)
+	t.Logf("uploads settled %v after the writes stopped", settle(t, ns).Round(time.Millisecond))
 	acked := readBack(t, w, bin, s3)
 	t.Logf("%d writes, %d failed, slowest %v, longest time with no ack from both down to both up %v; %d acked chunks read back from S3 alone",
 		n, failed, slowest.Round(time.Millisecond), stall.Round(time.Millisecond), acked)
