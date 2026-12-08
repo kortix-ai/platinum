@@ -231,7 +231,12 @@ dbTest('the reconciler: only its own lane, region and suffix; gone hosts\' recor
     ];
     const f = fakeDns(recs);
     const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', sleep: async () => {} });
-    expect(r).toMatchObject({ deleted: [`*.${goneLabel}.${SUFFIX}`], moved: [`*.${label}.${SUFFIX}`], created: [`*.${back.replace(/^host_/, '').toLowerCase()}.${SUFFIX}`], forgotten: [gone], foreign: 3, untagged: 2, odd: 1 });
+    // Records come from the list above only; rows may include ones other test files left in this
+    // database, so those lists are read for this test's hosts.
+    const ofMine = (names: string[]) => names.filter((n) => [label, goneLabel, back.replace(/^host_/, '').toLowerCase()].some((l) => n === `*.${l}.${SUFFIX}`));
+    expect(r).toMatchObject({ deleted: [`*.${goneLabel}.${SUFFIX}`], moved: [`*.${label}.${SUFFIX}`], foreign: 3, untagged: 2, odd: 1 });
+    expect(ofMine(r.created)).toEqual([`*.${back.replace(/^host_/, '').toLowerCase()}.${SUFFIX}`]);
+    expect(r.forgotten).toContain(gone);
     expect(f.calls).toContain(`upsertA *.${label}.${SUFFIX} 203.0.113.97 ${mine(host)}`);
     expect(f.calls).toContain(`upsertA *.${back.replace(/^host_/, '').toLowerCase()}.${SUFFIX} 203.0.113.60 ${mine(back)}`);
     expect(f.calls.filter((c) => c.startsWith('deleteA'))).toEqual([`deleteA *.${goneLabel}.${SUFFIX}`]);
