@@ -96,7 +96,6 @@ type Server struct {
 	cfg    Config
 	kv     KV
 	chunks *ChunkStore
-	zeros  sync.Map // length -> name of a stored chunk of that many zeros (merge.go)
 
 	mu   sync.Mutex
 	vols map[string]*Volume
@@ -534,11 +533,14 @@ func (s *Server) httpHandler() http.Handler {
 		if !s.chunkAccess(w, r) {
 			return
 		}
+		replica, ok := s.chunkPutAccess(w, r)
+		if !ok {
+			return
+		}
 		cs, ok := s.orgStore(w, r)
 		if !ok {
 			return
 		}
-		replica := r.Header.Get("X-Sfs-Replica") != ""
 		if !replica {
 			// room for its body before it is read (admitput.go)
 			n := r.ContentLength

@@ -446,23 +446,17 @@ func (p *pendMerge) result() string {
 	return ""
 }
 
-// zeroChunk: the name of ln zero bytes, stored (once per length).
+// zeroChunk: the name of ln zero bytes, stored. Stored on every use, never
+// named from a cache: a file naming it relies on it as on a dedupe hit, so
+// each use claims it (recipes.go). putRaw of bytes the store holds is that
+// claim: it refreshes an old recipe, puts back one the sweep took, and
+// stores again a local copy that is gone. Rare: a chunk of a file grown
+// with no bytes written in it.
 func (s *Server) zeroChunk(cs *ChunkStore, ln int64) (string, error) {
-	k := zeroKey{cs.org, ln}
-	if v, ok := s.zeros.Load(k); ok {
-		return v.(string), nil
-	}
 	b := make([]byte, ln)
 	sha := shaHex(b)
 	if err := cs.putRaw(sha, b); err != nil {
 		return "", err
 	}
-	s.zeros.Store(k, sha)
 	return sha, nil
-}
-
-// zeroKey names a stored zero chunk: its store's org and its length.
-type zeroKey struct {
-	org string
-	ln  int64
 }

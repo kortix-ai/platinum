@@ -31,7 +31,7 @@ type KV interface {
 	UpdateHi(fn func(Tx) (any, error)) (res any, stamp []byte, attempts int, err error)
 	ReadHi(fn func(Tx) (any, error)) (any, error)
 	// ReadAt runs fn read-only at a read version requested no earlier than
-	// notBefore (unix ns), shared with other reads (readver.go); it returns
+	// notBefore (monoNs), shared with other reads (readver.go); it returns
 	// the version read.
 	ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, error)
 	// Watch returns a channel that is closed once key's value differs from cur
