@@ -352,11 +352,31 @@ async function readFacts(c, sessionId) {
  *  (grecaptcha.render's, or data-callback's by name). Returns how many callbacks ran. */
 function injectRecaptcha(token, sitekey, host) {
   const doc = this, w = doc.defaultView;
-  // A carried token goes only into a document of the exact host it was solved for (read in the page, as it is written),
-  // and never over a token the widget already holds (it passed meanwhile: its own token stands, its callback ran).
-  if (host && doc.location.hostname !== host) return -1;
-  if (host && Array.from(doc.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')).some((t) => (t.value || '').length > 20)) return -2;
-  for (const t of doc.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')) { t.value = token; t.textContent = token; }
+  const FIELD = 'textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]';
+  let fields = Array.from(doc.querySelectorAll(FIELD));
+  let box = null;
+  // A carried token (`host`) goes only into a document of the exact host it was solved for (read in the page, as it is
+  // written), and only into its own widget's field: the widget's container (data-sitekey), else the one around the anchor
+  // frame that names its sitekey. Never over a token that field already holds (the widget passed meanwhile: its own
+  // token stands, its callback ran): -2. Another widget's token is that widget's. A field it cannot tell apart while
+  // another widget's field holds a token: -3, nothing written.
+  if (host) {
+    if (doc.location.hostname !== host) return -1;
+    box = Array.from(doc.querySelectorAll('.g-recaptcha[data-sitekey]')).find((e) => e.getAttribute('data-sitekey') === sitekey) || null;
+    let scope = box;
+    if (!scope) {
+      const anchor = Array.from(doc.querySelectorAll('iframe[src*="/recaptcha/"]')).find((f) => (f.getAttribute('src') || '').includes('k=' + sitekey));
+      for (let p = anchor && anchor.parentElement, i = 0; p && i < 4 && !scope; p = p.parentElement, i++) if (p.querySelector(FIELD)) scope = p;
+    }
+    const filled = (list) => list.some((t) => (t.value || '').length > 20);
+    // Its own field: the one in its container. A container whose field the page put elsewhere: the document's fields.
+    const ownFields = scope ? Array.from(scope.querySelectorAll(FIELD)) : [];
+    if (ownFields.length) {
+      fields = ownFields;
+      if (filled(fields)) return -2;
+    } else if (filled(fields)) return fields.length > 1 ? -3 : -2;
+  }
+  for (const t of fields) { t.value = token; t.textContent = token; }
   let called = 0;
   const seen = new Set();
   const visit = (o, depth, key) => {
@@ -374,7 +394,7 @@ function injectRecaptcha(token, sitekey, host) {
   const cfg = w.___grecaptcha_cfg;
   if (cfg && cfg.clients) for (const c of Object.values(cfg.clients)) visit(c, 0, null);
   if (!called) {
-    for (const e of doc.querySelectorAll('.g-recaptcha[data-callback]')) {
+    for (const e of box ? [box].filter((x) => x.getAttribute('data-callback')) : doc.querySelectorAll('.g-recaptcha[data-callback]')) {
       const f = w[e.getAttribute('data-callback')];
       if (typeof f === 'function') { try { f(token); called++; } catch (e2) { /* the site's own */ } }
     }
@@ -383,13 +403,25 @@ function injectRecaptcha(token, sitekey, host) {
 }
 
 /** Turnstile: the response fields (one is made in the widget when it has none yet), then the
- *  data-callback it names. Returns { fields, called }. */
-function injectTurnstile(token, callback, host) {
+ *  data-callback it names. Returns { fields, called }. A carried token (`host`): see injectRecaptcha; the widget is its
+ *  container with the sitekey (`sitekey`), and only its field and its callback are written to and run. */
+function injectTurnstile(token, callback, host, sitekey) {
   const doc = this, w = doc.defaultView;
-  if (host && doc.location.hostname !== host) return { refused: 'host' };
-  const fields = Array.from(doc.querySelectorAll('input[name="cf-turnstile-response"], .cf-turnstile input[name="g-recaptcha-response"]'));
-  if (host && fields.some((i) => (i.value || '').length > 20)) return { refused: 'solved' };
-  const box = doc.querySelector('.cf-turnstile');
+  const FIELD = 'input[name="cf-turnstile-response"], .cf-turnstile input[name="g-recaptcha-response"]';
+  let fields = Array.from(doc.querySelectorAll(FIELD));
+  let own = null;
+  if (host) {
+    if (doc.location.hostname !== host) return { refused: 'host' };
+    own = Array.from(doc.querySelectorAll('[data-sitekey]')).find((e) => e.getAttribute('data-sitekey') === sitekey) || null;
+    const filled = (list) => list.some((i) => (i.value || '').length > 20);
+    // Its own field: the one in its container. A container whose field the page put elsewhere: the document's fields.
+    const ownFields = own ? Array.from(own.querySelectorAll('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]')) : [];
+    if (ownFields.length) {
+      fields = ownFields;
+      if (filled(fields)) return { refused: 'solved' };
+    } else if (filled(fields)) return { refused: fields.length > 1 ? 'unclear' : 'solved' };
+  }
+  const box = own || doc.querySelector('.cf-turnstile');
   if (!fields.length && box) {
     const i = doc.createElement('input');
     i.type = 'hidden'; i.name = 'cf-turnstile-response';
@@ -397,7 +429,7 @@ function injectTurnstile(token, callback, host) {
   }
   for (const i of fields) { i.value = token; i.dispatchEvent(new Event('change', { bubbles: true })); }
   let called = 0;
-  const names = new Set([callback, ...Array.from(doc.querySelectorAll('.cf-turnstile[data-callback]')).map((e) => e.getAttribute('data-callback'))].filter(Boolean));
+  const names = new Set([callback, ...(own ? [own] : Array.from(doc.querySelectorAll('.cf-turnstile[data-callback]'))).map((e) => e.getAttribute('data-callback'))].filter(Boolean));
   for (const name of names) {
     const f = w[name];
     if (typeof f === 'function') { try { f(token); called++; } catch (e) { /* the site's own */ } }
@@ -618,15 +650,16 @@ async function inMainWorld(c, sessionId, frameId, fn, args) {
 
 /** Puts a solution where the page reads it. Returns what was done, for the event. `host` (a carried token's): the
  *  document must be of that exact host when it is written, else nothing is written ({ refused: 'host' }), and the
- *  widget must not hold a token already ({ refused: 'solved' }: it passed meanwhile, by a click or by itself). */
+ *  widget's own field must not hold a token already ({ refused: 'solved' }: it passed meanwhile, by a click or by itself;
+ *  { refused: 'unclear' }: its field cannot be told from another widget's that holds one). */
 async function inject(c, sessionId, cap, solution, host = null) {
   switch (cap.type) {
     case 'recaptcha_v2': case 'recaptcha_v3': {
       const callbacks = await inMainWorld(c, sessionId, cap.frameId, injectRecaptcha, [solution.token, cap.sitekey, host]);
-      return callbacks === -1 ? { refused: 'host' } : callbacks === -2 ? { refused: 'solved' } : { callbacks };
+      return callbacks === -1 ? { refused: 'host' } : callbacks === -2 ? { refused: 'solved' } : callbacks === -3 ? { refused: 'unclear' } : { callbacks };
     }
     case 'turnstile':
-      return inMainWorld(c, sessionId, cap.frameId, injectTurnstile, [solution.token, cap.callback || null, host]);
+      return inMainWorld(c, sessionId, cap.frameId, injectTurnstile, [solution.token, cap.callback || null, host, cap.sitekey || null]);
     case 'geetest':
       return { fields: await inMainWorld(c, sessionId, cap.frameId, cap.version === 4 ? injectGeetest4 : injectGeetest3, [solution]) };
     case 'cloudflare_challenge': case 'aws_waf': {
@@ -1218,6 +1251,7 @@ class Agent {
     this.carried = new Map(); // carryKey → { solution, id, host, view, t0, until, timer }
     this.asking = new Set(); // capKey
     this.landing = new Set(); // capKey: a carried token is going into it (from its claim to its done): no look starts on it, none asks
+    this.yielded = new Map(); // capKey → the pass its own look saw while a carried token was going in (land reports it if it was the widget's own)
     this.preempted = new Map(); // capKey → the carried token's result
     this.hard = new Map(); // site → [times a hard challenge reached the solver rung]
     this.moved = new Set(); // sites the exit moved for (rung d, once per site)
@@ -2212,6 +2246,11 @@ class Agent {
       // A carried token went in while this look waited or clicked (land): that is the pass, already reported.
       const pre = this.preempted.get(key);
       if (pre) return pre;
+      // One is going in right now: whether this pass is the widget's own or that token's, land tells, and reports it.
+      if (this.landing.has(key)) {
+        this.yielded.set(key, { view, t0, clicks });
+        return { ...view, outcome: 'deferred', ms: Date.now() - t0 };
+      }
       this.markDone(sessionId, key, nav);
       this.hard.delete(site);
       const r = { ...view, outcome: 'passed', rung: clicks ? 'click' : 'wait', ms: Date.now() - t0, ...(clicks ? { clicks } : {}) };
@@ -2434,11 +2473,10 @@ class Agent {
       await sleep(READY_STEP_MS);
     }
     if (asked()) return drop('the widget\'s own solve was asked');
-    // From here the widget is the carried token's until it is done: its own look, still waiting or clicking, ends without
-    // a solve (preempted); and while it goes in (landing), no other look starts on it or asks, even once that look has
-    // ended and freed the widget (busy) and its preempted mark.
+    // From here the widget is the carried token's until it is done (landing): no other look starts on it or asks, even
+    // one that ended meanwhile and freed the widget (busy). Its own look, still waiting or clicking, ends with this
+    // token's pass once it went in (preempted), and a pass that look saw while it went in is land's to tell (yielded).
     const r = { ...e.view, url: cap.url, outcome: 'solved', rung: 'solver', carried: true, solve_id: e.id };
-    if (owned) this.preempted.set(key, r);
     this.landing.add(key);
     try {
       const lost = (why) => { if (this.preempted.get(key) === r) this.preempted.delete(key); return drop(why); };
@@ -2448,12 +2486,23 @@ class Agent {
       let did = null;
       try { did = await inject(this.c, sessionId, cap, e.solution, e.host); } catch (err) { did = { error: err.message }; }
       if (did && did.refused === 'solved') {
-        // The widget passed meanwhile (a click, or by itself): its own token stands; the carried one is not used.
+        // The widget passed meanwhile (a click, or by itself): its own token stands, and that pass is a free one (its look
+        // reports it, or land does for a look that yielded it); the carried solve was paid and not used: said so.
+        if (this.preempted.get(key) === r) this.preempted.delete(key);
         this.markDone(sessionId, key, nav);
+        const y = this.yielded.get(key);
+        if (y) {
+          this.hard.delete(siteOf(cap.url));
+          this.report({ event: 'captcha.solved', method: 'waited', ...y.view, outcome: 'passed', rung: y.clicks ? 'click' : 'wait', ms: Date.now() - y.t0, ...(y.clicks ? { clicks: y.clicks } : {}) });
+        }
         this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: a carried solve not used: the widget passed meanwhile`);
-        return { ...e.view, outcome: 'failed', code: 'passed_meanwhile', ms: Date.now() - e.t0, solve_id: e.id };
+        const u = { ...e.view, outcome: 'failed', code: 'passed_meanwhile', ms: Date.now() - e.t0, solve_id: e.id };
+        this.report({ event: 'captcha.failed', ...u, reason: 'the widget passed by itself while the solve was carried to it: the token was not used' });
+        return u;
       }
+      if (did && did.refused === 'unclear') return lost('its field could not be told from another widget\'s that holds a token');
       if (did && did.refused) return lost('the page went on to another host');
+      if (owned) this.preempted.set(key, r);
       this.markDone(sessionId, key, nav);
       if (/^https?:\/\//i.test(top)) this.solvedAt.set(siteOf(cap.url), { at: Date.now(), url: top });
       this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: a solve whose page went away put into the same widget on the next page`);
@@ -2462,6 +2511,7 @@ class Agent {
       return r;
     } finally {
       this.landing.delete(key);
+      this.yielded.delete(key);
     }
   }
 
@@ -2539,7 +2589,7 @@ function controlPlane(cfg, log) {
     report(ev) {
       // Only what the control plane does not see itself: the free passes and what the agent found.
       // The exit move's own event comes from the control plane.
-      if (ev.event !== 'captcha.detected' && !(ev.event === 'captcha.solved' && ev.method === 'waited') && !['captcha_repeats', 'clearance_rejected', 'page_navigated', 'slide_rejected'].includes(ev.code)) return;
+      if (ev.event !== 'captcha.detected' && !(ev.event === 'captcha.solved' && ev.method === 'waited') && !['captcha_repeats', 'clearance_rejected', 'page_navigated', 'passed_meanwhile', 'slide_rejected'].includes(ev.code)) return;
       call('POST', '/v1/browser-captcha/events', ev, 10_000).catch((e) => log('captcha event not sent:', e.message));
     },
   };

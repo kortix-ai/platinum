@@ -482,6 +482,20 @@ describe('the tenant reads the charge', () => {
     expect(events.filter((e) => e.event === 'browser.captcha_failed').map((e) => e.payload.code)).toEqual(['page_navigated', 'page_navigated']);
   });
 
+  dbTest('a solve carried to a widget that passed by itself meanwhile says so on its row (passed_meanwhile), still billed once, with no captcha_failed event', async () => {
+    const fx = await fixture();
+    const solved = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    events.length = 0;
+    const res = await api(fx)('POST', '/events', { event: 'captcha.failed', type: 'turnstile', url: 'https://shop.example.com/login', code: 'passed_meanwhile',
+      solve_id: solved.id, reason: 'the widget passed by itself while the solve was carried to it' });
+    expect(res.status).toBe(200);
+    const rep = await captchaReport({ id: fx.browserId, captcha: { solve: 'auto' } });
+    expect(rep.solves.find((x) => x.id === solved.id)).toMatchObject({ status: 'solved', code: 'passed_meanwhile', price_usd: 0.0012 });
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+    // The widget did pass: no browser.captcha_failed for it.
+    expect(events.filter((e) => e.event === 'browser.captcha_failed')).toEqual([]);
+  });
+
   dbTest('in the dual write mode (rows and accumulators) the event and the accumulator both carry it; the report is unchanged', async () => {
     await setConfig(K.BILLING_WRITE_MODE, 'dual', ACTOR); await loadConfig();
     const fx = await fixture();
