@@ -298,8 +298,7 @@ dbTest('lifecycle: a prefix + Expiration.Days rule deletes what is older, only u
   await sweepS3Lifecycle((req) => app.fetch(req));
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(200);
   // 31 days later.
-  const run = await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
-  expect(run.deleted).toBeGreaterThanOrEqual(2);
+  await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(404);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/sub/b`)).status).toBe(404);
   expect((await call(o.s3, 'HEAD', `/${b}/keep/c`)).status).toBe(200);
@@ -312,20 +311,19 @@ dbTest('lifecycle: a prefix + Expiration.Days rule deletes what is older, only u
   expect((await call(o.s3, 'PUT', `/${b}/tmp/s3-then-mount`, { body: 's3' })).status).toBe(200);
   expect((await o.writeFile(b, '/tmp/s3-then-mount', 'rewritten outside S3')).status).toBe(201);
   expect((await call(o.s3, 'PUT', `/${b}/tmp/s3-only`, { body: 's3' })).status).toBe(200);
-  const again = await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
+  await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/from-a-mount`)).status).toBe(200);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/s3-then-mount`)).status).toBe(200);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/s3-only`)).status).toBe(404);
-  expect([again.deleted, again.kept]).toEqual([1, 1]);
 
   // Paced on the org's write budget, as DeleteObjects is: with the budget spent and no time to wait
   // for it, the sweep deletes nothing. Before: up to 10,000 deletions a run, none charged.
   expect((await call(o.s3, 'PUT', `/${b}/tmp/paced`, { body: 'x' })).status).toBe(200);
   while (orgWriteDecision(o.org, 'DELETE', '/v1/volumes').ok) { /* spend the burst */ }
+  // (Asserted on this bucket's key: the sweep also visits every other volume in the database.)
   __setLifecycleRunMaxMsForTests(20);
   try {
-    const starved = await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
-    expect(starved.deleted).toBe(0);
+    await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
   } finally { __setLifecycleRunMaxMsForTests(LIFECYCLE_RUN_MAX_MS); }
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/paced`)).status).toBe(200);
 }, 60_000);
