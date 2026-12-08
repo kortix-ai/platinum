@@ -1666,6 +1666,14 @@ export const volumes = pgTable('volumes', {
   // {"mode":"window","days":D,"keep_last":K}. NULL: the default policy
   // (vol/policy.ts historyPolicy), every volume before 0241.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
+  // The volume's S3 bucket configuration (vol/s3Config.ts parseS3Config): CORS
+  // rules, lifecycle rules, and upload limits, set by PUT /v1/volumes/:v/s3-config
+  // or the S3 ?cors / ?lifecycle calls. NULL: none (every volume before 0250).
+  s3Config: jsonb('s3_config').$type<{
+    cors?: Array<{ id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number }>;
+    lifecycle?: Array<{ id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number }>;
+    upload?: { max_object_bytes?: number; content_types?: string[] };
+  }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
   // auth.userId; a sandbox's own root volume carries the sandbox's creator.
@@ -1811,6 +1819,31 @@ export const volumeSourceObjects = pgTable('volume_source_objects', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ name: 'volume_source_objects_pkey', columns: [t.sourceId, t.key] }),
+}));
+
+// What the volume S3 API keeps about an object that the file does not: the
+// Content-Type and the other headers it was written with, its user metadata,
+// and the flexible checksum it was verified against (vol/s3Objects.ts). One
+// row per key written through S3 with any of them. It describes the file only
+// at `version` (a block file's version, a shared file's fingerprint): a file
+// changed any other way (a mount, the files API) no longer matches it, and the
+// row is then ignored and replaced on the next S3 write.
+export const volumeS3Objects = pgTable('volume_s3_objects', {
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  path: text('path').notNull(),
+  version: text('version').notNull(),
+  contentType: text('content_type'),
+  // content-disposition, cache-control, content-encoding, content-language,
+  // expires, and x-amz-meta-* as written.
+  headers: jsonb('headers').$type<Record<string, string>>(),
+  checksumAlgo: text('checksum_algo'),
+  checksum: text('checksum'),
+  // When S3 last wrote the object (its S3 creation time): what lifecycle ages it by.
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ name: 'volume_s3_objects_pkey', columns: [t.volumeId, t.path] }),
+  // The lifecycle sweep's question: a volume's S3 objects last written before a cutoff.
+  volumeWrittenIdx: index('volume_s3_objects_volume_updated_idx').on(t.volumeId, t.updatedAt),
 }));
 
 // One sync run. Postgres is the queue: a run is claimed with a lease and

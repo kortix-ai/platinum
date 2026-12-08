@@ -5258,6 +5258,10 @@
           "mtime": {
             "type": "integer",
             "description": "Unix milliseconds."
+          },
+          "version": {
+            "type": "string",
+            "description": "Shared volumes: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes."
           }
         },
         "required": [
@@ -5755,14 +5759,15 @@
       },
       "SharedfsFileWrite": {
         "type": "object",
-        "description": "A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it.",
+        "description": "A shared volume's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume's version that holds it.",
         "properties": {
           "outcome": {
             "type": "string",
             "enum": [
               "created",
               "moved",
-              "removed"
+              "removed",
+              "updated"
             ]
           },
           "commit_id": {
@@ -9901,6 +9906,90 @@
                     "next_cursor",
                     "commit_id"
                   ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1VolumesVFiles",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Shared volumes only (a block volume answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). The body is read up to 64 KiB (413 payload_too_large past it).",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "integer",
+                    "description": "Permission bits (an integer, or an octal string such as \"755\")."
+                  },
+                  "mtime_ms": {
+                    "type": "integer",
+                    "description": "Modification time, unix ms."
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SharedfsFileWrite"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string"
+                        },
+                        "size": {
+                          "type": "integer"
+                        },
+                        "mtime": {
+                          "type": "integer"
+                        },
+                        "mode": {
+                          "type": "integer"
+                        },
+                        "version": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "description": "outcome updated, with the entry as it now is."
                 }
               }
             }
@@ -19210,6 +19299,69 @@
                     }
                   ],
                   "description": "A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome moved)."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/files/symlink": {
+      "post": {
+        "operationId": "postV1VolumesVFilesSymlink",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Shared volumes only (a block volume answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. The body is read up to 64 KiB (413 payload_too_large past it).",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "description": "The link."
+                  },
+                  "target": {
+                    "type": "string",
+                    "description": "What the link points to, 1 to 4095 bytes, kept as given."
+                  },
+                  "mtime_ms": {
+                    "type": "integer",
+                    "description": "The link's modification time, unix ms."
+                  }
+                },
+                "required": [
+                  "path",
+                  "target"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedfsFileWrite"
                 }
               }
             }

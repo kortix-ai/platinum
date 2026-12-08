@@ -1,5 +1,5 @@
 {
-  "id": "70117f43-e682-4eaf-989c-3961e903b20b",
+  "id": "0aa802e2-b36d-4cdd-9ce1-aaad3df42094",
   "prevId": "0e4ec017-0e38-48b5-99ef-9dbe7531e95f",
   "version": "7",
   "dialect": "postgresql",
@@ -28429,6 +28429,112 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.volume_s3_objects": {
+      "name": "volume_s3_objects",
+      "schema": "",
+      "columns": {
+        "volume_id": {
+          "name": "volume_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "path": {
+          "name": "path",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "content_type": {
+          "name": "content_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "headers": {
+          "name": "headers",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "checksum_algo": {
+          "name": "checksum_algo",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "checksum": {
+          "name": "checksum",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "volume_s3_objects_volume_updated_idx": {
+          "name": "volume_s3_objects_volume_updated_idx",
+          "columns": [
+            {
+              "expression": "volume_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "volume_s3_objects_volume_id_volumes_id_fk": {
+          "name": "volume_s3_objects_volume_id_volumes_id_fk",
+          "tableFrom": "volume_s3_objects",
+          "tableTo": "volumes",
+          "columnsFrom": [
+            "volume_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "volume_s3_objects_pkey": {
+          "name": "volume_s3_objects_pkey",
+          "columns": [
+            "volume_id",
+            "path"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.volume_snapshots": {
       "name": "volume_snapshots",
       "schema": "",
@@ -28734,24 +28840,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "file_fp": {
-          "name": "file_fp",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "content_type": {
-          "name": "content_type",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "content_disposition": {
-          "name": "content_disposition",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "synced_commit_id": {
           "name": "synced_commit_id",
           "type": "text",
@@ -28904,33 +28992,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'[]'::jsonb"
-        },
-        "checkpoint": {
-          "name": "checkpoint",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "scanned": {
-          "name": "scanned",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "scanned_bytes": {
-          "name": "scanned_bytes",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "summary": {
-          "name": "summary",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
         },
         "error": {
           "name": "error",
@@ -29862,6 +29923,12 @@
         },
         "retention": {
           "name": "retention",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "s3_config": {
+          "name": "s3_config",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

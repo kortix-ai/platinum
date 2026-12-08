@@ -20,7 +20,8 @@ import { volumeSourceObjects, volumeSourceRuns, volumeSources, volumes } from '.
 import { BucketClient, type Transport } from './bucket';
 import { openSourceKeys, sealSourceKeys } from './keys';
 import { SourceError, normalizeSourceInput, type SourceInput, type SourceSpec } from './providers';
-import { DEFAULT_CONCURRENCY, DEFAULT_SLICE_MS, clampConcurrency, runExport, runImport, runVerify, type BucketSide, type Checkpoint, type PendingBatch, type Progress, type RecordStore, type RunEnd, type StoredRecord } from './mover';
+import { DEFAULT_CONCURRENCY, DEFAULT_SLICE_MS, clampConcurrency, runExport, runImport, runVerify, type BucketSide, type Checkpoint, type ObjectMetaSink, type PendingBatch, type Progress, type RecordStore, type RunEnd, type StoredRecord } from './mover';
+import { recordImported } from '../s3Objects';
 import { creditGateBlockReason } from '../../billingGate';
 import { SecretCryptoError } from '../../orgSecrets/crypto';
 import { gatewayVolumeSide, type VolumeSide } from './volumeSide';
@@ -425,6 +426,25 @@ async function volumeSideOf(s: SourceRow, concurrency: number): Promise<VolumeSi
   }, undefined, { concurrency });
 }
 
+/**
+ * Imported objects' Content-Type and Content-Disposition, kept for the
+ * volume's S3 API (vol/s3Objects.ts) at the version the import wrote, so a GET
+ * through S3 answers the source's headers. Only files with a fingerprint (a
+ * shared volume) and a header to keep. The files are already written: a record
+ * that cannot be kept is logged, and S3 reads answer as for a file with none.
+ */
+function objectMetaSink(volumeId: string): ObjectMetaSink {
+  return async (rows, since) => {
+    const keep = rows.filter((r) => r.fp && (r.contentType || r.contentDisposition))
+      .map((r) => ({ path: `/${r.path}`, version: r.fp!, contentType: r.contentType, contentDisposition: r.contentDisposition }));
+    try {
+      for (let i = 0; i < keep.length; i += 1000) await recordImported(volumeId, keep.slice(i, i + 1000), since);
+    } catch (e: any) {
+      console.warn(`[vol-source] ${volumeId}: ${keep.length} imported objects written, their S3 records not kept: ${String(e?.message ?? e).slice(0, 200)}`);
+    }
+  };
+}
+
 /** Test seam: the org's credit answer while a run goes. Production: the billing gate. */
 let creditCheck: (orgId: string) => Promise<string | null> = (orgId) => creditGateBlockReason(orgId);
 let creditEveryMs = CREDIT_CHECK_MS;
@@ -477,7 +497,7 @@ async function drive(run: RunRow): Promise<RunEnd | void> {
   try {
     const deps = {
       ...sides, records: dbRecords(s.id, run.id), prefix: s.prefix, progress: (p: Progress) => report(run.id, p), live: liveCheck(run),
-      concurrency, checkpoint: (run.checkpoint ?? null) as Checkpoint | null, sliceMs,
+      concurrency, checkpoint: (run.checkpoint ?? null) as Checkpoint | null, sliceMs, meta: objectMetaSink(s.volumeId),
     };
     let end: RunEnd = 'done';
     if (run.direction === 'export') await runExport(deps);

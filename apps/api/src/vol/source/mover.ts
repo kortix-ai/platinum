@@ -135,13 +135,12 @@ export type LiveCheck = () => Promise<void>;
 
 /**
  * Where an imported object's Content-Type and Content-Disposition go besides
- * its record. HOOK: the volume's S3 object store (volume_s3_objects, being
- * added with the volume S3 API) keeps them per path; once it lands, the run
- * passes a sink that upserts (volume_id, path, version = fp, content_type,
- * headers.content-disposition) for these rows. Until then the records
- * (volume_source_objects.content_type / content_disposition) hold them.
+ * its record. The run passes a sink that keeps them per path for the volume's
+ * S3 API (vol/s3Objects.ts recordImported), so the object reads back with the
+ * Content-Type it had at the source. `since` is when the page's write began:
+ * an S3 write recorded after it is newer and keeps its record.
  */
-export type ObjectMetaSink = (rows: Array<{ path: string; fp: string | null; contentType: string | null; contentDisposition: string | null }>) => Promise<void>;
+export type ObjectMetaSink = (rows: Array<{ path: string; fp: string | null; contentType: string | null; contentDisposition: string | null }>, since: Date) => Promise<void>;
 
 export type MoverDeps = {
   bucket: BucketSide; volume: VolumeSide; records: RecordStore; prefix: string; progress: ProgressSink; live?: LiveCheck;
@@ -555,6 +554,7 @@ async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number)
     const rowsOf = (commitId: string, files?: Map<string, VolEntry>) => items
       .filter(({ p }) => !files || files.has(p.path))
       .map(({ p, item }) => recordOf(p, { size: item.size, mtime: item.mtime, fp: files?.get(p.path)?.fp ?? null }, commitId, hdrs.get(p.path)));
+    const since = new Date();
     const w = await d.volume.write(head, items.map((x) => x.item), async (commitId, files) => {
       await d.records.setPending({ commitId, rows: rowsOf(commitId, files) });
     });
@@ -567,7 +567,7 @@ async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number)
     const rows = rowsOf(w.commitId, w.files);
     if (rows.length) {
       await d.records.save(rows, { watermark: w.commitId });
-      await d.meta?.(rows.map((r) => ({ path: keyToPathOr(r.key, d.prefix), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })));
+      await d.meta?.(rows.map((r) => ({ path: keyToPathOr(r.key, d.prefix), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
     }
     head = w.commitId;
     t.p.copied += rows.length;

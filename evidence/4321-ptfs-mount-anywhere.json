@@ -1,0 +1,108 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "ptfs-mount-anywhere",
+  "pr": 4321,
+  "commit": "2f2f07d4bdc95c41bee598464772ad641e1f2060",
+  "claim": "pt vol mount makes a shared volume a read-write folder on Linux and macOS: 25 of 25 POSIX checks pass across two mounts, and a change on one shows on the other in 1.86 s p50.",
+  "rollback": "Revert this PR: pt vol mount and unmount, the release workflow, the e2e stack and the docs page go away; parts 1 to 3 stay and nothing calls ptfs for the user.",
+  "metrics": [
+    {
+      "name": "POSIX checks passing across two mounts of one shared volume (clients/ptfs/e2e/posix.sh)",
+      "unit": "count",
+      "before": 0,
+      "after": 25,
+      "n": 25,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "Measured in #4132 at commit c034b02b87d3a07720241803917a6cf0b5ab5b6e, whose clients/ptfs and packages/cli files are byte-identical to this branch (git diff c034b02b8 2f2f07d4b -- clients/ptfs packages/cli/src/commands/volumeMount.ts packages/cli/test/volume-mount.test.ts: empty). Before: ptfs 0.1 from origin/main mounts read-only, every write check answers Read-only file system. After: clients/ptfs/e2e/start.sh local stack, two macOS NFS mounts and two FUSE mounts in a golang:1.26 container (e2e/fuse-docker.sh), failures: 0 on both. Not re-run for this split"
+    },
+    {
+      "name": "write and close on mount A until visible on mount B, p50",
+      "unit": "s",
+      "after": 1.86,
+      "n": 10,
+      "where": "local",
+      "source": "Measured in #4132 at commit c034b02b8 (client code byte-identical to this branch): SMALL=500 BIG_MB=1024 clients/ptfs/e2e/bench.sh A B on macOS NFS against the local stack, propagation p50 1.86 s, max 3.02 s; Linux FUSE p50 1.99 s, max 2.03 s. Not re-run for this split"
+    },
+    {
+      "name": "write and close on mount A until visible on mount B through api.platinum.dev, p50",
+      "unit": "s",
+      "after": 3.83,
+      "n": 10,
+      "where": "prod",
+      "source": "Measured in #4132 at commit c034b02b8 (client code byte-identical to this branch) against the production API without part 1's routes: SMALL=100 BIG_MB=256 clients/ptfs/e2e/bench.sh A B, two macOS NFS mounts of volume ptfs-smoke-2026-12-06 in our own org (deleted afterwards), max 3.92 s"
+    },
+    {
+      "name": "largest single file uploaded from one Mac through api.platinum.dev",
+      "unit": "MiB",
+      "before": 0,
+      "after": 256,
+      "n": 1,
+      "where": "prod",
+      "source": "Measured in #4132 at commit c034b02b8 (client code byte-identical to this branch). Before: one PUT /files/content of 256 MiB answered 413 at the edge (101 MiB: 413, 90 MiB: 524). After: ptfs multipart through /v1/s3, 256 MiB visible on mount B after 146.9 s (bench.sh seq_write_until_on_B)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/cli/test/volume-mount.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test (361 pass, 0 fail; volume-mount.test.ts 9 pass) on commit 2f2f07d4b",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With packages/cli/src/commands/volume.ts from origin/main and volumeMount.ts removed: 0 pass, 1 fail, Cannot find module '../src/commands/volumeMount'"
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "clients/ptfs/e2e/start.sh (scratch Postgres) on commit 2f2f07d4b, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "clients/ptfs/e2e_test.go::TestE2ETwoMachines",
+      "kind": "e2e",
+      "command": "cd clients/ptfs && PTFS_E2E_URL=(the stack URL) PTFS_E2E_TOKEN_FILE=state/token go test -count=1 -run E2E . against the same stack on commit 2f2f07d4b (ok)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "clients/ptfs/ptfs_test.go",
+      "kind": "unit",
+      "command": "cd clients/ptfs && go vet ./... && go test -race -count=1 ./... on commit 2f2f07d4b (ok)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "2f2f07d4bdc95c41bee598464772ad641e1f2060",
+      "detail": "volume.mount_ops PASS and TestE2ETwoMachines ok on the local e2e stack (real volume routes, volume S3 API and sharedfs metad) built from this commit",
+      "source": "clients/ptfs/e2e/start.sh, python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "posix.sh and bench.sh on this commit",
+      "why": "the machine used for the split has no fusermount and no macOS; the numbers above come from #4132's runs on byte-identical client and CLI code"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "not run for this split; the giga check volume.mount_ops runs on the lane with the release"
+    },
+    {
+      "what": "live-dev eval",
+      "why": "Development does not serve part 1's routes until it merges"
+    },
+    {
+      "what": "a sandbox with the volume mounted seeing a ptfs write live",
+      "why": "no sandbox was started; the files API writes through the volume's shared client, which mounts share"
+    },
+    {
+      "what": "ptfs-release.yml on GitHub",
+      "why": "no ptfs-v tag was pushed; actionlint was not available on the machine used for the split"
+    }
+  ],
+  "links": ["docs/volumes-mount.md", "clients/ptfs/e2e/posix.sh", "clients/ptfs/e2e/bench.sh"]
+}

@@ -107,6 +107,16 @@ def _wait_path(base: str, mount_id: Optional[str]) -> str:
     return f"{base}/mounts/{_resource_id_segment(mount_id, 'mount id')}/wait" if mount_id else f"{base}/wait"
 
 
+def _s3_credential_body(volume: Optional[str], prefix: Optional[str], access: Optional[str], ttl_seconds: Optional[int],
+                        max_object_bytes: Optional[int], content_types: Optional[List[str]]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {}
+    for k, v in (("volume", volume), ("prefix", prefix), ("access", access), ("ttl_seconds", ttl_seconds),
+                 ("max_object_bytes", max_object_bytes), ("content_types", content_types)):
+        if v is not None:
+            body[k] = v
+    return body
+
+
 def _volume_segment(name_or_id: str) -> str:
     v = str(name_or_id or "")
     if not _VOLUME_ID.match(v) and not _VOLUME_NAME.match(v):
@@ -1425,6 +1435,25 @@ class _Volumes:
         """This org's volume limits and current usage."""
         return dict(self._c.request("GET", "/v1/volumes/limits"))
 
+    def s3_credentials(self, *, volume: Optional[str] = None, prefix: Optional[str] = None,
+                       access: Optional[str] = None, ttl_seconds: Optional[int] = None,
+                       max_object_bytes: Optional[int] = None, content_types: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Credentials for the volume S3 API (volumes are buckets, file paths are keys). With no
+        arguments: this API key's own credential. With ``volume``: a scoped credential for that one
+        bucket, keys under ``prefix``, ``access`` ``"read"`` (default) or ``"read-write"``, expiring
+        after ``ttl_seconds`` (default 3600, at most 604800), and optionally the largest object and
+        the Content-Types a write may have. It dies with this key, its expiry, or the volume."""
+        return dict(self._c.request("POST", "/v1/volumes/s3-credentials", json=_s3_credential_body(
+            volume, prefix, access, ttl_seconds, max_object_bytes, content_types)))
+
+    def s3_config(self, name_or_id: str) -> Dict[str, Any]:
+        """A volume's S3 bucket configuration: ``cors``, ``lifecycle`` and ``upload`` limits (``{}`` for none)."""
+        return dict(self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config"))
+
+    def set_s3_config(self, name_or_id: str, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Replace a volume's S3 bucket configuration; ``None`` or ``{}`` clears it."""
+        return dict(self._c.request("PUT", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config", json=config or {}))
+
 
 class SandboxVolume:
     """One mount on one sandbox, addressed by mount path (or ``vm_…`` id).
@@ -2062,6 +2091,18 @@ class _AsyncVolumes:
 
     async def limits(self) -> Dict[str, Any]:
         return dict(await self._c.request("GET", "/v1/volumes/limits"))
+
+    async def s3_credentials(self, *, volume: Optional[str] = None, prefix: Optional[str] = None,
+                             access: Optional[str] = None, ttl_seconds: Optional[int] = None,
+                             max_object_bytes: Optional[int] = None, content_types: Optional[List[str]] = None) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", "/v1/volumes/s3-credentials", json=_s3_credential_body(
+            volume, prefix, access, ttl_seconds, max_object_bytes, content_types)))
+
+    async def s3_config(self, name_or_id: str) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config"))
+
+    async def set_s3_config(self, name_or_id: str, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return dict(await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config", json=config or {}))
 
 
 class AsyncSandboxVolume(SandboxVolume):
