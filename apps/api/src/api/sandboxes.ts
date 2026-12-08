@@ -5113,10 +5113,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
-    // A sandbox warm-pool fill (sandboxPool.ts): platform inventory (metadata.pool, as a pooled browser's
-    // sandbox) until a create claims it, keyed by its bucket.
-    const poolMark = sandboxPoolMarkOf(c);
-    if (poolMark) raw.metadata = { ...raw.metadata, pool: true, pool_key: poolMark };
     // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
     const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
     // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
@@ -5124,6 +5120,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
     // A placement hint (browsers/preferHosts.ts), never the sandbox's own metadata.
     if (serviceMeta?.hostFloor) delete (raw.metadata as Record<string, unknown>).hostFloor;
+    // A sandbox warm-pool fill (sandboxPool.ts): platform inventory (metadata.pool, as a pooled browser's
+    // sandbox) until a create claims it, keyed by its bucket.
+    const poolMark = sandboxPoolMarkOf(c);
+    if (poolMark) raw.metadata = { ...raw.metadata, pool: true, pool_key: poolMark };
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
@@ -6172,8 +6172,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
         autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
         autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
-        // Checked just above (gateReason), as the regular path relies on it.
-        creditGate: false,
         caps: effectiveOrgPool(auth.orgId, await regionSupply()),
       }).catch((e) => { console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
       if (claimed) {
@@ -6188,7 +6186,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, via: 'pool',
           })));
         const timingLine = timing.line();
-        console.log(`[create-timing] ${claimed.id} org=${auth.orgId} host=${claimed.hostId} pool ${timingLine}`);
+        const poolTimingLog = `[create-timing] ${claimed.id} org=${auth.orgId} host=${claimed.hostId} pool ${timingLine}`;
+        console.log(poolTimingLog);
         recordCreateTiming({ sandboxId: claimed.id, orgId: auth.orgId, hostId: claimed.hostId ?? '', line: timingLine });
         const region = poolBucketRegion ?? publicRegionForDatacenter(claimed.region);
         return c.json({

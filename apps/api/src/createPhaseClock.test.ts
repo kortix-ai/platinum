@@ -60,6 +60,8 @@ test('the create handler marks its phases in order and logs before it waits', ()
     "timing.mark('p_volhome');",
     "timing.mark('p_residency');",
     "timing.mark('p_credit');",
+    // a create of a granted org taken from its sandbox warm pool (sandboxPool.ts) logs and answers here
+    "timing.mark('pool_claim');",
     // p_mounts, split by step (Kortix: p_mounts p50 316-393 ms, 39% of its create time, 2026-10-29)
     "timing.mark('pm_tplcaps');",
     "timing.mark('p_mounts');",

@@ -28,11 +28,9 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { regionState } from './db/schema';
 import { cfgJson, K, orgPoolLimits } from './config';
-import { fillBudget, maxRegionShare, minFreeVcpu, regionRoom, type RegionRoom } from './browsers/poolCapacity';
-import { pgTextArray } from './scheduler';
+import type { RegionRoom } from './browsers/poolCapacity';
 import { PT_REGION } from './cpRegion';
 import { refuseWhen, refusalDetail, pipelinedTransaction } from './db/pipeline';
-import { creditGateRefusal } from './billingGate';
 import type { AuthCtx } from './auth';
 
 /** The most ready sandboxes one org may be given per bucket. */
@@ -213,8 +211,6 @@ export type ClaimFields = {
   autoDeleteDays: number | null;
   autoResume: boolean;
   expiresAt: Date | null;
-  /** Check the org's credit gate in the claim's round trip (billingGate.ts creditGateRefusal). */
-  creditGate: boolean;
   /** The org's resource caps now (orgPool.ts effectiveOrgPool). */
   caps: { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number };
 };
@@ -234,7 +230,6 @@ export type Claimed = { id: string; hostId: string | null; region: string | null
 export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFields): Promise<Claimed | null> {
   const now = new Date().toISOString();
   const lock = sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`;
-  const gate = f.creditGate ? creditGateRefusal(orgId) : null;
   // The caller's metadata over the fill's own (its reserved keys stay), the pool marks off. A name another
   // live sandbox of the org holds fails the claim (the partial unique index): the regular path answers 409.
   const claim = sql`
@@ -270,7 +265,7 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
   const room = sql`SELECT ${refuseWhen(sql`r.admitted IS NOT TRUE`, sql`'no_room ' || coalesce(r.admitted::text, 'none')`)} AS refused
     FROM (SELECT (SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
       ${f.caps.maxTotalCpu}::bigint, ${f.caps.maxTotalRamMb}::bigint, ${f.caps.maxTotalDiskGb}::bigint) LIMIT 1) AS admitted) r`;
-  const checks: SQL[] = [lock, ...(gate ? [gate] : [])];
+  const checks: SQL[] = [lock];
   try {
     return await pipelinedTransaction(db, async (tx) => {
       const answers = await tx.send([...checks, claim, room], { commit: true });
@@ -296,7 +291,7 @@ export async function pooledSandboxes(orgIds: string[]): Promise<PooledSandbox[]
   if (!orgIds.length) return [];
   const rows = await db.execute(sql`
     SELECT id, org_id, metadata->>'pool_key' AS key, state, created_at, cpu, host_id IS NOT NULL AS placed FROM sandboxes
-     WHERE org_id = ANY(${pgTextArray(orgIds)}::text[]) AND deleted_at IS NULL
+     WHERE org_id IN (${sql.join(orgIds.map((o) => sql`${o}`), sql`, `)}) AND deleted_at IS NULL
        AND metadata->>'pool' = 'true' AND metadata ? 'pool_key'`) as Array<{ id: string; org_id: string; key: string; state: string; created_at: Date | string; cpu: number; placed: boolean }>;
   return rows.map((r) => ({ id: r.id, orgId: r.org_id, key: r.key, state: r.state, createdAt: new Date(r.created_at), cpu: Number(r.cpu), placed: !!r.placed }));
 }
@@ -368,6 +363,8 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
   const kept = rows.filter((p) => !retired.includes(p.id));
   const needs = fillsNeeded(wanted, kept, sandboxWarmPoolSize);
   if (!needs.length) return { retired, started: 0, budget: 0 };
+  // Read only here, on the leader: the create route that imports this module never needs it.
+  const { fillBudget, maxRegionShare, minFreeVcpu, regionRoom } = await import('./browsers/poolCapacity');
   const room = await (deps.room ?? regionRoom)().catch(() => ({ allocatable: 0, free: 0 }));
   const pooledCpu = kept.reduce((a, p) => a + (p.cpu ?? 0), 0);
   const unplacedCpu = kept.reduce((a, p) => a + (p.placed ? 0 : (p.cpu ?? 0)), 0);
@@ -432,6 +429,7 @@ export async function routeDeps(): Promise<KeeperDeps> {
     retire: async (orgId, id, why) => {
       // Claimed meanwhile: it is the caller's now, never deleted.
       if (!await retirePooled(orgId, id)) return false;
+      // DESTROY(sandbox-pool-retire): a pooled sandbox no create claimed (retirePooled marked it while still pooled).
       const res = await internalRequest(poolAuth(orgId), 'DELETE', `/${id}`);
       if (res.status >= 300 && res.status !== 404) throw new Error(`delete answered ${res.status}`);
       console.log(`[sandbox-pool] retired ${id} (${orgId}): ${why}`);
