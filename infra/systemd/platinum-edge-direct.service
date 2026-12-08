@@ -27,6 +27,10 @@ Environment=EDGE_ROLE=direct
 # Its own WebSocket relay budget, inside its own MemoryMax (apps/edge/src/wsBudget.ts).
 Environment=PT_EDGE_WS_BUDGET_BYTES=536870912
 ExecStart=/usr/local/bin/bun run src/server.ts
+# The direct listener's key and certificate (apps/edge/src/directCert.ts): /var/lib/platinum-edge,
+# owned by the edge's user and closed to everyone else. The key never leaves this host.
+StateDirectory=platinum-edge
+StateDirectoryMode=0700
 Restart=always
 RestartSec=2
 OOMScoreAdjust=800

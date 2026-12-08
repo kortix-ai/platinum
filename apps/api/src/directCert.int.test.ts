@@ -13,14 +13,16 @@ const { dbTest, intPg, DB_READY } = await import('./test/integration');
 const { makeHost } = await import('./test/factories');
 const { hostsRoute } = await import('./api/hosts');
 const { K, __setConfigValueForTest } = await import('./config');
-const { requestDirectCert, readCertRecord, directCertConfig, acmeAccountKey, csrSpkiSha256, forgetDirectHost, certServes, CERT_KEY_PREFIX } = await import('./directCert');
+const { requestDirectCert, readCertRecord, directCertConfig, acmeAccountKey, csrSpkiSha256, forgetDirectHost, followHostAddress, reconcileDirectDns, certServes, CERT_KEY_PREFIX } = await import('./directCert');
+const { directRecordComment } = await import('./cloudflareDns');
 const { newHostKey, toB64u } = await import('../../edge/src/csr');
 const { makeTestCa } = await import('../../edge/src/testCa.fixture');
 
 let pg: ReturnType<typeof postgres> | null = null;
 let host = '', label = '';
-const SUFFIX = 'h.sbx-int.platinum.dev';
-const config = { ok: true as const, token: 't', zone: 'platinum.dev', suffix: SUFFIX, directoryUrl: 'https://acme.test/dir', accountKey: acmeAccountKey({ PT_SECRETS_KEY: '6f'.repeat(32) })! };
+// The direct domain is its own registrable domain (directSuffix.ts), in its own zone.
+const SUFFIX = 'h.direct-int.example';
+const config = { ok: true as const, token: 't', zone: 'direct-int.example', suffix: SUFFIX, directoryUrl: 'https://acme.test/dir', accountKey: acmeAccountKey({ PT_SECRETS_KEY: '6f'.repeat(32) })! };
 const ca = makeTestCa();
 const orders: string[] = [];
 const moves: string[] = [];
@@ -121,7 +123,97 @@ dbTest('the route: a host key as itself only; the row goes with the host', async
   const res = await post('/self/direct-cert');
   expect(res.status).toBe(503);
   expect(await res.json()).toMatchObject({ reason: 'direct-certs-unconfigured' });
-  expect(directCertConfig({ PT_SBX_DOMAIN: 'sbx.example.com' })).toMatchObject({ ok: false, why: 'PT_CLOUDFLARE_DNS_TOKEN is unset' });
-  await forgetDirectHost(host, { ok: false, why: 'test' });
-  expect(await readCertRecord(host)).toBeNull();
+});
+
+// ── security review of #4309 ──────────────────────────────────────────────────
+
+dbTest('the direct domain: never inside the dashboard\'s, the API\'s or the previews\' domain; the zone is its own', () => {
+  const base = { PT_CLOUDFLARE_DNS_TOKEN: 't', PT_SECRETS_KEY: '6f'.repeat(32), PT_COOKIE_DOMAIN: '.platinum.dev', PT_SBX_DOMAIN: 'sbx.platinum.dev' };
+  // The old design: names under the sandbox domain, the token on the whole platinum.dev zone.
+  const old = directCertConfig({ ...base, PT_DIRECT_SUFFIX: 'h.sbx.platinum.dev' });
+  expect(old.ok).toBe(false);
+  expect((old as { why: string }).why).toContain('inside platinum.dev');
+  expect((directCertConfig({ ...base }) as { why: string }).why).toContain('PT_DIRECT_SUFFIX is unset');
+  expect(directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX })).toMatchObject({ ok: true, suffix: SUFFIX, zone: 'direct-int.example' });
+  // A zone the suffix is not in (the dashboard's) is refused too.
+  expect((directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX, PT_CLOUDFLARE_ZONE: 'platinum.dev' }) as { why: string }).why).toContain('is not the zone of');
+});
+
+type Rec = { id: string; name: string; content: string; type: string; comment?: string | null };
+function fakeDns(records: Rec[] = [], opts: { failRemoves?: number; onRemove?: () => Promise<void> } = {}) {
+  const calls: string[] = [];
+  let fails = opts.failRemoves ?? 0;
+  return {
+    calls, records,
+    dns: {
+      async removeA(name: string) { calls.push(`removeA ${name}`); await opts.onRemove?.(); if (fails-- > 0) throw new Error('Cloudflare 502'); return 1; },
+      async upsertA(name: string, ip: string, comment?: string) { calls.push(`upsertA ${name} ${ip} ${comment}`); return 'updated' as const; },
+      async listA() { calls.push('listA'); return records; },
+      async deleteA(r: Rec) { calls.push(`deleteA ${r.name}`); },
+    },
+  };
+}
+const seedIssued = (h: string, ip: string, name = `*.${h.replace(/^host_/, '').toLowerCase()}.${SUFFIX}`) => pg!`
+  INSERT INTO region_state (key, value, updated_by, updated_at)
+  VALUES (${CERT_KEY_PREFIX + h}, ${JSON.stringify({ name, status: 'issued', spki: 'x', ip, certificate: 'c', not_after: new Date(Date.now() + 60 * 86400_000).toISOString(), started_at: new Date().toISOString(), orders: [] })}::jsonb, 'test', now())
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+
+dbTest('a host that leaves: its A record goes first, retried, and the row only after; no DNS configuration or a failing Cloudflare keeps the row', async () => {
+  const gone = 'host_01KDCERTG0NE00000000000000';
+  await seedIssued(gone, '203.0.113.50');
+  // No DNS configuration: the record cannot be removed, so the row that says it exists stays.
+  expect(await forgetDirectHost(gone, { config: { ok: false, why: 'test' } })).toBe('kept');
+  expect(await readCertRecord(gone)).not.toBeNull();
+  // Cloudflare keeps failing: three attempts, the row stays.
+  const down = fakeDns([], { failRemoves: 99 });
+  expect(await forgetDirectHost(gone, { config, dns: down.dns as any, sleep: async () => {} })).toBe('kept');
+  expect(down.calls.filter((c) => c.startsWith('removeA')).length).toBe(3);
+  expect(await readCertRecord(gone)).not.toBeNull();
+  // Two failures, then it goes: the record while the row still exists, then the row.
+  let rowAtRemoval: unknown = 'unset';
+  const flaky = fakeDns([], { failRemoves: 2, onRemove: async () => { rowAtRemoval = await readCertRecord(gone); } });
+  expect(await forgetDirectHost(gone, { config, dns: flaky.dns as any, sleep: async () => {} })).toBe('removed');
+  expect(flaky.calls).toEqual(Array(3).fill(`removeA *.${gone.replace(/^host_/, '').toLowerCase()}.${SUFFIX}`));
+  expect(rowAtRemoval).not.toBeNull();
+  expect(await readCertRecord(gone)).toBeNull();
+  // A host that never had a direct name: nothing to do, no DNS call.
+  const none = fakeDns();
+  expect(await forgetDirectHost(gone, { config, dns: none.dns as any })).toBe('none');
+  expect(none.calls).toEqual([]);
+});
+
+dbTest('a host that registers on a new address: its A record follows at once, tagged with its region and host', async () => {
+  await seedIssued(host, '203.0.113.97');
+  await pg!`UPDATE hosts SET public_ip = '198.51.100.23' WHERE id = ${host}`;
+  try {
+    const f = fakeDns();
+    expect(await followHostAddress(host, { config, dns: f.dns as any, region: 'eu-west' })).toBe('moved');
+    expect(f.calls).toEqual([`upsertA *.${label}.${SUFFIX} 198.51.100.23 ${directRecordComment('eu-west', host)}`]);
+    expect((await readCertRecord(host))!.ip).toBe('198.51.100.23');
+    expect(await followHostAddress(host, { config, dns: f.dns as any })).toBe('unchanged');
+  } finally { await pg!`UPDATE hosts SET public_ip = '203.0.113.97' WHERE id = ${host}`; }
+});
+
+dbTest('the reconciler: this region\'s records of gone hosts deleted, old addresses moved, other regions\' and untagged records left alone, gone hosts\' rows forgotten', async () => {
+  const gone = 'host_01KDCERTG0NE00000000000001';
+  const goneLabel = gone.replace(/^host_/, '').toLowerCase();
+  await seedIssued(host, '198.51.100.9');
+  await seedIssued(gone, '203.0.113.51');
+  const recs: Rec[] = [
+    { id: '1', type: 'A', name: `*.${label}.${SUFFIX}`, content: '198.51.100.9', comment: directRecordComment('', host) },
+    { id: '2', type: 'A', name: `*.${goneLabel}.${SUFFIX}`, content: '203.0.113.51', comment: directRecordComment('', gone) },
+    { id: '3', type: 'A', name: `*.elsewhere.${SUFFIX}`, content: '192.0.2.1', comment: directRecordComment('us-east', 'host_elsewhere') },
+    { id: '4', type: 'A', name: `*.legacy.${SUFFIX}`, content: '192.0.2.2', comment: null },
+  ];
+  const f = fakeDns(recs);
+  const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', sleep: async () => {} });
+  expect(r).toMatchObject({ deleted: [`*.${goneLabel}.${SUFFIX}`], moved: [`*.${label}.${SUFFIX}`], forgotten: [gone], foreign: 1, untagged: 1 });
+  expect(f.calls).toContain(`upsertA *.${label}.${SUFFIX} 203.0.113.97 ${directRecordComment('', host)}`);
+  expect(f.calls.some((c) => c.includes('elsewhere') || c.includes('legacy'))).toBe(false);
+  expect((await readCertRecord(host))!.ip).toBe('203.0.113.97');
+  expect(await readCertRecord(gone)).toBeNull();
+  // Without DNS configuration it does nothing at all.
+  const idle = fakeDns(recs);
+  expect((await reconcileDirectDns({ config: { ok: false, why: 'no token' }, dns: idle.dns as any })).skipped).toBe('no token');
+  expect(idle.calls).toEqual([]);
 });
