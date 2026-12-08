@@ -544,6 +544,9 @@ chmod 0600 /etc/platinum/edge-proxy.env
 # CONTROL_PLANE_URL + ADMIN_TOKEN, from host.env — without them the edge cannot auto-resume a stopped sandbox.
 "$REPO_DIR/infra/scripts/render-edge-env.sh" /etc/platinum/host.env /etc/platinum/edge-proxy.env
 install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
+# The direct listener's own unit (apps/edge/src/directListener.ts): installed, enabled only by an
+# operator turning direct routing on for this host.
+install -m 0644 infra/systemd/platinum-edge-direct.service /etc/systemd/system/
 # OnFailure alert unit for the edge-proxy (oneshot). Referenced by
 # platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
 # alert silently does nothing. No-op unless PT_ONFAILURE_URL is in host.env.

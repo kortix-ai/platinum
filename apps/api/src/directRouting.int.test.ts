@@ -12,6 +12,10 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 
 process.env.EDGE_HMAC_SECRET ??= 'direct-routing-int-' + 'x'.repeat(40);
+// Direct names on their own registrable domain (directSuffix.ts), never the dashboard's.
+const SUFFIX = 'h.direct-int.example';
+process.env.PT_DIRECT_SUFFIX = SUFFIX;
+process.env.PT_COOKIE_DOMAIN = '.platinum.dev';
 
 const metered: string[] = [];
 const realMeter = await import('./requestMeter');
@@ -47,7 +51,7 @@ async function call(path: string, body: unknown) {
 const shortOf = (id: string) => id.replace(/^sbx_/, '').toLowerCase();
 const admit = (host: string, sbx: string, port: number, token: string, upgrade = false) => {
   asHost(host);
-  return call('/self/direct-admit', { short_id: shortOf(sbx), port, token, upgrade });
+  return call('/self/direct-admit', { short_id: shortOf(sbx), port, token, upgrade, suffix: SUFFIX });
 };
 const sync = (host: string, body: unknown) => { asHost(host); return call('/self/direct-sync', body); };
 
@@ -204,9 +208,52 @@ dbTest('the grant off closes open sockets at the next sync; metering and activit
 dbTest('only a host key, and only as itself', async () => {
   const t = await mintHmacToken(sA, 8080, 600);
   currentAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'admin', hostId: null, scopes: ['*'] };
-  expect((await call('/self/direct-admit', { short_id: shortOf(sA), port: 8080, token: t })).status).toBe(403);
+  expect((await call('/self/direct-admit', { short_id: shortOf(sA), port: 8080, token: t, suffix: SUFFIX })).status).toBe(403);
   asHost(h2);
-  expect((await call(`/${h1}/direct-admit`, { short_id: shortOf(sA), port: 8080, token: t })).status).toBe(403);
+  expect((await call(`/${h1}/direct-admit`, { short_id: shortOf(sA), port: 8080, token: t, suffix: SUFFIX })).status).toBe(403);
   asHost(h1);
   expect((await call('/self/direct-sync', { sockets: [{ sandbox: 'not-an-id', port: 1, token: 'x', count: 1 }] })).status).toBe(400);
+});
+
+dbTest('the direct domain: unset, inside the dashboard\'s domain, or not the edge\'s, every admission is refused and open sockets close', async () => {
+  const t = await mintHmacToken(sA, 8080, 600);
+  asHost(h1);
+  const ask = (suffix: string) => call('/self/direct-admit', { short_id: shortOf(sA), port: 8080, token: t, upgrade: false, suffix });
+  expect((await ask(SUFFIX)).status).toBe(200);
+  // The edge serves another domain than this CP's.
+  expect((await ask('h.someone-else.example')).json.reason).toBe('direct-suffix-refused');
+  try {
+    // A suffix under the dashboard cookie's domain: refused even when the edge agrees.
+    process.env.PT_DIRECT_SUFFIX = 'h.sbx.platinum.dev';
+    expect((await ask('h.sbx.platinum.dev')).json.reason).toBe('direct-suffix-refused');
+    expect((await sync(h1, { sockets: [{ sandbox: sA, port: 8080, token: t, count: 1 }] })).json.close)
+      .toEqual([{ sandbox: sA, port: 8080, token: t, reason: 'direct-suffix-refused' }]);
+    delete process.env.PT_DIRECT_SUFFIX;
+    expect((await ask(SUFFIX)).json.reason).toBe('direct-suffix-refused');
+  } finally { process.env.PT_DIRECT_SUFFIX = SUFFIX; }
+});
+
+dbTest('one org\'s admissions are held to its own bucket, so it cannot use up a host\'s', async () => {
+  process.env.PT_DIRECT_ADMIT_ORG_RATE_PER_S = '0.001';
+  process.env.PT_DIRECT_ADMIT_ORG_BURST = '2';
+  try {
+    const id = await sandboxOn(orgA, h1, [8080]);
+    const codes: number[] = [];
+    for (let i = 0; i < 4; i++) codes.push((await admit(h1, id, 8080, await mintHmacToken(id, 8080, 600 + i))).status);
+    // The bucket is per org and per process: earlier tests may have spent some of orgA's.
+    expect(codes.filter((c) => c === 429).length).toBeGreaterThanOrEqual(2);
+    expect(codes.at(-1)).toBe(429);
+    // Another org is unaffected.
+    expect((await admit(h1, sB, 8080, await mintHmacToken(sB, 8080, 600))).json.reason).toBe('direct-not-granted');
+  } finally { delete process.env.PT_DIRECT_ADMIT_ORG_RATE_PER_S; delete process.env.PT_DIRECT_ADMIT_ORG_BURST; }
+});
+
+dbTest('metering: every request a sync reports is metered; a sync reporting past the per-sync limit is refused, not truncated', async () => {
+  // From h2 about its own sandbox: h1's sync budget (2/s) is spent by the tests above.
+  metered.length = 0;
+  expect((await sync(h2, { served: { [sElsewhere]: 10_000 } })).status).toBe(200);
+  expect(metered.filter((x) => x === sElsewhere).length).toBe(10_000);
+  metered.length = 0;
+  expect((await sync(h2, { served: { [sElsewhere]: 10_001 } })).status).toBe(400);
+  expect(metered.length).toBe(0);
 });
