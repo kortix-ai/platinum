@@ -15,10 +15,10 @@ const { hostsRoute } = await import('./api/hosts');
 const { K, __setConfigValueForTest } = await import('./config');
 const { requestDirectCert, readCertRecord, directCertConfig, acmeAccountKey, csrSpkiSha256, forgetDirectHost, followHostAddress, reconcileDirectDns, certServes, CERT_KEY_PREFIX } = await import('./directCert');
 const { directRecordComment } = await import('./cloudflareDns');
-const { issueWith } = await import('./directCert');
-// This CP's tag: lane, region, suffix (cloudflareDns.ts directRecordComment).
-const LANE = 'int';
-const mine = (hostId: string) => directRecordComment({ lane: LANE, region: 'single', suffix: SUFFIX, hostId });
+const { issueWith, authorizedCaa, ACME_ACCOUNT_KEY } = await import('./directCert');
+// This CP's tag: installation, region, suffix (cloudflareDns.ts directRecordComment).
+const INSTALL = 'pt-int';
+const mine = (hostId: string) => directRecordComment({ install: INSTALL, region: 'single', suffix: SUFFIX, hostId });
 const { newHostKey, toB64u } = await import('../../edge/src/csr');
 const { makeTestCa } = await import('../../edge/src/testCa.fixture');
 
@@ -26,7 +26,7 @@ let pg: ReturnType<typeof postgres> | null = null;
 let host = '', label = '';
 // The direct domain is its own registrable domain (directSuffix.ts), in its own zone.
 const SUFFIX = 'h.direct-int.example';
-const config = { ok: true as const, token: 't', zone: 'direct-int.example', suffix: SUFFIX, directoryUrl: 'https://acme.test/dir', accountKey: acmeAccountKey({ PT_SECRETS_KEY: '6f'.repeat(32) })! };
+const config = { ok: true as const, token: 't', zone: 'direct-int.example', suffix: SUFFIX, installation: 'pt-int', directoryUrl: 'https://acme.test/dir', accountKey: acmeAccountKey({ PT_SECRETS_KEY: '6f'.repeat(32) })! };
 const ca = makeTestCa();
 const orders: string[] = [];
 const moves: string[] = [];
@@ -132,13 +132,18 @@ dbTest('the route: a host key as itself only; the row goes with the host', async
 // ── security review of #4309 ──────────────────────────────────────────────────
 
 dbTest('the direct domain: never inside the dashboard\'s, the API\'s or the previews\' domain; the zone is its own', () => {
-  const base = { PT_CLOUDFLARE_DNS_TOKEN: 't', PT_SECRETS_KEY: '6f'.repeat(32), PT_COOKIE_DOMAIN: '.platinum.dev', PT_SBX_DOMAIN: 'sbx.platinum.dev' };
+  const base = { PT_CLOUDFLARE_DNS_TOKEN: 't', PT_SECRETS_KEY: '6f'.repeat(32), PT_COOKIE_DOMAIN: '.platinum.dev', PT_SBX_DOMAIN: 'sbx.platinum.dev', PT_DIRECT_INSTALLATION_ID: 'pt-int' };
   // The old design: names under the sandbox domain, the token on the whole platinum.dev zone.
   const old = directCertConfig({ ...base, PT_DIRECT_SUFFIX: 'h.sbx.platinum.dev' });
   expect(old.ok).toBe(false);
   expect((old as { why: string }).why).toContain('inside platinum.dev');
   expect((directCertConfig({ ...base }) as { why: string }).why).toContain('PT_DIRECT_SUFFIX is unset');
-  expect(directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX })).toMatchObject({ ok: true, suffix: SUFFIX, zone: 'direct-int.example' });
+  expect(directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX })).toMatchObject({ ok: true, suffix: SUFFIX, zone: 'direct-int.example', installation: 'pt-int' });
+  // No installation id (no profile sets one by default): nothing is ordered or reconciled.
+  for (const id of [undefined, '', 'x', 'Has Space']) {
+    const c = directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX, PT_DIRECT_INSTALLATION_ID: id });
+    expect({ id, ok: c.ok, why: (c as { why?: string }).why?.slice(0, 26) }).toEqual({ id, ok: false, why: 'PT_DIRECT_INSTALLATION_ID ' });
+  }
   // A zone the suffix is not in (the dashboard's) is refused too.
   expect((directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX, PT_CLOUDFLARE_ZONE: 'platinum.dev' }) as { why: string }).why).toContain('is not the zone of');
 });
@@ -191,8 +196,8 @@ dbTest('a host that registers on a new address: its A record follows at once, ta
   await pg!`UPDATE hosts SET public_ip = '198.51.100.23' WHERE id = ${host}`;
   try {
     const f = fakeDns();
-    expect(await followHostAddress(host, { config, dns: f.dns as any, region: 'eu-west', lane: LANE })).toBe('moved');
-    expect(f.calls).toEqual([`upsertA *.${label}.${SUFFIX} 198.51.100.23 ${directRecordComment({ lane: LANE, region: 'eu-west', suffix: SUFFIX, hostId: host })}`]);
+    expect(await followHostAddress(host, { config, dns: f.dns as any, region: 'eu-west' })).toBe('moved');
+    expect(f.calls).toEqual([`upsertA *.${label}.${SUFFIX} 198.51.100.23 ${directRecordComment({ install: INSTALL, region: 'eu-west', suffix: SUFFIX, hostId: host })}`]);
     expect((await readCertRecord(host))!.ip).toBe('198.51.100.23');
     expect(await followHostAddress(host, { config, dns: f.dns as any })).toBe('unchanged');
   } finally { await pg!`UPDATE hosts SET public_ip = '203.0.113.97' WHERE id = ${host}`; }
@@ -215,9 +220,9 @@ dbTest('the reconciler: only its own lane, region and suffix; gone hosts\' recor
       { id: '2', type: 'A', name: `*.${goneLabel}.${SUFFIX}`, content: '203.0.113.51', comment: mine(gone) },
       // Another region, another lane on the same suffix, another lane whose suffix nests under ours:
       // their hosts are not in this database, and none of it is this CP's.
-      { id: '3', type: 'A', name: `*.elsewhere.${SUFFIX}`, content: '192.0.2.1', comment: directRecordComment({ lane: LANE, region: 'us-east', suffix: SUFFIX, hostId: 'host_elsewhere' }) },
-      { id: '4', type: 'A', name: `*.stg1.${SUFFIX}`, content: '192.0.2.3', comment: directRecordComment({ lane: 'staging', region: 'single', suffix: SUFFIX, hostId: 'host_stg1' }) },
-      { id: '5', type: 'A', name: `*.stg2.${nested}`, content: '192.0.2.4', comment: directRecordComment({ lane: LANE, region: 'single', suffix: nested, hostId: 'host_stg2' }) },
+      { id: '3', type: 'A', name: `*.elsewhere.${SUFFIX}`, content: '192.0.2.1', comment: directRecordComment({ install: INSTALL, region: 'us-east', suffix: SUFFIX, hostId: 'host_elsewhere' }) },
+      { id: '4', type: 'A', name: `*.stg1.${SUFFIX}`, content: '192.0.2.3', comment: directRecordComment({ install: 'pt-staging', region: 'single', suffix: SUFFIX, hostId: 'host_stg1' }) },
+      { id: '5', type: 'A', name: `*.stg2.${nested}`, content: '192.0.2.4', comment: directRecordComment({ install: INSTALL, region: 'single', suffix: nested, hostId: 'host_stg2' }) },
       // Untagged, the old region-only tag, and one of ours that is not exactly a host's wildcard.
       { id: '6', type: 'A', name: `*.legacy.${SUFFIX}`, content: '192.0.2.2', comment: null },
       { id: '7', type: 'A', name: `*.old.${SUFFIX}`, content: '192.0.2.5', comment: 'platinum direct routing region=single host=host_old' },
@@ -225,7 +230,7 @@ dbTest('the reconciler: only its own lane, region and suffix; gone hosts\' recor
       // `back` has an issued certificate and no record at all.
     ];
     const f = fakeDns(recs);
-    const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', lane: LANE, sleep: async () => {} });
+    const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', sleep: async () => {} });
     expect(r).toMatchObject({ deleted: [`*.${goneLabel}.${SUFFIX}`], moved: [`*.${label}.${SUFFIX}`], created: [`*.${back.replace(/^host_/, '').toLowerCase()}.${SUFFIX}`], forgotten: [gone], foreign: 3, untagged: 2, odd: 1 });
     expect(f.calls).toContain(`upsertA *.${label}.${SUFFIX} 203.0.113.97 ${mine(host)}`);
     expect(f.calls).toContain(`upsertA *.${back.replace(/^host_/, '').toLowerCase()}.${SUFFIX} 203.0.113.60 ${mine(back)}`);
@@ -246,7 +251,7 @@ dbTest('the reconciler: only its own lane, region and suffix; gone hosts\' recor
 dbTest('an order first keeps a CAA record at the suffix that lets only this ACME account issue, and only by DNS-01', async () => {
   const calls: string[] = [];
   const dns = {
-    async ensureCaa(v: string) { calls.push(`caa ${v}`); return 2; },
+    async ensureCaa(v: string, install: string) { calls.push(`caa ${install} ${v}`); return { added: 2, removed: 0 }; },
     async upsertA(n: string, ip: string) { calls.push(`A ${n} ${ip}`); return 'created' as const; },
     async addTxt() {}, async removeTxt() { return 0; },
   };
@@ -255,6 +260,68 @@ dbTest('an order first keeps a CAA record at the suffix that lets only this ACME
     async issue() { calls.push('order'); return 'PEM'; },
   };
   const le = { ...config, directoryUrl: 'https://acme-v02.api.letsencrypt.org/directory' };
-  expect(await issueWith({ hostId: host, name: `*.${label}.${SUFFIX}`, ip: '203.0.113.97', csr: new Uint8Array([1]), config: le }, { dns: dns as any, acme: acme as any })).toBe('PEM');
-  expect(calls).toEqual(['account', 'caa letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/42; validationmethods=dns-01', `A *.${label}.${SUFFIX} 203.0.113.97`, 'order']);
+  const remembered: unknown[] = [];
+  expect(await issueWith({ hostId: host, name: `*.${label}.${SUFFIX}`, ip: '203.0.113.97', csr: new Uint8Array([1]), config: le }, { dns: dns as any, acme: acme as any, remember: async (a) => { remembered.push(a); } })).toBe('PEM');
+  expect(calls).toEqual(['account', 'caa pt-int letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/42; validationmethods=dns-01', `A *.${label}.${SUFFIX} 203.0.113.97`, 'order']);
+  expect(remembered).toEqual([{ uri: 'https://acme-v02.api.letsencrypt.org/acme/acct/42', issuer: 'letsencrypt.org' }]);
+});
+
+// ── round-3 security review of #4309 ──────────────────────────────────────────
+
+dbTest('lost and gone hosts have no direct name: their records go, a lost host keeps its row, a gone one is forgotten', async () => {
+  const lost = 'host_01KDCERTL0ST000000000000000', gone = 'host_01KDCERTG0NE00000000000002';
+  const lbl = (h: string) => h.replace(/^host_/, '').toLowerCase();
+  for (const [h, st] of [[lost, 'lost'], [gone, 'gone']] as const) {
+    await pg!`DELETE FROM hosts WHERE id = ${h}`;
+    await makeHost(pg as any, { id: h, state: 'ready' });
+    await pg!`UPDATE hosts SET state = ${st}, public_ip = '203.0.113.70' WHERE id = ${h}`;
+    await seedIssued(h, '203.0.113.70');
+  }
+  try {
+    const recs: Rec[] = [
+      { id: 'l', type: 'A', name: `*.${lbl(lost)}.${SUFFIX}`, content: '203.0.113.70', comment: mine(lost) },
+      { id: 'g', type: 'A', name: `*.${lbl(gone)}.${SUFFIX}`, content: '203.0.113.70', comment: mine(gone) },
+    ];
+    const f = fakeDns(recs);
+    const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', sleep: async () => {}, caa: async () => [] });
+    // (Rows other tests left in this database may be forgotten in the same pass.)
+    expect(r.deleted.sort()).toEqual([`*.${lbl(gone)}.${SUFFIX}`, `*.${lbl(lost)}.${SUFFIX}`].sort());
+    expect(r.created.filter((n) => n.includes(lbl(lost)) || n.includes(lbl(gone)))).toEqual([]);
+    expect(r.forgotten).toContain(gone);
+    expect(r.forgotten).not.toContain(lost);
+    expect(await readCertRecord(lost)).not.toBeNull();
+    expect(await readCertRecord(gone)).toBeNull();
+  } finally {
+    for (const h of [lost, gone]) { await pg!`DELETE FROM region_state WHERE key = ${CERT_KEY_PREFIX + h}`; await pg!`DELETE FROM hosts WHERE id = ${h}`; }
+  }
+});
+
+dbTest('CAA as the zone\'s nameservers serve it: anything but this account is alerted (Universal SSL adds its CAs once one CAA exists)', async () => {
+  const ours = 'letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/42; validationmethods=dns-01';
+  const alerts: string[] = [];
+  const f = fakeDns();
+  await pg!`DELETE FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`;
+  try {
+    expect((await authorizedCaa(config, f.dns as any, { caa: async () => [], alert: (m) => alerts.push(m) })).verdict).toBe('unchecked');
+    await pg!`INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${ACME_ACCOUNT_KEY}, ${pg!.json({ uri: 'https://acme-v02.api.letsencrypt.org/acme/acct/42', issuer: 'letsencrypt.org' } as any)}, 'test', now())`;
+    expect(await authorizedCaa(config, f.dns as any, { caa: async () => [{ critical: 0, issue: ours }, { critical: 0, issuewild: ours }], alert: (m) => alerts.push(m) })).toEqual({ verdict: 'ours-only' });
+    expect(alerts).toEqual([]);
+    const universal = [{ critical: 0, issue: ours }, { critical: 0, issue: 'letsencrypt.org' }, { critical: 0, issue: 'pki.goog; cansignhttpexchanges=yes' }, { critical: 0, issuewild: 'ssl.com' }];
+    const v = await authorizedCaa(config, f.dns as any, { caa: async () => universal, alert: (m) => alerts.push(m) });
+    expect(v).toEqual({ verdict: 'others-may-issue', others: ['letsencrypt.org', 'pki.goog; cansignhttpexchanges=yes', 'ssl.com'] });
+    expect(alerts.length).toBe(1);
+    expect(alerts[0]).toContain('Turn Universal SSL off on the direct zone');
+  } finally { await pg!`DELETE FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`; }
+});
+
+dbTest('a forget with a deadline answers \'kept\' when Cloudflare does not, and keeps the row', async () => {
+  const slow = 'host_01KDCERTSL0W00000000000000';
+  await seedIssued(slow, '203.0.113.80');
+  try {
+    const hang = { ...fakeDns().dns, removeA: () => new Promise<number>(() => {}) };
+    const t0 = Date.now();
+    expect(await forgetDirectHost(slow, { config, dns: hang as any, deadlineMs: 300 })).toBe('kept');
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(await readCertRecord(slow)).not.toBeNull();
+  } finally { await pg!`DELETE FROM region_state WHERE key = ${CERT_KEY_PREFIX + slow}`; }
 });

@@ -9,9 +9,10 @@
 // strictly under the suffix, and a delete removes only a record this module just looked up by that
 // exact name and type (or listed under the suffix). Nothing here can touch another name.
 //
-// Each A record's comment names the lane, region, suffix and host it was made for
-// (directRecordComment): a zone can be shared by regions, and by lanes whose suffixes nest (one's
-// equal to or under another's), and a reconciler (directCert.ts) touches only records it made.
+// Each A record's comment names the installation (PT_DIRECT_INSTALLATION_ID, one per lane and
+// deployment), region, suffix and host it was made for (directRecordComment): a zone can be shared
+// by regions, and by installations whose suffixes nest (one's equal to or under another's), and a
+// reconciler (directCert.ts) touches only records it made.
 //
 // The CP also keeps a CAA record at the suffix (ensureCaa): only its ACME account, only DNS-01, so
 // no one else (whoever later holds a host's released address included) can get a certificate for a
@@ -19,7 +20,16 @@
 
 const API = 'https://api.cloudflare.com/client/v4';
 
-export type CfDeps = { token: string; zone: string; suffix: string; fetchImpl?: typeof fetch };
+export type CfDeps = {
+  token: string; zone: string; suffix: string; fetchImpl?: typeof fetch;
+  /** Epoch ms no call may run past (each call's timeout is cut to what is left; none starts after). */
+  deadline?: number;
+};
+
+/** A Cloudflare API refusal, with its error codes (81058: an identical record already exists). */
+export class CfError extends Error {
+  constructor(m: string, readonly status: number, readonly codes: number[]) { super(m); this.name = 'CfError'; }
+}
 
 export class DnsRefused extends Error { constructor(m: string) { super(m); this.name = 'DnsRefused'; } }
 
@@ -29,19 +39,21 @@ export function underSuffix(name: string, suffix: string): boolean {
   return !!s && n.endsWith(`.${s}`) && n.length > s.length + 1 && /^[a-z0-9*_.-]+$/.test(n) && !n.includes('..');
 }
 
-export type RecordTag = { lane: string; region: string; suffix: string; hostId: string };
+export type RecordTag = { install: string; region: string; suffix: string; hostId: string };
 const tagPart = (v: string, dflt: string) => (v || dflt).toLowerCase().replace(/[^a-z0-9.-]/g, '-').slice(0, 63) || dflt;
 
-/** The comment on a host's A record: the lane, region and suffix it was made under, and the host. */
+/** The comment on a host's A record: the installation, region and suffix it was made under, and the host. */
 export function directRecordComment(t: RecordTag): string {
-  return `platinum direct routing lane=${tagPart(t.lane, 'dev')} region=${tagPart(t.region, 'single')} suffix=${t.suffix.toLowerCase()} host=${t.hostId}`;
+  return `platinum direct routing install=${tagPart(t.install, 'none')} region=${tagPart(t.region, 'single')} suffix=${t.suffix.toLowerCase()} host=${t.hostId}`;
 }
 /** What a record's comment names, or null for a record this code did not tag (or tagged before
- *  lanes and suffixes were named: left alone, never deleted). */
+ *  installations and suffixes were named: left alone, never deleted). */
 export function parseRecordComment(comment: string | null | undefined): RecordTag | null {
-  const m = /^platinum direct routing lane=([a-z0-9.-]+) region=([a-z0-9.-]+) suffix=([a-z0-9.-]+) host=([A-Za-z0-9_-]+)$/.exec(comment ?? '');
-  return m ? { lane: m[1]!, region: m[2]!, suffix: m[3]!, hostId: m[4]! } : null;
+  const m = /^platinum direct routing install=([a-z0-9.-]+) region=([a-z0-9.-]+) suffix=([a-z0-9.-]+) host=([A-Za-z0-9_-]+)$/.exec(comment ?? '');
+  return m ? { install: m[1]!, region: m[2]!, suffix: m[3]!, hostId: m[4]! } : null;
 }
+/** The comment on the CAA records one installation keeps at the suffix (ensureCaa). */
+export const caaComment = (install: string): string => `platinum direct routing caa install=${tagPart(install, 'none')}`;
 
 /** The CAA value that lets only this ACME account issue, and only with DNS-01 (RFC 8659, 8657). */
 export function caaValue(issuer: string, accountUri: string): string {
@@ -55,14 +67,19 @@ export function makeCloudflareDns(deps: CfDeps) {
   let zoneId: string | null = null;
 
   async function call(method: string, path: string, body?: unknown): Promise<any> {
+    const left = deps.deadline === undefined ? 15_000 : Math.min(15_000, deps.deadline - Date.now());
+    if (left <= 0) throw new CfError(`Cloudflare ${method} ${path.split('?')[0]}: deadline passed`, 0, []);
     const r = await doFetch(`${API}${path}`, {
       method,
       headers: { authorization: `Bearer ${deps.token}`, 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(left),
     });
-    const j = await r.json().catch(() => null) as { success?: boolean; result?: unknown; errors?: { message?: string }[] } | null;
-    if (!r.ok || !j?.success) throw new Error(`Cloudflare ${method} ${path.split('?')[0]}: ${r.status} ${(j?.errors ?? []).map((e) => e.message).join('; ').slice(0, 200)}`);
+    const j = await r.json().catch(() => null) as { success?: boolean; result?: unknown; errors?: { code?: number; message?: string }[] } | null;
+    if (!r.ok || !j?.success) {
+      const errs = j?.errors ?? [];
+      throw new CfError(`Cloudflare ${method} ${path.split('?')[0]}: ${r.status} ${errs.map((e) => e.message).join('; ').slice(0, 200)}`, r.status, errs.map((e) => Number(e.code)).filter(Number.isFinite));
+    }
     return j.result;
   }
 
@@ -130,23 +147,36 @@ export function makeCloudflareDns(deps: CfDeps) {
 
   /**
    * CAA `issue` and `issuewild` records at the suffix itself (inherited by every name under it)
-   * carrying `value` (caaValue): created when missing; records for other values (another region's
-   * account) are left, since any one that matches lets that account issue. Returns how many it made.
+   * carrying `value` (caaValue), under this installation's comment: made when missing ("an identical
+   * record already exists" counts as made), and this installation's records for any other value (an
+   * account or CA it no longer uses) removed. Records of other installations or regions, and any not
+   * written by this code, are left: authorizedCaa (directCert.ts) reports any that lets someone else
+   * issue. Returns how many records it added and removed.
    */
-  async function ensureCaa(value: string): Promise<number> {
+  async function ensureCaa(value: string, install: string): Promise<{ added: number; removed: number }> {
     const name = deps.suffix.toLowerCase().replace(/^\.+/, '');
     if (!/^[a-z0-9.-]+$/.test(name) || !name.includes('.')) throw new DnsRefused(`not a suffix: ${name}`);
     if (!/^[a-z0-9.-]+; accounturi=https:\/\/[!-~]+; validationmethods=dns-01$/.test(value)) throw new DnsRefused('not a CAA value this module writes');
+    const comment = caaComment(install);
     const z = await zone();
     const rows = (await call('GET', `/zones/${z}/dns_records?type=CAA&name=${encodeURIComponent(name)}&per_page=50`) as DnsRecord[])
       .filter((r) => r.type === 'CAA' && r.name.toLowerCase() === name);
-    let made = 0;
+    let added = 0, removed = 0;
     for (const tag of ['issue', 'issuewild']) {
       if (rows.some((r) => r.data?.tag === tag && r.data?.value === value)) continue;
-      await call('POST', `/zones/${z}/dns_records`, { type: 'CAA', name, ttl: 300, data: { flags: 0, tag, value }, comment: 'platinum direct routing (apps/api/src/directCert.ts)' });
-      made++;
+      try {
+        await call('POST', `/zones/${z}/dns_records`, { type: 'CAA', name, ttl: 300, data: { flags: 0, tag, value }, comment });
+        added++;
+      } catch (e) {
+        if (!(e instanceof CfError && e.codes.includes(81058))) throw e;
+      }
     }
-    return made;
+    for (const r of rows) {
+      if (r.comment !== comment || r.data?.value === value) continue;
+      await call('DELETE', `/zones/${z}/dns_records/${r.id}`);
+      removed++;
+    }
+    return { added, removed };
   }
 
   async function addTxt(name: string, value: string): Promise<void> {
