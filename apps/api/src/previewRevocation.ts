@@ -52,7 +52,23 @@ export function tokenRevoked(token: string): Promise<boolean> {
   return lookup;
 }
 
-export async function previewRevocationDenial(req: Request, isPublic: boolean, sandboxId: string): Promise<Response | null> {
+/** A revocation read started before the route was read (flags.browser_fast_cdp_connect: an upgrade whose
+ *  token this CP signed for the Host's sandbox, sandboxProxy.ts signedPreviewGrant): the token, the sandbox
+ *  its signature names, and the read's answer. */
+export type EarlyRevocation = { token: string; sbxId: string; revoked: Promise<boolean> };
+
+/** Starts the revocation read of `token` now, for previewRevocationDenial to answer from. Its own read, made
+ *  for this request (shared, like any, with a read of the same token already running): never an answer kept
+ *  from an earlier request. */
+export function startRevocationRead(token: string, sbxId: string): EarlyRevocation {
+  const revoked = tokenRevoked(token);
+  revoked.catch(() => {}); // judged (or left unread) by previewRevocationDenial
+  return { token, sbxId, revoked };
+}
+
+/** `early`: a read startRevocationRead started for this request. Used only for the very token and sandbox
+ *  judged here, once the same signature check has passed; else the read is made now, as without it. */
+export async function previewRevocationDenial(req: Request, isPublic: boolean, sandboxId: string, early?: EarlyRevocation): Promise<Response | null> {
   if (isPublic) return null;
   const token = extractPreviewToken(req.headers, new URL(req.url));
   if (!token) return null; // The edge rejects missing/invalid signatures.
@@ -63,7 +79,8 @@ export async function previewRevocationDenial(req: Request, isPublic: boolean, s
   const secret = previewTokenSecret();
   if (!secret || !(await previewTokenSignedFor(token, secret, sandboxId))) return null;
   try {
-    return (await tokenRevoked(token)) ? denied(404, 'bad-token') : null;
+    const revoked = early && early.token === token && early.sbxId === sandboxId ? early.revoked : tokenRevoked(token);
+    return (await revoked) ? denied(404, 'bad-token') : null;
   } catch {
     // Never turn an unavailable revocation catalogue into authorized traffic.
     return denied(503, 'revocation-unavailable');

@@ -47,6 +47,8 @@ MIN_WINDOW_S, MAX_PATCH_MB = 0.3, 512
 # came too late halves the delay, one that came too early doubles it. A miss with the host's own times aims the next
 # DELETE instead (next_delay).
 FIRST_DELAY_S, MIN_DELAY_S, MAX_DELAY_S = 0.5, 0.01, 8.0
+# An aim within this share of the bracket's width of one of its ends goes to the bracket's middle (step).
+BRACKET_MARGIN = 0.15
 ATTEMPTS = 8
 BUDGET_S = 1500         # no attempt starts after this; the whole check stays well under a run's wall cap
 BUILD_S = 600
@@ -334,6 +336,29 @@ def next_delay(delay_s, got):
     return round(min(MAX_DELAY_S, max(MIN_DELAY_S, d)), 4)
 
 
+def step(delay_s, got, lo, hi):
+    """The next DELETE's delay after a miss, and the bracket it now lies in: (delay, lo, hi). lo is the latest delay
+    that came too early, hi the latest that came too late. next_delay's aim (the host's times, or halving and
+    doubling) goes where it says while that is well inside the bracket; an aim at or near one of its ends goes to its
+    middle instead. Gate bc9c001b5 (2026-12-08): the window ran 0.19..0.25 s, and the aim swung between 0.18 (the
+    DELETE beat the enqueue) and 0.36 (the eviction after the writer) for all 8 attempts. Ends that cross (jitter)
+    drop the older one."""
+    if got["dir"] > 0:
+        lo = delay_s
+        if hi is not None and hi <= lo:
+            hi = None
+    elif got["dir"] < 0:
+        hi = delay_s
+        if lo is not None and lo >= hi:
+            lo = None
+    d = next_delay(delay_s, got)
+    if lo is not None and hi is not None:
+        margin = (hi - lo) * BRACKET_MARGIN
+        if not (lo + margin < d < hi - margin):
+            d = round((lo + hi) / 2, 4)
+    return d, lo, hi
+
+
 def next_patch_mb(patch_mb, window_s):
     """The next template's patch size: grown so its materialization lasts MIN_WINDOW_S when the last one ran
     shorter, never past MAX_PATCH_MB, never shrunk."""
@@ -423,7 +448,7 @@ def delete_during_materialize(ctx):
         if settings.prewarm_off():
             core.request_pause(ctx, CONFIG_REFRESH_S)
         _, src = shared_template(ctx)
-        whys, delay_s, patch_mb = [], FIRST_DELAY_S, PATCH_MB
+        whys, delay_s, patch_mb, lo, hi = [], FIRST_DELAY_S, PATCH_MB, None, None
         for i in range(ATTEMPTS):
             if time.time() - t0 > BUDGET_S:
                 whys.append(f"budget of {BUDGET_S}s spent")
@@ -437,7 +462,7 @@ def delete_during_materialize(ctx):
                 return
             whys.append(f"{delay_s:g}s: {got['why']}")
             ctx.note(f"attempt {i + 1}, DELETE after {delay_s:g}s: {got['why']}")
-            delay_s = next_delay(delay_s, got)
+            delay_s, lo, hi = step(delay_s, got, lo, hi)
             patch_mb = next_patch_mb(patch_mb, got.get("window_s"))
         raise Fail(f"no attempt met a writer (no deferral, no race reported): {'; '.join(whys)[:900]}")
     except BaseException as e:
