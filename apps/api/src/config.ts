@@ -213,7 +213,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   // TIER_RATE_FIELDS: a fraction of a create per second is a real setting.
   'spawnBurst', 'spawnIpBurst',
   // One org's write bucket (orgMutLimits): its burst. The rate is in TIER_RATE_FIELDS.
-  'mutBurst',
+  // s3MutBurst: the same for its S3 object writes (writeLimit.ts orgS3WriteDecision).
+  'mutBurst', 's3MutBurst',
   // Browsers: one org's CAPTCHA solves and their spend per UTC day (browsers/captcha.ts orgCaptchaCaps).
   'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
   // One org's /exec output cap in MiB (orgExecOutputMaxBytes). Typed here only;
@@ -222,7 +223,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 ]);
 
 // Rates: any non-negative finite number (0.5 creates/s tightens an abusive org).
-const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePerS']);
+const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePerS', 's3MutRatePerS']);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
@@ -376,8 +377,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserIdleTimeoutMinutes',
   // Spawn request rate for one org: orgSpawnLimits().
   'spawnRatePerS', 'spawnBurst', 'spawnIpRatePerS', 'spawnIpBurst',
-  // One org's write bucket: orgMutLimits().
-  'mutRatePerS', 'mutBurst',
+  // One org's write bucket, and its S3 object write bucket: orgMutLimits().
+  'mutRatePerS', 'mutBurst', 's3MutRatePerS', 's3MutBurst',
   // Long commands over one /exec for one org: flags.exec_long_stream, execLongStreamEnabled().
   'execLongStream',
   // One org's own guest disk limits in place of each host's: orgDiskLimits().
@@ -4292,8 +4293,12 @@ export const ORG_MUT_BURST_MAX = 10000;
  * its tier, and values clamp to ORG_MUT_*_MAX. A platform rate of 0 (the
  * limiter switched off) stays 0. An org with neither field is limited exactly
  * as before. Never throws.
+ *
+ * `bucket: 's3Mut'` reads the org's S3 object write bucket instead
+ * (s3MutRatePerS / s3MutBurst, platform PT_ORG_S3_WRITE_RATE / _BURST:
+ * writeLimit.ts orgS3WriteDecision), under the same rules and maxima.
  */
-export function orgMutLimits(orgId: string, ratePerS: number, burst: number): { ratePerS: number; burst: number } {
+export function orgMutLimits(orgId: string, ratePerS: number, burst: number, bucket: 'mut' | 's3Mut' = 'mut'): { ratePerS: number; burst: number } {
   try {
     const o = resolveOrgEntry(orgId) as Record<string, unknown> | undefined;
     if (!o || typeof o !== 'object' || ratePerS <= 0) return { ratePerS, burst };
@@ -4301,7 +4306,7 @@ export function orgMutLimits(orgId: string, ratePerS: number, burst: number): { 
       const v = o[k];
       return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, max) : undefined;
     };
-    return { ratePerS: own('mutRatePerS', ORG_MUT_RATE_MAX) ?? ratePerS, burst: own('mutBurst', ORG_MUT_BURST_MAX) ?? burst };
+    return { ratePerS: own(`${bucket}RatePerS`, ORG_MUT_RATE_MAX) ?? ratePerS, burst: own(`${bucket}Burst`, ORG_MUT_BURST_MAX) ?? burst };
   } catch { return { ratePerS, burst }; }
 }
 
@@ -4539,6 +4544,8 @@ export async function patchOrgOverride(
     ['spawnIpBurst', REGISTRY[K.SPAWN_ORG_BURST].max!, true],
     ['mutRatePerS', ORG_MUT_RATE_MAX, false],
     ['mutBurst', ORG_MUT_BURST_MAX, true],
+    ['s3MutRatePerS', ORG_MUT_RATE_MAX, false],
+    ['s3MutBurst', ORG_MUT_BURST_MAX, true],
   ] as const) {
     const v = set[field];
     if (v === undefined) continue;

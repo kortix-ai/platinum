@@ -188,19 +188,47 @@ dbTest('a credential reaches only its own org, dies with its key, and binds the 
   expect(await volumeS3Credential(a.keyId)).toBeNull();
 }, 60_000);
 
-/** Run `fn` with the org mutation budget at `rate`/s, burst `burst` (writeLimit.ts reads both per call). */
-async function withMutationBudget<T>(rate: number, burst: number, fn: () => Promise<T>): Promise<T> {
-  const was = { rate: process.env.PT_ORG_MUT_RATE, burst: process.env.PT_ORG_MUT_BURST };
-  process.env.PT_ORG_MUT_RATE = String(rate);
-  process.env.PT_ORG_MUT_BURST = String(burst);
+/** Run `fn` with an org budget (`MUT`: PT_ORG_MUT_*, `S3_WRITE`: PT_ORG_S3_WRITE_*) at `rate`/s, burst `burst` (writeLimit.ts reads both per call). */
+async function withBudget<T>(which: 'MUT' | 'S3_WRITE', rate: number, burst: number, fn: () => Promise<T>): Promise<T> {
+  const rk = `PT_ORG_${which}_RATE`, bk = `PT_ORG_${which}_BURST`;
+  const was = { rate: process.env[rk], burst: process.env[bk] };
+  process.env[rk] = String(rate);
+  process.env[bk] = String(burst);
   try { return await fn(); } finally {
-    for (const [k, v] of [['PT_ORG_MUT_RATE', was.rate], ['PT_ORG_MUT_BURST', was.burst]] as const) {
+    for (const [k, v] of [[rk, was.rate], [bk, was.burst]] as const) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
   }
 }
+const withS3WriteBudget = <T>(rate: number, burst: number, fn: () => Promise<T>) => withBudget('S3_WRITE', rate, burst, fn);
 
-dbTest('DeleteObjects draws one org write per 10 keys: past the burst a block waits for its token, and every key is deleted', async () => {
+dbTest('S3 object writes draw the org\'s S3 write budget, never its mutation budget: small-object traffic cannot starve a sandbox create', async () => {
+  if (!hasGo) return;
+  const { org, s3 } = await orgWithKey();
+  const b = `s3budget-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const { orgWriteDecision } = await import('../writeLimit');
+  // A mutation budget of one token: before, the first PUT spent it and every
+  // later one was SlowDown; and the org had nothing left for a create.
+  const puts = await withBudget('MUT', 1, 1, async () => {
+    const codes: number[] = [];
+    for (let i = 0; i < 10; i++) codes.push((await call(s3, 'PUT', `/${b}/o/${i}`, { body: `v${i}` })).status);
+    codes.push((await call(s3, 'DELETE', `/${b}/o/0`)).status);
+    codes.push((await call(s3, 'PUT', `/${b}/o/copy`, { headers: { 'x-amz-copy-source': `/${b}/o/1` } })).status);
+    return { codes, create: orgWriteDecision(org, 'POST', '/v1/sandboxes').ok };
+  });
+  expect(puts.codes).toEqual([...Array(10).fill(200), 204, 200]);
+  expect(puts.create).toBe(true);
+  // The S3 budget is what an S3 write spends: at one token the second PUT is SlowDown, with Retry-After.
+  const [first, second] = await withS3WriteBudget(1, 1, async () => [
+    await call(s3, 'PUT', `/${b}/p/1`, { body: 'x' }),
+    await call(s3, 'PUT', `/${b}/p/2`, { body: 'x' }),
+  ]);
+  expect(first.status).toBe(200);
+  expect([second.status, await code(second), second.headers.get('retry-after')]).toEqual([503, 'SlowDown', '1']);
+}, 60_000);
+
+dbTest('DeleteObjects draws one S3 write per 10 keys: past the burst a block waits for its token, and every key is deleted', async () => {
   if (!hasGo) return;
   const { s3 } = await orgWithKey();
   const b = `s3del-${process.pid}`;
@@ -212,7 +240,7 @@ dbTest('DeleteObjects draws one org write per 10 keys: past the burst a block wa
   // Now: the call's token covers keys 0-9; keys 10-19 and 20-29 each wait for
   // one more at 1/s, so at least ~1.5 s, and every key is still deleted.
   const t0 = Date.now();
-  const x = await withMutationBudget(1, 1, async () => {
+  const x = await withS3WriteBudget(1, 1, async () => {
     const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
     expect(r.status).toBe(200);
     return r.text();
@@ -234,7 +262,7 @@ dbTest('DeleteObjects: keys whose block still waits for the budget at the deadli
   const { __setDeletePaceDeadlineForTests } = await import('./volumeS3');
   __setDeletePaceDeadlineForTests(600);
   try {
-    const x = await withMutationBudget(1, 1, async () => {
+    const x = await withS3WriteBudget(1, 1, async () => {
       const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
       expect(r.status).toBe(200);
       return r.text();
@@ -272,7 +300,7 @@ dbTest('a CopyObject from another volume holds one of the org\'s server-side cop
   expect((await copy()).status).toBe(200);
 }, 60_000);
 
-dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stays exempt', async () => {
+dbTest('UploadPartCopy draws an S3 write (a server-side copy); a body part stays exempt', async () => {
   if (!hasGo) return;
   const { s3 } = await orgWithKey();
   const b = `s3upc-${process.pid}`;
@@ -280,7 +308,7 @@ dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stay
   expect((await call(s3, 'PUT', `/${b}/src.bin`, { body: 'source bytes' })).status).toBe(200);
   // The budget's one token goes to a PUT; the copy right after finds none.
   // (The upload id names no upload: a charged call is refused before it is looked up.)
-  const [put, copy, part] = await withMutationBudget(1, 1, async () => [
+  const [put, copy, part] = await withS3WriteBudget(1, 1, async () => [
     await call(s3, 'PUT', `/${b}/other.bin`, { body: 'x' }),
     await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { headers: { 'x-amz-copy-source': `/${b}/src.bin` } }),
     await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { body: 'part bytes' }),
@@ -296,7 +324,7 @@ dbTest('DeleteBucket reads a bounded number of folders: one it cannot prove empt
   const b = `s3wide-${process.pid}`;
   expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
   // 1,001 empty folders: one listing of the root, then one listing each.
-  await withMutationBudget(0, 0, async () => {
+  await withS3WriteBudget(0, 0, async () => {
     for (let i = 0; i < 1001; i++) expect((await call(s3, 'PUT', `/${b}/d${String(i).padStart(4, '0')}/`, { body: '' })).status).toBe(200);
   });
   // Before: the emptiness walk listed every folder (no bound however many) and deleted the volume.

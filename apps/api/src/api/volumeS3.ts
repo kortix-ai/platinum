@@ -26,7 +26,7 @@ import { db } from '../db/client';
 import { apiKeys, volumes } from '../db/schema';
 import { internalRequest } from '../internalRequest';
 import { SigV4BodyError, credentialKey, parseSigV4, signingKeyIfValid, verifiedBody, type SigV4Request } from '../sigv4';
-import { orgWriteDecision } from '../writeLimit';
+import { orgS3WriteDecision } from '../writeLimit';
 import { scopeAllows } from '../scopes';
 import { orgVolumesEnabled, volumesAvailable } from '../config';
 import { getOrgSuspension } from '../orgSuspension';
@@ -322,14 +322,15 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
     const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd, grant, volume };
     if (grant) await withinGrant(ctx, grant);
-    // One S3 call is one write against the org's mutation budget, however many
-    // files-API requests it takes (those are exempt: server.ts), but for
-    // DeleteObjects, which charges each key it deletes. A part's bytes are
-    // exempt, as a block upload's are; a copied part (UploadPartCopy) is a
-    // server-side copy and is charged.
+    // One S3 call is one write against the org's S3 object write budget
+    // (writeLimit.ts orgS3WriteDecision; never the mutation budget a sandbox
+    // create draws from), however many files-API requests it takes (those are
+    // exempt: server.ts), but for DeleteObjects, which charges each key it
+    // deletes. A part's bytes are exempt, as a block upload's are; a copied
+    // part (UploadPartCopy) is a server-side copy and is charged.
     const partUpload = req.method === 'PUT' && q.has('uploadId') && !req.headers.has('x-amz-copy-source');
     if (write && !partUpload) {
-      const d = orgWriteDecision(auth.orgId, req.method, '/v1/volumes');
+      const d = orgS3WriteDecision(auth.orgId);
       if (!d.ok) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`, { 'retry-after': String(d.retryAfterS) });
     }
     const res = await route(ctx);
@@ -993,13 +994,13 @@ const DELETE_MAX = 1000;
 const DELETES_IN_FLIGHT = 8;
 
 /**
- * DeleteObjects and the org's write budget. Each key is a commit and an audit
- * row, so one call used to be up to 1000 of each for a single write token
- * (20 calls/s = 20k commits/s for one org). Now every DELETE_KEYS_PER_TOKEN
- * keys draw one more org write (the call's own charge, in serve, covers the
- * first block): a 1000-key delete draws 100, so a bulk `aws s3 rm --recursive`
- * runs at ~200 keys/s sustained past the burst, 100x below the old ceiling
- * and near its old speed. A block waits for its token rather than being
+ * DeleteObjects and the org's S3 write budget. Each key is a commit and an
+ * audit row, so one call used to be up to 1000 of each for a single write
+ * token (20 calls/s = 20k commits/s for one org). Now every
+ * DELETE_KEYS_PER_TOKEN keys draw one more S3 write (the call's own charge, in
+ * serve, covers the first block): a 1000-key delete draws 100, so a bulk
+ * `aws s3 rm --recursive` runs at ~2,000 keys/s sustained past the burst at
+ * the default 200/s (orgS3WriteDecision), 10x below the old ceiling. A block waits for its token rather than being
  * refused: SDKs do not retry a per-key error inside a DeleteResult (boto3
  * hands it back in Errors and the object stays). Blocks take their tokens in
  * order; only keys whose block is still waiting at the deadline answer
@@ -1011,7 +1012,7 @@ export function __setDeletePaceDeadlineForTests(ms: number): void { deletePaceDe
 
 async function deleteWriteToken(ctx: Ctx, deadline: number): Promise<void> {
   for (;;) {
-    const d = orgWriteDecision(ctx.auth.orgId, 'DELETE', '/v1/volumes');
+    const d = orgS3WriteDecision(ctx.auth.orgId);
     if (d.ok) return;
     const step = Math.max(10, Math.ceil(1000 / Math.max(1, d.ratePerS)));
     if (Date.now() + step > deadline) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`);
@@ -1608,8 +1609,8 @@ async function listUploads(ctx: Ctx): Promise<Response> {
 // since S3 wrote it, never expires, whatever its mtime (tar, cp -p and rsync
 // keep old ones; PATCH sets one). The deletion is the files API's own (as the
 // volume's org: audited and versioned as any other), and the org pays for it
-// as DeleteObjects does: every DELETE_KEYS_PER_TOKEN deletions draw one org
-// write, waited for, so a sweep never runs past the org's write budget. A
+// as DeleteObjects does: every DELETE_KEYS_PER_TOKEN deletions draw one S3
+// write, waited for, so a sweep never runs past the org's S3 write budget. A
 // multipart upload older than AbortIncompleteMultipartUpload.Days is dropped
 // (every upload is dropped at 24 h regardless, vol/s3Multipart.ts).
 //
