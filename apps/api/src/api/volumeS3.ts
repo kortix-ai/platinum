@@ -37,7 +37,6 @@ import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
 import { SINGLE_PUT_MAX_BYTES } from '../vol/limits';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
-import { FILE_UPLOAD_SPOOL_BYTES, FileUploadSpoolExhausted, spoolFileUpload, splitBodyChunks, type FileUploadSpool } from '../fileUploadSpool';
 import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
 import {
   BLOCK, MAX_PARTS, PartTooLarge, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, uploadMeta, validUploadId,
@@ -939,10 +938,9 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   // ContentLength; an app's "at most N bytes" guard before reading the body).
   // A body up to GET_BUFFER_MAX_BYTES is read whole first and sent with its
   // length, within GET_BUFFERED_MAX_BYTES across the process; a larger one, or
-  // one past that budget, goes through the upload spool to local disk and out
-  // from the file, the one large body Bun sends with its length (spooledGet).
+  // one past that budget, streams (HEAD and Content-Range still carry its size).
   const release = len <= GET_BUFFER_MAX_BYTES ? takeGetBuffer(len) : null;
-  if (!release) return spooledGet(ctx, res.body, len, range ? 206 : 200, headers);
+  if (!release) return new Response(res.body, { status: range ? 206 : 200, headers });
   let bytes: Uint8Array;
   try {
     bytes = new Uint8Array(await res.arrayBuffer());
@@ -960,30 +958,6 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   ctx.req.signal?.addEventListener('abort', () => { clearTimeout(held); release(); }, { once: true });
   return new Response(bytes, { status: range ? 206 : 200, headers });
 }
-
-/**
- * A GET body sent from a local file: spooled whole first (PUT /files' spool,
- * its disk floor, slots and orphan sweep), then sent by Bun with its exact
- * Content-Length. Bun opens the file as the response starts and an open file
- * outlives its name, so the spool is disposed GET_SPOOL_HOLD_MS later. Past
- * the spool's capacity (PT_FILE_UPLOAD_SPOOL_BYTES), or for a 200 to a request
- * whose Range was ignored (Bun would apply it to the file), the body streams
- * chunked; HEAD and Content-Range still carry its size.
- */
-async function spooledGet(ctx: Ctx, body: ReadableStream<Uint8Array> | null, len: number, status: number, headers: Record<string, string>): Promise<Response> {
-  if (!body || len > FILE_UPLOAD_SPOOL_BYTES || (status === 200 && ctx.req.headers.has('range'))) return new Response(body, { status, headers });
-  let spool: FileUploadSpool;
-  try {
-    spool = await spoolFileUpload(splitBodyChunks(body), len, ctx.req.signal, { orgId: ctx.auth.orgId, maxBytes: FILE_UPLOAD_SPOOL_BYTES });
-  } catch (e) {
-    await body.cancel().catch(() => {});
-    if (e instanceof FileUploadSpoolExhausted) throw new S3Err(503, 'SlowDown', 'the control plane is at capacity; retry shortly', { 'retry-after': '1' });
-    throw e;
-  }
-  setTimeout(() => void spool.dispose(), GET_SPOOL_HOLD_MS).unref?.();
-  return new Response(Bun.file(spool.path), { status, headers: { ...headers, 'content-length': String(spool.size) } });
-}
-const GET_SPOOL_HOLD_MS = 60_000;
 
 /** The send rate a held GET buffer is reckoned at (bytes/s), and the hold's bounds. */
 const GET_BUFFER_SEND_FLOOR = 1024 * 1024;

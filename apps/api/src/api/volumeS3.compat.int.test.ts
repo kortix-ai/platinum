@@ -1,7 +1,7 @@
 // The volume S3 API under an app's own S3 client (the JavaScript SDK v3, as
 // an app's object store drives it, and a raw socket for what the wire
 // carries): a presigned PUT made with the SDK's defaults, a bucket asked for
-// Object Lock, a large GET's Content-Length, and what a 500 logs. The S3 front
+// Object Lock, a GET's Content-Length, and what a 500 logs. The S3 front
 // and the real files-API routes, a real `sharedfs metad`, a real Postgres.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
@@ -179,28 +179,34 @@ dbTest('Object Lock: a bucket has no configuration (404 as S3 answers it), and a
   expect((await call(s3, 'PUT', `/${b}/plain`, { body: 'x' })).status).toBe(200);
 }, 60_000);
 
-dbTest('a GET past the in-memory buffer sends its exact Content-Length on the wire (whole and ranged), and the SDK reads ContentLength', async () => {
+dbTest('a GET up to the in-memory buffer sends its exact Content-Length on the wire (whole and ranged), and the SDK reads ContentLength; a larger one streams its bytes whole', async () => {
   if (!hasGo) return;
   const { s3, cred } = await orgWithKey();
   const b = await bucket(s3, `s3cmp-len-${process.pid}`);
-  const size = GET_BUFFER_MAX_BYTES + 1024 * 1024 + 7;
-  const body = randomBytes(size);
-  expect((await call(s3, 'PUT', `/${b}/big.bin`, { body })).status).toBe(200);
-  const sha = createHash('sha256').update(body).digest('hex');
   const port = server!.port!;
-  const at = `http://127.0.0.1:${port}/v1/s3/${b}/big.bin`;
-  // Before: no Content-Length, Transfer-Encoding: chunked (Bun drops the header on a streamed body).
+  const sha = (x: Uint8Array) => createHash('sha256').update(x).digest('hex');
+  // Up to GET_BUFFER_MAX_BYTES: read whole, sent with its length.
+  const size = GET_BUFFER_MAX_BYTES;
+  const body = randomBytes(size);
+  expect((await call(s3, 'PUT', `/${b}/fits.bin`, { body })).status).toBe(200);
+  const at = `http://127.0.0.1:${port}/v1/s3/${b}/fits.bin`;
   const whole = await rawGet(port, await s3.sign(at, { method: 'GET' }));
   expect([whole.head.split('\r\n')[0], header(whole.head, 'content-length'), header(whole.head, 'transfer-encoding')]).toEqual(['HTTP/1.1 200 OK', String(size), null]);
-  expect([whole.bodyBytes, whole.sha]).toEqual([size, sha]);
-  const from = 100, to = GET_BUFFER_MAX_BYTES + 200;
+  expect([whole.bodyBytes, whole.sha]).toEqual([size, sha(body)]);
+  const from = 100, to = size - 200;
   const ranged = await rawGet(port, await s3.sign(at, { method: 'GET', headers: { range: `bytes=${from}-${to}` } }));
   expect([header(ranged.head, 'content-length'), header(ranged.head, 'content-range'), header(ranged.head, 'transfer-encoding')])
     .toEqual([String(to - from + 1), `bytes ${from}-${to}/${size}`, null]);
-  expect([ranged.bodyBytes, ranged.sha]).toEqual([to - from + 1, createHash('sha256').update(body.subarray(from, to + 1)).digest('hex')]);
-  const got = await sdk(cred).send(new GetObjectCommand({ Bucket: b, Key: 'big.bin' }));
+  expect([ranged.bodyBytes, ranged.sha]).toEqual([to - from + 1, sha(body.subarray(from, to + 1))]);
+  const got = await sdk(cred).send(new GetObjectCommand({ Bucket: b, Key: 'fits.bin' }));
   expect(got.ContentLength).toBe(size);
-  expect(createHash('sha256').update(await got.Body!.transformToByteArray()).digest('hex')).toBe(sha);
+  expect(sha(await got.Body!.transformToByteArray())).toBe(sha(body));
+  // Past it the body streams (Bun sends a streamed body chunked, without its
+  // length: a large GET's Content-Length is not served yet); its bytes arrive whole.
+  const big = randomBytes(GET_BUFFER_MAX_BYTES + 1024 * 1024 + 7);
+  expect((await call(s3, 'PUT', `/${b}/big.bin`, { body: big })).status).toBe(200);
+  const gotBig = await sdk(cred).send(new GetObjectCommand({ Bucket: b, Key: 'big.bin' }));
+  expect(sha(await gotBig.Body!.transformToByteArray())).toBe(sha(big));
 }, 120_000);
 
 dbTest('a 500 logs its cause: the files-API call that failed, and a thrown error\'s name, code and frames', async () => {
