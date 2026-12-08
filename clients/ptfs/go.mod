@@ -15,3 +15,6 @@ require (
 	github.com/willscott/go-nfs-client v0.0.0-20240104095149-b44639837b00 // indirect
 	golang.org/x/sys v0.46.0 // indirect
 )
+
+// A copy with ptfs's changes (third_party/go-nfs/PTFS-PATCHES.md).
+replace github.com/willscott/go-nfs => ./third_party/go-nfs

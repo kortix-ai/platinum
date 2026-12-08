@@ -20,15 +20,29 @@ describe('normalizeSourceInput', () => {
   });
   test('custom endpoints must be https origins without credentials', () => {
     expect(normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: 'https://S3.Example.com:8443/', ...keys }).endpoint).toBe('https://s3.example.com:8443');
-    for (const e of ['http://s3.example.com', 'https://u:p@s3.example.com', 'https://s3.example.com/path', 'https://s3.example.com/?x=1', 'ftp://x', 'not a url', '']) {
+    for (const e of ['http://s3.example.com', 'https://u:p@s3.example.com', 'https://s3.example.com/?x=1', 'https://s3.example.com/a#f', 'https://s3.example.com/a//b', 'https://s3.example.com/a/%2e%2e/b', 'https://s3.example.com/a\\..\\b', 'https://s3.example.com\\..', 'ftp://x', 'not a url', '']) {
       expect(() => normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: e, ...keys })).toThrow();
     }
     try { normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: 'http://s3.example.com', ...keys }); } catch (e: any) { expect(e.code).toBe('source_endpoint_not_allowed'); }
   });
+  test('a custom endpoint may carry the path its S3 API is served under; presets and R2 may not', () => {
+    expect(normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: 'https://Ref.Example.co/storage/v1/s3/', ...keys }).endpoint).toBe('https://ref.example.co/storage/v1/s3');
+    for (const e of ['https://h.example/a/./b', 'https://h.example/a/%2E%2e/b', 'https://h.example/a%2fb']) {
+      expect(() => normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: e, ...keys })).toThrow(/segments/);
+    }
+    expect(() => normalizeSourceInput({ provider: 'r2', bucket: 'r2b', endpoint: `https://${'a'.repeat(32)}.r2.cloudflarestorage.com/x`, ...keys })).toThrow(/origin only/);
+    expect(() => normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: `https://h.example/${'p'.repeat(300)}`, ...keys })).toThrow(/longer/);
+  });
+  test('a session token is optional and kept with the keys; long secrets are accepted', () => {
+    const ok = { provider: 'custom', endpoint: 'https://s3.example.com', bucket: 'b12', ...keys };
+    expect(normalizeSourceInput(ok).keys).toEqual({ accessKeyId: keys.access_key_id, secretAccessKey: keys.secret_access_key });
+    expect(normalizeSourceInput({ ...ok, session_token: 'tok.en/+=' }).keys.sessionToken).toBe('tok.en/+=');
+    expect(normalizeSourceInput({ ...ok, secret_access_key: 's'.repeat(900) }).keys.secretAccessKey).toHaveLength(900);
+  });
   test('bucket, region, keys and provider are checked', () => {
     const ok = { provider: 'custom', endpoint: 'https://s3.example.com', bucket: 'b12', ...keys };
     for (const bad of [{ bucket: 'B' }, { bucket: 'a..b' }, { bucket: '-ab' }, { region: 'EU WEST' }, { provider: 'azure' },
-      { access_key_id: '' }, { secret_access_key: 'has space' }, { access_key_id: 'x'.repeat(300) }]) {
+      { access_key_id: '' }, { secret_access_key: 'has space' }, { access_key_id: 'x'.repeat(1025) }, { session_token: 'has space' }, { session_token: 'x'.repeat(8193) }]) {
       expect(() => normalizeSourceInput({ ...ok, ...bad })).toThrow();
     }
     expect(() => normalizeSourceInput(null)).toThrow();
@@ -58,6 +72,7 @@ describe('bucket answers', () => {
     expect(bucketError(403, 'InvalidAccessKeyId').code).toBe('source_access_denied');
     expect(bucketError(403, 'SignatureDoesNotMatch').code).toBe('source_access_denied');
     expect(bucketError(404, 'NoSuchBucket').code).toBe('source_bucket_not_found');
+    expect(bucketError(404, 'NoSuchKey').code).toBe('source_object_gone');
     expect(bucketError(301, null).code).toBe('source_unreachable');
     expect(bucketError(400, 'AuthorizationHeaderMalformed').message).toMatch(/region/);
     expect(bucketError(500, 'InternalError').code).toBe('source_unreachable');

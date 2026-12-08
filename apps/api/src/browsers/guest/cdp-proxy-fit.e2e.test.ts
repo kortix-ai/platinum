@@ -128,6 +128,9 @@ test.skipIf(!chrome)('a person\'s window: the page reads their area 1:1, clamped
   expect(r.code).toBe(0);
   expect((await reads()).slice(0, 2)).toEqual([1000, 700]);
   expect(await until(async () => JSON.stringify(await reads()) === JSON.stringify(before), 4000)).toBe(true);
+  // The page can see the window back before the proxy has read the bounds back and logged it (local, 2026-12-07:
+  // 2 of 8 runs read the log a moment early): wait for the line, then require it.
+  await until(() => logOf().includes('restored 1 window(s) of hnd_fit_timeout before its end'), 3000);
   expect(logOf()).toContain('restored 1 window(s) of hnd_fit_timeout before its end');
   // A handoff already near its end is not fitted at all.
   r = await ask(proxy.pid, { op: 'fit', ...H, handoff: 'hnd_fit_late', ms: 1000, width: 1000, height: 700 }, 'aa00aa07');
@@ -146,5 +149,9 @@ test.skipIf(!chrome)('a person\'s window: the page reads their area 1:1, clamped
   r = await ask(proxy.pid, { op: 'restore', handoff: 'hnd_fit_full' }, 'aa00aa09');
   expect([r.code, /restored 1 window/.test(r.out)]).toEqual([0, true]);
   expect((await send('Browser.getWindowBounds', { windowId })).bounds.windowState).toBe('normal');
-  expect(await reads()).toEqual(before);
+  // The proxy reads the window's bounds back before it says done; the page sees the restored window a frame or
+  // two later after a fullscreen exit (CI, 2026-12-07: inner/outer sizes 1-2 px off at once, right after). Wait
+  // for the page, still requiring exactly the window it had before; one that never settles shows its values.
+  const settled = await until(async () => JSON.stringify(await reads()) === JSON.stringify(before), 3000);
+  expect(settled ? before : await reads()).toEqual(before);
 }, 60_000);

@@ -12,6 +12,7 @@
 // when they differ, so a write fed from it fails), and an aws-chunked body
 // (STREAMING-*) is unframed, each chunk's signature checked on the way.
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { checksummer, checksumShapeOk, isChecksumAlgo, type ChecksumAlgo } from './s3Checksum';
 
 /**
  * The key a credential this control plane mints is derived under, one per
@@ -164,11 +165,17 @@ function parsePresigned(req: Request, url: URL, now: number): SigV4Request | nul
   if (t - now > 5 * 60_000 || now > t + +expires * 1000) return null;
   const headers = canonicalHeaders(req, signedHeaders, ['host']);
   if (headers === null) return null;
-  // A presigned URL signs no body: whoever holds it may send any.
-  const canonical = [req.method, url.pathname || '/', canonicalQuery(q, 'X-Amz-Signature'), headers, signedHeaders, 'UNSIGNED-PAYLOAD'].join('\n');
+  // A presigned URL signs no body (whoever holds it may send any), unless it
+  // names one: X-Amz-Content-Sha256 (S3 SDKs put UNSIGNED-PAYLOAD there) as a
+  // hex sha256 is the payload hash it was signed with, and the body is checked
+  // against it (verifiedBody).
+  const named = q.getAll('X-Amz-Content-Sha256');
+  if (named.length > 1 || (named.length === 1 && named[0] !== 'UNSIGNED-PAYLOAD' && !/^[0-9a-f]{64}$/.test(named[0]!))) return null;
+  const payload = named[0] ?? 'UNSIGNED-PAYLOAD';
+  const canonical = [req.method, url.pathname || '/', canonicalQuery(q, 'X-Amz-Signature'), headers, signedHeaders, payload].join('\n');
   const scope = `${scopeDate}/${region}/s3/aws4_request`;
   return {
-    accessKeyId, region, payload: 'UNSIGNED-PAYLOAD', presigned: true, scopeDate, amzDate, signature,
+    accessKeyId, region, payload, presigned: true, scopeDate, amzDate, signature,
     stringToSign: `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonical)}`,
   };
 }
@@ -183,37 +190,82 @@ export function signingKeyIfValid(p: SigV4Request, secret: string): Buffer | nul
 }
 
 export class SigV4BodyError extends Error {
-  constructor(readonly code: 'XAmzContentSHA256Mismatch' | 'BadDigest' | 'SignatureDoesNotMatch' | 'IncompleteBody' | 'InvalidRequest', message: string) {
+  constructor(readonly code: 'XAmzContentSHA256Mismatch' | 'BadDigest' | 'SignatureDoesNotMatch' | 'IncompleteBody' | 'InvalidRequest' | 'InvalidDigest', message: string) {
     super(message);
     this.name = 'SigV4BodyError';
   }
 }
 
+/** A flexible checksum the request carries: its algorithm, and its value (a header's, or a trailer's once the body has ended). */
+type DeclaredChecksum = { algo: ChecksumAlgo; value: () => string | undefined };
+
+/**
+ * The x-amz-checksum-<algo> a request declares, as a header or (x-amz-trailer)
+ * an aws-chunked trailer; null for none, or for an algorithm this server does
+ * not compute (crc64nvme: not checked, not stored). Two at once, or a header
+ * value that is not the algorithm's digest, is refused.
+ */
+function declaredChecksum(req: Request, trailers: Map<string, string>, presigned: boolean): DeclaredChecksum | null {
+  const found: DeclaredChecksum[] = [];
+  let named = 0;
+  // A presigned URL carries its checksum in the query (the SDK hoists the
+  // header there, and the signature covers it): the same declaration.
+  const query: Array<[string, string]> = presigned ? [...new URL(req.url).searchParams].filter(([k]) => k.toLowerCase() === k && k.startsWith('x-amz-checksum-')) : [];
+  for (const [k, v] of [...req.headers, ...query]) {
+    const m = /^x-amz-checksum-([a-z0-9]+)$/.exec(k);
+    if (!m || m[1] === 'mode' || m[1] === 'type' || m[1] === 'algorithm') continue;
+    named++;
+    const algo = m[1]!;
+    if (!isChecksumAlgo(algo)) continue;
+    const value = v.trim();
+    if (!checksumShapeOk(algo, value)) throw new SigV4BodyError('InvalidDigest', `x-amz-checksum-${algo} is not a base64 ${algo} digest`);
+    found.push({ algo, value: () => value });
+  }
+  const t = req.headers.get('x-amz-trailer')?.trim().toLowerCase();
+  const m = t ? /^x-amz-checksum-([a-z0-9]+)$/.exec(t) : null;
+  if (t && m) {
+    named++;
+    const algo = m[1]!;
+    if (isChecksumAlgo(algo)) found.push({ algo, value: () => trailers.get(t) });
+  }
+  if (named > 1) throw new SigV4BodyError('InvalidRequest', 'Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.');
+  return found[0] ?? null;
+}
+
 /**
  * The request body as the bytes its signature covers, and their length when
  * the request says it (Content-Length, or x-amz-decoded-content-length for an
- * aws-chunked body). A signed sha256 and a Content-MD5 are checked as the
- * bytes pass; a mismatch errors the stream with a SigV4BodyError, and the
- * last chunk is held back until they match, so nothing reading it can take an
- * altered body for a whole one.
+ * aws-chunked body). A signed sha256, a Content-MD5 and an x-amz-checksum-*
+ * (a header, or an aws-chunked trailer) are checked as the bytes pass; a
+ * mismatch errors the stream with a SigV4BodyError, and the last chunk is
+ * held back until they match, so nothing reading it can take an altered body
+ * for a whole one. `checksum()` is the declared checksum, once the body has
+ * ended and matched it; `algo`, its algorithm, is known before the body is read.
  */
-export function verifiedBody(req: Request, p: SigV4Request, signingKey: Buffer): { body: ReadableStream<Uint8Array>; length: number | null } {
+export function verifiedBody(req: Request, p: SigV4Request, signingKey: Buffer): { body: ReadableStream<Uint8Array>; length: number | null; algo: ChecksumAlgo | null; checksum: () => { algo: ChecksumAlgo; value: string } | null } {
   const raw = req.body ?? new ReadableStream<Uint8Array>({ start(c) { c.close(); } });
-  const md5 = req.headers.get('content-md5');
+  const md5 = req.headers.get('content-md5')?.trim() ?? null;
+  if (md5 !== null && !/^[A-Za-z0-9+/]{22}==$/.test(md5)) throw new SigV4BodyError('InvalidDigest', 'The Content-MD5 you specified is not valid.');
+  const trailers = new Map<string, string>();
+  const declared = declaredChecksum(req, trailers, p.presigned);
+  let verified: { algo: ChecksumAlgo; value: string } | null = null;
+  const ck = declared ? { d: declared, done: (value: string) => { verified = { algo: declared.algo, value }; } } : null;
+  const checksum = () => verified;
+  const algo = declared?.algo ?? null;
   if (STREAMING.has(p.payload)) {
-    const declared = req.headers.get('x-amz-decoded-content-length');
-    const length = declared !== null && /^\d+$/.test(declared) ? Number(declared) : null;
+    const decoded = req.headers.get('x-amz-decoded-content-length');
+    const length = decoded !== null && /^\d+$/.test(decoded) ? Number(decoded) : null;
     if (length === null) throw new SigV4BodyError('InvalidRequest', 'an aws-chunked body needs x-amz-decoded-content-length');
     const signed = p.payload !== STREAMING_UNSIGNED_TRAILER;
-    return { body: checkDigests(unchunk(raw, signed ? { key: signingKey, p } : null, length), null, md5, length), length };
+    return { body: checkDigests(unchunk(raw, signed ? { key: signingKey, p } : null, length, trailers), null, md5, length, ck), length, algo, checksum };
   }
   const cl = req.headers.get('content-length');
   const length = cl !== null && /^\d+$/.test(cl) ? Number(cl) : null;
-  return { body: checkDigests(raw, /^[0-9a-f]{64}$/.test(p.payload) ? p.payload : null, md5, length), length };
+  return { body: checkDigests(raw, /^[0-9a-f]{64}$/.test(p.payload) ? p.payload : null, md5, length, ck), length, algo, checksum };
 }
 
-function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md5b64: string | null, length: number | null): ReadableStream<Uint8Array> {
-  if (sha256 === null && md5b64 === null && length === null) return src;
+function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md5b64: string | null, length: number | null, ck: { d: DeclaredChecksum; done: (v: string) => void } | null): ReadableStream<Uint8Array> {
+  if (sha256 === null && md5b64 === null && length === null && ck === null) return src;
   // A digest is known only once the last byte is in, and by then a consumer
   // that counts bytes (a fetch sending Content-Length of them) has every one
   // it was promised and treats the body as whole, error or not. So the last
@@ -224,6 +276,7 @@ function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md
   }
   const sh = sha256 !== null ? createHash('sha256') : null;
   const mh = md5b64 !== null ? createHash('md5') : null;
+  const cs = ck ? checksummer(ck.d.algo) : null;
   let n = 0;
   let held: Uint8Array | null = null;
   return src.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
@@ -231,14 +284,22 @@ function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md
       if (!chunk.byteLength) return;
       n += chunk.byteLength;
       if (length !== null && n > length) throw new SigV4BodyError('InvalidRequest', 'the body is longer than its declared length');
-      sh?.update(chunk); mh?.update(chunk);
+      sh?.update(chunk); mh?.update(chunk); cs?.update(chunk);
       if (held) ctl.enqueue(held);
       held = chunk;
     },
     flush(ctl) {
       if (length !== null && n !== length) throw new SigV4BodyError('IncompleteBody', `the body ended after ${n} of ${length} bytes`);
       if (sh && sh.digest('hex') !== sha256) throw new SigV4BodyError('XAmzContentSHA256Mismatch', 'the body does not match x-amz-content-sha256');
-      if (mh && mh.digest('base64') !== md5b64) throw new SigV4BodyError('BadDigest', 'the body does not match Content-MD5');
+      if (mh && mh.digest('base64') !== md5b64) throw new SigV4BodyError('BadDigest', 'The Content-MD5 you specified did not match what was received.');
+      if (cs && ck) {
+        const want = ck.d.value();
+        if (want === undefined) throw new SigV4BodyError('IncompleteBody', `the body ended without the x-amz-checksum-${ck.d.algo} trailer it named`);
+        if (!checksumShapeOk(ck.d.algo, want)) throw new SigV4BodyError('InvalidDigest', `x-amz-checksum-${ck.d.algo} is not a base64 ${ck.d.algo} digest`);
+        const got = cs.digest();
+        if (got !== want) throw new SigV4BodyError('BadDigest', `The ${ck.d.algo.toUpperCase()} you specified did not match the calculated checksum.`);
+        ck.done(got);
+      }
       if (held) ctl.enqueue(held);
     },
   }));
@@ -258,10 +319,12 @@ const LINE_MAX_BYTES = 8192;
  * until a zero-size chunk, then optional trailer lines and a blank line. With
  * `signed`, every chunk's signature is checked against the chain that starts
  * at the request's own signature. The trailer (a checksum the client computed)
- * is read and dropped: the bytes are already bound by the chunk signatures, or,
- * unsigned, by nothing more than a checksum would add.
+ * is read into `trailers`, and its checksum is recomputed over the bytes
+ * (checkDigests), never trusted. A trailer's own x-amz-trailer-signature is not
+ * checked: the bytes are bound by the chunk signatures, and the checksum is
+ * the bytes' own.
  */
-function unchunk(src: ReadableStream<Uint8Array>, signed: { key: Buffer; p: SigV4Request } | null, decodedLength: number): ReadableStream<Uint8Array> {
+function unchunk(src: ReadableStream<Uint8Array>, signed: { key: Buffer; p: SigV4Request } | null, decodedLength: number, trailers: Map<string, string>): ReadableStream<Uint8Array> {
   const reader = src.getReader();
   // What is read and not yet taken, as the reads delivered it: each byte is
   // copied once, into the line or chunk it belongs to. (Joining every read
@@ -337,7 +400,10 @@ function unchunk(src: ReadableStream<Uint8Array>, signed: { key: Buffer; p: SigV
           // Trailer lines until the blank one (or the end of the body).
           for (;;) {
             if (avail === 0 && !(await more())) break;
-            if ((await line()) === '') break;
+            const l = await line();
+            if (l === '') break;
+            const c = l.indexOf(':');
+            if (c > 0 && trailers.size < 8) trailers.set(l.slice(0, c).trim().toLowerCase(), l.slice(c + 1).trim());
           }
           if (total !== decodedLength) throw new SigV4BodyError('IncompleteBody', `the body ended after ${total} of ${decodedLength} bytes`);
           finished = true;

@@ -17,7 +17,7 @@ import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from '../browse
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browserEventsRoute } from './browserEvents';
-import { browsersEnabled } from '../config';
+import { browserRegionFor, browsersEnabled, orgMayUseRegion } from '../config';
 import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
 import { handoffField } from '../browsers/live';
@@ -182,6 +182,15 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // credential, before anything is made here. The in-process sandbox create cannot forward it:
     // its request carries no Authorization and a dispatcher-local URL, so the hop reached the
     // other region as an unauthenticated POST / and every such create failed.
+    // An org's default browser region (limits.org_overrides[org].browserRegion): a create that names none
+    // lands there, as if it had named it. Every control plane reads the same override, so the hop below and
+    // the landing on the other side agree. A default the org may no longer use is no default. Not for an
+    // in-process create (the vendor compat layers, internalAuth): its body carries pt.compat.* metadata the
+    // other region refuses from outside, and the compat layer forwards a region it is asked for itself.
+    if (!parsed.data.region && !internalAuth(c.req.raw)) {
+      const preset = browserRegionFor(auth?.orgId);
+      if (preset && orgMayUseRegion(auth?.orgId, preset)) parsed.data.region = preset;
+    }
     if (parsed.data.region) {
       const regional = await regionalCreate(c, parsed.data.region);
       if (regional) return regional;

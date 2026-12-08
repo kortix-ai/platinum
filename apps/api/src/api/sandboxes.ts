@@ -3139,6 +3139,20 @@ export async function mintExposedPortUrl(
   sbxId: string, port: number, ttlSeconds: number,
 ): Promise<{ url: string; expiresAt: Date } | null> {
   const [cur] = await db.select(EXPOSE_FAST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+  return mintFromExposure(sbxId, port, ttlSeconds, cur);
+}
+
+/** The exposure columns (EXPOSE_FAST_COLUMNS) of one sandbox, as read. */
+export type ExposureRow = { exposures: Record<string, any> | null; revokedGenerations: Record<string, any> | null; exposedPorts: number[] | null; region: string | null };
+
+/**
+ * mintExposedPortUrl from a row the caller already read (EXPOSE_FAST_COLUMNS, inside the transaction
+ * that wrote the exposure: browsers/warmPool.ts claimPooled with a fast claim): the same checks, the
+ * same token. Null when the port is not exposed privately at an unrevoked generation.
+ */
+export async function mintFromExposure(
+  sbxId: string, port: number, ttlSeconds: number, cur: ExposureRow | undefined,
+): Promise<{ url: string; expiresAt: Date } | null> {
   const e = cur?.exposures?.[String(port)] as { public?: unknown; protocol?: unknown; generation?: unknown } | undefined;
   if (!cur || !(cur.exposedPorts ?? []).includes(port) || !e || typeof e !== 'object') return null;
   if (e.public !== false || e.protocol === 'tcp' || typeof e.generation !== 'number' || !Number.isInteger(e.generation)) return null;

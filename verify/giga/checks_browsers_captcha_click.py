@@ -256,23 +256,59 @@ def _widget_click(ctx, path, metric):
                     a = c.call("Target.attachToTarget", {"targetId": t.get("targetId"), "flatten": True}) or {}
                     if not a.get("sessionId"):
                         raise Fail(f"no session on a new tab: {t} {a}")
-                    t0 = clock()
-                    c.call("Page.navigate", {"url": f"http://localhost:{PORT}{path}"}, session=a["sessionId"], timeout=30)
-                    rep, passed = {}, []
-                    while not passed and clock() - t0 < 40:
-                        time.sleep(1)
-                        rep = _report(ctx, bid)
-                        passed = [s for s in rep.get("solves", []) if s.get("type") == "turnstile" and s.get("status") == "passed"]
+                    rep, passed, late = {}, [], None
+                    for attempt in (1, 2):
+                        mark = _log_lines(ctx, sid)
+                        t0 = clock()
+                        c.call("Page.navigate", {"url": f"http://localhost:{PORT}{path}"}, session=a["sessionId"], timeout=30)
+                        while not passed and clock() - t0 < 40:
+                            time.sleep(1)
+                            rep = _report(ctx, bid)
+                            passed = [s for s in rep.get("solves", []) if s.get("type") == "turnstile" and s.get("status") == "passed"]
+                        if passed:
+                            break
+                        log = _captcha_log(ctx, sid, mark)
+                        # The widget is Cloudflare's own (challenges.cloudflare.com), drawn by its script from the
+                        # internet: one that showed no checkbox within the agent's click window (no click tried, the
+                        # solver asked at the window's end) is that draw being slow, not the click. Loaded once more;
+                        # a click tried that did not pass, or a second such draw, fails.
+                        late = "asking the solver" in log and "captcha click" not in log
+                        if not late or attempt == 2:
+                            frames = _cf_frames(c)
+                            raise Fail(f"captchaClick: the interactive Turnstile widget at {path} did not pass within 40 s"
+                                       f"{' on the second load (the first showed no checkbox in the click window either)' if attempt == 2 else ''}"
+                                       f"; Cloudflare frames attached: {frames}: {log[-300:]}")
+                        ctx.note(f"{path}: the widget showed no checkbox within the click window on the first load "
+                                 f"(Cloudflare frames attached: {_cf_frames(c)}); loaded once more")
                 finally:
                     c.close()
-                if not passed:
-                    log = ctx.exec(sid, "grep -a 'captcha' /var/log/pt-app.log | grep -v watching | tail -4")[0].strip()
-                    raise Fail(f"captchaClick: the interactive Turnstile widget at {path} did not pass within 40 s: {log[-300:]}")
+                if late:
+                    ctx.metric(f"{metric}_reloaded", 1)
                 ctx.time(metric, (clock() - t0) * 1000)
                 if rep.get("totals", {}).get("spend_usd") != 0 or rep.get("totals", {}).get("solved") != 0:
                     raise Fail(f"the click's pass is not free: {str(rep)[:300]}")
             finally:
                 ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+
+
+def _log_lines(ctx, sid):
+    """How many lines the guest's agent log has now (where an attempt's own lines start)."""
+    out = ctx.exec(sid, "wc -l < /var/log/pt-app.log 2>/dev/null || echo 0")[0].strip()
+    return int(out) if out.isdigit() else 0
+
+
+def _captcha_log(ctx, sid, after):
+    """The agent's CAPTCHA lines written after line `after` of its log."""
+    return ctx.exec(sid, f"tail -n +{after + 1} /var/log/pt-app.log | grep -a 'captcha' | grep -v watching | tail -6")[0].strip()
+
+
+def _cf_frames(c):
+    """How many of the browser's frame targets are on Cloudflare's challenge platform (the widget's own frame)."""
+    try:
+        infos = (c.call("Target.getTargets", {}) or {}).get("targetInfos") or []
+    except Exception as e:  # a diagnosis only: never the failure itself
+        return f"unknown ({e})"
+    return sum(1 for t in infos if t.get("type") == "iframe" and "challenges.cloudflare.com" in (t.get("url") or ""))
 
 
 def _welcome_ms(ctx, sid, cdp, within_s):
