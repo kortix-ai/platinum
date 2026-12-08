@@ -35,7 +35,7 @@ import { z } from 'zod';
 import { db } from './db/client';
 import { hosts } from './db/schema';
 import { cfgBool, K } from './config';
-import { accountKeyFromPem, jwkThumbprint, LETS_ENCRYPT, makeAcme, type Dns01 } from './acme';
+import { accountKeyFromPem, LETS_ENCRYPT, makeAcme, type Dns01 } from './acme';
 import { getDomain } from 'tldts';
 import { caaValue, claimValue, directRecordComment, makeCloudflareDns, parseClaim, parseRecordComment, randomCase, waitForTxt, type DnsRecord, type RecordTag } from './cloudflareDns';
 import { directSuffixConfig } from './directSuffix';
@@ -457,16 +457,15 @@ async function rememberOwner(owner: string, before: string[]): Promise<void> {
  * This installation's claim on its id under the suffix: a TXT record at `_platinum-direct.<suffix>`
  * naming the id and the claimant (installationOwner: an HMAC of the id under the installation's own
  * secret, so rotating the ACME account key or PT_SECRETS_KEY changes nothing). A claim on the same id
- * by a claimant this installation has been before (recorded in its database, or the ACME-key
- * fingerprint the previous version claimed with) is taken over: replaced by the current one. Any
- * other claimant: refused (two installations sharing an id would take each other's records for their
+ * by a claimant this installation has been before (recorded in its database) is taken over: replaced
+ * by the current one. Any other claimant: refused (two installations sharing an id would take each other's records for their
  * own), nothing is ordered or reconciled.
  */
 export async function claimInstallation(config: Extract<DirectCertConfig, { ok: true }>, dns: Pick<Dns, 'listClaims' | 'addClaim' | 'removeClaim'>): Promise<{ ok: true } | { ok: false; why: string }> {
   if (!dns.listClaims || !dns.addClaim) return { ok: true };
   const owner = installationOwner(config);
   const before = await ownersBefore().catch(() => [] as string[]);
-  const ours = new Set([owner, ...before, jwkThumbprint(config.accountKey).slice(0, 22)]);
+  const ours = new Set([owner, ...before]);
   const claims = (await dns.listClaims()).map(parseClaim).filter((c): c is NonNullable<typeof c> => !!c && c.install === config.installation);
   const other = claims.find((c) => !ours.has(c.owner));
   if (other) {
@@ -474,7 +473,7 @@ export async function claimInstallation(config: Extract<DirectCertConfig, { ok: 
   }
   if (!claims.some((c) => c.owner === owner)) await dns.addClaim(claimValue(config.installation, owner));
   await rememberOwner(owner, before);
-  // This installation's earlier claims (a rotated secret, or the previous version's fingerprint).
+  // This installation's earlier claims (a rotated secret).
   for (const c of claims) if (c.owner !== owner && dns.removeClaim) await dns.removeClaim(claimValue(c.install, c.owner));
   return { ok: true };
 }
