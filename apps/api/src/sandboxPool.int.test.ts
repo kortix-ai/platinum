@@ -51,6 +51,12 @@ beforeAll(async () => {
   host = `host_sbxpool_${process.pid}`;
   await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
            VALUES (${host}, 'test-dc', 'tz', '203.0.113.91', 'ready', 64, 262144, 4000, now(), now())`;
+  // Placeable, as a live host is, so the regular path a create takes without the pool can be measured whole.
+  await pg`UPDATE hosts SET gpu_total = 0, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
+      family = ${`sbxpool-${process.pid}`}, secret_policy_v = 0, proxy_reachable = true,
+      metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true,
+        'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000))
+    WHERE id = ${host}`;
 });
 beforeEach(async () => {
   if (!DB_READY) return;
@@ -175,6 +181,12 @@ dbTest('a create from the pool answers in 3 sequential round trips: the gate rea
   expect(r.result.body?.via, JSON.stringify(r.result.body)).toBe('pool');
   console.log(`[sandbox-pool] claim: ${r.rt} round trips, ${Math.round(ms)} ms at 10 ms a round trip\n  ${r.stmts.map((x: any) => `d${x.depth} ${x.sql.slice(0, 90)}`).join('\n  ')}`);
   expect(r.rt).toBeLessThanOrEqual(3);
+  // The same create with none ready: the regular path (admission, placement, the row and its host command).
+  const t1 = performance.now();
+  const cold = await roundTrips(() => post({ template: tpl }), 10);
+  console.log(`[sandbox-pool] regular create: HTTP ${cold.result.status} via ${cold.result.body?.via}, ${cold.rt} round trips, ${Math.round(performance.now() - t1)} ms at 10 ms a round trip`);
+  expect(cold.result.status, JSON.stringify(cold.result.body)).toBeLessThan(300);
+  expect(cold.rt).toBeGreaterThan(r.rt);
 });
 
 dbTest('the keeper never deletes a sandbox a create claimed first: retiring takes only a row still pooled, and a claim skips one being retired', async () => {

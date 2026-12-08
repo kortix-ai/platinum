@@ -1,0 +1,81 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sandbox-warm-pool",
+ "pr": 4338,
+ "commit": "e0ba87bb8270a21b32247f54b3c49610a9c94d3b",
+ "claim": "A plain create of an org granted sandboxWarmPool takes a ready sandbox its region made ahead and answers in 3 sequential database round trips with via: pool, instead of a restore or cold boot.",
+ "metrics": [
+  {
+   "name": "plain_create_sequential_db_round_trips",
+   "unit": "round trips",
+   "before": 10,
+   "after": 3,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/sandboxPool.int.test.ts 'a create from the pool answers in 3 sequential round trips' (test/roundTrips.ts, every reply held back 10 ms, a placeable host): the same plain create {template} of a granted org with none ready took the regular path (HTTP 201 via cold-boot, the VM not yet booted) in 10 round trips / 151 ms; from the pool, 3 round trips / 45 ms (credit gate read; BEGIN + admission lock + claim + room check + COMMIT; audit row), the sandbox already running."
+  },
+  {
+   "name": "image_create_to_first_command_p50",
+   "unit": "ms",
+   "before": 633,
+   "after": null,
+   "n": 5,
+   "where": "prod",
+   "source": "Prod bench-lab us-east 2026-12-07 20:47 UTC, the oci-tti benchmark (ubuntu:24.04 image create waiting for running, then one command) from a runner in us-east through the regional API: create p50 618 ms + command 16 ms. The problem the pool removes; its after value is in not_measured."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/sandboxPool.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54322/pt_sbxpool_int bun test src/sandboxPool.int.test.ts (a fresh local Postgres with both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With api/sandboxes.ts at gh/main (the claim hook removed): 4 pass, 3 fail (Received: 503 from the regular path with no host; Received: 0 claims of two concurrent creates; no demand noted). Without the scoped-key guard: its case fails with Expected: not \"pool\"."
+  },
+  {
+   "id": "apps/api/src/sandboxPool.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/sandboxPool.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "At gh/main the module apps/api/src/sandboxPool.ts does not exist: the file does not load."
+  },
+  {
+   "id": "apps/api/src/browsers/warmPool.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=... bun test src/browsers/warmPool.int.test.ts src/browsers/warmPool.guard.test.ts src/browsers/warmPool.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "A regression run of the browser warm pool, whose pooled-sandbox guard (sealedSandbox.ts pooledBrowserSandbox) now also covers a pool_key sandbox: passes before and after."
+  },
+  {
+   "id": "verify/giga/checks_sandbox_pool.py::sandbox.warm_pool_claim",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check sandbox.warm_pool_claim (heavy, serial; runs in the pre-prod gate)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Not run against a live API yet: at gh/main the org-override PATCH refuses the unknown field sandboxWarmPool (not in ORG_OVERRIDE_PATCH_FIELDS), so the check fails at its grant. Registered (giga.py list shows sandbox.warm_pool_claim)."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "e0ba87bb8270a21b32247f54b3c49610a9c94d3b",
+   "result": "pass",
+   "detail": "Local CI-equivalent run on this commit: sandboxPool unit 9 pass, sandboxPool integration 11 pass, browser warm pool 33 pass, tsc --noEmit -p apps/api exit 0.",
+   "source": "cd apps/api && bun test src/sandboxPool.test.ts && DATABASE_URL=... bun test src/sandboxPool.int.test.ts src/browsers/warmPool.int.test.ts src/browsers/warmPool.guard.test.ts && bunx tsc --noEmit"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "live-dev eval and pre-prod gate run",
+   "why": "Not deployed: it reaches Dev on merge, and the gate runs sandbox.warm_pool_claim on the release candidate."
+  },
+  {
+   "what": "prod create-to-first-command through the pool",
+   "why": "Off until an operator grants sandboxWarmPool to an org on a deployment carrying this commit; measured on prod bench-lab then with the same oci-tti run as the before value."
+  }
+ ],
+ "rollback": "Unset the org's grant (PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"sandboxWarmPool\"]}): no create claims and the keeper retires its pooled sandboxes within a minute. Or revert the PR."
+}
