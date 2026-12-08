@@ -67,6 +67,15 @@ var tailPollOff = os.Getenv("SFS_TAIL_POLL_OFF") != ""
 
 var tailDebug = os.Getenv("SFS_TAILDEBUG") != ""
 
+// tailPause: the tailer's pause after a busy read (Config.tailPoll, else
+// the SFS_TAIL_POLL_US default).
+func (s *Server) tailPause() time.Duration {
+	if s.cfg.tailPoll > 0 {
+		return s.cfg.tailPoll
+	}
+	return tailPoll
+}
+
 // subscribe returns the volume's live tailer with c registered on it
 // (creating the tailer if there is none), atomically with respect to an
 // idle tailer exiting.
@@ -375,7 +384,7 @@ func (t *tailer) run() {
 			// client's settle); the log moved, so no head check first
 			kicked := false
 			select {
-			case <-time.After(tailPoll):
+			case <-time.After(t.v.srv.tailPause()):
 			case <-t.waiter:
 				kicked = true
 			case <-t.quit:

@@ -17,10 +17,7 @@ func TestTailKickEndsPollPause(t *testing.T) {
 	if tailPollOff {
 		t.Skip("SFS_TAIL_POLL_OFF set: no pause")
 	}
-	old := tailPoll
-	tailPoll = 5 * time.Second
-	defer func() { tailPoll = old }()
-	e := newEnv(t, nil)
+	e := newEnv(t, func(c *Config) { c.tailPoll = 5 * time.Second })
 	w := e.dial("tk", "W", false, "")
 	w.ok(create(root, "warm"))
 	s := e.dial("tk", "S", true, stampHex(volHead(t, e, "tk")))

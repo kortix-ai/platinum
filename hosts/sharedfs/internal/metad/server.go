@@ -85,6 +85,10 @@ type Config struct {
 	// Scheduled history GC (gcsched.go): keep this much history (0 = off),
 	// one pass per GCEvery (default 1 h) across all metads of the store.
 	GCKeep, GCEvery time.Duration
+	// tailPoll: the stream tailer's pause after a busy read; 0 is the
+	// SFS_TAIL_POLL_US default. Tests set it per server, so a test never
+	// writes a package variable a tailer goroutine is reading.
+	tailPoll time.Duration
 }
 
 func DefaultConfig() Config {
