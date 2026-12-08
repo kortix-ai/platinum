@@ -27,7 +27,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { regionState } from './db/schema';
-import { cfgJson, K, orgPoolLimits } from './config';
+import { cfgJson, K, orgPoolLimits, sandboxPoolWindowsError } from './config';
 import type { RegionRoom } from './browsers/poolCapacity';
 import { PT_REGION } from './cpRegion';
 import { refuseWhen, refusalDetail, pipelinedTransaction } from './db/pipeline';
@@ -72,11 +72,65 @@ export function sandboxWarmPoolSize(orgId: string): number {
   } catch { return 0; }
 }
 
-/** The orgs granted a pool (sandboxWarmPool above 0). */
+/**
+ * A daily window in which one org's pool holds more: an org that creates in a burst at a fixed time (100 at once,
+ * every day at 09:00 UTC) has that many ready when it comes. limits.org_overrides[org].sandboxWarmPoolWindows =
+ * [{ "utc": "08:45", "minutes": 45, "size": 100, "template": "tpl_..." }]: from 08:45 UTC for 45 minutes each noted
+ * bucket of that template (every noted bucket without `template`) is kept at `size`, filled once per window (what a
+ * burst claims is not made again until the next window; the org's own size is), never retired for its age, and
+ * brought back to the org's own size when the window ends.
+ */
+export type PoolWindow = { utc: string; minutes: number; size: number; template?: string };
+export const WINDOW_SIZE_MAX = 128, WINDOW_MINUTES_MAX = 180;
+
+/** Why a windows value is refused, or null (config.ts sandboxPoolWindowsError: the admin PATCH and this reader both use it). */
+export const windowsError = sandboxPoolWindowsError;
+
+export function poolWindows(orgId: string): PoolWindow[] {
+  try {
+    const v = (cfgJson<Record<string, { sandboxWarmPoolWindows?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.sandboxWarmPoolWindows;
+    return v !== undefined && !windowsError(v) ? v as PoolWindow[] : [];
+  } catch { return []; }
+}
+
+/** The window of `w` that `now` falls in, by its start (ms), or null: today's, or yesterday's when it runs past midnight. */
+export function windowStart(w: PoolWindow, now: number): number | null {
+  const [h, m] = w.utc.split(':').map(Number);
+  const day = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
+  for (const start of [day + (h! * 60 + m!) * 60_000, day - 86_400_000 + (h! * 60 + m!) * 60_000]) {
+    if (now >= start && now < start + w.minutes * 60_000) return start;
+  }
+  return null;
+}
+
+/** The window of the org that holds this bucket now, if any (the largest when two do). */
+export function activeWindow(orgId: string, b: Bucket, now: number, windows = poolWindows(orgId)): { w: PoolWindow; start: number } | null {
+  let best: { w: PoolWindow; start: number } | null = null;
+  for (const w of windows) {
+    if (w.template && w.template !== b.templateId) continue;
+    const start = windowStart(w, now);
+    if (start !== null && (!best || w.size > best.w.size)) best = { w, start };
+  }
+  return best;
+}
+
+/** One bucket's size now: the org's own, or a window's when one holds it and is larger. */
+export function bucketSizeNow(orgId: string, b: Bucket, now: number): number {
+  const own = sandboxWarmPoolSize(orgId);
+  const win = activeWindow(orgId, b, now);
+  return win ? Math.max(own, win.w.size) : own;
+}
+
+/** Whether the org has a pool: its own size above 0, or a window. A claim needs it; its keeper keeps it. */
+export function sandboxWarmPoolGranted(orgId: string): boolean {
+  return sandboxWarmPoolSize(orgId) > 0 || poolWindows(orgId).length > 0;
+}
+
+/** The orgs granted a pool. */
 export function sandboxWarmPoolOrgs(): string[] {
   try {
-    const map = cfgJson<Record<string, { sandboxWarmPool?: unknown }>>(K.ORG_OVERRIDES) || {};
-    return Object.keys(map).filter((org) => sandboxWarmPoolSize(org) > 0);
+    const map = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+    return Object.keys(map).filter((org) => sandboxWarmPoolGranted(org));
   } catch { return []; }
 }
 
@@ -302,23 +356,37 @@ export function retireReason(p: PooledSandbox, wanted: Map<string, Bucket[]>, no
   const buckets = wanted.get(p.orgId);
   if (!buckets) return 'its org has no pool now';
   if (!buckets.some((b) => bucketKey(b) === p.key)) return 'no create wants its bucket now';
-  if (now - p.createdAt.getTime() > POOL_TTL_MS) return `it waited ${Math.round(POOL_TTL_MS / 60_000)} min`;
+  // In a window that holds its bucket it waits for the burst, however long the window runs.
+  const b = parseBucketKey(p.key);
+  if (now - p.createdAt.getTime() > POOL_TTL_MS && !(b && activeWindow(p.orgId, b, now))) return `it waited ${Math.round(POOL_TTL_MS / 60_000)} min`;
   // One stuck before running this long is not coming up.
   if (p.state !== 'running' && now - p.createdAt.getTime() > 5 * 60_000) return `its sandbox is still ${p.state}`;
   return null;
 }
 
 /** How many fills each (org, bucket) needs: its size less the pooled ones not being retired (ready or coming up). */
-export function fillsNeeded(wanted: Map<string, Bucket[]>, kept: PooledSandbox[], sizeOf: (orgId: string) => number): Array<{ orgId: string; bucket: Bucket; n: number }> {
+export function fillsNeeded(wanted: Map<string, Bucket[]>, kept: PooledSandbox[], sizeOf: (orgId: string, b: Bucket) => number): Array<{ orgId: string; bucket: Bucket; n: number }> {
   const have = new Map<string, number>();
   for (const p of kept) have.set(`${p.orgId} ${p.key}`, (have.get(`${p.orgId} ${p.key}`) ?? 0) + 1);
   const out: Array<{ orgId: string; bucket: Bucket; n: number }> = [];
   for (const [orgId, buckets] of wanted) {
-    const size = sizeOf(orgId);
     for (const b of buckets) {
-      const n = size - (have.get(`${orgId} ${bucketKey(b)}`) ?? 0);
+      const n = sizeOf(orgId, b) - (have.get(`${orgId} ${bucketKey(b)}`) ?? 0);
       if (n > 0) out.push({ orgId, bucket: b, n });
     }
+  }
+  return out;
+}
+
+/** Pooled sandboxes above their bucket's size now (a window that ended): the newest of each bucket's surplus. */
+export function surplus(kept: PooledSandbox[], sizeOf: (orgId: string, b: Bucket) => number): PooledSandbox[] {
+  const by = new Map<string, PooledSandbox[]>();
+  for (const p of kept) by.set(`${p.orgId} ${p.key}`, [...(by.get(`${p.orgId} ${p.key}`) ?? []), p]);
+  const out: PooledSandbox[] = [];
+  for (const rows of by.values()) {
+    const b = parseBucketKey(rows[0]!.key);
+    const size = b ? sizeOf(rows[0]!.orgId, b) : 0;
+    if (rows.length > size) out.push(...rows.sort((x, y) => y.createdAt.getTime() - x.createdAt.getTime()).slice(0, rows.length - size));
   }
   return out;
 }
@@ -331,8 +399,12 @@ export type KeeperDeps = {
   room?: () => Promise<RegionRoom>;
 };
 
-/** Fills at once, per org and in all. */
-const FILLS_PER_ORG = 2, FILLS_ALL = 6;
+/** Fills at once, per org and in all; per org while a window fills its burst. */
+const FILLS_PER_ORG = 2, FILLS_ALL = 6, FILLS_PER_ORG_WINDOW = 10, FILLS_ALL_WINDOW = 12;
+/** The region share a window's fills may take (browsers.warm_pool_max_region_share bounds the rest). */
+const WINDOW_REGION_SHARE = 0.6;
+/** Fills started in each window instance, "<org> <bucket key> <window start ms>": a window fills its bucket once. */
+const windowFills = new Map<string, number>();
 /** Fills started and not yet finished: per org, and per "<org> <bucket key>". */
 const orgInflight = new Map<string, number>();
 const bucketInflight = new Map<string, number>();
@@ -360,15 +432,22 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
     if (!why) continue;
     if (await deps.retire(p.orgId, p.id, why).catch((e) => { console.warn(`[sandbox-pool] retiring ${p.id}: ${(e as Error).message}`); return false; })) retired.push(p.id);
   }
+  const sizeOf = (orgId: string, b: Bucket) => bucketSizeNow(orgId, b, now);
+  for (const k of windowFills.keys()) if (Number(k.split(' ').pop()) < now - 2 * 86_400_000) windowFills.delete(k);
+  // Above its size now (a window ended, or the org's size went down): the newest go.
+  for (const p of surplus(rows.filter((x) => !retired.includes(x.id)), sizeOf)) {
+    if (await deps.retire(p.orgId, p.id, 'its bucket is above its size now').catch((e) => { console.warn(`[sandbox-pool] retiring ${p.id}: ${(e as Error).message}`); return false; })) retired.push(p.id);
+  }
   const kept = rows.filter((p) => !retired.includes(p.id));
-  const needs = fillsNeeded(wanted, kept, sandboxWarmPoolSize);
+  const needs = fillsNeeded(wanted, kept, sizeOf);
   if (!needs.length) return { retired, started: 0, budget: 0 };
   // Read only here, on the leader: the create route that imports this module never needs it.
   const { fillBudget, maxRegionShare, minFreeVcpu, regionRoom } = await import('./browsers/poolCapacity');
   const room = await (deps.room ?? regionRoom)().catch(() => ({ allocatable: 0, free: 0 }));
   const pooledCpu = kept.reduce((a, p) => a + (p.cpu ?? 0), 0);
   const unplacedCpu = kept.reduce((a, p) => a + (p.placed ? 0 : (p.cpu ?? 0)), 0);
-  let budget = fillBudget(room, pooledCpu, unplacedCpu, maxRegionShare(), minFreeVcpu()).cpu;
+  const inWindow = needs.some(({ orgId, bucket }) => activeWindow(orgId, bucket, now));
+  let budget = fillBudget(room, pooledCpu, unplacedCpu, inWindow ? Math.max(maxRegionShare(), WINDOW_REGION_SHARE) : maxRegionShare(), minFreeVcpu()).cpu;
   const orgCpu = new Map<string, number>();
   for (const p of kept) orgCpu.set(p.orgId, (orgCpu.get(p.orgId) ?? 0) + (p.cpu ?? 0));
   let started = 0, all = [...orgInflight.values()].reduce((a, b) => a + b, 0);
@@ -377,12 +456,20 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
     const bo = backoff.get(k);
     if (bo && bo.until > now) continue;
     const orgCap = orgPoolLimits(orgId).maxTotalCpu;
-    // Fills already started for this bucket may not show as rows yet: n less them.
-    for (let i = 0; i < n - (bucketInflight.get(k) ?? 0); i++) {
-      if ((orgInflight.get(orgId) ?? 0) >= FILLS_PER_ORG || all >= FILLS_ALL) break;
+    // A window fills its bucket once: what a burst claimed is made again only up to the org's own size.
+    const win = activeWindow(orgId, bucket, now);
+    const wk = win ? `${k} ${win.start}` : null;
+    const allowance = win ? Math.max(0, win.w.size + sandboxWarmPoolSize(orgId) - (windowFills.get(wk!) ?? 0)) : Infinity;
+    const perOrg = win ? FILLS_PER_ORG_WINDOW : FILLS_PER_ORG, allCap = win ? FILLS_ALL_WINDOW : FILLS_ALL;
+    // Fills already started for this bucket may not show as rows yet: n less them, read once (each start below
+    // adds to bucketInflight, so a bound read every turn started half of n).
+    const want = Math.min(n - (bucketInflight.get(k) ?? 0), allowance);
+    for (let i = 0; i < want; i++) {
+      if ((orgInflight.get(orgId) ?? 0) >= perOrg || all >= allCap) break;
       if (budget < bucket.cpu || (orgCpu.get(orgId) ?? 0) + bucket.cpu > orgCap) break;
       budget -= bucket.cpu; orgCpu.set(orgId, (orgCpu.get(orgId) ?? 0) + bucket.cpu);
       bump(orgInflight, orgId, 1); bump(bucketInflight, k, 1); all++; started++;
+      if (wk) bump(windowFills, wk, 1);
       void deps.fill(orgId, bucket)
         .then((id) => { if (id) backoff.delete(k); else throw new Error('no sandbox'); })
         .catch((e) => {
@@ -463,7 +550,7 @@ export function startSandboxWarmPool(isLeader: () => boolean): void {
 
 /** Tests: forget the keeper's in-process state. */
 export function __resetSandboxPoolForTests(): void {
-  orgInflight.clear(); bucketInflight.clear(); backoff.clear(); pendingDemand.clear(); running = false; kicked = false;
+  orgInflight.clear(); bucketInflight.clear(); backoff.clear(); windowFills.clear(); pendingDemand.clear(); running = false; kicked = false;
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
 }
 

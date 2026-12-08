@@ -233,3 +233,34 @@ dbTest("the keeper fills within the region's room: nothing when the region is at
   await pooled();
   expect((await keepSandboxPoolsOnce(deps(1000))).started).toBe(0);
 });
+
+dbTest('a daily window fills its bucket to its size once, keeps it past the TTL, refills only the org\'s own size after a burst, and trims the surplus when it ends', async () => {
+  await post({ template: tpl });
+  await flushDemand();
+  const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+  const now = Date.now();
+  // A window that started 5 minutes ago, 30 minutes long, size 5; the org's own size 1.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 1, sandboxWarmPoolWindows: [{ utc: hhmm(now - 5 * 60_000), minutes: 30, size: 5 }] } });
+  const fills: string[] = [], retired: string[] = [];
+  const deps = {
+    fill: async (o: string, b: Bucket) => { fills.push(`${o} ${bucketKey(b)}`); return 'sbx_fake'; },
+    retire: async (_o: string, id: string) => { retired.push(id); return true; },
+    room: async () => ({ allocatable: 1000, free: 1000 }),
+  };
+  expect((await keepSandboxPoolsOnce(deps)).started).toBe(5);
+  // The five came up (rows), one older than the TTL: kept, the window holds its bucket.
+  const ids = [];
+  for (let i = 0; i < 5; i++) ids.push(await pooled(org, { ageS: i === 0 ? 40 * 60 : 30 }));
+  await new Promise((r) => setTimeout(r, 50)); // the fills' finally steps settle
+  expect((await keepSandboxPoolsOnce(deps)).started).toBe(0);
+  expect(retired).toEqual([]);
+  // The burst claimed all five: only the org's own size (1) is made again, not five.
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id IN ${pg(ids)}`;
+  expect((await keepSandboxPoolsOnce(deps)).started).toBe(1);
+  // The window ended (it started 40 minutes ago): back to the org's own size; the newest of the surplus go.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 1, sandboxWarmPoolWindows: [{ utc: hhmm(now - 40 * 60_000), minutes: 30, size: 5 }] } });
+  const left = [await pooled(org, { ageS: 60 }), await pooled(org, { ageS: 50 }), await pooled(org, { ageS: 40 })];
+  __resetSandboxPoolForTests();
+  await keepSandboxPoolsOnce(deps);
+  expect(retired.sort()).toEqual([left[1], left[2]].sort());
+});

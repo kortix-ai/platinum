@@ -61,7 +61,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { bucketKey, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolSize } from '../sandboxPool';
+import { bucketKey, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted } from '../sandboxPool';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -6176,7 +6176,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const poolOwnRegion = PT_REGION ? normalizeToPublicRegion(landingRegionFor(null, PT_REGION)) : null;
     const poolBucketRegion = effectiveRegion ?? poolOwnRegion;
     const poolQuery = Object.keys(c.req.query()).some((k) => k !== 'wait_for_state' && k !== 'wait_timeout_ms');
-    if (!poolMark && !serviceMeta && sandboxWarmPoolSize(auth.orgId) > 0
+    if (!poolMark && !serviceMeta && sandboxWarmPoolGranted(auth.orgId)
       && (!poolOwnRegion || poolBucketRegion === poolOwnRegion)
       && !poolRefusal(createJson as Record<string, unknown>, { idempotencyKey: !!idemKey, service: false, query: poolQuery })
       && !mountSpecs.length && !netPolicy && !attachSet.length && !reqPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus

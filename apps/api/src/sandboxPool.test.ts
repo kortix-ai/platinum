@@ -91,3 +91,37 @@ describe('keeper arithmetic', () => {
     expect(fillsNeeded(wanted, [row(), row({ id: 'sbx_2' })], () => 2)).toEqual([]);
   });
 });
+
+describe('daily windows', () => {
+  const { windowsError, windowStart, activeWindow } = require('./sandboxPool') as typeof import('./sandboxPool');
+  test('a window is {utc "HH:MM", minutes 1..180, size 1..128, template?}', () => {
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 100 }])).toBeNull();
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 100, template: 'tpl_01M97NVXYMJ9CAHJ6AMCV1F33M' }])).toBeNull();
+    expect(windowsError({})).toContain('array');
+    expect(windowsError([{ utc: '8:45', minutes: 45, size: 1 }])).toContain('utc');
+    expect(windowsError([{ utc: '24:00', minutes: 45, size: 1 }])).toContain('utc');
+    expect(windowsError([{ utc: '08:45', minutes: 181, size: 1 }])).toContain('minutes');
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 129 }])).toContain('size');
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 1, template: 'pt-base' }])).toContain('template');
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 1, extra: 1 }])).toContain('unknown');
+    expect(windowsError(Array(5).fill({ utc: '08:45', minutes: 1, size: 1 }))).toContain('at most 4');
+  });
+  test('a window holds from its start for its minutes, past midnight too', () => {
+    const at = (iso: string) => Date.parse(iso);
+    const w = { utc: '08:45', minutes: 45, size: 100 };
+    expect(windowStart(w, at('2026-12-09T08:44:59Z'))).toBeNull();
+    expect(windowStart(w, at('2026-12-09T08:45:00Z'))).toBe(at('2026-12-09T08:45:00Z'));
+    expect(windowStart(w, at('2026-12-09T09:29:59Z'))).toBe(at('2026-12-09T08:45:00Z'));
+    expect(windowStart(w, at('2026-12-09T09:30:00Z'))).toBeNull();
+    const late = { utc: '23:50', minutes: 30, size: 4 };
+    expect(windowStart(late, at('2026-12-10T00:10:00Z'))).toBe(at('2026-12-09T23:50:00Z'));
+    expect(windowStart(late, at('2026-12-10T00:20:00Z'))).toBeNull();
+  });
+  test("a window with a template holds only that template's buckets; the largest of two wins", () => {
+    const now = Date.parse('2026-12-09T09:00:00Z');
+    const ws = [{ utc: '08:45', minutes: 45, size: 100, template: B.templateId }, { utc: '08:30', minutes: 60, size: 10 }];
+    expect(activeWindow('org_a', B, now, ws)?.w.size).toBe(100);
+    expect(activeWindow('org_a', { ...B, templateId: 'tpl_other' }, now, ws)?.w.size).toBe(10);
+    expect(activeWindow('org_a', B, Date.parse('2026-12-09T10:00:00Z'), ws)).toBeNull();
+  });
+});
