@@ -64,8 +64,11 @@ export class MemBucket implements BucketSide {
     const o = this.objects.get(key);
     if (!o) throw new SourceError(404, 'source_object_gone', 'the object is gone from the bucket');
     if (opts.ifMatch && opts.ifMatch !== o.etag) throw new SourceError(409, 'source_changed', 'the object changed while it was copied');
-    const b = opts.range ? o.bytes.subarray(opts.range[0], opts.range[1] + 1) : o.bytes;
-    return new Response(b, { headers: o.contentType ? { 'content-type': o.contentType } : {} });
+    const headers: Record<string, string> = o.contentType ? { 'content-type': o.contentType } : {};
+    if (!opts.range) return new Response(o.bytes, { headers });
+    const [from, to] = opts.range;
+    const b = o.bytes.subarray(from, to + 1);
+    return new Response(b, { status: 206, headers: { ...headers, 'content-range': `bytes ${from}-${from + b.byteLength - 1}/${o.bytes.byteLength}` } });
   }
   async put(key: string, body: ReadableStream<Uint8Array> | Uint8Array, opts: { size: number; ifMatch?: string; ifNoneMatch?: boolean; meta?: Record<string, string> }) {
     const cur = this.objects.get(key);
