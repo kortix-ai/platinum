@@ -100,6 +100,12 @@ type Config struct {
 	// MaxInFlight; past it the server stops reading that guest. Zero means
 	// 8 MiB.
 	MaxQueued int
+	// MaxRetained bounds the bytes of replies a session keeps for its
+	// guest to acknowledge (the buffers they hold, which a resume
+	// resends). A correct relay acknowledges within a millisecond; a guest
+	// that does not would grow the server's memory, which every volume on
+	// the host shares, so past it the session ends. Zero means 256 MiB.
+	MaxRetained int
 	// HandshakeTimeout bounds the wait for HELLO and for INIT. Zero means
 	// 10 seconds.
 	HandshakeTimeout time.Duration
@@ -173,6 +179,9 @@ func NewHub(cfg Config) *Hub {
 	}
 	if cfg.MaxQueued <= 0 {
 		cfg.MaxQueued = 8 << 20
+	}
+	if cfg.MaxRetained <= 0 {
+		cfg.MaxRetained = 256 << 20
 	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
@@ -292,7 +301,8 @@ type Session struct {
 	leaseTimeouts   atomic.Uint64
 	leaseListed     atomic.Uint64
 	behindPublishes atomic.Uint64
-	noGrant         atomic.Int64 // no lease before then (unix ns): an answered close failed (behindFailed)
+	noGrant         atomic.Int64  // no lease before then (unix ns): an answered close failed (behindFailed)
+	renewSlots      chan struct{} // NoteRenews being answered (maxRenews)
 
 	torn     sync.Once
 	done     chan struct{}
@@ -499,6 +509,7 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 
 		leases:      map[uint64]*dirLease{},
 		leaseByNode: map[uint64]*dirLease{},
+		renewSlots:  make(chan struct{}, maxRenews),
 	}
 	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
