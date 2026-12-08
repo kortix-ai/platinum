@@ -838,6 +838,15 @@ if (server) console.log(`[edge-proxy] listening on :${server.port}`);
 if (EDGE_ROLE === 'proxy') {
   if (process.env.EDGE_DIRECT_PORT) console.log('[edge-direct] the direct listener runs in its own process (platinum-edge-direct, EDGE_ROLE=direct); this one relays its close');
 } else {
+  // Its own process: the close socket first, and no direct listener at all without it. A process
+  // serving direct sockets no close can reach would let a handoff open beside an agent's socket;
+  // exiting hands the restart to systemd (platinum-edge-direct.service) and its alert.
+  if (EDGE_ROLE === 'direct') {
+    try { direct.startControl(); }
+    catch (e: any) {
+      console.error(`[edge-direct] FATAL: the close socket could not be bound (${e?.code ?? ''} ${e?.message ?? e}); not serving direct`);
+      process.exit(1);
+    }
+  }
   direct.start();
-  if (EDGE_ROLE === 'direct') direct.startControl();
 }

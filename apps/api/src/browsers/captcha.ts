@@ -688,6 +688,12 @@ async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>):
     return;
   }
   if (ev.event === 'captcha.failed' && ev.code) {
+    // A solve the agent dropped because its page went away (page_navigated): its row says so. It stays solved and
+    // billed (the solver charged for it); the code is what tells a paid solve that was used from one that was not.
+    if (ev.code === 'page_navigated' && ev.solve_id) {
+      await db.update(browserCaptchaSolves).set({ errorCode: 'page_navigated', updatedAt: new Date() })
+        .where(and(eq(browserCaptchaSolves.id, ev.solve_id), eq(browserCaptchaSolves.browserId, b.id), eq(browserCaptchaSolves.status, 'solved')));
+    }
     emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
   }
 }
@@ -852,12 +858,14 @@ function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState |
   // `recover`: first-page block recovery (blockRecovery.ts), never beside auto's own egress ladder.
   // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
   // `slide`: the auto ladder's slide rung on DataDome's "slide right" CAPTCHA (captchaSlideEnabled at create).
+  // `carry`: the agent's carry of a solve whose page went away (captchaCarryEnabled at create).
   const recover = !!opts.recover && !!s && !egress;
   // `recover_switches`, `recover_budget_ms`: recovery's exit ladder (browserBlockLadder, blockRecovery.ts); absent,
   // the agent takes one exit per site, as before.
   const ladder = recover && !!opts.ladder;
   return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
     ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(s?.slide && s.solve === 'auto' ? { slide: true } : {}),
+    ...(s?.carry && s.solve === 'auto' ? { carry: true } : {}),
     ...(egress ? { egress, reset_sockets: true } : {}),
     ...(recover ? { recover: true } : {}), ...(ladder ? { recover_switches: RECOVER_LADDER.switches, recover_budget_ms: RECOVER_LADDER.budgetMs } : {}),
     ...(opts.nonce ? { nonce: opts.nonce } : {}),

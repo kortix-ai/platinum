@@ -3,11 +3,11 @@
 // handed. What is asserted is the listener's half of directRouting.ts: the order a request is
 // judged in, what reaches the guest legs, and what holds an open socket to its grant.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeDirectRouting, directWsLimits, DIRECT_WS_MAX_MESSAGE_BYTES, DIRECT_WS_HELD_BUDGET_BYTES, type GuestCall } from './directListener';
-import { signDirectClose } from './directRouting';
+import { makeDirectRouting, directWsLimits, directNetKey, DIRECT_WS_MAX_MESSAGE_BYTES, DIRECT_WS_HELD_BUDGET_BYTES, type GuestCall } from './directListener';
+import { signDirectClose, DIRECT_CLOSE_ACK_HEADER } from './directRouting';
 
 const SECRET = 'direct-listener-test-secret-0123456789abcdef';
 const HOST_ID = 'host_01KDIRECT0TEST0HOST00000AB';
@@ -344,13 +344,13 @@ test('no certificate yet: the edge asks its control plane with a CSR and starts 
 
 test('limits: client messages at most 1 MiB, and only as many sockets as fit a 512 MiB budget at that size', () => {
   const d = directWsLimits({});
-  expect(d).toEqual({ maxMessageBytes: 1024 * 1024, heldBudgetBytes: 512 * 1024 * 1024, maxActive: 512, maxPerSandbox: 64, maxPerIp: 64 });
+  expect(d).toEqual({ maxMessageBytes: 1024 * 1024, heldBudgetBytes: 512 * 1024 * 1024, maxActive: 512, maxPerSandbox: 64, maxPerNet: 256 });
   // The env may lower the message cap, never raise it; every count stays inside the budget.
-  for (const env of [{ EDGE_DIRECT_WS_MAX_MESSAGE_BYTES: String(64 << 20) }, { EDGE_DIRECT_WS_MAX_PER_SANDBOX: '100000' }, { EDGE_DIRECT_WS_HELD_BUDGET_BYTES: String(64 << 30) }, { EDGE_DIRECT_WS_MAX_PER_IP: 'x' }]) {
+  for (const env of [{ EDGE_DIRECT_WS_MAX_MESSAGE_BYTES: String(64 << 20) }, { EDGE_DIRECT_WS_MAX_PER_SANDBOX: '100000' }, { EDGE_DIRECT_WS_HELD_BUDGET_BYTES: String(64 << 30) }, { EDGE_DIRECT_WS_MAX_PER_NET: 'x' }]) {
     const l = directWsLimits(env);
     expect(l.maxMessageBytes).toBeLessThanOrEqual(DIRECT_WS_MAX_MESSAGE_BYTES);
     expect(l.maxActive * l.maxMessageBytes).toBeLessThanOrEqual(2 * 1024 * 1024 * 1024);
-    expect(Math.max(l.maxPerSandbox, l.maxPerIp)).toBeLessThanOrEqual(l.maxActive);
+    expect(Math.max(l.maxPerSandbox, l.maxPerNet)).toBeLessThanOrEqual(l.maxActive);
   }
   expect(directWsLimits({ EDGE_DIRECT_WS_MAX_MESSAGE_BYTES: String(256 << 10) }).maxActive).toBe(DIRECT_WS_HELD_BUDGET_BYTES / (256 << 10));
 });
@@ -450,26 +450,61 @@ test('requests in flight past the cap are answered 503 at once', async () => {
   } finally { r.stop(); }
 });
 
-test('its own process: :80 relays the CP\'s close to the listener\'s loopback control port; nothing there is nothing to close', async () => {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const controlPort = l.port; l.stop(true);
-  const directProc = makeRouting({ EDGE_DIRECT_CONTROL_PORT: String(controlPort) });
+test('its own process: :80 relays the CP\'s close over the unix socket, and passes on only an answer the direct process signed', async () => {
+  // Short: a unix socket path is at most ~108 bytes.
+  const sockDir = mkdtempSync('/tmp/edc-');
+  const sock = join(sockDir, 'c.sock');
+  const directProc = makeRouting({ EDGE_DIRECT_CONTROL_SOCKET: sock });
   directProc.startControl();
-  const proxyProc = makeRouting({ EDGE_DIRECT_CONTROL_PORT: String(controlPort) }, { fetchImpl: fetch });
+  const proxyProc = makeRouting({ EDGE_DIRECT_CONTROL_SOCKET: sock }, { fetchImpl: fetch });
+  const SBX2 = `sbx_${'01kdvrect0test0sandb0x0ccc'.toUpperCase()}`;
+  const claim = await signDirectClose(SECRET, { s: SBX2, b: 1000, iat: Math.floor(Date.now() / 1000) });
+  const req = (h: Record<string, string>) => new Request('http://edge/close', { method: 'POST', headers: h });
+  let squatter: { stop(force?: boolean): unknown } | null = null;
   try {
-    const SBX2 = `sbx_${'01kdvrect0test0sandb0x0ccc'.toUpperCase()}`;
-    const claim = await signDirectClose(SECRET, { s: SBX2, b: 1000, iat: Math.floor(Date.now() / 1000) });
-    const req = (h: Record<string, string>) => new Request('http://edge/close', { method: 'POST', headers: h });
+    expect((statSync(sock).mode & 0o777).toString(8)).toBe('600');
     const relayed = await proxyProc.forwardControl(req({ 'x-pt-direct-close': claim }), new URL('http://edge/close'));
     expect(relayed.status).toBe(200);
     expect(await relayed.json()).toEqual({ closed: 0, blocked_ms: 1000 });
     expect(directProc.sockets.isBlocked(SBX2)).toBe(true);
-    // A forged claim is refused by the listener's process, not by the relay.
-    const forged = await proxyProc.forwardControl(req({ 'x-pt-direct-close': 'a.b' }), new URL('http://edge/close'));
-    expect(forged.status).toBe(403);
+    // A forged claim is refused by the listener's process (its 403 is signed too).
+    expect((await proxyProc.forwardControl(req({ 'x-pt-direct-close': 'a.b' }), new URL('http://edge/close'))).status).toBe(403);
+    // The watchdog's probe.
+    expect(await (await fetch(`http://direct-control.pt.invalid/health`, { unix: sock } as any)).text()).toBe('ok 0\n');
     directProc.stop();
+    // Nobody on the socket: a process that holds no direct socket.
     const nobody = await proxyProc.forwardControl(req({ 'x-pt-direct-close': claim }), new URL('http://edge/close'));
     expect(nobody.status).toBe(200);
     expect(await nobody.json()).toEqual({ closed: 0, listener: 'not running' });
-  } finally { directProc.stop(); }
+    // Something else on that path answering "closed": not signed, so not believed.
+    squatter = Bun.serve({ unix: sock, fetch: () => Response.json({ closed: 5, blocked_ms: 1000 }, { headers: { [DIRECT_CLOSE_ACK_HEADER]: 'A'.repeat(43) } }) });
+    const fake = await proxyProc.forwardControl(req({ 'x-pt-direct-close': claim }), new URL('http://edge/close'));
+    expect(fake.status).toBe(503);
+    expect(fake.headers.get('x-pt-edge-verdict')).toBe('direct-close-unverified');
+  } finally { directProc.stop(); squatter?.stop(true); }
+});
+
+test('the close socket cannot be bound: startControl throws (server.ts exits), it never serves without one', () => {
+  const r = makeRouting({ EDGE_DIRECT_CONTROL_SOCKET: '/tmp/edc-no-such-dir-x9/c.sock' });
+  expect(() => r.startControl()).toThrow();
+});
+
+test('client networks: a /24 or a /64 is one client for the WebSocket cap', () => {
+  expect(directNetKey('203.0.113.7')).toBe('203.0.113.0/24');
+  expect(directNetKey('203.0.113.250')).toBe('203.0.113.0/24');
+  expect(directNetKey('::ffff:198.51.100.9')).toBe('198.51.100.0/24');
+  expect(directNetKey('2001:db8:aa:bb:1:2:3:4')).toBe('2001:db8:aa:bb::/64');
+  expect(directNetKey('2001:db8:aa:bb::9')).toBe('2001:db8:aa:bb::/64');
+  expect(directNetKey('2001:DB8::1')).toBe('2001:db8:0:0::/64');
+  expect(directNetKey('unknown')).toBe('unknown');
+});
+
+test('EDGE_DIRECT_PORT on SSH, :80, 8080 or the edge\'s own port: refused, the listener stays off', () => {
+  for (const p of ['22', '80', '8080']) {
+    const r = makeRouting({ EDGE_DIRECT_PORT: p });
+    expect(r.enabled).toBe(false);
+    expect(r.problems.join(' ')).toContain(`EDGE_DIRECT_PORT ${p} is refused`);
+  }
+  expect(makeRouting({ EDGE_DIRECT_PORT: '8081', EDGE_PORT: '8081' }).enabled).toBe(false);
+  expect(makeRouting({ EDGE_DIRECT_PORT: '443' }).enabled).toBe(true);
 });

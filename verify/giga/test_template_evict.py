@@ -394,6 +394,36 @@ class Parts(unittest.TestCase):
         self.assertEqual(te.next_delay(0.5, {"dir": -1, "answer_s": 0.0}), 0.01)     # held to MIN_DELAY_S
         self.assertEqual(te.next_delay(0.125, {"dir": 1}), 0.25)                     # no times: doubled
 
+    def test_the_aim_is_bracketed_between_the_last_early_and_late_delays(self):
+        # Gate bc9c001b5 (2026-12-08), replayed: DELETEs at <0.19 s beat the enqueue (503, later), ones at >0.25 s
+        # came after the writer (the host's times say 0.17 s sooner). Without the bracket the aim swung 0.18 <-> 0.36.
+        def world(d):
+            if d < 0.19:
+                return {"dir": 1}
+            if d > 0.25:
+                return {"dir": -1, "offset_s": d - 0.182}
+            return None
+        delay, lo, hi, tried = 0.3566, None, None, []
+        for _ in range(te.ATTEMPTS):
+            tried.append(delay)
+            got = world(delay)
+            if got is None:
+                break
+            delay, lo, hi = te.step(delay, got, lo, hi)
+        self.assertIsNone(world(tried[-1]), f"never inside the window: {tried}")
+        self.assertLessEqual(len(tried), 5, tried)
+
+    def test_a_bracket_whose_ends_cross_keeps_the_newer_end(self):
+        d, lo, hi = te.step(0.3, {"dir": 1}, 0.1, 0.25)    # 0.3 came too early, though 0.25 came too late before
+        self.assertEqual((lo, hi), (0.3, None))
+        self.assertEqual(d, 0.6)                            # no bracket: doubled
+        d, lo, hi = te.step(0.2, {"dir": -1}, 0.3, None)   # and back: 0.2 too late drops the 0.3 early end
+        self.assertEqual((lo, hi), (None, 0.2))
+
+    def test_an_aim_well_inside_the_bracket_is_kept(self):
+        d, lo, hi = te.step(0.4, {"dir": -1, "offset_s": 0.1}, 0.1, None)
+        self.assertEqual((d, lo, hi), (0.3, 0.1, 0.4))
+
     def test_a_short_window_grows_the_next_patch(self):
         self.assertEqual(te.next_patch_mb(128, 0.03), te.MAX_PATCH_MB)    # 30 ms needs 10x: held to the cap
         self.assertEqual(te.next_patch_mb(128, 0.2), 192)                # 0.3 / 0.2 of 128

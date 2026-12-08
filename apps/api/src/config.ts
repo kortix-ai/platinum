@@ -246,6 +246,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // for one org's new browsers (captchaClickEnabled), over browsers.captcha_click.
 // captchaSlide turns the CAPTCHA ladder's slide on DataDome's "slide right" CAPTCHA on or off for one
 // org's new browsers (captchaSlideEnabled), over browsers.captcha_slide.
+// captchaCarry turns the CAPTCHA agent's carry (a solve whose page went away goes into the same widget on the tab's
+// next page of the same host) on or off for one org's new browsers (captchaCarryEnabled), over browsers.captcha_carry.
 // browserPlatformAuto turns the platform rung on or off for one org's new browsers (browserPlatformAutoEnabled,
 // browsers/platformAuto.ts), over browsers.platform_auto.
 // captchaSolving grants CAPTCHA solving to one org's browsers (captchaSolvingEnabled): off
@@ -278,7 +280,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // directRouting: one org's previews and browser CDP connections may reach the sandbox's host directly (directRoutingEnabled).
 // browserFastClaim: one org's warm-pool claims take fewer database round trips (browserFastClaimEnabled).
 // inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -397,6 +399,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'captchaClick',
   // Browsers: the CAPTCHA ladder's slide on DataDome's "slide right" CAPTCHA for one org (captchaSlideEnabled).
   'captchaSlide',
+  // Browsers: the CAPTCHA agent's carry of a solve whose page went away, for one org (captchaCarryEnabled).
+  'captchaCarry',
   // Browsers: the platform rung for one org (browserPlatformAutoEnabled, browsers/platformAuto.ts).
   'browserPlatformAuto',
   // Browsers: mode "auto" for one org (browserAutoEnabled).
@@ -412,6 +416,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // and its own size, in place of browsers.warm_pool_size (browserWarmPoolSizeFor), and its own size of
   // single buckets, in place of either (browserWarmPoolBucketSize).
   'browserWarmPool', 'browserWarmPoolSize', 'browserWarmPoolSizes',
+  // Sandboxes: a warm pool of ready sandboxes per bucket for one org's plain creates (sandboxPool.ts), 1..8; unset = off.
+  'sandboxWarmPool',
   // Browsers: the hosts one org's browser creates and warm-pool fills try first, in place of
   // browsers.prefer_hosts (browserPreferHostsFor, browsers/preferHosts.ts). [] = no preference for it.
   'browserPreferHosts',
@@ -615,6 +621,11 @@ export function validateOrgOverrides(v: unknown): string | null {
         // A public region's name ("us-east"); whether the org may use it is read at the create
         // (orgMayUseRegion), so a grant taken away later turns the default off instead of failing creates.
         if (typeof raw !== 'string' || !/^[a-z][a-z0-9-]{1,31}$/.test(raw)) return `${at}.browserRegion must be a region name like "us-east", got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'sandboxWarmPool') {
+        // A whole number; one above SANDBOX_POOL_SIZE_MAX is stored but read as that (sandboxPool.ts). The admin PATCH refuses it.
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.sandboxWarmPool must be a non-negative whole number, got ${j(raw)}`;
         continue;
       }
       if (field === 'browserWarmPoolSize') {
@@ -1366,6 +1377,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.browser_proxy_saver_ads': { type: 'boolean', default: false, category: 'flags', description: 'Sub-flag of the residential bytes saver (flags.browser_proxy_saver): a browser that has the saver also never sends requests to a built-in list of ad, ad-measurement and analytics-beacon hostnames (browsers/adHosts.ts). They resolve to an address inside the guest (its /etc/hosts), so the request fails at once and nothing crosses the residential exit. A page can tell those requests failed, as for any person\'s ad blocker, which is why it is a flag of its own. No effect without the saver. Read at each create. OFF = every org, unless limits.org_overrides[orgId].proxySaverAds = true; ON = every org, unless that override is false.' },
   'browsers.solve_captchas_per_hour': { type: 'number', default: 20, min: 0, max: 10000, category: 'limits', description: 'Browsers: how many browsers with solve_captchas one organization may create in any hour in a region (browsers/service.ts), deleted ones included; browsers live in their region\'s database, so each region counts its own. Past it a create answers 429 solve_captchas_rate_limited with Retry-After. Each such browser clicks at most 10 CAPTCHA checkboxes an hour (guest/captcha-solver.cjs), so this bounds an organization\'s clicks as well. 0 = no solve_captchas creates.' },
   'flags.browser_display_stream': { type: 'boolean', default: false, category: 'flags', description: 'A headful browser\'s display stream (browsers/rfbScope.ts, docs/internal/browser-live-view-display.md): a live link\'s screen_url, the whole window as RFB in a WebSocket for noVNC, which the dashboard and the live page show instead of CDP screencast frames (a key took 31 ms to reach the screen against 110 ms, about 32 frames a second against 13, on Dev). Off: POST /v1/browsers/:id/live-url answers screen_url null, the stream\'s path refuses every live link (verdict live-screen-off), and every view keeps the screencast. Headful browsers draw on the same display either way (Xvnc on a Unix socket in the guest). Per-org: limits.org_overrides[orgId].browserDisplayStream = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.browser_fast_cdp_connect': { type: 'boolean', default: false, category: 'flags', description: 'PERF (server.ts preview WebSocket upgrade, browsers/liveRelay.ts earlyCdpReads): a CDP connection to a browser waits for fewer sequential database round trips. When the upgrade carries a preview token this control plane signed for the sandbox its Host names (checked by its HMAC before anything is read), the token\'s revocation read (previewRevocation.ts) starts beside the route read instead of after it, and for the CDP port the read of the handoffs the connection waits for (liveRelay.ts ensureFresh, when the last one is over 1 s old) starts then too, instead of after both. Every verdict is unchanged: the route, the token, its revocation and the handoffs are judged in the same order, from reads made for this request; only when the reads are sent moves. The route cache (1 s) is not touched. A connection after a second with no CDP socket open on the process: 5 round trips before, 3 after; with its route and handoffs fresh, 1 (sandboxProxy.fastCdpConnect.int.test.ts). OFF (default) = as before. Global: the decision is made before the request\'s org is known.' },
   'browsers.default_platform': { type: 'string', default: 'linux', validate: validateBrowserPlatform, category: 'limits', description: 'Browsers: the operating system a new browser\'s fingerprint presents (browsers/fingerprint.ts) when its create names no fingerprint.platform and its profile is pinned to none: linux (the default), windows or mac ("macos" is read as mac). Read at each create, and shown by GET /v1/browsers/limits as default_platform. A saved profile keeps the platform of the first browser saved into it (browser_profiles.fingerprint), so changing this never moves a saved login to another machine; profiles saved before the pin existed are pinned to linux (migration 0228). An explicit fingerprint.platform on a create always wins.' },
   'browsers.camo_wave3': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: camouflage wave 3 for every new browser (browsers/image.ts CAMO_ENV, guest/stealth.cjs ptStealth3). On: Chromium starts without --disable-popup-blocking, --disable-ipc-flooding-protection, --autoplay-policy=no-user-gesture-required, --hide-scrollbars, ThirdPartyStoragePartitioning in --disable-features and WebMCPTesting, so popups and unmuted media need a gesture as in Chrome (Playwright and Puppeteer evaluate with one); the init script keeps native error frames (CreepJS: 204 lies to 0 on Dev), answers the drawn GPU\'s WebGL limits and the drawn machine\'s heap limit, and the fingerprint draws 4 cores (8 on macOS) and GPUs that ship with such a CPU. Off (the default): every browser as before, its switches and init script byte for byte. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].camoWave3 = true turns one org on while this is off, false turns one org off.' },
   'browsers.camo_wave4': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: camouflage wave 4 for every new browser, on top of wave 3 (a browser with it gets everything browsers.camo_wave3 gives, whatever that flag says). On: the CDP proxy takes a client library\'s own names out of what a page can read in a stack (Playwright\'s UtilityScript class, Puppeteer\'s pptr: script URLs: rebrowser\'s sourceUrlLeak and native-tampering checks name the library from them), and a Windows or macOS fingerprint\'s CompressionStream gzip header names that OS (zlib\'s OS byte 10 or 19, not the guest\'s Unix 3: fingerprint-scan.com reads it). Off (the default): every browser as wave 3 or main make it, byte for byte. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].camoWave4 = true turns one org on while this is off, false turns one org off (it then gets wave 3 only if browsers.camo_wave3 or its camoWave3 grant says so).' },
@@ -1388,6 +1400,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.exit_hosting_filter': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the managed exit\'s quality filter (browsers/exitQuality.ts). On: an exit whose AS number (from the lookup every exit check already makes, ipinfo.io\'s org) is a hosting, datacenter or proxy network (the vendored data/hostingAsns.ts list and our own seed) is passed over: the create\'s exit check takes another exit within its own tries and deadline and keeps the last one, logged, once they are spent (a create never fails for it); the create\'s exit race takes such an exit only when nothing else answered; first-page block recovery\'s switches pass it over. No request of its own. Off (the default): every exit as before. Read at each create and switch. Per-org: limits.org_overrides[orgId].browserExitFilter = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_click': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s click rung (guest/captcha-agent.cjs). A browser with captcha solve "auto" clicks, as a person would and before any (billed) solve, the checkbox of Cloudflare\'s challenge page ("Just a moment...", cf-mitigated: challenge) once it shows it, and of a Turnstile widget when it shows it within its click window (browsers.captcha_wait_ms.turnstile_click, 6 s; a later one goes to the solver at the window\'s end; the field that had the focus gets it back). Headful: the display\'s own pointer (X11 XTest input, as a mouse gives); headless: Chromium input along a human path. A pass by the click is free (browser.captcha_solved, method waited, with clicks). At most 2 clicks per page, 10 an hour per browser and 5 per site; never while a person has the browser (a handoff); never in a browser created with solve_captchas (its own solver clicks). Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaClick = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_slide': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s slide rung (guest/captcha-agent.cjs slideRung). A browser with captcha solve "auto" that meets DataDome\'s CAPTCHA of the "slide right" kind (a block page answered 403 with DataDome\'s parameters, its CAPTCHA frame on the host those parameters name, a slider with no picture) drags the slider onto its target itself, as a person drags it (Chromium input along a human path, sent to DataDome\'s own frame), and DataDome loads the page again with its clearance. Free, and nothing leaves the guest: the clearance is bound to the address it is earned from, so it is earned through the browser\'s own exit, which is never handed to anyone. One slide per page, at most 6 an hour per browser and 3 per site; never while a person has the browser (a handoff); a picture puzzle or a banned visitor (t=bv) is left to first-page block recovery. With block recovery on, a DataDome CAPTCHA gets the slide before an exit switch. A pass is a free passed row (type datadome, browser.captcha_solved method waited, rung slide); a slide the site rejects is browser.captcha_failed code slide_rejected. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaSlide = true turns one org on while this is off, false turns one org off.' },
+  'browsers.captcha_carry': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA agent\'s carry (guest/captcha-agent.cjs CARRY_TYPES). A Turnstile or reCAPTCHA v2 token is bound to the widget\'s sitekey and the site\'s host, not to the page. With this on, a solve that answers after its page went away (the site loaded it again, or sent the tab back to the same form) is kept 8 s and goes into the same widget on the tab\'s next page of the exact same host, instead of being dropped (page_navigated) and paid for again there; the same widget is not solved a second time while that solve is in flight, one owner per widget; a reCAPTCHA v2 token waits for the response field its widget draws. A token never goes into another host\'s page: the document and the host are checked again right before it is put in, else it is dropped (page_navigated). Off: the agent drops such a solve, as before. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaCarry = true turns one org on while this is off, false turns one org off.' },
   'browsers.platform_auto': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the platform rung (browsers/platformAuto.ts, guest/captcha-agent.cjs platformRung). A browser with captcha and a fingerprint switches its platform for a site that refuses the one it presents, once per site, and loads the page again: to Linux after DataDome\'s device check banned a Windows or macOS browser (t=bv after the check), to Windows after a Cloudflare rule refused a Linux desktop\'s user agent ("looks like an automated program", 403). The switch is the identity (user agent and client hints, navigator.platform, WebGL GPU, speech voices) drawn at create from the browser\'s own seed, put on by the CDP proxy without restarting Chromium (a client stays connected); the window, screen and fonts it started with stay. At most 2 switches a browser; none while a person has the browser. The page after a switch is reported, and the org keeps per host the platform that passed for 24 h: its next browsers take it at their first page of that host. Never across orgs; never for a browser from a saved profile or one given saved logins; an explicit platform on a create is switched only because the org has this. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].browserPlatformAuto = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_max_attempts_per_browser': { type: 'number', default: 200, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves one browser may ASK for in its life, failed ones included (pending, solved and failed). Failed solves are free to the org, so without this a page that keeps showing CAPTCHAs the solver cannot solve could drive the solver without end. Over it: no solve, browser.captcha_limit_reached (limit attempts), the page left alone.' },
   'browsers.captcha_max_exit_moves_per_browser': { type: 'number', default: 3, min: 0, max: 100, category: 'limits', description: 'Browsers: how many times the CAPTCHA ladder may move one managed browser to another exit (browsers/captcha.ts moveCaptchaExit) when a site keeps challenging or rejecting it, a move tried counting whether or not an exit was kept. Each move keeps the country and the timezone\'s offset. Over it: browser.captcha_limit_reached (limit exit_moves) and the browser keeps its exit. 0 = never move.' },
@@ -1976,9 +1989,11 @@ export const K = {
   CAPTCHA_EXIT_MOVE: 'browsers.captcha_exit_move',
   CAPTCHA_CLICK: 'browsers.captcha_click',
   CAPTCHA_SLIDE: 'browsers.captcha_slide',
+  CAPTCHA_CARRY: 'browsers.captcha_carry',
   BROWSERS_PLATFORM_AUTO: 'browsers.platform_auto',
   BROWSERS_EXIT_HOSTING_FILTER: 'browsers.exit_hosting_filter',
   BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
+  BROWSER_FAST_CDP_CONNECT: 'flags.browser_fast_cdp_connect',
   BROWSER_HUMAN_LIKE: 'flags.browser_human_like',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   BROWSERS_SOLVE_CAPTCHAS_PER_HOUR: 'browsers.solve_captchas_per_hour',
@@ -2965,6 +2980,19 @@ export function captchaSlideEnabled(orgId: string): boolean {
 }
 
 /**
+ * Browsers: the CAPTCHA agent's carry, for one org's new browsers (browsers/captcha.ts agentConfig,
+ * guest/captcha-agent.cjs CARRY_TYPES): the org's captchaCarry override, else browsers.captcha_carry (off).
+ */
+export function captchaCarryEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { captchaCarry?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.captchaCarry; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.CAPTCHA_CARRY);
+}
+
+/**
  * Browsers: the platform rung for one org's new browsers (browsers/platformAuto.ts, guest/captcha-agent.cjs
  * platformRung): the org's browserPlatformAuto override, else browsers.platform_auto (off).
  */
@@ -3067,6 +3095,13 @@ export function browserDisplayStreamEnabled(orgId: string | null | undefined): b
   return cfgBool(K.BROWSER_DISPLAY_STREAM);
 }
 
+/** flags.browser_fast_cdp_connect (default off): a CDP upgrade starts its revocation and handoff reads beside
+ *  its route read (browsers/liveRelay.ts earlyCdpReads). Global: decided before the request's org is known.
+ *  Never throws: a broken flag reads as off. */
+export function browserFastCdpConnectEnabled(): boolean {
+  try { return cfgBool(K.BROWSER_FAST_CDP_CONNECT); } catch { return false; }
+}
+
 /**
  * Live browser images (browsers.live_image) for one org: its browserLiveImage override, else the
  * flag. Off by default everywhere. Whether a create then uses one is browsers/liveImage.ts's
@@ -3154,6 +3189,8 @@ export function browserVcpu4Anywhere(): boolean {
  *  above browsers.warm_pool_size's own maximum: an org that creates 50 at once needs 26 or more for its
  *  median create to be a claim. */
 export const BROWSER_WARM_POOL_ORG_SIZE_MAX = 64;
+/** The most ready sandboxes one org's sandbox warm pool keeps per bucket (sandboxPool.ts SANDBOX_POOL_SIZE_MAX). */
+export const SANDBOX_WARM_POOL_ORG_SIZE_MAX = 8;
 
 /**
  * One org's warm pool size per bucket: its own (limits.org_overrides[org].browserWarmPoolSize, 0 to
@@ -4546,6 +4583,13 @@ export async function patchOrgOverride(
     const v = set.browserWarmPoolSize;
     if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > BROWSER_WARM_POOL_ORG_SIZE_MAX) {
       throw new Error(`set.browserWarmPoolSize must be an integer from 0 to ${BROWSER_WARM_POOL_ORG_SIZE_MAX} (unset it for browsers.warm_pool_size), got ${JSON.stringify(v)}`);
+    }
+  }
+  // sandboxPool.ts reads past the maximum as the maximum: refused here, as browserWarmPoolSize is.
+  if (set.sandboxWarmPool !== undefined) {
+    const v = set.sandboxWarmPool;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > SANDBOX_WARM_POOL_ORG_SIZE_MAX) {
+      throw new Error(`set.sandboxWarmPool must be an integer from 0 to ${SANDBOX_WARM_POOL_ORG_SIZE_MAX} (unset it to turn the pool off), got ${JSON.stringify(v)}`);
     }
   }
   if (set.browserWarmPoolSizes !== undefined) {

@@ -544,9 +544,11 @@ chmod 0600 /etc/platinum/edge-proxy.env
 # CONTROL_PLANE_URL + ADMIN_TOKEN, from host.env — without them the edge cannot auto-resume a stopped sandbox.
 "$REPO_DIR/infra/scripts/render-edge-env.sh" /etc/platinum/host.env /etc/platinum/edge-proxy.env
 install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
-# The direct listener's own unit (apps/edge/src/directListener.ts): installed, enabled only by an
-# operator turning direct routing on for this host.
-install -m 0644 infra/systemd/platinum-edge-direct.service /etc/systemd/system/
+# The direct listener's own unit (apps/edge/src/directListener.ts), its OnFailure alert and its
+# watchdog: installed; the listener is enabled only by an operator turning direct routing on for
+# this host, and its watchdog idles until then.
+install -m 0644 infra/systemd/platinum-edge-direct.service infra/systemd/platinum-edge-direct-alert.service \
+  infra/systemd/platinum-edge-direct-watchdog.service infra/systemd/platinum-edge-direct-watchdog.timer /etc/systemd/system/
 # OnFailure alert unit for the edge-proxy (oneshot). Referenced by
 # platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
 # alert silently does nothing. No-op unless PT_ONFAILURE_URL is in host.env.
@@ -562,6 +564,8 @@ if grep -qE ':80 ' <<<"$(ss -ltn 2>/dev/null)"; then
   log "edge-proxy active on :80 ✓"
   systemctl enable --now platinum-edge-watchdog.timer \
     || echo "[!] platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
+  systemctl enable --now platinum-edge-direct-watchdog.timer \
+    || echo "[!] platinum-edge-direct-watchdog.timer not enabled: a hung or failed direct listener will not be restarted"
 else
   echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."
   journalctl -u platinum-edge-proxy --no-pager -n 20 | tail -20

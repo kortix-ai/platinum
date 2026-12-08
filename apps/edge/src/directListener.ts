@@ -28,8 +28,8 @@
 // the guest, and nothing here asks for them. Every response gets the headers Caddy adds on the CP
 // path (applyDirectSecurityHeaders).
 
-import { readFileSync } from 'node:fs';
-import { applyDirectSecurityHeaders, DIRECT_CLOSE_HEADER, DIRECT_CONTROL_HOST, directHostLabel, isLiveTokenShape, parseDirectHost, screenPathLike, verifyDirectClose } from './directRouting';
+import { chmodSync, readFileSync } from 'node:fs';
+import { applyDirectSecurityHeaders, DIRECT_CLOSE_ACK_HEADER, DIRECT_CLOSE_HEADER, DIRECT_CONTROL_HOST, directHostLabel, signDirectCloseAck, verifyDirectCloseAck, isLiveTokenShape, parseDirectHost, screenPathLike, verifyDirectClose } from './directRouting';
 import { makeDirectAdmission, parseAdmitResponse, type DirectAdmitAnswer, type DirectRoute } from './directAdmission';
 import { makeDirectSockets, parseSyncResponse, type DirectSocket } from './directSockets';
 import { createProxyAdmission, ProxyAdmissionRefused } from './clientAdmission';
@@ -108,7 +108,9 @@ export const DIRECT_WS_MAX_MESSAGE_BYTES = 1024 * 1024;
 export const DIRECT_WS_HELD_BUDGET_BYTES = 512 * 1024 * 1024;
 export const DIRECT_WS_HELD_BUDGET_CEILING = 2 * 1024 * 1024 * 1024;
 export const DIRECT_WS_DEFAULT_PER_SANDBOX = 64;
-export const DIRECT_WS_DEFAULT_PER_IP = 64;
+/** Per client network (a /24, a /64), not per address: a customer's NAT, or another host's
+ *  masqueraded guests, is one address for many clients (directNetKey). */
+export const DIRECT_WS_DEFAULT_PER_NET = 256;
 /** A kept-alive direct connection idle this long is closed (before its first request, Bun's own ~10 s). */
 export const DIRECT_IDLE_TIMEOUT_S = 10;
 /** Requests in flight on the listener at once; past it, 503 before anything else. */
@@ -119,7 +121,7 @@ const intEnv = (raw: string | undefined, dflt: number, lo: number, hi: number): 
   return Number.isSafeInteger(v) ? Math.min(hi, Math.max(lo, v)) : dflt;
 };
 
-export type DirectWsLimits = { maxMessageBytes: number; heldBudgetBytes: number; maxActive: number; maxPerSandbox: number; maxPerIp: number };
+export type DirectWsLimits = { maxMessageBytes: number; heldBudgetBytes: number; maxActive: number; maxPerSandbox: number; maxPerNet: number };
 
 /** The direct listener's WebSocket limits from its environment: the env may lower the message cap,
  *  never raise it past 1 MiB, and every socket count is held to what fits the held-bytes budget. */
@@ -130,9 +132,28 @@ export function directWsLimits(env: Record<string, string | undefined>): DirectW
   return {
     maxMessageBytes, heldBudgetBytes, maxActive,
     maxPerSandbox: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_SANDBOX, DIRECT_WS_DEFAULT_PER_SANDBOX, 1, maxActive)),
-    maxPerIp: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_IP, DIRECT_WS_DEFAULT_PER_IP, 1, maxActive)),
+    maxPerNet: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_NET, DIRECT_WS_DEFAULT_PER_NET, 1, maxActive)),
   };
 }
+
+/** The network a client address is counted in: its /24, or its /64. An IPv4-mapped IPv6 address
+ *  is its IPv4 address. Anything else comes back as is. */
+export function directNetKey(ip: string): string {
+  const a = ip.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]!;
+  const v4 = /^(?:::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(a);
+  if (v4) return `${v4[1]}.${v4[2]}.${v4[3]}.0/24`;
+  if (!a.includes(':')) return a;
+  const [head, tail] = a.includes('::') ? a.split('::') as [string, string] : [a, ''];
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  if (t.some((g) => g.includes('.')) || h.length + t.length > 8) return a;
+  const groups = [...h, ...Array(8 - h.length - t.length).fill('0'), ...t];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return a;
+  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
+/** Ports the direct listener never takes: SSH, the edge's own :80 and the CP-facing 8080. */
+export const DIRECT_PORT_REFUSED = [22, 80, 8080];
 
 export function makeDirectRouting(deps: DirectRoutingDeps) {
   const env = deps.env;
@@ -153,14 +174,15 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
 
   const idleTimeoutS = intEnv(env.EDGE_DIRECT_IDLE_TIMEOUT_S, DIRECT_IDLE_TIMEOUT_S, 2, 120);
   const maxPendingRequests = intEnv(env.EDGE_DIRECT_MAX_PENDING_REQUESTS, DIRECT_MAX_PENDING_REQUESTS, 1, 65_536);
-  // The loopback port the CP's close reaches this listener's process on, relayed by :80 (control).
-  const controlPort = intEnv(env.EDGE_DIRECT_CONTROL_PORT, 18_446, 1024, 65_535);
+  // The unix socket the CP's close reaches this listener's process on, relayed by :80 (control): in
+  // the edge's 0700 state directory, owned by the edge's user, so no other user can listen there.
+  const controlSocket = (env.EDGE_DIRECT_CONTROL_SOCKET ?? '').trim() || '/var/lib/platinum-edge/direct-control.sock';
 
   const sockets = makeDirectSockets({ leaseMs, log });
   // Every direct WebSocket counted, in all, per sandbox and per client address, with the counter the
   // CP gateway uses for its own (clientAdmission.ts), to the limits above.
   const wsLimits = directWsLimits(env);
-  const wsAdmission = createProxyAdmission({ maxActive: wsLimits.maxActive, maxPerSandbox: wsLimits.maxPerSandbox, maxPerIp: wsLimits.maxPerIp });
+  const wsAdmission = createProxyAdmission({ maxActive: wsLimits.maxActive, maxPerSandbox: wsLimits.maxPerSandbox, maxPerIp: wsLimits.maxPerNet });
   const admission = makeDirectAdmission({
     async ask(a, signal): Promise<DirectAdmitAnswer> {
       const res = await doFetch(`${deps.cpBase}/internal/hosts/self/direct-admit`, {
@@ -177,6 +199,8 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
 
   const problems: string[] = [];
   if (port) {
+    const edgePort = Number((env.EDGE_PORT ?? '').trim() || 80);
+    if (DIRECT_PORT_REFUSED.includes(port) || port === edgePort) problems.push(`EDGE_DIRECT_PORT ${port} is refused: it is SSH's, the edge's own or the CP-facing port (${[...DIRECT_PORT_REFUSED, edgePort].join(', ')})`);
     if (!label) problems.push(`no usable host label (EDGE_HOST_ID=${JSON.stringify(deps.hostId ?? '')})`);
     if (!suffix || !/^[a-z0-9.-]+$/.test(suffix)) problems.push('EDGE_DIRECT_SUFFIX is unset or not a domain');
     if (!deps.hmacSecret) problems.push('no real EDGE_HMAC_SECRET');
@@ -247,7 +271,7 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
       },
     };
     if (upgrade) {
-      try { call.direct!.release = wsAdmission.acquire(parsed.shortId, clientIp || 'unknown'); }
+      try { call.direct!.release = wsAdmission.acquire(parsed.shortId, clientIp ? directNetKey(clientIp) : 'unknown'); }
       catch (e) {
         if (!(e instanceof ProxyAdmissionRefused)) throw e;
         return edgeVerdict('Too many WebSocket connections', 503, `direct-websockets-${e.scope}-cap`, { 'retry-after': String(e.retryAfterS) });
@@ -311,42 +335,61 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
 
   /**
    * :80's half when the listener runs in its own process: the CP's close, relayed as it came to that
-   * process's loopback control port, and its answer back. Nothing listening there is a process that
-   * holds no direct socket (they end with it) and admits none until it is up again, after which every
-   * admission reads the handoff the close is for: answered as closed, 0. Any other failure is a 503,
-   * and the handoff does not start.
+   * process's unix socket, and its answer back, only if the direct process signed it for this claim
+   * (an unsigned or altered answer is a 503 and the handoff waits). No socket there, or nobody
+   * listening on it, is a process that holds no direct socket: it binds the socket before it serves
+   * TLS and exits if it cannot (startControl), and its sockets end with it; so that is answered as
+   * closed, 0, and every admission after its restart reads the handoff the close is for.
    */
   async function forwardControl(req: Request, url: URL): Promise<Response> {
     if (req.method !== 'POST' || url.pathname !== '/close') return deps.notFound('direct-control');
     const claim = req.headers.get(DIRECT_CLOSE_HEADER);
     if (!claim) return edgeVerdict('direct close refused', 403, 'direct-close-refused');
+    let r: Response;
     try {
-      const r = await doFetch(`http://127.0.0.1:${controlPort}/close`, {
+      r = await doFetch(`http://${DIRECT_CONTROL_HOST}/close`, {
         method: 'POST', headers: { host: DIRECT_CONTROL_HOST, [DIRECT_CLOSE_HEADER]: claim },
-        signal: AbortSignal.timeout(5_000),
-      });
-      return new Response(await r.text(), { status: r.status, headers: { 'content-type': r.headers.get('content-type') ?? 'application/json' } });
+        signal: AbortSignal.timeout(5_000), unix: controlSocket,
+      } as RequestInit);
     } catch (e: any) {
-      if (/ECONNREFUSED|Unable to connect|ConnectionRefused/i.test(String(e?.code ?? '') + ' ' + String(e?.message ?? e))) {
+      if (/ENOENT|ECONNREFUSED|FailedToOpenSocket|ConnectionRefused/i.test(`${e?.code ?? ''} ${e?.message ?? e}`)) {
         return Response.json({ closed: 0, listener: 'not running' });
       }
       return edgeVerdict('direct listener did not answer the close', 503, 'direct-close-unavailable', { 'retry-after': '1' });
     }
+    const body = await r.text();
+    if (!(await verifyDirectCloseAck(deps.hmacSecret, claim, r.status, body, r.headers.get(DIRECT_CLOSE_ACK_HEADER)))) {
+      console.error(`[edge-direct] an unsigned answer on ${controlSocket} (HTTP ${r.status}): refused, the close is not confirmed`);
+      return edgeVerdict('direct listener answer not verified', 503, 'direct-close-unverified', { 'retry-after': '1' });
+    }
+    return new Response(body, { status: r.status, headers: { 'content-type': r.headers.get('content-type') ?? 'application/json' } });
   }
 
   let controlServer: { stop(force?: boolean): unknown } | null = null;
-  /** The loopback control port of a direct-only process (EDGE_ROLE=direct). Claim-checked like :80. */
+  /**
+   * The unix control socket of a direct-only process (EDGE_ROLE=direct), bound BEFORE its TLS
+   * listener (server.ts) and fatal if it cannot be: a process serving direct sockets that no close
+   * can reach would let a handoff open beside an agent's socket. Answers are signed
+   * (signDirectCloseAck); GET /health is the watchdog's probe (infra/scripts/edge-watchdog.sh).
+   */
   function startControl(): void {
     if (controlServer || !enabled) return;
     controlServer = (deps.serve ?? Bun.serve)({
-      hostname: '127.0.0.1', port: controlPort,
-      fetch: (req: Request) => {
+      unix: controlSocket,
+      fetch: async (req: Request) => {
         const url = new URL(req.url, 'http://localhost');
         if ((req.headers.get('host') ?? '').toLowerCase() !== DIRECT_CONTROL_HOST) return deps.notFound('direct-control');
-        return control(req, url);
+        if (req.method === 'GET' && url.pathname === '/health') return new Response(`ok ${sockets.count()}\n`);
+        const claim = req.headers.get(DIRECT_CLOSE_HEADER) ?? '';
+        const res = await control(req, url);
+        const body = await res.text();
+        const h = new Headers(res.headers);
+        if (deps.hmacSecret) h.set(DIRECT_CLOSE_ACK_HEADER, await signDirectCloseAck(deps.hmacSecret, claim, res.status, body));
+        return new Response(body, { status: res.status, headers: h });
       },
     } as any);
-    log(`[edge-direct] control on 127.0.0.1:${controlPort}`);
+    try { chmodSync(controlSocket, 0o600); } catch {}
+    log(`[edge-direct] control on unix:${controlSocket}`);
   }
 
   // ── the listener and its certificate ─────────────────────────────────────

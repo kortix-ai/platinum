@@ -41,8 +41,8 @@ import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
-import { previewRevocationDenial } from './previewRevocation';
-import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
+import { previewRevocationDenial, type EarlyRevocation } from './previewRevocation';
+import { extractPreviewToken, previewTokenSignedFor, verifyPreviewToken } from '../../edge/src/previewToken';
 import { parseSandboxHost } from '../../edge/src/sandboxHost';
 import { matchEnvdHost } from './compat/e2b/host';
 import { resolveRouteHintSecret } from '../../edge/src/routeHint';
@@ -820,7 +820,30 @@ async function privatePortVerdict(req: Request, url: URL, route: RouteRow, port:
   return null;
 }
 
-export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
+/**
+ * The preview token of an upgrade toward a sandbox host, when this control plane signed it for the sandbox
+ * the Host names (any port) and it has not expired: the sandbox id it names (the stored spelling), the
+ * Host's port, the token. CPU only (its HMAC). Null for anything else: no token, an app host, a token for
+ * another sandbox, a forged or expired one. What flags.browser_fast_cdp_connect starts reads for before the
+ * route is read (browsers/liveRelay.ts earlyCdpReads): nobody without a token of ours can start one.
+ */
+export async function signedPreviewGrant(req: Request): Promise<{ sbxId: string; port: number; token: string } | null> {
+  const parsed = matchSandboxHost(req.headers.get('host') ?? '');
+  if (!parsed) return null;
+  const token = extractPreviewToken(req.headers, new URL(req.url));
+  if (!token || token.length > 8192) return null;
+  const secret = previewTokenSecret();
+  if (!secret) return null;
+  let named: unknown;
+  try { named = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString('utf8'))?.s; } catch { return null; }
+  if (typeof named !== 'string' || named.toLowerCase() !== `sbx_${parsed.shortId}`.toLowerCase()) return null;
+  if (!(await previewTokenSignedFor(token, secret, named))) return null;
+  return { sbxId: named, port: parsed.port, token };
+}
+
+/** `early`: this request's revocation read, started before its route was read (previewRevocation.ts
+ *  startRevocationRead); judged at its usual place, after the route. */
+export async function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevocation): Promise<
   | { kind: 'response'; response: Response }
   | { kind: 'upgrade'; data: SandboxProxyWSData }
 > {
@@ -844,7 +867,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId, early);
   if (denial) return { kind: 'response', response: denial };
 
   // Judge a private port's token BEFORE the 101. The edge judges it too, but by
