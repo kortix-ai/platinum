@@ -418,6 +418,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserWarmPool', 'browserWarmPoolSize', 'browserWarmPoolSizes',
   // Sandboxes: a warm pool of ready sandboxes per bucket for one org's plain creates (sandboxPool.ts), 1..8; unset = off.
   'sandboxWarmPool',
+  // Sandboxes: daily windows in which one org's pool holds more for a burst at a fixed time (sandboxPool.ts PoolWindow).
+  'sandboxWarmPoolWindows',
   // Browsers: the hosts one org's browser creates and warm-pool fills try first, in place of
   // browsers.prefer_hosts (browserPreferHostsFor, browsers/preferHosts.ts). [] = no preference for it.
   'browserPreferHosts',
@@ -621,6 +623,12 @@ export function validateOrgOverrides(v: unknown): string | null {
         // A public region's name ("us-east"); whether the org may use it is read at the create
         // (orgMayUseRegion), so a grant taken away later turns the default off instead of failing creates.
         if (typeof raw !== 'string' || !/^[a-z][a-z0-9-]{1,31}$/.test(raw)) return `${at}.browserRegion must be a region name like "us-east", got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'sandboxWarmPoolWindows') {
+        // Only its shape here: a window a newer build added a field to must not invalidate the whole map after a
+        // rollback. sandboxPool.ts poolWindows drops a window it cannot read; the admin PATCH refuses one.
+        if (!Array.isArray(raw)) return `${at}.sandboxWarmPoolWindows must be an array, got ${j(raw)}`;
         continue;
       }
       if (field === 'sandboxWarmPool') {
@@ -3187,6 +3195,23 @@ export function browserVcpu4Anywhere(): boolean {
  *  above browsers.warm_pool_size's own maximum: an org that creates 50 at once needs 26 or more for its
  *  median create to be a claim. */
 export const BROWSER_WARM_POOL_ORG_SIZE_MAX = 64;
+/** Why a sandboxWarmPoolWindows value is refused, or null (sandboxPool.ts PoolWindow; the same rules as its windowsError,
+ *  which a test holds equal: config.ts cannot import sandboxPool.ts, which imports it). */
+export function sandboxPoolWindowsError(raw: unknown): string | null {
+  if (!Array.isArray(raw)) return 'must be an array of {utc, minutes, size, template}';
+  if (raw.length > 4) return 'may hold at most 4 windows';
+  for (const [i, w] of raw.entries()) {
+    if (!w || typeof w !== 'object' || Array.isArray(w)) return `[${i}] must be an object`;
+    const { utc, minutes, size, template, ...rest } = w as Record<string, unknown>;
+    if (Object.keys(rest).length) return `[${i}] has unknown fields ${Object.keys(rest).join(', ')}`;
+    if (typeof utc !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(utc)) return `[${i}].utc must be "HH:MM" (UTC)`;
+    if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 1 || minutes > 180) return `[${i}].minutes must be a whole number from 1 to 180`;
+    if (typeof size !== 'number' || !Number.isInteger(size) || size < 1 || size > 128) return `[${i}].size must be a whole number from 1 to 128`;
+    // Required: a window holds one template's bucket (the org's latest of it), never every bucket the org noted.
+    if (typeof template !== 'string' || !/^tpl_[0-9A-Za-z_]{1,64}$/.test(template)) return `[${i}].template must be the burst's template id (tpl_...)`;
+  }
+  return null;
+}
 /** The most ready sandboxes one org's sandbox warm pool keeps per bucket (sandboxPool.ts SANDBOX_POOL_SIZE_MAX). */
 export const SANDBOX_WARM_POOL_ORG_SIZE_MAX = 8;
 
@@ -4582,6 +4607,10 @@ export async function patchOrgOverride(
     if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > BROWSER_WARM_POOL_ORG_SIZE_MAX) {
       throw new Error(`set.browserWarmPoolSize must be an integer from 0 to ${BROWSER_WARM_POOL_ORG_SIZE_MAX} (unset it for browsers.warm_pool_size), got ${JSON.stringify(v)}`);
     }
+  }
+  if (set.sandboxWarmPoolWindows !== undefined) {
+    const bad = sandboxPoolWindowsError(set.sandboxWarmPoolWindows);
+    if (bad) throw new Error(`set.sandboxWarmPoolWindows ${bad}`);
   }
   // sandboxPool.ts reads past the maximum as the maximum: refused here, as browserWarmPoolSize is.
   if (set.sandboxWarmPool !== undefined) {

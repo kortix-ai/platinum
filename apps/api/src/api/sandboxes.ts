@@ -61,7 +61,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { bucketKey, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolSize } from '../sandboxPool';
+import { bucketKey, claimMayFind, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted } from '../sandboxPool';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -6176,7 +6176,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const poolOwnRegion = PT_REGION ? normalizeToPublicRegion(landingRegionFor(null, PT_REGION)) : null;
     const poolBucketRegion = effectiveRegion ?? poolOwnRegion;
     const poolQuery = Object.keys(c.req.query()).some((k) => k !== 'wait_for_state' && k !== 'wait_timeout_ms');
-    if (!poolMark && !serviceMeta && sandboxWarmPoolSize(auth.orgId) > 0
+    if (!poolMark && !serviceMeta && sandboxWarmPoolGranted(auth.orgId)
       && (!poolOwnRegion || poolBucketRegion === poolOwnRegion)
       && !poolRefusal(createJson as Record<string, unknown>, { idempotencyKey: !!idemKey, service: false, query: poolQuery })
       && !mountSpecs.length && !netPolicy && !attachSet.length && !reqPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus
@@ -6185,7 +6185,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && !body.parent_id) {
       const bucket = { templateId: tpl.id, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, region: poolBucketRegion };
       noteDemand(auth.orgId, bucket);
-      const claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
+      // An org with windows only has nothing pooled outside them: no claim, so no admission lock taken for nothing.
+      const claimed = !claimMayFind(auth.orgId, bucket, Date.now()) ? null : await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
         name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
         autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
         autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
