@@ -181,3 +181,26 @@ describe('every verdict is the default order\'s', () => {
     }
   }, 60_000);
 });
+
+describe('an early handoff poll whose upgrade is refused', () => {
+  dbTest('leaves this process\'s ack row idle within a poll: a process that holds no CDP socket keeps no handoff waiting', async () => {
+    relay.reset();
+    relay.setAcked(); // a process that has polled before, its ack fresh
+    const id = await browserBox();
+    const revoked = await mintHmacToken(id, BROWSER_PORT, 3598, 0);
+    TOKENS.push(revoked);
+    await pg!`INSERT INTO token_revocations (token, revoked_at, reason) VALUES (${revoked}, now(), 'fast cdp idle test')`;
+    forgetRoute(id);
+    relay.setLastReadAt(0);
+    // A token this CP signed: the early poll runs and writes this process's ack row active; the upgrade is then
+    // refused, so no socket is tracked and no poll timer starts.
+    expect(await upgrade(cdpRequest(id, revoked), true)).toBe('404 bad-token');
+    const idleOf = async () => (await pg!`SELECT value->>'idle' AS idle FROM region_state WHERE key = ${relay.ackKey}`)[0]?.idle ?? null;
+    const until = Date.now() + 5000;
+    let idle = await idleOf();
+    while (idle !== 'true' && Date.now() < until) { await new Promise((r) => setTimeout(r, 100)); idle = await idleOf(); }
+    // Idle within about a poll (as after the last socket closes), not active until the row goes stale.
+    expect(idle).toBe('true');
+    expect([relay.sockets.size, relay.lastReadAt()]).toEqual([0, 0]);
+  }, 30_000);
+});

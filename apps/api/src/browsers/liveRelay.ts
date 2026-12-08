@@ -709,8 +709,30 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function earlyCdpReads(req: Request): Promise<EarlyRevocation | undefined> {
   const grant = await signedPreviewGrant(req);
   if (!grant || grant.port !== BROWSER_PORT) return undefined;
-  if (Date.now() - lastReadAt >= FRESH_MS) void pollOnce();
+  if (Date.now() - lastReadAt >= FRESH_MS) {
+    void pollOnce();
+    idleUnlessTracked();
+  }
   return startRevocationRead(grant.token, grant.sbxId);
+}
+
+/**
+ * An early poll (earlyCdpReads) wrote this process's ack row active, as any poll does. An upgrade that then
+ * opens a socket is tracked (track: the poll timer runs, and the row is kept up and marked idle when the last
+ * socket closes). One refused after the poll (revoked, no route, not placed, a private port's token, fenced,
+ * the edge) is never tracked: without this, the row stayed active until it went stale, and every handoff
+ * started meanwhile waited on it. So one poll after the early poll, the row is marked idle, as when the last
+ * socket closes (goIdle: nothing while a socket is held or the timer runs). In line behind the poll (step).
+ * A later early poll moves the check one poll on.
+ */
+let idleCheck: ReturnType<typeof setTimeout> | null = null;
+function idleUnlessTracked(): void {
+  if (idleCheck) clearTimeout(idleCheck);
+  idleCheck = setTimeout(() => {
+    idleCheck = null;
+    void step(goIdle).catch((e) => { console.warn('[browsers] live: idle note failed:', (e as Error).message); });
+  }, POLL_MS);
+  (idleCheck as { unref?: () => void }).unref?.();
 }
 
 /** Before a CDP connection opens: a read of the handoffs younger than FRESH_MS, waited for up to
@@ -1847,5 +1869,6 @@ export const _test = {
     pollingOn = true; discoveryStartMs = 10_000; screenGreetingMs = 10_000; holdMs = 300; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;
     watchdogMs = POLL_DEADLINE_MS + 1000; localSlackMs = 5000; agentWaitMs = AGENT_WAIT_MS;
     if (timer) { clearInterval(timer); timer = null; }
+    if (idleCheck) { clearTimeout(idleCheck); idleCheck = null; }
   },
 };

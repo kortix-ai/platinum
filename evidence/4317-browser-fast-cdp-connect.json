@@ -76,12 +76,12 @@
  ],
  "tests": [
   {
-   "id": "apps/api/src/sandboxProxy.fastCdpConnect.int.test.ts (5 tests)",
+   "id": "apps/api/src/sandboxProxy.fastCdpConnect.int.test.ts (6 tests)",
    "kind": "integration",
-   "command": "cd apps/api && DATABASE_URL=(fresh Postgres 18, both migration lanes) bun test src/sandboxProxy.fastCdpConnect.int.test.ts: 5 pass (round trips cold, cold with a stale ack and hot; revoked, other-sandbox, forged, missing tokens and a public port judged as before, unsigned ones start no read; a handoff started just before is in the gates)",
+   "command": "cd apps/api && DATABASE_URL=(fresh Postgres 18, both migration lanes) bun test src/sandboxProxy.fastCdpConnect.int.test.ts: 6 pass (round trips cold, stale-ack and hot; refused tokens judged as before, unsigned ones read nothing; a handoff started just before is in the gates; a refused upgrade's early poll leaves the ack row idle within a poll)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "the 4 changed code files restored from main (config key and test kept, a no-op earlyCdpReads): the two cold tests fail with flag-on counts equal to off (4 > 2, 5 > 3); the hot and verdict tests pass"
+   "without_change": "the 4 code files from main (config key and test kept, a no-op earlyCdpReads): the two cold tests fail with flag-on counts equal to off (4 > 2, 5 > 3). Without idleUnlessTracked: a revoked-token upgrade's early poll left this process's ack row idle=false for 5 s (Expected \"true\", Received \"false\")"
   },
   {
    "id": "verify/giga/checks_browsers_fast_cdp_connect.py::browsers.fast_cdp_connect",
