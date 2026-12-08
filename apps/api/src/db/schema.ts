@@ -4219,7 +4219,7 @@ export const regionState = pgTable('region_state', {
 // ── Volume metering ──────────────────────────────────────────────────────────
 // See drizzle/migrations/0108_volume_metering.sql for the model. In short: one
 // customer-facing product, one rate, quantity is provisioned capacity. Rows are
-// written by database triggers on volumes / volume_snapshots, never by the API,
+// written by database triggers on volumes (and, on old rows, the dropped volume_snapshots), never by the API,
 // so a transition cannot be lost by a control-plane crash between the two.
 
 /** One open row per resource while it is billable; closed on every change that

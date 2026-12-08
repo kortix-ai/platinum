@@ -183,7 +183,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // one row per named-model inference request, written by the serving region
   'inference_requests',
   // coordination among this region's control planes
-  // Volume metering. Written by triggers on volumes / volume_snapshots
+  // Volume metering. Written by triggers on volumes
   // (migration 0108), which are regional, so a trigger cannot place them
   // anywhere else. The money they become reaches the global database the same
   // way every other regional meter does — through the settlement outbox.
