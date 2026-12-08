@@ -8,7 +8,9 @@
 //     `directRouting`, off by default); checked first, so an org without it costs no read;
 //   - the direct domain is configured and allowed (directSuffix.ts: its own registrable domain,
 //     never inside the dashboard's, the API's or the previews');
-//   - the sandbox is placed on a host with a usable label;
+//   - the sandbox is placed on a host with a usable label that is ready (a lost, gone or draining
+//     host's name may point at an address that is no longer it, or soon will: the token in ?t=
+//     must never be sent there);
 //   - that host's certificate serves now (directCert.ts certServes: issued, for the host's current
 //     address, more than a day left) and is for that domain.
 //
@@ -40,12 +42,12 @@ export async function directTwinFor(sandboxId: string, orgId?: string | null, en
   if (dom.problem !== null) return null;
   const suffix = dom.suffix;
   const [r] = rowsOf(await db.execute(sql`
-    SELECT s.org_id, s.host_id, h.public_ip, c.value AS cert
+    SELECT s.org_id, s.host_id, h.public_ip, h.state AS host_state, c.value AS cert
       FROM sandboxes s
       JOIN hosts h ON h.id = s.host_id
       LEFT JOIN region_state c ON c.key = ${CERT_KEY_PREFIX}::text || h.id
      WHERE s.id = ${sandboxId} AND s.deleted_at IS NULL`));
-  if (!r || !directRoutingEnabled(r.org_id)) return null;
+  if (!r || !directRoutingEnabled(r.org_id) || r.host_state !== 'ready') return null;
   const label = directHostLabel(r.host_id);
   const cert = (typeof r.cert === 'string' ? JSON.parse(r.cert) : r.cert) as CertRecord | null;
   // The certificate must be for this domain: one issued under an earlier suffix serves no direct name.

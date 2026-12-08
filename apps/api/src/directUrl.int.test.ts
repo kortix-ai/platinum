@@ -129,3 +129,20 @@ dbTest('the direct domain: none inside the dashboard\'s domain or unset, and a c
   await setCert(serving());
   expect((await expose(SBX, 8080)).url_direct).toContain(`.${LABEL}.${SUFFIX}/`);
 });
+
+// Round-3 security review: a lost or gone host's record may point at an address that is someone
+// else's by now, and the direct URL carries the token in ?t=.
+dbTest('a host that is not ready (lost, gone, draining): no direct URL, even with a serving certificate', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { directRouting: true } });
+  orgOf = () => ORG;
+  await setCert(serving());
+  expect((await expose(SBX, 8080)).url_direct).toContain(`.${LABEL}.${SUFFIX}/`);
+  try {
+    for (const state of ['lost', 'gone', 'draining']) {
+      await pg!`UPDATE hosts SET state = ${state} WHERE id = ${HOST}`;
+      expect({ state, url_direct: (await expose(SBX, 8080)).url_direct }).toEqual({ state, url_direct: undefined });
+      expect(await directTwinFor(SBX, ORG)).toBeNull();
+    }
+  } finally { await pg!`UPDATE hosts SET state = 'ready' WHERE id = ${HOST}`; }
+  expect((await expose(SBX, 8080)).url_direct).toContain(`.${LABEL}.${SUFFIX}/`);
+});
