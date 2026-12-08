@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "vol-source-paged-import",
   "pr": 4325,
-  "commit": "81c55941551231c697f0eb508b309009a0669cd8",
-  "claim": "A connected bucket imports into a shared volume page by page and resumes after a crash: 50,001 objects in 157 s with a mid-run kill, 50,001 of 50,001 verified.",
+  "commit": "61630e0c517d43e967640a7d1c7765c6fd77f5e7",
+  "claim": "A bucket imports into a shared volume page by page and resumes after a crash: 50,001 objects in 150 s with a mid-run kill, all verified, each with its source Content-Type over S3.",
   "metrics": [
     {
       "name": "objects imported into a shared volume, worker SIGKILLed mid-run and resumed by a second worker",
@@ -11,23 +11,23 @@
       "after": 50001,
       "n": 50001,
       "where": "bench",
-      "source": "cd apps/api && SFS_PG_DSN=postgres://127.0.0.1:55491/platinum BENCH_KV=pg BENCH_SMALL=50000 BENCH_LARGE=1 BENCH_LARGE_MIB=512 BENCH_CONCURRENCY=8 BENCH_KILL_AFTER_MS=3000 bun scripts/vol-source-scale-bench.ts run (Postgres 17, MinIO 2025.7.23 pinned image, metad -kv pg from this tree)"
+      "source": "cd apps/api && DATABASE_URL=postgres://127.0.0.1:55491/vs_fresh_0251 SFS_PG_DSN=postgres://127.0.0.1:55491/vs_fresh_0251 BENCH_KV=pg BENCH_SMALL=50000 BENCH_LARGE=1 BENCH_LARGE_MIB=512 BENCH_CONCURRENCY=8 BENCH_KILL_AFTER_MS=3000 bun scripts/vol-source-scale-bench.ts run on 61630e0c5 (Postgres 17, MinIO 2025.7.23 pinned image, metad -kv pg from this tree)"
     },
     {
       "name": "import throughput with the kill and resume included",
       "unit": "objects/s",
-      "after": 317.8,
+      "after": 334.3,
       "n": 50001,
       "where": "bench",
-      "source": "same run: 50,001 objects / 157.3 s wall (79.8 s to the kill at 25,000 scanned, 77.5 s after the resume)"
+      "source": "same run: 50,001 objects / 149.6 s wall (76.5 s to the kill at 25,000 scanned, 73.1 s after the resume); 4.45 MB/s"
     },
     {
       "name": "objects copied a second time after the kill (the batch in flight was adopted as already written)",
       "unit": "objects",
       "after": 0,
-      "n": 130,
+      "n": 100,
       "where": "bench",
-      "source": "same run: volume_source_runs copied 49,871 + unchanged 130 = 50,001 scanned; verify then matched all 50,001"
+      "source": "same run: volume_source_runs copied 49,901 + unchanged 100 = 50,001 scanned; verify then matched all 50,001"
     },
     {
       "name": "objects whose volume file matched the bucket (count, size, MD5) in the verify run",
@@ -35,12 +35,12 @@
       "after": 50001,
       "n": 50001,
       "where": "bench",
-      "source": "same run, direction verify: summary {objects: 50001, md5_checked: 50001}, failed 0, 68.0 s"
+      "source": "same run, direction verify: summary {objects: 50001, md5_checked: 50001}, failed 0, 63.0 s"
     },
     {
       "name": "peak RSS of the worker process running the import",
       "unit": "MiB",
-      "after": 191,
+      "after": 198,
       "n": 2,
       "where": "bench",
       "source": "same run: the maximum VmRSS read from /proc/PID/status of each worker every 200 ms"
@@ -48,10 +48,10 @@
     {
       "name": "state DB bytes per record row (heap + index), volume_source_objects",
       "unit": "bytes",
-      "after": 389,
+      "after": 369,
       "n": 50001,
       "where": "bench",
-      "source": "same run: pg_relation_size + pg_indexes_size of volume_source_objects / count(*) = 247 + 142; 700,000 rows extrapolate to 259 MiB"
+      "source": "same run: pg_relation_size + pg_indexes_size of volume_source_objects / count(*) = 247 + 122; 700,000 rows extrapolate to 246 MiB"
     },
     {
       "name": "bucket GETs to import one 5 MiB and one small object into a shared volume",
@@ -72,13 +72,22 @@
       "where_before": "local",
       "where_after": "local",
       "source": ".agentwork micro-benchmark through apps/api/src/vol/sharedfsFiles.ts put(): metad -kv mem (before) vs -kv pg (after); explains why the -kv mem run of the same bench took 925 s (54 objects/s)"
+    },
+    {
+      "name": "imported objects with an S3 record (source Content-Type on GET/HEAD), adopted ones included",
+      "unit": "objects",
+      "before": 0,
+      "after": 50001,
+      "n": 50001,
+      "where": "bench",
+      "source": "same run: SELECT count(*) FROM volume_s3_objects WHERE volume_id = 'vol_bench_01m99n20e757pamtk6cm1v923k' -> 50001 (5.9 MB of rows); before: feat(vol-source) at 241d7e544 wrote none"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/vol/source/sharedfsSide.test.ts: a volume of more than 50,000 entries imports",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/vol/source/sharedfsSide.test.ts (12/12)",
+      "command": "cd apps/api && bun test src/vol/source/sharedfsSide.test.ts (13/13)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "on c3387d4d6 with the new test file: the import throws SourceError source_too_large (the 50,000-entry whole-tree listing)"
@@ -108,16 +117,39 @@
       "without_change": "with drive()'s key-open guard removed: the case 'a run whose stored keys no longer open fails at once' times out after 20 s, the run left running until its lease lapses"
     },
     {
+      "id": "apps/api/src/vol/source/s3Meta.int.test.ts: an object imported into a shared volume answers S3 GET and HEAD with its source Content-Type",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/source/s3Meta.int.test.ts (2/2; real metad, the volume S3 front, Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the run's meta sink unset in service.ts: HEAD /vsmeta-PID/img/photo answered application/octet-stream, expected image/png"
+    },
+    {
+      "id": "apps/api/src/vol/source/sharedfsSide.test.ts: a crash after the files were written keeps their source Content-Type",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/sharedfsSide.test.ts -t 'crash after the files'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with 61630e0c5's mover.ts change reverted: the meta sink received nothing for the adopted files (expected 2 rows, received [])"
+    },
+    {
       "id": "apps/api/src/vol/source: mover, sync, keys, sharedfsSeam (real metad), routes.int, disconnect.int",
       "kind": "integration",
-      "command": "cd apps/api && one bun test process per file: mover 20/20, sync 45/45, keys 3/3, sharedfsSeam 1/1, routes.int 8/8, disconnect.int 1/1",
+      "command": "cd apps/api && one bun test process per file on 61630e0c5: mover 20/20, sync 45/45, keys 3/3, sharedfsSeam 1/1, routes.int 8/8, disconnect.int 1/1; main's src/api/volumeS3.objectStore.int.test.ts 9/9",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "verify/giga/checks_volume_source.py::volume.source.paged_import_surface",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target vol-source-local --check volume.source.paged_import_surface (this branch's control plane on :3191 with local Postgres, MinIO object storage and metad; run 20261207T234144-e2a776)",
+      "command": "python3 verify/giga/giga.py run --target vol-source-local --check volume.source.paged_import_surface (this branch's control plane at 61630e0c5 on :3191 with a fresh Postgres migrated 0000-0251, MinIO object storage and metad; run 20261208T014703-b40436)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_source.py::volume.source.endpoint_guard_and_errors",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target vol-source-local --check volume.source.endpoint_guard_and_errors (same control plane; run 20261208T014709-2f160e)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -125,9 +157,16 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "81c55941551231c697f0eb508b309009a0669cd8",
-      "detail": "local scale bench: 50,000 objects of 1-4 KiB plus one 512 MiB object, worker 1 SIGKILLed on the page holding the large object, lease expired, worker 2 resumed at the checkpoint; import done with 0 failed, then verify 50,001/50,001",
-      "source": "cd apps/api && BENCH_KV=pg ... bun scripts/vol-source-scale-bench.ts run",
+      "commit": "61630e0c517d43e967640a7d1c7765c6fd77f5e7",
+      "detail": "local scale bench: 50,000 objects of 1-4 KiB plus one 512 MiB object, worker 1 SIGKILLed on the page holding the large object, lease expired, worker 2 resumed at the checkpoint; import done with 0 failed in 149.6 s, then verify 50,001/50,001; 50,001 S3 records",
+      "source": "cd apps/api && DATABASE_URL=postgres://127.0.0.1:55491/vs_fresh_0251 SFS_PG_DSN=postgres://127.0.0.1:55491/vs_fresh_0251 BENCH_KV=pg BENCH_SMALL=50000 BENCH_LARGE=1 BENCH_LARGE_MIB=512 BENCH_CONCURRENCY=8 BENCH_KILL_AFTER_MS=3000 bun scripts/vol-source-scale-bench.ts run on 61630e0c5 (Postgres 17, MinIO 2025.7.23 pinned image, metad -kv pg from this tree)",
+      "result": "pass"
+    },
+    {
+      "kind": "ci",
+      "commit": "61630e0c517d43e967640a7d1c7765c6fd77f5e7",
+      "detail": "local run of the db-migrations job's steps: fresh Postgres: bun run db:migrate applied 0000..0251 (242 entries, assert-journal-applied: all applied), then infra/scripts/apply-hand-migrations.sh apps/api/migrations: every index valid; bun run db:gen afterwards: no schema changes",
+      "source": "cd apps/api && DATABASE_URL=postgres://127.0.0.1:55491/vs_fresh_0251 bun run db:migrate && bun src/db/assert-journal-applied.ts && bash infra/scripts/apply-hand-migrations.sh apps/api/migrations psql $DATABASE_URL",
       "result": "pass"
     }
   ],
@@ -145,10 +184,11 @@
       "why": "the box is shared (16 GB, 6 agents); a 50,000 + 3 x 512 MiB run was stopped by the low-memory reaper during the resume, so the run was cut to 50,000 + 1 x 512 MiB; the large-object byte rate inside a run was not isolated (alone: MinIO GET 294 MB/s, one metad put 198 MB/s)"
     }
   ],
-  "rollback": "Revert the PR. Migration 0250_vol_source_paged only adds nullable or defaulted columns; the reverted code ignores them, so no down migration is needed.",
+  "rollback": "Revert the PR. Migration 0251_vol_source_paged only adds nullable or defaulted columns; the reverted code ignores them, so no down migration is needed. volume_s3_objects rows the import wrote stay valid S3 records (or are removed by the existing record GC once their files change).",
   "links": [
     "apps/api/scripts/vol-source-scale-bench.ts",
     "apps/api/src/vol/source/mover.ts",
-    "apps/api/src/vol/source/sharedfsSide.ts"
+    "apps/api/src/vol/source/sharedfsSide.ts",
+    "apps/api/src/vol/s3Objects.ts"
   ]
 }
