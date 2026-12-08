@@ -52,8 +52,23 @@ export function parseRecordComment(comment: string | null | undefined): RecordTa
   const m = /^platinum direct routing install=([a-z0-9.-]+) region=([a-z0-9.-]+) suffix=([a-z0-9.-]+) host=([A-Za-z0-9_-]+)$/.exec(comment ?? '');
   return m ? { install: m[1]!, region: m[2]!, suffix: m[3]!, hostId: m[4]! } : null;
 }
-/** The comment on the CAA records one installation keeps at the suffix (ensureCaa). */
-export const caaComment = (install: string): string => `platinum direct routing caa install=${tagPart(install, 'none')}`;
+/** The comment on the CAA records one installation's region keeps at the suffix (ensureCaa): each
+ *  region removes only its own outdated pair, never another region's (which may use another
+ *  ACME account) or another installation's. */
+export const caaComment = (install: string, region: string): string =>
+  `platinum direct routing caa install=${tagPart(install, 'none')} region=${tagPart(region, 'single')}`;
+/** The installation a CAA record's comment names (any region), or null. */
+export const caaCommentInstall = (comment: string | null | undefined): string | null =>
+  /^platinum direct routing caa install=([a-z0-9.-]+) region=[a-z0-9.-]+$/.exec(comment ?? '')?.[1] ?? null;
+
+/** Where an installation claims its id under a suffix (claimInstallation, directCert.ts), and the
+ *  record's value: the id and the claimant (a fingerprint of its ACME account key). */
+export const claimName = (suffix: string): string => `_platinum-direct.${suffix.toLowerCase()}`;
+export const claimValue = (install: string, owner: string): string => `platinum-direct-install id=${install} owner=${owner}`;
+export function parseClaim(v: string): { install: string; owner: string } | null {
+  const m = /^platinum-direct-install id=([a-z0-9-]{3,40}) owner=([A-Za-z0-9_-]{16,64})$/.exec(v.replace(/^"|"$/g, ''));
+  return m ? { install: m[1]!, owner: m[2]! } : null;
+}
 
 /** The CAA value that lets only this ACME account issue, and only with DNS-01 (RFC 8659, 8657). */
 export function caaValue(issuer: string, accountUri: string): string {
@@ -153,11 +168,11 @@ export function makeCloudflareDns(deps: CfDeps) {
    * written by this code, are left: authorizedCaa (directCert.ts) reports any that lets someone else
    * issue. Returns how many records it added and removed.
    */
-  async function ensureCaa(value: string, install: string): Promise<{ added: number; removed: number }> {
+  async function ensureCaa(value: string, install: string, region: string): Promise<{ added: number; removed: number }> {
     const name = deps.suffix.toLowerCase().replace(/^\.+/, '');
     if (!/^[a-z0-9.-]+$/.test(name) || !name.includes('.')) throw new DnsRefused(`not a suffix: ${name}`);
     if (!/^[a-z0-9.-]+; accounturi=https:\/\/[!-~]+; validationmethods=dns-01$/.test(value)) throw new DnsRefused('not a CAA value this module writes');
-    const comment = caaComment(install);
+    const comment = caaComment(install, region);
     const z = await zone();
     const rows = (await call('GET', `/zones/${z}/dns_records?type=CAA&name=${encodeURIComponent(name)}&per_page=50`) as DnsRecord[])
       .filter((r) => r.type === 'CAA' && r.name.toLowerCase() === name);
@@ -179,6 +194,31 @@ export function makeCloudflareDns(deps: CfDeps) {
     return { added, removed };
   }
 
+  /** The CAA records at the suffix itself, as the API lists them (comments included). */
+  async function listCaa(): Promise<DnsRecord[]> {
+    const name = deps.suffix.toLowerCase().replace(/^\.+/, '');
+    const z = await zone();
+    return (await call('GET', `/zones/${z}/dns_records?type=CAA&name=${encodeURIComponent(name)}&per_page=100`) as DnsRecord[])
+      .filter((r) => r.type === 'CAA' && r.name.toLowerCase() === name);
+  }
+
+  /** The installation claims at claimName(suffix): their values, unquoted. */
+  async function listClaims(): Promise<string[]> {
+    const rows = await find('TXT', claimName(deps.suffix));
+    return rows.map((r) => r.content.replace(/^"|"$/g, ''));
+  }
+  /** Add one installation claim (claimValue only). */
+  async function addClaim(value: string): Promise<void> {
+    if (!parseClaim(value)) throw new DnsRefused('not an installation claim');
+    const name = claimName(deps.suffix);
+    fence(name);
+    try {
+      await call('POST', `/zones/${await zone()}/dns_records`, { type: 'TXT', name, content: `"${value}"`, ttl: 300, proxied: false, comment: 'platinum direct routing installation claim' });
+    } catch (e) {
+      if (!(e instanceof CfError && e.codes.includes(81058))) throw e;
+    }
+  }
+
   async function addTxt(name: string, value: string): Promise<void> {
     fence(name);
     if (!/^[A-Za-z0-9_-]{20,100}$/.test(value)) throw new DnsRefused('not an ACME DNS-01 value');
@@ -193,7 +233,7 @@ export function makeCloudflareDns(deps: CfDeps) {
     return rows.length;
   }
 
-  return { upsertA, removeA, listA, deleteA, ensureCaa, addTxt, removeTxt };
+  return { upsertA, removeA, listA, deleteA, ensureCaa, listCaa, listClaims, addClaim, addTxt, removeTxt };
 }
 
 /**

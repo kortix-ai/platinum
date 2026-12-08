@@ -35,9 +35,9 @@ import { z } from 'zod';
 import { db } from './db/client';
 import { hosts } from './db/schema';
 import { cfgBool, K } from './config';
-import { accountKeyFromPem, LETS_ENCRYPT, makeAcme, type Dns01 } from './acme';
+import { accountKeyFromPem, jwkThumbprint, LETS_ENCRYPT, makeAcme, type Dns01 } from './acme';
 import { getDomain } from 'tldts';
-import { caaValue, directRecordComment, makeCloudflareDns, parseRecordComment, randomCase, waitForTxt, type DnsRecord, type RecordTag } from './cloudflareDns';
+import { caaCommentInstall, caaValue, claimValue, directRecordComment, makeCloudflareDns, parseClaim, parseRecordComment, randomCase, waitForTxt, type DnsRecord, type RecordTag } from './cloudflareDns';
 import { directSuffixConfig } from './directSuffix';
 import { PT_REGION } from './cpRegion';
 import { directHostLabel, directWildcard } from '../../edge/src/directRouting';
@@ -58,6 +58,11 @@ export type CertRecord = {
   name: string; status: 'pending' | 'issued' | 'failed'; spki: string; ip?: string;
   certificate?: string; not_after?: string; error?: string;
   started_at: string; finished_at?: string; orders: string[];
+  /** Whether the host's A record is up (the reconciler sets it). 'deleted': no direct URL is offered
+   *  (certServes) until it is made again, so no client caches the name's NXDOMAIN. */
+  dns?: 'present' | 'deleted';
+  /** When the reconciler first saw the host lost: its record is held 10 min (LOST_HOLD_MS). */
+  lost_since?: string;
 };
 
 // ── configuration ────────────────────────────────────────────────────────────
@@ -183,6 +188,8 @@ export type CertDeps = {
   moveA?: (name: string, ip: string, config: Extract<DirectCertConfig, { ok: true }>, comment: string) => Promise<void>;
   /** Tests await the background order. */
   onOrder?: (p: Promise<void>) => void;
+  /** The installation claim (claimInstallation); tests replace Cloudflare. */
+  claim?: (config: Extract<DirectCertConfig, { ok: true }>) => Promise<{ ok: true } | { ok: false; why: string }>;
 };
 
 export type CertAnswer = { status: number; body: Record<string, unknown> };
@@ -224,6 +231,10 @@ export async function requestDirectCert(hostId: string, raw: unknown, deps: Cert
   if (recent.length >= ORDERS_PER_DAY) return refuse(429, 'direct-cert-rate-limited', { orders_24h: recent.length });
   const started = new Date(now()).toISOString();
   const pending: CertRecord = { name, status: 'pending', spki, ip: host.ip, started_at: started, orders: [...recent, started] };
+  // The installation id is this deployment's under the suffix, or nothing is ordered.
+  const claim = await (deps.claim ?? ((c) => claimInstallation(c, makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix }))))(config)
+    .catch((e) => ({ ok: false as const, why: `the installation claim could not be read: ${(e as Error).message.slice(0, 160)}` }));
+  if (!claim.ok) return refuse(409, 'direct-installation-conflict', { why: claim.why });
   if (!(await claimOrder(hostId, pending))) return { status: 202, body: { status: 'pending', retry_after_s: 30 } };
   const run = (async () => {
     try {
@@ -280,7 +291,7 @@ export async function issueWith(a: { hostId: string; name: string; ip: string; c
   const issuer = caaIssuer(a.config);
   if (issuer) {
     const uri = await acme.account();
-    const made = await dns.ensureCaa(caaValue(issuer, uri), a.config.installation);
+    const made = await dns.ensureCaa(caaValue(issuer, uri), a.config.installation, PT_REGION || 'single');
     if (made.added || made.removed) console.log(`[direct-cert] CAA at ${a.config.suffix}: only ${issuer}, this account, DNS-01 (${made.added} added, ${made.removed} outdated removed)`);
     await (deps.remember ?? rememberAccount)({ uri, issuer });
   } else console.warn(`[direct-cert] no CAA kept at ${a.config.suffix}: set PT_ACME_CAA_ISSUER for ${a.config.directoryUrl}`);
@@ -298,7 +309,8 @@ export async function issueWith(a: { hostId: string; name: string; ip: string; c
 const defaultMoveA = (n: string, ip: string, c: Extract<DirectCertConfig, { ok: true }>, comment: string) =>
   makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix }).upsertA(n, ip, comment).then(() => {});
 
-type Dns = Pick<ReturnType<typeof makeCloudflareDns>, 'upsertA' | 'removeA' | 'listA' | 'deleteA'> & Partial<Pick<ReturnType<typeof makeCloudflareDns>, 'ensureCaa'>>;
+type Dns = Pick<ReturnType<typeof makeCloudflareDns>, 'upsertA' | 'removeA' | 'listA' | 'deleteA'>
+  & Partial<Pick<ReturnType<typeof makeCloudflareDns>, 'ensureCaa' | 'listCaa' | 'listClaims' | 'addClaim'>>;
 export type CaaResolver = (name: string, zone: string) => Promise<{ issue?: string; issuewild?: string; critical?: number }[]>;
 export type DnsDeps = {
   config?: DirectCertConfig; dns?: Dns; sleep?: (ms: number) => Promise<void>; attempts?: number; region?: string;
@@ -374,11 +386,13 @@ export async function followHostAddress(hostId: string, deps: DnsDeps = {}): Pro
     const rec = await readCertRecord(hostId);
     if (!rec || rec.status !== 'issued') return 'none';
     const [host] = await db.select({ ip: hosts.publicIp }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
-    if (!host?.ip || host.ip === rec.ip) return 'unchanged';
+    // Same address and its record up: nothing to do. A record deleted while the host was lost comes
+    // back now, not at the next reconcile pass.
+    if (!host?.ip || (host.ip === rec.ip && rec.dns !== 'deleted')) return 'unchanged';
     const config = deps.config ?? directCertConfig();
     if (!config.ok) { console.error(`[direct-cert] ${hostId}: address changed to ${host.ip} but DNS is not configured (${config.why})`); return 'failed'; }
     await retried(() => dnsFor(config, deps).upsertA(rec.name, host.ip!, directRecordComment(tagFor(hostId, config, deps))), deps);
-    await writeCertRecord(hostId, { ...rec, ip: host.ip });
+    await writeCertRecord(hostId, { ...rec, ip: host.ip, dns: 'present', lost_since: undefined });
     console.log(`[direct-cert] ${hostId}: ${rec.name} moved to ${host.ip}`);
     return 'moved';
   } catch (e) {
@@ -392,9 +406,9 @@ export const DIRECT_DNS_RECONCILE_MS = 2 * 60_000;
 export const RECONCILE_MAX_DELETES = 20;
 
 export type ReconcileResult = {
-  deleted: string[]; moved: string[]; created: string[]; forgotten: string[]; foreign: number; untagged: number; odd: number; skipped?: string;
+  deleted: string[]; moved: string[]; created: string[]; forgotten: string[]; migrated: string[]; held: string[]; foreign: number; untagged: number; odd: number; skipped?: string;
   /** What the zone's nameservers serve as CAA at the suffix (authorizedCaa). */
-  caa?: { verdict: 'ours-only' | 'others-may-issue' | 'unchecked'; others?: string[]; why?: string };
+  caa?: { verdict: 'ours-only' | 'others-may-issue' | 'missing' | 'unchecked'; others?: string[]; missing?: string[]; why?: string };
 };
 
 /**
@@ -407,36 +421,89 @@ export type ReconcileResult = {
  * then a host with an issued certificate of this suffix and no record gets one again, and rows of
  * hosts that no longer exist are forgotten (record first, forgetDirectHost).
  */
+export const LOST_HOLD_MS = 10 * 60_000;
+
+/**
+ * This deployment's claim on its installation id under the suffix: a TXT record at
+ * `_platinum-direct.<suffix>` naming the id and the claimant (a fingerprint of the ACME account key,
+ * which is this deployment's own). Another claimant on the same id: refused (two installations
+ * sharing an id would take each other's records for their own), nothing is ordered or reconciled.
+ */
+export async function claimInstallation(config: Extract<DirectCertConfig, { ok: true }>, dns: Pick<Dns, 'listClaims' | 'addClaim'>): Promise<{ ok: true } | { ok: false; why: string }> {
+  if (!dns.listClaims || !dns.addClaim) return { ok: true };
+  const owner = jwkThumbprint(config.accountKey).slice(0, 22);
+  const claims = (await dns.listClaims()).map(parseClaim).filter((c): c is NonNullable<typeof c> => !!c && c.install === config.installation);
+  const other = claims.find((c) => c.owner !== owner);
+  if (other) {
+    return { ok: false, why: `PT_DIRECT_INSTALLATION_ID ${config.installation} is claimed under ${config.suffix} by another deployment (owner ${other.owner}, this one ${owner}): give this one its own id` };
+  }
+  if (!claims.length) await dns.addClaim(claimValue(config.installation, owner));
+  return { ok: true };
+}
+
+/** The tags of records written before installations were named (round 1: region only; round 2:
+ *  lane=, from an env no lane set). Migrated once, when the host is this CP's own. */
+function legacyTag(comment: string | null | undefined): { region: string; suffix: string | null; hostId: string } | null {
+  const c = comment ?? '';
+  let m = /^platinum direct routing lane=[a-z0-9.-]+ region=([a-z0-9.-]+) suffix=([a-z0-9.-]+) host=([A-Za-z0-9_-]+)$/.exec(c);
+  if (m) return { region: m[1]!, suffix: m[2]!, hostId: m[3]! };
+  m = /^platinum direct routing region=([a-z0-9-]+) host=([A-Za-z0-9_-]+)$/.exec(c);
+  return m ? { region: m[1]!, suffix: null, hostId: m[2]! } : null;
+}
+
 export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileResult> {
-  const out: ReconcileResult = { deleted: [], moved: [], created: [], forgotten: [], foreign: 0, untagged: 0, odd: 0 };
+  const out: ReconcileResult = { deleted: [], moved: [], created: [], forgotten: [], migrated: [], held: [], foreign: 0, untagged: 0, odd: 0 };
   const config = deps.config ?? directCertConfig();
   if (!config.ok) return { ...out, skipped: config.why };
+  const alert = deps.alert ?? sentryAlert;
   const me = tagFor('', config, deps);
+  const dns = dnsFor(config, deps);
+  const claim = await claimInstallation(config, dns).catch((e) => ({ ok: false as const, why: `the installation claim could not be read: ${(e as Error).message.slice(0, 160)}` }));
+  if (!claim.ok) { alert(`[direct-cert] ${claim.why}; this region reconciles nothing`); return { ...out, skipped: claim.why }; }
   const hostRows = rowsOf(await db.execute(sql`SELECT id, public_ip, state FROM hosts`)) as { id: string; public_ip: string | null; state: string }[];
   if (!hostRows.length) return { ...out, skipped: 'no hosts read: nothing is deleted on an empty answer' };
   // A host that is gone or lost has no direct name: its address may already be someone else's.
+  // A lost one keeps it LOST_HOLD_MS first (a blip should not make clients cache NXDOMAIN).
   const byId = new Map(hostRows.filter((h) => h.state !== 'gone' && h.state !== 'lost').map((h) => [h.id, h.public_ip]));
   const known = new Map(hostRows.map((h) => [h.id, h.state]));
-  const dns = dnsFor(config, deps);
+  const now = Date.now();
   const records: DnsRecord[] = await dns.listA();
   const present = new Set(records.map((r) => r.name.toLowerCase()));
   for (const r of records) {
-    const tag = parseRecordComment(r.comment);
-    if (!tag) { out.untagged++; continue; }
+    let tag = parseRecordComment(r.comment);
+    if (!tag) {
+      const old = legacyTag(r.comment);
+      const lbl = old ? directHostLabel(old.hostId) : null;
+      if (old && lbl && old.region === me.region && (old.suffix === null || old.suffix === config.suffix) && known.has(old.hostId)
+          && r.name.toLowerCase() === directWildcard(lbl, config.suffix)) {
+        await dns.upsertA(r.name, r.content, directRecordComment({ ...me, hostId: old.hostId }));
+        out.migrated.push(r.name);
+        tag = { ...me, hostId: old.hostId };
+      } else { out.untagged++; continue; }
+    }
     if (tag.install !== me.install || tag.region !== me.region || tag.suffix !== config.suffix) { out.foreign++; continue; }
     const label = directHostLabel(tag.hostId);
     // Exactly the tagged host's wildcard, one label under the suffix; anything else is skipped.
     if (!label || r.name.toLowerCase() !== directWildcard(label, config.suffix)) { out.odd++; continue; }
+    const state = known.get(tag.hostId);
     const ip = byId.get(tag.hostId);
+    if (state === 'lost') {
+      const rec = await readCertRecord(tag.hostId);
+      const since = rec?.lost_since ? Date.parse(rec.lost_since) : NaN;
+      if (rec && !Number.isFinite(since)) await writeCertRecord(tag.hostId, { ...rec, lost_since: new Date(now).toISOString() });
+      if (rec && (!Number.isFinite(since) || now - since < LOST_HOLD_MS)) { out.held.push(r.name); continue; }
+    }
     if (!ip) {
       if (out.deleted.length >= RECONCILE_MAX_DELETES) continue;
       await dns.deleteA(r);
       out.deleted.push(r.name);
-      console.log(`[direct-cert] reconcile: deleted ${r.name} → ${r.content} (host ${tag.hostId} ${ip === undefined ? `is ${known.get(tag.hostId) ?? 'not in the fleet'}` : 'has no address'})`);
+      const rec = state !== undefined ? await readCertRecord(tag.hostId) : null;
+      if (rec) await writeCertRecord(tag.hostId, { ...rec, dns: 'deleted' });
+      console.log(`[direct-cert] reconcile: deleted ${r.name} → ${r.content} (host ${tag.hostId} ${ip === undefined ? `is ${state ?? 'not in the fleet'}` : 'has no address'})`);
     } else if (r.content !== ip) {
       await dns.upsertA(r.name, ip, directRecordComment({ ...me, hostId: tag.hostId }));
       const rec = await readCertRecord(tag.hostId);
-      if (rec) await writeCertRecord(tag.hostId, { ...rec, ip });
+      if (rec) await writeCertRecord(tag.hostId, { ...rec, ip, dns: 'present', lost_since: undefined });
       out.moved.push(r.name);
       console.log(`[direct-cert] reconcile: moved ${r.name} ${r.content} → ${ip}`);
     }
@@ -444,22 +511,27 @@ export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileR
   const rows = rowsOf(await db.execute(sql`SELECT key, value FROM region_state WHERE key LIKE ${CERT_KEY_PREFIX + '%'}`)) as { key: string; value: unknown }[];
   for (const { key, value } of rows) {
     const hostId = key.slice(CERT_KEY_PREFIX.length);
-    // Not in the fleet, or retired: forgotten (record first). Lost: its record is gone (above) and
-    // its row kept, so a host that comes back gets its name again without a new order.
+    // Not in the fleet, or retired: forgotten (record first). Lost: its record goes after the hold
+    // (above) and its row is kept, so a host that comes back gets its name again without an order.
     const state = known.get(hostId);
     if (state === undefined || state === 'gone') {
       if ((await forgetDirectHost(hostId, { ...deps, config, dns })) === 'removed') out.forgotten.push(hostId);
       continue;
     }
     if (!byId.has(hostId)) continue;
-    // An issued certificate for this suffix whose record is missing (deleted by hand, or by an
-    // earlier reconciler): the host's name points nowhere until it is made again.
+    // An issued certificate for this suffix whose record is missing (deleted by hand, by an earlier
+    // reconciler, or while the host was lost): the name points nowhere until it is made again, and
+    // no direct URL is offered until then (dns: 'deleted', certServes).
     const rec = (typeof value === 'string' ? JSON.parse(value) : value) as CertRecord | null;
     const label = directHostLabel(hostId);
     const ip = byId.get(hostId);
-    if (!rec || rec.status !== 'issued' || !label || !ip || rec.name !== directWildcard(label, config.suffix) || present.has(rec.name)) continue;
+    if (!rec || rec.status !== 'issued' || !label || !ip || rec.name !== directWildcard(label, config.suffix)) continue;
+    if (present.has(rec.name)) {
+      if (rec.lost_since || rec.dns === 'deleted') await writeCertRecord(hostId, { ...rec, dns: 'present', lost_since: undefined });
+      continue;
+    }
     await dns.upsertA(rec.name, ip, directRecordComment({ ...me, hostId }));
-    if (rec.ip !== ip) await writeCertRecord(hostId, { ...rec, ip });
+    await writeCertRecord(hostId, { ...rec, ip, dns: 'present', lost_since: undefined });
     out.created.push(rec.name);
     console.log(`[direct-cert] reconcile: re-created ${rec.name} → ${ip}`);
   }
@@ -468,29 +540,63 @@ export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileR
   return out;
 }
 
+const sentryAlert = (m: string) => {
+  console.error(m);
+  void import('./observability').then(({ captureMessage }) => captureMessage(m, 'error', { alertKey: 'direct-caa', region: PT_REGION || 'home' })).catch(() => {});
+};
+let caaUnreadable = 0;
+/** Passes in a row whose CAA answer could not be read before that alone is alerted. */
+export const CAA_UNREADABLE_ALERT_AFTER = 3;
+export function __resetCaaChecksForTest(): void { caaUnreadable = 0; }
+
 /**
  * Who may get a certificate under the suffix, as the zone's own nameservers answer (not the API:
- * Cloudflare adds CAA records for its own CAAs, without an account, to any zone with Universal SSL
- * on once one CAA record exists, and those never show in the API). Ours is `<issuer>; accounturi=
- * <this region's account>; validationmethods=dns-01` (ensureCaa, repaired here when it went missing).
- * Any other issue/issuewild value lets someone else (whoever holds a host's released address, with
- * HTTP-01) get a certificate for a direct name: alerted, every pass, until it is gone.
+ * Cloudflare adds CAA records for its own CAs, without an account, to any zone with Universal SSL on
+ * once one CAA record exists, and those never show in the API). This region's pair, `<issuer>;
+ * accounturi=<its account>; validationmethods=dns-01` as issue AND issuewild, must be served (an
+ * empty answer or NXDOMAIN means the CA falls back to the parent's CAA, or none); any value besides
+ * those of this installation's own records (its other regions' accounts) lets someone else issue.
+ * Alerted every pass until fixed: anything else served, ours missing, a failed repair, or the
+ * answer unreadable CAA_UNREADABLE_ALERT_AFTER passes in a row.
  */
 export async function authorizedCaa(config: Extract<DirectCertConfig, { ok: true }>, dns: Dns, deps: DnsDeps = {}): Promise<NonNullable<ReconcileResult['caa']>> {
+  const alert = deps.alert ?? sentryAlert;
   const acct = await rememberedAccount().catch(() => null);
   if (!acct) return { verdict: 'unchecked', why: 'no order yet: no account to hold the CAA records to' };
   const ours = caaValue(acct.issuer, acct.uri);
-  if (dns.ensureCaa) await dns.ensureCaa(ours, config.installation).catch((e) => console.error(`[direct-cert] CAA repair at ${config.suffix} failed: ${(e as Error).message}`));
+  const region = (deps.region ?? PT_REGION) || 'single';
+  if (dns.ensureCaa) {
+    try { await dns.ensureCaa(ours, config.installation, region); }
+    catch (e) { alert(`[direct-cert] CAA repair at ${config.suffix} failed: ${(e as Error).message.slice(0, 200)}`); }
+  }
+  const accepted = new Set([ours]);
+  if (dns.listCaa) {
+    try { for (const r of await dns.listCaa()) if (caaCommentInstall(r.comment) === config.installation && r.data?.value) accepted.add(r.data.value); }
+    catch { /* our own value is still accepted; others are judged without the listing */ }
+  }
   let served: { issue?: string; issuewild?: string }[];
   try { served = await (deps.caa ?? authoritativeCaa)(config.suffix, config.zone); }
-  catch (e) { return { verdict: 'unchecked', why: `the zone's nameservers did not answer: ${(e as Error).message.slice(0, 120)}` }; }
-  const others = served.flatMap((r) => [r.issue, r.issuewild]).filter((v): v is string => typeof v === 'string' && v.trim() !== ours);
-  if (!others.length) return { verdict: 'ours-only' };
-  const msg = `[direct-cert] CAA at ${config.suffix} lets others than this account issue: ${[...new Set(others)].join(' | ')}. `
-    + 'Whoever later holds a host\'s released address can get a certificate for its direct name. Turn Universal SSL off on the direct zone and remove those records.';
-  console.error(msg);
-  (deps.alert ?? ((m: string) => { void import('./observability').then(({ captureMessage }) => captureMessage(m, 'error', { alertKey: 'direct-caa', region: PT_REGION || 'home' })).catch(() => {}); }))(msg);
-  return { verdict: 'others-may-issue', others: [...new Set(others)] };
+  catch (e) {
+    caaUnreadable++;
+    const why = `the zone's nameservers did not answer CAA for ${config.suffix}: ${(e as Error).message.slice(0, 120)}`;
+    if (caaUnreadable >= CAA_UNREADABLE_ALERT_AFTER) alert(`[direct-cert] ${why} (${caaUnreadable} passes in a row): who may issue under it is unknown`);
+    return { verdict: 'unchecked', why };
+  }
+  caaUnreadable = 0;
+  const issue = served.map((r) => r.issue?.trim()).filter((v): v is string => !!v);
+  const wild = served.map((r) => r.issuewild?.trim()).filter((v): v is string => !!v);
+  const others = [...new Set([...issue, ...wild].filter((v) => !accepted.has(v)))];
+  const missing = [...(issue.includes(ours) ? [] : ['issue']), ...(wild.includes(ours) ? [] : ['issuewild'])];
+  if (others.length) {
+    alert(`[direct-cert] CAA at ${config.suffix} lets others than this installation's accounts issue: ${others.join(' | ')}. `
+      + 'Whoever later holds a host\'s released address can get a certificate for its direct name. Turn Universal SSL off on the direct zone and remove those records.');
+    return { verdict: 'others-may-issue', others, ...(missing.length ? { missing } : {}) };
+  }
+  if (missing.length) {
+    alert(`[direct-cert] CAA at ${config.suffix} does not serve this account's ${missing.join(' and ')} record${missing.length > 1 ? 's' : ''}${served.length ? '' : ' (no CAA at all: the CA falls back to the parent\'s, or to none)'}: anyone may be able to issue under it`);
+    return { verdict: 'missing', missing };
+  }
+  return { verdict: 'ours-only' };
 }
 
 /** CAA at `name`, from `zone`'s own nameservers, with random letter case (waitForTxt says why). */
@@ -512,7 +618,7 @@ export function startDirectDnsReconciler(isLeader: () => boolean): void {
     reconciling = true;
     try {
       const r = await reconcileDirectDns();
-      if (r.deleted.length || r.moved.length || r.created.length || r.forgotten.length || r.caa?.verdict === 'others-may-issue') console.log(`[direct-cert] reconcile: ${JSON.stringify(r)}`);
+      if (r.deleted.length || r.moved.length || r.created.length || r.forgotten.length || r.migrated.length || (r.caa && r.caa.verdict !== 'ours-only')) console.log(`[direct-cert] reconcile: ${JSON.stringify(r)}`);
     } catch (e) {
       console.error(`[direct-cert] reconcile failed: ${(e as Error).message.slice(0, 300)}`);
     } finally { reconciling = false; }
@@ -525,5 +631,6 @@ export function startDirectDnsReconciler(isLeader: () => boolean): void {
 /** The host's direct name is usable now: a certificate issued for it with more than a day left,
  *  for the host's current address (PR 3 offers direct URLs only then). */
 export function certServes(rec: CertRecord | null, hostIp: string | null, now = Date.now()): boolean {
-  return !!rec && rec.status === 'issued' && !!rec.certificate && !!hostIp && rec.ip === hostIp && Date.parse(rec.not_after ?? '') - now > 24 * 3600_000;
+  return !!rec && rec.status === 'issued' && !!rec.certificate && !!hostIp && rec.ip === hostIp && rec.dns !== 'deleted'
+    && Date.parse(rec.not_after ?? '') - now > 24 * 3600_000;
 }

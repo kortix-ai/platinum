@@ -136,22 +136,25 @@ test('CAA at the suffix: only this ACME account, only DNS-01; once; this install
   const v1 = caaValue('letsencrypt.org', 'https://acme-v02.api.letsencrypt.org/acme/acct/1');
   const v2 = caaValue('letsencrypt.org', 'https://acme-v02.api.letsencrypt.org/acme/acct/2');
   expect(v1).toBe('letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1; validationmethods=dns-01');
-  // Another installation's pair, and a record this code did not write.
-  caa.push({ id: 'o1', type: 'CAA', name, content: '', comment: caaComment('pt-other'), data: { flags: 0, tag: 'issue', value: v2 } });
+  // Another installation's pair, this installation's other region's (another ACME account), and a
+  // record this code did not write: none of them is this region's to remove.
+  caa.push({ id: 'o1', type: 'CAA', name, content: '', comment: caaComment('pt-other', 'single'), data: { flags: 0, tag: 'issue', value: v2 } });
+  caa.push({ id: 'r1', type: 'CAA', name, content: '', comment: caaComment('pt-dev', 'us-east'), data: { flags: 0, tag: 'issue', value: v2 } });
   caa.push({ id: 'h1', type: 'CAA', name, content: '', comment: 'by hand', data: { flags: 0, tag: 'iodef', value: 'mailto:x@example.com' } });
-  expect(await dns.ensureCaa(v1, 'pt-dev')).toEqual({ added: 2, removed: 0 });
-  expect(await dns.ensureCaa(v1, 'pt-dev')).toEqual({ added: 0, removed: 0 });
+  expect(await dns.ensureCaa(v1, 'pt-dev', 'eu-west')).toEqual({ added: 2, removed: 0 });
+  expect(await dns.ensureCaa(v1, 'pt-dev', 'eu-west')).toEqual({ added: 0, removed: 0 });
   // The account changes: the new pair is added, this installation's old pair removed, nothing else.
   const v3 = caaValue('letsencrypt.org', 'https://acme-v02.api.letsencrypt.org/acme/acct/3');
-  expect(await dns.ensureCaa(v3, 'pt-dev')).toEqual({ added: 2, removed: 2 });
+  expect(await dns.ensureCaa(v3, 'pt-dev', 'eu-west')).toEqual({ added: 2, removed: 2 });
   expect(caa.map((r) => `${r.comment}|${r.data.tag}|${r.data.value}`).sort()).toEqual([
-    `${caaComment('pt-dev')}|issue|${v3}`, `${caaComment('pt-dev')}|issuewild|${v3}`, `${caaComment('pt-other')}|issue|${v2}`, 'by hand|iodef|mailto:x@example.com',
+    `${caaComment('pt-dev', 'eu-west')}|issue|${v3}`, `${caaComment('pt-dev', 'eu-west')}|issuewild|${v3}`, `${caaComment('pt-other', 'single')}|issue|${v2}`,
+    `${caaComment('pt-dev', 'us-east')}|issue|${v2}`, 'by hand|iodef|mailto:x@example.com',
   ].sort());
   // Cloudflare says the record already exists (two regions racing): that is made, not an error.
-  caa.splice(caa.findIndex((r) => r.comment === caaComment('pt-dev') && r.data.tag === 'issue'), 1);
+  caa.splice(caa.findIndex((r) => r.comment === caaComment('pt-dev', 'eu-west') && r.data.tag === 'issue'), 1);
   duplicateOnce = true;
-  expect(await dns.ensureCaa(v3, 'pt-dev')).toEqual({ added: 0, removed: 0 });
-  await expect(dns.ensureCaa('evil.example; accounturi=x', 'pt-dev')).rejects.toThrow(/not a CAA value/);
+  expect(await dns.ensureCaa(v3, 'pt-dev', 'eu-west')).toEqual({ added: 0, removed: 0 });
+  await expect(dns.ensureCaa('evil.example; accounturi=x', 'pt-dev', 'eu-west')).rejects.toThrow(/not a CAA value/);
 });
 
 test('a deadline: no call starts after it, and one in flight is cut to what is left', async () => {
@@ -166,4 +169,16 @@ test('a deadline: no call starts after it, and one in flight is cut to what is l
   expect(Date.now() - t0).toBeLessThan(2_000);
   await expect(dns.removeA('*.a.h.z.example')).rejects.toThrow(/deadline passed/);
   expect(started).toBe(1);
+});
+
+test('installation claims: TXT at _platinum-direct.<suffix>, only claim values, read back unquoted', async () => {
+  const { claimName, claimValue, parseClaim } = await import('./cloudflareDns');
+  const f = fakeCf([{ id: 'x', type: 'TXT', name: `_platinum-direct.${SUFFIX}`, content: '"platinum-direct-install id=pt-other owner=AAAAAAAAAAAAAAAAAAAAAA"' }]);
+  const dns = makeCloudflareDns({ token: 'cf-token', zone: 'platinum.dev', suffix: SUFFIX, fetchImpl: f.fetchImpl });
+  expect(claimName(SUFFIX)).toBe(`_platinum-direct.${SUFFIX}`);
+  expect(await dns.listClaims()).toEqual(['platinum-direct-install id=pt-other owner=AAAAAAAAAAAAAAAAAAAAAA']);
+  await dns.addClaim(claimValue('pt-dev', 'BBBBBBBBBBBBBBBBBBBBBB'));
+  expect(f.records.at(-1)).toMatchObject({ type: 'TXT', name: `_platinum-direct.${SUFFIX}` });
+  expect(parseClaim(f.records.at(-1)!.content)).toEqual({ install: 'pt-dev', owner: 'BBBBBBBBBBBBBBBBBBBBBB' });
+  await expect(dns.addClaim('anything else')).rejects.toThrow(/not an installation claim/);
 });
