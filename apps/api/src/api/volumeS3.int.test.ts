@@ -19,6 +19,7 @@ const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
 const { volumesRoute } = await import('./volumes');
 const { volumeS3Front, volumeS3Credential } = await import('./volumeS3');
 const { internalAuth } = await import('../internalRequest');
+const { checksumOf } = await import('../s3Checksum');
 
 const pg = intPg();
 const orgs: string[] = [];
@@ -377,7 +378,7 @@ dbTest('a single PutObject past the request cap streams through (aws-chunked, no
     const c = data.subarray(o, o + 65536);
     framed.push(enc.encode(`${c.byteLength.toString(16)}\r\n`), c, enc.encode('\r\n'));
   }
-  framed.push(enc.encode('0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n'));
+  framed.push(enc.encode(`0\r\nx-amz-checksum-crc32:${checksumOf('crc32', data)}\r\n\r\n`));
   const signed = await s3.sign(`${S3}/${b}/big.bin`, {
     method: 'PUT',
     headers: { 'x-amz-content-sha256': 'STREAMING-UNSIGNED-PAYLOAD-TRAILER', 'content-encoding': 'aws-chunked', 'x-amz-decoded-content-length': String(size), 'x-amz-trailer': 'x-amz-checksum-crc32' },

@@ -67,6 +67,36 @@ each chunk's signature checked; a chunk at most 16 MiB, clients send 8 KiB to
 - A signed sha256 and a Content-MD5 are checked as the body streams; the last
   chunk is held back until they match, so a replayed signature with a
   different body never reaches the volume (`sigv4.ts checkDigests`).
+- So is a flexible checksum (`x-amz-checksum-crc32|crc32c|sha1|sha256`): a
+  header, an aws-chunked trailer (`x-amz-trailer`), or, on a presigned URL, the
+  query parameter an SDK hoists it into. A mismatch is `BadDigest`; two at once
+  `InvalidRequest`. `crc64nvme` is accepted unchecked and not stored.
+  A presigned PUT made by the JavaScript S3 SDK v3 (3.729 on) with its
+  default `requestChecksumCalculation` declares the CRC32 of an empty body in
+  its query, so a browser sending real bytes on it gets `BadDigest`: presign
+  with `requestChecksumCalculation: 'WHEN_REQUIRED'`.
+
+### Scoped credentials
+
+`POST /v1/volumes/s3-credentials` with a body `{volume, prefix?, access?,
+ttl_seconds?, max_object_bytes?, content_types?}` mints a credential for one
+volume (bucket), keys under `prefix`, `access` `read` (default) or
+`read-write`, expiring after `ttl_seconds` (default 3600, 60 to 604800), and
+optionally the largest object and the Content-Types a write may have. It
+answers `{access_key_id, secret_access_key, endpoint, region, bucket, prefix,
+access, expires_at, ...}`.
+
+- The access key id (`PTV1…`) carries the grant; the secret is an HMAC of the
+  id (`scopedCredential.ts`, the mechanism Worker storage credentials use, whose
+  ids and secrets are unchanged). Nothing is stored.
+- A request authenticates as the minting API key (its scopes, suspension,
+  revocation, member and ban checks) and is then held to the grant: the bucket
+  must be the volume it was minted for, by id (a volume deleted and made again
+  by name is not reached); every key, a list's `prefix`, each DeleteObjects
+  key (a per-key `AccessDenied`) and a copy's source must be under the prefix;
+  ListBuckets lists that one bucket; a read credential writes nothing; bucket
+  create, delete, `?cors` and `?lifecycle` are refused.
+- A read-write credential needs a key that may write volumes.
 
 One S3 write is one token of the org's mutation budget (`writeLimit.ts`);
 the files-API requests it sends are exempt (`server.ts`). DeleteObjects is one
@@ -88,18 +118,43 @@ exempt, as block uploads are.
 | DeleteObject | `DELETE /:v/files?path=` | missing key is success; a folder key whose folder has files is success |
 | DeleteObjects | DeleteObject per key, 8 at once | up to 1000 keys, `Quiet` honoured; one write token per key, `SlowDown` per key past the budget |
 | ListObjectsV2, ListObjects | `GET /:v/files?path=&after=&at=` per folder | see Listing |
-| CopyObject | same volume: `POST /:v/files/copy`; else stream | a shared volume (no copy, 422) and another volume are streamed read-then-write |
+| CopyObject | same volume: `POST /:v/files/copy`; else stream | a shared volume (no copy, 422) and another volume are streamed read-then-write; `x-amz-metadata-directive` COPY (default) keeps the source's record, REPLACE takes the request's |
+| Get/Put/DeleteBucketCors, Get/Put/DeleteBucketLifecycleConfiguration | `GET` / `PATCH /:v/s3-config` | see Bucket configuration |
+| OPTIONS (CORS preflight) | none | answered before auth: see Bucket configuration |
 | CreateMultipartUpload / UploadPart / UploadPartCopy / ListParts / AbortMultipartUpload / ListMultipartUploads | object storage staging | see Multipart |
 | CompleteMultipartUpload | one whole-file write | see Multipart |
 
-Anything else (`?acl`, `?tagging`, `?policy`, `?lifecycle`, object lock,
-versions, select, ...) answers `501 NotImplemented`.
+Anything else (`?acl`, `?tagging`, `?policy`, object lock, versions, select,
+...) answers `501 NotImplemented`.
 
 ETag = the files API's version of the file (a block file's vid, a shared file's
 `ino.ver`), the same on PUT, HEAD, GET, copy and complete. It is not an MD5, and
 its shape (not 32 hex) keeps clients from reading it as one. A folder's ETag is
-the MD5 of nothing. Content-Type is guessed from the extension; Content-Type,
-`x-amz-meta-*` and other stored metadata are not kept.
+the MD5 of nothing.
+
+### Stored object metadata
+
+`volume_s3_objects` (regional, one row per key written through S3) keeps what
+a write said the object is: its Content-Type, `Cache-Control`,
+`Content-Disposition`, `Content-Encoding` (less `aws-chunked`),
+`Content-Language`, `Expires`, `x-amz-meta-*` (at most 2 KiB, else
+`MetadataTooLarge`), and the flexible checksum it was verified against
+(`vol/s3Objects.ts`). GET and HEAD answer them; `x-amz-checksum-mode: ENABLED`
+adds `x-amz-checksum-<algo>` and `x-amz-checksum-type` (FULL_OBJECT, or
+COMPOSITE after a multipart upload) on a whole-object read. A row holds for
+the file version it was written as: a file changed through a mount or the
+files API answers as one with no row (Content-Type from the extension, no
+metadata, no checksum) until S3 writes it again. Every S3 write leaves a row,
+metadata or not: it is what makes the file an S3 object (lifecycle expires only
+those). The table is bounded: a delete through S3 deletes the row, deleting the
+volume deletes its rows (in the background, up to 50,000; the rest by the GC),
+and the region leader's GC (`gcS3Objects`, every 10 minutes) deletes up to
+20,000 rows of deleted volumes a run and checks 1,000 rows of live volumes a
+run against their file, deleting a row whose file is gone or changed outside S3.
+So the table holds at most one row per object S3 wrote that still exists, plus
+the rows of files changed or deleted outside S3 since the GC last passed them
+(a full pass takes rows / 1,000 runs of 10 minutes). A non-passive Content-Type is still served as an attachment under
+the CSP sandbox (`guardObjectHeaders`).
 
 Keys must spell a path back exactly: no empty, `.` or `..` segments, each
 segment at most 255 bytes, the key at most 4096 bytes. Otherwise `InvalidArgument`.
@@ -169,6 +224,39 @@ deletes the parts; an upload nobody completes is deleted by the hourly
 `s3-multipart-expiry` loop (`vol/gc.ts`), which walks org, volume and upload
 folders so it lists only expired uploads' keys. Staged parts are not billed to
 the org while they wait.
+
+## Bucket configuration
+
+`volumes.s3_config` (`vol/s3Config.ts`), set with `PUT` (whole) or `PATCH`
+(per section) `/v1/volumes/:v/s3-config`, or the S3 `?cors` / `?lifecycle` calls:
+
+- `cors`: S3 CORS rules. An OPTIONS preflight is answered before any
+  credential by the rules of the bucket the URL names; a bucket name is an
+  org's own, so the org is the one the URL's presigned `X-Amz-Credential`
+  names, and only when that credential is a live key of the org (a scoped
+  one: of the volume it names). A preflight with no credential, an unknown
+  one, an unknown bucket, no rules, or no rule for the origin all get the same
+  403. A lookup is cached 10 s (per credential and bucket; cleared when this
+  process writes a bucket's configuration). Signed answers carry
+  `Access-Control-Allow-Origin`, `-Expose-Headers` and `Vary` for an allowed
+  origin; a refused one carries them only when its preflight's lookup is
+  cached (no database read on the error path).
+  `Access-Control-Allow-Credentials` is never sent.
+- `lifecycle`: rules of a prefix, `Expiration.Days` and/or
+  `AbortIncompleteMultipartUpload.DaysAfterInitiation`. A Date, transitions,
+  noncurrent versions, tag and size filters are `501`, never stored. The
+  region leader runs `sweepS3Lifecycle` every 10 minutes. Only S3 objects
+  expire: a key S3 wrote (a `volume_s3_objects` row) whose file is still the
+  version S3 wrote, aged by when S3 wrote it. A file a mount or the files API
+  wrote (whatever its mtime) or changed since is never deleted. Deletions go
+  through the files API as the org and are paced on the org's write budget as
+  DeleteObjects is (one write per 10 deletions, waited for): at most 5,000 a
+  run, 1,000 a volume, 5 minutes; volumes take turns. Every upload is dropped
+  at 24 h regardless.
+- `upload`: `max_object_bytes` (`EntityTooLarge`) and `content_types`
+  (`type/subtype`, `type/*`, `*/*`; `AccessDenied` otherwise) on PutObject,
+  presigned PUT, CopyObject, CreateMultipartUpload (type), UploadPart and
+  CompleteMultipartUpload (size). A scoped credential's limits apply too.
 
 ## Limits
 
@@ -273,5 +361,5 @@ with the control plane next to its hosts and bucket.
   certificate at the edge; until then the endpoint is `https://api.platinum.dev/v1/s3`.
 - Dashboard issuance: today a credential is made with the API key itself.
   Showing it in the API-keys page (per key, owner or admin only) is not built.
-- Stored metadata (Content-Type, `x-amz-meta-*`) would need a new per-file
-  store; not kept today.
+- A PutObject over 64 MiB to a BLOCK volume is still `EntityTooLarge` (the
+  files API's single write); a shared volume streams it. Use multipart there.

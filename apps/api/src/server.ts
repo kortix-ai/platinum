@@ -58,7 +58,7 @@ import { oidcRoute } from './oidc/routes';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
-import { volumeS3Front } from './api/volumeS3';
+import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
@@ -3690,6 +3690,9 @@ startAdminWarmers();
 // process that queued it; the region leader picks up runs left queued and
 // those whose process died mid-way (their lease lapsed).
 startVolumeSourceRunLoop(() => regionLeader.isLeader());
+// Volume S3 lifecycle rules (api/volumeS3.ts sweepS3Lifecycle): the region
+// leader expires what a bucket's rules say has expired, bounded per run.
+startVolumeS3LifecycleLoop(() => regionLeader.isLeader(), (req) => app.fetch(req));
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();

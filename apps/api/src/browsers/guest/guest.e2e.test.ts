@@ -261,3 +261,34 @@ test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-sit
     proto: { threw: null, fired: 0, defaults: 1 },
   });
 }, 60_000);
+
+// Playwright sends every page an Emulation.setUserAgentOverride of its own (an empty one when it
+// was given no user agent). navigator.platform is the page's one setting, not each session's, so
+// that override would put it back to the machine's own while the UA, client hints and the rest
+// stayed the fingerprint's: a Windows UA on a page that reads "Linux x86_64".
+test.skipIf(!chrome)('a client that sends its own user agent override leaves navigator.platform the fingerprint\'s', async () => {
+  const fp = fingerprintFor('e2e-platform', { platform: 'windows' }, chromeVersion());
+  const c = await launch(fp, PORT + 4);
+  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
+  procs.push({ kill: () => site.stop(true) });
+  const { targetId } = await c.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+  // What Playwright's page setup sends with no userAgent option.
+  await c.send('Emulation.setUserAgentOverride', { userAgent: '' }, sessionId);
+  await c.send('Page.navigate', { url: `http://127.0.0.1:${site.port}/` }, sessionId);
+  for (let i = 0, host = null; i < 100 && host !== `127.0.0.1:${site.port}`; i++) {
+    await Bun.sleep(100);
+    host = (await c.send('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.host', returnByValue: true }, sessionId)).result?.value;
+  }
+  const res = await c.send('Runtime.evaluate', {
+    expression: `new Promise((res) => { const w = new Worker(URL.createObjectURL(new Blob(['postMessage(navigator.platform)'])));
+      w.onmessage = (e) => res({ page: navigator.platform, worker: e.data, ua: navigator.userAgent,
+        getter: Function.prototype.toString.call(Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform').get) }); })`,
+    awaitPromise: true, returnByValue: true,
+  }, sessionId);
+  c.close();
+  const r = res.result.value;
+  expect(r.ua).toBe(fp.userAgent);
+  expect([r.page, r.worker]).toEqual([fp.navigatorPlatform, fp.navigatorPlatform]);
+  expect(r.getter).toBe('function get platform() { [native code] }');
+}, 30_000);

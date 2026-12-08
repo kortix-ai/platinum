@@ -16,6 +16,7 @@
 // (vol/gc.ts startVolumeLoops) deletes an upload nobody completed or aborted.
 import { createHash, randomBytes } from 'node:crypto';
 import { makeClient, s3Cfg } from '../s3';
+import { checksummer, type ChecksumAlgo } from '../s3Checksum';
 
 export const UPLOAD_TTL_MS = 24 * 3600_000;
 export const MAX_UPLOADS_PER_VOLUME = 100;
@@ -48,8 +49,14 @@ const partName = (n: number) => `parts/${String(n).padStart(5, '0')}`;
  */
 const partBin = (n: number, rev?: string) => `${partName(n)}${rev ? `.${rev}` : ''}.bin`;
 
-export type UploadMeta = { key: string; created: number };
-export type PartInfo = { n: number; size: number; etag: string; blocks: string[]; at: number; rev?: string };
+/**
+ * An upload's key, and what the object it completes is written as: its
+ * Content-Type, headers and user metadata (vol/s3Objects.ts), and the flexible
+ * checksum algorithm its parts carry (x-amz-checksum-algorithm on create).
+ */
+export type UploadMeta = { key: string; created: number; contentType?: string | null; headers?: Record<string, string>; checksumAlgo?: ChecksumAlgo };
+/** A part's checksum (base64, the algorithm's digest) when the upload or the part named an algorithm. */
+export type PartInfo = { n: number; size: number; etag: string; blocks: string[]; at: number; rev?: string; checksum?: { algo: ChecksumAlgo; value: string } };
 
 async function listAll(s3: any, prefix: string, delimiter?: string): Promise<{ keys: string[]; prefixes: string[] }> {
   const keys: string[] = [], prefixes: string[] = [];
@@ -83,11 +90,11 @@ export async function openUploads(org: string, vol: string): Promise<Array<{ id:
 }
 
 /** A new upload of `key`, or null when the volume already has MAX_UPLOADS_PER_VOLUME open. */
-export async function createUpload(org: string, vol: string, key: string): Promise<string | null> {
+export async function createUpload(org: string, vol: string, key: string, object: Omit<UploadMeta, 'key' | 'created'> = {}): Promise<string | null> {
   if ((await openUploads(org, vol)).length >= MAX_UPLOADS_PER_VOLUME) return null;
   const { s3, root } = store();
   const id = Date.now().toString(36).padStart(9, '0') + randomBytes(16).toString('hex');
-  const meta: UploadMeta = { key, created: createdAt(id) };
+  const meta: UploadMeta = { key, created: createdAt(id), ...object };
   await s3.write(`${uploadDir(root, org, vol, id)}meta.json`, JSON.stringify(meta));
   return id;
 }
@@ -109,11 +116,14 @@ export async function uploadMeta(org: string, vol: string, id: string): Promise<
  * Store part `n` from `body`, hashing as it passes: the part's MD5 (its ETag)
  * and each 1 MiB block's SHA-256. The body must end where its signature says
  * (verifiedBody errors it otherwise), and at most `maxBytes` (PartTooLarge
- * past it); a part that fails is not recorded.
+ * past it); a part that fails is not recorded. With `algo`, the part's
+ * flexible checksum is computed too (a declared one is verifiedBody's to
+ * check; this is the value the composite is made of).
  */
-export async function putPart(org: string, vol: string, id: string, n: number, body: ReadableStream<Uint8Array>, maxBytes: number): Promise<PartInfo> {
+export async function putPart(org: string, vol: string, id: string, n: number, body: ReadableStream<Uint8Array>, maxBytes: number, algo?: ChecksumAlgo | null): Promise<PartInfo> {
   const { s3, root } = store();
   const md5 = createHash('md5');
+  const ck = algo ? checksummer(algo) : null;
   const blocks: string[] = [];
   let block = createHash('sha256'), inBlock = 0, size = 0, over = false;
   const hashed = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
@@ -121,6 +131,7 @@ export async function putPart(org: string, vol: string, id: string, n: number, b
       size += chunk.byteLength;
       if (size > maxBytes) { over = true; throw new PartTooLarge(maxBytes); }
       md5.update(chunk);
+      ck?.update(chunk);
       for (let o = 0; o < chunk.byteLength;) {
         const take = Math.min(BLOCK - inBlock, chunk.byteLength - o);
         block.update(chunk.subarray(o, o + take));
@@ -141,7 +152,7 @@ export async function putPart(org: string, vol: string, id: string, n: number, b
   // sidecar, written last, switches the part to them in one write.
   const rev = randomBytes(8).toString('hex');
   await s3.write(`${dir}${partBin(n, rev)}`, new Response(hashed)).catch((e: unknown) => { throw over ? new PartTooLarge(maxBytes) : failed(e); });
-  const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now(), rev };
+  const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now(), rev, ...(algo && ck ? { checksum: { algo, value: ck.digest() } } : {}) };
   const prev = await (s3.file(`${dir}${partName(n)}.json`).json() as Promise<PartInfo>).catch(() => null);
   await s3.write(`${dir}${partName(n)}.json`, JSON.stringify(info)).catch((e: unknown) => {
     void s3.delete(`${dir}${partBin(n, rev)}`).catch(() => {});

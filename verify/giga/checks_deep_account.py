@@ -1107,6 +1107,9 @@ def webhooks_retry(ctx):
     row turns success; unknown delivery ids are 404."""
     mutating(ctx)
     with Undo(ctx) as undo:
+        # The light tier sweeps too: a hook a killed run left behind fails every sandbox.deleted of the org, and
+        # the heavy check that also sweeps never runs while this one fails.
+        sweep_webhooks(ctx)
         rcv = Receiver(ctx)
         tag = f"{TMP}-{ctx.run_id}"
         secret = hide("giga-" + pysecrets.token_hex(16))

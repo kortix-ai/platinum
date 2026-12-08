@@ -14,6 +14,7 @@ const src = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
 const NOT_IN_KEY: Record<string, string> = {
   wantsFloorFill: 'picks the HOST a fill is placed on (browsers.prefer_hosts, preferHosts.ts), never what the browser is: the same pooled browser on either host serves the same creates',
   browserWarmPoolEnabled: 'the grant itself: whether a create may claim at all',
+  browserFastClaimEnabled: 'how a claim is made (one round trip, flags.browser_fast_claim), never what the claimed browser is: the same pooled browser is taken and handed out the same way',
   poolAdmits: 'admission (credit, region, residential, room), as the sandbox create\'s: whether a create may claim, not what the browser is',
   browserAnswerAtRestoreOn: 'when the create answers, not what the browser is; a fill never answers early',
   liveTemplateFor: 'a fill never takes a live image',
