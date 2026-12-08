@@ -20,7 +20,7 @@ describe('normalizeSourceInput', () => {
   });
   test('custom endpoints must be https origins without credentials', () => {
     expect(normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: 'https://S3.Example.com:8443/', ...keys }).endpoint).toBe('https://s3.example.com:8443');
-    for (const e of ['http://s3.example.com', 'https://u:p@s3.example.com', 'https://s3.example.com/?x=1', 'https://s3.example.com/a#f', 'https://s3.example.com/a//b', 'https://s3.example.com/a/%2e%2e/b', 'ftp://x', 'not a url', '']) {
+    for (const e of ['http://s3.example.com', 'https://u:p@s3.example.com', 'https://s3.example.com/?x=1', 'https://s3.example.com/a#f', 'https://s3.example.com/a//b', 'https://s3.example.com/a/%2e%2e/b', 'https://s3.example.com/a\\..\\b', 'https://s3.example.com\\..', 'ftp://x', 'not a url', '']) {
       expect(() => normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: e, ...keys })).toThrow();
     }
     try { normalizeSourceInput({ provider: 'custom', bucket: 'b12', endpoint: 'http://s3.example.com', ...keys }); } catch (e: any) { expect(e.code).toBe('source_endpoint_not_allowed'); }

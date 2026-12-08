@@ -983,6 +983,9 @@ export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolea
     void unpublishVolume(vol.id);
     // its metadata, then its chunks: after the response (vol/sharedfsDrop.ts)
     if (fsTypeOf(vol) === 'sharedfs') void import('./sharedfsDrop').then((m) => m.kickSharedfsDrop(vol.id));
+    // A connected bucket's records, in batches after the response (a deleted
+    // volume's row is never hard-deleted, so nothing cascades them).
+    void import('./source/service').then((m) => m.purgeVolumeSourceRecords(vol.id)).catch(() => {});
   }
   return r;
 }
@@ -1045,7 +1048,8 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
       ...(fsTypeOf(locked) === 'sharedfs' ? { deletionStartedAt: now } : {}) }).where(eq(volumes.id, vol.id));
     // A connected bucket goes with it: its keys are forgotten now, not when
     // the row is purged, and a run still going stops at its next progress
-    // write. The rows themselves cascade with the volume's hard delete.
+    // write. Its records are deleted in batches after this commits
+    // (source/service.ts purgeVolumeSourceRecords; the leader's sweep if not).
     await tx.execute(sql`UPDATE volume_sources SET disconnected_at = now(), keys_enc = NULL, pending_batch = NULL
                           WHERE volume_id = ${vol.id} AND disconnected_at IS NULL`);
     await tx.execute(sql`UPDATE volume_source_runs SET state = 'failed', finished_at = now(),

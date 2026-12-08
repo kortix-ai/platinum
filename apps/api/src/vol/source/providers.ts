@@ -74,6 +74,9 @@ export function normalizeEndpoint(raw: unknown, allowPath = true): string {
   if (u.protocol !== 'https:') throw new SourceError(400, 'source_endpoint_not_allowed', 'endpoint must use https');
   if (u.username || u.password) throw bad('endpoint must not contain credentials');
   if (u.search || u.hash || raw.includes('?') || raw.includes('#')) throw bad('endpoint must not carry a query or a fragment');
+  // A backslash is a '/' to URL (https is a special scheme): "a\\..\\b" would
+  // resolve to "b" past the segment check below. Refused anywhere.
+  if (raw.includes('\\')) throw bad('endpoint must not contain a backslash');
   // Segments as typed: URL would resolve '.' and '..' (and their %2e
   // spellings) into another path, which must be refused, not rewritten.
   const typed = /^[a-z]+:\/\/[^/]*(\/.*)?$/i.exec(raw.trim())?.[1] ?? '';

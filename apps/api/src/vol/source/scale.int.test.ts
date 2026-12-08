@@ -16,6 +16,7 @@ const { newVolumeId } = await import('../paths');
 const svc = await import('./service');
 const { MemBucket, MemVolume } = await import('./testDoubles');
 const { BucketClient } = await import('./bucket');
+const { deleteVolume } = await import('../service');
 
 const S3_ENDPOINT = process.env.PT_TEST_S3_ENDPOINT ?? '';
 const S3_KEYS = { accessKeyId: process.env.PT_TEST_S3_ACCESS_KEY ?? '', secretAccessKey: process.env.PT_TEST_S3_SECRET_KEY ?? '' };
@@ -298,3 +299,99 @@ dbTest('a run whose stored keys no longer open fails at once, named, instead of 
     svc.__setRunSidesForTests((s) => sides.get(s.id)!);
   }
 }, 60_000);
+
+const newRunId = () => `vsr_${crypto.randomUUID().replace(/-/g, '').slice(0, 26).toUpperCase()}`;
+async function queuedRun(src: { id: string; volumeId: string }, org: string, agoMs: number): Promise<string> {
+  const id = newRunId();
+  await pg`INSERT INTO volume_source_runs (id, source_id, org_id, volume_id, direction, state, created_at)
+           VALUES (${id}, ${src.id}, ${org}, ${src.volumeId}, 'import', 'queued', now() - ${`${agoMs} milliseconds`}::interval)`;
+  return id;
+}
+const recordsOf = async (sourceId: string) => Number((await pg`SELECT count(*)::int AS n FROM volume_source_objects WHERE source_id = ${sourceId}`)[0]!.n);
+async function addRecords(sourceId: string, n: number) {
+  await pg`INSERT INTO volume_source_objects (source_id, key, etag, size, file_size, file_mtime, file_fp, updated_at)
+           SELECT ${sourceId}, 'obj/' || lpad(g::text, 8, '0'), md5(g::text), 1024, 1024, 0, '1.' || g, now() FROM generate_series(1, ${n}) g`;
+}
+
+dbTest('a new sync never overtakes an older queued run, and a finished run starts the next queued one at once', async () => {
+  const s1 = await newSource(orgA, 2);
+  const old = await queuedRun(s1, orgA, 60_000);
+  const s2 = await newSource(orgA, 2);
+  // Before: the new run was claimed by id and started; the older one waited for the leader's tick.
+  const fresh = await svc.enqueueRun(s2.row, 'import', null);
+  await settled(old);
+  await settled(fresh.id);
+  const [a, b] = [await runOf(old), await runOf(fresh.id)];
+  expect([a.state, b.state]).toEqual(['done', 'done']);
+  expect(a.started_at.getTime()).toBeLessThanOrEqual(b.started_at.getTime());
+  expect(a.finished_at.getTime()).toBeLessThanOrEqual(b.started_at.getTime());
+}, 60_000);
+
+dbTest('a claim whose oldest candidate\'s org is held by another claimer takes the next candidate instead of waiting or claiming nothing', async () => {
+  const sa = await newSource(orgA, 2);
+  const qa = await queuedRun(sa, orgA, 60_000);
+  const lock = await pg.reserve();
+  try {
+    await lock`SELECT pg_advisory_lock(hashtext(${`vol-source-org:${orgA}`}))`;
+    const sb = await newSource(orgB, 2);
+    // Before: the claim waited on org A's lock; nothing else started while it was held.
+    const rb = await svc.enqueueRun(sb.row, 'import', null);
+    await settled(rb.id);
+    expect((await runOf(rb.id)).state).toBe('done');
+    expect((await runOf(qa)).state).toBe('queued');
+  } finally {
+    await lock`SELECT pg_advisory_unlock(hashtext(${`vol-source-org:${orgA}`}))`;
+    lock.release();
+  }
+  svc.kickRun(null);
+  await settled(qa);
+  expect((await runOf(qa)).state).toBe('done');
+}, 60_000);
+
+dbTest('a disconnect answers at once; its records go in batches after it, never in one statement', async () => {
+  const src = await newSource(orgA, 0);
+  await addRecords(src.id, 30_000);
+  const t0 = Date.now();
+  expect(await svc.disconnectSource(orgA, src.volumeId)).toMatchObject({ disconnected: true });
+  const ms = Date.now() - t0;
+  await until('the records to be purged', async () => (await recordsOf(src.id)) === 0, 60_000);
+  expect(ms).toBeLessThan(2_000);
+  // Batches, bounded: a purge with a cap stops there.
+  const other = await newSource(orgA, 0);
+  await addRecords(other.id, 12_000);
+  expect(await svc.purgeSourceRecords(other.id, 7_000)).toBe(0); // connected: its records are its sync state
+  await pg`UPDATE volume_sources SET disconnected_at = now() WHERE id = ${other.id}`;
+  expect(await svc.purgeSourceRecords(other.id, 7_000, 2_500)).toBe(7_000);
+  expect(await recordsOf(other.id)).toBe(5_000);
+}, 120_000);
+
+dbTest('deleting the volume purges its bucket\'s records; the leader\'s sweep catches what a purge left (a dead control plane, older leaks)', async () => {
+  const del = await newSource(orgA, 0);
+  await addRecords(del.id, 6_000);
+  const [vol] = await pg`SELECT * FROM volumes WHERE id = ${del.volumeId}`;
+  const r = await deleteVolume({ ...vol, orgId: vol!.org_id, fsType: vol!.fs_type, deletedAt: null } as any);
+  expect(r).toEqual({ ok: true });
+  // Before: the rows stayed for good (a deleted volume's row is never hard-deleted, so nothing cascades).
+  await until('the deleted volume\'s records to be purged', async () => (await recordsOf(del.id)) === 0, 60_000);
+
+  // Left behind: a source still connected to a volume deleted before this sweep existed, and a
+  // disconnected source whose purge died part-way. A connected source of a live volume is untouched.
+  const leakA = await newSource(orgA, 0);
+  await addRecords(leakA.id, 3_000);
+  await pg`UPDATE volumes SET deleted_at = now(), state = 'deleted' WHERE id = ${leakA.volumeId}`;
+  const leakB = await newSource(orgA, 0);
+  await addRecords(leakB.id, 2_000);
+  await pg`UPDATE volume_sources SET disconnected_at = now() WHERE id = ${leakB.id}`;
+  const live = await newSource(orgA, 0);
+  await addRecords(live.id, 1_000);
+  const out = await svc.sweepSourceRecords();
+  expect(out.rows).toBeGreaterThanOrEqual(5_000);
+  expect([await recordsOf(leakA.id), await recordsOf(leakB.id), await recordsOf(live.id)]).toEqual([0, 0, 1_000]);
+  expect((await pg`SELECT disconnected_at FROM volume_sources WHERE id = ${leakA.id}`)[0]!.disconnected_at).not.toBeNull();
+  // A sweep is bounded.
+  const big = await newSource(orgA, 0);
+  await addRecords(big.id, 9_000);
+  await pg`UPDATE volume_sources SET disconnected_at = now() WHERE id = ${big.id}`;
+  expect((await svc.sweepSourceRecords(4_000)).rows).toBe(4_000);
+  expect(await recordsOf(big.id)).toBe(5_000);
+}, 120_000);

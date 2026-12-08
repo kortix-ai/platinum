@@ -1,5 +1,5 @@
 {
-  "id": "48474447-7771-47c4-805c-ccf623201079",
+  "id": "70271aa5-fc3d-4adf-8b29-7712493580ba",
   "prevId": "0aa802e2-b36d-4cdd-9ce1-aaad3df42094",
   "version": "7",
   "dialect": "postgresql",
@@ -28481,6 +28481,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {

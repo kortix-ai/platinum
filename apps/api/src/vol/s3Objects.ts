@@ -73,16 +73,21 @@ export async function objectMeta(volumeId: string, path: string, version: string
 export async function recordObject(volumeId: string, path: string, version: string, m: S3ObjectMeta): Promise<void> {
   const row = {
     volumeId, path, version, contentType: m.contentType, headers: Object.keys(m.headers).length ? m.headers : null,
-    checksumAlgo: m.checksum?.algo ?? null, checksum: m.checksum?.value ?? null, updatedAt: new Date(),
+    checksumAlgo: m.checksum?.algo ?? null, checksum: m.checksum?.value ?? null, updatedAt: new Date(), origin: null,
   };
   await db.insert(volumeS3Objects).values(row).onConflictDoUpdate({
     target: [volumeS3Objects.volumeId, volumeS3Objects.path],
-    set: { version: row.version, contentType: row.contentType, headers: row.headers, checksumAlgo: row.checksumAlgo, checksum: row.checksum, updatedAt: row.updatedAt },
+    set: { version: row.version, contentType: row.contentType, headers: row.headers, checksumAlgo: row.checksumAlgo, checksum: row.checksum, updatedAt: row.updatedAt, origin: null },
   });
 }
 
+/** The origin of a record a bucket import wrote (vol/source). */
+export const IMPORT_ORIGIN = 'import';
+
 /**
- * Record objects a bucket import wrote (vol/source), with the Content-Type and
+ * Record objects a bucket import wrote (vol/source), marked IMPORT_ORIGIN:
+ * they answer S3 reads with their headers, but lifecycle never expires them
+ * (it expires only what the S3 API wrote). with the Content-Type and
  * Content-Disposition they had at the source, at the version each write made.
  * A record S3 wrote at or after `since` (when the import's write began) is
  * newer than the import's file and is kept.
@@ -93,11 +98,11 @@ export async function recordImported(volumeId: string, rows: Array<{ path: strin
   const values = rows.map((r) => ({
     volumeId, path: r.path, version: r.version, contentType: r.contentType,
     headers: r.contentDisposition ? { 'content-disposition': r.contentDisposition } : null,
-    checksumAlgo: null, checksum: null, updatedAt: now,
+    checksumAlgo: null, checksum: null, updatedAt: now, origin: IMPORT_ORIGIN,
   }));
   await db.insert(volumeS3Objects).values(values).onConflictDoUpdate({
     target: [volumeS3Objects.volumeId, volumeS3Objects.path],
-    set: { version: sql`excluded.version`, contentType: sql`excluded.content_type`, headers: sql`excluded.headers`, checksumAlgo: sql`excluded.checksum_algo`, checksum: sql`excluded.checksum`, updatedAt: sql`excluded.updated_at` },
+    set: { version: sql`excluded.version`, contentType: sql`excluded.content_type`, headers: sql`excluded.headers`, checksumAlgo: sql`excluded.checksum_algo`, checksum: sql`excluded.checksum`, updatedAt: sql`excluded.updated_at`, origin: sql`excluded.origin` },
     setWhere: lt(volumeS3Objects.updatedAt, since),
   });
 }
@@ -110,7 +115,7 @@ export async function forgetObjects(volumeId: string, paths: string[]): Promise<
 
 /**
  * The S3 objects of a volume under `pathPrefix` (a path, "/tmp/") last written
- * by S3 before `cutoff`, in path order after `afterPath`: what a lifecycle
+ * by the S3 API (never an import's record) before `cutoff`, in path order after `afterPath`: what a lifecycle
  * rule may expire. A row whose file changed since is still listed; the sweep
  * checks the version before deleting.
  */
@@ -118,6 +123,8 @@ export async function objectsWrittenBefore(volumeId: string, pathPrefix: string,
   return db.select({ path: volumeS3Objects.path, version: volumeS3Objects.version }).from(volumeS3Objects)
     .where(and(
       eq(volumeS3Objects.volumeId, volumeId), lt(volumeS3Objects.updatedAt, cutoff), gt(volumeS3Objects.path, afterPath),
+      // Only what the S3 API wrote: an imported object is the bucket's copy, not an S3 write.
+      isNull(volumeS3Objects.origin),
       sql`left(${volumeS3Objects.path}, length(${pathPrefix})) = ${pathPrefix}`,
     ))
     .orderBy(asc(volumeS3Objects.path)).limit(limit);

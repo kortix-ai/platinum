@@ -309,6 +309,41 @@ describe('sharedfs export', () => {
   });
 });
 
+describe('records from before fingerprints', () => {
+  test('get one on the first run, after its diff: later runs skip the whole-volume diff, and a file changed before still counts as changed', async () => {
+    const r = rig();
+    r.bucket.set('data/a.txt', 'a');
+    r.bucket.set('data/b.txt', 'b');
+    await runImport(r.deps);
+    for (const k of ['data/a.txt', 'data/b.txt']) r.records.records.get(k)!.fileFp = null;
+    r.sfs.edit('b.txt', 'b, edited in a mount');
+    const counted = () => {
+      const x = r.fresh();
+      const changed = x.volume.changed.bind(x.volume);
+      const out = { deps: x, diffs: 0 };
+      x.volume.changed = async (...a: Parameters<typeof changed>) => { out.diffs++; return changed(...a); };
+      return out;
+    };
+    const first = counted();
+    await runImport(first.deps);
+    expect(first.diffs).toBe(1);
+    const head = (await r.sfs.head())!;
+    const fp = async (p: string) => (await r.fresh().volume.lookup(head, [p])).get(p)!.fp;
+    expect(r.records.records.get('data/a.txt')!.fileFp).toBe(await fp('a.txt'));
+    expect(r.records.records.get('data/b.txt')!.fileFp).toBe(`!${await fp('b.txt')}`);
+    // Before: every later run diffed the whole volume again for these records.
+    r.sfs.edit('elsewhere.txt', 'moves the head');
+    const second = counted();
+    await runImport(second.deps);
+    expect(second.diffs).toBe(0);
+    // b changed in the volume before it had a fingerprint: a bucket edit is still a conflict, never written over it.
+    r.bucket.set('data/b.txt', 'b, edited in the bucket');
+    r.reset();
+    await runImport(r.fresh());
+    expect([r.sfs.text('b.txt'), r.total.conflicts]).toEqual(['b, edited in a mount', 1]);
+  });
+});
+
 describe('sharedfs at scale', () => {
   test('a volume of more than 50,000 entries imports: each page asks only for its own paths, never the whole tree', async () => {
     const r = rig();

@@ -196,6 +196,24 @@ describe('import', () => {
     expect(cp!.scanned).toBe(95);
   });
 
+  test('a page of more than one batch yields between its batches once the slice is out; the next run lists the page again and copies only the rest', async () => {
+    const r = rig('');
+    r.bucket.pageSize = 1000;
+    for (let i = 0; i < 1000; i++) r.bucket.set(`k${String(i).padStart(4, '0')}`, `v${i}`);
+    let cp: Checkpoint | null = null;
+    const progress = r.deps.progress;
+    const deps = (): MoverDeps => ({
+      ...r.deps, sliceMs: 0, checkpoint: cp,
+      progress: async (p) => { if (p.checkpoint) cp = p.checkpoint; await progress(p); },
+    });
+    // Before: the page ran to its end whatever the slice (one page of large objects can take hours).
+    expect(await runImport(deps())).toBe('yield');
+    expect([r.total.copied, r.volume.writes, cp]).toEqual([500, 1, null]);
+    expect(await runImport(deps())).toBe('done');
+    expect([r.total.copied, r.total.unchanged, r.volume.writes]).toEqual([1000, 500, 2]);
+    expect(cp!.scanned).toBe(1000);
+  });
+
   test('a continuation token the bucket refuses falls back to start-after the last key', async () => {
     const r = rig('');
     for (let i = 0; i < 7; i++) r.bucket.set(`k${i}`, `v${i}`);

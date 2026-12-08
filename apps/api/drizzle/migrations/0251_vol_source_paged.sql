@@ -1,3 +1,4 @@
+ALTER TABLE "volume_s3_objects" ADD COLUMN "origin" text;--> statement-breakpoint
 ALTER TABLE "volume_source_objects" ADD COLUMN "file_fp" text;--> statement-breakpoint
 ALTER TABLE "volume_source_objects" ADD COLUMN "content_type" text;--> statement-breakpoint
 ALTER TABLE "volume_source_objects" ADD COLUMN "content_disposition" text;--> statement-breakpoint

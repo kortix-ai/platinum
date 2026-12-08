@@ -177,6 +177,12 @@ export class MemRecords implements RecordStore {
     return out;
   }
   async hasUnfingerprinted() { return [...this.records.values()].some((r) => !r.fileFp); }
+  async unfingerprinted(after: string | null, limit: number) {
+    return [...this.records.values()].filter((r) => !r.fileFp && (after === null || r.key > after)).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).slice(0, limit);
+  }
+  async setFingerprints(rows: Array<{ key: string; fp: string }>) {
+    for (const { key, fp } of rows) { const r = this.records.get(key); if (r) this.records.set(key, { ...r, fileFp: fp }); }
+  }
   async fold(keys: string[] | null, watermark: string, opts: { unfingerprintedOnly?: boolean } = {}) {
     const set = keys === null ? null : new Set(keys);
     for (const r of this.records.values()) {

@@ -13,7 +13,7 @@
 // claims it next. An import's org is asked for credit about every
 // CREDIT_CHECK_MS while it runs, not only when it was queued.
 
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../../db/client';
 import { volumeSourceObjects, volumeSourceRuns, volumeSources, volumes } from '../../db/schema';
@@ -187,8 +187,66 @@ export async function disconnectSource(orgId: string, volumeId: string) {
   // row), and stops; a bucket write already in flight finishes unrecorded.
   await db.update(volumeSourceRuns).set({ state: 'failed', finishedAt: new Date(), error: { code: 'disconnected', message: 'the bucket was disconnected' } })
     .where(and(eq(volumeSourceRuns.sourceId, s.id), inArray(volumeSourceRuns.state, ['queued', 'running'])));
-  await db.delete(volumeSourceObjects).where(eq(volumeSourceObjects.sourceId, s.id));
+  // Its records (up to one per object: 700k rows is about 250 MiB) go in
+  // batches after the response, never in one statement inside it; a control
+  // plane that dies mid-way leaves the rest to the leader's sweep.
+  void purgeSourceRecords(s.id).catch((e) => console.warn(`[vol-source] purge ${s.id}: ${e?.code ?? e?.name ?? 'error'}`));
   return { id: s.id, disconnected: true };
+}
+
+/** Records deleted per statement: a short statement on the primary key, far inside the role's statement timeout. */
+export const PURGE_BATCH = 5000;
+
+/**
+ * Delete a disconnected source's records, PURGE_BATCH rows a statement,
+ * up to `max` rows; returns how many went. Only a source that is
+ * disconnected (a connected one's records are its sync state).
+ */
+export async function purgeSourceRecords(sourceId: string, max = Number.POSITIVE_INFINITY, batch = PURGE_BATCH): Promise<number> {
+  let n = 0;
+  while (n < max) {
+    const rows = await db.execute(sql`
+      DELETE FROM volume_source_objects o
+       WHERE o.source_id = ${sourceId}
+         AND o.key IN (SELECT key FROM volume_source_objects WHERE source_id = ${sourceId} ORDER BY key LIMIT ${Math.min(batch, max - n)})
+         AND EXISTS (SELECT 1 FROM volume_sources s WHERE s.id = ${sourceId} AND s.disconnected_at IS NOT NULL)
+      RETURNING 1 AS x`) as any[];
+    n += rows.length;
+    if (!rows.length) break;
+  }
+  return n;
+}
+
+/** The records of every bucket connected to a deleted volume (deleteVolume disconnects them first). */
+export async function purgeVolumeSourceRecords(volumeId: string): Promise<number> {
+  const ids = await db.select({ id: volumeSources.id }).from(volumeSources)
+    .where(and(eq(volumeSources.volumeId, volumeId), sql`${volumeSources.disconnectedAt} IS NOT NULL`));
+  let n = 0;
+  for (const { id } of ids) n += await purgeSourceRecords(id);
+  return n;
+}
+
+/**
+ * The leader's backstop: records of sources that are disconnected or whose
+ * volume is deleted, left by a purge that never ran or stopped (a control
+ * plane that died; rows from before purges existed). Such a source is
+ * disconnected first, so a run of it stops. At most `max` rows a sweep.
+ */
+export async function sweepSourceRecords(max = 50_000): Promise<{ sources: number; rows: number }> {
+  await db.execute(sql`
+    UPDATE volume_sources s SET disconnected_at = now(), keys_enc = NULL, pending_batch = NULL
+      FROM volumes v WHERE v.id = s.volume_id AND v.deleted_at IS NOT NULL AND s.disconnected_at IS NULL`);
+  const left = await db.execute(sql`
+    SELECT s.id FROM volume_sources s
+     WHERE s.disconnected_at IS NOT NULL AND EXISTS (SELECT 1 FROM volume_source_objects o WHERE o.source_id = s.id)
+     ORDER BY s.disconnected_at LIMIT 100`) as any[];
+  const out = { sources: 0, rows: 0 };
+  for (const r of left) {
+    if (out.rows >= max) break;
+    out.rows += await purgeSourceRecords(r.id, max - out.rows);
+    out.sources++;
+  }
+  return out;
 }
 
 // ── runs ──────────────────────────────────────────────────────────────────
@@ -216,7 +274,9 @@ export async function enqueueRun(s: SourceRow, direction: Direction, createdBy: 
     if (isUnique(e)) throw new SourceError(409, 'source_busy', 'a sync of this volume is already running; wait for it to finish');
     throw e;
   }
-  kickRun(run!.id);
+  // The oldest queued run that may start, not necessarily this one: a new
+  // sync never overtakes runs that have waited longer (FIFO).
+  kickRun(null);
   return run!;
 }
 
@@ -241,13 +301,14 @@ export function kickRun(runId: string | null): void {
     let again = false;
     try {
       const run = await claim(runId);
-      if (run) again = (await drive(run)) === 'yield';
+      if (run) { again = true; await drive(run); }
     } catch (e: any) {
       console.warn(`[vol-source] run ${runId ?? '(any)'} failed to start: ${e?.code ?? e?.name ?? 'error'}`);
     } finally {
       running--;
     }
-    // A run that yielded went back to the queue: take the next one (it may be another org's).
+    // A run finished, failed or yielded: its slot (and its org's) is free, so
+    // take the next queued run now rather than at the leader's next tick.
     if (again) kickRun(null);
   })();
 }
@@ -256,34 +317,49 @@ export function kickRun(runId: string | null): void {
  * Claim one run: `runId`, or the queued run (or the run whose lease lapsed)
  * that has waited longest, among orgs with fewer than RUNS_PER_ORG running.
  * The org's count is read under its advisory lock, so two control planes
- * claiming for one org at once cannot both pass it.
+ * claiming for one org at once cannot both pass it; an org that is full (or
+ * whose lock another claimer holds) passes to the next candidate, oldest
+ * first, up to CLAIM_CANDIDATES.
  */
 async function claim(runId: string | null): Promise<RunRow | null> {
   const pick = runId ? sql`r.id = ${runId} AND` : sql``;
   const id = await db.transaction(async (tx: any) => {
-    const cand = await tx.execute(sql`
+    const cands = await tx.execute(sql`
       SELECT r.id, r.org_id FROM volume_source_runs r
        WHERE ${pick} (r.state = 'queued' OR (r.state = 'running' AND r.lease_expires_at < now()))
          AND (SELECT count(*) FROM volume_source_runs o
                WHERE o.org_id = r.org_id AND o.state = 'running' AND o.lease_expires_at >= now()) < ${RUNS_PER_ORG}
        ORDER BY COALESCE(r.lease_expires_at, r.created_at), r.created_at
-       LIMIT 1 FOR UPDATE OF r SKIP LOCKED`) as any[];
-    if (!cand.length) return null;
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol-source-org:${cand[0].org_id}`}))`);
-    const [n] = await tx.execute(sql`SELECT count(*)::int AS n FROM volume_source_runs
-       WHERE org_id = ${cand[0].org_id} AND state = 'running' AND lease_expires_at >= now() AND id <> ${cand[0].id}`) as any[];
-    if (Number(n.n) >= RUNS_PER_ORG) return null;
-    await tx.execute(sql`
-      UPDATE volume_source_runs SET state = 'running', lease_owner = ${OWNER},
-             lease_expires_at = now() + ${`${LEASE_MS} milliseconds`}::interval,
-             attempts = attempts + 1, started_at = COALESCE(started_at, now())
-       WHERE id = ${cand[0].id}`);
-    return cand[0].id as string;
+       LIMIT ${CLAIM_CANDIDATES} FOR UPDATE OF r SKIP LOCKED`) as any[];
+    // The first whose org still has room under its lock: an org that filled
+    // up since the read above (another control plane claimed for it) passes
+    // to the next candidate instead of claiming nothing.
+    const full = new Set<string>();
+    for (const c of cands) {
+      if (full.has(c.org_id)) continue;
+      // try, never wait: two claimers locking several orgs in different
+      // orders would deadlock; an org another claimer holds is its to decide.
+      const [l] = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(hashtext(${`vol-source-org:${c.org_id}`})) AS ok`) as any[];
+      if (!l?.ok) { full.add(c.org_id); continue; }
+      const [n] = await tx.execute(sql`SELECT count(*)::int AS n FROM volume_source_runs
+         WHERE org_id = ${c.org_id} AND state = 'running' AND lease_expires_at >= now() AND id <> ${c.id}`) as any[];
+      if (Number(n.n) >= RUNS_PER_ORG) { full.add(c.org_id); continue; }
+      await tx.execute(sql`
+        UPDATE volume_source_runs SET state = 'running', lease_owner = ${OWNER},
+               lease_expires_at = now() + ${`${LEASE_MS} milliseconds`}::interval,
+               attempts = attempts + 1, started_at = COALESCE(started_at, now())
+         WHERE id = ${c.id}`);
+      return c.id as string;
+    }
+    return null;
   });
   if (!id) return null;
   const [r] = await db.select().from(volumeSourceRuns).where(eq(volumeSourceRuns.id, id)).limit(1);
   return r ?? null;
 }
+
+/** Queued runs one claim considers, oldest first. */
+const CLAIM_CANDIDATES = 20;
 
 class LeaseLost extends Error {}
 
@@ -369,6 +445,26 @@ function dbRecords(sourceId: string, runId: string): RecordStore {
       const rows = await db.select({ k: volumeSourceObjects.key }).from(volumeSourceObjects)
         .where(and(eq(volumeSourceObjects.sourceId, sourceId), isNull(volumeSourceObjects.fileFp))).limit(1);
       return rows.length > 0;
+    },
+    async unfingerprinted(after, limit) {
+      const rows = await db.select().from(volumeSourceObjects)
+        .where(and(eq(volumeSourceObjects.sourceId, sourceId), isNull(volumeSourceObjects.fileFp), ...(after === null ? [] : [gt(volumeSourceObjects.key, after)])))
+        .orderBy(asc(volumeSourceObjects.key)).limit(limit);
+      return (rows as any[]).map((r) => ({
+        key: r.key, etag: r.etag, size: r.size === null ? null : Number(r.size), lastModified: r.lastModified ? r.lastModified.getTime() : null,
+        fileSize: r.fileSize === null ? null : Number(r.fileSize), fileMtime: r.fileMtime === null ? null : Number(r.fileMtime), fileFp: null, syncedCommitId: r.syncedCommitId,
+      }));
+    },
+    async setFingerprints(rows) {
+      if (!rows.length) return;
+      await fenced(runId, async (tx: any) => {
+        for (let i = 0; i < rows.length; i += RECORD_CHUNK) {
+          const chunk = rows.slice(i, i + RECORD_CHUNK);
+          await tx.execute(sql`UPDATE volume_source_objects o SET file_fp = v.fp
+            FROM jsonb_to_recordset(${JSON.stringify(chunk)}::jsonb) AS v(key text, fp text)
+           WHERE o.source_id = ${sourceId} AND o.key = v.key AND o.file_fp IS NULL`);
+        }
+      });
     },
     async fold(keys, watermark, opts = {}) {
       const which = (extra?: any) => and(eq(volumeSourceObjects.sourceId, sourceId), ...(opts.unfingerprintedOnly ? [isNull(volumeSourceObjects.fileFp)] : []), ...(extra ? [extra] : []));
@@ -526,8 +622,21 @@ async function drive(run: RunRow): Promise<RunEnd | void> {
 }
 
 /** The region leader's backstop: runs left queued, and runs whose control plane died mid-way. */
-export function startVolumeSourceRunLoop(isLeader: () => boolean, everyMs = 15_000): () => void {
+export function startVolumeSourceRunLoop(isLeader: () => boolean, everyMs = 15_000, sweepEveryMs = SWEEP_EVERY_MS): () => void {
   const t = setInterval(() => { if (isLeader()) kickRun(null); }, everyMs);
   t.unref?.();
-  return () => clearInterval(t);
+  let sweeping = false;
+  const sw = setInterval(() => {
+    if (sweeping || !isLeader()) return;
+    sweeping = true;
+    sweepSourceRecords()
+      .then((r) => { if (r.rows) console.log(`[vol-source] record sweep: ${r.rows} rows of ${r.sources} disconnected sources`); })
+      .catch((e) => console.warn(`[vol-source] record sweep failed: ${e?.code ?? e?.name ?? 'error'}`))
+      .finally(() => { sweeping = false; });
+  }, sweepEveryMs);
+  sw.unref?.();
+  return () => { clearInterval(t); clearInterval(sw); };
 }
+
+/** How often the leader sweeps disconnected sources' records (sweepSourceRecords). */
+const SWEEP_EVERY_MS = 5 * 60_000;

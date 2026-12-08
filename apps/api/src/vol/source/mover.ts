@@ -105,6 +105,10 @@ export interface RecordStore {
    * watermark, together.
    */
   fold(keys: string[] | null, watermark: string, opts?: { unfingerprintedOnly?: boolean }): Promise<void>;
+  /** Records without a fingerprint, in key order after `after`, up to `limit`. */
+  unfingerprinted(after: string | null, limit: number): Promise<StoredRecord[]>;
+  /** Set the file fingerprint of these records. */
+  setFingerprints(rows: Array<{ key: string; fp: string }>): Promise<void>;
   /** Upsert records; with `watermark`, move it and clear the pending batch in the same write. */
   save(rows: StoredRecord[], opts?: { watermark?: string }): Promise<void>;
   setPending(p: PendingBatch | null): Promise<void>;
@@ -193,6 +197,38 @@ async function foldChanges(d: MoverDeps, watermark: string | null, head: string)
     for (const p of changed) { const k = pathToKey(p, d.prefix); if (k !== null) keys.push(k); }
   }
   await d.records.fold(keys, head, { unfingerprintedOnly: fp });
+  if (fp) await adoptFingerprints(d, head);
+}
+
+/** The fingerprint of a record whose file changed (or went) before it had one: never a file's own ("<ino>.<ver>"). */
+export const CHANGED_FP = '!';
+
+/**
+ * Give every record without a fingerprint one, once, right after the diff
+ * that brought it up to `head` (records written before fingerprints were
+ * kept). A record whose file still has the size and mtime it recorded takes
+ * the file's fingerprint; one whose file changed or went takes CHANGED_FP
+ * plus it, which no file's fingerprint equals, so it stays "changed in the
+ * volume" until an import writes or adopts the file again. Afterwards no
+ * record lacks one, and later runs skip the whole-volume diff.
+ */
+async function adoptFingerprints(d: MoverDeps, head: string): Promise<void> {
+  let after: string | null = null;
+  for (;;) {
+    const recs = await d.records.unfingerprinted(after, PAGE_KEYS);
+    if (!recs.length) return;
+    after = recs[recs.length - 1]!.key;
+    const paths = new Map<string, string>();
+    for (const r of recs) { const m = keyToPath(r.key, d.prefix); if ('path' in m) paths.set(r.key, m.path); }
+    const ents = await d.volume.lookup(head, [...new Set(paths.values())]);
+    await d.records.setFingerprints(recs.map((r) => {
+      const p = paths.get(r.key);
+      const e = p === undefined ? undefined : ents.get(p);
+      const same = !!e && e.type === 'file' && !!e.fp && r.fileSize !== null && r.fileSize === e.size && r.fileMtime === e.mtime;
+      return { key: r.key, fp: same ? e!.fp! : `${CHANGED_FP}${e?.fp ?? ''}` };
+    }));
+    if (recs.length < PAGE_KEYS) return;
+  }
 }
 
 class Tally {
@@ -469,16 +505,24 @@ const newCheckpoint = (): Checkpoint => ({ token: null, lastKey: null, scanned: 
 
 /**
  * Walk the listing page by page from the checkpoint, calling `page` for
- * each, and move the checkpoint after it. Yields after the time slice.
+ * each, and move the checkpoint after it. Yields after the time slice:
+ * between pages, or inside one when `page` says so (between its batches; a
+ * page of large objects can take far longer than the slice). A page left
+ * part-way keeps the checkpoint before it: the next run lists it again and
+ * finds what was copied already recorded.
  */
-async function paged(d: MoverDeps, t: Tally, page: (objects: ListedObject[]) => Promise<void>): Promise<RunEnd> {
+async function paged(d: MoverDeps, t: Tally, page: (objects: ListedObject[], over: () => boolean) => Promise<void | 'yield'>): Promise<RunEnd> {
   const now = d.now ?? Date.now;
   const started = now();
   const slice = d.sliceMs ?? DEFAULT_SLICE_MS;
+  const over = () => now() - started >= slice;
   let cp: Checkpoint = d.checkpoint ? { ...newCheckpoint(), ...d.checkpoint } : newCheckpoint();
   for (;;) {
     const r = await listPage(d, cp);
-    if (r.objects.length) await page(r.objects);
+    if (r.objects.length && (await page(r.objects, over)) === 'yield') {
+      await d.progress(t.take());
+      return 'yield';
+    }
     const last = r.objects.length ? r.objects[r.objects.length - 1]!.key : cp.lastKey;
     cp = {
       token: r.next, lastKey: last, scanned: cp.scanned + r.objects.length,
@@ -486,7 +530,7 @@ async function paged(d: MoverDeps, t: Tally, page: (objects: ListedObject[]) => 
     };
     await d.progress({ ...t.take(), checkpoint: cp });
     if (!r.next) return 'done';
-    if (now() - started >= slice) return 'yield';
+    if (over()) return 'yield';
   }
 }
 
@@ -500,16 +544,17 @@ export async function runImport(d: MoverDeps): Promise<RunEnd> {
   const { watermark } = await d.records.state();
   await foldChanges(d, watermark, await d.volume.head());
   const t = new Tally();
-  return paged(d, t, async (objects) => {
+  return paged(d, t, async (objects, over) => {
     const pairs = mapPage(objects, d.prefix, t);
     for (let replan = 0; ; replan++) {
       if (replan > MAX_REPLANS) throw new SourceError(409, 'volume_busy', 'the volume kept changing during the import; run it again when the volume is less busy');
-      if (await importPage(d, pairs, t, replan) === 'done') return;
+      const out = await importPage(d, pairs, t, replan, over);
+      if (out !== 'replan') return out === 'yield' ? 'yield' : undefined;
     }
   });
 }
 
-async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number): Promise<'done' | 'replan'> {
+async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number, over: () => boolean = () => false): Promise<'done' | 'replan' | 'yield'> {
   if (!pairs.length) return 'done';
   const since = new Date();
   let head = await d.volume.head();
@@ -588,6 +633,7 @@ async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number)
     t.p.copied += rows.length;
     t.p.copiedBytes += rows.reduce((a, r) => a + (r.size ?? 0), 0);
     await d.progress(t.take());
+    if (i < copies.length && over()) return 'yield';
   }
   return 'done';
 }

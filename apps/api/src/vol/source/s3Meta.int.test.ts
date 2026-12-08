@@ -20,7 +20,7 @@ const { cleanupOrg, makeHost, makeOrg } = await import('../../test/factories');
 const { loadConfig } = await import('../../config');
 const { hasGo, startTestMetad } = await import('../../test/sharedfsMetad');
 const { volumesRoute } = await import('../../api/volumes');
-const { volumeS3Front, volumeS3Credential } = await import('../../api/volumeS3');
+const { volumeS3Front, volumeS3Credential, sweepS3Lifecycle } = await import('../../api/volumeS3');
 const { internalAuth, internalRequest } = await import('../../internalRequest');
 const { recordImported, objectMeta } = await import('../s3Objects');
 const svc = await import('./service');
@@ -44,7 +44,13 @@ app.use('/v1/*', async (c, next) => {
 app.route('/v1/volumes', volumesRoute);
 
 const S3 = 'http://s3.platinum.test';
-const call = async (method: string, path: string) => app.fetch(await s3!.sign(`${S3}${path}`, { method }));
+const call = async (method: string, path: string, body?: string) => {
+  const req = await s3!.sign(`${S3}${path}`, { method, body });
+  if (body === undefined) return app.fetch(req);
+  const h = new Headers(req.headers);
+  h.set('content-length', String(Buffer.byteLength(body)));
+  return app.fetch(new Request(req.url, { method, headers: h, body }));
+};
 const runOf = async (id: string) => (await pg`SELECT * FROM volume_source_runs WHERE id = ${id}`)[0]!;
 async function settled(id: string, ms = 60_000) {
   const end = Date.now() + ms;
@@ -138,3 +144,24 @@ dbTest('an import keeps a record S3 wrote after its write began, and replaces an
   expect((await objectMeta(vol!.id, '/newer', 's3v'))?.contentType).toBe('text/html');
   expect(await objectMeta(vol!.id, '/older', 'imp2')).toMatchObject({ contentType: 'image/png', headers: { 'content-disposition': 'inline' } });
 });
+
+dbTest('lifecycle never expires an imported object; the same key rewritten through S3 is an S3 object again and does', async () => {
+  if (!hasGo) return;
+  const name = `vsmeta-${process.pid}`;
+  expect((await call('HEAD', `/${name}/img/photo`)).status).toBe(200);
+  expect((await call('PUT', `/${name}/s3-written`, 'through S3')).status).toBe(200);
+  const lc = '<LifecycleConfiguration><Rule><ID>all</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>';
+  const set = await call('PUT', `/${name}?lifecycle`, lc);
+  expect(set.status, await set.clone().text()).toBe(200);
+  const later = Date.now() + 31 * 86_400_000;
+  await sweepS3Lifecycle((req) => app.fetch(req), later);
+  // Before: the import's records were S3 objects to the sweep, and every imported file expired.
+  const photo = await call('HEAD', `/${name}/img/photo`);
+  expect([photo.status, photo.headers.get('content-type')]).toEqual([200, 'image/png']);
+  expect((await call('HEAD', `/${name}/reports/q3`)).status).toBe(200);
+  expect((await call('HEAD', `/${name}/s3-written`)).status).toBe(404);
+  expect((await call('PUT', `/${name}/reports/q3`, 'rewritten through S3')).status).toBe(200);
+  await sweepS3Lifecycle((req) => app.fetch(req), later);
+  expect((await call('HEAD', `/${name}/reports/q3`)).status).toBe(404);
+  expect((await call('HEAD', `/${name}/img/photo`)).status).toBe(200);
+}, 60_000);

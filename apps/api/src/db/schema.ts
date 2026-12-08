@@ -1840,6 +1840,9 @@ export const volumeS3Objects = pgTable('volume_s3_objects', {
   checksum: text('checksum'),
   // When S3 last wrote the object (its S3 creation time): what lifecycle ages it by.
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  // Who wrote the record: null, the S3 API; 'import', a connected bucket's
+  // import (vol/source), which lifecycle never expires.
+  origin: text('origin'),
 }, (t) => ({
   pk: primaryKey({ name: 'volume_s3_objects_pkey', columns: [t.volumeId, t.path] }),
   // The lifecycle sweep's question: a volume's S3 objects last written before a cutoff.
