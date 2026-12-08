@@ -162,3 +162,16 @@ dbTest("a plain create notes its bucket; the keeper fills a noted bucket to its 
   expect(fills).toEqual([`${org} ${bucketKey(bucket())}`]);
   expect(r.started).toBe(1);
 });
+
+dbTest('a create from the pool answers in 3 sequential round trips: the gate read, the claim, the audit row (each reply held back 10 ms)', async () => {
+  const { roundTrips } = await import('./test/roundTrips');
+  // Warm the path once (statement preparation, config, the template's read), then measure.
+  await pooled(); await post({ template: tpl });
+  await pooled();
+  const t0 = performance.now();
+  const r = await roundTrips(() => post({ template: tpl }), 10);
+  const ms = performance.now() - t0;
+  expect(r.result.body?.via, JSON.stringify(r.result.body)).toBe('pool');
+  console.log(`[sandbox-pool] claim: ${r.rt} round trips, ${Math.round(ms)} ms at 10 ms a round trip\n  ${r.stmts.map((x: any) => `d${x.depth} ${x.sql.slice(0, 90)}`).join('\n  ')}`);
+  expect(r.rt).toBeLessThanOrEqual(3);
+});
