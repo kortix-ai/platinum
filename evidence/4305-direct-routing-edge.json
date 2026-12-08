@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "direct-routing-edge",
   "pr": 4305,
-  "commit": "e5734c494f1da7cb873e6d89c853b323cb64e936",
+  "commit": "67469722d7de6bfc4810482ca724e682e90f8c0b",
   "claim": "A CDP round trip sent straight to the browser's host edge instead of through the region CP: Dev p50 15.83 ms to 14.91 ms, 1200 samples per path, one client.",
   "metrics": [
     {
@@ -52,6 +52,16 @@
       "n": 200,
       "where": "dev",
       "source": "a sandbox on Dev host h1, keep-alive HTTP round trips to its own host's public address :80 (0.082 ms) against another host's (1.468 ms), 2026-12-07T21:33Z: same-host runners reach the direct listener on the public address with no bridge listener"
+    },
+    {
+      "name": "direct_port_connections_accepted_from_one_source",
+      "unit": "connections",
+      "before": 8,
+      "after": 5,
+      "n_before": 8,
+      "n_after": 8,
+      "where": "local",
+      "source": "a throwaway network namespace on the dev box (kernel 6.8.0-88, the hosts' pinned kernel): the input chain of nftables-base.nft with the pt-direct-limit rules at count over 5 (after) and without them (before), a listener on :443 holding every connection, 8 connections from one address over a veth; nft counter on the rule 4 (3 resets and one retry)."
     }
   ],
   "tests": [
@@ -61,7 +71,7 @@
       "command": "cd apps/edge && bun test src/server.directtls.test.ts (Bun 1.4.2)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On main the spawned edge never prints [edge-direct] listening on: beforeAll times out after 5000 ms and the file fails (0 pass, 1 fail)."
+      "without_change": "On main the spawned edge never prints [edge-direct] listening. On 19d179bd4 the two-process case fails (the proxy process still served the direct port and there was no relay) and the admission carried no suffix."
     },
     {
       "id": "apps/api/src/directRouting.int.test.ts",
@@ -69,7 +79,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres 16, migrated, bun test src/directRouting.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On main POST /internal/hosts/self/direct-admit and direct-sync are not routes: the router answers 404 with a non-JSON body, 6 of 6 tests fail."
+      "without_change": "On main POST /internal/hosts/self/direct-admit and direct-sync are not routes: the router answers 404 with a non-JSON body. On 19d179bd4 the three review tests fail: an admission was granted with PT_DIRECT_SUFFIX inside platinum.dev; one org was never answered 429 by its own bucket; a sync reporting 10,001 requests was accepted (and 10,000 metered) instead of refused."
     },
     {
       "id": "apps/api/src/directClose.int.test.ts",
@@ -82,16 +92,18 @@
     {
       "id": "apps/edge/src/directListener.test.ts",
       "kind": "unit",
-      "command": "cd apps/edge && bun test src/directListener.test.ts",
+      "command": "cd apps/edge && bun test src/directListener.test.ts (Bun 1.4.2)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "On 19d179bd4: a 2 MiB client message did not end the socket (8 MiB cap there); a kept-alive connection stayed open 25 s, not under 8 s; a request past EDGE_DIRECT_MAX_PENDING_REQUESTS=1 got no 503; the loopback close relay and directWsLimits did not exist."
     },
     {
       "id": "apps/edge/src/directRouting.test.ts",
       "kind": "unit",
-      "command": "cd apps/edge && bun test src/directRouting.test.ts",
+      "command": "cd apps/edge && bun test src/directRouting.test.ts (Bun 1.4.2)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "On 19d179bd4 a ninth admission ask from one sandbox was not refused while eight were in flight (the test timed out at 5 s waiting for the 503): one tenant could hold all 64 slots."
     },
     {
       "id": "verify/giga/checks_direct_routing.py::network.direct_routing",
@@ -99,6 +111,30 @@
       "command": "GIGA_DEV_KEY_FILE=dev.key python3 pt-climb/bin/giga-dev-one . network.direct_routing out.json (run 20261207T205726-a9314d, mode off)",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/edge/src/directSockets.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun test src/directSockets.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 19d179bd4: 2,500 open socket groups gave 1 report of 2,000 (expected 2 pages), so 500 sockets lost their lease; 25,000 served requests went in one report, where the control plane metered 10,000 of them."
+    },
+    {
+      "id": "apps/api/src/directSuffix.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/directSuffix.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 19d179bd4 there is no directSuffix.ts: nothing refused a direct domain inside the dashboard cookie's domain, and the stack put direct names under the sandbox domain (h.sbx.platinum.dev on Production)."
+    },
+    {
+      "id": "infra/test/ensure-direct-listener-firewall.test.sh",
+      "kind": "unit",
+      "command": "bash infra/test/ensure-direct-listener-firewall.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 19d179bd4 the script does not exist and nftables-base.nft accepts 443 with no per-source limit."
     }
   ],
   "eval": [
