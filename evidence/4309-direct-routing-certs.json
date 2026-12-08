@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "direct-routing-certs",
   "pr": 4309,
-  "commit": "9b01f1e998bf76880c29e91756fdd029b734549d",
+  "commit": "c09c02709537be76c41d425fca6c544cb9c1957f",
   "claim": "Each host's direct-routing wildcard is issued by the control plane over ACME DNS-01 for a CSR the host makes: 0 to 1 issued for a Dev host name, 99 s, key never sent.",
   "metrics": [
     {
@@ -46,7 +46,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres 16, migrated, bun test src/directCert.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On 235c77fae (before the re-review fixes) 3 of 9 fail: records were tagged by region only, so another lane's records on a nested suffix were deleted and none re-created; no CAA record was kept before an order."
+      "without_change": "On 620a7c850 (before the round-3 fixes) 7 of 12 fail: no installation id was required (records tagged by an unset PT_ENV), lost and gone hosts kept their records, CAA as served was never checked, a forget had no deadline."
     },
     {
       "id": "apps/edge/src/directCert.test.ts",
@@ -62,7 +62,7 @@
       "command": "cd apps/api && bun test src/cloudflareDns.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On 235c77fae 2 of 6 fail: comments named only the region (no lane or suffix) and there was no CAA upkeep (caaValue, ensureCaa absent)."
+      "without_change": "On 620a7c850 3 of 7 fail: tags named a lane, ensureCaa never removed an outdated pair and failed on \"identical record\", and calls had no deadline (the test hung 15 s)."
     },
     {
       "id": "apps/edge/src/directListener.test.ts",
