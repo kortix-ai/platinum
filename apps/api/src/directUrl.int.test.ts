@@ -8,6 +8,10 @@ import type postgres from 'postgres';
 
 process.env.EDGE_HMAC_SECRET ??= 'direct-url-int-' + 'x'.repeat(40);
 process.env.PT_SBX_DOMAIN = 'sbx-int.platinum.dev';
+// Direct names on their own registrable domain (directSuffix.ts), never the dashboard's.
+const SUFFIX = 'h.direct-int.example';
+process.env.PT_DIRECT_SUFFIX = SUFFIX;
+process.env.PT_COOKIE_DOMAIN = '.platinum.dev';
 
 const { dbTest, intPg, DB_READY } = await import('./test/integration');
 const { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } = await import('./test/factories');
@@ -33,7 +37,7 @@ const setCert = (rec: Record<string, unknown> | null) => rec
   ? pg!`INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${CERT_KEY_PREFIX + HOST}, ${pg!.json(rec as any)}, 'test', now())
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`
   : pg!`DELETE FROM region_state WHERE key = ${CERT_KEY_PREFIX + HOST}`;
-const serving = () => ({ name: `*.${LABEL}.h.sbx-int.platinum.dev`, status: 'issued', spki: 'x', ip: '203.0.113.97', certificate: '-----BEGIN CERTIFICATE-----',
+const serving = () => ({ name: `*.${LABEL}.${SUFFIX}`, status: 'issued', spki: 'x', ip: '203.0.113.97', certificate: '-----BEGIN CERTIFICATE-----',
   not_after: new Date(Date.now() + 60 * 86400_000).toISOString(), started_at: new Date().toISOString(), orders: [] });
 
 beforeAll(async () => {
@@ -72,7 +76,7 @@ dbTest('the expose answer: url_direct only for a granted org, a private port, a 
   const got = await expose(SBX, 8080);
   const short = SBX.replace(/^sbx_/, '').toLowerCase();
   expect(got.url).toMatch(new RegExp(`^https://8080-${short}\\.(?:[a-z0-9-]+\\.)?sbx-int\\.platinum\\.dev/\\?t=`));
-  expect(got.url_direct).toBe(`https://8080-${short}.${LABEL}.h.sbx-int.platinum.dev/?t=${got.token}`);
+  expect(got.url_direct).toBe(`https://8080-${short}.${LABEL}.${SUFFIX}/?t=${got.token}`);
   // A public port carries no token: nothing the direct listener would admit.
   expect((await expose(SBX, 9090, true)).url_direct).toBeUndefined();
   // Another org on the same host, without the grant.
@@ -100,9 +104,28 @@ dbTest('a CDP URL\'s twin is wss on the host\'s name; a URL for another sandbox 
   const short = SBX.replace(/^sbx_/, '').toLowerCase();
   const twin = (await directTwinFor(SBX, ORG))!;
   expect(twin(`wss://3000-${short}.eu-west.sbx-int.platinum.dev/devtools/browser/x?t=abc.def`))
-    .toBe(`wss://3000-${short}.${LABEL}.h.sbx-int.platinum.dev/devtools/browser/x?t=abc.def`);
+    .toBe(`wss://3000-${short}.${LABEL}.${SUFFIX}/devtools/browser/x?t=abc.def`);
   expect(twin(`wss://3000-${SBX_OTHER.replace(/^sbx_/, '').toLowerCase()}.eu-west.sbx-int.platinum.dev/?t=abc.def`)).toBeNull();
   expect(twin(`https://3000-${short}.eu-west.sbx-int.platinum.dev/`)).toBeNull();
   // The org check comes first: an org without the grant is answered without a read.
   expect(await directTwinFor(SBX, OTHER)).toBeNull();
+});
+
+dbTest('the direct domain: none inside the dashboard\'s domain or unset, and a certificate for another domain serves nothing', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { directRouting: true } });
+  orgOf = () => ORG;
+  await setCert(serving());
+  expect((await expose(SBX, 8080)).url_direct).toContain(`.${LABEL}.${SUFFIX}/`);
+  try {
+    // The old design's names, under the dashboard cookie's domain: no direct URL at all.
+    process.env.PT_DIRECT_SUFFIX = 'h.sbx-int.platinum.dev';
+    await setCert({ ...serving(), name: `*.${LABEL}.h.sbx-int.platinum.dev` });
+    expect((await expose(SBX, 8080)).url_direct).toBeUndefined();
+    delete process.env.PT_DIRECT_SUFFIX;
+    expect((await expose(SBX, 8080)).url_direct).toBeUndefined();
+  } finally { process.env.PT_DIRECT_SUFFIX = SUFFIX; }
+  // A certificate issued under an earlier suffix is not this domain's.
+  expect((await expose(SBX, 8080)).url_direct).toBeUndefined();
+  await setCert(serving());
+  expect((await expose(SBX, 8080)).url_direct).toContain(`.${LABEL}.${SUFFIX}/`);
 });
