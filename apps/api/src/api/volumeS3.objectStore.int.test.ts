@@ -20,7 +20,7 @@ const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
 const { loadConfig } = await import('../config');
 const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
 const { volumesRoute } = await import('./volumes');
-const { volumeS3Front, volumeS3Credential, sweepS3Lifecycle, gcS3Objects, __setLifecycleRunMaxMsForTests, __clearCorsLookupsForTests, LIFECYCLE_RUN_MAX_MS } = await import('./volumeS3');
+const { volumeS3Front, volumeS3Credential, sweepS3Lifecycle, gcS3Objects, __setLifecycleRunMaxMsForTests, __clearCorsLookupsForTests, __corsKeyQueriesForTests, LIFECYCLE_RUN_MAX_MS } = await import('./volumeS3');
 const { orgWriteDecision } = await import('../writeLimit');
 const { internalAuth, internalRequest } = await import('../internalRequest');
 const { checksumOf, compositeChecksum } = await import('../s3Checksum');
@@ -265,6 +265,33 @@ dbTest('CORS: a preflight from an allowed origin is answered before auth by the 
   expect(await code(await call(o.s3, 'GET', `/${b}?cors`))).toBe('NoSuchCORSConfiguration');
 }, 60_000);
 
+dbTest('CORS preflights cost little to refuse: an unknown prefix asks once whatever buckets it names, and a flood of unknown prefixes never evicts a live key', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3corsc-${process.pid}`);
+  const rules = `<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>`;
+  expect((await call(o.s3, 'PUT', `/${b}?cors`, { body: rules })).status).toBe(200);
+  const live = new URL((await o.s3.sign(`${S3}/${b}/x`, { method: 'PUT', aws: { signQuery: true } })).url);
+  const pre = (u: URL) => app.fetch(new Request(u.toString(), { method: 'OPTIONS', headers: { origin: 'https://app.example', 'access-control-request-method': 'PUT' } }));
+  const as = (akid: string, bucket: string) => { const u = new URL(live); u.pathname = `/${bucket}/x`; u.searchParams.set('X-Amz-Credential', `${akid}/20260101/auto/s3/aws4_request`); return u; };
+  __clearCorsLookupsForTests();
+  expect((await pre(live)).status).toBe(200);
+  const q0 = __corsKeyQueriesForTests();
+  // One made-up prefix, many made-up buckets: one key lookup.
+  for (let i = 0; i < 50; i++) expect((await pre(as('pt_live_madeup', `nope-${i}`))).status).toBe(403);
+  expect(__corsKeyQueriesForTests() - q0).toBe(1);
+  // A malformed credential asks nothing.
+  expect((await pre(as('AKIA%%%', b))).status).toBe(403);
+  expect(__corsKeyQueriesForTests() - q0).toBe(1);
+  // Past the cache's size in made-up prefixes: the live key's answer is still cached (no lookup).
+  for (let i = 0; i < 10_050; i += 200) {
+    await Promise.all(Array.from({ length: 200 }, (_, j) => pre(as(`pt_live_flood${i + j}`, b))));
+  }
+  const q1 = __corsKeyQueriesForTests();
+  expect((await pre(live)).status).toBe(200);
+  expect(__corsKeyQueriesForTests()).toBe(q1);
+}, 120_000);
+
 dbTest('upload limits: the bucket\'s largest object and Content-Types are enforced on PUT, presigned PUT and multipart', async () => {
   if (!hasGo) return;
   const o = await orgWithKey();
@@ -282,6 +309,47 @@ dbTest('upload limits: the bucket\'s largest object and Content-Types are enforc
   const bad = await o.rest('PUT', `/v1/volumes/${b}/s3-config`, { upload: { content_types: ['nonsense'] } });
   expect(bad.status).toBe(400);
 }, 60_000);
+
+dbTest('multipart staging is bounded: the parts staged under all of a volume\'s open uploads fit its size', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3stage-${process.pid}`);
+  const MIB = 1024 * 1024;
+  await pg`UPDATE volumes SET max_bytes = ${3 * MIB} WHERE org_id = ${o.org} AND name = ${b}`;
+  const open = async (key: string) => /<UploadId>([^<]+)</.exec(await (await call(o.s3, 'POST', `/${b}/${key}?uploads`)).text())![1]!;
+  const a = await open('a.bin');
+  const c = await open('c.bin');
+  expect((await call(o.s3, 'PUT', `/${b}/a.bin?partNumber=1&uploadId=${a}`, { body: randomBytes(2 * MIB) })).status).toBe(200);
+  // Replacing a part counts its new bytes, not both.
+  expect((await call(o.s3, 'PUT', `/${b}/a.bin?partNumber=1&uploadId=${a}`, { body: randomBytes(2 * MIB) })).status).toBe(200);
+  // Another upload's part would stage 4 MiB under a 3 MiB volume.
+  const over = await call(o.s3, 'PUT', `/${b}/c.bin?partNumber=1&uploadId=${c}`, { body: randomBytes(2 * MIB) });
+  expect([over.status, await code(over)]).toEqual([403, 'QuotaExceeded']);
+  // Aborting frees what it staged.
+  expect((await call(o.s3, 'DELETE', `/${b}/a.bin?uploadId=${a}`)).status).toBe(204);
+  expect((await call(o.s3, 'PUT', `/${b}/c.bin?partNumber=1&uploadId=${c}`, { body: randomBytes(2 * MIB) })).status).toBe(200);
+  expect((await call(o.s3, 'DELETE', `/${b}/c.bin?uploadId=${c}`)).status).toBe(204);
+}, 120_000);
+
+dbTest('UploadPartCopy: each copied range, and the upload\'s running total, are held to max_object_bytes at the part', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3pcopy-${process.pid}`);
+  const open = async (key: string) => /<UploadId>([^<]+)</.exec(await (await call(o.s3, 'POST', `/${b}/${key}?uploads`)).text())![1]!;
+  expect((await o.writeFile(b, '/src.bin', 'y'.repeat(1500))).status).toBe(201);
+  expect((await o.rest('PUT', `/v1/volumes/${b}/s3-config`, { upload: { max_object_bytes: 1000 } })).status).toBe(200);
+  const d = await open('d.bin');
+  const whole = await call(o.s3, 'PUT', `/${b}/d.bin?partNumber=1&uploadId=${d}`, { headers: { 'x-amz-copy-source': `/${b}/src.bin` } });
+  expect([whole.status, await code(whole)]).toEqual([400, 'EntityTooLarge']);
+  const p1 = await call(o.s3, 'PUT', `/${b}/d.bin?partNumber=1&uploadId=${d}`, { headers: { 'x-amz-copy-source': `/${b}/src.bin`, 'x-amz-copy-source-range': 'bytes=0-799' } });
+  expect(p1.status, await p1.clone().text()).toBe(200);
+  expect(/<Error>/.test(await p1.text())).toBe(false);
+  const p2 = await call(o.s3, 'PUT', `/${b}/d.bin?partNumber=2&uploadId=${d}`, { headers: { 'x-amz-copy-source': `/${b}/src.bin`, 'x-amz-copy-source-range': 'bytes=0-799' } });
+  expect([p2.status, await code(p2)]).toEqual([400, 'EntityTooLarge']);
+  const body2 = await call(o.s3, 'PUT', `/${b}/d.bin?partNumber=2&uploadId=${d}`, { body: 'z'.repeat(300) });
+  expect([body2.status, await code(body2)]).toEqual([400, 'EntityTooLarge']);
+  expect((await call(o.s3, 'PUT', `/${b}/d.bin?partNumber=2&uploadId=${d}`, { body: 'z'.repeat(200) })).status).toBe(200);
+}, 120_000);
 
 dbTest('lifecycle: a prefix + Expiration.Days rule deletes what is older, only under its prefix, when the sweep runs', async () => {
   if (!hasGo) return;
@@ -414,12 +482,11 @@ dbTest('a scoped credential reaches its bucket and prefix, read or read-write, u
   expect((await call(rw, 'POST', `/${b}/users/2/big?uploads`)).status).toBe(403);
   // Its own upload id names another key: refused on the key before the id is looked at.
   expect((await call(rw, 'PUT', `/${b}/users/2/big?partNumber=1&uploadId=${mpId}`, { body: 'x' })).status).toBe(403);
-  // Over its size limit across parts: refused at Complete.
+  // Over its size limit across parts: refused at the part that passes it.
   const mpi2 = await call(rw, 'POST', `/${b}/users/1/huge?uploads`, { headers: { 'content-type': 'text/plain' } });
   const mpId2 = /<UploadId>([^<]+)</.exec(await mpi2.text())![1]!;
-  const p1 = await call(rw, 'PUT', `/${b}/users/1/huge?partNumber=1&uploadId=${mpId2}`, { body: 'x'.repeat(60) });
-  const p2 = await call(rw, 'PUT', `/${b}/users/1/huge?partNumber=2&uploadId=${mpId2}`, { body: 'x'.repeat(60) });
-  const tooBig = await call(rw, 'POST', `/${b}/users/1/huge?uploadId=${mpId2}`, { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${p1.headers.get('etag')}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>${p2.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>` });
+  expect((await call(rw, 'PUT', `/${b}/users/1/huge?partNumber=1&uploadId=${mpId2}`, { body: 'x'.repeat(60) })).status).toBe(200);
+  const tooBig = await call(rw, 'PUT', `/${b}/users/1/huge?partNumber=2&uploadId=${mpId2}`, { body: 'x'.repeat(60) });
   expect([tooBig.status, await code(tooBig)]).toEqual([400, 'EntityTooLarge']);
   // Presigned URLs carry the grant too: inside the prefix they work, outside it they are refused.
   const preIn = await app.fetch(await rw.sign(`${S3}/${b}/users/1/a`, { method: 'GET', aws: { signQuery: true } }));

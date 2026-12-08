@@ -15,12 +15,22 @@
 #   .4 x1 -> refused         (/24)
 #   other /24 .2, .3 -> ok refused (total 5)
 set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Root runs this from the edge's working directory, which the edge's user owns: nothing here may
+# load code from there (or from any directory the environment names). Python runs isolated (-I: no
+# script or working directory on its path, no PYTHON* variables, no user site).
+cd / || exit 1
 # shellcheck source=direct-listener-rules.sh
-# PT_DIRECT_RULES_LIB: the test points it at rules that never count, to prove this fails then.
-. "${PT_DIRECT_RULES_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/direct-listener-rules.sh}"
-
-NFT="${PT_NFT_BIN:-nft}"
-PY="${PT_SELFTEST_PYTHON:-python3}"
+. "$HERE/direct-listener-rules.sh"
+# The test's seams (rules that never count, another nft or python) only while a root-owned flag
+# file says this is a test (direct_test_overrides_allowed); otherwise this script's own.
+if direct_test_overrides_allowed; then
+  # shellcheck disable=SC1090
+  [ -n "${PT_DIRECT_RULES_LIB:-}" ] && . "$PT_DIRECT_RULES_LIB"
+  NFT="${PT_NFT_BIN:-nft}"; PY="${PT_SELFTEST_PYTHON:-python3}"
+else
+  NFT=nft; PY=python3
+fi
 id=$$
 S="ptst-s-$id"; C="ptst-c-$id"; VS="pts${id}s"; VC="pts${id}c"
 fail() { echo "direct-conncount-selftest: FAILED: $*" >&2; exit 1; }
@@ -49,7 +59,7 @@ ip -n "$S" link set "$VS" up; ip -n "$C" link set "$VC" up
   echo "}"
 } | ip netns exec "$S" "$NFT" -f - || fail "the rules do not load on this kernel"
 
-ip netns exec "$S" "$PY" -c '
+ip netns exec "$S" "$PY" -I -c '
 import socket, sys
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("10.254.77.1", 443))
@@ -64,7 +74,7 @@ srv=$!
 for _ in $(seq 1 50); do grep -q listening "$LOG" 2>/dev/null && break; sleep 0.1; done
 grep -q listening "$LOG" || { kill "$srv" 2>/dev/null; fail "the test listener did not start"; }
 
-got=$(ip netns exec "$C" "$PY" -c '
+got=$(ip netns exec "$C" "$PY" -I -c '
 import socket, time
 keep = []
 def one(src):

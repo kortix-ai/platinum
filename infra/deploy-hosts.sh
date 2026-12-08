@@ -444,6 +444,8 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-edge-direct-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-direct-watchdog.service \
       /opt/platinum/infra/systemd/platinum-edge-direct-watchdog.timer \
+      /opt/platinum/infra/systemd/platinum-direct-fleet.service \
+      /opt/platinum/infra/systemd/platinum-direct-fleet.timer \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-watchdog.service \
       /opt/platinum/infra/systemd/platinum-edge-watchdog.timer \
@@ -498,6 +500,11 @@ for H in "${HOSTS[@]}"; do
     # The direct TLS listener's per-source connection cap (apps/edge/src/directListener.ts), in
     # place before an operator turns the listener on for this host.
     sudo bash /opt/platinum/infra/scripts/ensure-direct-listener-firewall.sh
+    # The fleet's addresses, exempt from the per-address cap (ensure-direct-fleet-set.sh), now and
+    # every 5 min after. Never fails the roll: without them the per-address cap applies to all.
+    { sudo bash /opt/platinum/infra/scripts/ensure-direct-fleet-set.sh 2>&1 || echo 'WARN: the fleet address set was not refreshed (see above)'; } | sed 's/^/    /'
+    sudo systemctl enable --now platinum-direct-fleet.timer \
+      || echo \"    WARN: platinum-direct-fleet.timer not enabled\"
     # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
     # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
     { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'

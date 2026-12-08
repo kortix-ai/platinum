@@ -15,7 +15,8 @@ const { hostsRoute } = await import('./api/hosts');
 const { K, __setConfigValueForTest } = await import('./config');
 const { requestDirectCert, readCertRecord, directCertConfig, acmeAccountKey, csrSpkiSha256, forgetDirectHost, followHostAddress, reconcileDirectDns, certServes, CERT_KEY_PREFIX } = await import('./directCert');
 const { directRecordComment } = await import('./cloudflareDns');
-const { issueWith, authorizedCaa, ACME_ACCOUNT_KEY } = await import('./directCert');
+const { issueWith, authorizedCaa, claimInstallation, certServes: serves, __resetCaaChecksForTest, CAA_UNREADABLE_ALERT_AFTER, LOST_HOLD_MS, ACME_ACCOUNT_KEY } = await import('./directCert');
+const { caaComment, claimValue } = await import('./cloudflareDns');
 // This CP's tag: installation, region, suffix (cloudflareDns.ts directRecordComment).
 const INSTALL = 'pt-int';
 const mine = (hostId: string) => directRecordComment({ install: INSTALL, region: 'single', suffix: SUFFIX, hostId });
@@ -34,7 +35,7 @@ const issue = async (a: { name: string; csr: Uint8Array }) => { orders.push(a.na
 const moveA = async (name: string, ip: string) => { moves.push(`${name} ${ip}`); };
 async function ask(csr: string, name = `*.${label}.${SUFFIX}`) {
   let run: Promise<void> | undefined;
-  const r = await requestDirectCert(host, { name, csr }, { config, issue, moveA, onOrder: (p) => { run = p; } });
+  const r = await requestDirectCert(host, { name, csr }, { config, issue, moveA, claim: async () => ({ ok: true }), onOrder: (p) => { run = p; } });
   await run;
   return r;
 }
@@ -81,7 +82,7 @@ dbTest('a certificate that is not for the key asked is never kept; an address ch
   const k = newHostKey(`*.${label}.${SUFFIX}`);
   const other = newHostKey(`*.${label}.${SUFFIX}`);
   let run: Promise<void> | undefined;
-  await requestDirectCert(host, { name: `*.${label}.${SUFFIX}`, csr: toB64u(k.csrDer) }, { config, moveA, issue: async () => ca.sign(other.csrDer), onOrder: (p) => { run = p; } });
+  await requestDirectCert(host, { name: `*.${label}.${SUFFIX}`, csr: toB64u(k.csrDer) }, { config, moveA, claim: async () => ({ ok: true }), issue: async () => ca.sign(other.csrDer), onOrder: (p) => { run = p; } });
   await run;
   expect(await readCertRecord(host)).toMatchObject({ status: 'failed', error: 'the issued certificate is not for the requested key and name' });
   // A good one, then the host moves.
@@ -149,12 +150,16 @@ dbTest('the direct domain: never inside the dashboard\'s, the API\'s or the prev
 });
 
 type Rec = { id: string; name: string; content: string; type: string; comment?: string | null };
-function fakeDns(records: Rec[] = [], opts: { failRemoves?: number; onRemove?: () => Promise<void> } = {}) {
+function fakeDns(records: Rec[] = [], opts: { failRemoves?: number; onRemove?: () => Promise<void>; claims?: string[]; caa?: Rec[] } = {}) {
   const calls: string[] = [];
   let fails = opts.failRemoves ?? 0;
+  const claims = opts.claims ?? [];
   return {
-    calls, records,
+    calls, records, claims,
     dns: {
+      async listClaims() { return [...claims]; },
+      async addClaim(v: string) { calls.push(`claim ${v}`); claims.push(v); },
+      async listCaa() { return opts.caa ?? []; },
       async removeA(name: string) { calls.push(`removeA ${name}`); await opts.onRemove?.(); if (fails-- > 0) throw new Error('Cloudflare 502'); return 1; },
       async upsertA(name: string, ip: string, comment?: string) { calls.push(`upsertA ${name} ${ip} ${comment}`); return 'updated' as const; },
       async listA() { calls.push('listA'); return records; },
@@ -200,6 +205,10 @@ dbTest('a host that registers on a new address: its A record follows at once, ta
     expect(f.calls).toEqual([`upsertA *.${label}.${SUFFIX} 198.51.100.23 ${directRecordComment({ install: INSTALL, region: 'eu-west', suffix: SUFFIX, hostId: host })}`]);
     expect((await readCertRecord(host))!.ip).toBe('198.51.100.23');
     expect(await followHostAddress(host, { config, dns: f.dns as any })).toBe('unchanged');
+    // Its record deleted while it was lost: a register brings it back at once.
+    await pg!`UPDATE region_state SET value = value || '{"dns":"deleted"}'::jsonb WHERE key = ${CERT_KEY_PREFIX + host}`;
+    expect(await followHostAddress(host, { config, dns: f.dns as any })).toBe('moved');
+    expect((await readCertRecord(host))!.dns).toBe('present');
   } finally { await pg!`UPDATE hosts SET public_ip = '203.0.113.97' WHERE id = ${host}`; }
 });
 
@@ -288,35 +297,109 @@ dbTest('lost and gone hosts have no direct name: their records go, a lost host k
       { id: 'g', type: 'A', name: `*.${lbl(gone)}.${SUFFIX}`, content: '203.0.113.70', comment: mine(gone) },
     ];
     const f = fakeDns(recs);
-    const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', sleep: async () => {}, caa: async () => [] });
+    // Lost for less than LOST_HOLD_MS: held (a blip must not make clients cache NXDOMAIN).
+    const r0 = await reconcileDirectDns({ config, dns: f.dns as any, region: '', sleep: async () => {}, caa: async () => [], alert: () => {} });
+    expect(r0.held).toEqual([`*.${lbl(lost)}.${SUFFIX}`]);
+    expect(r0.deleted).toEqual([`*.${lbl(gone)}.${SUFFIX}`]);
+    expect((await readCertRecord(lost))!.lost_since).toBeTruthy();
+    // Lost longer: deleted, and its row says so.
+    await pg!`UPDATE region_state SET value = jsonb_set(value, '{lost_since}', to_jsonb(${new Date(Date.now() - LOST_HOLD_MS - 60_000).toISOString()}::text)) WHERE key = ${CERT_KEY_PREFIX + lost}`;
+    const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', sleep: async () => {}, caa: async () => [], alert: () => {} });
     // (Rows other tests left in this database may be forgotten in the same pass.)
     expect(r.deleted.sort()).toEqual([`*.${lbl(gone)}.${SUFFIX}`, `*.${lbl(lost)}.${SUFFIX}`].sort());
+    expect((await readCertRecord(lost))!.dns).toBe('deleted');
     expect(r.created.filter((n) => n.includes(lbl(lost)) || n.includes(lbl(gone)))).toEqual([]);
-    expect(r.forgotten).toContain(gone);
-    expect(r.forgotten).not.toContain(lost);
+    expect(r0.forgotten).toContain(gone);
+    expect([...r0.forgotten, ...r.forgotten]).not.toContain(lost);
     expect(await readCertRecord(lost)).not.toBeNull();
     expect(await readCertRecord(gone)).toBeNull();
+    // Ready again: no direct URL until its record is back (certServes), then the next pass makes it.
+    await pg!`UPDATE hosts SET state = 'ready' WHERE id = ${lost}`;
+    expect(serves(await readCertRecord(lost), '203.0.113.70')).toBe(false);
+    const back = await reconcileDirectDns({ config, dns: fakeDns([]).dns as any, region: '', sleep: async () => {}, caa: async () => [], alert: () => {} });
+    expect(back.created).toContain(`*.${lbl(lost)}.${SUFFIX}`);
+    const rec = await readCertRecord(lost);
+    expect({ dns: rec!.dns, lost_since: rec!.lost_since }).toEqual({ dns: 'present', lost_since: undefined });
+    expect(serves(rec, '203.0.113.70')).toBe(true);
   } finally {
     for (const h of [lost, gone]) { await pg!`DELETE FROM region_state WHERE key = ${CERT_KEY_PREFIX + h}`; await pg!`DELETE FROM hosts WHERE id = ${h}`; }
   }
 });
 
-dbTest('CAA as the zone\'s nameservers serve it: anything but this account is alerted (Universal SSL adds its CAs once one CAA exists)', async () => {
+dbTest('CAA as the zone\'s nameservers serve it: our pair must be there, our installation\'s other regions are fine, anything else, nothing, or no answer is alerted', async () => {
   const ours = 'letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/42; validationmethods=dns-01';
+  const otherRegion = 'letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/77; validationmethods=dns-01';
+  const pair = (v: string) => [{ critical: 0, issue: v }, { critical: 0, issuewild: v }];
   const alerts: string[] = [];
-  const f = fakeDns();
+  const al = (m: string) => alerts.push(m);
+  __resetCaaChecksForTest();
   await pg!`DELETE FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`;
   try {
-    expect((await authorizedCaa(config, f.dns as any, { caa: async () => [], alert: (m) => alerts.push(m) })).verdict).toBe('unchecked');
+    expect((await authorizedCaa(config, fakeDns().dns as any, { caa: async () => [], alert: al })).verdict).toBe('unchecked');
     await pg!`INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${ACME_ACCOUNT_KEY}, ${pg!.json({ uri: 'https://acme-v02.api.letsencrypt.org/acme/acct/42', issuer: 'letsencrypt.org' } as any)}, 'test', now())`;
-    expect(await authorizedCaa(config, f.dns as any, { caa: async () => [{ critical: 0, issue: ours }, { critical: 0, issuewild: ours }], alert: (m) => alerts.push(m) })).toEqual({ verdict: 'ours-only' });
+    // This installation's other region (another account) lists its own pair: accepted.
+    const f = fakeDns([], { caa: [{ id: 'c', type: 'CAA', name: SUFFIX, content: '', comment: caaComment(INSTALL, 'us-east'), data: { tag: 'issue', value: otherRegion } } as any] });
+    expect(await authorizedCaa(config, f.dns as any, { caa: async () => [...pair(ours), ...pair(otherRegion)], alert: al })).toEqual({ verdict: 'ours-only' });
     expect(alerts).toEqual([]);
-    const universal = [{ critical: 0, issue: ours }, { critical: 0, issue: 'letsencrypt.org' }, { critical: 0, issue: 'pki.goog; cansignhttpexchanges=yes' }, { critical: 0, issuewild: 'ssl.com' }];
-    const v = await authorizedCaa(config, f.dns as any, { caa: async () => universal, alert: (m) => alerts.push(m) });
-    expect(v).toEqual({ verdict: 'others-may-issue', others: ['letsencrypt.org', 'pki.goog; cansignhttpexchanges=yes', 'ssl.com'] });
-    expect(alerts.length).toBe(1);
-    expect(alerts[0]).toContain('Turn Universal SSL off on the direct zone');
-  } finally { await pg!`DELETE FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`; }
+    // Universal SSL's CAs: alerted.
+    const universal = [...pair(ours), { critical: 0, issue: 'letsencrypt.org' }, { critical: 0, issue: 'pki.goog; cansignhttpexchanges=yes' }, { critical: 0, issuewild: 'ssl.com' }];
+    expect(await authorizedCaa(config, f.dns as any, { caa: async () => universal, alert: al })).toEqual({ verdict: 'others-may-issue', others: ['letsencrypt.org', 'pki.goog; cansignhttpexchanges=yes', 'ssl.com'] });
+    expect(alerts.pop()).toContain('Turn Universal SSL off on the direct zone');
+    // Nothing served (or NXDOMAIN): the CA would fall back to the parent's CAA, or to none.
+    expect(await authorizedCaa(config, f.dns as any, { caa: async () => [], alert: al })).toEqual({ verdict: 'missing', missing: ['issue', 'issuewild'] });
+    expect(alerts.pop()).toContain('no CAA at all');
+    // Only issue served: issuewild missing.
+    expect(await authorizedCaa(config, f.dns as any, { caa: async () => [{ critical: 0, issue: ours }], alert: al })).toEqual({ verdict: 'missing', missing: ['issuewild'] });
+    expect(alerts.pop()).toContain('issuewild');
+    // A repair that fails is alerted, not only logged.
+    const broken = { ...f.dns, ensureCaa: async () => { throw new Error('Cloudflare 403'); } };
+    await authorizedCaa(config, broken as any, { caa: async () => pair(ours), alert: al });
+    expect(alerts.pop()).toContain('CAA repair');
+    // Unreadable: alerted once it repeats.
+    expect(alerts).toEqual([]);
+    for (let i = 1; i <= CAA_UNREADABLE_ALERT_AFTER; i++) {
+      expect((await authorizedCaa(config, f.dns as any, { caa: async () => { throw new Error('SERVFAIL'); }, alert: al })).verdict).toBe('unchecked');
+      expect(alerts.length).toBe(i < CAA_UNREADABLE_ALERT_AFTER ? 0 : 1);
+    }
+    expect(alerts.pop()).toContain(`${CAA_UNREADABLE_ALERT_AFTER} passes in a row`);
+  } finally { await pg!`DELETE FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`; __resetCaaChecksForTest(); }
+});
+
+dbTest('the installation id is claimed under the suffix: another deployment holding it stops orders and reconciling', async () => {
+  const f = fakeDns();
+  expect(await claimInstallation(config, f.dns as any)).toEqual({ ok: true });
+  expect(f.claims.length).toBe(1);
+  expect(await claimInstallation(config, f.dns as any)).toEqual({ ok: true });
+  expect(f.claims.length).toBe(1);
+  // Another installation's claim under the same suffix: no matter.
+  expect(await claimInstallation(config, fakeDns([], { claims: [claimValue('pt-other', 'Z'.repeat(22))] }).dns as any)).toEqual({ ok: true });
+  // The same id claimed by another deployment (another ACME account key).
+  const taken = fakeDns([], { claims: [claimValue(INSTALL, 'Z'.repeat(22))] });
+  const c = await claimInstallation(config, taken.dns as any);
+  expect(c.ok).toBe(false);
+  const alerts: string[] = [];
+  const r = await reconcileDirectDns({ config, dns: taken.dns as any, region: '', caa: async () => [], alert: (m) => alerts.push(m) });
+  expect(r.skipped).toContain('claimed under');
+  expect(taken.calls.filter((x) => !x.startsWith('claim'))).toEqual([]);
+  expect(alerts[0]).toContain('give this one its own id');
+  __setConfigValueForTest(K.DIRECT_ROUTING_CERTS, true);
+  const k = newHostKey(`*.${label}.${SUFFIX}`);
+  const refused = await requestDirectCert(host, { name: `*.${label}.${SUFFIX}`, csr: toB64u(k.csrDer) }, { config, issue, moveA, claim: (cfg) => claimInstallation(cfg, taken.dns as any) });
+  expect(refused).toMatchObject({ status: 409, body: { reason: 'direct-installation-conflict' } });
+});
+
+dbTest('records tagged before installations were named are migrated once, when their host is this CP\'s own', async () => {
+  await seedIssued(host, '203.0.113.97');
+  const recs: Rec[] = [
+    { id: 'm1', type: 'A', name: `*.${label}.${SUFFIX}`, content: '203.0.113.97', comment: `platinum direct routing lane=dev region=single suffix=${SUFFIX} host=${host}` },
+    { id: 'm2', type: 'A', name: `*.notours.${SUFFIX}`, content: '192.0.2.9', comment: 'platinum direct routing lane=dev region=single suffix=' + SUFFIX + ' host=host_notours' },
+  ];
+  const f = fakeDns(recs);
+  const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', caa: async () => [], alert: () => {} });
+  expect(r.migrated).toEqual([`*.${label}.${SUFFIX}`]);
+  expect(f.calls).toContain(`upsertA *.${label}.${SUFFIX} 203.0.113.97 ${mine(host)}`);
+  expect(f.calls.some((c) => c.includes('notours'))).toBe(false);
+  expect(r.untagged).toBe(1);
 });
 
 dbTest('a forget with a deadline answers \'kept\' when Cloudflare does not, and keeps the row', async () => {

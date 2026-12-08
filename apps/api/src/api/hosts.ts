@@ -6521,6 +6521,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await syncDirect(hostId, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
+  // The fleet's public addresses (direct-listener-rules.sh direct_fleet4): every tenant on a host
+  // egresses through its one address, so the host's direct listener exempts them from its
+  // per-address connection cap (they keep the per-network and total caps, and each tenant its
+  // org's WebSocket cap). Read by infra/scripts/ensure-direct-fleet-set.sh, as root, every 5 min.
+  // Lost and gone hosts are not in it: their address may be someone else's by now.
+  .get('/:id/direct-fleet', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    if (!rateAllow(`direct-fleet:${hostId}`, envFloat('PT_DIRECT_FLEET_RATE_PER_S', 0.1), envInt('PT_DIRECT_FLEET_BURST', 3))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(10)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const rows = await db.execute(sql`SELECT DISTINCT public_ip FROM hosts WHERE state NOT IN ('gone', 'lost') AND public_ip IS NOT NULL AND public_ip <> ''`);
+    const list = (Array.isArray(rows) ? rows : (rows as { rows?: any[] }).rows ?? []) as { public_ip: string }[];
+    const v4 = list.map((r) => String(r.public_ip).trim()).filter((ip) => /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(ip)).sort();
+    return c.json({ v4 });
+  })
   // RUNNER CACHE BINDING (apps/runner-cache): the host's runner cache asks,
   // with the host's own key, which runner VM is at a guest address on this
   // host. Only ever about a sandbox placed on the caller's host: the host id

@@ -392,14 +392,54 @@ async function hashObject(bucket: BucketSide, p: Pair, hold: { left: number }, h
     block: async (k) => {
       if (keep) return held[k]!;
       const from = k * BLOCK;
-      const r = await bucket.get(p.key, { ifMatch: p.obj!.etag, range: [from, Math.min(size, from + BLOCK) - 1] });
-      const bytes = new Uint8Array(await r.arrayBuffer());
+      const to = Math.min(size, from + BLOCK) - 1;
+      const bytes = await readRange(await bucket.get(p.key, { ifMatch: p.obj!.etag, range: [from, to] }), from, to, size);
       if (new Bun.CryptoHasher('sha256').update(bytes).digest('hex') !== blocks[k]) {
         throw new SourceError(409, 'source_changed', 'the object changed while it was copied');
       }
       return bytes;
     },
   };
+}
+
+/**
+ * The bytes `from`..`to` of a `size`-byte object, from the answer to a ranged
+ * GET. The bucket may be any https endpoint, so its answer is held to the
+ * range asked: a 206 whose Content-Range is that range (or a 200 only when the
+ * range is the whole object), and never more bytes than the range read into
+ * memory: a source that ignores Range, or streams without end, is cut off.
+ */
+export async function readRange(res: Response, from: number, to: number, size: number): Promise<Uint8Array> {
+  const want = to - from + 1;
+  const bad = async (): Promise<never> => {
+    await res.body?.cancel().catch(() => {});
+    throw new SourceError(502, 'source_unreachable', 'the bucket did not answer a ranged read with the range asked');
+  };
+  if (res.status === 206) {
+    const cr = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec((res.headers.get('content-range') ?? '').trim());
+    if (!cr || Number(cr[1]) !== from || Number(cr[2]) !== to || (cr[3] !== '*' && Number(cr[3]) !== size)) return bad();
+  } else if (!(res.status === 200 && from === 0 && to === size - 1)) {
+    return bad();
+  }
+  const cl = res.headers.get('content-length');
+  if (cl !== null && Number(cl) !== want) return bad();
+  const out = new Uint8Array(want);
+  let fill = 0;
+  const reader = res.body?.getReader();
+  if (!reader) return bad();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (fill + value.byteLength > want) { await reader.cancel().catch(() => {}); return bad(); }
+      out.set(value, fill);
+      fill += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (fill !== want) throw new SourceError(409, 'source_changed', 'the object changed while it was copied');
+  return out;
 }
 
 /**
