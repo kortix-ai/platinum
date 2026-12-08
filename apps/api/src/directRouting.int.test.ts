@@ -277,3 +277,30 @@ dbTest('the org bucket is charged only for admissions it would get: a token sent
   } finally {
     __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { directRouting: true } }); delete process.env.PT_DIRECT_ADMIT_ORG_RATE_PER_S; delete process.env.PT_DIRECT_ADMIT_ORG_BURST; }
 });
+
+// Round-4 security review: every tenant on a host reaches another host's direct listener from that
+// host's one address, so the listener exempts fleet addresses from its per-address cap; this is the
+// list a host fills its direct_fleet4 set from (infra/scripts/ensure-direct-fleet-set.sh).
+dbTest('direct-fleet: the fleet\'s addresses for a host key, without lost or gone hosts', async () => {
+  const lost = await makeHost(pg as any, { state: 'ready' });
+  const gone = await makeHost(pg as any, { state: 'ready' });
+  await pg!`UPDATE hosts SET public_ip = '198.51.100.201' WHERE id = ${h1}`;
+  await pg!`UPDATE hosts SET public_ip = '198.51.100.202', state = 'lost' WHERE id = ${lost}`;
+  await pg!`UPDATE hosts SET public_ip = '198.51.100.203', state = 'gone' WHERE id = ${gone}`;
+  try {
+    asHost(h2);
+    const res = await app.request('/self/direct-fleet');
+    expect(res.status).toBe(200);
+    const { v4 } = await res.json() as { v4: string[] };
+    expect(v4).toContain('198.51.100.201');
+    expect(v4).not.toContain('198.51.100.202');
+    expect(v4).not.toContain('198.51.100.203');
+    expect(v4.every((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a))).toBe(true);
+    currentAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'admin', hostId: null, scopes: ['*'] };
+    expect((await app.request('/self/direct-fleet')).status).toBe(403);
+    asHost(h2);
+    expect((await app.request(`/${h1}/direct-fleet`)).status).toBe(403);
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ANY(${[lost, gone]})`;
+  }
+});

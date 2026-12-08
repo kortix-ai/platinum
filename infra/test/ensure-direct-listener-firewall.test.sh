@@ -18,15 +18,30 @@ pass() { echo "ok - $*"; }
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/nft" <<'SH'
 #!/usr/bin/env bash
+# A fake nft: the chain is a file, one rule a line, its handle its line number at listing time.
+# `-f FILE` applies FILE as one transaction: all of it on a copy, swapped in only if every line
+# applied ($PT_FAKE_FAIL_TX=1 refuses it).
 set -euo pipefail
 state="$PT_FAKE_CHAIN"
 echo "$*" >> "$PT_FAKE_NFT_LOG"
+apply() {
+  local c="$2"
+  case "$c" in
+    "add set inet platinum_filter "*|"add ct timeout inet platinum_filter "*) ;;
+    "insert rule inet platinum_filter input "*) { echo "${c#insert rule inet platinum_filter input }"; cat "$1"; } > "$1.n"; mv "$1.n" "$1" ;;
+    "delete rule inet platinum_filter input handle "*) sed -i "${c##* }d" "$1" ;;
+    *) echo "fake nft: unexpected $c" >&2; return 1 ;;
+  esac
+}
 case "$*" in
   "list chain inet platinum_filter input") cat "$state" ;;
   "-a list chain inet platinum_filter input") awk '{ print $0 " # handle " NR }' "$state" ;;
-  "add set inet platinum_filter "*|"add ct timeout inet platinum_filter "*) ;;
-  "insert rule inet platinum_filter input "*) shift 5; { echo "$*"; cat "$state"; } > "$state.new"; mv "$state.new" "$state" ;;
-  "delete rule inet platinum_filter input handle "*) sed -i "${7}d" "$state" ;;
+  "-f "*)
+    cat "$2" >> "$PT_FAKE_NFT_LOG"
+    [ "${PT_FAKE_FAIL_TX:-0}" = 1 ] && { echo "fake nft: transaction refused" >&2; exit 1; }
+    cp "$state" "$state.tx"
+    while IFS= read -r c; do [ -n "$c" ] && apply "$state.tx" "$c"; done < "$2"
+    mv "$state.tx" "$state" ;;
   *) echo "fake nft: unexpected $*" >&2; exit 1 ;;
 esac
 SH
@@ -53,12 +68,29 @@ CONF
 ours() { grep -F 'comment "pt-direct-limit' "$1" || true; }
 want="$(direct_listener_rules 443 128 512 16384)"
 
-bash "$SCRIPT" >/dev/null
+# Before anything is applied the live chain does not verify.
+bash "$SCRIPT" --verify >/dev/null 2>&1 && fail "--verify passed on a chain without the caps"
+# A refused transaction leaves the chain exactly as it was, and the script fails.
+cp "$PT_FAKE_CHAIN" "$TMP/chain.before"
+set +e; PT_FAKE_FAIL_TX=1 bash "$SCRIPT" >/dev/null 2>&1; rc=$?; set -e
+[ "$rc" = 1 ] && cmp -s "$PT_FAKE_CHAIN" "$TMP/chain.before" || fail "a refused transaction changed the chain or did not fail (rc=$rc)"
+pass "a chain without the caps does not verify; a refused transaction changes nothing and fails"
+
+: > "$PT_FAKE_NFT_LOG"
+out=$(bash "$SCRIPT")
+grep -q 'verified: the live chain holds the caps' <<<"$out" || fail "no verification after applying: $out"
+# The only change is one -f; inside it: objects, the old rule out, the eight in (the counted-once
+# label inserted first so it ends up last, all in one commit).
+[ "$(grep -c '^-f ' "$PT_FAKE_NFT_LOG")" = 1 ] || fail "not one transaction: $(cat "$PT_FAKE_NFT_LOG")"
+tx=$(grep -E '^(add|insert|delete) ' "$PT_FAKE_NFT_LOG")
+[ "$(grep -c '^add ' <<<"$tx")" = 7 ] && [ "$(grep -c '^delete rule' <<<"$tx")" = 1 ] && [ "$(grep -c '^insert rule' <<<"$tx")" = 8 ] || fail "transaction: $tx"
+pass "applied in ONE nft transaction (7 objects, the old rule out, 8 in), then read back and verified"
+bash "$SCRIPT" --verify >/dev/null || fail "--verify fails right after applying"
 [ "$(head -8 "$PT_FAKE_CHAIN")" = "$want" ] || fail "the chain does not start with the generated caps: $(head -9 "$PT_FAKE_CHAIN")"
 sed -n 9p "$PT_FAKE_CHAIN" | grep -Fq 'ct state { established, related } accept' || fail "the caps are not right ahead of the established accept"
 [ "$(ours "$PT_FAKE_CHAIN" | wc -l)" = 8 ] || fail "the old unversioned cap was not replaced: $(ours "$PT_FAKE_CHAIN")"
 grep -q 'add ct timeout inet platinum_filter direct_tcp4 { protocol tcp; l3proto ip; policy = { fin_wait : 5s, close_wait : 5s, last_ack : 5s' "$PT_FAKE_NFT_LOG" \
-  && grep -q 'add set inet platinum_filter direct_addr4' "$PT_FAKE_NFT_LOG" || fail "objects not declared live: $(cat "$PT_FAKE_NFT_LOG")"
+  && grep -q 'add set inet platinum_filter direct_addr4' "$PT_FAKE_NFT_LOG" && grep -q 'add set inet platinum_filter direct_fleet4' "$PT_FAKE_NFT_LOG" || fail "objects not declared live: $(cat "$PT_FAKE_NFT_LOG")"
 pass "replaces the old caps with the generated ones, first in the chain, objects declared"
 
 grep -Fq 'tcp dport 443 ct state new ct timeout set "direct_tcp4"' <<<"$want" && grep -Fq 'ct timeout set "direct_tcp6"' <<<"$want" \
@@ -66,7 +98,7 @@ grep -Fq 'tcp dport 443 ct state new ct timeout set "direct_tcp4"' <<<"$want" &&
 [ "$(grep -c 'ct count over' <<<"$want")" = 5 ] && ! grep 'ct count over' <<<"$want" | grep -q 'ct state new' \
   && [ "$(grep 'ct count over' <<<"$want" | grep -c 'ct state established ct direction original ct label != 101')" = 5 ] \
   || fail "a cap counts at the SYN, or more than once per connection"
-grep -Fq 'add @direct_addr4 { ip saddr ct count over 128 }' <<<"$want" && grep -Fq 'add @direct_addr6 { ip6 saddr ct count over 128 }' <<<"$want" \
+grep -Fq 'ip saddr != @direct_fleet4 add @direct_addr4 { ip saddr ct count over 128 }' <<<"$want" && grep -Fq 'add @direct_addr6 { ip6 saddr ct count over 128 }' <<<"$want" \
   && grep -Fq 'ip saddr & 255.255.255.0 ct count over 512' <<<"$want" && grep -Fq 'ip6 saddr & ffff:ffff:ffff:ffff:: ct count over 512' <<<"$want" \
   && grep -Fq 'ct count over 16384 counter' <<<"$want" || fail "limits: $want"
 grep -Fq 'policy = { fin_wait : 5s, close_wait : 5s, last_ack : 5s, time_wait : 5s, close : 5s }' <<<"$(direct_listener_objects)" || fail "timeouts"
@@ -74,8 +106,13 @@ pass "the caps: 5 s once closing, counted once at handshake completion, 128 per 
 
 before=$(wc -l < "$PT_FAKE_NFT_LOG")
 bash "$SCRIPT" >/dev/null
-grep -q "insert rule\|delete rule" <(tail -n +"$((before + 1))" "$PT_FAKE_NFT_LOG") && fail "second run rewrote the rules"
+grep -q '^-f ' <(tail -n +"$((before + 1))" "$PT_FAKE_NFT_LOG") && fail "second run rewrote the rules"
 pass "second run is a no-op"
+# A cap dropped from the live chain (by hand, by another tool): --verify fails; a run repairs it.
+sed -i '3d' "$PT_FAKE_CHAIN"
+bash "$SCRIPT" --verify >/dev/null 2>&1 && fail "--verify passed with a cap missing"
+bash "$SCRIPT" >/dev/null && bash "$SCRIPT" --verify >/dev/null || fail "not repaired"
+pass "--verify fails when a cap is missing from the live chain; a run repairs it"
 
 PT_DIRECT_CONN_PER_ADDR=64 PT_DIRECT_CONN_PER_NET=256 PT_DIRECT_CONN_TOTAL=2048 bash "$SCRIPT" >/dev/null
 [ "$(head -8 "$PT_FAKE_CHAIN")" = "$(direct_listener_rules 443 64 256 2048)" ] && [ "$(ours "$PT_FAKE_CHAIN" | wc -l)" = 8 ] || fail "limits not replaced"
@@ -95,7 +132,17 @@ while IFS= read -r o; do grep -qxF "    $o" "$base" || fail "nftables-base.nft l
 awk '/comment "pt-direct-limit/ { l = NR } /ct state \{established, related\} accept/ && !a { a = NR } END { exit !(l && a && l < a) }' "$base" || fail "nftables-base.nft: caps not ahead of the established accept"
 pass "nftables-base.nft holds exactly the generated objects and rules, ahead of the established accept"
 
-if command -v nft >/dev/null && sudo -n true 2>/dev/null; then
+if command -v nft >/dev/null && sudo -n true 2>/dev/null && sudo -n ip netns add "ptens-$$" 2>/dev/null; then
+  # The real kernel, in a throwaway namespace (as root the seams need the root-owned flag file).
+  FLAG=/run/platinum-direct-test-overrides; sudo -n touch "$FLAG"
+  printf 'table inet platinum_filter {\n chain input {\n  type filter hook input priority 0;\n  ct state {established, related} accept\n  tcp dport { 22, 80, 443 } accept\n  ct state new drop\n }\n}\n' > "$TMP/live.conf"
+  live() { sudo -n ip netns exec "ptens-$$" env PT_EDGE_ENV=/nonexistent PT_NFTABLES_CONF="$TMP/live.conf" TMPDIR="$TMP" "$@"; }
+  live nft -f "$TMP/live.conf"
+  r1=0; live bash "$SCRIPT" >/dev/null && live bash "$SCRIPT" --verify >/dev/null && live env PT_DIRECT_CONN_PER_ADDR=100 bash "$SCRIPT" >/dev/null || r1=1
+  n=$(live nft list chain inet platinum_filter input | grep -c 'pt-direct-limit')
+  sudo -n ip netns del "ptens-$$"; sudo -n rm -f "$FLAG"
+  [ "$r1" = 0 ] && [ "$n" = 8 ] || fail "real nft: run/verify/rewrite failed (rc=$r1, $n tagged rules)"
+  pass "real nft in a namespace: applied in one transaction, verified, a changed limit rewritten (8 rules)"
   sudo -n nft --check -f "$base" || fail "the base ruleset does not pass nft --check"
   cp "$base" "$TMP/base.conf"; : > "$PT_EDGE_ENV"
   PT_NFTABLES_CONF="$TMP/base.conf" PT_DIRECT_CONN_PER_ADDR=96 bash "$SCRIPT" >/dev/null
