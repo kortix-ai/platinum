@@ -202,19 +202,40 @@ export const uploadStaged = (s: Staged, id: string, except?: number) => {
 export const volumeStagedExcept = (s: Staged, id: string, except: number) => s.total - (s.parts.get(id)?.get(except) ?? 0);
 
 // WHY: a part's check lists the volume's staging folder; a run of parts lists
-// it once per STAGED_TTL_MS on this server, and this server's own parts are
-// added as they land. Other servers' parts in that window are the slack: at
-// most their in-flight parts (takePartSlot) each.
+// it once per STAGED_TTL_MS on this server (parts that arrive together share
+// one listing), and this server's own parts are added as they land. Other
+// servers' parts in that window are the slack: at most their in-flight parts
+// (takePartSlot) each.
 const STAGED_TTL_MS = 5_000;
 const STAGED_CACHE_MAX = 10_000;
 const stagedCache = new Map<string, { at: number; s: Staged }>();
+const stagedListing = new Map<string, Promise<Staged>>();
 const PART_KEY_RE = /^([0-9a-z]{9}[0-9a-f]{32})\/parts\/(\d{5})(?:\.[0-9a-f]+)?\.bin$/;
+let stagedListings = 0;
+/** Staging-folder listings stagedBytes has made in this process. */
+export const __stagedListingsForTests = () => stagedListings;
 
 /** The volume's staged bytes (one listing of its staging folder, cached briefly). */
 export async function stagedBytes(org: string, vol: string): Promise<Staged> {
   const ck = `${org}/${vol}`;
   const hit = stagedCache.get(ck);
   if (hit && Date.now() - hit.at < STAGED_TTL_MS) return hit.s;
+  const pending = stagedListing.get(ck);
+  if (pending) return pending;
+  const p = listStaged(org, vol).then((s) => {
+    // A drop while this listed may have been counted: cache only an unspoiled answer.
+    if (stagedListing.get(ck) === p) {
+      if (stagedCache.size >= STAGED_CACHE_MAX) stagedCache.delete(stagedCache.keys().next().value!);
+      stagedCache.set(ck, { at: Date.now(), s });
+    }
+    return s;
+  }).finally(() => { if (stagedListing.get(ck) === p) stagedListing.delete(ck); });
+  stagedListing.set(ck, p);
+  return p;
+}
+
+async function listStaged(org: string, vol: string): Promise<Staged> {
+  stagedListings++;
   const { s3, root } = store();
   const dir = volumeDir(root, org, vol);
   const s: Staged = { total: 0, parts: new Map() };
@@ -233,9 +254,13 @@ export async function stagedBytes(org: string, vol: string): Promise<Staged> {
     if (!r.isTruncated || !r.nextContinuationToken) break;
     token = r.nextContinuationToken;
   }
-  if (stagedCache.size >= STAGED_CACHE_MAX) stagedCache.delete(stagedCache.keys().next().value!);
-  stagedCache.set(ck, { at: Date.now(), s });
   return s;
+}
+
+/** Forget the volume's staged figure (an upload's parts went), and any listing still running. */
+function forgetStaged(org: string, vol: string): void {
+  stagedCache.delete(`${org}/${vol}`);
+  stagedListing.delete(`${org}/${vol}`);
 }
 
 /** A part this server staged: counted in the cached figure until the next listing. */
@@ -250,12 +275,14 @@ function noteStaged(org: string, vol: string, id: string, n: number, size: numbe
 
 /** Delete an upload and every part it holds. */
 export async function dropUpload(org: string, vol: string, id: string): Promise<void> {
-  stagedCache.delete(`${org}/${vol}`);
+  forgetStaged(org, vol);
   const { s3, root } = store();
   const dir = uploadDir(root, org, vol, id);
   const { keys } = await listAll(s3, dir);
   // meta.json last: while it is there the upload can still be found and aborted.
   await deleteAll(s3, keys.filter((k) => !k.endsWith('/meta.json')));
+  // Again once the parts are gone: a part's check between the two listed them.
+  forgetStaged(org, vol);
   await deleteAll(s3, keys.filter((k) => k.endsWith('/meta.json')));
 }
 
