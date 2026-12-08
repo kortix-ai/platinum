@@ -15,9 +15,11 @@
 #     them the connection is reset. PER_ADDR below PER_NET: one address (one machine of a
 #     customer's NAT pool) cannot fill its network's share;
 #   - except a fleet host's address (set direct_fleet4, kept by ensure-direct-fleet-set.sh from the
-#     control plane's host list): every tenant on that host egresses through it, so one of them
-#     could hold its PER_ADDR and cut the others off; it is held to PER_NET and TOTAL only, and
-#     each tenant to its org's WebSocket cap at the listener (directListener.ts).
+#     addresses the control plane sees its hosts connect from): every tenant on that host egresses
+#     through it, so one of them could hold its PER_ADDR and cut the others off. A fleet address
+#     has its own bucket instead, PER_FLEET (512) per address, outside the /24 budget: one host's
+#     tenant cannot use up its /24's share and cut off another fleet host, or a customer, there.
+#     Each tenant is then held to its org's WebSocket cap at the listener (directListener.ts).
 # direct-conncount-selftest.sh proves the count works on the running kernel before the listener
 # starts: a kernel that no longer counts confirmed connections would otherwise disable every cap
 # without a word.
@@ -40,23 +42,25 @@ direct_listener_objects() {
   echo "set direct_src4 { type ipv4_addr; size 65535; flags dynamic; }"
   echo "set direct_src6 { type ipv6_addr; size 65535; flags dynamic; }"
   echo "set direct_fleet4 { type ipv4_addr; size 65535; }"
+  echo "set direct_fleetconn4 { type ipv4_addr; size 65535; flags dynamic; }"
   echo "ct timeout direct_tcp4 { protocol tcp; l3proto ip; $p; }"
   echo "ct timeout direct_tcp6 { protocol tcp; l3proto ip6; $p; }"
 }
 
-# The rules, in order, one per line: direct_listener_rules PORT PER_ADDR PER_NET TOTAL. Each carries
+# The rules, in order, one per line: direct_listener_rules PORT PER_ADDR PER_NET TOTAL [PER_FLEET]. Each carries
 # the comment `pt-direct-limit <version>`, the version a hash of the rules themselves, so a host
 # whose rules differ in any way (port, limits, shape) is rewritten.
 direct_listener_rules() {
-  local port=$1 addr=$2 net=$3 total=$4
+  local port=$1 addr=$2 net=$3 total=$4 fleet=${5:-512}
   local once="tcp dport $port ct state established ct direction original ct label != $DIRECT_RULES_LABEL"
   local body
   body=$(cat <<EOF
 meta nfproto ipv4 tcp dport $port ct state new ct timeout set "direct_tcp4"
 meta nfproto ipv6 tcp dport $port ct state new ct timeout set "direct_tcp6"
+$once ip saddr @direct_fleet4 add @direct_fleetconn4 { ip saddr ct count over $fleet } counter reject with tcp reset
 $once ip saddr != @direct_fleet4 add @direct_addr4 { ip saddr ct count over $addr } counter reject with tcp reset
 $once add @direct_addr6 { ip6 saddr ct count over $addr } counter reject with tcp reset
-$once add @direct_src4 { ip saddr & 255.255.255.0 ct count over $net } counter reject with tcp reset
+$once ip saddr != @direct_fleet4 add @direct_src4 { ip saddr & 255.255.255.0 ct count over $net } counter reject with tcp reset
 $once add @direct_src6 { ip6 saddr & ffff:ffff:ffff:ffff:: ct count over $net } counter reject with tcp reset
 $once ct count over $total counter reject with tcp reset
 $once ct label set $DIRECT_RULES_LABEL

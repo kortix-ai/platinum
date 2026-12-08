@@ -567,7 +567,8 @@ if grep -qE ':80 ' <<<"$(ss -ltn 2>/dev/null)"; then
     || echo "[!] platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
   systemctl enable --now platinum-edge-direct-watchdog.timer \
     || echo "[!] platinum-edge-direct-watchdog.timer not enabled: a hung or failed direct listener will not be restarted"
-  systemctl enable --now platinum-direct-fleet.timer || echo "[!] platinum-direct-fleet.timer not enabled"
+  # Linked under the direct listener (WantedBy=, BindsTo=): runs only where the listener runs.
+  systemctl enable platinum-direct-fleet.timer || echo "[!] platinum-direct-fleet.timer not linked under the direct listener"
 else
   echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."
   journalctl -u platinum-edge-proxy --no-pager -n 20 | tail -20
