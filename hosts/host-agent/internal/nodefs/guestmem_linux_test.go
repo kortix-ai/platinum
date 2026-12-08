@@ -22,35 +22,8 @@ func TestAGuestThatNeverAcksLosesOnlyItsOwnSession(t *testing.T) {
 	good := dialRawOn(t, hub, Options{Root: root})
 	bad.noAck = true
 
-	getattr := make([]byte, 40+16)
-	binary.LittleEndian.PutUint32(getattr[0:], uint32(len(getattr)))
-	binary.LittleEndian.PutUint32(getattr[4:], rawGetattr)
-	binary.LittleEndian.PutUint64(getattr[16:], 1)
-
-	ended := false
 	const sends = 400 // each reply holds a bufSize buffer: ~80 MiB unacked
-	for i := 0; i < sends && !ended; i++ {
-		bad.unique++
-		binary.LittleEndian.PutUint64(getattr[8:], bad.unique)
-		bad.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		bad.seq++
-		if _, err := bad.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Request, bad.seq, 0, getattr)); err != nil {
-			ended = true
-			break
-		}
-		for {
-			bad.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-			h, p, err := nodefswire.ReadFrame(bad.conn, bad.buf)
-			if err != nil || h.Type == nodefswire.End {
-				ended = true
-				break
-			}
-			if h.Type == nodefswire.Reply && len(p) >= 16 && binary.LittleEndian.Uint64(p[8:]) == bad.unique {
-				break
-			}
-		}
-	}
-	if !ended {
+	if !bad.floodUnacked(sends) {
 		t.Fatalf("%d replies left unacknowledged (%d retained) and the session goes on", sends, bad.sess.Retained())
 	}
 	select {
@@ -66,6 +39,74 @@ func TestAGuestThatNeverAcksLosesOnlyItsOwnSession(t *testing.T) {
 	}
 	if errno, _ := good.call(rawGetattr, 1, make([]byte, 16)); errno != 0 {
 		t.Fatalf("another guest's GETATTR: %v", errno)
+	}
+}
+
+// floodUnacked sends up to n GETATTRs, acknowledging no reply, and reports
+// whether the session ended first.
+func (c *rawClient) floodUnacked(n int) bool {
+	getattr := make([]byte, 40+16)
+	binary.LittleEndian.PutUint32(getattr[0:], uint32(len(getattr)))
+	binary.LittleEndian.PutUint32(getattr[4:], rawGetattr)
+	binary.LittleEndian.PutUint64(getattr[16:], 1)
+	for i := 0; i < n; i++ {
+		c.unique++
+		binary.LittleEndian.PutUint64(getattr[8:], c.unique)
+		c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		c.seq++
+		if _, err := c.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Request, c.seq, 0, getattr)); err != nil {
+			return true
+		}
+		for {
+			c.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			h, p, err := nodefswire.ReadFrame(c.conn, c.buf)
+			if err != nil || h.Type == nodefswire.End {
+				return true
+			}
+			if h.Type == nodefswire.Reply && len(p) >= 16 && binary.LittleEndian.Uint64(p[8:]) == c.unique {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// One guest's sessions together keep at most MaxRetainedPerPeer: a guest
+// that spreads unacknowledged replies over sessions each under MaxRetained
+// loses the session keeping the most, and only it. The guest's other
+// session and another guest go on, and the guest's account is what its
+// live sessions keep.
+func TestAGuestOverItsTotalRetainedLosesOnlyItsBiggestSession(t *testing.T) {
+	opts := Options{Root: t.TempDir()}
+	hub := newTestHub(Config{MaxRetained: 1 << 30, MaxRetainedPerPeer: 4 << 20})
+	peer, id := grantRaw(t, opts)
+	good := dialRawAs(t, hub, peer, id)
+	bad := dialRawAs(t, hub, peer, id)
+	other := dialRawOn(t, hub, opts)
+	bad.noAck = true
+
+	const sends = 400 // ~80 MiB unacked: under MaxRetained, far over the guest's total
+	if !bad.floodUnacked(sends) {
+		t.Fatalf("%d replies left unacknowledged (%d retained, guest total %d) and the session goes on",
+			sends, bad.sess.Retained(), hub.peerRetainedOf(peer).bytes.Load())
+	}
+	select {
+	case <-bad.sess.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the session over the guest's total did not end")
+	}
+	for _, c := range []*rawClient{good, other} {
+		select {
+		case <-c.sess.Done():
+			t.Fatal("another session ended too")
+		default:
+		}
+		if errno, _ := c.call(rawGetattr, 1, make([]byte, 16)); errno != 0 {
+			t.Fatalf("another session's GETATTR: %v", errno)
+		}
+	}
+	if n := hub.peerRetainedOf(peer).bytes.Load(); n < 0 || n > 1<<20 {
+		t.Fatalf("the guest's account holds %d bytes once its flooding session ended", n)
 	}
 }
 

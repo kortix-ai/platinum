@@ -75,6 +75,11 @@ type channel struct {
 	retained      []retainedReply
 	retainedBytes int
 	overRetained  atomic.Bool // the session is ending for MaxRetained
+	// peerRetained counts retainedBytes in the peer's account too
+	// (MaxRetainedPerPeer); released: the session was torn down and keeps
+	// no more (its bytes left the account).
+	peerRetained *peerRetained
+	released     bool
 
 	// qmu guards the request queue, the in-flight set and recvSeq.
 	qmu         sync.Mutex
@@ -821,18 +826,40 @@ func (s *Session) emit(msg []byte) {
 	c.sendSeq++
 	seq := c.sendSeq
 	c.rmu.Lock()
-	c.retained = append(c.retained, retainedReply{seq: seq, msg: msg})
-	c.retainedBytes += cap(msg)
-	over := c.retainedBytes > s.hub.cfg.MaxRetained
+	over, peerOver := false, false
+	if !c.released {
+		c.retained = append(c.retained, retainedReply{seq: seq, msg: msg})
+		c.retainedBytes += cap(msg)
+		over = c.retainedBytes > s.hub.cfg.MaxRetained
+		peerOver = c.peerRetained.add(cap(msg)) > int64(s.hub.cfg.MaxRetainedPerPeer)
+	}
 	c.rmu.Unlock()
 	c.write(nodefswire.Reply, seq, msg)
 	c.wmu.Unlock()
+	// Off this goroutine: end takes wmu and waits for the session's
+	// leases, and this is the pump or the reader.
 	if over && c.overRetained.CompareAndSwap(false, true) {
-		// Off this goroutine: end takes wmu and waits for the session's
-		// leases, and this is the pump or the reader.
 		s.opts.Logger.Printf("nodefs: session %x: guest left more than %d bytes of replies unacknowledged; ending the session", s.id, s.hub.cfg.MaxRetained)
 		go s.end(nodefswire.RejectClosed, "too many unacknowledged replies")
+	} else if peerOver && c.peerRetained.ending.CompareAndSwap(false, true) {
+		go func() {
+			defer c.peerRetained.ending.Store(false)
+			s.hub.endBiggestRetainer(s.peer)
+		}()
 	}
+}
+
+// releaseRetained drops the replies of a torn-down session, and their
+// bytes from its peer's account; it keeps none after.
+func (c *channel) releaseRetained() {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	if c.released {
+		return
+	}
+	c.released = true
+	c.peerRetained.add(-c.retainedBytes)
+	c.retained, c.retainedBytes = nil, 0
 }
 
 // notification sends a notification if connected, never keeping it.
@@ -870,6 +897,7 @@ func (c *channel) trim(ack uint64) {
 	i := 0
 	for i < len(c.retained) && c.retained[i].seq <= ack {
 		c.retainedBytes -= cap(c.retained[i].msg)
+		c.peerRetained.add(-cap(c.retained[i].msg))
 		putBuf(c.retained[i].msg)
 		c.retained[i] = retainedReply{}
 		i++

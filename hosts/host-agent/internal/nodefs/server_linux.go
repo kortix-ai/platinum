@@ -106,6 +106,11 @@ type Config struct {
 	// that does not would grow the server's memory, which every volume on
 	// the host shares, so past it the session ends. Zero means 256 MiB.
 	MaxRetained int
+	// MaxRetainedPerPeer bounds the bytes of unacknowledged replies one
+	// peer's sessions keep together: MaxRetained alone lets a guest hold
+	// MaxSessionsPerPeer times it. Past it, the peer's session keeping the
+	// most ends; its other sessions and other guests go on. Zero means 1 GiB.
+	MaxRetainedPerPeer int
 	// HandshakeTimeout bounds the wait for HELLO and for INIT. Zero means
 	// 10 seconds.
 	HandshakeTimeout time.Duration
@@ -148,6 +153,9 @@ type Hub struct {
 	// handles: peer -> *atomic.Int64, the files and directory streams its
 	// sessions hold (Config.MaxHandlesPerPeer)
 	handles sync.Map
+	// retained: peer -> *peerRetained, the reply bytes its sessions keep
+	// unacknowledged (Config.MaxRetainedPerPeer)
+	retained sync.Map
 
 	// Directory leases (lease_linux.go): the table of each root, lease
 	// ids, and the keeper that watches the host client's leases.
@@ -166,6 +174,59 @@ func (h *Hub) peerHandles(peer string) *atomic.Int64 {
 	return v.(*atomic.Int64)
 }
 
+// peerRetained is what one peer's sessions keep unacknowledged together.
+type peerRetained struct {
+	bytes  atomic.Int64
+	ending atomic.Bool // a session is being ended for MaxRetainedPerPeer
+}
+
+// add moves the account by n bytes and returns it (0 with none: a session
+// made without a hub).
+func (p *peerRetained) add(n int) int64 {
+	if p == nil {
+		return 0
+	}
+	return p.bytes.Add(int64(n))
+}
+
+// peerRetainedOf is peer's retained-reply account.
+func (h *Hub) peerRetainedOf(peer string) *peerRetained {
+	if v, ok := h.retained.Load(peer); ok {
+		return v.(*peerRetained)
+	}
+	v, _ := h.retained.LoadOrStore(peer, new(peerRetained))
+	return v.(*peerRetained)
+}
+
+// endBiggestRetainer ends the session of peer that keeps the most reply
+// bytes unacknowledged: the peer is over Config.MaxRetainedPerPeer.
+func (h *Hub) endBiggestRetainer(peer string) {
+	if h.peerRetainedOf(peer).bytes.Load() <= int64(h.cfg.MaxRetainedPerPeer) {
+		return // a session ended meanwhile
+	}
+	h.mu.Lock()
+	var victim *Session
+	most := 0
+	for _, s := range h.sessions {
+		if s.peer != peer {
+			continue
+		}
+		s.ch.rmu.Lock()
+		n := s.ch.retainedBytes
+		s.ch.rmu.Unlock()
+		if n > most {
+			victim, most = s, n
+		}
+	}
+	h.mu.Unlock()
+	if victim == nil {
+		return
+	}
+	victim.ch.overRetained.Store(true)
+	victim.opts.Logger.Printf("nodefs: session %x: its guest's sessions left more than %d bytes of replies unacknowledged (%d in this one); ending the session", victim.id, h.cfg.MaxRetainedPerPeer, most)
+	victim.end(nodefswire.RejectClosed, "too many unacknowledged replies")
+}
+
 // NewHub returns an empty Hub.
 func NewHub(cfg Config) *Hub {
 	if cfg.Linger <= 0 {
@@ -182,6 +243,9 @@ func NewHub(cfg Config) *Hub {
 	}
 	if cfg.MaxRetained <= 0 {
 		cfg.MaxRetained = 256 << 20
+	}
+	if cfg.MaxRetainedPerPeer <= 0 {
+		cfg.MaxRetainedPerPeer = 1 << 30
 	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
@@ -511,6 +575,7 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 		leaseByNode: map[uint64]*dirLease{},
 		renewSlots:  make(chan struct{}, maxRenews),
 	}
+	s.ch.peerRetained = h.peerRetainedOf(peer)
 	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
 	// The transfer size is fixed for the session's life (INIT is answered
@@ -861,6 +926,10 @@ func (s *Session) Dropped() uint64 { return s.dropped.Load() }
 // whichever of end or the end of Serve comes first.
 func (s *Session) tearDown() {
 	s.torn.Do(func() {
+		// its replies' bytes leave the peer's account before it leaves the
+		// hub: endBiggestRetainer never sees the account over for a
+		// session it can no longer find
+		s.ch.releaseRetained()
 		s.hub.leave(s)
 		close(s.teardown)
 		s.endLeases()

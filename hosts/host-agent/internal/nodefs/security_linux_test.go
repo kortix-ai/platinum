@@ -80,6 +80,12 @@ func dialRaw(t *testing.T, opts Options) *rawClient {
 func dialRawOn(t *testing.T, hub *Hub, opts Options) *rawClient {
 	t.Helper()
 	peer, id := grantRaw(t, opts)
+	return dialRawAs(t, hub, peer, id)
+}
+
+// dialRawAs opens a new session of peer on attachment id (granted).
+func dialRawAs(t *testing.T, hub *Hub, peer, id string) *rawClient {
+	t.Helper()
 	srv, cli, err := streamPair()
 	if err != nil {
 		t.Fatal(err)
