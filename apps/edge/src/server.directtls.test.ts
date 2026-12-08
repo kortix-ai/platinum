@@ -205,14 +205,19 @@ test('two processes: the proxy (:80) never serves direct, the direct one has no 
   const ssl = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
     '-keyout', join(dir, 'tls.key'), '-out', join(dir, 'tls.crt'), '-days', '2', '-subj', `/CN=*.${LABEL}.${SUFFIX}`]);
   expect(ssl.exitCode).toBe(0);
-  const [p80, pDirect, pCtl, pDirect80] = [await freePort(), await freePort(), await freePort(), await freePort()];
+  const [p80, pDirect, pDirect80] = [await freePort(), await freePort(), await freePort()];
+  const sock = join(mkdtempSync('/tmp/edr-'), 'c.sock');
   const shared = { EDGE_DIRECT_PORT: String(pDirect), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX,
-    EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'), EDGE_DIRECT_CONTROL_PORT: String(pCtl) };
+    EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'), EDGE_DIRECT_CONTROL_SOCKET: sock };
   const proxy = await spawnRole({ ...shared, EDGE_PORT: String(p80) }, '[edge-proxy] listening on');
   const direct = await spawnRole({ ...shared, EDGE_PORT: String(pDirect80), EDGE_ROLE: 'direct' }, '[edge-direct] listening on');
   try {
     expect(proxy.logs()).toContain('runs in its own process');
     expect(direct.logs()).not.toContain('[edge-proxy] listening on');
+    // The close socket is bound before the direct listener serves anything.
+    const d = direct.logs();
+    expect(d.indexOf(`[edge-direct] control on unix:${sock}`)).toBeGreaterThanOrEqual(0);
+    expect(d.indexOf(`[edge-direct] control on unix:${sock}`)).toBeLessThan(d.indexOf('[edge-direct] listening on'));
     // No :80 in the direct process; the direct port answers TLS.
     expect(await fetch(`http://127.0.0.1:${pDirect80}/`).then(() => 'open', () => 'refused')).toBe('refused');
     const t = await token(SBX, 8080);
@@ -229,4 +234,29 @@ test('two processes: the proxy (:80) never serves direct, the direct one has no 
     const held = await fetch(`https://127.0.0.1:${pDirect}/?t=${await token(SBX, 8080)}`, { headers: { host: HOST }, tls: { rejectUnauthorized: false } } as any);
     expect(held.headers.get('x-pt-edge-verdict')).toBe('direct-held');
   } finally { proxy.proc.kill(); direct.proc.kill(); }
+});
+
+test('the direct process cannot bind its close socket: it exits, and never serves TLS', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'edge-roles-fail-'));
+  const ssl = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    '-keyout', join(dir, 'tls.key'), '-out', join(dir, 'tls.crt'), '-days', '2', '-subj', `/CN=*.${LABEL}.${SUFFIX}`]);
+  expect(ssl.exitCode).toBe(0);
+  const pDirect = await freePort();
+  const proc = Bun.spawn([process.execPath, join(import.meta.dir, 'server.ts')], {
+    env: {
+      PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp',
+      DATABASE_URL: `postgres://edge:edge@127.0.0.1:${await freePort()}/none`, EDGE_HMAC_SECRET: HMAC_KEY, EDGE_HOST_ID: HOST_ID,
+      CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'directtls-host-key', PT_DIRECT_TCP: '0', EDGE_PORT: String(await freePort()),
+      EDGE_ROLE: 'direct', EDGE_DIRECT_PORT: String(pDirect), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX, EDGE_DIRECT_TLS_FROM_CP: '0',
+      EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'),
+      EDGE_DIRECT_CONTROL_SOCKET: '/tmp/edr-no-such-dir-q7/c.sock',
+    },
+    stdout: 'pipe', stderr: 'pipe',
+  });
+  const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => 'still running' as const)]);
+  if (code === 'still running') proc.kill();
+  const err = await new Response(proc.stderr as ReadableStream).text();
+  expect(code).toBe(1);
+  expect(err).toContain('the close socket could not be bound');
+  expect(await fetch(`https://127.0.0.1:${pDirect}/`, { tls: { rejectUnauthorized: false } } as any).then(() => 'served', () => 'refused')).toBe('refused');
 });

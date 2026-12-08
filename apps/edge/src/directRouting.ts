@@ -148,9 +148,9 @@ const fromB64u = (v: string): Uint8Array<ArrayBuffer> => {
   for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
 };
 
-async function closeKey(secret: string, usage: 'sign' | 'verify'): Promise<CryptoKey> {
+async function closeKey(secret: string, usage: 'sign' | 'verify', label = 'pt-direct-close/v1'): Promise<CryptoKey> {
   const root = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const derived = new Uint8Array(await crypto.subtle.sign('HMAC', root, new TextEncoder().encode('pt-direct-close/v1')));
+  const derived = new Uint8Array(await crypto.subtle.sign('HMAC', root, new TextEncoder().encode(label)));
   return crypto.subtle.importKey('raw', derived, { name: 'HMAC', hash: 'SHA-256' }, false, [usage]);
 }
 
@@ -177,4 +177,24 @@ export async function verifyDirectClose(secret: string | null, header: string | 
     const b = Number.isSafeInteger(c.b) && c.b > 0 ? Math.min(c.b, DIRECT_CLOSE_BLOCK_MS_MAX) : DIRECT_CLOSE_BLOCK_MS_DEFAULT;
     return { s: c.s, b, iat: c.iat };
   } catch { return null; }
+}
+
+// ── the direct process's answer to a relayed close ─────────────────────────────
+//
+// When the listener runs in its own process, :80 relays the CP's close to it over a unix socket
+// and relays its answer back. The answer is signed (a key derived from EDGE_HMAC_SECRET apart from
+// the claim's, bound to the claim, the status and the body), so nothing else that could listen on
+// that path can answer "closed" for it: an unsigned or altered answer is a 503 and the handoff waits.
+
+export const DIRECT_CLOSE_ACK_HEADER = 'x-pt-direct-close-ack';
+const ackPayload = (claim: string, status: number, body: string) => new TextEncoder().encode(`${claim}\n${status}\n${body}`);
+
+export async function signDirectCloseAck(secret: string, claim: string, status: number, body: string): Promise<string> {
+  return b64u(new Uint8Array(await crypto.subtle.sign('HMAC', await closeKey(secret, 'sign', 'pt-direct-close-ack/v1'), ackPayload(claim, status, body))));
+}
+
+export async function verifyDirectCloseAck(secret: string | null, claim: string, status: number, body: string, ack: string | null): Promise<boolean> {
+  if (!secret || !ack || !/^[A-Za-z0-9_-]{20,100}$/.test(ack)) return false;
+  try { return await crypto.subtle.verify('HMAC', await closeKey(secret, 'verify', 'pt-direct-close-ack/v1'), fromB64u(ack), ackPayload(claim, status, body)); }
+  catch { return false; }
 }
