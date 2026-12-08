@@ -3,10 +3,11 @@
 A plain create (a template, its own size, no env, no volumes, no network, ...) of a granted org notes its bucket;
 the region's leader then keeps that many ready sandboxes of the bucket, made ahead as platform inventory, and the
 org's next plain create takes one and answers at once with "via": "pool". The check grants its own org a pool of
-one (the target's operator credential, meta.admin_key_file, like sandbox.inline_stateful), makes one plain create
-(cold or restored, which notes the bucket), then creates until one answers from the pool, and asserts what a user
-sees: a running sandbox at once, a command answering in it, the sandbox in the org's list with the create's name
-and metadata, and the claim faster than the first create. The org's old value is put back afterwards (unset when
+one (the target's operator credential, meta.admin_key_file, like sandbox.inline_stateful), times the regular path with one
+skipWarmPool create, then makes plain creates until one answers from the pool (the first notes the bucket; a bucket an
+earlier run noted is filled at once, so the very first may), and asserts what a user sees: a running sandbox at once, a
+command answering in it, the sandbox in the org's list with the create's name and metadata, and the claim faster than
+the regular path. The org's old value is put back afterwards (unset when
 it had none), and the keeper retires what the pool still holds within a minute.
 """
 import os
@@ -45,23 +46,27 @@ def warm_pool_claim(ctx):
     ctx.reserve()
     with org_override(ctx, key, org, "sandboxWarmPool", 1):
         time.sleep(CONFIG_REREAD_S)
-        first, first_ms = _create(ctx, body, f"giga-pool-first-{run}")
-        if first.get("via") == "pool":
-            raise Fail(f"the first plain create after the grant answered from the pool ({first['id']}): nothing noted its bucket before it")
-        ctx.time("create_plain_first_api", first_ms)
-        ctx.req("DELETE", f"/v1/sandboxes/{first['id']}", timeout=120)
+        # The regular path's time for the same create: skipWarmPool never takes a pooled sandbox (nor notes a bucket).
+        cold, cold_ms = _create(ctx, {**body, "skipWarmPool": True}, f"giga-pool-cold-{run}")
+        if cold.get("via") == "pool":
+            raise Fail(f"a create with skipWarmPool answered from the pool ({cold['id']})")
+        ctx.time("create_plain_regular_api", cold_ms)
+        ctx.req("DELETE", f"/v1/sandboxes/{cold['id']}", timeout=120)
+        # Plain creates until one answers from the pool. The first notes the bucket; a bucket an earlier run noted
+        # (kept 8 days) is filled as soon as the grant is read, so the very first may already be from the pool.
         end = time.monotonic() + POOL_WAIT_S
         n = 0
         while True:
             n += 1
-            time.sleep(4)
-            got, ms = _create(ctx, body, f"giga-pool-{run}-{n}")
+            name = f"giga-pool-{run}-{n}"
+            got, ms = _create(ctx, body, name)
             if got.get("via") == "pool":
                 break
             ctx.req("DELETE", f"/v1/sandboxes/{got['id']}", timeout=120)
             if time.monotonic() > end:
                 raise Fail(f"no plain create of a granted org answered from its pool within {POOL_WAIT_S} s "
                            f"({n} creates, last via={got.get('via')!r})")
+            time.sleep(4)
         ctx.time("create_plain_pool_api", ms)
         ctx.metric("pool_claim_after_creates", n)
         sid = got["id"]
@@ -76,7 +81,7 @@ def warm_pool_claim(ctx):
         ctx.time("pool_first_exec_api", (time.monotonic() - t0) * 1000)
         # The org's own sandbox now: its name and metadata, in its list.
         code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
-        if code != 200 or s.get("name") != f"giga-pool-{run}-{n}" or (s.get("metadata") or {}).get("giga_step") != f"giga-pool-{run}-{n}":
+        if code != 200 or s.get("name") != name or (s.get("metadata") or {}).get("giga_step") != name:
             raise Fail(f"GET /v1/sandboxes/{sid} -> HTTP {code}: the claim's name and metadata are not on it: {str(s)[:240]}")
         if "pool" in (s.get("metadata") or {}) or "pool_key" in (s.get("metadata") or {}):
             raise Fail(f"the sandbox from the pool still carries the pool marks: {s.get('metadata')}")
@@ -84,6 +89,6 @@ def warm_pool_claim(ctx):
         ids = [r.get("id") for r in (lst if isinstance(lst, list) else (lst or {}).get("rows") or [])]
         if sid not in ids:
             raise Fail(f"the sandbox from the pool {sid} is not in the org's list")
-        if ms >= first_ms:
-            raise Fail(f"the create from the pool took {ms} ms, not less than the first plain create's {first_ms} ms")
+        if ms >= cold_ms:
+            raise Fail(f"the create from the pool took {ms} ms, not less than the regular path's {cold_ms} ms (skipWarmPool)")
         ctx.req("DELETE", f"/v1/sandboxes/{sid}", timeout=120)
