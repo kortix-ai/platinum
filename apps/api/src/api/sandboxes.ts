@@ -30,7 +30,7 @@ import { MAX_RESIDENTIAL_SESSION, residentialBudgetRefusal, residentialProxyEnab
 import { checkResidentialExit, type SandboxExit } from '../residentialExit';
 import { hasTargeting, targetOf } from '../residentialTargeting';
 import { db } from '../db/client';
-import { inOrder, pipelinedTransaction } from '../db/pipeline';
+import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
@@ -1835,16 +1835,27 @@ function copyInsertPipelined(
   // The child's values, as the ordinary transaction inserts them (region may be SQL).
   row: (cid: number) => { id: string; metadata: Record<string, unknown>; [column: string]: unknown },
   payload: (cid: number) => Record<string, unknown>,
+  // Where the child goes (a clone: the source's host; a create from a durable snapshot: the snapshot's), and
+  // the snapshot that must still be there when the child is written (FOR SHARE until the commit, as the
+  // ordinary transaction's read: gone, the transaction rolls back and SnapshotGoneError is thrown).
+  at: { hostId?: string; snapshotId?: string | null } = {},
 ): Promise<number> {
-  return writeWithVsockCid(sbx.hostId!, (cid) => pipelinedTransaction(db, async (tx) => {
+  const hostId = at.hostId ?? sbx.hostId!;
+  const snapshotHeld = at.snapshotId
+    // The detail names a column (held.n): a constant one is folded when the statement is planned, and the
+    // refusal's cast then fails whatever the condition says.
+    ? sqlExpr`SELECT ${refuseWhen(sqlExpr`held.n = 0`, sqlExpr`'snapshot_gone ' || held.n::text`)} AS refused
+        FROM (SELECT count(*) AS n FROM (SELECT 1 FROM snapshots WHERE id = ${at.snapshotId} FOR SHARE) s) held`
+    : null;
+  return writeWithVsockCid(hostId, (cid) => pipelinedTransaction(db, async (tx) => {
     await lockedPoolRecheckPipelined(tx, sbx);
     const values = row(cid);
     const command = await cloneCommandInsert({
-      hostId: sbx.hostId!, sandboxId: values.id, op: 'sandbox.clone', payload: payload(cid),
+      hostId, sandboxId: values.id, op: 'sandbox.clone', payload: payload(cid),
       replayKnown: { metadata: values.metadata, hasLiveSecrets: false, hasVolMounts: false, secretPolicyV: null },
     }, tx);
-    await tx.send([tx.insert(sandboxes).values(values as typeof sandboxes.$inferInsert), command.insert, ensureWatermarkStatement(values.id, new Date())], { commit: true });
-  }), { firstUnprobed: true });
+    await tx.send([...(snapshotHeld ? [snapshotHeld] : []), tx.insert(sandboxes).values(values as typeof sandboxes.$inferInsert), command.insert, ensureWatermarkStatement(values.id, new Date())], { commit: true });
+  }).catch((e) => { if (snapshotHeld && refusalDetail(e)?.startsWith('snapshot_gone')) throw new SnapshotGoneError(); throw e; }), { firstUnprobed: true });
 }
 
 // Reject path inputs that escape the intended subtree. The actual filesystem
@@ -2826,6 +2837,8 @@ async function deleteSnapshotRow(c: any, auth: AuthCtx, sbx: typeof sandboxes.$i
 
 /** The snapshot a from-snapshot restores was deleted before its child was written. */
 class SnapshotGoneError extends Error {}
+/** Tests only: a step run just before a restore's child is written (a concurrent snapshot delete, in its window). */
+export const restoreSnapshotHook: { beforeWrite: null | (() => Promise<void>) } = { beforeWrite: null };
 
 /**
  * A new sandbox restored from `snapId`, a snapshot of `sbx` held on `hostId`:
@@ -2840,7 +2853,9 @@ async function restoreSnapshotAsNewSandbox(
   // ahead: the clone route's prefetch (spawnFewerRoundTrips): its template read, and the pipelined
   // insert, which only a clone onto the source's own host takes (from-snapshot re-checks the
   // snapshot inside its transaction, and may place on the snapshot's host).
-  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null } | false | null } = {},
+  // ahead.pipelined: the same two-flight insert for a create from a durable snapshot (its org's
+  // spawnFewerRoundTrips), onto the snapshot's host, with the snapshot held in the second flight.
+  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null; pipelined?: boolean } | false | null } = {},
 ): Promise<{ ok: true; id: string } | { ok: false; res: Response }> {
   const newId = `sbx_${ulid()}`;
   // A `sandbox:<id>` key's clone is born a child of its scope root, as its
@@ -2893,7 +2908,9 @@ async function restoreSnapshotAsNewSandbox(
   try {
     // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined), for a clone
     // onto the source's own host only.
+    if (restoreSnapshotHook.beforeWrite) await restoreSnapshotHook.beforeWrite();
     if (ahead && hostId === sbx.hostId && !opts.requireSnapshot) newCid = await copyInsertPipelined(sbx, cloneRow, clonePayload);
+    else if (ahead && ahead.pipelined) newCid = await copyInsertPipelined(sbx, cloneRow, clonePayload, { hostId, snapshotId: opts.requireSnapshot ? snapId : null });
     else newCid = await writeWithVsockCid(hostId, (cid) => db.transaction(async (tx) => {
       await lockedPoolRecheck(tx, sbx);
       // from-snapshot: the snapshot must still be there when the child is
@@ -12276,6 +12293,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // is dispatched (prod 2026-12-07: 282 ms of an 831 ms restore went by before the host had the command). They
     // are still answered in the same order, so the first refusal is the same one as before.
     const hostId = snap.hostId ?? sbx.hostId;
+    // The source's template too (restoreSnapshotAsNewSandbox's `ahead`): read beside them, not after the
+    // host's capacity is reserved. A refusal below leaves it unread.
+    // A native promise (as copyReadsAhead's): a drizzle query runs again on every then.
+    const tplAhead = Promise.resolve(copySourceTemplateRow(sbx.templateId));
+    tplAhead.catch(() => {});
     const [sealed, gateReason, pv, rootVol, hostRows] = await Promise.all([
       browserSandboxSealed(sbx.id, sbx.metadata),
       auth.role !== 'admin' ? creditGateBlockReason(auth.orgId) : Promise.resolve(false as const),
@@ -12316,7 +12338,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // Unlike clone, no volume_busy refusal: a user snapshot is a disk image only,
     // and a sandbox booted from it carries none of the source's mounts.
-    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true });
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true, ahead: { template: tplAhead, pipelined: auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId) } });
     if (!made.ok) return made.res;
     const state = await maybeWait(c, made.id, 'resuming');
     return c.json({ id: made.id, snapshot_id: snapId, snapshot_of: sbx.id, state }, 201);
