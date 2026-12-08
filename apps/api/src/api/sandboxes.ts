@@ -12272,10 +12272,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const found = await loadOrgSnapshot(auth, snapId);
     if (!found || found.snap.kind !== 'user') return err(c, 404, 'snapshot_not_found', 'snapshot not found');
     const { snap, sbx } = found;
+    // The checks below read independent rows: sent together, one round trip instead of five before the restore
+    // is dispatched (prod 2026-12-07: 282 ms of an 831 ms restore went by before the host had the command). They
+    // are still answered in the same order, so the first refusal is the same one as before.
+    const hostId = snap.hostId ?? sbx.hostId;
+    const [sealed, gateReason, pv, rootVol, hostRows] = await Promise.all([
+      browserSandboxSealed(sbx.id, sbx.metadata),
+      auth.role !== 'admin' ? creditGateBlockReason(auth.orgId) : Promise.resolve(false as const),
+      poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb),
+      import('../vol/rootVolume').then((m) => m.isRootSandbox(sbx.id)),
+      hostId ? db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : Promise.resolve([]),
+    ]);
     // A snapshot of a browser's sandbox that holds a sealed profile's state copies that state
     // (browsers/sealedSandbox.ts): refused for every key, as a template from it is (api/templates.ts).
     // Its sandbox's row, read above: a sandbox that is no browser's costs nothing here.
-    if (await browserSandboxSealed(sbx.id, sbx.metadata)) {
+    if (sealed) {
       const refusal = sealedRefusal('starting a sandbox from its snapshot');
       await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: sbx.id, status: 'denied', metadata: { code: refusal.body.code, what: 'from-snapshot', snapshot_id: snapId } });
       return c.json(refusal.body, refusal.status);
@@ -12283,23 +12294,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.deletedAt && !snap.durable) {
       return err(c, 410, 'snapshot_gone', 'the snapshot was removed with its sandbox; an organization with durable snapshots keeps them after the sandbox is deleted');
     }
-    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
     if (gateReason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     if (gateReason === 'org_suspended') return suspendedResponse(c, auth.orgId);
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
+    // After the credit gate, as before: a refused create spends no spawn token.
     const throttled = await spawnThrottled(c, auth);
     if (throttled) return throttled;
-    {
-      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
-      if (pv) return c.json(poolExceededBody(pv), 429);
-    }
-    if (await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+    if (pv) return c.json(poolExceededBody(pv), 429);
+    if (rootVol) {
       return err(c, 409, 'root_volume', 'a sandbox whose root disk is a volume has no disk snapshots to start from: fork its root volume (POST /v1/volumes/:v/fork) instead');
     }
-    const hostId = snap.hostId ?? sbx.hostId;
-    const [host] = hostId ? await db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : [];
+    const [host] = hostRows;
     // The host's disk is the snapshot's only copy: a host that is gone took it.
     if (!hostId || !host || host.state === 'gone') {
       return err(c, 410, 'snapshot_gone', 'the host that held this snapshot is gone, and the snapshot with it; delete it to stop its storage bill');
