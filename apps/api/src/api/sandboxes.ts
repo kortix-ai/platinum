@@ -61,6 +61,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { bucketKey, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolSize } from '../sandboxPool';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -783,6 +784,17 @@ const BROWSER_ID = /^brw_[0-9A-HJKMNP-TV-Z]{26}$/;
 const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
 /** The furthest ahead an exit race's deadline may be (browsers/exitRace.ts EXIT_RACE_HOLD_MS is 3 s). */
 const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
+/**
+ * The bucket a sandbox warm-pool fill names (sandboxPool.ts routeDeps), or null. Read from the request's env,
+ * which only the in-process dispatcher fills (compat/core/dispatch.ts internalRequest's `service`): an HTTP
+ * request's env is the Bun server, so no caller can mark its own create. Its own channel, apart from the
+ * browsers service's (serviceMetadataOf), whose presence the create reads as a browser's.
+ */
+export function sandboxPoolMarkOf(c: { env?: unknown }): string | null {
+  const k = (c.env as { __serviceMetadata?: { sandbox_pool?: unknown } } | undefined)?.__serviceMetadata?.sandbox_pool;
+  return typeof k === 'string' && parseBucketKey(k) ? k : null;
+}
+
 /**
  * The reserved metadata an in-process service asked a create to carry
  * (compat/core/dispatch.ts internalRequest's `service`), or null. Read from the
@@ -5101,6 +5113,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
+    // A sandbox warm-pool fill (sandboxPool.ts): platform inventory (metadata.pool, as a pooled browser's
+    // sandbox) until a create claims it, keyed by its bucket.
+    const poolMark = sandboxPoolMarkOf(c);
+    if (poolMark) raw.metadata = { ...raw.metadata, pool: true, pool_key: poolMark };
     // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
     const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
     // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
@@ -6137,6 +6153,46 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     timing.mark('p_credit');
+    // The org's sandbox warm pool (sandboxPool.ts; limits.org_overrides[org].sandboxWarmPool, off unless
+    // granted): a plain create (poolRefusal) of this control plane's own region notes its bucket and takes a
+    // ready sandbox of it, answering at once. None ready, no room, or any refusal: the regular path below.
+    const poolOwnRegion = PT_REGION ? normalizeToPublicRegion(landingRegionFor(null, PT_REGION)) : null;
+    const poolBucketRegion = effectiveRegion ?? poolOwnRegion;
+    const poolQuery = Object.keys(c.req.query()).some((k) => k !== 'wait_for_state' && k !== 'wait_timeout_ms');
+    if (!poolMark && !serviceMeta && sandboxWarmPoolSize(auth.orgId) > 0
+      && (!poolOwnRegion || poolBucketRegion === poolOwnRegion)
+      && !poolRefusal(createJson as Record<string, unknown>, { idempotencyKey: !!idemKey, service: false, query: poolQuery })
+      && !mountSpecs.length && !netPolicy && !attachSet.length && !reqPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus) {
+      const bucket = { templateId: tpl.id, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, region: poolBucketRegion };
+      noteDemand(auth.orgId, bucket);
+      const claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
+        name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
+        autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
+        autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
+        // Checked just above (gateReason), as the regular path relies on it.
+        creditGate: false,
+        caps: effectiveOrgPool(auth.orgId, await regionSupply()),
+      }).catch((e) => { console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
+      if (claimed) {
+        timing.mark('pool_claim');
+        kickSandboxPool();
+        await audit(auth, 'sandbox.create', claimed.id, c);
+        fireForget('webhook.sandbox.created.pool', import('../webhookEmitter').then(({ fireWebhook }) =>
+          fireWebhook(auth.orgId, 'sandbox.created', {
+            sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
+            cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, via: 'pool',
+          })));
+        const timingLine = timing.line();
+        console.log(`[create-timing] ${claimed.id} org=${auth.orgId} host=${claimed.hostId} pool ${timingLine}`);
+        recordCreateTiming({ sandboxId: claimed.id, orgId: auth.orgId, hostId: claimed.hostId ?? '', line: timingLine });
+        const region = poolBucketRegion ?? publicRegionForDatacenter(claimed.region);
+        return c.json({
+          id: claimed.id, name: body.name ?? null, state: 'running', host_id: claimed.hostId, via: 'pool',
+          region, api_url: apiOriginForRegion(region), pool: null, pool_fallback: null, placed_pool: claimed.placedPool,
+          ...(ttlExpiresAt ? { expires_at: expiresAtJson(ttlExpiresAt) } : {}),
+        }, 201);
+      }
+    }
     // Booting an existing volume as the root disk: its preparation is reads
     // only (the volume, its live mounts, its head), so it starts here, beside
     // the mounts' below, instead of after them. Only when every check the
@@ -7966,7 +8022,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // net for the deploy window, where the old color still serves creates.
     // A warm-pool browser's sandbox (browsers/warmPool.ts) is no caller's until a create claims it:
     // its org gets no webhook for it.
-    if (!serviceMeta?.pool) fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
+    if (!serviceMeta?.pool && !poolMark) fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,

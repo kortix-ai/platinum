@@ -243,7 +243,9 @@ export async function browserSealedById(browserId: string): Promise<boolean> {
  *  or opens a terminal answers it 404, as for a sandbox that is not there. */
 export function pooledBrowserSandbox(metadata: unknown): boolean {
   const m = metadata as Record<string, unknown> | null | undefined;
-  return !!m && typeof m === 'object' && m.pool === true && typeof m.browser_id === 'string';
+  // A warm-pool browser's sandbox (browser_id) or a sandbox warm-pool fill's (pool_key, sandboxPool.ts):
+  // platform inventory either way, no caller's until a create claims it.
+  return !!m && typeof m === 'object' && m.pool === true && (typeof m.browser_id === 'string' || typeof m.pool_key === 'string');
 }
 
 /** A browser was just marked sealed: this process refuses its sandbox's routes at once. */
