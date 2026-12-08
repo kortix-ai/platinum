@@ -428,8 +428,17 @@ const recordOf = (p: Pair, file: FileState, commitId: string | null, h?: Headers
 /** A pending batch whose commit landed is finished; one that did not is dropped. */
 async function finishPending(d: MoverDeps, pending: PendingBatch | null): Promise<void> {
   if (!pending) return;
-  if (await d.volume.landed(pending.commitId)) await d.records.save(pending.rows, { watermark: pending.commitId });
-  else await d.records.setPending(null);
+  if (!(await d.volume.landed(pending.commitId))) { await d.records.setPending(null); return; }
+  await d.records.save(pending.rows, { watermark: pending.commitId });
+  // Their S3 records, for the files still at the fingerprint the batch wrote
+  // (one changed since then is another writer's, and keeps its own).
+  const rows = pending.rows.filter((r) => r.fileFp && (r.contentType || r.contentDisposition));
+  if (!d.meta || !rows.length) return;
+  const since = new Date();
+  const paths = rows.map((r) => keyToPathOr(r.key, d.prefix));
+  const now = await d.volume.lookup(await d.volume.head(), paths);
+  await d.meta(rows.filter((r, i) => now.get(paths[i]!)?.fp === r.fileFp)
+    .map((r) => ({ path: keyToPathOr(r.key, d.prefix), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
 }
 
 /** One page of the listing from `cp`; a continuation token the bucket refuses falls back to start-after. */
@@ -502,6 +511,7 @@ export async function runImport(d: MoverDeps): Promise<RunEnd> {
 
 async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number): Promise<'done' | 'replan'> {
   if (!pairs.length) return 'done';
+  const since = new Date();
   let head = await d.volume.head();
   const records = await d.records.get(pairs.map((p) => p.key));
   const ents = await d.volume.lookup(head, pairs.map((p) => p.path));
@@ -524,7 +534,12 @@ async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number)
     else if (out === 'conflict') plan.problem(p.path, OUTCOME_REASON.conflict!, 'conflicts');
     else if (out !== 'none' && out !== 'only_in_volume') plan.problem(p.path, OUTCOME_REASON[out]!, 'skipped');
   }
-  if (adopt.length) { await d.records.save(adopt); plan.p.unchanged += adopt.length; }
+  if (adopt.length) {
+    await adoptHeaders(d, adopt);
+    await d.records.save(adopt);
+    if (d.meta) await d.meta(adopt.filter((r) => r.contentType !== undefined).map((r) => ({ path: keyToPathOr(r.key, d.prefix), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
+    plan.p.unchanged += adopt.length;
+  }
 
   for (let i = 0; i < copies.length;) {
     const batch: Pair[] = [];
@@ -575,6 +590,24 @@ async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number)
     await d.progress(t.take());
   }
   return 'done';
+}
+
+/**
+ * The source headers of files the volume already holds with no record (a
+ * batch written by a run that died before recording it): one HEAD each, only
+ * where a meta sink keeps them and the file has a fingerprint. At most one
+ * batch per crash. A HEAD that fails leaves the record without headers.
+ */
+async function adoptHeaders(d: MoverDeps, adopt: StoredRecord[]): Promise<void> {
+  if (!d.meta) return;
+  const want = adopt.filter((r) => r.fileFp);
+  const width = clampConcurrency(d.concurrency);
+  for (let i = 0; i < want.length; i += width) {
+    await Promise.all(want.slice(i, i + width).map(async (r) => {
+      const h = await d.bucket.head(r.key).catch(() => null);
+      if (h && h.etag === r.etag) { r.contentType = h.contentType ?? null; r.contentDisposition = h.contentDisposition ?? null; }
+    }));
+  }
 }
 
 const keyToPathOr = (key: string, prefix: string) => { const m = keyToPath(key, prefix); return 'path' in m ? m.path : key; };

@@ -222,6 +222,41 @@ describe('sharedfs import', () => {
     expect(r.records.pending).toBeNull();
     expect(r.total).toMatchObject({ copied: 0, unchanged: 1, conflicts: 0 });
   });
+
+  test('a crash after the files were written keeps their source Content-Type: the adopted files and a finished pending batch reach the S3 meta sink at their fingerprints', async () => {
+    type Meta = Parameters<NonNullable<MoverDeps['meta']>>[0];
+    // Files written, nothing recorded (the run died inside the commit callback): the next run adopts them.
+    const r = rig();
+    r.bucket.set('data/a.png', 'png').contentType = 'image/png';
+    r.bucket.set('data/b', 'csv').contentType = 'text/csv';
+    const pend = r.records.setPending.bind(r.records);
+    let died = false;
+    r.records.setPending = async (p) => { if (!died && p) { died = true; throw new Error('died before recording'); } return pend(p); };
+    await expect(runImport(r.deps)).rejects.toThrow('died');
+    const seen: Meta = [];
+    r.reset();
+    await runImport({ ...r.fresh(), meta: async (rows) => { seen.push(...rows); } });
+    expect(r.total).toMatchObject({ copied: 0, unchanged: 2 });
+    const fps = new Map([...(await r.fresh().volume.lookup((await r.sfs.head())!, ['a.png', 'b']))].map(([k, e]) => [k, e.fp]));
+    expect(seen.sort((x, y) => x.path.localeCompare(y.path))).toEqual([
+      { path: 'a.png', fp: fps.get('a.png')!, contentType: 'image/png', contentDisposition: null },
+      { path: 'b', fp: fps.get('b')!, contentType: 'text/csv', contentDisposition: null },
+    ]);
+
+    // The batch's pending record landed, its records did not: finishing it records the headers too.
+    const q = rig();
+    q.bucket.set('data/c.json', '{}').contentType = 'application/json';
+    const save = q.records.save.bind(q.records);
+    let crashed = false;
+    q.records.save = async (rows, opts) => {
+      if (!crashed && opts?.watermark) { crashed = true; throw new Error('crash before the records were saved'); }
+      return save(rows, opts);
+    };
+    await expect(runImport(q.deps)).rejects.toThrow('crash');
+    const seen2: Meta = [];
+    await runImport({ ...q.fresh(), meta: async (rows) => { seen2.push(...rows); } });
+    expect(seen2.map((m) => [m.path, m.contentType, !!m.fp])).toEqual([['c.json', 'application/json', true]]);
+  });
 });
 
 describe('sharedfs export', () => {

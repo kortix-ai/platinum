@@ -20,7 +20,10 @@ import { SourceError, type SourceKeys, type SourceSpec } from './providers';
 export type Transport = (url: string, init: PinnedInit) => Promise<Response>;
 
 export type ListedObject = { key: string; etag: string; size: number; lastModified: Date | null };
-export type HeadResult = { etag: string; size: number; lastModified: Date | null; meta: Record<string, string> };
+export type HeadResult = {
+  etag: string; size: number; lastModified: Date | null; meta: Record<string, string>;
+  contentType?: string | null; contentDisposition?: string | null;
+};
 
 /** Object metadata an export writes, so a restarted export can tell its own copy. */
 export const META_FILE_MTIME = 'pt-file-mtime';
@@ -178,7 +181,8 @@ export class BucketClient {
     const meta: Record<string, string> = {};
     res.headers.forEach((v, k) => { if (k.toLowerCase().startsWith('x-amz-meta-')) meta[k.toLowerCase().slice(11)] = v; });
     const lm = Date.parse(res.headers.get('last-modified') ?? '');
-    return { etag: unquote(res.headers.get('etag')), size: Number(res.headers.get('content-length') ?? 0), lastModified: Number.isFinite(lm) ? new Date(lm) : null, meta };
+    return { etag: unquote(res.headers.get('etag')), size: Number(res.headers.get('content-length') ?? 0), lastModified: Number.isFinite(lm) ? new Date(lm) : null, meta,
+      contentType: res.headers.get('content-type'), contentDisposition: res.headers.get('content-disposition') };
   }
 
   /**

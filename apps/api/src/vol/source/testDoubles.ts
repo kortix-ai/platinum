@@ -56,7 +56,7 @@ export class MemBucket implements BucketSide {
   }
   async head(key: string): Promise<HeadResult | null> {
     const o = this.objects.get(key);
-    return o ? { etag: o.etag, size: o.bytes.byteLength, lastModified: o.lastModified, meta: { ...o.meta } } : null;
+    return o ? { etag: o.etag, size: o.bytes.byteLength, lastModified: o.lastModified, meta: { ...o.meta }, contentType: o.contentType ?? null } : null;
   }
   async get(key: string, opts: { ifMatch?: string; range?: [number, number] } = {}) {
     this.gets++;
