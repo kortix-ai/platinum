@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import { pollDelayMs } from '../captcha';
 
-const { Agent, CAPTCHA_FRAME, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS } = require('./captcha-agent.cjs');
+const { Agent, CAPTCHA_FRAME, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, controlPlane } = require('./captcha-agent.cjs');
 
 /** An agent with a page session P (target T1) and an out-of-process frame session F (target T2) it attached through P. */
 function agent() {
@@ -84,5 +84,30 @@ describe('how long the agent waits, and how often the solver is asked', () => {
     let asks = 0;
     for (let t = 0; t < 300_000; t += pollDelayMs(t)) asks++;
     expect(asks).toBeLessThanOrEqual(120);
+  });
+});
+
+describe('the agent does not give up on a solve the control plane still follows', () => {
+  test('each ask about a solve waits longer than the control plane can take to answer it: createTask 15 s + its hold 25 s + one ask 15 s', async () => {
+    // The answer a give-up loses is paid for anyway: the control plane (or its sweep) settles the solve when the solver has it.
+    const waits: number[] = [];
+    const realFetch = globalThis.fetch, realSetTimeout = globalThis.setTimeout;
+    let asks = 0;
+    globalThis.fetch = (async () => {
+      asks++;
+      return new Response(JSON.stringify(asks === 1 ? { id: 'cap_1', status: 'pending', type: 'recaptcha_v2' }
+        : { id: 'cap_1', status: 'solved', type: 'recaptcha_v2', solution: { token: 'T' } }), { status: 200 });
+    }) as unknown as typeof fetch;
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => { waits.push(ms ?? 0); return realSetTimeout(fn, ms); }) as unknown as typeof setTimeout;
+    try {
+      const r = await controlPlane({ endpoint: 'http://cp.invalid', token: 'ptc_test' }, () => {}).solve({ type: 'recaptcha_v2', url: 'https://shop.example/', sitekey: 'k' });
+      expect(r).toMatchObject({ id: 'cap_1', solution: { token: 'T' } });
+    } finally {
+      globalThis.fetch = realFetch;
+      globalThis.setTimeout = realSetTimeout;
+    }
+    // The POST and the GET that followed it.
+    expect(waits).toHaveLength(2);
+    for (const ms of waits) expect(ms).toBeGreaterThan(15_000 + 25_000 + 15_000);
   });
 });

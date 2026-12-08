@@ -37,6 +37,11 @@ import (
 //   - notifications (unique 0) carry Seq 0 and are never kept: they only
 //     speed up cache expiry, and a disconnected guest misses them.
 //
+// The reply cache is bounded: past Config.MaxRetained bytes of replies the
+// guest has not acknowledged, its session ends (a correct relay
+// acknowledges within a millisecond). Only that guest's mount fails; the
+// server, which every volume of the host shares, keeps its memory.
+//
 // Fairness: at most Config.MaxInFlight requests of a session are with
 // go-fuse at once, the rest wait in the session's queue (up to MaxQueued
 // bytes, after which the guest's connection is not read). One guest cannot
@@ -64,9 +69,17 @@ type channel struct {
 	wmu     sync.Mutex
 	sendSeq uint64
 
-	// rmu guards replies the guest has not acknowledged.
-	rmu      sync.Mutex
-	retained []retainedReply
+	// rmu guards replies the guest has not acknowledged and the bytes of
+	// pooled buffer they hold (bounded by Config.MaxRetained).
+	rmu           sync.Mutex
+	retained      []retainedReply
+	retainedBytes int
+	overRetained  atomic.Bool // the session is ending for MaxRetained
+	// peerRetained counts retainedBytes in the peer's account too
+	// (MaxRetainedPerPeer); released: the session was torn down and keeps
+	// no more (its bytes left the account).
+	peerRetained *peerRetained
+	released     bool
 
 	// qmu guards the request queue, the in-flight set and recvSeq.
 	qmu         sync.Mutex
@@ -810,13 +823,43 @@ func (c *channel) takeReady() []queuedReq {
 func (s *Session) emit(msg []byte) {
 	c := &s.ch
 	c.wmu.Lock()
-	defer c.wmu.Unlock()
 	c.sendSeq++
 	seq := c.sendSeq
 	c.rmu.Lock()
-	c.retained = append(c.retained, retainedReply{seq: seq, msg: msg})
+	over, peerOver := false, false
+	if !c.released {
+		c.retained = append(c.retained, retainedReply{seq: seq, msg: msg})
+		c.retainedBytes += cap(msg)
+		over = c.retainedBytes > s.hub.cfg.MaxRetained
+		peerOver = c.peerRetained.add(cap(msg)) > int64(s.hub.cfg.MaxRetainedPerPeer)
+	}
 	c.rmu.Unlock()
 	c.write(nodefswire.Reply, seq, msg)
+	c.wmu.Unlock()
+	// Off this goroutine: end takes wmu and waits for the session's
+	// leases, and this is the pump or the reader.
+	if over && c.overRetained.CompareAndSwap(false, true) {
+		s.opts.Logger.Printf("nodefs: session %x: guest left more than %d bytes of replies unacknowledged; ending the session", s.id, s.hub.cfg.MaxRetained)
+		go s.end(nodefswire.RejectClosed, "too many unacknowledged replies")
+	} else if peerOver && c.peerRetained.ending.CompareAndSwap(false, true) {
+		go func() {
+			defer c.peerRetained.ending.Store(false)
+			s.hub.endBiggestRetainer(s.peer)
+		}()
+	}
+}
+
+// releaseRetained drops the replies of a torn-down session, and their
+// bytes from its peer's account; it keeps none after.
+func (c *channel) releaseRetained() {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	if c.released {
+		return
+	}
+	c.released = true
+	c.peerRetained.add(-c.retainedBytes)
+	c.retained, c.retainedBytes = nil, 0
 }
 
 // notification sends a notification if connected, never keeping it.
@@ -853,6 +896,8 @@ func (c *channel) trim(ack uint64) {
 	c.rmu.Lock()
 	i := 0
 	for i < len(c.retained) && c.retained[i].seq <= ack {
+		c.retainedBytes -= cap(c.retained[i].msg)
+		c.peerRetained.add(-cap(c.retained[i].msg))
 		putBuf(c.retained[i].msg)
 		c.retained[i] = retainedReply{}
 		i++
