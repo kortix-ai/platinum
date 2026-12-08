@@ -146,3 +146,14 @@ dbTest('a host that is not ready (lost, gone, draining): no direct URL, even wit
   } finally { await pg!`UPDATE hosts SET state = 'ready' WHERE id = ${HOST}`; }
   expect((await expose(SBX, 8080)).url_direct).toContain(`.${LABEL}.${SUFFIX}/`);
 });
+
+// Round-4 security review: a host back from lost whose record was deleted must not be offered a
+// direct URL before the record is made again, or clients cache the name's NXDOMAIN for ~30 min.
+dbTest('a certificate whose host record is deleted (dns: deleted): no direct URL until it is back', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { directRouting: true } });
+  orgOf = () => ORG;
+  await setCert({ ...serving(), dns: 'deleted' });
+  expect((await expose(SBX, 8080)).url_direct).toBeUndefined();
+  await setCert({ ...serving(), dns: 'present' });
+  expect((await expose(SBX, 8080)).url_direct).toContain(`.${LABEL}.${SUFFIX}/`);
+});
