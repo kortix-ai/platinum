@@ -5,7 +5,7 @@
 // Clearances, GeeTest and another host never get it, and a token never goes into a page of another host.
 import { describe, expect, test } from 'bun:test';
 
-const { Agent, CARRY_TYPES, CARRY_MS, READY_WAIT_MS, carryKey } = require('./captcha-agent.cjs');
+const { Agent, CARRY_TYPES, CARRY_MS, READY_WAIT_MS, carryKey, injectTurnstile, injectRecaptcha } = require('./captcha-agent.cjs');
 
 const SHOP = 'https://shop.example/login';
 const widget = (frameId: string, loaderId: string, extra: Record<string, unknown> = {}) =>
@@ -20,7 +20,10 @@ type Frame = { id: string; loaderId: string; url: string };
 function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at: unknown) => Promise<unknown> } = {}) {
   // `drawn`: whether a reCAPTCHA widget has drawn its response field; `script`: whether the page loads reCAPTCHA's script (READY).
   const doc = { frames: [{ id: 'T1', loaderId: 'L1', url: SHOP }, { id: 'C1', loaderId: 'LC1', url: SHOP }] as Frame[], caps: [] as any[],
-    drawn: true, script: true, pageHost: null as string | null };
+    drawn: true, script: true, pageHost: null as string | null,
+    // `filled`: the widget holds a token of its own (it passed); `gate`: a frame tree read made once a carried token
+    // claimed its widget (land) waits for it.
+    filled: false, gate: null as Promise<void> | null };
   const asked: Array<{ challenge: any; answer: (a: any) => void }> = [];
   const reports: any[] = [];
   const writes: string[] = [];
@@ -30,6 +33,7 @@ function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at
     solve: (challenge: any) => new Promise((answer) => asked.push({ challenge, answer })) });
   a.c = { close: () => {}, send: async (method: string, params: any) => {
     if (method === 'Page.getFrameTree') {
+      if (doc.gate && a.preempted.size) await doc.gate;
       const [top, ...kids] = doc.frames;
       return { frameTree: { frame: { id: top.id, loaderId: top.loaderId, url: top.url }, childFrames: kids.map((f) => ({ frame: { id: f.id, loaderId: f.loaderId, url: f.url, parentId: top.id } })) } };
     }
@@ -40,6 +44,7 @@ function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at
       const here = doc.pageHost ?? hostOf((doc.frames.find((f) => f.id === world) || { url: '' }).url);
       const rc = String(params.functionDeclaration).includes('injectRecaptcha');
       if (host && host !== here) return { result: { value: rc ? -1 : { refused: 'host' } } };
+      if (host && doc.filled) return { result: { value: rc ? -2 : { refused: 'solved' } } };
       writes.push(world); drawnAtWrite.push(doc.drawn);
       return { result: { value: rc ? 1 : { fields: 1, called: 1 } } };
     }
@@ -392,6 +397,101 @@ describe('one owner per widget, re-review: no look asks while a carried token go
     expect((await second)[0]).toMatchObject({ outcome: 'solved', carried: true, solve_id: 'cap_1' });
     expect(writes).toEqual(['C2']);
     a.stop();
+  });
+});
+
+describe('third review: a carried token going in holds its widget to the end, and never covers a token the widget has', () => {
+  test('A, the widget has a look of its own: that look ends while the token goes in, and a look started then asks nothing (landing)', async () => {
+    let release = () => {};
+    let moving = false;
+    const moveExit = () => new Promise((r) => { moving = true; release = () => r({ moved: false, code: 'exit_move_off', error: 'off' }); });
+    const { a, doc, asked, reports, writes, navigate, until } = rig({ wait: { turnstile: 600 }, moveExit });
+    a.hard.set('shop.example', [Date.now()]);
+    doc.caps = [widget('C1', 'LC1')];
+    const first = a.pass('P');
+    await sleep(150);
+    navigate();
+    doc.caps = [widget('C2', 'LC2')];
+    // L2: the new widget's look; it is away moving the exit (the site's third hard challenge) when the first answers.
+    const second = a.pass('P');
+    await until(() => asked.length === 1);
+    await until(() => moving);
+    let openTree = () => {};
+    doc.gate = new Promise((r) => { openTree = r; });
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    // The carried token claimed the widget (preempted) and waits on its frame tree read.
+    await until(() => a.preempted.size > 0);
+    release();
+    // L2 back: it ends with the carried pass, and its pass frees the widget (busy) and its preempted mark.
+    expect((await second)[0]).toMatchObject({ outcome: 'solved', carried: true, solve_id: 'cap_1' });
+    // A look from the new frame's commit, while the token is still going in.
+    const third = a.pass('P');
+    await sleep(50);
+    openTree();
+    expect((await first)[0]).toMatchObject({ outcome: 'solved', carried: true, solve_id: 'cap_1' });
+    await sleep(800);
+    expect(asked).toHaveLength(1);
+    expect(await third).toEqual([]);
+    expect(writes).toEqual(['C2']);
+    expect(reports.some((e) => e.event === 'captcha.solved' && e.method === 'waited')).toBe(false);
+    a.stop();
+  });
+
+  test('a widget that passed meanwhile keeps its own token: the carried one is not written over it, and no solve is asked for it', async () => {
+    const { a, doc, asked, reports, writes, navigate, until } = rig();
+    doc.caps = [widget('C1', 'LC1')];
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    navigate();
+    doc.caps = [widget('C2', 'LC2')];
+    // The new page's widget passes (a click, or by itself) between the look that found it and the write.
+    doc.filled = true;
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    expect((await first)[0]).toMatchObject({ outcome: 'failed', code: 'passed_meanwhile', solve_id: 'cap_1' });
+    expect(writes).toEqual([]);
+    expect(await a.pass('P')).toEqual([]);
+    expect(asked).toHaveLength(1);
+    expect(reports.some((e) => e.event === 'captcha.injected')).toBe(false);
+    a.stop();
+  });
+
+  // The in-page half, on a document of the page's own shape: what the token is written into, and which callbacks run.
+  const page = (host: string, o: { ts?: string; rc?: string } = {}) => {
+    const calls: string[] = [];
+    const ts = { value: o.ts ?? '', dispatchEvent: () => true };
+    const rc = { value: o.rc ?? '', textContent: o.rc ?? '' };
+    const cb = { getAttribute: () => 'onTok' };
+    const doc: any = {
+      location: { hostname: host },
+      defaultView: { onTok: (t: string) => calls.push(t) },
+      querySelector: (q: string) => (q === '.cf-turnstile' ? cb : null),
+      querySelectorAll: (q: string) => (q.includes('cf-turnstile-response') ? [ts] : q.includes('.cf-turnstile[data-callback]') || q.includes('.g-recaptcha[data-callback]') ? [cb]
+        : q.includes('g-recaptcha-response') ? [rc] : []),
+      createElement: () => ({}),
+    };
+    return { doc, ts, rc, calls };
+  };
+  const OWN = 'THE-WIDGET-S-OWN-TOKEN-0123456789';
+  test('in the page: a carried Turnstile token is refused over a token the widget holds, and its callback is not run again', () => {
+    const held = page('shop.example', { ts: OWN });
+    expect(injectTurnstile.call(held.doc, 'CARRIED-TOKEN-0123456789-0123456789', null, 'shop.example')).toEqual({ refused: 'solved' });
+    expect([held.ts.value, held.calls]).toEqual([OWN, []]);
+    const empty = page('shop.example');
+    expect(injectTurnstile.call(empty.doc, 'CARRIED-TOKEN-0123456789-0123456789', null, 'shop.example')).toMatchObject({ fields: 1, called: 1 });
+    expect(empty.ts.value).toBe('CARRIED-TOKEN-0123456789-0123456789');
+    // A token solved for this document (no host named) goes in as before.
+    const own = page('shop.example', { ts: OWN });
+    expect(injectTurnstile.call(own.doc, 'SOLVED-HERE-0123456789-0123456789', null)).toMatchObject({ called: 1 });
+  });
+
+  test('in the page: a carried reCAPTCHA v2 token is refused over a token the widget holds, and its callback is not run again', () => {
+    const held = page('shop.example', { rc: OWN });
+    expect(injectRecaptcha.call(held.doc, 'CARRIED-TOKEN-0123456789-0123456789', RC, 'shop.example')).toBe(-2);
+    expect([held.rc.value, held.calls]).toEqual([OWN, []]);
+    const empty = page('shop.example');
+    expect(injectRecaptcha.call(empty.doc, 'CARRIED-TOKEN-0123456789-0123456789', RC, 'shop.example')).toBe(1);
+    expect(empty.rc.value).toBe('CARRIED-TOKEN-0123456789-0123456789');
+    expect(injectRecaptcha.call(page('other.example').doc, 'CARRIED-TOKEN-0123456789-0123456789', RC, 'shop.example')).toBe(-1);
   });
 });
 

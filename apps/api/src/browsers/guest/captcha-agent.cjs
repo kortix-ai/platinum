@@ -352,8 +352,10 @@ async function readFacts(c, sessionId) {
  *  (grecaptcha.render's, or data-callback's by name). Returns how many callbacks ran. */
 function injectRecaptcha(token, sitekey, host) {
   const doc = this, w = doc.defaultView;
-  // A carried token goes only into a document of the exact host it was solved for (read in the page, as it is written).
+  // A carried token goes only into a document of the exact host it was solved for (read in the page, as it is written),
+  // and never over a token the widget already holds (it passed meanwhile: its own token stands, its callback ran).
   if (host && doc.location.hostname !== host) return -1;
+  if (host && Array.from(doc.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')).some((t) => (t.value || '').length > 20)) return -2;
   for (const t of doc.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')) { t.value = token; t.textContent = token; }
   let called = 0;
   const seen = new Set();
@@ -386,6 +388,7 @@ function injectTurnstile(token, callback, host) {
   const doc = this, w = doc.defaultView;
   if (host && doc.location.hostname !== host) return { refused: 'host' };
   const fields = Array.from(doc.querySelectorAll('input[name="cf-turnstile-response"], .cf-turnstile input[name="g-recaptcha-response"]'));
+  if (host && fields.some((i) => (i.value || '').length > 20)) return { refused: 'solved' };
   const box = doc.querySelector('.cf-turnstile');
   if (!fields.length && box) {
     const i = doc.createElement('input');
@@ -614,12 +617,13 @@ async function inMainWorld(c, sessionId, frameId, fn, args) {
 }
 
 /** Puts a solution where the page reads it. Returns what was done, for the event. `host` (a carried token's): the
- *  document must be of that exact host when it is written, else nothing is written ({ refused: 'host' }). */
+ *  document must be of that exact host when it is written, else nothing is written ({ refused: 'host' }), and the
+ *  widget must not hold a token already ({ refused: 'solved' }: it passed meanwhile, by a click or by itself). */
 async function inject(c, sessionId, cap, solution, host = null) {
   switch (cap.type) {
     case 'recaptcha_v2': case 'recaptcha_v3': {
       const callbacks = await inMainWorld(c, sessionId, cap.frameId, injectRecaptcha, [solution.token, cap.sitekey, host]);
-      return callbacks === -1 ? { refused: 'host' } : { callbacks };
+      return callbacks === -1 ? { refused: 'host' } : callbacks === -2 ? { refused: 'solved' } : { callbacks };
     }
     case 'turnstile':
       return inMainWorld(c, sessionId, cap.frameId, injectTurnstile, [solution.token, cap.callback || null, host]);
@@ -1214,6 +1218,7 @@ class Agent {
     this.inflight = new Map(); // carryKey → solves asked
     this.carried = new Map(); // carryKey → { solution, id, host, view, t0, until, timer }
     this.asking = new Set(); // capKey
+    this.landing = new Set(); // capKey: a carried token is going into it (from its claim to its done): no look starts on it, none asks
     this.preempted = new Map(); // capKey → the carried token's result
     this.hard = new Map(); // site → [times a hard challenge reached the solver rung]
     this.moved = new Set(); // sites the exit moved for (rung d, once per site)
@@ -1328,7 +1333,7 @@ class Agent {
       if (cap.solved) continue;
       if (this.onlyType && cap.type !== this.onlyType) continue;
       const key = capKey(sessionId, cap);
-      if (this.busy.has(key)) continue;
+      if (this.busy.has(key) || this.landing.has(key)) continue;
       if (!opts.manual && AUTO_SKIP.has(cap.type)) continue;
       // With the carry on: a solve kept for this widget (its document went away, or it could not take the token yet):
       // put in here, no second solve. A widget done on this document still gets one kept for it.
@@ -2277,6 +2282,7 @@ class Agent {
     // Right before the ask (nothing awaited from here to it): a carried token that went into this widget while this
     // look was busy elsewhere (a move of the exit, the click) is its pass; no solve of its own.
     if (ck && this.preempted.has(key)) return this.preempted.get(key);
+    if (ck && this.landing.has(key)) return { ...view, outcome: 'deferred', ms: Date.now() - t0 };
     if (ck && this.inflight.has(ck)) {
       this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: a solve of this widget is already in flight in this tab; no second one`);
       return { ...view, outcome: 'deferred', ms: Date.now() - t0 };
@@ -2429,22 +2435,35 @@ class Agent {
       await sleep(READY_STEP_MS);
     }
     if (asked()) return drop('the widget\'s own solve was asked');
-    // From here the widget is the carried token's: its own look, still waiting or clicking, ends without a solve.
+    // From here the widget is the carried token's until it is done: its own look, still waiting or clicking, ends without
+    // a solve (preempted); and while it goes in (landing), no other look starts on it or asks, even once that look has
+    // ended and freed the widget (busy) and its preempted mark.
     const r = { ...e.view, url: cap.url, outcome: 'solved', rung: 'solver', carried: true, solve_id: e.id };
     if (owned) this.preempted.set(key, r);
-    const lost = (why) => { if (this.preempted.get(key) === r) this.preempted.delete(key); return drop(why); };
-    const now = await frameNow(this.c, sessionId, cap.frameId);
-    if (!now || now.loaderId !== cap.loaderId || hostOf(now.url) !== e.host) return lost('the page went on');
-    const t = this.targets.get(sessionId) || {}, nav = t.nav, top = t.url || '';
-    let did = null;
-    try { did = await inject(this.c, sessionId, cap, e.solution, e.host); } catch (err) { did = { error: err.message }; }
-    if (did && did.refused) return lost('the page went on to another host');
-    this.markDone(sessionId, key, nav);
-    if (/^https?:\/\//i.test(top)) this.solvedAt.set(siteOf(cap.url), { at: Date.now(), url: top });
-    this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: a solve whose page went away put into the same widget on the next page`);
-    Object.assign(r, { ms: Date.now() - e.t0, injected: did });
-    this.report({ event: 'captcha.injected', ...r });
-    return r;
+    this.landing.add(key);
+    try {
+      const lost = (why) => { if (this.preempted.get(key) === r) this.preempted.delete(key); return drop(why); };
+      const now = await frameNow(this.c, sessionId, cap.frameId);
+      if (!now || now.loaderId !== cap.loaderId || hostOf(now.url) !== e.host) return lost('the page went on');
+      const t = this.targets.get(sessionId) || {}, nav = t.nav, top = t.url || '';
+      let did = null;
+      try { did = await inject(this.c, sessionId, cap, e.solution, e.host); } catch (err) { did = { error: err.message }; }
+      if (did && did.refused === 'solved') {
+        // The widget passed meanwhile (a click, or by itself): its own token stands; the carried one is not used.
+        this.markDone(sessionId, key, nav);
+        this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: a carried solve not used: the widget passed meanwhile`);
+        return { ...e.view, outcome: 'failed', code: 'passed_meanwhile', ms: Date.now() - e.t0, solve_id: e.id };
+      }
+      if (did && did.refused) return lost('the page went on to another host');
+      this.markDone(sessionId, key, nav);
+      if (/^https?:\/\//i.test(top)) this.solvedAt.set(siteOf(cap.url), { at: Date.now(), url: top });
+      this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: a solve whose page went away put into the same widget on the next page`);
+      Object.assign(r, { ms: Date.now() - e.t0, injected: did });
+      this.report({ event: 'captcha.injected', ...r });
+      return r;
+    } finally {
+      this.landing.delete(key);
+    }
   }
 
   /** Manual: one pass over every page now (no wait), each open CAPTCHA solved. */

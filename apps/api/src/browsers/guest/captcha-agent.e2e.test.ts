@@ -73,11 +73,15 @@ const site = Bun.serve({
       // Re-review A: a reCAPTCHA-shaped widget in a same-origin child frame whose script draws its response field 3 s
       // after the frame loads; the page loads itself again once the agent asked for its solve (a new child frame, a new
       // frame id). The first solve answers while the new frame's field is not drawn yet: the carried token waits for it.
+      // ?self=1: the widget passes by itself as its field is drawn, 1.5 s in, while the carried token waits for that field
+      // (its own token in the field, its callback run).
       const k = '6LcarryOWNERcarryOWNERcarryOWNER00000000';
+      const self = u.searchParams.has('self');
       if (u.pathname === '/rcinner') return html(`<form><div class="g-recaptcha" data-sitekey="${k}" data-callback="onTok"></div></form><script src="/recaptcha/api.js"></script>
         <script>window.onTok = (t) => { (parent.__toks = parent.__toks || []).push(t); };
-        setTimeout(() => { const f = document.createElement('textarea'); f.name = 'g-recaptcha-response'; document.forms[0].appendChild(f); }, 3000);</script>`);
-      return html(`<iframe src="/rcinner"></iframe><script>if (!sessionStorage.r) { const t = setInterval(async () => {
+        setTimeout(() => { const f = document.createElement('textarea'); f.name = 'g-recaptcha-response'; document.forms[0].appendChild(f);
+          ${self ? `f.value = 'SELF-PASSED-TOKEN-0123456789-0123456789'; window.onTok(f.value);` : ''} }, ${self ? 1500 : 3000});</script>`);
+      return html(`<iframe src="/rcinner${self ? '?self=1' : ''}"></iframe><script>if (!sessionStorage.r) { const t = setInterval(async () => {
         if ((await (await fetch('/asked?k=${k}')).text()) === 'yes') { clearInterval(t); sessionStorage.r = '1'; location.reload(); } }, 50); }</script>`);
     }
     if (u.pathname === '/inner') {
@@ -399,6 +403,18 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
     await Bun.sleep(3000);
     expect(cp.solves).toHaveLength(1);
     expect(await readOn(c, '/rcframed', toks)).toBe('OWN-TOKEN-1-0123456789');
+    c.close();
+  }, 60_000);
+
+  test('a carried token waiting for a new frame\'s field is not written over a token the widget got by itself meanwhile, nor its callback run again', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto', {}, CARRY);
+    const r = await visit(c, '/rcframed?self=1', toks, 25_000);
+    expect(r.value).toBe('SELF-PASSED-TOKEN-0123456789-0123456789');
+    await Bun.sleep(3000);
+    expect(cp.solves).toHaveLength(1);
+    expect(await readOn(c, '/rcframed', `(${toks}) + '|' + document.querySelector('iframe').contentDocument.querySelector('textarea').value`))
+      .toBe('SELF-PASSED-TOKEN-0123456789-0123456789|SELF-PASSED-TOKEN-0123456789-0123456789');
     c.close();
   }, 60_000);
 
