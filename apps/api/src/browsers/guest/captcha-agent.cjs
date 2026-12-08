@@ -935,9 +935,8 @@ const READY_WAIT_MS = 2000;
 const READY_STEP_MS = 200;
 /** How long the agent waits for one answer about a solve. The control plane answers a new solve within the solver's
  *  createTask (at most 15 s, captchaSolver.ts), its hold (25 s, captcha.ts HOLD_MS) and one ask that started inside the
- *  hold (at most 15 s): 55 s; a later look within the hold and the ask. At 40 s the agent gave up on a solve the control
- *  plane still followed, and the solver's answer was paid for and never used (2 of 46 reCAPTCHA v2 runs on Dev,
- *  2026-12-07, solves of 19 to 52 s). */
+ *  hold (at most 15 s): 55 s; a later look within the hold and the ask. At 40 s the agent could give up on a solve the
+ *  control plane still followed, and the solver's answer was then paid for and never used. */
 const SOLVE_CALL_MS = 60_000;
 /** After a clearance is set and the page loaded again, how long before a challenge still there counts as rejected. */
 const SETTLE_MS = 8000;
