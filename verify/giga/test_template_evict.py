@@ -249,7 +249,7 @@ class DeleteDuringMaterialize(unittest.TestCase):
         ctx, _, err = run(w)
         self.assertIsInstance(err, Fail)
         self.assertIn("no attempt met a writer", str(err))
-        self.assertEqual(w.templates, 4)
+        self.assertEqual(w.templates, te.ATTEMPTS)
         self.assertNotIn("exercised_attempt", ctx.metrics)
 
     def test_an_eviction_retried_under_a_new_id_is_still_the_deletes(self):
@@ -282,13 +282,15 @@ class DeleteDuringMaterialize(unittest.TestCase):
         ctx, _, err = run(w, first=0.05)
         self.assertIsNone(err)
         self.assertEqual(ctx.metrics.get("exercised_attempt"), 2)
-        self.assertEqual(ctx.metrics.get("delete_after_s"), 0.1)
+        # aimed 1.2 s later (picked 0.05 s after the DELETE, materialization 0.5..2.0 s), held to MAX_DELAY_S 0.4
+        self.assertEqual(ctx.metrics.get("delete_after_s"), 0.4)
 
     def test_a_late_eviction_sends_the_next_delete_sooner(self):
         w = World(["late", "serialized"])
         ctx, _, err = run(w, first=0.05)
         self.assertIsNone(err)
-        self.assertEqual(ctx.metrics.get("delete_after_s"), 0.025)
+        # aimed 1.05 s sooner (picked 0.05 s after a materialization that ran -2.0..0 s), held to MIN_DELAY_S 0.0125
+        self.assertEqual(ctx.metrics.get("delete_after_s"), 0.0125)
 
     def test_another_templates_eviction_on_the_host_is_not_the_checks(self):
         w = World(["serialized"], foreign=True)
@@ -322,7 +324,7 @@ class DeleteDuringMaterialize(unittest.TestCase):
         _, dropped, err = run(w)
         self.assertIsInstance(err, Fail)
         self.assertIn("before the delete", str(err))
-        self.assertEqual(dropped, [f"tpl_synthetic_{i}" for i in (1, 2, 3, 4)])
+        self.assertEqual(dropped, [f"tpl_synthetic_{i}" for i in range(1, te.ATTEMPTS + 1)])
         self.assertEqual(w.deleted, [])
 
     def test_values_already_set_are_left_or_put_back_as_stored(self):
@@ -373,6 +375,32 @@ class Parts(unittest.TestCase):
         self.assertEqual(ids, {"cmd_m", "cmd_m2", "cmd_e"})
         self.assertEqual(len(te.race_events(evs, ids)), 1)
         self.assertEqual(len(te.deferrals(evs, {"cmd_e"})), 1)
+
+    def test_a_miss_with_host_times_aims_the_next_delete_at_the_middle(self):
+        # gate 88c101b81 (2026-12-07): the materialization ran 30 ms; an eviction picked 0.2 s after its middle
+        mat = {"pickedAt": iso(1000.300), "finishedAt": iso(1000.330)}
+        off, win = te.aim(mat, [{"pickedAt": iso(1000.515)}])
+        self.assertAlmostEqual(off, 0.2, places=3)
+        self.assertAlmostEqual(win, 0.03, places=3)
+        self.assertEqual(te.next_delay(0.5, {"dir": -1, "offset_s": off}), 0.3)
+        # 0.1 s before the middle: 0.1 s later, not doubled
+        self.assertEqual(te.next_delay(0.25, {"dir": 1, "offset_s": -0.1}), 0.35)
+        self.assertEqual(te.aim(mat, []), (None, None))
+        self.assertEqual(te.aim({"pickedAt": None}, [{"pickedAt": iso(1.0)}]), (None, None))
+
+    def test_a_materialization_that_answered_first_puts_the_next_delete_inside_its_answer(self):
+        self.assertEqual(te.next_delay(0.5, {"dir": -1, "answer_s": 0.08}), 0.04)
+        self.assertEqual(te.next_delay(0.05, {"dir": -1, "answer_s": 0.4}), 0.025)   # never later than halving
+        self.assertEqual(te.next_delay(0.5, {"dir": -1, "answer_s": 0.0}), 0.01)     # held to MIN_DELAY_S
+        self.assertEqual(te.next_delay(0.125, {"dir": 1}), 0.25)                     # no times: doubled
+
+    def test_a_short_window_grows_the_next_patch(self):
+        self.assertEqual(te.next_patch_mb(128, 0.03), te.MAX_PATCH_MB)    # 30 ms needs 10x: held to the cap
+        self.assertEqual(te.next_patch_mb(128, 0.2), 192)                # 0.3 / 0.2 of 128
+        self.assertEqual(te.next_patch_mb(100, 0.29), 104)               # rounded up
+        self.assertEqual(te.next_patch_mb(128, 0.5), 128)                # wide enough: unchanged
+        self.assertEqual(te.next_patch_mb(256, None), 256)               # no times: unchanged
+        self.assertEqual(te.next_patch_mb(0, 0.01), 0)                   # the fake's empty patch stays empty
 
     def test_a_miss_says_which_way_the_next_delete_moves(self):
         mat, ev = self.rows()

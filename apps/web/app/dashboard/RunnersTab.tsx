@@ -316,10 +316,13 @@ export function RunnersSubnav({ api, active, onOpen }) {
     const tabs = shownTabs(k, setup);
     return tabs.length ? row(k, label, curGroup === k, () => go(tabs[0][0])) : null;
   };
-  const running = setup?.running || 0, queued = setup?.queued || 0;
-  const connected = setup?.connected !== false;
+  // Nothing until the org's setup is known. Guessing "connected" drew every page for a moment, then cut the list
+  // to "Get started" for an org with no GitHub linked (owner report 12-07).
+  if (!setup) return null;
+  const running = setup.running || 0, queued = setup.queued || 0;
+  const connected = setup.connected;
   return h('ul', { className: 'dx-rail-sub', 'aria-label': 'Runners' },
-    setup && !setup.complete && row('start', 'Get started', s.section === 'start', () => go('start'), `${setup.done}/4`),
+    !setup.complete && row('start', 'Get started', s.section === 'start', () => go('start'), `${setup.done}/4`),
     connected && RAIL.flat().map(slot),
     connected && row('settings', 'Settings', curGroup === 'settings', () => go('repositories')),
     connected && row('migrate', 'Migrate a repository', s.section === 'migrate', () => go('migrate')),

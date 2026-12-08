@@ -6,6 +6,8 @@ description: Read and write a volume's files without a sandbox, from the API, an
 
 Every volume is reachable without a sandbox. Use the files API for single files, any S3 client for bulk data, and a connected bucket to import or export objects.
 
+To work on a volume with your own tools, [mount it on your machine](volumes-mount.md).
+
 Browse and edit a volume's files in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes). Open the volume, then its **Files** tab.
 
 ## Read and write files
@@ -57,7 +59,20 @@ How a large file gets in depends on the volume's type.
 | SDK `files.upload`, `files.copy` | No | Yes |
 | `pt vol cp` | Files up to 8 MiB | Files and directories, any size |
 
-On a shared volume, put larger files through a mount or the [S3 API](#use-any-s3-client). On a block volume, `files.upload` sends a whole directory and skips data the volume already holds.
+On a shared volume, put larger files through a mount ([on your machine](volumes-mount.md) or in a sandbox) or the [S3 API](#use-any-s3-client). On a block volume, `files.upload` sends a whole directory and skips data the volume already holds.
+
+### Make links and change attributes
+
+On a shared volume, make a symbolic link, or change a file's mode or modification time without rewriting it. Block volumes answer `422 block_unsupported`.
+
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/data/files/symlink" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"path": "/bin/latest", "target": "run.sh"}'
+curl -X PATCH "$PT_API_URL/v1/volumes/data/files" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"path": "/bin/run.sh", "mode": "755", "mtime_ms": 1700000000000}'
+```
+
+Every listed file on a shared volume carries its `version`, the same value as its read `ETag`. Pass it as `If-Match` on a write to replace only that version.
 
 ### Save several changes as one version
 
@@ -183,4 +198,5 @@ A sync copies changes. It does not mirror deletes.
 | `payload_too_large` | 413 | A single write was over 64 MiB. Use `files.upload` on a block volume. |
 | `file_too_large` | 413 | The file is larger than the volume. |
 | `sharedfs_unsupported` | 422 | `upload` and `copy` work on block volumes only. |
+| `block_unsupported` | 422 | `POST /files/symlink` and `PATCH /files` work on shared volumes only. |
 | `source_too_large` | 413 | The bucket sync would move more than one run allows. Use a narrower `prefix`. |

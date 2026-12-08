@@ -29,6 +29,7 @@
     "---Volumes---",
     "volumes",
     "volumes-files",
+    "volumes-mount",
     "volumes-history",
     "---Browsers---",
     "browsers",

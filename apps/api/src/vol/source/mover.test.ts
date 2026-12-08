@@ -1,14 +1,14 @@
 // A sync run end to end over in-memory sides: import, edit, export,
 // conflicts, deletes never copied, restarts, a head that moves, the caps.
 import { describe, expect, test } from 'bun:test';
-import { runExport, runImport, RUN_MAX_OBJECTS, type MoverDeps, type Progress } from './mover';
+import { GONE_REASON, PAGE_KEYS, runExport, runImport, runVerify, RUN_MAX_OBJECTS, type Checkpoint, type MoverDeps, type Progress } from './mover';
 import { MemBucket, MemRecords, MemVolume } from './testDoubles';
 
 function rig(prefix = 'data/') {
   const bucket = new MemBucket();
   const volume = new MemVolume();
   const records = new MemRecords();
-  const total: Required<Progress> = { copied: 0, copiedBytes: 0, unchanged: 0, skipped: 0, conflicts: 0, failed: 0, problems: [] };
+  const total: Required<Omit<Progress, 'checkpoint' | 'summary'>> = { copied: 0, copiedBytes: 0, unchanged: 0, skipped: 0, conflicts: 0, failed: 0, problems: [] };
   const deps: MoverDeps = {
     bucket, volume, records, prefix,
     progress: async (p) => {
@@ -158,13 +158,120 @@ describe('import', () => {
     expect(Buffer.compare(Buffer.from(r.volume.file('big.bin')!.bytes), Buffer.from(big))).toBe(0);
   });
 
-  test('more objects than the cap is refused before any byte moves', async () => {
+  test('a large bucket is imported page by page: records and volume state are read per page, never whole', async () => {
+    const r = rig('');
+    r.bucket.pageSize = PAGE_KEYS;
+    const n = 2 * PAGE_KEYS + 37;
+    for (let i = 0; i < n; i++) r.bucket.set(`d${i % 7}/k${String(i).padStart(6, '0')}`, `v${i}`);
+    const cps: Checkpoint[] = [];
+    const progress = r.deps.progress;
+    r.deps.progress = async (p) => { if (p.checkpoint) cps.push(p.checkpoint); await progress(p); };
+    expect(await runImport(r.deps)).toBe('done');
+    expect(r.total.copied).toBe(n);
+    expect(Math.max(...r.records.gets)).toBeLessThanOrEqual(PAGE_KEYS);
+    expect(r.volume.lookups).toBe(3);
+    expect(cps.map((c) => c.scanned)).toEqual([PAGE_KEYS, 2 * PAGE_KEYS, n]);
+    expect(cps.at(-1)).toMatchObject({ token: null, lastKey: [...r.bucket.objects.keys()].sort().at(-1) });
+    // far more than the old 10,000-object cap is no longer refused: nothing in the run is bounded by the bucket's size
+    expect(RUN_MAX_OBJECTS).toBe(10_000);
+  });
+
+  test('a run yields after its time slice at a checkpoint, and the next run resumes there: every object once', async () => {
+    const r = rig('');
+    r.bucket.pageSize = 10;
+    for (let i = 0; i < 95; i++) r.bucket.set(`k${String(i).padStart(3, '0')}`, `v${i}`);
+    let cp: Checkpoint | null = null;
+    let t = 0;
+    const progress = r.deps.progress;
+    const deps = (): MoverDeps => ({
+      ...r.deps, sliceMs: 25, now: () => (t += 10), checkpoint: cp,
+      progress: async (p) => { if (p.checkpoint) cp = p.checkpoint; await progress(p); },
+    });
+    const ends: string[] = [];
+    for (let i = 0; i < 20; i++) { const e = await runImport(deps()); ends.push(e); if (e === 'done') break; }
+    expect(ends.at(-1)).toBe('done');
+    expect(ends.filter((e) => e === 'yield').length).toBeGreaterThan(2);
+    expect(r.total.copied).toBe(95);
+    expect(r.total.unchanged).toBe(0);
+    expect(cp!.scanned).toBe(95);
+  });
+
+  test('a page of more than one batch yields between its batches once the slice is out; the next run lists the page again and copies only the rest', async () => {
     const r = rig('');
     r.bucket.pageSize = 1000;
-    for (let i = 0; i <= RUN_MAX_OBJECTS; i++) r.bucket.objects.set(`k${i}`, { bytes: new Uint8Array(1), etag: 'e', lastModified: new Date(), meta: {} });
-    await expect(runImport(r.deps)).rejects.toMatchObject({ code: 'source_too_large' });
-    expect(r.bucket.gets).toBe(0);
-    expect(r.volume.writes).toBe(0);
+    for (let i = 0; i < 1000; i++) r.bucket.set(`k${String(i).padStart(4, '0')}`, `v${i}`);
+    let cp: Checkpoint | null = null;
+    const progress = r.deps.progress;
+    const deps = (): MoverDeps => ({
+      ...r.deps, sliceMs: 0, checkpoint: cp,
+      progress: async (p) => { if (p.checkpoint) cp = p.checkpoint; await progress(p); },
+    });
+    // Before: the page ran to its end whatever the slice (one page of large objects can take hours).
+    expect(await runImport(deps())).toBe('yield');
+    expect([r.total.copied, r.volume.writes, cp]).toEqual([500, 1, null]);
+    expect(await runImport(deps())).toBe('done');
+    expect([r.total.copied, r.total.unchanged, r.volume.writes]).toEqual([1000, 500, 2]);
+    expect(cp!.scanned).toBe(1000);
+  });
+
+  test('a continuation token the bucket refuses falls back to start-after the last key', async () => {
+    const r = rig('');
+    for (let i = 0; i < 7; i++) r.bucket.set(`k${i}`, `v${i}`);
+    r.bucket.rejectTokens = true;
+    expect(await runImport({ ...r.deps, checkpoint: { token: 'tok:k2', lastKey: 'k2', scanned: 3, scannedBytes: 6 } })).toBe('done');
+    // k0..k2 were before the checkpoint: this run copies the rest only
+    expect(r.total.copied).toBe(4);
+    expect(r.volume.text('k3')).toBe('v3');
+    expect(r.volume.text('k0')).toBeUndefined();
+  });
+
+  test('an object deleted after it was listed (a lifecycle rule) is a report line, and the run goes on', async () => {
+    const r = rig();
+    r.bucket.set('data/a.txt', 'a');
+    r.bucket.set('data/expired.txt', 'x');
+    r.bucket.set('data/c.txt', 'c');
+    r.bucket.beforeGet = (k) => { if (k === 'data/expired.txt') r.bucket.objects.delete(k); };
+    expect(await runImport(r.deps)).toBe('done');
+    expect(r.volume.text('a.txt')).toBe('a');
+    expect(r.volume.text('c.txt')).toBe('c');
+    expect(r.total.copied).toBe(2);
+    expect(r.total.problems).toContainEqual({ path: '/expired.txt', reason: GONE_REASON });
+    expect(GONE_REASON).toStartWith('source_object_gone');
+  });
+
+  test('the object\'s Content-Type is kept on its record', async () => {
+    const r = rig();
+    r.bucket.set('data/p.json', '{}').contentType = 'application/json';
+    await runImport(r.deps);
+    expect(r.records.records.get('data/p.json')!.contentType).toBe('application/json');
+  });
+});
+
+describe('verify', () => {
+  test('counts and bytes match, MD5 for plain ETags, SHA-256 for multipart ones; each mismatch is reported', async () => {
+    const r = rig();
+    r.bucket.set('data/same.txt', 'same');
+    r.bucket.set('data/multi.bin', 'multipart body');
+    r.bucket.set('data/edited.txt', 'abcd');
+    r.bucket.set('data/missing.txt', 'm');
+    r.bucket.set('data/short.txt', 'longer');
+    await runImport(r.deps);
+    r.bucket.objects.get('data/multi.bin')!.etag = 'e'.repeat(32) + '-3';
+    r.records.records.get('data/multi.bin')!.etag = 'e'.repeat(32) + '-3';
+    r.volume.edit('edited.txt', 'abce', r.volume.file('edited.txt')!.mtime);
+    r.volume.edit('missing.txt', null);
+    r.volume.edit('short.txt', 'short');
+    const writes = r.volume.writes;
+    const sums: Record<string, number> = {};
+    const progress = r.deps.progress;
+    r.reset();
+    const end = await runVerify({ ...r.deps, progress: async (p) => { for (const [k, v] of Object.entries(p.summary ?? {})) sums[k] = (sums[k] ?? 0) + v; await progress(p); } });
+    expect(end).toBe('done');
+    expect(sums).toMatchObject({ objects: 5, missing: 1, size_mismatch: 1, content_mismatch: 1, md5_checked: 2, sha256_checked: 2 });
+    expect(sums.bytes).toBe(4 + 14 + 4 + 1 + 6);
+    expect(r.total).toMatchObject({ unchanged: 2, failed: 3, copied: 0 });
+    expect(r.total.problems.map((p) => p.path).sort()).toEqual(['/edited.txt', '/missing.txt', '/short.txt']);
+    expect(r.volume.writes).toBe(writes);
   });
 });
 

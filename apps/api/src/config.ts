@@ -276,8 +276,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browserInstantRelease: one org's DELETE /v1/browsers/:id answers before its sandbox goes (browserInstantReleaseEnabled).
 // browserFitWindow: a person in control of one org's browser gets its window sized to their view (browserFitWindowEnabled).
 // directRouting: one org's previews and browser CDP connections may reach the sandbox's host directly (directRoutingEnabled).
+// browserFastClaim: one org's warm-pool claims take fewer database round trips (browserFastClaimEnabled).
 // inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'directRouting']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -334,6 +335,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserInstantRelease',
   // A person's window for one org's browsers: flags.browser_fit_window, browserFitWindowEnabled().
   'browserFitWindow',
+  // Fewer database round trips on one org's warm-pool claims: flags.browser_fast_claim, browserFastClaimEnabled().
+  'browserFastClaim',
   // Direct routing to the sandbox's host for one org: flags.direct_routing, directRoutingEnabled().
   'directRouting',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
@@ -412,6 +415,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Browsers: the hosts one org's browser creates and warm-pool fills try first, in place of
   // browsers.prefer_hosts (browserPreferHostsFor, browsers/preferHosts.ts). [] = no preference for it.
   'browserPreferHosts',
+  // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
+  'browserRegion',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
   'browserVcpu',
   // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
@@ -604,6 +609,12 @@ export function validateOrgOverrides(v: unknown): string | null {
       if (field === 'browserPreferHosts') {
         const bad = preferHostsError(raw);
         if (bad) return `${at}.browserPreferHosts ${bad}`;
+        continue;
+      }
+      if (field === 'browserRegion') {
+        // A public region's name ("us-east"); whether the org may use it is read at the create
+        // (orgMayUseRegion), so a grant taken away later turns the default off instead of failing creates.
+        if (typeof raw !== 'string' || !/^[a-z][a-z0-9-]{1,31}$/.test(raw)) return `${at}.browserRegion must be a region name like "us-east", got ${j(raw)}`;
         continue;
       }
       if (field === 'browserWarmPoolSize') {
@@ -1235,6 +1246,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'stopsnap.local_ttl_min': { type: 'number', default: 60, min: 5, max: 1440, category: 'storage', description: 'Minutes a stopped sandbox keeps its pushed memory image on its host before the steady-state sweep drops it (POST /internal/hosts/:id/evictable-stop-snaps with steady: true). The host only lets this apply while its data disk is below 75%; above that it falls back to 15 min by itself, and at 85% the pressure path drops anything pushed and older than 5 min. 15 (the old constant) sent ~96% of starts through the S3 fetch; 60 keeps 91% of next-starts local at +195-245 GiB average per host (24 h replay, 2026-10-16). Lower it to shed disk in seconds, no host roll. Read per call.' },
   'storage.cas_sweep_shard_workers': { type: 'number', default: 1, min: 1, max: 32, category: 'storage', description: 'CAS chunk sweep (casGC.ts chunk pass): how many of the 256 two-hex key shards are listed and quarantined at once. Default 1 = the throughput the single sequential pass had; raise it deliberately, one step at a time. One sequential listing quarantined ~35 objects/s on prod 2026-11-05 against ~170/s of new orphans (308 M orphans, ~86 TB, had piled up). Each worker runs its own copy-then-batch-delete quarantine at storage.cas_quarantine_copy_concurrency, so the sweep issues up to workers x concurrency S3 requests at once against the bucket every host also uses: raise it in steps and watch for SlowDown in journalctl -u platinum-cas-gc and host upload latency. Read when the chunk pass starts.' },
   'storage.cas_trash_purge_min_age_days': { type: 'number', default: 7, min: 2, max: 30, category: 'storage', description: 'Days a chunk must sit in chunks-trash/ before the CAS sweep may purge it. The age floor is a margin, not the protection: a chunk any live manifest references is never purged at any age, and a writer never dedups against trash, so this only needs to outlast any upload or restore in flight. It is also what trash costs in steady state, one day of it per day of floor (prod 2026-11-05: ~6 TB of new garbage a day). Also caps the archive memory drop undo: its chunks are only sure to exist within this many days of the drop. Read at the start of each trash purge. Floor 2. IRREVERSIBLE once purged.' },
+  'storage.vol_source_concurrency': { type: 'number', default: 4, min: 1, max: 32, category: 'storage', description: 'Connected buckets (vol/source): objects one sync run fetches and writes at once, and folders it looks up at once. Every byte of a run flows through the control plane, so this times RUNS_PER_PROCESS (2) is the transfers one control plane carries for syncs. Read when a run is claimed.' },
   'storage.cas_quarantine_copy_concurrency': { type: 'number', default: 24, min: 1, max: 128, category: 'storage', description: 'CAS chunk sweep: concurrent copy-to-trash + mtime re-check requests per shard worker (was the constant QUARANTINE_COPY_CONCURRENCY = 24). Read before every batch, and the sweep refreshes config, so lowering this slows a running sweep within a config refresh plus one batch. storage.cas_sweep_shard_workers is read once, when the chunk pass starts. With storage.cas_sweep_autothrottle on this is the ceiling, not the width.' },
   'storage.cas_sweep_max_pass_days': { type: 'number', default: 7, min: 1, max: 365, category: 'storage', description: 'CAS chunk sweep: raise capabilityLost cas.gc.behind when no full pass over the 256 shards has completed for this many days. Prod 2026-11-05: a pass took weeks and nothing said so. Read at the end of each run. Raise it while a known backlog drains so the alert keeps meaning something.' },
   'storage.cas_sweep_catchup': { type: 'boolean', default: false, category: 'storage', description: 'CAS chunk sweep: while a pass is incomplete, start the next run at the next hourly tick instead of waiting for 04:00 UTC. Off: exactly one run a day. On: runs follow each other until the pass completes, then the daily cadence resumes; a run that failed backs off 2 h, 4 h, 8 h, 16 h, then a day. A run is capped at 12 h, so one a day sweeps at most half the time while garbage arrives around the clock. Read by every tick (scripts/cas-sweep-tick.ts). Global: it applies to every region.' },
@@ -1363,6 +1375,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.browser_instant_release': { type: 'boolean', default: false, category: 'flags', description: 'Instant release (browsers/service.ts deleteBrowser): DELETE /v1/browsers/:id marks the browser deleted and answers 200 {status: "deleting"} at once, and its sandbox is deleted right after, in the background, through DELETE /v1/sandboxes/:id as before (so its billing ends when it did before: the sandbox delete starts at the same point). A read shows "deleting" until the sandbox is gone, then "deleted"; browser.deleted is recorded once it is. A teardown that did not land (the process stopped, the sandbox delete refused) is retried by the region leader\'s 5-minute browser sweep (retryLostReleases). A persist, recorded or failed browser, a repeated DELETE, and the expiry sweep keep the synchronous delete. Off (the default): every DELETE waits for the sandbox delete and answers "deleted", as before. Per-org: limits.org_overrides[orgId].browserInstantRelease = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.direct_routing': { type: 'boolean', default: false, category: 'flags', description: 'Direct routing (apps/edge/src/directRouting.ts, directListener.ts; apps/api/src/directRouting.ts): a preview or a browser\'s CDP connection may go straight to the host that runs the sandbox, on the host edge\'s TLS listener (`<port>-<sandbox>.<host>.<PT_DIRECT_SUFFIX>`, a registrable domain of its own: one inside the dashboard\'s, the API\'s or the previews\' domain is refused, directSuffix.ts), instead of through the region\'s control plane, saving the CP hop on every round trip. The host edge admits only a preview token it can verify, then asks this control plane once per connection (POST /internal/hosts/self/direct-admit: this grant, the sandbox placed on that host, the port\'s exposure and generation, the revocation list, an active handoff, a restricted browser not yet current, a session that ends on idle), meters what it serves and holds every open socket to its grant (POST /internal/hosts/self/direct-sync every 2 s; a socket unconfirmed for 30 s closes); a handoff closes the browser\'s direct sockets before the person\'s input opens. Off (the default): every direct admission is refused (direct-not-granted) and open direct sockets close at the next sync; the control-plane URLs are unchanged either way. Per-org: limits.org_overrides[orgId].directRouting = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.browser_fit_window': { type: 'boolean', default: false, category: 'flags', description: 'A person\'s window (browsers/liveRelay.ts Platinum.fitWindow, guest/cdp-proxy.cjs part 10): while a person holds a handoff (the dashboard\'s Take control, a handoff\'s own live link), the page they see sends the size of its visible area and the browser\'s window is resized to it for real (Browser.setWindowBounds: screen.* never moves), so the page renders 1:1 with no bars; clamped to the fingerprint\'s screen work area and to a viewport of at most 1920x1080, never below an 800x600 window, the area\'s shape kept where it can be. The window\'s own size comes back before the handoff ends (whichever process ends it, before its end lets the agent act), and by the guest itself 2 s before a handoff times out. A view link is refused it, by the relay; so is any link but the handoff\'s own or a drive link naming the active handoff (drive links are minted only with the org\'s own credentials; the dashboard holds one), and a headful browser. Fits of one handoff run one at a time, 400 ms apart at least, each marked on the handoff\'s row first (a fit after its end is refused on any process). The guest keeps the windows it owes in its runtime directory (a proxy started again still owes them) and tries again until they are back; a restore counts only once every window is. Off (the default): Platinum.fitWindow is refused and Platinum.getLiveInfo says fit_window false, and every view keeps scaling the page to fit, as before. A window already fitted is still put back after this goes off. Needs a template built with it (a guest that predates it refuses). Per-org: limits.org_overrides[orgId].browserFitWindow = true turns one org on while this is off, false turns one org off while it is on.' },
+  'flags.browser_fast_claim': { type: 'boolean', default: false, category: 'flags', description: 'PERF (browsers/warmPool.ts claimPooled, browsers/service.ts claimFromPool): a POST /v1/browsers served from the warm pool waits for fewer sequential database round trips. (1) The browser template read is kept 5 s (ready rows only, refreshed in the background once half that old), as a sandbox create keeps its template; a create with an Idempotency-Key reads it beside its replay read. (2) The claim is one round trip: BEGIN, the org\'s admission lock, the credit gate (billingGate.ts creditGateRefusal, the same verdict as creditGateBlockReason), for a managed-proxy bucket the residential pay check (residentialGrants.ts residentialPaidRefusal), the claim, the room check, the claimed row and its CDP exposure read back, and COMMIT, all sent together; any refusal fails its statement, so the COMMIT rolls back and the create takes the regular path, as before. (3) The answer and its CDP URL are built from that read-back, with no read after COMMIT. (4) A claim that applies a viewport or CAPTCHA solving first hands the browser out in one round trip (its ready mark, billing start and events in one transaction); if that transaction fails, the hand-out runs step by step as before. Plain claim: 4 round trips before, 1 after; viewport claim 8 before, 3 after (warmPool.fastClaim.int.test.ts). OFF (default) = every step exactly as before. Per org: limits.org_overrides[org].browserFastClaim (true/false) wins over this for that org.' },
   'flags.captcha_solving_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Browsers: CAPTCHA solving (browsers/captcha.ts) for the orgs granted it with limits.org_overrides[org].captchaSolving = true; no org has it otherwise. Off: a create that asks for captcha answers 403 captcha_solving_not_enabled, POST /v1/browsers/:id/captcha/solve answers the same, and every agent already running is refused its solves (captcha.failed, solver_unavailable), leaving its pages alone. Needs PT_CAPTCHA_SOLVER_KEY and PT_CAPTCHA_SOLVER_URL.' },
   'flags.browser_auto_mode_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Browsers: mode "auto" (browsers/auto.ts) for the orgs granted it with limits.org_overrides[org].browserAuto = true; no org has it otherwise, and never a browser from a saved profile (400 auto_mode_profile: a profile keeps its egress for life). An auto browser starts on its datacenter address; when a site blocks it (the guest agent\'s verdict from the page\'s status and its bot manager\'s markers) it moves to a residential exit checked from the control plane to answer from its country (the exit race; none: it stays direct), keeps hosts that load directly off the exit, puts a host blocked twice on the exit back direct (capped), goes back direct after clean loads of sites that never needed the exit, solves CAPTCHAs when the org also has captchaSolving, and remembers per host what a move cured (browser_site_routes). At most 6 changes per browser, failed ones included. Off: a create with mode "auto" answers 403 auto_mode_not_enabled, running auto browsers keep the egress they have (their agents are refused further changes), and nothing more is remembered.' },
   'browsers.captcha_max_solves_per_browser': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves (pending and solved) one browser may ask for in its life, unless its create sets a lower captcha.max_solves. Over it: no solve, captcha.limit_reached (scope browser), the page left alone.' },
@@ -1892,6 +1905,7 @@ export const K = {
   PEER_REPLICA_FANOUT: 'storage.peer_replica_fanout',
   CAS_SWEEP_SHARD_WORKERS: 'storage.cas_sweep_shard_workers',
   CAS_QUARANTINE_COPY_CONCURRENCY: 'storage.cas_quarantine_copy_concurrency',
+  VOL_SOURCE_CONCURRENCY: 'storage.vol_source_concurrency',
   CAS_SWEEP_MAX_PASS_DAYS: 'storage.cas_sweep_max_pass_days',
   CAS_SWEEP_CATCHUP: 'storage.cas_sweep_catchup',
   CAS_SWEEP_AUTOTHROTTLE: 'storage.cas_sweep_autothrottle',
@@ -1937,6 +1951,7 @@ export const K = {
   BROWSER_ACTION_SPEED: 'flags.browser_action_speed',
   BROWSER_INSTANT_RELEASE: 'flags.browser_instant_release',
   BROWSER_FIT_WINDOW: 'flags.browser_fit_window',
+  BROWSER_FAST_CLAIM: 'flags.browser_fast_claim',
   DIRECT_ROUTING: 'flags.direct_routing',
   APPS_ENABLED:     'flags.apps_enabled',
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
@@ -3099,6 +3114,22 @@ export function browserPreferHostsFor(orgId: string | null | undefined): string[
   } catch { return []; }
 }
 
+/** The shape of a region name in limits.org_overrides[org].browserRegion. */
+export const BROWSER_REGION_RE = /^[a-z][a-z0-9-]{1,31}$/;
+
+/**
+ * The region one org's browser creates land in when they name none: limits.org_overrides[org].browserRegion,
+ * or null (unset, malformed, or a config read that fails), when a create lands where it always has (its
+ * template's region, regions.ts landingRegionFor). Never throws.
+ */
+export function browserRegionFor(orgId: string | null | undefined): string | null {
+  if (!orgId) return null;
+  try {
+    const own = (cfgJson<Record<string, { browserRegion?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserRegion;
+    return typeof own === 'string' && BROWSER_REGION_RE.test(own) ? own : null;
+  } catch { return null; }
+}
+
 /** A browser's RAM per vCPU (browsers/image.ts browserSpec: 1 GiB per vCPU, as the default 2 vCPU, 2 GiB). */
 export const BROWSER_RAM_MB_PER_VCPU = 1024;
 
@@ -3347,6 +3378,21 @@ export function browserFitWindowEnabled(orgId: string | null | undefined): boole
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.BROWSER_FIT_WINDOW); } catch { return false; }
+}
+
+/**
+ * Fast claim (flags.browser_fast_claim, default off) for one org's warm-pool creates: the org's explicit
+ * browserFastClaim override, else the flag. `true` turns one org on while the flag is off; `false` turns
+ * one org off while it is on. Never throws: a broken map reads as the flag, a broken flag as off.
+ */
+export function browserFastClaimEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserFastClaim?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserFastClaim; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.BROWSER_FAST_CLAIM); } catch { return false; }
 }
 
 /**
