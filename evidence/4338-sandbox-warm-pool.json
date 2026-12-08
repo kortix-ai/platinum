@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "sandbox-warm-pool",
  "pr": 4338,
- "commit": "e0ba87bb8270a21b32247f54b3c49610a9c94d3b",
+ "commit": "80bcfb042e81297e903af8c40b5227528b2f591c",
  "claim": "A plain create of an org granted sandboxWarmPool takes a ready sandbox its region made ahead and answers in 3 sequential database round trips with via: pool, instead of a restore or cold boot.",
  "metrics": [
   {
@@ -61,7 +61,7 @@
  "eval": [
   {
    "kind": "ci",
-   "commit": "e0ba87bb8270a21b32247f54b3c49610a9c94d3b",
+   "commit": "80bcfb042e81297e903af8c40b5227528b2f591c",
    "result": "pass",
    "detail": "Local CI-equivalent run on this commit: sandboxPool unit 9 pass, sandboxPool integration 11 pass, browser warm pool 33 pass, tsc --noEmit -p apps/api exit 0.",
    "source": "cd apps/api && bun test src/sandboxPool.test.ts && DATABASE_URL=... bun test src/sandboxPool.int.test.ts src/browsers/warmPool.int.test.ts src/browsers/warmPool.guard.test.ts && bunx tsc --noEmit"
