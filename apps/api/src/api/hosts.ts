@@ -38,7 +38,7 @@ import {
   LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
   type StartRestoreInfo,
 } from '../startRestore';
-import { rateAllow } from '../rateLimit';
+import { clientIp, rateAllow } from '../rateLimit';
 import { peerGroupsForHost, resetPeerGroupCache } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -1970,6 +1970,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
+    // The address this host's authenticated heartbeat arrives from: the only one the direct
+    // listeners exempt for it (directFleet.ts), never the address it reports about itself.
+    void import('../directFleet').then(({ noteHostAddress }) => noteHostAddress(id, clientIp(c.req.raw.headers))).catch(() => {});
     const body = parseHostHeartbeatBody(await c.req.json(), id);
     if (body.heldCommands) void failVolCommandsOfDeadAgent(id, body.heldCommands);
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
@@ -6521,11 +6524,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await syncDirect(hostId, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
-  // The fleet's public addresses (direct-listener-rules.sh direct_fleet4): every tenant on a host
-  // egresses through its one address, so the host's direct listener exempts them from its
-  // per-address connection cap (they keep the per-network and total caps, and each tenant its
-  // org's WebSocket cap). Read by infra/scripts/ensure-direct-fleet-set.sh, as root, every 5 min.
-  // Lost and gone hosts are not in it: their address may be someone else's by now.
+  // The fleet's addresses (direct-listener-rules.sh direct_fleet4): every tenant on a host egresses
+  // through its one address, so the host's direct listener gives fleet addresses their own bucket
+  // instead of the per-address cap. Read by infra/scripts/ensure-direct-fleet-set.sh, as root, every
+  // 5 min. Only the addresses ready, draining or quarantined hosts' authenticated heartbeats came
+  // from in the last 15 min (directFleet.ts), never a row's self-reported public_ip.
   .get('/:id/direct-fleet', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
@@ -6539,9 +6542,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       c.header('Retry-After', String(spreadRetryAfterSeconds(10)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }
-    const rows = await db.execute(sql`SELECT DISTINCT public_ip FROM hosts WHERE state NOT IN ('gone', 'lost') AND public_ip IS NOT NULL AND public_ip <> ''`);
-    const list = (Array.isArray(rows) ? rows : (rows as { rows?: any[] }).rows ?? []) as { public_ip: string }[];
-    const v4 = list.map((r) => String(r.public_ip).trim()).filter((ip) => /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(ip)).sort();
+    const { fleetAddresses } = await import('../directFleet');
+    const v4 = await fleetAddresses();
     return c.json({ v4 });
   })
   // RUNNER CACHE BINDING (apps/runner-cache): the host's runner cache asks,

@@ -29,7 +29,7 @@
 //     this region's records of hosts that are gone are deleted, those pointing at an old address
 //     are moved, and rows of hosts that are gone are forgotten.
 
-import { createECDH, createHash, createPrivateKey, hkdfSync, X509Certificate, type KeyObject } from 'node:crypto';
+import { createECDH, createHash, createHmac, createPrivateKey, hkdfSync, X509Certificate, type KeyObject } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from './db/client';
@@ -37,7 +37,7 @@ import { hosts } from './db/schema';
 import { cfgBool, K } from './config';
 import { accountKeyFromPem, jwkThumbprint, LETS_ENCRYPT, makeAcme, type Dns01 } from './acme';
 import { getDomain } from 'tldts';
-import { caaCommentInstall, caaValue, claimValue, directRecordComment, makeCloudflareDns, parseClaim, parseRecordComment, randomCase, waitForTxt, type DnsRecord, type RecordTag } from './cloudflareDns';
+import { caaValue, claimValue, directRecordComment, makeCloudflareDns, parseClaim, parseRecordComment, randomCase, waitForTxt, type DnsRecord, type RecordTag } from './cloudflareDns';
 import { directSuffixConfig } from './directSuffix';
 import { PT_REGION } from './cpRegion';
 import { directHostLabel, directWildcard } from '../../edge/src/directRouting';
@@ -87,7 +87,7 @@ export function acmeAccountKey(env: Record<string, string | undefined>): KeyObje
 }
 
 export type DirectCertConfig =
-  | { ok: true; token: string; zone: string; suffix: string; installation: string; directoryUrl: string; accountKey: KeyObject; contact?: string[] }
+  | { ok: true; token: string; zone: string; suffix: string; installation: string; installationSecret: string; directoryUrl: string; accountKey: KeyObject; contact?: string[] }
   | { ok: false; why: string };
 
 export function directCertConfig(env: Record<string, string | undefined> = process.env): DirectCertConfig {
@@ -108,13 +108,19 @@ export function directCertConfig(env: Record<string, string | undefined> = proce
   if (!/^[a-z0-9][a-z0-9-]{2,39}$/.test(installation)) {
     return { ok: false, why: 'PT_DIRECT_INSTALLATION_ID is unset or not 3-40 of [a-z0-9-]: without it this control plane\'s DNS records cannot be told from another lane\'s, so it orders and reconciles nothing' };
   }
+  // The installation's own secret (claimInstallation): what proves an id's claim is this
+  // installation's, stable across ACME account and PT_SECRETS_KEY rotations. Required.
+  const installationSecret = (env.PT_DIRECT_INSTALLATION_SECRET ?? '').trim();
+  if (installationSecret.length < 32) {
+    return { ok: false, why: 'PT_DIRECT_INSTALLATION_SECRET is unset or shorter than 32 characters: without it this installation cannot prove its claim on PT_DIRECT_INSTALLATION_ID, so it orders and reconciles nothing' };
+  }
   const token = env.PT_CLOUDFLARE_DNS_TOKEN?.trim();
   if (!token) return { ok: false, why: 'PT_CLOUDFLARE_DNS_TOKEN is unset' };
   let accountKey: KeyObject | null = null;
   try { accountKey = acmeAccountKey(env); } catch (e) { return { ok: false, why: `PT_ACME_ACCOUNT_KEY: ${(e as Error).message}` }; }
   if (!accountKey) return { ok: false, why: 'no ACME account key (PT_ACME_ACCOUNT_KEY, or PT_SECRETS_KEY to derive one)' };
   const contact = env.PT_ACME_EMAIL?.trim() ? [`mailto:${env.PT_ACME_EMAIL.trim()}`] : undefined;
-  return { ok: true, token, zone, suffix, installation, directoryUrl: env.PT_ACME_DIRECTORY?.trim() || LETS_ENCRYPT, accountKey, ...(contact ? { contact } : {}) };
+  return { ok: true, token, zone, suffix, installation, installationSecret, directoryUrl: env.PT_ACME_DIRECTORY?.trim() || LETS_ENCRYPT, accountKey, ...(contact ? { contact } : {}) };
 }
 
 // ── the CSR's public key ─────────────────────────────────────────────────────
@@ -271,12 +277,18 @@ export type IssueDeps = {
   remember?: (a: { uri: string; issuer: string }) => Promise<void>;
 };
 
+/** The ACME accounts this installation has ordered with, from this database: the current one and
+ *  those before it (`accounts`, issuer:uri). Only these may appear in the CAA records (authorizedCaa):
+ *  a Cloudflare comment proves nothing, anyone with a zone token can write one. */
+type AccountMemory = { uri: string; issuer: string; accounts?: string[] };
 async function rememberAccount(a: { uri: string; issuer: string }): Promise<void> {
+  const prev = await rememberedAccount().catch(() => null);
+  const accounts = [...new Set([...(prev?.accounts ?? (prev ? [`${prev.issuer} ${prev.uri}`] : [])), `${a.issuer} ${a.uri}`])].slice(-20);
   await db.execute(sql`
-    INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${ACME_ACCOUNT_KEY}, ${JSON.stringify(a)}::jsonb, 'direct-cert', now())
+    INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${ACME_ACCOUNT_KEY}, ${JSON.stringify({ ...a, accounts })}::jsonb, 'direct-cert', now())
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`);
 }
-async function rememberedAccount(): Promise<{ uri: string; issuer: string } | null> {
+async function rememberedAccount(): Promise<AccountMemory | null> {
   const [r] = rowsOf(await db.execute(sql`SELECT value FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`));
   const v = typeof r?.value === 'string' ? JSON.parse(r.value) : r?.value;
   return v && typeof v.uri === 'string' && typeof v.issuer === 'string' ? v : null;
@@ -310,7 +322,7 @@ const defaultMoveA = (n: string, ip: string, c: Extract<DirectCertConfig, { ok: 
   makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix }).upsertA(n, ip, comment).then(() => {});
 
 type Dns = Pick<ReturnType<typeof makeCloudflareDns>, 'upsertA' | 'removeA' | 'listA' | 'deleteA'>
-  & Partial<Pick<ReturnType<typeof makeCloudflareDns>, 'ensureCaa' | 'listCaa' | 'listClaims' | 'addClaim'>>;
+  & Partial<Pick<ReturnType<typeof makeCloudflareDns>, 'ensureCaa' | 'listCaa' | 'listClaims' | 'addClaim' | 'removeClaim' | 'setComment'>>;
 export type CaaResolver = (name: string, zone: string) => Promise<{ issue?: string; issuewild?: string; critical?: number }[]>;
 export type DnsDeps = {
   config?: DirectCertConfig; dns?: Dns; sleep?: (ms: number) => Promise<void>; attempts?: number; region?: string;
@@ -423,21 +435,47 @@ export type ReconcileResult = {
  */
 export const LOST_HOLD_MS = 10 * 60_000;
 
+export const INSTALL_OWNERS_KEY = 'edge.direct.install_owners';
+
+/** The claimant this installation writes: an HMAC of its id under PT_DIRECT_INSTALLATION_SECRET. */
+export function installationOwner(config: Pick<Extract<DirectCertConfig, { ok: true }>, 'installation' | 'installationSecret'>): string {
+  return createHmac('sha256', config.installationSecret).update(`pt-direct-install-owner/v1 ${config.installation}`).digest('base64url').slice(0, 22);
+}
+async function ownersBefore(): Promise<string[]> {
+  const [r] = rowsOf(await db.execute(sql`SELECT value FROM region_state WHERE key = ${INSTALL_OWNERS_KEY}`));
+  const v = typeof r?.value === 'string' ? JSON.parse(r.value) : r?.value;
+  return Array.isArray(v?.owners) ? v.owners.filter((o: unknown): o is string => typeof o === 'string') : [];
+}
+async function rememberOwner(owner: string, before: string[]): Promise<void> {
+  if (before.includes(owner)) return;
+  await db.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${INSTALL_OWNERS_KEY}, ${JSON.stringify({ owners: [...before, owner].slice(-20) })}::jsonb, 'direct-cert', now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`);
+}
+
 /**
- * This deployment's claim on its installation id under the suffix: a TXT record at
- * `_platinum-direct.<suffix>` naming the id and the claimant (a fingerprint of the ACME account key,
- * which is this deployment's own). Another claimant on the same id: refused (two installations
- * sharing an id would take each other's records for their own), nothing is ordered or reconciled.
+ * This installation's claim on its id under the suffix: a TXT record at `_platinum-direct.<suffix>`
+ * naming the id and the claimant (installationOwner: an HMAC of the id under the installation's own
+ * secret, so rotating the ACME account key or PT_SECRETS_KEY changes nothing). A claim on the same id
+ * by a claimant this installation has been before (recorded in its database, or the ACME-key
+ * fingerprint the previous version claimed with) is taken over: replaced by the current one. Any
+ * other claimant: refused (two installations sharing an id would take each other's records for their
+ * own), nothing is ordered or reconciled.
  */
-export async function claimInstallation(config: Extract<DirectCertConfig, { ok: true }>, dns: Pick<Dns, 'listClaims' | 'addClaim'>): Promise<{ ok: true } | { ok: false; why: string }> {
+export async function claimInstallation(config: Extract<DirectCertConfig, { ok: true }>, dns: Pick<Dns, 'listClaims' | 'addClaim' | 'removeClaim'>): Promise<{ ok: true } | { ok: false; why: string }> {
   if (!dns.listClaims || !dns.addClaim) return { ok: true };
-  const owner = jwkThumbprint(config.accountKey).slice(0, 22);
+  const owner = installationOwner(config);
+  const before = await ownersBefore().catch(() => [] as string[]);
+  const ours = new Set([owner, ...before, jwkThumbprint(config.accountKey).slice(0, 22)]);
   const claims = (await dns.listClaims()).map(parseClaim).filter((c): c is NonNullable<typeof c> => !!c && c.install === config.installation);
-  const other = claims.find((c) => c.owner !== owner);
+  const other = claims.find((c) => !ours.has(c.owner));
   if (other) {
-    return { ok: false, why: `PT_DIRECT_INSTALLATION_ID ${config.installation} is claimed under ${config.suffix} by another deployment (owner ${other.owner}, this one ${owner}): give this one its own id` };
+    return { ok: false, why: `PT_DIRECT_INSTALLATION_ID ${config.installation} is claimed under ${config.suffix} by another installation (owner ${other.owner}, this one ${owner}): give this one its own id` };
   }
-  if (!claims.length) await dns.addClaim(claimValue(config.installation, owner));
+  if (!claims.some((c) => c.owner === owner)) await dns.addClaim(claimValue(config.installation, owner));
+  await rememberOwner(owner, before);
+  // This installation's earlier claims (a rotated secret, or the previous version's fingerprint).
+  for (const c of claims) if (c.owner !== owner && dns.removeClaim) await dns.removeClaim(claimValue(c.install, c.owner));
   return { ok: true };
 }
 
@@ -476,7 +514,10 @@ export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileR
       const lbl = old ? directHostLabel(old.hostId) : null;
       if (old && lbl && old.region === me.region && (old.suffix === null || old.suffix === config.suffix) && known.has(old.hostId)
           && r.name.toLowerCase() === directWildcard(lbl, config.suffix)) {
-        await dns.upsertA(r.name, r.content, directRecordComment({ ...me, hostId: old.hostId }));
+        // That record's comment only, by its id: never by name, which would rewrite the first record
+        // of that name and delete the rest (another region's, with a shared hand-picked host id).
+        if (!dns.setComment) { out.untagged++; continue; }
+        await dns.setComment(r, directRecordComment({ ...me, hostId: old.hostId }));
         out.migrated.push(r.name);
         tag = { ...me, hostId: old.hostId };
       } else { out.untagged++; continue; }
@@ -569,11 +610,8 @@ export async function authorizedCaa(config: Extract<DirectCertConfig, { ok: true
     try { await dns.ensureCaa(ours, config.installation, region); }
     catch (e) { alert(`[direct-cert] CAA repair at ${config.suffix} failed: ${(e as Error).message.slice(0, 200)}`); }
   }
-  const accepted = new Set([ours]);
-  if (dns.listCaa) {
-    try { for (const r of await dns.listCaa()) if (caaCommentInstall(r.comment) === config.installation && r.data?.value) accepted.add(r.data.value); }
-    catch { /* our own value is still accepted; others are judged without the listing */ }
-  }
+  // Only accounts this installation recorded in its own database; a record's comment proves nothing.
+  const accepted = new Set([ours, ...(acct.accounts ?? []).map((a) => { const [iss, ...u] = a.split(' '); return caaValue(iss!, u.join(' ')); })]);
   let served: { issue?: string; issuewild?: string }[];
   try { served = await (deps.caa ?? authoritativeCaa)(config.suffix, config.zone); }
   catch (e) {

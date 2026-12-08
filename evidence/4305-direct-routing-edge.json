@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "direct-routing-edge",
   "pr": 4305,
-  "commit": "273d76d007b0fe59bbb4cd5535c68e37bc94e7f5",
+  "commit": "88050cd151d17f9fe6d362a029ff931a825deebc",
   "claim": "A CDP round trip sent straight to the browser's host edge instead of through the region CP: Dev p50 15.83 ms to 14.91 ms, 1200 samples per path, one client.",
   "metrics": [
     {
@@ -100,6 +100,16 @@
       "n_after": 5,
       "where": "local",
       "source": "two network namespaces, kernel 6.8.0-88, the generated rules at 2 per address, 4 per /24: 5 connections from 10.211.0.2. Before: not in direct_fleet4, 2 admitted (per-address cap). After: in direct_fleet4, 4 admitted (held to the /24 cap only)."
+    },
+    {
+      "name": "customer_connections_admitted_beside_a_fleet_host",
+      "unit": "connections",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "two network namespaces, kernel 6.8.0-88, the generated rules at 1 per address, 2 per /24, 3 per fleet address: 4 connections from a fleet address (10.211.0.2, in direct_fleet4), then 1 from a customer address in the same /24. Before (round-4 rules): the fleet address took the /24's 2 and the customer was refused. After: the fleet address got 3 from its own bucket and the customer got in."
     }
   ],
   "tests": [
@@ -117,7 +127,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres 16, migrated, bun test src/directRouting.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On a1445461e the direct-fleet test fails (no such route). Earlier: the round-3 org-bucket test failed on 9f051c6ae, the admission routes did not exist on main."
+      "without_change": "On 14ac9cd58 2 fail: the fleet list was every non-lost host's self-reported public_ip (an installing register could add any), and heartbeats recorded no observed address."
     },
     {
       "id": "apps/api/src/directClose.int.test.ts",
@@ -172,7 +182,7 @@
       "command": "bash infra/test/ensure-direct-listener-firewall.test.sh",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On a1445461e (before the round-4 fixes) it fails: rules and objects were written in separate nft calls (the port uncapped in between), nothing read the live chain back, and fleet addresses were not exempt."
+      "without_change": "On 14ac9cd58 (before the round-5 fixes) it fails: root wrote the transaction to a predictable file under TMPDIR and ran nft -f on it; fleet addresses shared the /24 budget."
     },
     {
       "id": "infra/test/edge-direct-unit.test.sh",
@@ -204,7 +214,7 @@
       "command": "bash infra/test/ensure-direct-fleet-set.test.sh",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On a1445461e the script does not exist: every tenant on a host shared that host's one per-address allowance on every other host's listener."
+      "without_change": "On 14ac9cd58 it fails: the fleet timer was enabled --now on every host, not bound to the direct listener."
     }
   ],
   "eval": [

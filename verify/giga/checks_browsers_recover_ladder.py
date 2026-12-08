@@ -137,3 +137,43 @@ def _loads(ctx, sid):
 
 def _agent_log(ctx, sid):
     return ctx.exec(sid, "grep -a '\\[pt-captcha\\] recover' /var/log/pt-app.log | tail -4 | cut -c1-200")[0].strip().replace("\n", " | ")[:600]
+
+
+# The ladder's per-org grant, checked where no managed proxy exists (the load lane has no residential provider:
+# "residential proxies are not available on this deployment", so browsers.recover_ladder skips there).
+def _ladder_patch(ctx, admin, org, body):
+    import gutil as g
+    code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", body, timeout=30, retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    return code, (b if isinstance(b, dict) else {})
+
+
+@check("browsers.recover_ladder_switch", "browsers", kind="correctness", cost="light", serial=True)
+def recover_ladder_switch(ctx):
+    """The exit ladder's per-org switch: browserBlockLadder is set and read back, a non-boolean is refused, the old
+    value comes back. Makes no sandbox, so it runs on a target with no residential provider."""
+    from checks_browsers import _operator_key
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target: the exit ladder is turned on per org by an override")
+    code, me, _ = ctx.req("GET", "/v1/me")
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}: named no orgId")
+    code, r = _ladder_patch(ctx, admin, org, {"set": {"browserBlockLadder": True}})
+    if code != 200 or not r.get("ok"):
+        raise Fail(f"PATCH org-overrides {{set: {{browserBlockLadder: true}}}} -> {code}: {str(r)[:200]}")
+    old = (r.get("old") or {}).get("browserBlockLadder")
+    try:
+        if (r.get("entry") or {}).get("browserBlockLadder") is not True:
+            raise Fail(f"the org's override entry does not read browserBlockLadder true after the PATCH: {str(r.get('entry'))[:200]}")
+        code, bad = _ladder_patch(ctx, admin, org, {"set": {"browserBlockLadder": "yes"}})
+        if code != 400:
+            raise Fail(f"a non-boolean browserBlockLadder was not refused: {code} {str(bad)[:200]}")
+    finally:
+        body = {"set": {"browserBlockLadder": old}} if isinstance(old, bool) else {"unset": ["browserBlockLadder"]}
+        code, back = _ladder_patch(ctx, admin, org, body)
+        if code != 200 or not back.get("ok"):
+            raise Fail(f"the org override browserBlockLadder was not restored: {code} {str(back)[:200]}")
+        if (back.get("entry") or {}).get("browserBlockLadder") != (old if isinstance(old, bool) else None):
+            raise Fail(f"after the restore the org reads browserBlockLadder={(back.get('entry') or {}).get('browserBlockLadder')!r}, not {old!r}")

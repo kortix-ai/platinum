@@ -15,7 +15,8 @@ const { hostsRoute } = await import('./api/hosts');
 const { K, __setConfigValueForTest } = await import('./config');
 const { requestDirectCert, readCertRecord, directCertConfig, acmeAccountKey, csrSpkiSha256, forgetDirectHost, followHostAddress, reconcileDirectDns, certServes, CERT_KEY_PREFIX } = await import('./directCert');
 const { directRecordComment } = await import('./cloudflareDns');
-const { issueWith, authorizedCaa, claimInstallation, certServes: serves, __resetCaaChecksForTest, CAA_UNREADABLE_ALERT_AFTER, LOST_HOLD_MS, ACME_ACCOUNT_KEY } = await import('./directCert');
+const { issueWith, authorizedCaa, claimInstallation, installationOwner, certServes: serves, __resetCaaChecksForTest, CAA_UNREADABLE_ALERT_AFTER, LOST_HOLD_MS, ACME_ACCOUNT_KEY, INSTALL_OWNERS_KEY } = await import('./directCert');
+const { jwkThumbprint } = await import('./acme');
 const { caaComment, claimValue } = await import('./cloudflareDns');
 // This CP's tag: installation, region, suffix (cloudflareDns.ts directRecordComment).
 const INSTALL = 'pt-int';
@@ -27,7 +28,7 @@ let pg: ReturnType<typeof postgres> | null = null;
 let host = '', label = '';
 // The direct domain is its own registrable domain (directSuffix.ts), in its own zone.
 const SUFFIX = 'h.direct-int.example';
-const config = { ok: true as const, token: 't', zone: 'direct-int.example', suffix: SUFFIX, installation: 'pt-int', directoryUrl: 'https://acme.test/dir', accountKey: acmeAccountKey({ PT_SECRETS_KEY: '6f'.repeat(32) })! };
+const config = { ok: true as const, token: 't', zone: 'direct-int.example', suffix: SUFFIX, installation: 'pt-int', installationSecret: 'x'.repeat(40), directoryUrl: 'https://acme.test/dir', accountKey: acmeAccountKey({ PT_SECRETS_KEY: '6f'.repeat(32) })! };
 const ca = makeTestCa();
 const orders: string[] = [];
 const moves: string[] = [];
@@ -133,13 +134,15 @@ dbTest('the route: a host key as itself only; the row goes with the host', async
 // ── security review of #4309 ──────────────────────────────────────────────────
 
 dbTest('the direct domain: never inside the dashboard\'s, the API\'s or the previews\' domain; the zone is its own', () => {
-  const base = { PT_CLOUDFLARE_DNS_TOKEN: 't', PT_SECRETS_KEY: '6f'.repeat(32), PT_COOKIE_DOMAIN: '.platinum.dev', PT_SBX_DOMAIN: 'sbx.platinum.dev', PT_DIRECT_INSTALLATION_ID: 'pt-int' };
+  const base = { PT_CLOUDFLARE_DNS_TOKEN: 't', PT_SECRETS_KEY: '6f'.repeat(32), PT_COOKIE_DOMAIN: '.platinum.dev', PT_SBX_DOMAIN: 'sbx.platinum.dev', PT_DIRECT_INSTALLATION_ID: 'pt-int', PT_DIRECT_INSTALLATION_SECRET: 'x'.repeat(40) };
   // The old design: names under the sandbox domain, the token on the whole platinum.dev zone.
   const old = directCertConfig({ ...base, PT_DIRECT_SUFFIX: 'h.sbx.platinum.dev' });
   expect(old.ok).toBe(false);
   expect((old as { why: string }).why).toContain('inside platinum.dev');
   expect((directCertConfig({ ...base }) as { why: string }).why).toContain('PT_DIRECT_SUFFIX is unset');
   expect(directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX })).toMatchObject({ ok: true, suffix: SUFFIX, zone: 'direct-int.example', installation: 'pt-int' });
+  // No installation secret: the claim on the id could not be proven, so nothing is ordered.
+  expect((directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX, PT_DIRECT_INSTALLATION_SECRET: 'short' }) as { why?: string }).why).toContain('PT_DIRECT_INSTALLATION_SECRET');
   // No installation id (no profile sets one by default): nothing is ordered or reconciled.
   for (const id of [undefined, '', 'x', 'Has Space']) {
     const c = directCertConfig({ ...base, PT_DIRECT_SUFFIX: SUFFIX, PT_DIRECT_INSTALLATION_ID: id });
@@ -159,6 +162,8 @@ function fakeDns(records: Rec[] = [], opts: { failRemoves?: number; onRemove?: (
     dns: {
       async listClaims() { return [...claims]; },
       async addClaim(v: string) { calls.push(`claim ${v}`); claims.push(v); },
+      async removeClaim(v: string) { calls.push(`unclaim ${v}`); const i = claims.indexOf(v); if (i >= 0) claims.splice(i, 1); return i >= 0 ? 1 : 0; },
+      async setComment(r: Rec, comment: string) { calls.push(`setComment ${r.id} ${comment}`); },
       async listCaa() { return opts.caa ?? []; },
       async removeA(name: string) { calls.push(`removeA ${name}`); await opts.onRemove?.(); if (fails-- > 0) throw new Error('Cloudflare 502'); return 1; },
       async upsertA(name: string, ip: string, comment?: string) { calls.push(`upsertA ${name} ${ip} ${comment}`); return 'updated' as const; },
@@ -326,7 +331,7 @@ dbTest('lost and gone hosts have no direct name: their records go, a lost host k
   }
 });
 
-dbTest('CAA as the zone\'s nameservers serve it: our pair must be there, our installation\'s other regions are fine, anything else, nothing, or no answer is alerted', async () => {
+dbTest('CAA as the zone\'s nameservers serve it: our pair must be there, only accounts recorded in this installation\'s database are accepted, anything else, nothing, or no answer is alerted', async () => {
   const ours = 'letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/42; validationmethods=dns-01';
   const otherRegion = 'letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/77; validationmethods=dns-01';
   const pair = (v: string) => [{ critical: 0, issue: v }, { critical: 0, issuewild: v }];
@@ -337,9 +342,15 @@ dbTest('CAA as the zone\'s nameservers serve it: our pair must be there, our ins
   try {
     expect((await authorizedCaa(config, fakeDns().dns as any, { caa: async () => [], alert: al })).verdict).toBe('unchecked');
     await pg!`INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${ACME_ACCOUNT_KEY}, ${pg!.json({ uri: 'https://acme-v02.api.letsencrypt.org/acme/acct/42', issuer: 'letsencrypt.org' } as any)}, 'test', now())`;
-    // This installation's other region (another account) lists its own pair: accepted.
+    // A pair of another account under a comment naming this installation (anyone with a zone token
+    // can write that comment): alerted, never accepted on the comment's word.
     const f = fakeDns([], { caa: [{ id: 'c', type: 'CAA', name: SUFFIX, content: '', comment: caaComment(INSTALL, 'us-east'), data: { tag: 'issue', value: otherRegion } } as any] });
+    expect(await authorizedCaa(config, f.dns as any, { caa: async () => [...pair(ours), ...pair(otherRegion)], alert: al })).toEqual({ verdict: 'others-may-issue', others: [otherRegion] });
+    expect(alerts.pop()).toContain('acct/77');
+    // An account this installation recorded in its own database (ordered with before): accepted.
+    await pg!`UPDATE region_state SET value = value || ${pg!.json({ accounts: ['letsencrypt.org https://acme-v02.api.letsencrypt.org/acme/acct/77', 'letsencrypt.org https://acme-v02.api.letsencrypt.org/acme/acct/42'] } as any)} WHERE key = ${ACME_ACCOUNT_KEY}`;
     expect(await authorizedCaa(config, f.dns as any, { caa: async () => [...pair(ours), ...pair(otherRegion)], alert: al })).toEqual({ verdict: 'ours-only' });
+    await pg!`UPDATE region_state SET value = value - 'accounts' WHERE key = ${ACME_ACCOUNT_KEY}`;
     expect(alerts).toEqual([]);
     // Universal SSL's CAs: alerted.
     const universal = [...pair(ours), { critical: 0, issue: 'letsencrypt.org' }, { critical: 0, issue: 'pki.goog; cansignhttpexchanges=yes' }, { critical: 0, issuewild: 'ssl.com' }];
@@ -365,39 +376,58 @@ dbTest('CAA as the zone\'s nameservers serve it: our pair must be there, our ins
   } finally { await pg!`DELETE FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`; __resetCaaChecksForTest(); }
 });
 
-dbTest('the installation id is claimed under the suffix: another deployment holding it stops orders and reconciling', async () => {
-  const f = fakeDns();
-  expect(await claimInstallation(config, f.dns as any)).toEqual({ ok: true });
-  expect(f.claims.length).toBe(1);
-  expect(await claimInstallation(config, f.dns as any)).toEqual({ ok: true });
-  expect(f.claims.length).toBe(1);
-  // Another installation's claim under the same suffix: no matter.
-  expect(await claimInstallation(config, fakeDns([], { claims: [claimValue('pt-other', 'Z'.repeat(22))] }).dns as any)).toEqual({ ok: true });
-  // The same id claimed by another deployment (another ACME account key).
-  const taken = fakeDns([], { claims: [claimValue(INSTALL, 'Z'.repeat(22))] });
-  const c = await claimInstallation(config, taken.dns as any);
-  expect(c.ok).toBe(false);
-  const alerts: string[] = [];
-  const r = await reconcileDirectDns({ config, dns: taken.dns as any, region: '', caa: async () => [], alert: (m) => alerts.push(m) });
-  expect(r.skipped).toContain('claimed under');
-  expect(taken.calls.filter((x) => !x.startsWith('claim'))).toEqual([]);
-  expect(alerts[0]).toContain('give this one its own id');
-  __setConfigValueForTest(K.DIRECT_ROUTING_CERTS, true);
-  const k = newHostKey(`*.${label}.${SUFFIX}`);
-  const refused = await requestDirectCert(host, { name: `*.${label}.${SUFFIX}`, csr: toB64u(k.csrDer) }, { config, issue, moveA, claim: (cfg) => claimInstallation(cfg, taken.dns as any) });
-  expect(refused).toMatchObject({ status: 409, body: { reason: 'direct-installation-conflict' } });
+dbTest('the installation id is claimed under the suffix with the installation\'s own secret: rotations take over, another installation stops orders and reconciling', async () => {
+  await pg!`DELETE FROM region_state WHERE key = ${INSTALL_OWNERS_KEY}`;
+  try {
+    const owner = installationOwner(config);
+    const f = fakeDns();
+    expect(await claimInstallation(config, f.dns as any)).toEqual({ ok: true });
+    expect(f.claims).toEqual([claimValue(INSTALL, owner)]);
+    expect(await claimInstallation(config, f.dns as any)).toEqual({ ok: true });
+    expect(f.claims.length).toBe(1);
+    // Another installation's claim under the same suffix: no matter.
+    expect(await claimInstallation(config, fakeDns([], { claims: [claimValue('pt-other', 'Z'.repeat(22))] }).dns as any)).toEqual({ ok: true });
+    // The ACME account key (or PT_SECRETS_KEY) rotated: the owner does not change.
+    const rotated = { ...config, accountKey: acmeAccountKey({ PT_SECRETS_KEY: '7a'.repeat(32) })! };
+    expect(installationOwner(rotated)).toBe(owner);
+    // The previous version's claim (the ACME key's fingerprint) is this installation's: taken over.
+    const legacy = fakeDns([], { claims: [claimValue(INSTALL, jwkThumbprint(config.accountKey).slice(0, 22))] });
+    expect(await claimInstallation(config, legacy.dns as any)).toEqual({ ok: true });
+    expect(legacy.claims).toEqual([claimValue(INSTALL, owner)]);
+    // The installation secret rotated: the old owner is in this database, so it is taken over too.
+    const next = { ...config, installationSecret: 'y'.repeat(40) };
+    const rot = fakeDns([], { claims: [claimValue(INSTALL, owner)] });
+    expect(await claimInstallation(next, rot.dns as any)).toEqual({ ok: true });
+    expect(rot.claims).toEqual([claimValue(INSTALL, installationOwner(next))]);
+    // Someone else's claim on this id: refused, alerted, nothing reconciled or ordered.
+    const taken = fakeDns([], { claims: [claimValue(INSTALL, 'Z'.repeat(22))] });
+    expect((await claimInstallation(config, taken.dns as any)).ok).toBe(false);
+    const alerts: string[] = [];
+    const r = await reconcileDirectDns({ config, dns: taken.dns as any, region: '', caa: async () => [], alert: (m) => alerts.push(m) });
+    expect(r.skipped).toContain('claimed under');
+    expect(taken.calls.filter((x) => !x.startsWith('claim'))).toEqual([]);
+    expect(alerts[0]).toContain('give this one its own id');
+    __setConfigValueForTest(K.DIRECT_ROUTING_CERTS, true);
+    const k = newHostKey(`*.${label}.${SUFFIX}`);
+    const refused = await requestDirectCert(host, { name: `*.${label}.${SUFFIX}`, csr: toB64u(k.csrDer) }, { config, issue, moveA, claim: (cfg) => claimInstallation(cfg, taken.dns as any) });
+    expect(refused).toMatchObject({ status: 409, body: { reason: 'direct-installation-conflict' } });
+  } finally { await pg!`DELETE FROM region_state WHERE key = ${INSTALL_OWNERS_KEY}`; }
 });
 
 dbTest('records tagged before installations were named are migrated once, when their host is this CP\'s own', async () => {
   await seedIssued(host, '203.0.113.97');
   const recs: Rec[] = [
     { id: 'm1', type: 'A', name: `*.${label}.${SUFFIX}`, content: '203.0.113.97', comment: `platinum direct routing lane=dev region=single suffix=${SUFFIX} host=${host}` },
+    // Another region's record of the same name (a shared hand-picked host id): never touched.
+    { id: 'm3', type: 'A', name: `*.${label}.${SUFFIX}`, content: '192.0.2.77', comment: directRecordComment({ install: INSTALL, region: 'us-east', suffix: SUFFIX, hostId: host }) },
     { id: 'm2', type: 'A', name: `*.notours.${SUFFIX}`, content: '192.0.2.9', comment: 'platinum direct routing lane=dev region=single suffix=' + SUFFIX + ' host=host_notours' },
   ];
   const f = fakeDns(recs);
   const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', caa: async () => [], alert: () => {} });
   expect(r.migrated).toEqual([`*.${label}.${SUFFIX}`]);
-  expect(f.calls).toContain(`upsertA *.${label}.${SUFFIX} 203.0.113.97 ${mine(host)}`);
+  // Only that record's comment, by its id: nothing written by name, nothing deleted.
+  expect(f.calls).toContain(`setComment m1 ${mine(host)}`);
+  expect(f.calls.filter((c) => c.startsWith('upsertA') || c.startsWith('deleteA') || c.includes('m3'))).toEqual([]);
   expect(f.calls.some((c) => c.includes('notours'))).toBe(false);
   expect(r.untagged).toBe(1);
 });

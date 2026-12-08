@@ -53,9 +53,14 @@ pass "a refused transaction fails and changes nothing"
 rm -f "$PT_FAKE_HAS_SET"; : > "$T/log"; bash "$SCRIPT" >/dev/null
 ! grep -q '^curl' "$T/log" || fail "a host without the set asked the control plane"
 pass "a host without the direct listener's caps is left alone"
-grep -q 'ExecStart=/bin/bash /opt/platinum/infra/scripts/ensure-direct-fleet-set.sh' "$ROOT/infra/systemd/platinum-direct-fleet.service" \
-  && grep -qx 'OnUnitActiveSec=5min' "$ROOT/infra/systemd/platinum-direct-fleet.timer" \
-  && grep -q 'systemctl enable --now platinum-direct-fleet.timer' "$ROOT/infra/deploy-hosts.sh" && grep -q 'ensure-direct-fleet-set.sh' "$ROOT/infra/deploy-hosts.sh" \
-  && grep -q 'platinum-direct-fleet.timer' "$ROOT/infra/scripts/host-install.sh" || fail "wiring"
-pass "a timer every 5 min, run and armed by the roll and host-install"
+TM="$ROOT/infra/systemd/platinum-direct-fleet.timer" SV="$ROOT/infra/systemd/platinum-direct-fleet.service"
+grep -q 'ExecStart=/bin/bash /opt/platinum/infra/scripts/ensure-direct-fleet-set.sh' "$SV" && grep -qx 'OnUnitActiveSec=5min' "$TM" || fail "units"
+# Only where the direct listener runs: bound to it, wanted by it, and the service conditioned on the
+# listener's enable link; nothing enables it --now on every host.
+grep -qx 'BindsTo=platinum-edge-direct.service' "$TM" && grep -qx 'WantedBy=platinum-edge-direct.service' "$TM" \
+  && grep -qx 'ConditionPathExists=/etc/systemd/system/multi-user.target.wants/platinum-edge-direct.service' "$SV" || fail "the timer is not gated on the listener"
+! grep -q 'enable --now platinum-direct-fleet.timer' "$ROOT/infra/deploy-hosts.sh" "$ROOT/infra/scripts/host-install.sh" || fail "a roll or install starts the timer on every host"
+grep -q 'systemctl enable platinum-direct-fleet.timer' "$ROOT/infra/deploy-hosts.sh" && grep -q 'systemctl enable platinum-direct-fleet.timer' "$ROOT/infra/scripts/host-install.sh" \
+  && grep -qx 'ExecStartPre=-+/bin/bash /opt/platinum/infra/scripts/ensure-direct-fleet-set.sh' "$ROOT/infra/systemd/platinum-edge-direct.service" || fail "wiring"
+pass "the timer runs only with the direct listener (BindsTo, WantedBy, its enable link), which fills the set before it starts"
 echo "ensure-direct-fleet-set: all cases passed"

@@ -39,18 +39,20 @@ table inet platinum_filter {
     set direct_src4 { type ipv4_addr; size 65535; flags dynamic; }
     set direct_src6 { type ipv6_addr; size 65535; flags dynamic; }
     set direct_fleet4 { type ipv4_addr; size 65535; }
+    set direct_fleetconn4 { type ipv4_addr; size 65535; flags dynamic; }
     ct timeout direct_tcp4 { protocol tcp; l3proto ip; policy = { fin_wait : 5s, close_wait : 5s, last_ack : 5s, time_wait : 5s, close : 5s }; }
     ct timeout direct_tcp6 { protocol tcp; l3proto ip6; policy = { fin_wait : 5s, close_wait : 5s, last_ack : 5s, time_wait : 5s, close : 5s }; }
     chain input {
         type filter hook input priority 0;
-        meta nfproto ipv4 tcp dport 443 ct state new ct timeout set "direct_tcp4" comment "pt-direct-limit 61893b2d"
-        meta nfproto ipv6 tcp dport 443 ct state new ct timeout set "direct_tcp6" comment "pt-direct-limit 61893b2d"
-        tcp dport 443 ct state established ct direction original ct label != 101 ip saddr != @direct_fleet4 add @direct_addr4 { ip saddr ct count over 128 } counter reject with tcp reset comment "pt-direct-limit 61893b2d"
-        tcp dport 443 ct state established ct direction original ct label != 101 add @direct_addr6 { ip6 saddr ct count over 128 } counter reject with tcp reset comment "pt-direct-limit 61893b2d"
-        tcp dport 443 ct state established ct direction original ct label != 101 add @direct_src4 { ip saddr & 255.255.255.0 ct count over 512 } counter reject with tcp reset comment "pt-direct-limit 61893b2d"
-        tcp dport 443 ct state established ct direction original ct label != 101 add @direct_src6 { ip6 saddr & ffff:ffff:ffff:ffff:: ct count over 512 } counter reject with tcp reset comment "pt-direct-limit 61893b2d"
-        tcp dport 443 ct state established ct direction original ct label != 101 ct count over 16384 counter reject with tcp reset comment "pt-direct-limit 61893b2d"
-        tcp dport 443 ct state established ct direction original ct label != 101 ct label set 101 comment "pt-direct-limit 61893b2d"
+        meta nfproto ipv4 tcp dport 443 ct state new ct timeout set "direct_tcp4" comment "pt-direct-limit c73ef859"
+        meta nfproto ipv6 tcp dport 443 ct state new ct timeout set "direct_tcp6" comment "pt-direct-limit c73ef859"
+        tcp dport 443 ct state established ct direction original ct label != 101 ip saddr @direct_fleet4 add @direct_fleetconn4 { ip saddr ct count over 512 } counter reject with tcp reset comment "pt-direct-limit c73ef859"
+        tcp dport 443 ct state established ct direction original ct label != 101 ip saddr != @direct_fleet4 add @direct_addr4 { ip saddr ct count over 128 } counter reject with tcp reset comment "pt-direct-limit c73ef859"
+        tcp dport 443 ct state established ct direction original ct label != 101 add @direct_addr6 { ip6 saddr ct count over 128 } counter reject with tcp reset comment "pt-direct-limit c73ef859"
+        tcp dport 443 ct state established ct direction original ct label != 101 ip saddr != @direct_fleet4 add @direct_src4 { ip saddr & 255.255.255.0 ct count over 512 } counter reject with tcp reset comment "pt-direct-limit c73ef859"
+        tcp dport 443 ct state established ct direction original ct label != 101 add @direct_src6 { ip6 saddr & ffff:ffff:ffff:ffff:: ct count over 512 } counter reject with tcp reset comment "pt-direct-limit c73ef859"
+        tcp dport 443 ct state established ct direction original ct label != 101 ct count over 16384 counter reject with tcp reset comment "pt-direct-limit c73ef859"
+        tcp dport 443 ct state established ct direction original ct label != 101 ct label set 101 comment "pt-direct-limit c73ef859"
         ct state {established, related} accept
         iifname "lo" accept
         ip protocol icmp accept

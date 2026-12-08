@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "direct-routing-certs",
   "pr": 4309,
-  "commit": "41a883844aa75315e270fda99fe36fb383c81141",
+  "commit": "08536c08f122effc95affe57ec8411aefadedd12",
   "claim": "Each host's direct-routing wildcard is issued by the control plane over ACME DNS-01 for a CSR the host makes: 0 to 1 issued for a Dev host name, 99 s, key never sent.",
   "metrics": [
     {
@@ -46,7 +46,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres 16, migrated, bun test src/directCert.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On 211711ff6 (before the round-4 fixes) 5 of 14 fail: an empty CAA answer read as ours-only, a lost host lost its record at once and its URL came back before the record, no installation claim, no migration of old tags."
+      "without_change": "On 968b0a547 (before the round-5 fixes) 4 of 14 fail: a CAA pair of any account was accepted on its comment's word, the claim owner changed with the ACME key, no installation secret was required, migration rewrote records by name."
     },
     {
       "id": "apps/edge/src/directCert.test.ts",
@@ -62,7 +62,7 @@
       "command": "cd apps/api && bun test src/cloudflareDns.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On 211711ff6 2 of 8 fail: CAA comments named no region (one region removed another's pair), and there were no installation claims."
+      "without_change": "On 968b0a547 1 of 9 fails: there was no way to change one record's comment by id or to remove a claim."
     },
     {
       "id": "apps/edge/src/directListener.test.ts",

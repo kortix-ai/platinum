@@ -1,8 +1,9 @@
 # Keeps this host's direct_fleet4 set to the fleet's addresses (infra/scripts/ensure-direct-fleet-set.sh):
-# the direct listener exempts them from its per-address cap. A no-op on a host without the caps.
+# the direct listener gives them their own bucket. Only on a host whose listener is enabled.
 [Unit]
 Description=Platinum direct listener: the fleet's addresses in direct_fleet4
-After=network-online.target
+After=network-online.target platinum-edge-direct.service
+ConditionPathExists=/etc/systemd/system/multi-user.target.wants/platinum-edge-direct.service
 
 [Service]
 Type=oneshot
