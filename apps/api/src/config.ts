@@ -623,8 +623,9 @@ export function validateOrgOverrides(v: unknown): string | null {
         continue;
       }
       if (field === 'sandboxWarmPoolWindows') {
-        const bad = sandboxPoolWindowsError(raw);
-        if (bad) return `${at}.sandboxWarmPoolWindows ${bad}`;
+        // Only its shape here: a window a newer build added a field to must not invalidate the whole map after a
+        // rollback. sandboxPool.ts poolWindows drops a window it cannot read; the admin PATCH refuses one.
+        if (!Array.isArray(raw)) return `${at}.sandboxWarmPoolWindows must be an array, got ${j(raw)}`;
         continue;
       }
       if (field === 'sandboxWarmPool') {
@@ -3192,7 +3193,7 @@ export const BROWSER_WARM_POOL_ORG_SIZE_MAX = 64;
 /** Why a sandboxWarmPoolWindows value is refused, or null (sandboxPool.ts PoolWindow; the same rules as its windowsError,
  *  which a test holds equal: config.ts cannot import sandboxPool.ts, which imports it). */
 export function sandboxPoolWindowsError(raw: unknown): string | null {
-  if (!Array.isArray(raw)) return 'must be an array of {utc, minutes, size, template?}';
+  if (!Array.isArray(raw)) return 'must be an array of {utc, minutes, size, template}';
   if (raw.length > 4) return 'may hold at most 4 windows';
   for (const [i, w] of raw.entries()) {
     if (!w || typeof w !== 'object' || Array.isArray(w)) return `[${i}] must be an object`;
@@ -3201,7 +3202,8 @@ export function sandboxPoolWindowsError(raw: unknown): string | null {
     if (typeof utc !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(utc)) return `[${i}].utc must be "HH:MM" (UTC)`;
     if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 1 || minutes > 180) return `[${i}].minutes must be a whole number from 1 to 180`;
     if (typeof size !== 'number' || !Number.isInteger(size) || size < 1 || size > 128) return `[${i}].size must be a whole number from 1 to 128`;
-    if (template !== undefined && (typeof template !== 'string' || !/^tpl_[0-9A-Za-z_]{1,64}$/.test(template))) return `[${i}].template must be a template id (tpl_...)`;
+    // Required: a window holds one template's bucket (the org's latest of it), never every bucket the org noted.
+    if (typeof template !== 'string' || !/^tpl_[0-9A-Za-z_]{1,64}$/.test(template)) return `[${i}].template must be the burst's template id (tpl_...)`;
   }
   return null;
 }

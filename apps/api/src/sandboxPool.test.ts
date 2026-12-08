@@ -93,35 +93,40 @@ describe('keeper arithmetic', () => {
 });
 
 describe('daily windows', () => {
-  const { windowsError, windowStart, activeWindow } = require('./sandboxPool') as typeof import('./sandboxPool');
-  test('a window is {utc "HH:MM", minutes 1..180, size 1..128, template?}', () => {
-    expect(windowsError([{ utc: '08:45', minutes: 45, size: 100 }])).toBeNull();
-    expect(windowsError([{ utc: '08:45', minutes: 45, size: 100, template: 'tpl_01M97NVXYMJ9CAHJ6AMCV1F33M' }])).toBeNull();
+  const { windowsError, windowStart, windowBuckets, claimMayFind } = require('./sandboxPool') as typeof import('./sandboxPool');
+  const T = 'tpl_01M97NVXYMJ9CAHJ6AMCV1F33M';
+  test('a window is {utc "HH:MM", minutes 1..180, size 1..128, template}', () => {
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 100, template: T }])).toBeNull();
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 100 }])).toContain('template');
     expect(windowsError({})).toContain('array');
-    expect(windowsError([{ utc: '8:45', minutes: 45, size: 1 }])).toContain('utc');
-    expect(windowsError([{ utc: '24:00', minutes: 45, size: 1 }])).toContain('utc');
-    expect(windowsError([{ utc: '08:45', minutes: 181, size: 1 }])).toContain('minutes');
-    expect(windowsError([{ utc: '08:45', minutes: 45, size: 129 }])).toContain('size');
+    expect(windowsError([{ utc: '8:45', minutes: 45, size: 1, template: T }])).toContain('utc');
+    expect(windowsError([{ utc: '24:00', minutes: 45, size: 1, template: T }])).toContain('utc');
+    expect(windowsError([{ utc: '08:45', minutes: 181, size: 1, template: T }])).toContain('minutes');
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 129, template: T }])).toContain('size');
     expect(windowsError([{ utc: '08:45', minutes: 45, size: 1, template: 'pt-base' }])).toContain('template');
-    expect(windowsError([{ utc: '08:45', minutes: 45, size: 1, extra: 1 }])).toContain('unknown');
-    expect(windowsError(Array(5).fill({ utc: '08:45', minutes: 1, size: 1 }))).toContain('at most 4');
+    expect(windowsError([{ utc: '08:45', minutes: 45, size: 1, template: T, extra: 1 }])).toContain('unknown');
+    expect(windowsError(Array(5).fill({ utc: '08:45', minutes: 1, size: 1, template: T }))).toContain('at most 4');
   });
   test('a window holds from its start for its minutes, past midnight too', () => {
     const at = (iso: string) => Date.parse(iso);
-    const w = { utc: '08:45', minutes: 45, size: 100 };
+    const w = { utc: '08:45', minutes: 45, size: 100, template: T };
     expect(windowStart(w, at('2026-12-09T08:44:59Z'))).toBeNull();
     expect(windowStart(w, at('2026-12-09T08:45:00Z'))).toBe(at('2026-12-09T08:45:00Z'));
     expect(windowStart(w, at('2026-12-09T09:29:59Z'))).toBe(at('2026-12-09T08:45:00Z'));
     expect(windowStart(w, at('2026-12-09T09:30:00Z'))).toBeNull();
-    const late = { utc: '23:50', minutes: 30, size: 4 };
+    expect(windowStart(w, at('2026-12-09T09:35:00Z'), 10 * 60_000)).toBe(at('2026-12-09T08:45:00Z'));   // the claim's grace
+    const late = { utc: '23:50', minutes: 30, size: 4, template: T };
     expect(windowStart(late, at('2026-12-10T00:10:00Z'))).toBe(at('2026-12-09T23:50:00Z'));
     expect(windowStart(late, at('2026-12-10T00:20:00Z'))).toBeNull();
   });
-  test("a window with a template holds only that template's buckets; the largest of two wins", () => {
+  test("a window holds only the org's latest bucket of its template, never its other buckets", () => {
     const now = Date.parse('2026-12-09T09:00:00Z');
-    const ws = [{ utc: '08:45', minutes: 45, size: 100, template: B.templateId }, { utc: '08:30', minutes: 60, size: 10 }];
-    expect(activeWindow('org_a', B, now, ws)?.w.size).toBe(100);
-    expect(activeWindow('org_a', { ...B, templateId: 'tpl_other' }, now, ws)?.w.size).toBe(10);
-    expect(activeWindow('org_a', B, Date.parse('2026-12-09T10:00:00Z'), ws)).toBeNull();
+    const older = { ...B, cpu: 2 }, other = { ...B, templateId: 'tpl_other' };
+    const noted = { [bucketKey(B)]: now - 1000, [bucketKey(older)]: now - 86_400_000, [bucketKey(other)]: now };
+    const got = windowBuckets(noted, [{ utc: '08:45', minutes: 45, size: 100, template: B.templateId }, { utc: '08:30', minutes: 60, size: 10, template: B.templateId }], now);
+    expect([...got.keys()]).toEqual([bucketKey(B)]);
+    expect(got.get(bucketKey(B))?.w.size).toBe(100);      // the larger of two on one bucket
+    expect(windowBuckets(noted, [{ utc: '10:00', minutes: 30, size: 100, template: B.templateId }], now).size).toBe(0);
+    expect(windowBuckets({ [bucketKey(B)]: now - DEMAND_MS - 1 }, [{ utc: '08:45', minutes: 45, size: 100, template: B.templateId }], now).size).toBe(0);
   });
 });
