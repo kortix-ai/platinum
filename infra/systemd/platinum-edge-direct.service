@@ -40,6 +40,9 @@ EnvironmentFile=-/etc/platinum/edge-proxy.env
 ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/ensure-direct-listener-firewall.sh
 ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/ensure-direct-listener-firewall.sh --verify
 ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/direct-conncount-selftest.sh
+# The fleet's addresses in direct_fleet4 before the first connection ('-': without them the
+# per-address cap applies to everyone, nothing worse); platinum-direct-fleet.timer keeps them.
+ExecStartPre=-+/bin/bash /opt/platinum/infra/scripts/ensure-direct-fleet-set.sh
 ExecStart=/usr/bin/env EDGE_ROLE=direct PT_EDGE_WS_BUDGET_BYTES=536870912 /usr/local/bin/bun run src/server.ts
 # The close socket and the listener's key and certificate (apps/edge/src/directCert.ts):
 # /var/lib/platinum-edge, owned by the edge's user and closed to everyone else. The key never

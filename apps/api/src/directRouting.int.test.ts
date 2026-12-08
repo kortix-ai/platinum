@@ -7,7 +7,7 @@
 // restricted browser not yet current), and metering and activity reach only sandboxes on the
 // asking host. On main neither route exists (404 from the router), so every test here fails.
 
-import { expect, beforeAll, afterAll, mock } from 'bun:test';
+import { test, expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 
@@ -278,29 +278,58 @@ dbTest('the org bucket is charged only for admissions it would get: a token sent
     __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { directRouting: true } }); delete process.env.PT_DIRECT_ADMIT_ORG_RATE_PER_S; delete process.env.PT_DIRECT_ADMIT_ORG_BURST; }
 });
 
-// Round-4 security review: every tenant on a host reaches another host's direct listener from that
-// host's one address, so the listener exempts fleet addresses from its per-address cap; this is the
-// list a host fills its direct_fleet4 set from (infra/scripts/ensure-direct-fleet-set.sh).
-dbTest('direct-fleet: the fleet\'s addresses for a host key, without lost or gone hosts', async () => {
-  const lost = await makeHost(pg as any, { state: 'ready' });
-  const gone = await makeHost(pg as any, { state: 'ready' });
-  await pg!`UPDATE hosts SET public_ip = '198.51.100.201' WHERE id = ${h1}`;
-  await pg!`UPDATE hosts SET public_ip = '198.51.100.202', state = 'lost' WHERE id = ${lost}`;
-  await pg!`UPDATE hosts SET public_ip = '198.51.100.203', state = 'gone' WHERE id = ${gone}`;
+// Round-4/5 security review: every tenant on a host reaches another host's direct listener from that
+// host's one address, so fleet addresses get their own bucket; this is the list a host fills its
+// direct_fleet4 set from (infra/scripts/ensure-direct-fleet-set.sh). Only addresses the CP saw an
+// authenticated heartbeat come from, for hosts that are ready, draining or quarantined, lately.
+dbTest('direct-fleet: the addresses hosts\' authenticated heartbeats came from, never a self-reported one', async () => {
+  const { noteHostAddress, publicIPv4, __resetFleetForTest } = await import('./directFleet');
+  __resetFleetForTest();
+  const mk = async (state: string, selfReported: string) => {
+    const id = await makeHost(pg as any, { state: 'ready' });
+    await pg!`UPDATE hosts SET state = ${state}, public_ip = ${selfReported} WHERE id = ${id}`;
+    return id;
+  };
+  const ready = await mk('ready', '198.51.100.10'), draining = await mk('draining', '198.51.100.11');
+  const installing = await mk('installing', '198.51.100.12'), lost = await mk('lost', '198.51.100.13');
+  const silent = await mk('ready', '198.51.100.14'), stale = await mk('ready', '198.51.100.15');
+  const doc = { allowDocumentation: true };
   try {
+    await noteHostAddress(ready, '198.51.100.110', doc);
+    await noteHostAddress(draining, '::ffff:198.51.100.111', doc);
+    await noteHostAddress(installing, '198.51.100.112', doc);
+    await noteHostAddress(lost, '198.51.100.113', doc);
+    await noteHostAddress(stale, '198.51.100.115', doc);
+    await pg!`UPDATE region_state SET updated_at = now() - interval '20 minutes' WHERE key = ${'edge.direct.seen.' + stale}`;
     asHost(h2);
     const res = await app.request('/self/direct-fleet');
     expect(res.status).toBe(200);
     const { v4 } = await res.json() as { v4: string[] };
-    expect(v4).toContain('198.51.100.201');
-    expect(v4).not.toContain('198.51.100.202');
-    expect(v4).not.toContain('198.51.100.203');
-    expect(v4.every((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a))).toBe(true);
+    // Seen, ready or draining: listed, at the address seen.
+    expect(v4).toContain('198.51.100.110');
+    expect(v4).toContain('198.51.100.111');
+    // Never a self-reported address; never an installing (bootstrap-token) or lost host; not one
+    // that went silent or was last heard 20 min ago.
+    for (const a of ['198.51.100.10', '198.51.100.11', '198.51.100.12', '198.51.100.13', '198.51.100.14', '198.51.100.112', '198.51.100.113', '198.51.100.115']) {
+      expect({ a, listed: v4.includes(a) }).toEqual({ a, listed: false });
+    }
+    // Private, loopback, CGNAT and documentation addresses are never recorded outside tests.
+    for (const a of ['10.1.2.3', '127.0.0.1', '100.64.1.1', '192.168.1.1', '203.0.113.9', 'unknown']) expect(publicIPv4(a)).toBeNull();
+    expect(publicIPv4('51.158.248.121')).toBe('51.158.248.121');
     currentAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'admin', hostId: null, scopes: ['*'] };
     expect((await app.request('/self/direct-fleet')).status).toBe(403);
     asHost(h2);
     expect((await app.request(`/${h1}/direct-fleet`)).status).toBe(403);
   } finally {
-    await pg!`DELETE FROM hosts WHERE id = ANY(${[lost, gone]})`;
+    const ids = [ready, draining, installing, lost, silent, stale];
+    await pg!`DELETE FROM region_state WHERE key = ANY(${ids.map((i) => 'edge.direct.seen.' + i)})`;
+    await pg!`DELETE FROM hosts WHERE id = ANY(${ids})`;
   }
+});
+
+test('the heartbeat records the address it arrives from, after the host-key guard', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(import.meta.dir, 'api', 'hosts.ts'), 'utf8') as string;
+  const hb = src.slice(src.indexOf(".post('/:id/heartbeat'"), src.indexOf(".post('/:id/heartbeat'") + 900);
+  expect(hb.indexOf('hostSelfGuard(c, id)')).toBeGreaterThan(0);
+  expect(hb.indexOf('noteHostAddress(id, clientIp(c.req.raw.headers))')).toBeGreaterThan(hb.indexOf('hostSelfGuard(c, id)'));
 });
