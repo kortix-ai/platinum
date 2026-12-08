@@ -331,7 +331,7 @@ dbTest('lost and gone hosts have no direct name: their records go, a lost host k
   }
 });
 
-dbTest('CAA as the zone\'s nameservers serve it: our pair must be there, our installation\'s other regions are fine, anything else, nothing, or no answer is alerted', async () => {
+dbTest('CAA as the zone\'s nameservers serve it: our pair must be there, only accounts recorded in this installation\'s database are accepted, anything else, nothing, or no answer is alerted', async () => {
   const ours = 'letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/42; validationmethods=dns-01';
   const otherRegion = 'letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/77; validationmethods=dns-01';
   const pair = (v: string) => [{ critical: 0, issue: v }, { critical: 0, issuewild: v }];
