@@ -37,6 +37,7 @@ import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
 import { SINGLE_PUT_MAX_BYTES } from '../vol/limits';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { FILE_UPLOAD_SPOOL_BYTES, FileUploadSpoolExhausted, spoolFileUpload, splitBodyChunks, type FileUploadSpool } from '../fileUploadSpool';
 import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
 import {
   BLOCK, MAX_PARTS, PartTooLarge, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, uploadMeta, validUploadId,
@@ -148,8 +149,28 @@ async function fromApi(res: Response, what: 'key' | 'bucket' | 'upload' = 'key')
     case 422: return new S3Err(501, 'NotImplemented', msg);
     case 429: return new S3Err(503, 'SlowDown', msg, later);
     case 503: return new S3Err(503, 'ServiceUnavailable', msg, later);
-    default: return new S3Err(500, 'InternalError', msg);
+    default: return Object.assign(new S3Err(500, 'InternalError', msg), { cause: `${dispatchedCall.get(res) ?? 'the files API'} answered ${res.status}${code ? ` ${code}` : ''}` });
   }
+}
+
+/**
+ * What a log line says of an error the S3 front answers 500 for: its name,
+ * code and message, its cause's (two deep), and where it was thrown. The
+ * object store's own errors carry little else ("an unexpected error has
+ * occurred"), so the name, code and frames are what tell one apart. Fields
+ * are picked, never the whole object: nothing here holds a credential.
+ */
+export function describeError(e: unknown, depth = 0): string {
+  if (!(e instanceof Error) && (typeof e !== 'object' || e === null)) return String(e);
+  const x = e as { name?: unknown; code?: unknown; errno?: unknown; syscall?: unknown; message?: unknown; cause?: unknown; stack?: unknown };
+  const tags = [x.code, x.errno, x.syscall].filter((v) => v !== undefined && v !== null && v !== '').map(String);
+  let out = `${String(x.name ?? 'Error')}${tags.length ? ` [${tags.join(' ')}]` : ''}: ${String(x.message ?? '')}`;
+  if (depth === 0 && typeof x.stack === 'string') {
+    const frames = x.stack.split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 3).map((l) => l.trim());
+    if (frames.length) out += ` (${frames.join(' < ')})`;
+  }
+  if (x.cause !== undefined && depth < 2) out += `; cause: ${describeError(x.cause, depth + 1)}`;
+  return out;
 }
 
 // ── the request ─────────────────────────────────────────────────────────────
@@ -211,8 +232,13 @@ function api(ctx: Ctx, method: string, sub: string, query: Record<string, string
   if (init.json !== undefined) { body = JSON.stringify(init.json); headers.set('content-type', 'application/json'); }
   const bucket = init.bucket ?? ctx.bucket;
   const path = `/v1/volumes${bucket ? `/${encodeURIComponent(bucket)}` : ''}${sub}${qs.size ? `?${qs}` : ''}`;
-  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth)));
+  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth))).then((res) => {
+    if (res.status >= 500) dispatchedCall.set(res, `${method} ${path.split('?')[0]}`);
+    return res;
+  });
 }
+/** The files-API call a 5xx answered, for the log line that names it (its own stack is logged by the files API, under that path). */
+const dispatchedCall = new WeakMap<Response, string>();
 
 async function apiJson(ctx: Ctx, method: string, sub: string, query: Record<string, string | number | undefined> = {}, init: Parameters<typeof api>[4] = {}, what: 'key' | 'bucket' = 'key'): Promise<any> {
   const res = await api(ctx, method, sub, query, init);
@@ -243,10 +269,12 @@ function bucketOk(b: string): void {
   if (!BUCKET_RE.test(b)) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
 }
 
+const OBJECT_LOCK_HEADERS = ['x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold'];
+
 const SUBRESOURCES_SERVED = new Set([
   'list-type', 'prefix', 'delimiter', 'continuation-token', 'start-after', 'max-keys', 'encoding-type', 'fetch-owner', 'marker',
   'uploads', 'uploadId', 'partNumber', 'part-number-marker', 'max-parts', 'max-uploads', 'key-marker', 'upload-id-marker',
-  'delete', 'location', 'versioning', 'x-id', 'versionId', 'cors', 'lifecycle',
+  'delete', 'location', 'versioning', 'x-id', 'versionId', 'cors', 'lifecycle', 'object-lock',
   'response-content-type', 'response-content-disposition', 'response-content-encoding', 'response-content-language',
   'response-cache-control', 'response-expires',
   'X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires', 'X-Amz-SignedHeaders', 'X-Amz-Signature', 'X-Amz-Security-Token',
@@ -255,7 +283,19 @@ const SUBRESOURCES_SERVED = new Set([
   // A query checksum is a declared checksum, verified as a header's is (sigv4.ts).
   'X-Amz-Content-Sha256', 'x-amz-checksum-mode', 'x-amz-sdk-checksum-algorithm',
   'x-amz-checksum-crc32', 'x-amz-checksum-crc32c', 'x-amz-checksum-sha1', 'x-amz-checksum-sha256', 'x-amz-checksum-crc64nvme',
+  // Hoisted the same way; refused (noObjectLock), as S3 refuses them on a bucket without Object Lock.
+  ...OBJECT_LOCK_HEADERS,
 ]);
+
+/**
+ * A bucket here never has Object Lock (nothing could hold a lock: a volume's
+ * files change through mounts too), and S3 refuses a lock asked of a bucket
+ * without one rather than writing the object unlocked.
+ */
+function noObjectLock(ctx: Ctx): void {
+  const asked = OBJECT_LOCK_HEADERS.some((h) => ctx.req.headers.has(h) || (ctx.sig.presigned && ctx.q.has(h)));
+  if (asked) throw new S3Err(400, 'InvalidRequest', 'Bucket is missing Object Lock Configuration');
+}
 
 /** Hono middleware: an S3 request is answered here; any other passes on. */
 export function volumeS3Front(dispatch: Dispatch) {
@@ -349,13 +389,16 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
       const rule = vol ? corsRuleFor(configOf(vol).cors, origin, req.method) : null;
       if (rule) cors = corsHeaders(rule, origin);
     }
-    if (e instanceof S3Err) return fail(e);
+    if (e instanceof S3Err) {
+      if (e.status === 500) console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))} -> 500 ${e.code} (${rid}): ${logSafe(describeError(e))}`);
+      return fail(e);
+    }
     if (e instanceof S3ConfigError) return fail(new S3Err(e.code === 'NotImplemented' ? 501 : 400, e.code, e.message));
     if (e instanceof MetadataTooLarge) return fail(new S3Err(400, 'MetadataTooLarge', e.message));
     if (e instanceof SigV4BodyError) return fail(new S3Err(400, e.code, e.message));
     if (e instanceof StagingUnavailable) return fail(new S3Err(503, 'ServiceUnavailable', e.message));
     if (e instanceof PartTooLarge) return fail(new S3Err(400, 'EntityTooLarge', e.message));
-    console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))}: ${logSafe((e as any)?.message ?? e)}`);
+    console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))} -> 500 (${rid}): ${logSafe(describeError(e))}`);
     return fail(new S3Err(500, 'InternalError', 'internal error'));
   }
 }
@@ -487,6 +530,7 @@ function route(ctx: Ctx): Promise<Response> {
   }
   bucketOk(bucket);
   if (!key) {
+    if (q.has('object-lock')) return objectLockConfig(ctx);
     if (q.has('cors') || q.has('lifecycle')) return bucketConfig(ctx, q.has('cors') ? 'cors' : 'lifecycle');
     if (m === 'GET') {
       if (q.has('location')) return bucketLocation(ctx);
@@ -503,12 +547,13 @@ function route(ctx: Ctx): Promise<Response> {
   if (m === 'GET' || m === 'HEAD') return q.has('uploadId') ? listParts(ctx) : getObject(ctx, m === 'HEAD');
   if (m === 'PUT') {
     if (q.has('uploadId') || q.has('partNumber')) return uploadPart(ctx);
+    noObjectLock(ctx);
     if (req.headers.has('x-amz-copy-source')) return copyObject(ctx);
     return putObject(ctx);
   }
   if (m === 'DELETE') return q.has('uploadId') ? abortUpload(ctx) : deleteObject(ctx);
   if (m === 'POST') {
-    if (q.has('uploads')) return createMultipart(ctx);
+    if (q.has('uploads')) { noObjectLock(ctx); return createMultipart(ctx); }
     if (q.has('uploadId')) return completeMultipart(ctx);
   }
   throw new S3Err(405, 'MethodNotAllowed', `${m} is not served on an object`);
@@ -585,6 +630,14 @@ async function rootPeek(ctx: Ctx): Promise<{ entries: unknown[] }> {
 async function headBucket(ctx: Ctx): Promise<Response> {
   await rootPeek(ctx);
   return new Response(null, { status: 200 });
+}
+
+/** ?object-lock: a bucket has none (noObjectLock), and cannot be given one: it is never versioned. */
+async function objectLockConfig(ctx: Ctx): Promise<Response> {
+  await rootPeek(ctx);
+  if (ctx.req.method === 'GET') throw new S3Err(404, 'ObjectLockConfigurationNotFoundError', 'Object Lock configuration does not exist for this bucket');
+  if (ctx.req.method === 'PUT') throw new S3Err(409, 'InvalidBucketState', "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration");
+  throw new S3Err(405, 'MethodNotAllowed', `${ctx.req.method} is not served on ?object-lock`);
 }
 
 async function bucketLocation(ctx: Ctx): Promise<Response> {
@@ -886,9 +939,10 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   // ContentLength; an app's "at most N bytes" guard before reading the body).
   // A body up to GET_BUFFER_MAX_BYTES is read whole first and sent with its
   // length, within GET_BUFFERED_MAX_BYTES across the process; a larger one, or
-  // one past that budget, streams (HEAD and Content-Range still carry its size).
+  // one past that budget, goes through the upload spool to local disk and out
+  // from the file, the one large body Bun sends with its length (spooledGet).
   const release = len <= GET_BUFFER_MAX_BYTES ? takeGetBuffer(len) : null;
-  if (!release) return new Response(res.body, { status: range ? 206 : 200, headers });
+  if (!release) return spooledGet(ctx, res.body, len, range ? 206 : 200, headers);
   let bytes: Uint8Array;
   try {
     bytes = new Uint8Array(await res.arrayBuffer());
@@ -906,6 +960,30 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   ctx.req.signal?.addEventListener('abort', () => { clearTimeout(held); release(); }, { once: true });
   return new Response(bytes, { status: range ? 206 : 200, headers });
 }
+
+/**
+ * A GET body sent from a local file: spooled whole first (PUT /files' spool,
+ * its disk floor, slots and orphan sweep), then sent by Bun with its exact
+ * Content-Length. Bun opens the file as the response starts and an open file
+ * outlives its name, so the spool is disposed GET_SPOOL_HOLD_MS later. Past
+ * the spool's capacity (PT_FILE_UPLOAD_SPOOL_BYTES), or for a 200 to a request
+ * whose Range was ignored (Bun would apply it to the file), the body streams
+ * chunked; HEAD and Content-Range still carry its size.
+ */
+async function spooledGet(ctx: Ctx, body: ReadableStream<Uint8Array> | null, len: number, status: number, headers: Record<string, string>): Promise<Response> {
+  if (!body || len > FILE_UPLOAD_SPOOL_BYTES || (status === 200 && ctx.req.headers.has('range'))) return new Response(body, { status, headers });
+  let spool: FileUploadSpool;
+  try {
+    spool = await spoolFileUpload(splitBodyChunks(body), len, ctx.req.signal, { orgId: ctx.auth.orgId, maxBytes: FILE_UPLOAD_SPOOL_BYTES });
+  } catch (e) {
+    await body.cancel().catch(() => {});
+    if (e instanceof FileUploadSpoolExhausted) throw new S3Err(503, 'SlowDown', 'the control plane is at capacity; retry shortly', { 'retry-after': '1' });
+    throw e;
+  }
+  setTimeout(() => void spool.dispose(), GET_SPOOL_HOLD_MS).unref?.();
+  return new Response(Bun.file(spool.path), { status, headers: { ...headers, 'content-length': String(spool.size) } });
+}
+const GET_SPOOL_HOLD_MS = 60_000;
 
 /** The send rate a held GET buffer is reckoned at (bytes/s), and the hold's bounds. */
 const GET_BUFFER_SEND_FLOOR = 1024 * 1024;
