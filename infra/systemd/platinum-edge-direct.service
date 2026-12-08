@@ -1,19 +1,26 @@
 # THE HOST EDGE'S DIRECT LISTENER, IN ITS OWN PROCESS (apps/edge/src/directListener.ts).
 #
-# The same edge code as platinum-edge-proxy.service, run with EDGE_ROLE=direct: only the TLS
+# The same edge code as platinum-edge-proxy.service, run as EDGE_ROLE=direct: only the TLS
 # listener on EDGE_DIRECT_PORT, which any client holding a preview token reaches (no control plane
 # in front). A tenant that floods it or fills its memory takes down this process, never :80 and the
 # previews of every other tenant on the host: its own memory ceiling (well under the proxy's), a
 # higher OOM score, and its own restarts. The control plane's close reaches it through :80, relayed
-# over loopback (EDGE_DIRECT_CONTROL_PORT, 18446).
+# over a unix socket in its 0700 state directory (EDGE_DIRECT_CONTROL_SOCKET).
 #
 # Installed on every host by the roll, ENABLED by nobody: an operator turns direct routing on for a
 # host (EDGE_DIRECT_PORT and EDGE_DIRECT_SUFFIX in /etc/platinum/edge-proxy.env, then
-# `systemctl enable --now platinum-edge-direct`, and infra/scripts/ensure-direct-listener-firewall.sh).
+# `systemctl enable --now platinum-edge-direct`). The roll restarts it with the proxy and gates on
+# its close socket (infra/deploy-hosts.sh); platinum-edge-direct-watchdog restarts it when it hangs
+# or has failed for good.
 [Unit]
 Description=Platinum edge direct listener (Bun, EDGE_ROLE=direct)
 After=network-online.target platinum-edge-proxy.service
 Wants=network-online.target
+# A restart or stop of the proxy (a roll, its watchdog) restarts or stops this too: the two run
+# the same code, and :80 relays this one's close.
+PartOf=platinum-edge-proxy.service
+# Restarts exhausted (StartLimitBurst): someone hears of it, and the watchdog revives it.
+OnFailure=platinum-edge-direct-alert.service
 StartLimitIntervalSec=300
 StartLimitBurst=10
 
@@ -23,12 +30,13 @@ User=platinum
 Group=platinum
 WorkingDirectory=/opt/platinum/apps/edge
 EnvironmentFile=-/etc/platinum/edge-proxy.env
-Environment=EDGE_ROLE=direct
-# Its own WebSocket relay budget, inside its own MemoryMax (apps/edge/src/wsBudget.ts).
-Environment=PT_EDGE_WS_BUDGET_BYTES=536870912
-ExecStart=/usr/local/bin/bun run src/server.ts
-# The direct listener's key and certificate (apps/edge/src/directCert.ts): /var/lib/platinum-edge,
-# owned by the edge's user and closed to everyone else. The key never leaves this host.
+# The role and its WebSocket relay budget on the command line, not Environment=: EnvironmentFile=
+# overrides Environment=, so an EDGE_ROLE or PT_EDGE_WS_BUDGET_BYTES in edge-proxy.env (the
+# proxy's) would otherwise make this a second :80 proxy, or give it the proxy's 4 GiB budget.
+ExecStart=/usr/bin/env EDGE_ROLE=direct PT_EDGE_WS_BUDGET_BYTES=536870912 /usr/local/bin/bun run src/server.ts
+# The close socket and the listener's key and certificate (apps/edge/src/directCert.ts):
+# /var/lib/platinum-edge, owned by the edge's user and closed to everyone else. The key never
+# leaves this host.
 StateDirectory=platinum-edge
 StateDirectoryMode=0700
 Restart=always

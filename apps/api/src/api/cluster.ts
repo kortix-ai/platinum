@@ -913,14 +913,14 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // would keep the revoked key authenticating for the full 30s TTL — the
       // exact window the agent's 1s command poll would land in.
       for (const pfx of outcome.prefixes) evict(authCacheKey.apiKey(pfx));
-      // Its direct-routing name goes with it, then its certificate row (directCert.ts): the record
-      // first, retried, in the background (Cloudflare may take seconds). A record that cannot be
-      // removed keeps the row, and the region leader's reconciler removes both.
-      void import('../directCert').then(({ forgetDirectHost }) => forgetDirectHost(id))
-        .catch((e) => console.error(`[direct-cert] ${id}: not forgotten: ${(e as Error).message}`));
+      // Its direct-routing name goes before the answer does, then its certificate row
+      // (directCert.ts): the record first, retried. 'kept' (no DNS configuration, or Cloudflare kept
+      // failing) keeps the row, and the region leader's reconciler removes both; the answer says so.
+      const directDns = await import('../directCert').then(({ forgetDirectHost }) => forgetDirectHost(id))
+        .catch((e) => { console.error(`[direct-cert] ${id}: not forgotten: ${(e as Error).message}`); return 'kept' as const; });
       await audit(c, 'host.deleted', { resourceType: 'host', resourceId: id,
-        metadata: { revoked_api_keys: outcome.prefixes.length } });
-      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length });
+        metadata: { revoked_api_keys: outcome.prefixes.length, direct_dns: directDns } });
+      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length, direct_dns: directDns });
     } catch (e: any) {
       // FK violation from a table we didn't account for — surface the
       // actual reason instead of a generic 500.

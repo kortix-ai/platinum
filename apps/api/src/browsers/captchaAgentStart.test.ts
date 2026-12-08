@@ -78,6 +78,34 @@ describe('the CAPTCHA agent at create', () => {
     // Independent of the click rung.
     expect(await config({ solve: 'auto', slide: true, click: true })).toMatchObject({ slide: true, click: true });
   });
+  test('the carry reaches the agent only for an auto browser the create turned it on for (captcha.carry, off by default)', async () => {
+    guest.exit = 0;
+    const config = async (settings: Record<string, unknown>) => {
+      guest.files.clear();
+      await installCaptchaAgent('sbx_test', 'ptc_test', settings as never, null);
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
+    };
+    expect((await config({ solve: 'auto', carry: true })).carry).toBe(true);
+    expect((await config({ solve: 'auto' })).carry).toBeUndefined();
+    expect((await config({ solve: 'manual', carry: true })).carry).toBeUndefined();
+  });
+  test('the carry is off unless turned on: browsers.captcha_carry (default false), an org\'s captchaCarry over it', async () => {
+    const { K, REGISTRY, __setConfigValueForTest, captchaCarryEnabled } = await import('../config');
+    expect(REGISTRY[K.CAPTCHA_CARRY].default).toBe(false);
+    try {
+      __setConfigValueForTest(K.CAPTCHA_CARRY, undefined);
+      __setConfigValueForTest(K.ORG_OVERRIDES, {});
+      expect(captchaCarryEnabled('org_a')).toBe(false);
+      __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { captchaCarry: true } });
+      expect([captchaCarryEnabled('org_a'), captchaCarryEnabled('org_b')]).toEqual([true, false]);
+      __setConfigValueForTest(K.CAPTCHA_CARRY, true);
+      __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { captchaCarry: false } });
+      expect([captchaCarryEnabled('org_a'), captchaCarryEnabled('org_b')]).toEqual([false, true]);
+    } finally {
+      __setConfigValueForTest(K.CAPTCHA_CARRY, undefined);
+      __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    }
+  });
   test('the platform rung reaches the agent only for a browser created with it, with its identities and hosts (captcha.platform_auto)', async () => {
     guest.exit = 0;
     const pa = { platform: 'windows' as const, alt: { linux: { platform: 'linux' as const, userAgent: 'L' } }, hosts: { 'www.example.com': 'linux' as const } };

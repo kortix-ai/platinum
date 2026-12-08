@@ -166,14 +166,17 @@ export async function admitDirect(hostId: string, raw: unknown): Promise<DirectA
     try { await markDirectHost(hostId); } catch { return refuse(503, 'direct-unavailable'); }
   }
   const row = (await readRows([claims.s])).get(claims.s);
-  if (row && !rateAllow(`direct-admit-org:${row.org_id}`, envNum('PT_DIRECT_ADMIT_ORG_RATE_PER_S', DIRECT_ADMIT_ORG_RATE_PER_S), envNum('PT_DIRECT_ADMIT_ORG_BURST', DIRECT_ADMIT_ORG_BURST))) {
-    return refuse(429, 'rate-limited');
-  }
   const v = await judgeGrant(row, hostId, port, token, Math.floor(Date.now() / 1000));
   if (!v.ok) return refuse(v.status, v.reason);
   let revoked: boolean;
   try { revoked = await tokenRevoked(token); } catch { return refuse(503, 'revocation-unavailable'); }
   if (revoked) return refuse(404, 'bad-token');
+  // The org pays only for an admission it would get: a token sent to every host's listener (placed
+  // on one), a revoked one, or one for a port no longer exposed costs it nothing, so a shared preview
+  // link cannot drive the org to 429 everywhere. The edge caches what it is granted (1 s).
+  if (!rateAllow(`direct-admit-org:${row!.org_id}`, envNum('PT_DIRECT_ADMIT_ORG_RATE_PER_S', DIRECT_ADMIT_ORG_RATE_PER_S), envNum('PT_DIRECT_ADMIT_ORG_BURST', DIRECT_ADMIT_ORG_BURST))) {
+    return refuse(429, 'rate-limited');
+  }
   const browser = !!row!.browser_id && port === BROWSER_PORT;
   if (browser) {
     let idleHeld: Set<string>;

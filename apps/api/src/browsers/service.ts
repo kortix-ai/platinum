@@ -40,7 +40,7 @@ import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
+import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -1092,6 +1092,10 @@ export async function createBrowser(
   // The auto ladder's slide on DataDome's "slide right" CAPTCHA (captchaSlideEnabled), fixed for the browser's life.
   if (input.captcha?.solve === 'auto' && captchaSlideEnabled(auth.orgId)) {
     input = { ...input, captcha: { ...input.captcha, slide: true } };
+  }
+  // The agent's carry of a solve whose page went away (captchaCarryEnabled), fixed for the browser's life.
+  if (input.captcha?.solve === 'auto' && captchaCarryEnabled(auth.orgId)) {
+    input = { ...input, captcha: { ...input.captcha, carry: true } };
   }
   // The platform rung (browserPlatformAutoEnabled, platformAuto.ts), fixed for the browser's life: a browser with a
   // fingerprint, never one from a saved profile (its platform is its account's identity) or given saved logins.

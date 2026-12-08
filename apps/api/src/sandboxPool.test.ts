@@ -1,0 +1,93 @@
+// The sandbox warm pool's pure parts (sandboxPool.ts): which creates a pooled sandbox may serve, its bucket's
+// key, which buckets an org wants, and the keeper's retire and fill arithmetic.
+import { describe, expect, test } from 'bun:test';
+import {
+  bucketKey, parseBucketKey, poolRefusal, wantedBuckets, retireReason, fillsNeeded, validBucket,
+  DEMAND_MS, MAX_BUCKETS, POOL_TTL_MS, type Bucket, type PooledSandbox,
+} from './sandboxPool';
+
+const plain = { idempotencyKey: false, service: false, query: false };
+const B: Bucket = { templateId: 'tpl_01M97NVXYMJ9CAHJ6AMCV1F33M', cpu: 8, ramMb: 16384, diskGb: 20, region: 'us-east' };
+
+describe('poolRefusal', () => {
+  test('a template or image create with its size, region, name, metadata and timers is plain', () => {
+    expect(poolRefusal({}, plain)).toBeNull();
+    expect(poolRefusal({ template: 'pt-base' }, plain)).toBeNull();
+    expect(poolRefusal({ image: { base_image: 'ubuntu:24.04' }, cpu: 8, ram_mb: 16384, region: 'us-east' }, plain)).toBeNull();
+    expect(poolRefusal({ template: 't', name: 'a', metadata: { k: 1 }, auto_stop_minutes: 5, ttl_seconds: 600, wait: true }, plain)).toBeNull();
+    // Defaults the SDK may send are plain too.
+    expect(poolRefusal({ template: 't', gpus: 0, envVars: {}, env: {}, ssh_keys: [], volume_ids: [], skipWarmPool: false }, plain)).toBeNull();
+  });
+  test('anything that changes what boots, what reaches the guest or where it runs is not', () => {
+    expect(poolRefusal({ envVars: { A: '1' } }, plain)).toBe('envVars');
+    expect(poolRefusal({ env: { A: '1' } }, plain)).toBe('env');
+    expect(poolRefusal({ secrets: [{ secret: 's' }] }, plain)).toBe('the secrets field');
+    expect(poolRefusal({ volumes: { '/data': 'v' } }, plain)).toBe('the volumes field');
+    expect(poolRefusal({ volume_ids: ['v'] }, plain)).toBe('volume_ids');
+    expect(poolRefusal({ network: { allow_out: [] } }, plain)).toBe('the network field');
+    expect(poolRefusal({ expose: [{ port: 80 }] }, plain)).toBe('the expose field');
+    expect(poolRefusal({ ssh_keys: ['ssh-ed25519 x'] }, plain)).toBe('ssh_keys');
+    expect(poolRefusal({ gpus: 1 }, plain)).toBe('gpus');
+    expect(poolRefusal({ pool: 'fast' }, plain)).toBe('the pool field');
+    expect(poolRefusal({ parent_id: 'sbx_x' }, plain)).toBe('the parent_id field');
+    expect(poolRefusal({ max_cost_usd: 1 }, plain)).toBe('the max_cost_usd field');
+    expect(poolRefusal({ image: { base_image: 'x', setup: ['apt-get install y'] } }, plain)).toBe('image.setup');
+    expect(poolRefusal({ image: 'ubuntu' }, plain)).toBe('image');
+    expect(poolRefusal({ skipWarmPool: true }, plain)).toBe('skipWarmPool');
+  });
+  test('an Idempotency-Key, a service create or another query parameter is not', () => {
+    expect(poolRefusal({}, { ...plain, idempotencyKey: true })).toBe('an Idempotency-Key');
+    expect(poolRefusal({}, { ...plain, service: true })).toBe('a service create');
+    expect(poolRefusal({}, { ...plain, query: true })).toBe('a query parameter other than the wait');
+  });
+});
+
+describe('bucket keys', () => {
+  test('round trip, with no region as "-"', () => {
+    expect(parseBucketKey(bucketKey(B))).toEqual(B);
+    const home = { ...B, region: null };
+    expect(bucketKey(home)).toBe('sp:tpl_01M97NVXYMJ9CAHJ6AMCV1F33M:8:16384:20:-');
+    expect(parseBucketKey(bucketKey(home))).toEqual(home);
+  });
+  test('anything else is no bucket', () => {
+    for (const k of ['', 'sp:', 'sp:tpl_x:1:2', 'sp:tpl_x:1:2:3:US', 'sp:sbx_x:1:2:3:-', `sp:tpl_x:1:2:3:-'; DROP`]) expect(parseBucketKey(k)).toBeNull();
+    expect(validBucket({ ...B, cpu: 0 })).toBe(false);
+    expect(validBucket({ ...B, region: 'US East' })).toBe(false);
+  });
+});
+
+describe('wantedBuckets', () => {
+  const now = 1_800_000_000_000;
+  test("a granted org's latest buckets within DEMAND_MS, at most MAX_BUCKETS", () => {
+    const keys = Array.from({ length: MAX_BUCKETS + 2 }, (_, i) => bucketKey({ ...B, cpu: i + 1 }));
+    const demand = { org_a: Object.fromEntries(keys.map((k, i) => [k, now - i * 1000])), org_b: { [bucketKey(B)]: now } };
+    const w = wantedBuckets(demand, ['org_a'], now);
+    expect([...w.keys()]).toEqual(['org_a']); // org_b is not granted
+    expect(w.get('org_a')!.map((b) => b.cpu)).toEqual([1, 2, 3, 4]);
+  });
+  test('a bucket last noted more than DEMAND_MS ago, or not a bucket, is not wanted', () => {
+    const demand = { org_a: { [bucketKey(B)]: now - DEMAND_MS - 1, 'sp:junk': now } };
+    expect(wantedBuckets(demand, ['org_a'], now).size).toBe(0);
+  });
+});
+
+describe('keeper arithmetic', () => {
+  const now = 1_800_000_000_000;
+  const key = bucketKey(B);
+  const row = (over: Partial<PooledSandbox> = {}): PooledSandbox => ({ id: 'sbx_1', orgId: 'org_a', key, state: 'running', createdAt: new Date(now - 60_000), ...over });
+  const wanted = new Map([['org_a', [B]]]);
+  test('retires what its org or bucket no longer wants, what waited POOL_TTL_MS, what failed', () => {
+    expect(retireReason(row(), wanted, now)).toBeNull();
+    expect(retireReason(row({ orgId: 'org_b' }), wanted, now)).toBe('its org has no pool now');
+    expect(retireReason(row({ key: bucketKey({ ...B, cpu: 2 }) }), wanted, now)).toBe('no create wants its bucket now');
+    expect(retireReason(row({ createdAt: new Date(now - POOL_TTL_MS - 1) }), wanted, now)).toContain('waited');
+    expect(retireReason(row({ state: 'failed-start' }), wanted, now)).toBe('its sandbox is failed-start');
+    expect(retireReason(row({ state: 'provisioning', createdAt: new Date(now - 6 * 60_000) }), wanted, now)).toBe('its sandbox is still provisioning');
+    expect(retireReason(row({ state: 'provisioning' }), wanted, now)).toBeNull();
+  });
+  test("fills each wanted bucket up to its org's size, counting the ones still coming up", () => {
+    expect(fillsNeeded(wanted, [], () => 3)).toEqual([{ orgId: 'org_a', bucket: B, n: 3 }]);
+    expect(fillsNeeded(wanted, [row(), row({ id: 'sbx_2', state: 'provisioning' })], () => 3)).toEqual([{ orgId: 'org_a', bucket: B, n: 1 }]);
+    expect(fillsNeeded(wanted, [row(), row({ id: 'sbx_2' })], () => 2)).toEqual([]);
+  });
+});

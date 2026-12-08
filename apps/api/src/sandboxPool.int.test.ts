@@ -1,0 +1,235 @@
+// The sandbox warm pool (sandboxPool.ts) through the real POST /v1/sandboxes, against a real Postgres: a plain
+// create of a granted org takes the oldest ready pooled sandbox of its bucket in one transaction (the caller's
+// fields on it, the pool marks off, its billing from the claim), answers `via: "pool"` and enqueues nothing;
+// an ungranted org, a create that is not plain, an org without room, or a second create when one is ready
+// takes the regular path and leaves the pool alone. The keeper's pass fills what a noted bucket lacks and
+// retires what no create wants.
+//
+// Run:
+//   DATABASE_URL=... bun test src/sandboxPool.int.test.ts
+import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { Hono } from 'hono';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
+import { K, loadConfig, __setConfigValueForTest } from './config';
+import { sandboxesRoute } from './api/sandboxes';
+import { bucketKey, flushDemand, keepSandboxPoolsOnce, retirePooled, DEMAND_KEY, __resetSandboxPoolForTests, type Bucket } from './sandboxPool';
+
+const pg = intPg(4);
+let org = '', other = '', tpl = '', host = '';
+let auth: any = null;
+const app = new Hono<any>();
+app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
+app.route('/v1/sandboxes', sandboxesRoute);
+const post = async (body: unknown, headers: Record<string, string> = {}) => {
+  const res = await app.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  return { status: res.status, body: (await res.json().catch(() => null)) as any };
+};
+const as = (orgId: string) => { auth = { role: 'org', orgId, orgRole: 'owner', apiKeyId: 'key_sbxpool', userId: 'user_sbxpool', scopes: null }; };
+// The bucket a plain `{ template }` create of the factory template lands in (its 1 vCPU / 512 MB / 2 GB, no region).
+const bucket = (): Bucket => ({ templateId: tpl, cpu: 1, ramMb: 512, diskGb: 2, region: null });
+
+async function pooled(orgId = org, over: { key?: string; state?: string; ageS?: number } = {}): Promise<string> {
+  const id = await makeSandbox(pg, { orgId, templateId: tpl }, { state: over.state ?? 'running', billedThrough: '2026-01-01T00:00:00Z' });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ pool: true, pool_key: over.key ?? bucketKey(bucket()), keep: 'fill' })},
+             created_at = now() - make_interval(secs => ${over.ageS ?? 30}) WHERE id = ${id}`;
+  return id;
+}
+const row = async (id: string) => (await pg`SELECT name, metadata, created_by, auto_stop_minutes, expires_at, state FROM sandboxes WHERE id = ${id}`)[0] as any;
+const billedThrough = async (id: string) => new Date((await pg`SELECT billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`)[0].billed_through);
+const commands = async (id: string) => Number((await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${id}`)[0].n);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  await loadConfig();
+  org = await makeOrg(pg); other = await makeOrg(pg);
+  await makeCreditAccount(pg, org, 100_000_000); await makeCreditAccount(pg, other, 100_000_000);
+  tpl = await makeTemplate(pg);
+  await pg`UPDATE templates SET org_id = NULL WHERE id = ${tpl}`;
+  // The region's supply (orgPool.ts regionSupply) bounds every org's pool: one ready host with room, as a
+  // region has, so an org's caps are its own.
+  host = `host_sbxpool_${process.pid}`;
+  await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
+           VALUES (${host}, 'test-dc', 'tz', '203.0.113.91', 'ready', 64, 262144, 4000, now(), now())`;
+  // Placeable, as a live host is, so the regular path a create takes without the pool can be measured whole.
+  await pg`UPDATE hosts SET gpu_total = 0, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
+      family = ${`sbxpool-${process.pid}`}, secret_policy_v = 0, proxy_reachable = true,
+      metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true,
+        'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000))
+    WHERE id = ${host}`;
+});
+beforeEach(async () => {
+  if (!DB_READY) return;
+  __resetSandboxPoolForTests();
+  __setConfigValueForTest(K.BILLING_ENFORCED, false);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2 } });
+  // Each case starts from an empty pool and no noted demand.
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id IN (${org}, ${other}) AND deleted_at IS NULL`;
+  await pg`DELETE FROM region_state WHERE key = ${DEMAND_KEY}`;
+  as(org);
+});
+afterAll(async () => {
+  if (!DB_READY) return;
+  await pg`DELETE FROM region_state WHERE key = ${DEMAND_KEY}`;
+  for (const o of [org, other]) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`;
+    await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${o}`;
+    await cleanupOrg(pg, o);
+  }
+  await pg`DELETE FROM hosts WHERE id = ${host}`;
+  await pg.end();
+});
+
+dbTest("a plain create takes the oldest ready pooled sandbox: the caller's fields on it, the marks off, billed from the claim", async () => {
+  const older = await pooled(org, { ageS: 60 });
+  const newer = await pooled(org, { ageS: 10 });
+  const t0 = Date.now();
+  const r = await post({ template: tpl, name: 'mine', metadata: { team: 'a' }, auto_stop_minutes: 7, ttl_seconds: 3600 });
+  expect(r.status).toBe(201);
+  expect(r.body).toMatchObject({ id: older, name: 'mine', state: 'running', via: 'pool' });
+  expect(typeof r.body.expires_at).toBe('string');
+  const s = await row(older);
+  expect(s.name).toBe('mine');
+  expect(s.created_by).toBe('user_sbxpool');
+  expect(s.auto_stop_minutes).toBe(7);
+  expect(s.expires_at).not.toBeNull();
+  // The caller's metadata over the fill's own; the pool marks gone, so lists, admission and billing count it.
+  expect(s.metadata).toEqual({ team: 'a', keep: 'fill' });
+  expect((await billedThrough(older)).getTime()).toBeGreaterThanOrEqual(t0 - 1000);
+  // Nothing went to a host: the sandbox was already running.
+  expect(await commands(older)).toBe(0);
+  // The newer one is still pooled.
+  expect((await row(newer)).metadata.pool).toBe(true);
+});
+
+dbTest('an image create, a create naming another size, or one with env takes no pooled sandbox', async () => {
+  const id = await pooled();
+  for (const body of [{ template: tpl, envVars: { A: '1' } }, { template: tpl, cpu: 2 }, { template: tpl, expose: [{ port: 8080 }] }]) {
+    const r = await post(body);
+    expect(r.body?.via).not.toBe('pool');
+  }
+  const r = await post({ template: tpl }, { 'Idempotency-Key': `sbxpool-${process.pid}-${Date.now()}` });
+  expect(r.body?.via).not.toBe('pool');
+  expect((await row(id)).metadata.pool).toBe(true);
+});
+
+dbTest('an org without the grant never claims, even a pooled sandbox of its own', async () => {
+  const id = await pooled(other);
+  as(other);
+  const r = await post({ template: tpl });
+  expect(r.body?.via).not.toBe('pool');
+  expect((await row(id)).metadata.pool).toBe(true);
+});
+
+dbTest("an org without room for one more takes the regular path, which refuses; the pooled one stays pooled", async () => {
+  const id = await pooled();
+  // Its 1 vCPU pool is full with one running sandbox of its own.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2, maxTotalCpu: 1 } });
+  await makeSandbox(pg, { orgId: org, templateId: tpl }, { state: 'running' });
+  const r = await post({ template: tpl });
+  expect(r.body?.via).not.toBe('pool');
+  expect((await row(id)).metadata.pool).toBe(true);
+});
+
+dbTest('two creates at once with one ready: one claims it, the other takes the regular path', async () => {
+  const id = await pooled();
+  const [a, b] = await Promise.all([post({ template: tpl }), post({ template: tpl })]);
+  const claims = [a, b].filter((r) => r.body?.via === 'pool');
+  expect(claims.length).toBe(1);
+  expect(claims[0]!.body.id).toBe(id);
+});
+
+dbTest('a claimed name another live sandbox holds: no claim, and the pooled sandbox stays pooled', async () => {
+  const id = await pooled();
+  const taken = await makeSandbox(pg, { orgId: org, templateId: tpl }, { state: 'running' });
+  await pg`UPDATE sandboxes SET name = 'dup' WHERE id = ${taken}`;
+  const r = await post({ template: tpl, name: 'dup' });
+  expect(r.body?.via).not.toBe('pool');
+  expect((await row(id)).metadata.pool).toBe(true);
+});
+
+dbTest("a plain create notes its bucket; the keeper fills a noted bucket to its org's size and retires what no create wants", async () => {
+  await post({ template: tpl });
+  await flushDemand();
+  const [d] = await pg`SELECT value FROM region_state WHERE key = ${DEMAND_KEY}`;
+  expect(Object.keys((d!.value as any)[org] ?? {})).toContain(bucketKey(bucket()));
+  // One stale pooled sandbox of a bucket nobody wants, one of the wanted bucket.
+  const stale = await pooled(org, { key: bucketKey({ ...bucket(), cpu: 4 }) });
+  const kept = await pooled(org);
+  const fills: string[] = [], retired: string[] = [];
+  const r = await keepSandboxPoolsOnce({
+    fill: async (o, b) => { fills.push(`${o} ${bucketKey(b)}`); return 'sbx_fake'; },
+    retire: async (_o, id) => { retired.push(id); return true; },
+    room: async () => ({ allocatable: 1000, free: 1000 }),
+  });
+  expect(retired).toContain(stale);
+  expect(retired).not.toContain(kept);
+  // Size 2, one ready: one fill.
+  expect(fills).toEqual([`${org} ${bucketKey(bucket())}`]);
+  expect(r.started).toBe(1);
+});
+
+dbTest('a create from the pool answers in 3 sequential round trips: the gate read, the claim, the audit row (each reply held back 10 ms)', async () => {
+  const { roundTrips } = await import('./test/roundTrips');
+  // Warm the path once (statement preparation, config, the template's read), then measure.
+  await pooled(); await post({ template: tpl });
+  await pooled();
+  const t0 = performance.now();
+  const r = await roundTrips(() => post({ template: tpl }), 10);
+  const ms = performance.now() - t0;
+  expect(r.result.body?.via, JSON.stringify(r.result.body)).toBe('pool');
+  console.log(`[sandbox-pool] claim: ${r.rt} round trips, ${Math.round(ms)} ms at 10 ms a round trip\n  ${r.stmts.map((x: any) => `d${x.depth} ${x.sql.slice(0, 90)}`).join('\n  ')}`);
+  expect(r.rt).toBeLessThanOrEqual(3);
+  // The same create with none ready: the regular path (admission, placement, the row and its host command).
+  const t1 = performance.now();
+  const cold = await roundTrips(() => post({ template: tpl }), 10);
+  console.log(`[sandbox-pool] regular create: HTTP ${cold.result.status} via ${cold.result.body?.via}, ${cold.rt} round trips, ${Math.round(performance.now() - t1)} ms at 10 ms a round trip`);
+  expect(cold.result.status, JSON.stringify(cold.result.body)).toBeLessThan(300);
+  expect(cold.rt).toBeGreaterThan(r.rt);
+});
+
+dbTest('the keeper never deletes a sandbox a create claimed first: retiring takes only a row still pooled, and a claim skips one being retired', async () => {
+  const claimedFirst = await pooled(org, { ageS: 60 });
+  const r = await post({ template: tpl });
+  expect(r.body?.id).toBe(claimedFirst);
+  // The keeper read it as pooled before the claim; its retire now finds it the caller's.
+  expect(await retirePooled(org, claimedFirst)).toBe(false);
+  expect((await row(claimedFirst)).state).toBe('running');
+  // Still pooled: marked retiring, and the next create does not take it.
+  const old = await pooled(org, { ageS: 60 });
+  expect(await retirePooled(org, old)).toBe(true);
+  expect((await row(old)).metadata.pool_retiring).toBe(true);
+  const r2 = await post({ template: tpl });
+  expect(r2.body?.via).not.toBe('pool');
+});
+
+dbTest("a sandbox-scoped key's create (born a child of its scope root) takes the regular path, so its key can see what it made", async () => {
+  const id = await pooled();
+  const root = await makeSandbox(pg, { orgId: org, templateId: tpl }, { state: 'running' });
+  auth = { role: 'org', orgId: org, orgRole: 'owner', apiKeyId: 'key_sbxpool_scoped', userId: 'user_sbxpool', scopes: [`sandbox:${root}`, 'sandboxes:write'] };
+  const r = await post({ template: tpl });
+  expect(r.body?.via).not.toBe('pool');
+  expect((await row(id)).metadata.pool).toBe(true);
+});
+
+dbTest("the keeper fills within the region's room: nothing when the region is at its free floor, and one org's pooled vCPU within its cap", async () => {
+  await post({ template: tpl });
+  await flushDemand();
+  const fills: string[] = [];
+  const deps = (free: number) => ({
+    fill: async (o: string, b: Bucket) => { fills.push(`${o} ${bucketKey(b)}`); return 'sbx_fake'; },
+    retire: async () => true,
+    room: async () => ({ allocatable: 1000, free }),
+  });
+  // At the floor (browsers.warm_pool_min_free_vcpu, 32 by default): no fill.
+  expect((await keepSandboxPoolsOnce(deps(32))).started).toBe(0);
+  __resetSandboxPoolForTests();
+  // One vCPU above it: one 1-vCPU fill, though the org's size is 2.
+  expect((await keepSandboxPoolsOnce(deps(33))).started).toBe(1);
+  __resetSandboxPoolForTests();
+  // The org's own cap: 1 vCPU in all, one pooled already.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2, maxTotalCpu: 1 } });
+  await pooled();
+  expect((await keepSandboxPoolsOnce(deps(1000))).started).toBe(0);
+});

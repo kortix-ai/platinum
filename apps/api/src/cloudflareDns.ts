@@ -9,8 +9,13 @@
 // strictly under the suffix, and a delete removes only a record this module just looked up by that
 // exact name and type (or listed under the suffix). Nothing here can touch another name.
 //
-// Each A record's comment names the region and host it was made for (directRecordComment): the
-// zone is shared by every region, and a region's reconciler (directCert.ts) touches only its own.
+// Each A record's comment names the lane, region, suffix and host it was made for
+// (directRecordComment): a zone can be shared by regions, and by lanes whose suffixes nest (one's
+// equal to or under another's), and a reconciler (directCert.ts) touches only records it made.
+//
+// The CP also keeps a CAA record at the suffix (ensureCaa): only its ACME account, only DNS-01, so
+// no one else (whoever later holds a host's released address included) can get a certificate for a
+// name under it.
 
 const API = 'https://api.cloudflare.com/client/v4';
 
@@ -24,17 +29,26 @@ export function underSuffix(name: string, suffix: string): boolean {
   return !!s && n.endsWith(`.${s}`) && n.length > s.length + 1 && /^[a-z0-9*_.-]+$/.test(n) && !n.includes('..');
 }
 
-/** The comment on a host's A record: who made it, for which region and host. */
-export function directRecordComment(region: string, hostId: string): string {
-  return `platinum direct routing region=${region || 'single'} host=${hostId}`;
+export type RecordTag = { lane: string; region: string; suffix: string; hostId: string };
+const tagPart = (v: string, dflt: string) => (v || dflt).toLowerCase().replace(/[^a-z0-9.-]/g, '-').slice(0, 63) || dflt;
+
+/** The comment on a host's A record: the lane, region and suffix it was made under, and the host. */
+export function directRecordComment(t: RecordTag): string {
+  return `platinum direct routing lane=${tagPart(t.lane, 'dev')} region=${tagPart(t.region, 'single')} suffix=${t.suffix.toLowerCase()} host=${t.hostId}`;
 }
-/** The region and host a record's comment names, or null for a record this code did not tag. */
-export function parseRecordComment(comment: string | null | undefined): { region: string; hostId: string } | null {
-  const m = /^platinum direct routing region=([a-z0-9-]+) host=([A-Za-z0-9_-]+)$/.exec(comment ?? '');
-  return m ? { region: m[1]!, hostId: m[2]! } : null;
+/** What a record's comment names, or null for a record this code did not tag (or tagged before
+ *  lanes and suffixes were named: left alone, never deleted). */
+export function parseRecordComment(comment: string | null | undefined): RecordTag | null {
+  const m = /^platinum direct routing lane=([a-z0-9.-]+) region=([a-z0-9.-]+) suffix=([a-z0-9.-]+) host=([A-Za-z0-9_-]+)$/.exec(comment ?? '');
+  return m ? { lane: m[1]!, region: m[2]!, suffix: m[3]!, hostId: m[4]! } : null;
 }
 
-export type DnsRecord = { id: string; name: string; content: string; type: string; comment?: string | null };
+/** The CAA value that lets only this ACME account issue, and only with DNS-01 (RFC 8659, 8657). */
+export function caaValue(issuer: string, accountUri: string): string {
+  return `${issuer}; accounturi=${accountUri}; validationmethods=dns-01`;
+}
+
+export type DnsRecord = { id: string; name: string; content: string; type: string; comment?: string | null; data?: { flags?: number; tag?: string; value?: string } };
 
 export function makeCloudflareDns(deps: CfDeps) {
   const doFetch = deps.fetchImpl ?? fetch;
@@ -114,6 +128,27 @@ export function makeCloudflareDns(deps: CfDeps) {
     await call('DELETE', `/zones/${await zone()}/dns_records/${r.id}`);
   }
 
+  /**
+   * CAA `issue` and `issuewild` records at the suffix itself (inherited by every name under it)
+   * carrying `value` (caaValue): created when missing; records for other values (another region's
+   * account) are left, since any one that matches lets that account issue. Returns how many it made.
+   */
+  async function ensureCaa(value: string): Promise<number> {
+    const name = deps.suffix.toLowerCase().replace(/^\.+/, '');
+    if (!/^[a-z0-9.-]+$/.test(name) || !name.includes('.')) throw new DnsRefused(`not a suffix: ${name}`);
+    if (!/^[a-z0-9.-]+; accounturi=https:\/\/[!-~]+; validationmethods=dns-01$/.test(value)) throw new DnsRefused('not a CAA value this module writes');
+    const z = await zone();
+    const rows = (await call('GET', `/zones/${z}/dns_records?type=CAA&name=${encodeURIComponent(name)}&per_page=50`) as DnsRecord[])
+      .filter((r) => r.type === 'CAA' && r.name.toLowerCase() === name);
+    let made = 0;
+    for (const tag of ['issue', 'issuewild']) {
+      if (rows.some((r) => r.data?.tag === tag && r.data?.value === value)) continue;
+      await call('POST', `/zones/${z}/dns_records`, { type: 'CAA', name, ttl: 300, data: { flags: 0, tag, value }, comment: 'platinum direct routing (apps/api/src/directCert.ts)' });
+      made++;
+    }
+    return made;
+  }
+
   async function addTxt(name: string, value: string): Promise<void> {
     fence(name);
     if (!/^[A-Za-z0-9_-]{20,100}$/.test(value)) throw new DnsRefused('not an ACME DNS-01 value');
@@ -128,7 +163,7 @@ export function makeCloudflareDns(deps: CfDeps) {
     return rows.length;
   }
 
-  return { upsertA, removeA, listA, deleteA, addTxt, removeTxt };
+  return { upsertA, removeA, listA, deleteA, ensureCaa, addTxt, removeTxt };
 }
 
 /**

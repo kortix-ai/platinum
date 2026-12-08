@@ -35,6 +35,7 @@ const { _forgetDirectMarks } = await import('./directClose');
 let pg: ReturnType<typeof postgres> | null = null;
 let orgA = '', orgB = '', tpl = '', h1 = '', h2 = '';
 let sA = '', sB = '', sElsewhere = '', sBrowser = '', sRestricted = '';
+const extraOrgs: string[] = [];
 const sbxIds: string[] = [];
 const browserIds: string[] = [];
 
@@ -104,6 +105,7 @@ afterAll(async () => {
   await pg`DELETE FROM hosts WHERE id IN ${pg([h1, h2])}`;
   await cleanupOrg(pg as any, orgA);
   await cleanupOrg(pg as any, orgB);
+  for (const o of extraOrgs) await cleanupOrg(pg as any, o);
   await pg.end();
 });
 
@@ -256,4 +258,22 @@ dbTest('metering: every request a sync reports is metered; a sync reporting past
   metered.length = 0;
   expect((await sync(h2, { served: { [sElsewhere]: 10_001 } })).status).toBe(400);
   expect(metered.length).toBe(0);
+});
+
+dbTest('the org bucket is charged only for admissions it would get: a token sent to the wrong host, or revoked, costs nothing', async () => {
+  process.env.PT_DIRECT_ADMIT_ORG_RATE_PER_S = '0.001';
+  process.env.PT_DIRECT_ADMIT_ORG_BURST = '3';
+  try {
+    // A fresh org so the bucket is full.
+    const org = await makeOrg(pg as any);
+    extraOrgs.push(org);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { directRouting: true }, [org]: { directRouting: true } });
+    const id = await sandboxOn(org, h1, [8080]);
+    const t = await mintHmacToken(id, 8080, 600);
+    // The same valid token, sent to another host's listener 10 times: refused there, uncharged.
+    for (let i = 0; i < 10; i++) expect((await admit(h2, id, 8080, t)).json.reason).toBe('sandbox-not-on-this-host');
+    // On its own host it is still admitted (the bucket has all 3).
+    expect((await admit(h1, id, 8080, t)).status).toBe(200);
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { directRouting: true } }); delete process.env.PT_DIRECT_ADMIT_ORG_RATE_PER_S; delete process.env.PT_DIRECT_ADMIT_ORG_BURST; }
 });
