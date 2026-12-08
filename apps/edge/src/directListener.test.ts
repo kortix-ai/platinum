@@ -6,7 +6,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeDirectRouting, type GuestCall } from './directListener';
+import { makeDirectRouting, directWsLimits, DIRECT_WS_MAX_MESSAGE_BYTES, DIRECT_WS_HELD_BUDGET_BYTES, type GuestCall } from './directListener';
 import { signDirectClose } from './directRouting';
 
 const SECRET = 'direct-listener-test-secret-0123456789abcdef';
@@ -27,7 +27,7 @@ async function token(s: string, p: number, opts: { x?: number; g?: number; secre
 }
 
 // ── the fake control plane ─────────────────────────────────────────────────
-type Admit = { short_id: string; port: number; token: string; upgrade: boolean };
+type Admit = { short_id: string; port: number; token: string; upgrade: boolean; suffix?: string };
 const admits: Admit[] = [];
 const syncs: any[] = [];
 let admitAnswer: (a: Admit) => { status: number; body: any } = () => ({ status: 200, body: okRoute() });
@@ -134,7 +134,7 @@ test('a valid token for this host is admitted once by the control plane, served 
   const r = await get(HOSTNAME, `/page?x=1&t=${t}`, { 'x-forwarded-proto': 'http', 'x-forwarded-for': '6.6.6.6' });
   expect(r.status).toBe(200);
   expect(r.text).toBe('from guest');
-  expect(admits).toEqual([{ short_id: SHORT, port: 8080, token: t, upgrade: false }]);
+  expect(admits).toEqual([{ short_id: SHORT, port: 8080, token: t, upgrade: false, suffix: SUFFIX }]);
   expect(cpAuth.at(-1)).toBe('Bearer host-key');
   const c = calls[0]!;
   expect(c.pathAndQs).toBe('/page?x=1');
@@ -308,4 +308,138 @@ test('a new certificate on disk is picked up without dropping the listener; a br
   expect(routing.listen()).toBe(true);
   const t2 = await token(SBX, 8080, { x: Math.floor(Date.now() / 1000) + 1101 });
   expect((await get(HOSTNAME, `/?t=${t2}`)).status).toBe(200);
+});
+
+// ── what one tenant can make this listener hold (security review of #4305) ──────
+
+test('limits: client messages at most 1 MiB, and only as many sockets as fit a 512 MiB budget at that size', () => {
+  const d = directWsLimits({});
+  expect(d).toEqual({ maxMessageBytes: 1024 * 1024, heldBudgetBytes: 512 * 1024 * 1024, maxActive: 512, maxPerSandbox: 64, maxPerIp: 64 });
+  // The env may lower the message cap, never raise it; every count stays inside the budget.
+  for (const env of [{ EDGE_DIRECT_WS_MAX_MESSAGE_BYTES: String(64 << 20) }, { EDGE_DIRECT_WS_MAX_PER_SANDBOX: '100000' }, { EDGE_DIRECT_WS_HELD_BUDGET_BYTES: String(64 << 30) }, { EDGE_DIRECT_WS_MAX_PER_IP: 'x' }]) {
+    const l = directWsLimits(env);
+    expect(l.maxMessageBytes).toBeLessThanOrEqual(DIRECT_WS_MAX_MESSAGE_BYTES);
+    expect(l.maxActive * l.maxMessageBytes).toBeLessThanOrEqual(2 * 1024 * 1024 * 1024);
+    expect(Math.max(l.maxPerSandbox, l.maxPerIp)).toBeLessThanOrEqual(l.maxActive);
+  }
+  expect(directWsLimits({ EDGE_DIRECT_WS_MAX_MESSAGE_BYTES: String(256 << 10) }).maxActive).toBe(DIRECT_WS_HELD_BUDGET_BYTES / (256 << 10));
+});
+
+test('a client message over 1 MiB ends the socket and never reaches the guest; one under it does', async () => {
+  reset();
+  const t = await token(SBX, 8080, { x: Math.floor(Date.now() / 1000) + 1300 });
+  const a = ws(HOSTNAME, `/socket?t=${t}`);
+  expect(await a.opened).toBe(true);
+  a.sock.send('x'.repeat(900 * 1024));
+  for (let i = 0; i < 100 && a.got.length < 2; i++) await Bun.sleep(10);
+  expect(a.got[1]?.length).toBe('echo '.length + 900 * 1024);
+  a.sock.send('y'.repeat(2 * 1024 * 1024));
+  // Bun drops the connection (1006 at the client) rather than send 1009; either way it is over.
+  expect([1006, 1009]).toContain((await a.closed).code);
+  expect(a.got.some((m) => m.length > 2 * 1024 * 1024)).toBe(false);
+});
+
+test('per sandbox: the socket over the cap is refused 503 before any guest is dialled', async () => {
+  reset();
+  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+  const p2 = l.port; l.stop(true);
+  const r = makeRouting({ EDGE_DIRECT_PORT: String(p2), EDGE_DIRECT_WS_MAX_PER_SANDBOX: '2' });
+  r.start();
+  try {
+    const t = await token(SBX, 8080, { x: Math.floor(Date.now() / 1000) + 1400 });
+    const open = () => new WebSocket(`wss://127.0.0.1:${p2}/s?t=${t}`, { headers: { host: HOSTNAME }, tls: { rejectUnauthorized: false } } as any);
+    const opened = (w: WebSocket) => new Promise<boolean>((res) => { w.addEventListener('open', () => res(true)); w.addEventListener('close', () => res(false)); });
+    const [a, b, c] = [open(), open(), open()];
+    const results = await Promise.all([opened(a), opened(b), opened(c)]);
+    expect(results.filter(Boolean).length).toBe(2);
+    const n = calls.length;
+    const d = open();
+    expect(await opened(d)).toBe(false);
+    expect(calls.length).toBe(n);
+    for (const w of [a, b, c, d]) w.close();
+  } finally { r.stop(); }
+});
+
+test('idle connections: a kept-alive one closes after the direct listener\'s short timeout, one that never sends a request or a handshake by ~10 s', async () => {
+  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+  const p2 = l.port; l.stop(true);
+  // The :80 edge's idle timeout is the 30 s the factory passes; the direct listener's own is 2 s here.
+  const r = makeRouting({ EDGE_DIRECT_PORT: String(p2), EDGE_DIRECT_IDLE_TIMEOUT_S: '2' });
+  r.start();
+  try {
+    const t = await token(SBX, 8080, { x: Math.floor(Date.now() / 1000) + 1600 });
+    const conn = (mode: 'request' | 'handshake-only' | 'no-handshake') => new Promise<{ ok: boolean; ms: number }>((resolve) => {
+      let ok = false;
+      let t0 = Date.now();
+      const done = () => resolve({ ok, ms: Date.now() - t0 });
+      void Bun.connect({
+        hostname: '127.0.0.1', port: p2, ...(mode === 'no-handshake' ? {} : { tls: { rejectUnauthorized: false } }),
+        socket: {
+          open() { if (mode === 'no-handshake') ok = true; },
+          handshake(s) {
+            if (mode === 'handshake-only') { ok = true; return; }
+            s.write(`GET /k?t=${t} HTTP/1.1\r\nhost: ${HOSTNAME}\r\n\r\n`);
+          },
+          data(_s, d) { if (mode === 'request' && d.toString().startsWith('HTTP/1.1 200')) { ok = true; t0 = Date.now(); } },
+          close: done, error: done,
+        },
+      }).catch(done);
+      setTimeout(done, 25_000);
+    });
+    const [kept, hs, raw] = await Promise.all([conn('request'), conn('handshake-only'), conn('no-handshake')]);
+    // After its response, kept alive and silent: closed in the listener's 2 s (Bun sweeps every few
+    // seconds), not the 30 s the :80 edge would give it.
+    expect(kept.ok).toBe(true);
+    expect(kept.ms).toBeLessThan(8_000);
+    // Before any request Bun holds a connection ~10 s whatever idleTimeout is: TLS done and silent,
+    // or the handshake never started. That, with the per-source cap in nftables, bounds a slow client.
+    for (const c of [hs, raw]) { expect(c.ok).toBe(true); expect(c.ms).toBeLessThan(15_000); }
+  } finally { r.stop(); }
+}, 30_000);
+
+test('requests in flight past the cap are answered 503 at once', async () => {
+  reset();
+  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+  const p2 = l.port; l.stop(true);
+  let open!: () => void;
+  const held = new Promise<void>((r) => { open = r; });
+  const r = makeRouting({ EDGE_DIRECT_PORT: String(p2), EDGE_DIRECT_MAX_PENDING_REQUESTS: '1' }, {
+    forwardToGuest: async () => { await held; return new Response('late', { headers: { 'x-pt-edge-served': '1' } }); },
+  });
+  r.start();
+  try {
+    const t = await token(SBX, 8080, { x: Math.floor(Date.now() / 1000) + 1500 });
+    const get2 = (path: string) => fetch(`https://127.0.0.1:${p2}${path}?t=${t}`, { headers: { host: HOSTNAME }, tls: { rejectUnauthorized: false } } as any);
+    const first = get2('/a');
+    await Bun.sleep(100);
+    const second = await get2('/b');
+    expect(second.status).toBe(503);
+    expect(second.headers.get('x-pt-edge-verdict')).toBe('direct-busy');
+    open();
+    expect((await first).status).toBe(200);
+  } finally { r.stop(); }
+});
+
+test('its own process: :80 relays the CP\'s close to the listener\'s loopback control port; nothing there is nothing to close', async () => {
+  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+  const controlPort = l.port; l.stop(true);
+  const directProc = makeRouting({ EDGE_DIRECT_CONTROL_PORT: String(controlPort) });
+  directProc.startControl();
+  const proxyProc = makeRouting({ EDGE_DIRECT_CONTROL_PORT: String(controlPort) }, { fetchImpl: fetch });
+  try {
+    const SBX2 = `sbx_${'01kdvrect0test0sandb0x0ccc'.toUpperCase()}`;
+    const claim = await signDirectClose(SECRET, { s: SBX2, b: 1000, iat: Math.floor(Date.now() / 1000) });
+    const req = (h: Record<string, string>) => new Request('http://edge/close', { method: 'POST', headers: h });
+    const relayed = await proxyProc.forwardControl(req({ 'x-pt-direct-close': claim }), new URL('http://edge/close'));
+    expect(relayed.status).toBe(200);
+    expect(await relayed.json()).toEqual({ closed: 0, blocked_ms: 1000 });
+    expect(directProc.sockets.isBlocked(SBX2)).toBe(true);
+    // A forged claim is refused by the listener's process, not by the relay.
+    const forged = await proxyProc.forwardControl(req({ 'x-pt-direct-close': 'a.b' }), new URL('http://edge/close'));
+    expect(forged.status).toBe(403);
+    directProc.stop();
+    const nobody = await proxyProc.forwardControl(req({ 'x-pt-direct-close': claim }), new URL('http://edge/close'));
+    expect(nobody.status).toBe(200);
+    expect(await nobody.json()).toEqual({ closed: 0, listener: 'not running' });
+  } finally { directProc.stop(); }
 });

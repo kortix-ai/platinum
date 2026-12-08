@@ -41,12 +41,20 @@ import { HANDOFF_KEY_PREFIX } from './browsers/handoffKey';
 import { isCurrent, RESTRICTED_ENV_SQL } from './browsers/restrictedGate';
 import { sandboxesEndingOnIdle } from './compat/browsers/heldActivity';
 import { markDirectHost } from './directClose';
+import { directSuffixConfig } from './directSuffix';
+import { rateAllow } from './rateLimit';
 
 /** How long the edge may keep an open direct socket past the send time of the last sync that
  *  confirmed it (apps/edge/src/directSockets.ts). Said in every sync answer. */
 export const DIRECT_LEASE_MS = 30_000;
-/** The most requests one sync meters for one sandbox (as tcp-bindings caps its count). */
+/** The most requests one sync reports for one sandbox: the edge carries the rest to its next sync
+ *  (apps/edge/src/directSockets.ts SYNC_MAX_SERVED_PER_SANDBOX), and this meters every one it is sent. */
 export const DIRECT_METER_MAX_PER_SYNC = 10_000;
+/** One org's admissions on one control plane process, a second: one tenant's cheap tokens cannot use
+ *  up a host's whole admission budget (api/hosts.ts direct-admit). */
+export const DIRECT_ADMIT_ORG_RATE_PER_S = 25;
+export const DIRECT_ADMIT_ORG_BURST = 100;
+const envNum = (name: string, dflt: number) => { const v = Number(process.env[name] ?? ''); return Number.isFinite(v) && v > 0 ? v : dflt; };
 
 const SHORT_ID = /^[0-9a-hjkmnp-tv-z]{26}$/i;
 const SANDBOX_ID = /^sbx_[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$/;
@@ -56,6 +64,9 @@ export const DirectAdmitBody = z.object({
   port: z.number().int().min(1).max(65535),
   token: z.string().min(1).max(8192),
   upgrade: z.boolean().optional(),
+  // The domain the edge serves its direct names under: refused unless it is this CP's own direct
+  // domain, and that one is allowed (directSuffix.ts).
+  suffix: z.string().min(1).max(253),
 });
 
 export const DirectSyncBody = z.object({
@@ -65,7 +76,7 @@ export const DirectSyncBody = z.object({
     token: z.string().min(1).max(8192),
     count: z.number().int().min(1).max(1_000_000),
   })).max(2000).default([]),
-  served: z.record(z.string().regex(SANDBOX_ID), z.number().int().min(0).max(100_000_000)).default({}),
+  served: z.record(z.string().regex(SANDBOX_ID), z.number().int().min(0).max(DIRECT_METER_MAX_PER_SYNC)).default({}),
   active: z.array(z.string().regex(SANDBOX_ID)).max(2000).default([]),
 });
 
@@ -132,6 +143,14 @@ export async function admitDirect(hostId: string, raw: unknown): Promise<DirectA
   const parsed = DirectAdmitBody.safeParse(raw);
   if (!parsed.success) return refuse(400, 'bad-request');
   const { short_id, port, token, upgrade } = parsed.data;
+  // The domain first: a direct name inside the dashboard's or the API's domain is never served, and
+  // an edge serving another domain than this CP's direct one is not this CP's to admit.
+  const dom = directSuffixConfig();
+  if (dom.problem !== null) {
+    console.warn(`[direct-routing] admission refused: ${dom.problem}`);
+    return refuse(403, 'direct-suffix-refused');
+  }
+  if (parsed.data.suffix.toLowerCase().replace(/^\.+|\.+$/g, '') !== dom.suffix) return refuse(403, 'direct-suffix-refused');
   const secret = previewTokenSecret();
   if (!secret) return refuse(503, 'direct-unavailable');
   // The sandbox is the one the token names, read by its exact id: a token for another sandbox, or
@@ -147,6 +166,9 @@ export async function admitDirect(hostId: string, raw: unknown): Promise<DirectA
     try { await markDirectHost(hostId); } catch { return refuse(503, 'direct-unavailable'); }
   }
   const row = (await readRows([claims.s])).get(claims.s);
+  if (row && !rateAllow(`direct-admit-org:${row.org_id}`, envNum('PT_DIRECT_ADMIT_ORG_RATE_PER_S', DIRECT_ADMIT_ORG_RATE_PER_S), envNum('PT_DIRECT_ADMIT_ORG_BURST', DIRECT_ADMIT_ORG_BURST))) {
+    return refuse(429, 'rate-limited');
+  }
   const v = await judgeGrant(row, hostId, port, token, Math.floor(Date.now() / 1000));
   if (!v.ok) return refuse(v.status, v.reason);
   let revoked: boolean;
@@ -182,13 +204,19 @@ export async function syncDirect(hostId: string, raw: unknown): Promise<DirectAn
   for (const [id, n] of Object.entries(served)) {
     const r = rows.get(id);
     if (!r || r.deleted || r.host_id !== hostId || !n) continue;
-    for (let i = 0; i < Math.min(n, DIRECT_METER_MAX_PER_SYNC); i++) bumpRequests(r.id, r.org_id, r.user_id ?? null, r.internal_org === true);
+    // n is at most DIRECT_METER_MAX_PER_SYNC (the body's schema): every request reported is metered.
+    for (let i = 0; i < n; i++) bumpRequests(r.id, r.org_id, r.user_id ?? null, r.internal_org === true);
   }
   for (const id of new Set(active)) {
     const r = rows.get(id);
     if (r && !r.deleted && r.host_id === hostId) touchActivity(r.id);
   }
   if (!sockets.length) return { status: 200, body: { close: [], lease_ms: DIRECT_LEASE_MS } };
+  // A direct domain refused now (directSuffix.ts) ends every open socket.
+  const dom = directSuffixConfig();
+  if (dom.problem !== null) {
+    return { status: 200, body: { close: sockets.map((s) => ({ sandbox: s.sandbox, port: s.port, token: s.token, reason: 'direct-suffix-refused' })), lease_ms: DIRECT_LEASE_MS } };
+  }
   // A database that cannot say what is revoked confirms nothing: the edge's leases run out.
   const revoked = await revokedAmong(sockets.map((s) => s.token));
   const browserIds = sockets.filter((s) => s.port === BROWSER_PORT && rows.get(s.sandbox)?.browser_id).map((s) => s.sandbox);

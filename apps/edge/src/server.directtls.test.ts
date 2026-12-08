@@ -86,7 +86,7 @@ beforeAll(async () => {
       PT_DIRECT_TCP: '0', AUTO_RESUME_MS: '1000', EDGE_GUEST_RECHECK_MS: '0',
       EDGE_DIRECT_PORT: String(direct), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX,
       EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'),
-      EDGE_DIRECT_SYNC_MS: '200',
+      EDGE_DIRECT_SYNC_MS: '200', EDGE_ROLE: 'all',
     },
     stdout: 'pipe', stderr: 'pipe',
   });
@@ -110,7 +110,7 @@ test('the listener serves a direct request through the control plane\'s admissio
     tls: { rejectUnauthorized: false },
   } as any);
   const body = await res.text();
-  expect(admits).toEqual([{ short_id: SHORT, port: gp, token: t, upgrade: false }]);
+  expect(admits).toEqual([{ short_id: SHORT, port: gp, token: t, upgrade: false, suffix: SUFFIX }]);
   expect(auths).toContain('Bearer directtls-host-key');
   expect(res.headers.get('strict-transport-security')).toContain('max-age=31536000');
   if (guest) {
@@ -167,7 +167,7 @@ test('the listener is off, and says why, when a piece is missing', async () => {
       PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp', EDGE_PORT: String(port),
       DATABASE_URL: `postgres://edge:edge@127.0.0.1:${await freePort()}/none`, EDGE_HMAC_SECRET: HMAC_KEY,
       CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'x', PT_DIRECT_TCP: '0',
-      EDGE_DIRECT_PORT: String(await freePort()),
+      EDGE_DIRECT_PORT: String(await freePort()), EDGE_ROLE: 'direct',
     },
     stdout: 'pipe', stderr: 'pipe',
   });
@@ -180,4 +180,53 @@ test('the listener is off, and says why, when a piece is missing', async () => {
   expect(out).toContain('direct listener OFF');
   expect(out).toContain('EDGE_DIRECT_SUFFIX');
   expect(out).toContain('host label');
+});
+
+async function spawnRole(env: Record<string, string>, ready: string) {
+  const proc = Bun.spawn([process.execPath, join(import.meta.dir, 'server.ts')], {
+    env: {
+      PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp',
+      DATABASE_URL: `postgres://edge:edge@127.0.0.1:${await freePort()}/none`, EDGE_HMAC_SECRET: HMAC_KEY, EDGE_HOST_ID: HOST_ID,
+      CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'directtls-host-key', PT_DIRECT_TCP: '0', ...env,
+    },
+    stdout: 'pipe', stderr: 'pipe',
+  });
+  let out = '';
+  for (const stream of [proc.stdout, proc.stderr] as ReadableStream<Uint8Array>[]) {
+    void (async () => { const d = new TextDecoder(); for await (const c of stream) out += d.decode(c); })();
+  }
+  for (let i = 0; i < 200 && !out.includes(ready); i++) await Bun.sleep(25);
+  if (!out.includes(ready)) { proc.kill(); throw new Error(`${env.EDGE_ROLE ?? 'proxy'} edge did not start:\n${out}`); }
+  return { proc, logs: () => out };
+}
+
+test('two processes: the proxy (:80) never serves direct, the direct one has no :80, and the CP\'s close on :80 reaches the direct one', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'edge-roles-'));
+  const ssl = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    '-keyout', join(dir, 'tls.key'), '-out', join(dir, 'tls.crt'), '-days', '2', '-subj', `/CN=*.${LABEL}.${SUFFIX}`]);
+  expect(ssl.exitCode).toBe(0);
+  const [p80, pDirect, pCtl, pDirect80] = [await freePort(), await freePort(), await freePort(), await freePort()];
+  const shared = { EDGE_DIRECT_PORT: String(pDirect), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX,
+    EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'), EDGE_DIRECT_CONTROL_PORT: String(pCtl) };
+  const proxy = await spawnRole({ ...shared, EDGE_PORT: String(p80) }, '[edge-proxy] listening on');
+  const direct = await spawnRole({ ...shared, EDGE_PORT: String(pDirect80), EDGE_ROLE: 'direct' }, '[edge-direct] listening on');
+  try {
+    expect(proxy.logs()).toContain('runs in its own process');
+    expect(direct.logs()).not.toContain('[edge-proxy] listening on');
+    // No :80 in the direct process; the direct port answers TLS.
+    expect(await fetch(`http://127.0.0.1:${pDirect80}/`).then(() => 'open', () => 'refused')).toBe('refused');
+    const t = await token(SBX, 8080);
+    const tls = await fetch(`https://127.0.0.1:${pDirect}/?t=${t}`, { headers: { host: HOST }, tls: { rejectUnauthorized: false } } as any);
+    expect(tls.headers.get('strict-transport-security')).toContain('max-age');
+    // The CP's close goes to :80 as before and lands in the direct process.
+    const now = Math.floor(Date.now() / 1000);
+    const close = await fetch(`http://127.0.0.1:${p80}/close`, { method: 'POST',
+      headers: { host: 'direct-control.pt.invalid', 'x-pt-direct-close': await signDirectClose(HMAC_KEY, { s: SBX, b: 2000, iat: now }) } });
+    expect(close.status).toBe(200);
+    expect(await close.json()).toMatchObject({ blocked_ms: 2000 });
+    for (let i = 0; i < 40 && !direct.logs().includes(`control plane closed ${SBX}`); i++) await Bun.sleep(25);
+    expect(direct.logs()).toContain(`control plane closed ${SBX}`);
+    const held = await fetch(`https://127.0.0.1:${pDirect}/?t=${await token(SBX, 8080)}`, { headers: { host: HOST }, tls: { rejectUnauthorized: false } } as any);
+    expect(held.headers.get('x-pt-edge-verdict')).toBe('direct-held');
+  } finally { proxy.proc.kill(); direct.proc.kill(); }
 });

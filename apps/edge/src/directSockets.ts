@@ -31,9 +31,14 @@ export type SyncReport = {
 };
 export type SyncClose = { sandbox: string; port: number; token: string; reason: string };
 
-/** The most socket groups and metered sandboxes one report carries; the rest wait for the next. */
+/** The most socket groups one report carries: more go in further reports of the same round
+ *  (takeReports), so no open socket is ever left out of a round and loses its lease. */
 export const SYNC_MAX_GROUPS = 2000;
+/** The most sandboxes one round meters, and the most requests it meters for one sandbox (the CP's
+ *  limit, apps/api/src/directRouting.ts DIRECT_METER_MAX_PER_SYNC): the rest is carried to the next
+ *  round, never dropped. */
 export const SYNC_MAX_SERVED = 2000;
+export const SYNC_MAX_SERVED_PER_SANDBOX = 10_000;
 
 export const DIRECT_CLOSE_CODE = 1008;
 
@@ -110,35 +115,49 @@ export function makeDirectSockets(opts: { leaseMs: number; now?: () => number; l
 
   type Taken = { report: SyncReport; sentAt: number; covered: DirectSocket[] };
 
-  /** The next report, and what it covers. Null when there is nothing to say. */
-  function takeReport(): Taken | null {
-    const groups = new Map<string, SyncSocketGroup>();
-    const covered: DirectSocket[] = [];
+  /** This round's reports, and what each covers: every open socket's grant, SYNC_MAX_GROUPS to a
+   *  report; what was served and the sandboxes active ride on the first. Empty when there is nothing
+   *  to say. */
+  function takeReports(): Taken[] {
+    const groups = new Map<string, { g: SyncSocketGroup; ws: DirectSocket[] }>();
     for (const set of bySandbox.values()) {
       for (const ws of set) {
         const d = ws.data.direct!;
         const k = groupKey(d);
-        let g = groups.get(k);
-        if (!g) {
-          if (groups.size >= SYNC_MAX_GROUPS) continue;
-          groups.set(k, g = { sandbox: d.fullId, port: d.port, token: d.token, count: 0 });
-        }
-        g.count++;
-        covered.push(ws);
+        let e = groups.get(k);
+        if (!e) groups.set(k, e = { g: { sandbox: d.fullId, port: d.port, token: d.token, count: 0 }, ws: [] });
+        e.g.count++;
+        e.ws.push(ws);
         if (!d.plumbing) active.add(d.fullId);
       }
     }
     const s: Record<string, number> = {};
-    let kept = new Map<string, number>();
+    const kept = new Map<string, number>();
     for (const [id, n] of served) {
-      if (Object.keys(s).length < SYNC_MAX_SERVED) s[id] = n; else kept.set(id, n);
+      if (Object.keys(s).length >= SYNC_MAX_SERVED) { kept.set(id, n); continue; }
+      const now = Math.min(n, SYNC_MAX_SERVED_PER_SANDBOX);
+      s[id] = now;
+      if (n > now) kept.set(id, n - now);
     }
     served = kept;
-    const a = [...active].slice(0, SYNC_MAX_SERVED);
-    active = new Set();
-    if (!groups.size && !Object.keys(s).length && !a.length) return null;
-    return { report: { sockets: [...groups.values()], served: s, active: a }, sentAt: now(), covered };
+    const all = [...active];
+    const a = all.slice(0, SYNC_MAX_SERVED);
+    active = new Set(all.slice(SYNC_MAX_SERVED));
+    const entries = [...groups.values()];
+    if (!entries.length && !Object.keys(s).length && !a.length) return [];
+    const sentAt = now();
+    const out: Taken[] = [];
+    for (let i = 0; i === 0 || i < entries.length; i += SYNC_MAX_GROUPS) {
+      const page = entries.slice(i, i + SYNC_MAX_GROUPS);
+      out.push({
+        report: { sockets: page.map((e) => e.g), served: i === 0 ? s : {}, active: i === 0 ? a : [] },
+        sentAt, covered: page.flatMap((e) => e.ws),
+      });
+    }
+    return out;
   }
+  /** One report (the first of the round): the tests' and single-page callers' view. */
+  function takeReport(): Taken | null { return takeReports()[0] ?? null; }
 
   /** The CP answered: close what it named, extend the rest of what the report covered. */
   function applySync(t: Taken, closes: SyncClose[]): number {
@@ -184,7 +203,7 @@ export function makeDirectSockets(opts: { leaseMs: number; now?: () => number; l
 
   const count = (): number => { let n = 0; for (const s of bySandbox.values()) n += s.size; return n; };
 
-  return { register, unregister, block, isBlocked, noteServed, noteActive, takeReport, applySync, failSync, expireLeases, count };
+  return { register, unregister, block, isBlocked, noteServed, noteActive, takeReport, takeReports, applySync, failSync, expireLeases, count };
 }
 
 /** Parse the CP's sync answer; anything malformed closes nothing and extends nothing. */
