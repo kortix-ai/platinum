@@ -15,6 +15,10 @@ const { hostsRoute } = await import('./api/hosts');
 const { K, __setConfigValueForTest } = await import('./config');
 const { requestDirectCert, readCertRecord, directCertConfig, acmeAccountKey, csrSpkiSha256, forgetDirectHost, followHostAddress, reconcileDirectDns, certServes, CERT_KEY_PREFIX } = await import('./directCert');
 const { directRecordComment } = await import('./cloudflareDns');
+const { issueWith } = await import('./directCert');
+// This CP's tag: lane, region, suffix (cloudflareDns.ts directRecordComment).
+const LANE = 'int';
+const mine = (hostId: string) => directRecordComment({ lane: LANE, region: 'single', suffix: SUFFIX, hostId });
 const { newHostKey, toB64u } = await import('../../edge/src/csr');
 const { makeTestCa } = await import('../../edge/src/testCa.fixture');
 
@@ -187,33 +191,70 @@ dbTest('a host that registers on a new address: its A record follows at once, ta
   await pg!`UPDATE hosts SET public_ip = '198.51.100.23' WHERE id = ${host}`;
   try {
     const f = fakeDns();
-    expect(await followHostAddress(host, { config, dns: f.dns as any, region: 'eu-west' })).toBe('moved');
-    expect(f.calls).toEqual([`upsertA *.${label}.${SUFFIX} 198.51.100.23 ${directRecordComment('eu-west', host)}`]);
+    expect(await followHostAddress(host, { config, dns: f.dns as any, region: 'eu-west', lane: LANE })).toBe('moved');
+    expect(f.calls).toEqual([`upsertA *.${label}.${SUFFIX} 198.51.100.23 ${directRecordComment({ lane: LANE, region: 'eu-west', suffix: SUFFIX, hostId: host })}`]);
     expect((await readCertRecord(host))!.ip).toBe('198.51.100.23');
     expect(await followHostAddress(host, { config, dns: f.dns as any })).toBe('unchanged');
   } finally { await pg!`UPDATE hosts SET public_ip = '203.0.113.97' WHERE id = ${host}`; }
 });
 
-dbTest('the reconciler: this region\'s records of gone hosts deleted, old addresses moved, other regions\' and untagged records left alone, gone hosts\' rows forgotten', async () => {
+dbTest('the reconciler: only its own lane, region and suffix; gone hosts\' records deleted, old addresses moved, missing ones re-created; nothing else touched', async () => {
   const gone = 'host_01KDCERTG0NE00000000000001';
   const goneLabel = gone.replace(/^host_/, '').toLowerCase();
-  await seedIssued(host, '198.51.100.9');
-  await seedIssued(gone, '203.0.113.51');
-  const recs: Rec[] = [
-    { id: '1', type: 'A', name: `*.${label}.${SUFFIX}`, content: '198.51.100.9', comment: directRecordComment('', host) },
-    { id: '2', type: 'A', name: `*.${goneLabel}.${SUFFIX}`, content: '203.0.113.51', comment: directRecordComment('', gone) },
-    { id: '3', type: 'A', name: `*.elsewhere.${SUFFIX}`, content: '192.0.2.1', comment: directRecordComment('us-east', 'host_elsewhere') },
-    { id: '4', type: 'A', name: `*.legacy.${SUFFIX}`, content: '192.0.2.2', comment: null },
-  ];
-  const f = fakeDns(recs);
-  const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', sleep: async () => {} });
-  expect(r).toMatchObject({ deleted: [`*.${goneLabel}.${SUFFIX}`], moved: [`*.${label}.${SUFFIX}`], forgotten: [gone], foreign: 1, untagged: 1 });
-  expect(f.calls).toContain(`upsertA *.${label}.${SUFFIX} 203.0.113.97 ${directRecordComment('', host)}`);
-  expect(f.calls.some((c) => c.includes('elsewhere') || c.includes('legacy'))).toBe(false);
-  expect((await readCertRecord(host))!.ip).toBe('203.0.113.97');
-  expect(await readCertRecord(gone)).toBeNull();
-  // Without DNS configuration it does nothing at all.
-  const idle = fakeDns(recs);
-  expect((await reconcileDirectDns({ config: { ok: false, why: 'no token' }, dns: idle.dns as any })).skipped).toBe('no token');
-  expect(idle.calls).toEqual([]);
+  const back = 'host_01KDCERTBACK0000000000000';
+  await pg!`DELETE FROM hosts WHERE id = ${back}`;
+  await makeHost(pg as any, { id: back, state: 'ready' });
+  await pg!`UPDATE hosts SET public_ip = '203.0.113.60' WHERE id = ${back}`;
+  try {
+    await seedIssued(host, '198.51.100.9');
+    await seedIssued(gone, '203.0.113.51');
+    await seedIssued(back, '203.0.113.60');
+    const nested = `h2.${SUFFIX}`; // another lane's suffix, under this one's
+    const recs: Rec[] = [
+      { id: '1', type: 'A', name: `*.${label}.${SUFFIX}`, content: '198.51.100.9', comment: mine(host) },
+      { id: '2', type: 'A', name: `*.${goneLabel}.${SUFFIX}`, content: '203.0.113.51', comment: mine(gone) },
+      // Another region, another lane on the same suffix, another lane whose suffix nests under ours:
+      // their hosts are not in this database, and none of it is this CP's.
+      { id: '3', type: 'A', name: `*.elsewhere.${SUFFIX}`, content: '192.0.2.1', comment: directRecordComment({ lane: LANE, region: 'us-east', suffix: SUFFIX, hostId: 'host_elsewhere' }) },
+      { id: '4', type: 'A', name: `*.stg1.${SUFFIX}`, content: '192.0.2.3', comment: directRecordComment({ lane: 'staging', region: 'single', suffix: SUFFIX, hostId: 'host_stg1' }) },
+      { id: '5', type: 'A', name: `*.stg2.${nested}`, content: '192.0.2.4', comment: directRecordComment({ lane: LANE, region: 'single', suffix: nested, hostId: 'host_stg2' }) },
+      // Untagged, the old region-only tag, and one of ours that is not exactly a host's wildcard.
+      { id: '6', type: 'A', name: `*.legacy.${SUFFIX}`, content: '192.0.2.2', comment: null },
+      { id: '7', type: 'A', name: `*.old.${SUFFIX}`, content: '192.0.2.5', comment: 'platinum direct routing region=single host=host_old' },
+      { id: '8', type: 'A', name: `*.${goneLabel}.x.${SUFFIX}`, content: '192.0.2.6', comment: mine(gone) },
+      // `back` has an issued certificate and no record at all.
+    ];
+    const f = fakeDns(recs);
+    const r = await reconcileDirectDns({ config, dns: f.dns as any, region: '', lane: LANE, sleep: async () => {} });
+    expect(r).toMatchObject({ deleted: [`*.${goneLabel}.${SUFFIX}`], moved: [`*.${label}.${SUFFIX}`], created: [`*.${back.replace(/^host_/, '').toLowerCase()}.${SUFFIX}`], forgotten: [gone], foreign: 3, untagged: 2, odd: 1 });
+    expect(f.calls).toContain(`upsertA *.${label}.${SUFFIX} 203.0.113.97 ${mine(host)}`);
+    expect(f.calls).toContain(`upsertA *.${back.replace(/^host_/, '').toLowerCase()}.${SUFFIX} 203.0.113.60 ${mine(back)}`);
+    expect(f.calls.filter((c) => c.startsWith('deleteA'))).toEqual([`deleteA *.${goneLabel}.${SUFFIX}`]);
+    expect(f.calls.some((c) => /elsewhere|stg1|stg2|legacy|old|\.x\./.test(c))).toBe(false);
+    expect((await readCertRecord(host))!.ip).toBe('203.0.113.97');
+    expect(await readCertRecord(gone)).toBeNull();
+    // Without DNS configuration it does nothing at all.
+    const idle = fakeDns(recs);
+    expect((await reconcileDirectDns({ config: { ok: false, why: 'no token' }, dns: idle.dns as any })).skipped).toBe('no token');
+    expect(idle.calls).toEqual([]);
+  } finally {
+    await pg!`DELETE FROM region_state WHERE key = ${CERT_KEY_PREFIX + back}`;
+    await pg!`DELETE FROM hosts WHERE id = ${back}`;
+  }
+});
+
+dbTest('an order first keeps a CAA record at the suffix that lets only this ACME account issue, and only by DNS-01', async () => {
+  const calls: string[] = [];
+  const dns = {
+    async ensureCaa(v: string) { calls.push(`caa ${v}`); return 2; },
+    async upsertA(n: string, ip: string) { calls.push(`A ${n} ${ip}`); return 'created' as const; },
+    async addTxt() {}, async removeTxt() { return 0; },
+  };
+  const acme = {
+    async account() { calls.push('account'); return 'https://acme-v02.api.letsencrypt.org/acme/acct/42'; },
+    async issue() { calls.push('order'); return 'PEM'; },
+  };
+  const le = { ...config, directoryUrl: 'https://acme-v02.api.letsencrypt.org/directory' };
+  expect(await issueWith({ hostId: host, name: `*.${label}.${SUFFIX}`, ip: '203.0.113.97', csr: new Uint8Array([1]), config: le }, { dns: dns as any, acme: acme as any })).toBe('PEM');
+  expect(calls).toEqual(['account', 'caa letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/42; validationmethods=dns-01', `A *.${label}.${SUFFIX} 203.0.113.97`, 'order']);
 });

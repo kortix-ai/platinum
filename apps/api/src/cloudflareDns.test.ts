@@ -96,13 +96,42 @@ test('listA: every A record under the suffix, across pages, nothing else; delete
   await expect(dns.deleteA({ id: 'api', type: 'A', name: 'api.platinum.dev', content: '5.5.5.5' })).rejects.toThrow(/refusing/);
   await dns.deleteA(listed[0]!);
   expect(f.records.some((r) => r.id === 'a0')).toBe(false);
-  expect(parseRecordComment(directRecordComment('us-east', 'host_01ABC'))).toEqual({ region: 'us-east', hostId: 'host_01ABC' });
-  expect(parseRecordComment(directRecordComment('', 'host_01ABC'))).toEqual({ region: 'single', hostId: 'host_01ABC' });
+  const tag = { lane: 'staging', region: 'us-east', suffix: SUFFIX, hostId: 'host_01ABC' };
+  expect(parseRecordComment(directRecordComment(tag))).toEqual(tag);
+  expect(parseRecordComment(directRecordComment({ ...tag, lane: '', region: '' }))).toEqual({ ...tag, lane: 'dev', region: 'single' });
+  // Untagged, or tagged before lanes and suffixes were named: not this code's to touch.
   expect(parseRecordComment('platinum direct routing (apps/api/src/directCert.ts)')).toBeNull();
+  expect(parseRecordComment('platinum direct routing region=us-east host=host_01ABC')).toBeNull();
   // An upsert carries the comment, and a record without it is not "unchanged".
   const name = `*.tagged.${SUFFIX}`;
   expect(await dns.upsertA(name, '1.2.3.4')).toBe('created');
-  expect(await dns.upsertA(name, '1.2.3.4', directRecordComment('eu-west', 'host_x'))).toBe('updated');
-  expect(f.records.find((r) => r.name === name)!.comment).toBe(directRecordComment('eu-west', 'host_x'));
-  expect(await dns.upsertA(name, '1.2.3.4', directRecordComment('eu-west', 'host_x'))).toBe('unchanged');
+  const c = directRecordComment({ lane: 'dev', region: 'eu-west', suffix: SUFFIX, hostId: 'host_x' });
+  expect(await dns.upsertA(name, '1.2.3.4', c)).toBe('updated');
+  expect(f.records.find((r) => r.name === name)!.comment).toBe(c);
+  expect(await dns.upsertA(name, '1.2.3.4', c)).toBe('unchanged');
+});
+
+test('CAA at the suffix: only this ACME account, only DNS-01, issue and issuewild; once; nothing else written', async () => {
+  const { caaValue } = await import('./cloudflareDns');
+  const calls: { method: string; body?: any; q?: string }[] = [];
+  const caa: { id: string; type: string; name: string; content: string; data: { flags: number; tag: string; value: string } }[] = [];
+  const fetchImpl = (async (input: any, init: any = {}) => {
+    const u = new URL(String(input));
+    const method = init.method ?? 'GET';
+    calls.push({ method, body: init.body ? JSON.parse(init.body) : undefined, q: u.search });
+    const ok = (result: unknown) => Response.json({ success: true, result });
+    if (u.pathname === '/client/v4/zones') return ok([{ id: 'z1', name: u.searchParams.get('name') }]);
+    if (method === 'GET') return ok(caa.filter((r) => r.name === u.searchParams.get('name')));
+    const b = JSON.parse(init.body);
+    caa.push({ id: `c${caa.length}`, type: b.type, name: b.name, content: '', data: b.data });
+    return ok({});
+  }) as unknown as typeof fetch;
+  const dns = makeCloudflareDns({ token: 'cf-token', zone: 'platinum-direct.example', suffix: 'h.platinum-direct.example', fetchImpl });
+  const v = caaValue('letsencrypt.org', 'https://acme-v02.api.letsencrypt.org/acme/acct/4091389941');
+  expect(v).toBe('letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/4091389941; validationmethods=dns-01');
+  expect(await dns.ensureCaa(v)).toBe(2);
+  expect(caa.map((r) => [r.name, r.data.tag, r.data.value])).toEqual([['h.platinum-direct.example', 'issue', v], ['h.platinum-direct.example', 'issuewild', v]]);
+  expect(await dns.ensureCaa(v)).toBe(0);
+  await expect(dns.ensureCaa('evil.example; accounturi=x')).rejects.toThrow(/not a CAA value/);
+  expect(calls.filter((c) => c.method !== 'GET').length).toBe(2);
 });
