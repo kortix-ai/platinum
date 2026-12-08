@@ -1138,7 +1138,8 @@ function slots(n: number) {
  * read at all.
  */
 async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
-  const vol = await resolveVolume(ctx.auth.orgId, bucket);
+  // The call's own bucket is the record this call already read (volumeOnce), not one more read.
+  const vol = bucket === ctx.bucket ? await ctx.volume() : await resolveVolume(ctx.auth.orgId, bucket);
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
   return writeToVolume({ ...ctx, bucket }, vol, path, segments, blocks);
 }
@@ -1406,7 +1407,9 @@ async function writableVolume(ctx: Ctx, opening = false) {
     const why = await creditGateBlockReason(a.orgId);
     if (why) throw new S3Err(403, 'AccessDenied', why === 'insufficient_credits' ? 'insufficient credits; add credits to write to volumes' : 'this organization cannot write volumes');
   }
-  const vol = await resolveVolume(a.orgId, ctx.bucket);
+  // The record this call reads once (volumeOnce): uploadAllowed, writeWhole and
+  // remember read the same one, not one more each.
+  const vol = await ctx.volume();
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
   return vol;
 }

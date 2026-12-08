@@ -473,3 +473,33 @@ dbTest('a scoped credential reaches its bucket and prefix, read or read-write, u
   expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: b, ttl_seconds: 10 })).status).toBe(400);
   expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: 'no-such-volume' })).status).toBe(404);
 }, 90_000);
+
+dbTest('Postgres per upload: a multipart call reads the bucket\'s volume row once; a plain PutObject writes one row, the S3 object record', async () => {
+  if (!hasGo) return;
+  const { countStatements } = await import('../test/statementCounter');
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3stmts-${process.pid}`);
+  expect((await call(o.s3, 'PUT', `/${b}/warm`, { body: 'warm' })).status).toBe(200);
+  const volumeReads = (c: { all: string[] }) => c.all.filter((q) => /^select\b.*\bfrom "volumes"/i.test(q)).length;
+  // A plain PutObject: no metadata, no Content-Type, no checksum. Its one write
+  // is the record lifecycle knows an S3 object by (vol/s3Objects.ts), kept.
+  const put = await countStatements(() => call(o.s3, 'PUT', `/${b}/plain`, { body: 'plain bytes' }));
+  expect(put.out.status).toBe(200);
+  expect(put.writes.map((q) => q.slice(0, 31))).toEqual(['insert into "volume_s3_objects"']);
+  const init = await call(o.s3, 'POST', `/${b}/mp?uploads`);
+  const id = /<UploadId>([^<]+)</.exec(await init.text())![1]!;
+  const part = await countStatements(() => call(o.s3, 'PUT', `/${b}/mp?partNumber=1&uploadId=${id}`, { body: 'one small last part' }));
+  expect(part.out.status).toBe(200);
+  const etag = part.out.headers.get('etag')!;
+  const done = await countStatements(async () => {
+    const r = await call(o.s3, 'POST', `/${b}/mp?uploadId=${id}`, { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag}</ETag></Part></CompleteMultipartUpload>` });
+    return [r.status, await r.text()] as const;
+  });
+  expect(done.out[0]).toBe(200);
+  console.log(`[stmts] PutObject ${put.all.length} (${put.writes.length} write), UploadPart ${part.all.length}, CompleteMultipartUpload ${done.all.length} (${done.writes.length} write)`);
+  // Before: an UploadPart read the volume row twice (writableVolume, uploadAllowed), and
+  // a Complete five times (writableVolume, uploadAllowed, writeWhole, and the two files-API calls).
+  expect(volumeReads(part)).toBe(1);
+  expect(volumeReads(done)).toBe(3);
+  expect(done.writes.map((q) => q.slice(0, 31))).toEqual(['insert into "volume_s3_objects"']);
+}, 60_000);
