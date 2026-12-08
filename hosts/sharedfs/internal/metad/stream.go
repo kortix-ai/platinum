@@ -30,9 +30,12 @@ type tailer struct {
 	retBytes int64
 	subs     map[*conn]struct{}
 
-	kick  chan struct{}
-	ready chan struct{}
-	quit  chan struct{}
+	kick chan struct{}
+	// waiter: a commit whose writer blocks until its own event arrives
+	// (a shared-mode op: the client's settle); it also ends a poll pause
+	waiter chan struct{}
+	ready  chan struct{}
+	quit   chan struct{}
 
 	dead      bool // guarded by v.tailMu + mu
 	idleSince time.Time
@@ -72,7 +75,7 @@ func (v *Volume) subscribe(c *conn) *tailer {
 	t := v.tail.Load()
 	if t == nil || t.dead {
 		t = &tailer{v: v, subs: map[*conn]struct{}{}, kick: make(chan struct{}, 1),
-			ready: make(chan struct{}), quit: v.srv.quit}
+			waiter: make(chan struct{}, 1), ready: make(chan struct{}), quit: v.srv.quit}
 		v.tail.Store(t)
 		go t.run()
 	}
@@ -115,6 +118,18 @@ func (t *tailer) kickNow() {
 	case t.kick <- struct{}{}:
 	default:
 	}
+}
+
+// kickWaiter: kickNow for a commit whose writer is waiting for its own
+// event; it ends a poll pause too. Batches (lease.go) and land do not wait
+// for theirs and keep the pause: on FDB a tail read right after every
+// batch commit made a leased fsync 1.5x slower (jang, 2026-12-08).
+func (t *tailer) kickWaiter() {
+	select {
+	case t.waiter <- struct{}{}:
+	default:
+	}
+	t.kickNow()
 }
 
 // readLog reads events with stamp > cursor (up to tailBatch per bucket) in
@@ -270,6 +285,13 @@ func (t *tailer) run() {
 				}
 			}
 		}
+		// a waiter's kick sent before this read starts is for a commit
+		// the read sees (kicks are sent after the commit): drop it, else
+		// it ends the next pause for a read that finds nothing new
+		select {
+		case <-t.waiter:
+		default:
+		}
 		tr0 := time.Now()
 		evs, next, head, more, err := readLogHead(kv, k, cur, lim)
 		t.reads.Add(1)
@@ -347,13 +369,19 @@ func (t *tailer) run() {
 		if len(evs) > 0 && !tailPollOff {
 			// busy log: read again after a short pause instead of a
 			// watch round trip (a watch costs a read version + a read
-			// before it can even fire, doubling the per-cycle latency)
+			// before it can even fire, doubling the per-cycle latency).
+			// A waiter's kick ends the pause: a commit through this
+			// metad whose writer is waiting for its own event (the
+			// client's settle); the log moved, so no head check first
+			kicked := false
 			select {
 			case <-time.After(tailPoll):
+			case <-t.waiter:
+				kicked = true
 			case <-t.quit:
 				return
 			}
-			polled = true
+			polled = !kicked
 			continue
 		}
 		// wait on the head value read, not next: next is past it when the
