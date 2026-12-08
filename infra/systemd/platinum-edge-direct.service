@@ -33,6 +33,9 @@ EnvironmentFile=-/etc/platinum/edge-proxy.env
 # The role and its WebSocket relay budget on the command line, not Environment=: EnvironmentFile=
 # overrides Environment=, so an EDGE_ROLE or PT_EDGE_WS_BUDGET_BYTES in edge-proxy.env (the
 # proxy's) would otherwise make this a second :80 proxy, or give it the proxy's 4 GiB budget.
+# First, as root ('+'): the connection caps must refuse connection N+1 on this kernel, or the
+# listener does not start and OnFailure= says why (infra/scripts/direct-conncount-selftest.sh).
+ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/direct-conncount-selftest.sh
 ExecStart=/usr/bin/env EDGE_ROLE=direct PT_EDGE_WS_BUDGET_BYTES=536870912 /usr/local/bin/bun run src/server.ts
 # The close socket and the listener's key and certificate (apps/edge/src/directCert.ts):
 # /var/lib/platinum-edge, owned by the edge's user and closed to everyone else. The key never

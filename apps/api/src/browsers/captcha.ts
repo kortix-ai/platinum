@@ -657,7 +657,8 @@ export const AgentEventBody = z.object({
   // The rung that earned a free pass (the agent's ladder): the slide's (DataDome's slider, dragged in the
   // browser) is said in the webhook; the wait's and the click's are as before (`clicks` says the click's).
   rung: z.enum(['wait', 'click', 'slide']).optional(),
-  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated', 'slide_rejected']).optional(),
+  // passed_meanwhile: a solve carried to a widget that passed by itself meanwhile (guest/captcha-agent.cjs land): not used.
+  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated', 'passed_meanwhile', 'slide_rejected']).optional(),
   solve_id: S(64).optional(),
   reason: S(300).optional(),
 });
@@ -688,13 +689,17 @@ async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>):
     return;
   }
   if (ev.event === 'captcha.failed' && ev.code) {
-    // A solve the agent dropped because its page went away (page_navigated): its row says so. It stays solved and
-    // billed (the solver charged for it); the code is what tells a paid solve that was used from one that was not.
-    if (ev.code === 'page_navigated' && ev.solve_id) {
-      await db.update(browserCaptchaSolves).set({ errorCode: 'page_navigated', updatedAt: new Date() })
+    // A solve the agent dropped because its page went away (page_navigated), or carried to a widget that had passed by
+    // itself meanwhile (passed_meanwhile): its row says so. It stays solved and billed (the solver charged for it); the
+    // code is what tells a paid solve that was used from one that was not.
+    if ((ev.code === 'page_navigated' || ev.code === 'passed_meanwhile') && ev.solve_id) {
+      await db.update(browserCaptchaSolves).set({ errorCode: ev.code, updatedAt: new Date() })
         .where(and(eq(browserCaptchaSolves.id, ev.solve_id), eq(browserCaptchaSolves.browserId, b.id), eq(browserCaptchaSolves.status, 'solved')));
     }
-    emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+    // The widget did pass (free, browser.captcha_solved): no captcha_failed for it, only the solve's row says it was unused.
+    if (ev.code !== 'passed_meanwhile') {
+      emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+    }
   }
 }
 

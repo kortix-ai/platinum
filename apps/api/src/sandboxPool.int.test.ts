@@ -233,3 +233,81 @@ dbTest("the keeper fills within the region's room: nothing when the region is at
   await pooled();
   expect((await keepSandboxPoolsOnce(deps(1000))).started).toBe(0);
 });
+
+dbTest('a daily window fills its bucket to its size once, keeps it past the TTL, refills only the org\'s own size after a burst, and trims the surplus when it ends', async () => {
+  await post({ template: tpl });
+  await flushDemand();
+  const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+  const now = Date.now();
+  // A window that started 5 minutes ago, 30 minutes long, size 5; the org's own size 1.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 1, sandboxWarmPoolWindows: [{ utc: hhmm(now - 5 * 60_000), minutes: 30, size: 5, template: tpl }] } });
+  const fills: string[] = [], retired: string[] = [];
+  const deps = {
+    fill: async (o: string, b: Bucket) => { fills.push(`${o} ${bucketKey(b)}`); return 'sbx_fake'; },
+    retire: async (_o: string, id: string) => { retired.push(id); return true; },
+    room: async () => ({ allocatable: 1000, free: 1000 }),
+  };
+  expect((await keepSandboxPoolsOnce(deps)).started).toBe(5);
+  // The five came up (rows), one older than the TTL: kept, the window holds its bucket.
+  const ids = [];
+  for (let i = 0; i < 5; i++) ids.push(await pooled(org, { ageS: i === 0 ? 40 * 60 : 30 }));
+  await new Promise((r) => setTimeout(r, 50)); // the fills' finally steps settle
+  expect((await keepSandboxPoolsOnce(deps)).started).toBe(0);
+  expect(retired).toEqual([]);
+  // The burst claimed all five: only the org's own size (1) is made again, not five, even by a new leader (the
+  // window's fills are read back from region_state, not this process's memory).
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id IN ${pg(ids)}`;
+  __resetSandboxPoolForTests();
+  expect((await keepSandboxPoolsOnce(deps)).started).toBe(1);
+  // The window ended (it started 40 minutes ago): back to the org's own size; the newest of the surplus go.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 1, sandboxWarmPoolWindows: [{ utc: hhmm(now - 40 * 60_000), minutes: 30, size: 5, template: tpl }] } });
+  const left = [await pooled(org, { ageS: 60 }), await pooled(org, { ageS: 50 }), await pooled(org, { ageS: 40 })];
+  __resetSandboxPoolForTests();
+  await keepSandboxPoolsOnce(deps);
+  expect(retired.sort()).toEqual([left[1], left[2]].sort());
+});
+
+dbTest('a burst of 100 plain creates at once: from the pool each answers within a few claims of the org lock; the regular path waits on it for whole creates', async () => {
+  const pct = (xs: number[], p: number) => { const s = [...xs].sort((a, b) => a - b); return Math.round(s[Math.min(s.length - 1, Math.floor(p * s.length))]!); };
+  const burst = async () => Promise.all(Array.from({ length: 100 }, async () => {
+    const t0 = performance.now(); const r = await post({ template: tpl }); return { ms: performance.now() - t0, via: r.body?.via, status: r.status };
+  }));
+  // Room for 100 more 1-vCPU sandboxes on the host and in the org.
+  await pg`UPDATE hosts SET cpu_total = 512, ram_total_mb = 1048576, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0 WHERE id = ${host}`;
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2, maxTotalCpu: 1000, maxTotalRamMb: 4_000_000, maxTotalDiskGb: 100_000, inflight: 1000,
+    spawnBurst: 1000, spawnRatePerS: 1000, spawnIpBurst: 1000, spawnIpRatePerS: 1000, sandboxes: 5000 } });
+  await post({ template: tpl }); // warm the path
+  const regular = await burst();
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+  for (let i = 0; i < 100; i++) await pooled();
+  const pool = await burst();
+  const ok = (rs: typeof pool) => rs.filter((r) => r.status === 201).map((r) => r.ms);
+  console.log(`[sandbox-pool] 100 at once, local Postgres: regular path ${ok(regular).length} created, p50 ${pct(ok(regular), 0.5)} ms p95 ${pct(ok(regular), 0.95)} ms; `
+    + `pool ${pool.filter((r) => r.via === 'pool').length} claimed, p50 ${pct(ok(pool), 0.5)} ms p95 ${pct(ok(pool), 0.95)} ms`);
+  expect(pool.filter((r) => r.via === 'pool').length).toBe(100);
+  expect(pct(ok(pool), 0.95)).toBeLessThan(pct(ok(regular), 0.95));
+}, 120_000);
+
+dbTest("a window's failed fills give their count back, and fills failing together back off once", async () => {
+  await post({ template: tpl });
+  await flushDemand();
+  const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPoolWindows: [{ utc: hhmm(Date.now() - 60_000), minutes: 30, size: 4, template: tpl }] } });
+  let calls = 0;
+  const deps = {
+    fill: async () => { calls++; throw new Error('host restarting'); },
+    retire: async () => true,
+    room: async () => ({ allocatable: 1000, free: 1000 }),
+  };
+  expect((await keepSandboxPoolsOnce(deps)).started).toBe(4);
+  await new Promise((r) => setTimeout(r, 50));  // the four failures settle
+  // Backed off (once, not four doublings), and all four counts given back: saved on the next pass.
+  const r2 = await keepSandboxPoolsOnce(deps);
+  const [row] = await pg`SELECT value FROM region_state WHERE key = 'sandboxes.warm_pool.window_fills'`;
+  expect(r2.started).toBe(0);
+  // This window's instance: the org's latest window start on record (an earlier case's window is there too).
+  const mine = Object.entries((row?.value ?? {}) as Record<string, number>).filter(([k]) => k.startsWith(org))
+    .sort((x, y) => Number(y[0].split(' ').pop()) - Number(x[0].split(' ').pop()));
+  expect(mine[0]![1]).toBe(0);
+  expect(calls).toBe(4);
+});
