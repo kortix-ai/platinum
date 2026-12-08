@@ -1556,6 +1556,7 @@ export const COMPONENTS: Record<string, JSON> = {
       type: { type: 'string', enum: ['file', 'dir', 'symlink', 'other'] },
       size: { type: 'integer' },
       mtime: { type: 'integer', description: 'Unix milliseconds.' },
+      version: { type: 'string', description: 'Shared volumes: the file\'s version, its read ETag and the If-Match a write names. Equal versions are the same bytes.' },
     },
     required: ['path', 'type', 'size', 'mtime'],
   },
@@ -1657,9 +1658,9 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   SharedfsFileWrite: {
     type: 'object',
-    description: 'A shared volume\'s answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume\'s version that holds it.',
+    description: 'A shared volume\'s answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume\'s version that holds it.',
     properties: {
-      outcome: { type: 'string', enum: ['created', 'moved', 'removed'] },
+      outcome: { type: 'string', enum: ['created', 'moved', 'removed', 'updated'] },
       commit_id: { type: 'string', description: 'The same value as stamp.' },
       stamp: { type: 'string' },
       path: { type: 'string', description: 'The folder created, the path moved to, or the path removed.' },
@@ -2660,6 +2661,23 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/files/move': {
     type: 'object', description: SMALL_BODY,
     properties: { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' }, on_behalf_of: onBehalfOfField, message: messageField }, required: ['src', 'dst'],
+  },
+  'POST /v1/volumes/{v}/files/symlink': {
+    type: 'object', description: `Shared volumes only (a block volume answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. ${SMALL_BODY}`,
+    properties: {
+      path: { type: 'string', description: 'The link.' }, target: { type: 'string', description: 'What the link points to, 1 to 4095 bytes, kept as given.' },
+      mtime_ms: { type: 'integer', description: 'The link\'s modification time, unix ms.' },
+    },
+    required: ['path', 'target'],
+  },
+  'PATCH /v1/volumes/{v}/files': {
+    type: 'object', description: `Shared volumes only (a block volume answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). ${SMALL_BODY}`,
+    properties: {
+      path: { type: 'string' },
+      mode: { type: 'integer', description: 'Permission bits (an integer, or an octal string such as "755").' },
+      mtime_ms: { type: 'integer', description: 'Modification time, unix ms.' },
+    },
+    required: ['path'],
   },
   'POST /v1/volumes/{v}/files/folder': {
     type: 'object', description: SMALL_BODY,
@@ -3695,6 +3713,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       ],
     },
   },
+  'POST /v1/volumes/{v}/files/symlink': { '201': ref('SharedfsFileWrite') },
+  'PATCH /v1/volumes/{v}/files': { '200': { allOf: [ref('SharedfsFileWrite'), { type: 'object', properties: { type: { type: 'string' }, size: { type: 'integer' }, mtime: { type: 'integer' }, mode: { type: 'integer' }, version: { type: 'string' } } }], description: 'outcome updated, with the entry as it now is.' } },
   'DELETE /v1/volumes/{v}/files': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome removed).' } },
   'GET /v1/sandboxes/{id}/volumes': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },

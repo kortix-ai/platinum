@@ -85,6 +85,7 @@ class MemSfs implements SfsFiles {
   async mkdir(): Promise<never> { throw new Error('unused'); }
   async symlink(): Promise<never> { throw new Error('unused'); }
   async move(): Promise<never> { throw new Error('unused'); }
+  async setattr(): Promise<never> { throw new Error('unused'); }
   async remove(): Promise<never> { throw new Error('unused'); }
 }
 
