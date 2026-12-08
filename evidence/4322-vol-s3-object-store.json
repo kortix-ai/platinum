@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "vol-s3-object-store",
  "pr": 4322,
- "commit": "b589f547d0bda592dde1e2286bd8a32cfc58c03c",
+ "commit": "1ed92be607941f6a854fa73869b9d31fea22fe35",
  "claim": "An S3 app moves its object store onto a volume by config: 13 of 13 stock-SDK e2e sections pass (8 of 13 failed before): stored metadata and checksums, CORS, lifecycle, scoped keys.",
  "metrics": [
   {
@@ -13,7 +13,7 @@
    "n_before": 1,
    "n_after": 3,
    "where": "local",
-   "source": "cd apps/api && E2E_SDK_DIR=$SDK_DIR (the JavaScript S3 SDK v3.758.0 installed there) E2E_BIG_MIB=512 bun scripts/volume-s3-e2e.ts (results.failed): before on a worktree at c3387d4d6 with the same script, after on b589f547d, Postgres 17 + test sharedfs metad + in-memory staging S3, over HTTP"
+   "source": "cd apps/api && E2E_SDK_DIR=$SDK_DIR (the JavaScript S3 SDK v3.758.0 installed there) E2E_BIG_MIB=512 bun scripts/volume-s3-e2e.ts (results.failed): before on a worktree at c3387d4d6 with the same script, after on 1ed92be60, Postgres 17 + test sharedfs metad + in-memory staging S3, over HTTP"
   },
   {
    "name": "GetObject ContentLength the SDK reads for a 300,000-byte object",
@@ -21,29 +21,29 @@
    "before": 0,
    "after": 300000,
    "n_before": 1,
-   "n_after": 4,
+   "n_after": 3,
    "where": "local",
-   "source": "the same e2e, section content_type_and_metadata, get_300kb_content_length: null on c3387d4d6 (the answer was sent chunked, no Content-Length; recorded as 0), 300000 on every run at b589f547d"
+   "source": "the same e2e, section content_type_and_metadata, get_300kb_content_length: null on c3387d4d6 (the answer was sent chunked, no Content-Length; recorded as 0), 300000 on every run at 1ed92be60"
   },
   {
    "name": "512 MiB single PutObject (no multipart) to a shared volume, wall time",
    "unit": "ms",
    "before": 8639,
-   "after": 6293,
+   "after": 5947,
    "n_before": 1,
    "n_after": 3,
    "where": "local",
-   "source": "the same e2e, section big_single_put.put_ms: before 8639 (c3387d4d6, already served), after 6460, 6036, 6293 (median 6293) at b589f547d; HEAD length and CRC32 matched on every run"
+   "source": "the same e2e, section big_single_put.put_ms: before 8639 (c3387d4d6, already served), after 5918, 6013, 5947 (median 5947) at 1ed92be60; HEAD length and CRC32 matched on every run"
   },
   {
    "name": "DeleteObjects of 1,000 keys in one call, wall time",
    "unit": "ms",
    "before": 4677,
-   "after": 4751,
+   "after": 4473,
    "n_before": 1,
    "n_after": 3,
    "where": "local",
-   "source": "the same e2e, section delete_objects_1000.delete_1000_ms: after 3075, 4885, 4751 (median 4751), 0 errors, 0 keys left; unchanged path, paced by the org write budget"
+   "source": "the same e2e, section delete_objects_1000.delete_1000_ms: after 4473, 4302, 4907 (median 4473) at 1ed92be60, 0 errors, 0 keys left; unchanged path, paced by the org write budget"
   }
  ],
  "tests": [
@@ -61,7 +61,15 @@
    "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55871/platinum2 PATH=$GO/bin:$PATH bun test src/api/volumeS3.objectStore.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "On c3387d4d6 all 7 fail: application/octet-stream and no metadata, no x-amz-checksum on HEAD, no part checksums, 501 on ?cors and ?lifecycle, 404 on /s3-config, and a volume-scoped credential request answered with the org-wide credential"
+   "without_change": "At c3387d4d6 all 7 then-present tests fail (octet-stream and no metadata, no checksum on HEAD, 501 on ?cors and ?lifecycle, an org-wide credential); at efb6b1f0c (before the review fixes) 4 of 9 fail: a mount-written file with a year-old mtime deleted by the sweep, a deleted bucket's 2 rows kept, a plain S3 write left no row"
+  },
+  {
+   "id": "apps/api/src/api/volumeS3.objectStore.int.test.ts (lifecycle pacing and the refused-request CORS path, by mutation)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/volumeS3.objectStore.int.test.ts -t lifecycle, and -t CORS, each with the one line under test removed",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without the org-write draw in expireRule the sweep deleted tmp/paced on a spent budget (Expected 200, Received 404); with a database lookup on the refused path the cold refusal carried Access-Control-Allow-Origin"
   },
   {
    "id": "apps/api/scripts/volume-s3-e2e.ts",
@@ -89,8 +97,8 @@
  "eval": [
   {
    "kind": "giga",
-   "commit": "b589f547d0bda592dde1e2286bd8a32cfc58c03c",
-   "detail": "volume.s3.object_store and volume.s3.object_roundtrip both PASS against a local control plane of this commit (run 20261207T225831-4e931c and 20261207T225838-43645e); not a lane or Dev run",
+   "commit": "1ed92be607941f6a854fa73869b9d31fea22fe35",
+   "detail": "volume.s3.object_store and volume.s3.object_roundtrip both PASS against a local control plane of this commit (runs 20261208T002441-f54981 and 20261208T002442-88d420); not a lane or Dev run",
    "source": "python3 verify/giga/giga.py run --target local --check volume.s3.object_store, then --check volume.s3.object_roundtrip",
    "result": "pass"
   }
