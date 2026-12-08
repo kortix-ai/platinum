@@ -83,9 +83,10 @@ import {
   connectSource, disconnectSource, enqueueRun, listRuns, normalizeSourceInput, serializeRun, sourceOf, sourceView, sourceViews, testSource, type Direction,
 } from '../vol/source/service';
 import { openSourceKeys } from '../vol/source/keys';
-import { VOLUME_S3_PATH, volumeS3Credential } from './volumeS3';
+import { VOLUME_S3_PATH, forgetCorsLookups, volumeS3Credential } from './volumeS3';
 import { S3ConfigError, parseS3Config, type S3Config } from '../vol/s3Config';
 import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential } from '../vol/s3Credentials';
+import { forgetVolumeObjects } from '../vol/s3Objects';
 import { scopeAllows } from '../scopes';
 import { publicApiUrl } from '../publicUrl';
 
@@ -795,6 +796,10 @@ export const volumesRoute = new Hono<Env>()
       return err(c, 409, 'volume_busy', 'the volume is mounted; detach it first', { mounts: mounts.filter((m) => r.busy.some((b) => b.id === m.id)) });
     }
     await audit(c, 'volume.delete', { resourceType: 'volume', resourceId: vol.id });
+    // The volume's S3 object records (vol/s3Objects.ts): the row is soft-deleted,
+    // so its FK never cascades. Cleared now in the background, bounded; the
+    // region leader's GC takes whatever is left (api/volumeS3.ts gcS3Objects).
+    void forgetVolumeObjects(vol.id).catch((e) => console.warn(`[volumes] S3 records of ${vol.id} not cleared: ${e?.message ?? e}`));
     return c.body(null, 204);
   }))
 
@@ -812,6 +817,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const cfg = parseS3ConfigOr400(await jsonObjectBody(c.req));
     await db.update(volumes).set({ s3Config: cfg }).where(eq(volumes.id, vol.id));
+    forgetCorsLookups();
     await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
     return c.json(cfg ?? {});
   }))
@@ -832,6 +838,7 @@ export const volumesRoute = new Hono<Env>()
       s3Config: sql`nullif((coalesce(${volumes.s3Config}, '{}'::jsonb) - ${`{${drop.join(",")}}`}::text[]) || ${JSON.stringify(set)}::jsonb, '{}'::jsonb)`,
     }).where(eq(volumes.id, vol.id)).returning({ s3Config: volumes.s3Config });
     const cfg = (row?.s3Config ?? null) as S3Config | null;
+    forgetCorsLookups();
     await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
     return c.json(cfg ?? {});
   }))
@@ -1579,13 +1586,7 @@ export const volumesRoute = new Hono<Env>()
     return c.json(withoutExtra(r));
   }));
 
-/**
- * PUT /:v/files/content on a shared volume: the body streams through to the
- * shared volume's file API, which writes it under a temporary name and
- * renames it into place, so a sandbox with the volume mounted sees the old
- * bytes or the new ones. overwrite=false refuses an existing file (409
- * path_exists); If-Match names the version (ETag) the file must still have.
- */
+/** An S3 configuration body, or a 400 naming what is wrong with it. */
 function parseS3ConfigOr400(v: unknown): S3Config | null {
   try {
     return parseS3Config(v);
@@ -1595,6 +1596,13 @@ function parseS3ConfigOr400(v: unknown): S3Config | null {
   }
 }
 
+/**
+ * PUT /:v/files/content on a shared volume: the body streams through to the
+ * shared volume's file API, which writes it under a temporary name and
+ * renames it into place, so a sandbox with the volume mounted sees the old
+ * bytes or the new ones. overwrite=false refuses an existing file (409
+ * path_exists); If-Match names the version (ETag) the file must still have.
+ */
 async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Response> {
   const declared = c.req.header('content-length');
   const len = declared === undefined ? undefined : Number(declared);

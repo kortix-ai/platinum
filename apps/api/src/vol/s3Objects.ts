@@ -6,12 +6,19 @@
 // file's version, a shared file's fingerprint). A file changed any other way,
 // through a mount or the files API, no longer matches its row, and reads then
 // answer as for a file with no row (a Content-Type from the key's extension,
-// no metadata, no checksum); the next S3 write replaces the row. A delete
-// through S3 deletes it; one that S3 does not see leaves a row that matches
-// nothing until the key is written again.
-import { and, eq, inArray } from 'drizzle-orm';
+// no metadata, no checksum); the next S3 write replaces the row.
+//
+// Every S3 write leaves a row, metadata or not: the row is what makes the file
+// an S3 object, and lifecycle expires only S3 objects, by when S3 wrote them
+// (updated_at), never a file a mount or the files API wrote, whatever its mtime.
+//
+// Bounded: a delete through S3 deletes the row; deleting the volume deletes
+// its rows (forgetVolumeObjects); and the region leader's GC (api/volumeS3.ts
+// gcS3Objects) removes, a bounded batch a run, rows of deleted volumes and rows
+// whose file is gone or changed outside S3.
+import { and, asc, eq, gt, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumeS3Objects } from '../db/schema';
+import { volumeS3Objects, volumes } from '../db/schema';
 import type { ChecksumAlgo } from '../s3Checksum';
 
 /** The headers an object keeps from its write and answers on every read, besides Content-Type. */
@@ -62,16 +69,8 @@ export async function objectMeta(volumeId: string, path: string, version: string
   return r && r.version === version ? rowMeta(r) : null;
 }
 
-/**
- * Record what an object was written as, at the version the write made. A
- * write with nothing to keep deletes any older row instead: the table holds
- * only what reads need.
- */
+/** Record what an object was written as, at the version the write made, and when (now). */
 export async function recordObject(volumeId: string, path: string, version: string, m: S3ObjectMeta): Promise<void> {
-  if (!m.contentType && !Object.keys(m.headers).length && !m.checksum) {
-    await forgetObjects(volumeId, [path]);
-    return;
-  }
   const row = {
     volumeId, path, version, contentType: m.contentType, headers: Object.keys(m.headers).length ? m.headers : null,
     checksumAlgo: m.checksum?.algo ?? null, checksum: m.checksum?.value ?? null, updatedAt: new Date(),
@@ -86,4 +85,66 @@ export async function recordObject(volumeId: string, path: string, version: stri
 export async function forgetObjects(volumeId: string, paths: string[]): Promise<void> {
   if (!paths.length) return;
   await db.delete(volumeS3Objects).where(and(eq(volumeS3Objects.volumeId, volumeId), inArray(volumeS3Objects.path, paths)));
+}
+
+/**
+ * The S3 objects of a volume under `pathPrefix` (a path, "/tmp/") last written
+ * by S3 before `cutoff`, in path order after `afterPath`: what a lifecycle
+ * rule may expire. A row whose file changed since is still listed; the sweep
+ * checks the version before deleting.
+ */
+export async function objectsWrittenBefore(volumeId: string, pathPrefix: string, cutoff: Date, afterPath: string, limit: number): Promise<Array<{ path: string; version: string }>> {
+  return db.select({ path: volumeS3Objects.path, version: volumeS3Objects.version }).from(volumeS3Objects)
+    .where(and(
+      eq(volumeS3Objects.volumeId, volumeId), lt(volumeS3Objects.updatedAt, cutoff), gt(volumeS3Objects.path, afterPath),
+      sql`left(${volumeS3Objects.path}, length(${pathPrefix})) = ${pathPrefix}`,
+    ))
+    .orderBy(asc(volumeS3Objects.path)).limit(limit);
+}
+
+/** Rows deleted a statement: a volume of many objects is cleared over several. */
+export const FORGET_BATCH = 5000;
+
+/** Delete up to `max` rows of a deleted volume, FORGET_BATCH a statement; how many. */
+export async function forgetVolumeObjects(volumeId: string, max = 50_000): Promise<number> {
+  let n = 0;
+  while (n < max) {
+    const want = Math.min(FORGET_BATCH, max - n);
+    const r = await db.execute(sql`DELETE FROM volume_s3_objects WHERE ctid IN (
+      SELECT ctid FROM volume_s3_objects WHERE volume_id = ${volumeId} LIMIT ${want})`);
+    const k = Number((r as any).count ?? (r as any).rowCount ?? 0);
+    n += k;
+    if (k < want) break;
+  }
+  return n;
+}
+
+/** Delete up to `max` rows of volumes that are deleted (soft-deleted rows keep their FK), FORGET_BATCH a statement. */
+export async function forgetDeletedVolumesObjects(max: number): Promise<number> {
+  let n = 0;
+  while (n < max) {
+    const want = Math.min(FORGET_BATCH, max - n);
+    const r = await db.execute(sql`DELETE FROM volume_s3_objects WHERE ctid IN (
+      SELECT o.ctid FROM volume_s3_objects o JOIN volumes v ON v.id = o.volume_id WHERE v.deleted_at IS NOT NULL LIMIT ${want})`);
+    const k = Number((r as any).count ?? (r as any).rowCount ?? 0);
+    n += k;
+    if (k < want) break;
+  }
+  return n;
+}
+
+/**
+ * The next `limit` rows of live volumes after the (volume, path) cursor, in
+ * key order, with their volume's org: the GC's batch to verify.
+ */
+export async function objectsAfter(cursor: { volumeId: string; path: string }, limit: number): Promise<Array<{ volumeId: string; orgId: string; path: string; version: string }>> {
+  return db.select({ volumeId: volumeS3Objects.volumeId, orgId: volumes.orgId, path: volumeS3Objects.path, version: volumeS3Objects.version })
+    .from(volumeS3Objects).innerJoin(volumes, eq(volumes.id, volumeS3Objects.volumeId))
+    .where(and(sql`(${volumeS3Objects.volumeId}, ${volumeS3Objects.path}) > (${cursor.volumeId}, ${cursor.path})`, isNull(volumes.deletedAt)))
+    .orderBy(asc(volumeS3Objects.volumeId), asc(volumeS3Objects.path)).limit(limit);
+}
+
+/** Delete one row only while it still names `version` (a write since then made it current again). */
+export async function forgetIfVersion(volumeId: string, path: string, version: string): Promise<void> {
+  await db.delete(volumeS3Objects).where(and(eq(volumeS3Objects.volumeId, volumeId), eq(volumeS3Objects.path, path), eq(volumeS3Objects.version, version)));
 }

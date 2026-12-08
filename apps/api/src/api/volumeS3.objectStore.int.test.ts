@@ -20,7 +20,8 @@ const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
 const { loadConfig } = await import('../config');
 const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
 const { volumesRoute } = await import('./volumes');
-const { volumeS3Front, volumeS3Credential, sweepS3Lifecycle } = await import('./volumeS3');
+const { volumeS3Front, volumeS3Credential, sweepS3Lifecycle, gcS3Objects, __setLifecycleRunMaxMsForTests, __clearCorsLookupsForTests, LIFECYCLE_RUN_MAX_MS } = await import('./volumeS3');
+const { orgWriteDecision } = await import('../writeLimit');
 const { internalAuth, internalRequest } = await import('../internalRequest');
 const { checksumOf, compositeChecksum } = await import('../s3Checksum');
 
@@ -39,7 +40,12 @@ app.use('/v1/*', async (c, next) => {
 });
 app.route('/v1/volumes', volumesRoute);
 
-type Org = { org: string; keyId: string; s3: InstanceType<typeof AwsClient>; rest: (method: string, path: string, json?: unknown) => Promise<Response> };
+type Org = {
+  org: string; keyId: string; s3: InstanceType<typeof AwsClient>;
+  rest: (method: string, path: string, json?: unknown) => Promise<Response>;
+  /** A file written through the files API (as a mount's writer would), with an mtime of its own. */
+  writeFile: (bucket: string, path: string, body: string, mtimeMs?: number) => Promise<Response>;
+};
 
 async function orgWithKey(scopes: string[] = ['*']): Promise<Org> {
   const org = await makeOrg(pg);
@@ -54,7 +60,10 @@ async function orgWithKey(scopes: string[] = ['*']): Promise<Org> {
   const rest = async (method: string, path: string, json?: unknown) => app.fetch(internalRequest(path, {
     method, ...(json !== undefined ? { body: JSON.stringify(json), headers: { 'content-type': 'application/json' } } : {}),
   }, auth as any));
-  return { org, keyId, rest, s3: client(cred.access_key_id, cred.secret_access_key) };
+  const writeFile = async (bucket: string, path: string, body: string, mtimeMs?: number) => app.fetch(internalRequest(
+    `/v1/volumes/${bucket}/files/content?path=${encodeURIComponent(path)}${mtimeMs !== undefined ? `&mtime_ms=${mtimeMs}` : ''}`,
+    { method: 'PUT', body, headers: { 'content-length': String(Buffer.byteLength(body)) } }, auth as any));
+  return { org, keyId, rest, writeFile, s3: client(cred.access_key_id, cred.secret_access_key) };
 }
 const client = (accessKeyId: string, secretAccessKey: string) => new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto' });
 
@@ -215,7 +224,13 @@ dbTest('CORS: a preflight from an allowed origin is answered before auth by the 
   const ok = await pre('https://pr-1.preview.example');
   expect([ok.status, ok.headers.get('access-control-allow-origin'), ok.headers.get('access-control-allow-methods'), ok.headers.get('access-control-max-age')])
     .toEqual([200, 'https://pr-1.preview.example', 'PUT, GET', '600']);
-  expect((await pre('https://evil.example')).status).toBe(403);
+  const evil = await pre('https://evil.example');
+  expect(evil.status).toBe(403);
+  // A bucket that does not exist answers exactly as one without a matching rule.
+  const nb = new URL(url); nb.pathname = nb.pathname.replace(b, `${b}-none`);
+  const none = await app.fetch(new Request(nb.toString(), { method: 'OPTIONS', headers: { origin: 'https://evil.example', 'access-control-request-method': 'PUT', 'access-control-request-headers': 'content-type' } }));
+  const strip = (x: string) => x.replace(/<Resource>[^<]*<\/Resource>|<RequestId>[^<]*<\/RequestId>/g, '');
+  expect([none.status, strip(await none.text())]).toEqual([evil.status, strip(await evil.text())]);
   expect((await pre('https://app.example', 'DELETE')).status).toBe(403);
   // The presigned PUT itself, from the page: written, and its answer readable by that origin.
   const put = await app.fetch(new Request(url.toString(), { method: 'PUT', body: 'hi', headers: { origin: 'https://app.example', 'content-type': 'text/plain', 'content-length': '2' } }));
@@ -227,10 +242,16 @@ dbTest('CORS: a preflight from an allowed origin is answered before auth by the 
   const forged = mintVolumeS3Credential({ orgId: o.org, volumeId: vid, bucket: b, prefix: '', access: 'read', expiresAt: 4e9, apiKeyId: 'key_nope', apiKeyPrefix: 'pt_live_nope', userId: null, issuedAt: 1 }).accessKeyId;
   const fu = new URL(url); fu.searchParams.set('X-Amz-Credential', `${forged}/20260101/auto/s3/aws4_request`);
   expect((await app.fetch(new Request(fu.toString(), { method: 'OPTIONS', headers: { origin: 'https://app.example', 'access-control-request-method': 'PUT' } }))).status).toBe(403);
-  // A refused credential's answer still carries the rule's headers: the page reads the S3 error.
+  // A refused credential's answer carries the rule's headers when its preflight just read them, and
+  // costs no lookup when none did (no Access-Control-Allow-Origin then).
   const badSig = new URL(url); badSig.searchParams.set('X-Amz-Signature', '0'.repeat(64));
-  const refused = await app.fetch(new Request(badSig.toString(), { method: 'PUT', body: 'x', headers: { origin: 'https://app.example', 'content-length': '1' } }));
-  expect([refused.status, refused.headers.get('access-control-allow-origin')]).toEqual([403, 'https://app.example']);
+  const refuse = () => app.fetch(new Request(badSig.toString(), { method: 'PUT', body: 'x', headers: { origin: 'https://app.example', 'content-length': '1' } }));
+  __clearCorsLookupsForTests();
+  const cold = await refuse();
+  expect([cold.status, cold.headers.get('access-control-allow-origin')]).toEqual([403, null]);
+  expect((await pre('https://app.example')).status).toBe(200);
+  const warm = await refuse();
+  expect([warm.status, warm.headers.get('access-control-allow-origin')]).toEqual([403, 'https://app.example']);
   // A presigned PUT's x-amz-meta-* ride in its query (SDKs hoist them): stored as the object's metadata.
   const mu = await o.s3.sign(`${S3}/${b}/up/meta?x-amz-meta-owner=u-7`, { method: 'PUT', aws: { signQuery: true } });
   expect((await app.fetch(new Request(mu.url, { method: 'PUT', body: 'm', headers: { 'content-length': '1' } }))).status).toBe(200);
@@ -282,6 +303,73 @@ dbTest('lifecycle: a prefix + Expiration.Days rule deletes what is older, only u
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(404);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/sub/b`)).status).toBe(404);
   expect((await call(o.s3, 'HEAD', `/${b}/keep/c`)).status).toBe(200);
+
+  // Only S3 objects expire. A file a mount or the files API wrote under the prefix, with an mtime a
+  // year old (tar, cp -p and rsync keep old ones), stays; so does an S3 object rewritten outside S3.
+  // Before: the sweep listed the volume and deleted any file under the prefix by its mtime.
+  const yearAgo = Date.now() - 365 * 86_400_000;
+  expect((await o.writeFile(b, '/tmp/from-a-mount', 'kept', yearAgo)).status).toBe(201);
+  expect((await call(o.s3, 'PUT', `/${b}/tmp/s3-then-mount`, { body: 's3' })).status).toBe(200);
+  expect((await o.writeFile(b, '/tmp/s3-then-mount', 'rewritten outside S3')).status).toBe(201);
+  expect((await call(o.s3, 'PUT', `/${b}/tmp/s3-only`, { body: 's3' })).status).toBe(200);
+  const again = await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
+  expect((await call(o.s3, 'HEAD', `/${b}/tmp/from-a-mount`)).status).toBe(200);
+  expect((await call(o.s3, 'HEAD', `/${b}/tmp/s3-then-mount`)).status).toBe(200);
+  expect((await call(o.s3, 'HEAD', `/${b}/tmp/s3-only`)).status).toBe(404);
+  expect([again.deleted, again.kept]).toEqual([1, 1]);
+
+  // Paced on the org's write budget, as DeleteObjects is: with the budget spent and no time to wait
+  // for it, the sweep deletes nothing. Before: up to 10,000 deletions a run, none charged.
+  expect((await call(o.s3, 'PUT', `/${b}/tmp/paced`, { body: 'x' })).status).toBe(200);
+  while (orgWriteDecision(o.org, 'DELETE', '/v1/volumes').ok) { /* spend the burst */ }
+  __setLifecycleRunMaxMsForTests(20);
+  try {
+    const starved = await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
+    expect(starved.deleted).toBe(0);
+  } finally { __setLifecycleRunMaxMsForTests(LIFECYCLE_RUN_MAX_MS); }
+  expect((await call(o.s3, 'HEAD', `/${b}/tmp/paced`)).status).toBe(200);
+}, 60_000);
+
+dbTest('deleting a bucket (its volume) clears its S3 object records', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3del-${process.pid}`);
+  const vid = (await pg`SELECT id FROM volumes WHERE org_id = ${o.org} AND name = ${b} AND deleted_at IS NULL`)[0]!.id;
+  const rows = async () => Number((await pg`SELECT count(*)::int AS n FROM volume_s3_objects WHERE volume_id = ${vid}`)[0]!.n);
+  for (const k of ['x', 'y']) expect((await call(o.s3, 'PUT', `/${b}/${k}`, { body: k, headers: { 'content-type': 'text/plain' } })).status).toBe(200);
+  expect(await rows()).toBe(2);
+  // The volume is soft-deleted, so the FK never cascades. Before: its rows stayed for ever.
+  expect((await o.rest('DELETE', `/v1/volumes/${b}`)).status).toBe(204);
+  for (let i = 0; i < 50 && (await rows()) > 0; i++) await Bun.sleep(20);
+  expect(await rows()).toBe(0);
+}, 60_000);
+
+dbTest('S3 object records are bounded: the GC drops rows of files changed or removed outside S3', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3gc-${process.pid}`);
+  const vid = (await pg`SELECT id FROM volumes WHERE org_id = ${o.org} AND name = ${b} AND deleted_at IS NULL`)[0]!.id;
+  const rows = async () => Number((await pg`SELECT count(*)::int AS n FROM volume_s3_objects WHERE volume_id = ${vid}`)[0]!.n);
+  for (const k of ['a', 'b', 'c']) expect((await call(o.s3, 'PUT', `/${b}/${k}`, { body: k, headers: { 'content-type': 'text/plain' } })).status).toBe(200);
+  expect(await rows()).toBe(3);
+  // Every S3 write leaves a row, metadata or not: it is what makes the file an S3 object.
+  expect((await call(o.s3, 'PUT', `/${b}/plain`, { body: 'p' })).status).toBe(200);
+  expect(await rows()).toBe(4);
+  expect((await call(o.s3, 'DELETE', `/${b}/plain`)).status).toBe(204);
+  expect(await rows()).toBe(3);
+  // Changed and removed outside S3: the GC finds both rows stale and drops them, and keeps the third.
+  expect((await o.writeFile(b, '/a', 'other bytes')).status).toBe(201);
+  expect((await o.rest('DELETE', `/v1/volumes/${b}/files?path=/b`)).status).toBe(200);
+  let g = { verified: 0, forgotten_stale: 0 } as Awaited<ReturnType<typeof gcS3Objects>>;
+  for (let i = 0; i < 50 && (await rows()) > 1; i++) g = await gcS3Objects((req) => app.fetch(req));
+  expect(await rows()).toBe(1);
+  expect(g.forgotten_stale).toBeGreaterThanOrEqual(0);
+  // DeleteBucket (the volume) clears the rest. Before: soft-deleted volumes kept their rows for ever.
+  expect((await call(o.s3, 'DELETE', `/${b}/c`)).status).toBe(204);
+  expect((await call(o.s3, 'PUT', `/${b}/d`, { body: 'd' })).status).toBe(200);
+  expect((await o.rest('DELETE', `/v1/volumes/${b}`)).status).toBe(204);
+  for (let i = 0; i < 50 && (await rows()) > 0; i++) await Bun.sleep(20);
+  expect(await rows()).toBe(0);
 }, 60_000);
 
 dbTest('a scoped credential reaches its bucket and prefix, read or read-write, until it expires, and nothing else', async () => {
@@ -317,6 +405,39 @@ dbTest('a scoped credential reaches its bucket and prefix, read or read-write, u
   expect(del).toContain('<Deleted><Key>users/1/new</Key></Deleted>');
   expect(del).toMatch(/<Error><Key>users\/2\/b<\/Key><Code>AccessDenied<\/Code>/);
   expect((await call(o.s3, 'HEAD', `/${b}/users/2/b`)).status).toBe(200);
+  // Multipart under the grant: inside the prefix it completes; outside it, and read-only, it is refused.
+  const mpi = await call(rw, 'POST', `/${b}/users/1/big?uploads`, { headers: { 'content-type': 'text/plain' } });
+  expect(mpi.status, await mpi.clone().text()).toBe(200);
+  const mpId = /<UploadId>([^<]+)</.exec(await mpi.text())![1]!;
+  const part = await call(rw, 'PUT', `/${b}/users/1/big?partNumber=1&uploadId=${mpId}`, { body: 'x'.repeat(50) });
+  expect(part.status).toBe(200);
+  const mpDone = await call(rw, 'POST', `/${b}/users/1/big?uploadId=${mpId}`, { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${part.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>` });
+  expect([mpDone.status, /<Error>/.test(await mpDone.text())]).toEqual([200, false]);
+  expect((await call(rw, 'POST', `/${b}/users/2/big?uploads`)).status).toBe(403);
+  // Its own upload id names another key: refused on the key before the id is looked at.
+  expect((await call(rw, 'PUT', `/${b}/users/2/big?partNumber=1&uploadId=${mpId}`, { body: 'x' })).status).toBe(403);
+  // Over its size limit across parts: refused at Complete.
+  const mpi2 = await call(rw, 'POST', `/${b}/users/1/huge?uploads`, { headers: { 'content-type': 'text/plain' } });
+  const mpId2 = /<UploadId>([^<]+)</.exec(await mpi2.text())![1]!;
+  const p1 = await call(rw, 'PUT', `/${b}/users/1/huge?partNumber=1&uploadId=${mpId2}`, { body: 'x'.repeat(60) });
+  const p2 = await call(rw, 'PUT', `/${b}/users/1/huge?partNumber=2&uploadId=${mpId2}`, { body: 'x'.repeat(60) });
+  const tooBig = await call(rw, 'POST', `/${b}/users/1/huge?uploadId=${mpId2}`, { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${p1.headers.get('etag')}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>${p2.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>` });
+  expect([tooBig.status, await code(tooBig)]).toEqual([400, 'EntityTooLarge']);
+  // Presigned URLs carry the grant too: inside the prefix they work, outside it they are refused.
+  const preIn = await app.fetch(await rw.sign(`${S3}/${b}/users/1/a`, { method: 'GET', aws: { signQuery: true } }));
+  expect(preIn.status).toBe(200);
+  const preOut = await app.fetch(await rw.sign(`${S3}/${b}/users/2/b`, { method: 'GET', aws: { signQuery: true } }));
+  expect([preOut.status, await code(preOut)]).toEqual([403, 'AccessDenied']);
+  const prePut = await rw.sign(`${S3}/${b}/users/2/new`, { method: 'PUT', aws: { signQuery: true } });
+  expect((await app.fetch(new Request(prePut.url, { method: 'PUT', body: 'x', headers: { 'content-length': '1', 'content-type': 'text/plain' } }))).status).toBe(403);
+  // A copy from another bucket is refused, as CopyObject and as UploadPartCopy.
+  expect((await call(o.s3, 'PUT', `/${other}/users/1/src`, { body: 'theirs' })).status).toBe(200);
+  const xCopy = await call(rw, 'PUT', `/${b}/users/1/stolen`, { headers: { 'x-amz-copy-source': `/${other}/users/1/src` } });
+  expect([xCopy.status, await code(xCopy)]).toEqual([403, 'AccessDenied']);
+  const mpi3 = await call(rw, 'POST', `/${b}/users/1/stolen2?uploads`, { headers: { 'content-type': 'text/plain' } });
+  const mpId3 = /<UploadId>([^<]+)</.exec(await mpi3.text())![1]!;
+  const xPart = await call(rw, 'PUT', `/${b}/users/1/stolen2?partNumber=1&uploadId=${mpId3}`, { headers: { 'x-amz-copy-source': `/${other}/users/1/src` } });
+  expect([xPart.status, await code(xPart)]).toEqual([403, 'AccessDenied']);
   // Read-only: reads, never writes.
   const { s3: ro } = await mint({ volume: b, prefix: 'users/2/' });
   expect((await call(ro, 'GET', `/${b}/users/2/b`)).status).toBe(200);
@@ -341,6 +462,7 @@ dbTest('a scoped credential reaches its bucket and prefix, read or read-write, u
   await pg`UPDATE api_keys SET revoked_at = NULL WHERE id = ${o.keyId}`;
   (await import('../authCache')).__clearAuthCacheForTests();
   // The volume deleted and made again by name is another id: the credential no longer reaches it.
+  expect((await call(o.s3, 'DELETE', `/${other}/users/1/src`)).status).toBe(204);
   expect((await call(o.s3, 'DELETE', `/${other}`)).status).toBe(204);
   expect((await call(o.s3, 'PUT', `/${other}`)).status).toBe(200);
   const { s3: onOther } = await mint({ volume: other });

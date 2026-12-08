@@ -1,5 +1,5 @@
 {
-  "id": "3c488453-5182-4715-a6b8-e276a5b0df61",
+  "id": "0aa802e2-b36d-4cdd-9ce1-aaad3df42094",
   "prevId": "0e4ec017-0e38-48b5-99ef-9dbe7531e95f",
   "version": "7",
   "dialect": "postgresql",
@@ -28483,7 +28483,29 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "volume_s3_objects_volume_updated_idx": {
+          "name": "volume_s3_objects_volume_updated_idx",
+          "columns": [
+            {
+              "expression": "volume_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "volume_s3_objects_volume_id_volumes_id_fk": {
           "name": "volume_s3_objects_volume_id_volumes_id_fk",

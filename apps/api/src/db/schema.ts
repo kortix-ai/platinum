@@ -1831,9 +1831,12 @@ export const volumeS3Objects = pgTable('volume_s3_objects', {
   headers: jsonb('headers').$type<Record<string, string>>(),
   checksumAlgo: text('checksum_algo'),
   checksum: text('checksum'),
+  // When S3 last wrote the object (its S3 creation time): what lifecycle ages it by.
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ name: 'volume_s3_objects_pkey', columns: [t.volumeId, t.path] }),
+  // The lifecycle sweep's question: a volume's S3 objects last written before a cutoff.
+  volumeWrittenIdx: index('volume_s3_objects_volume_updated_idx').on(t.volumeId, t.updatedAt),
 }));
 
 // One sync run. Postgres is the queue: a run is claimed with a lease and

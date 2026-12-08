@@ -47,7 +47,10 @@ import { compositeChecksum, isChecksumAlgo, type ChecksumAlgo } from '../s3Check
 import {
   S3ConfigError, contentTypeAllowed, corsFromXml, corsHeaders, corsRuleFor, corsToXml, lifecycleFromXml, lifecycleToXml, type S3Config,
 } from '../vol/s3Config';
-import { MetadataTooLarge, forgetObjects, metaFromRequest, objectMeta, recordObject, type S3Checksum, type S3ObjectMeta } from '../vol/s3Objects';
+import {
+  MetadataTooLarge, forgetDeletedVolumesObjects, forgetIfVersion, forgetObjects, metaFromRequest, objectMeta, objectsAfter, objectsWrittenBefore, recordObject,
+  type S3Checksum, type S3ObjectMeta,
+} from '../vol/s3Objects';
 import { grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
 import type { VolumeRecord } from '../vol/commits';
 
@@ -335,12 +338,14 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     return res;
   } catch (e) {
     // An answer that failed before the bucket's rules were read (a credential
-    // refused, a grant exceeded) still carries them, so a page reads the S3
-    // error rather than an opaque network failure.
+    // refused, a grant exceeded) carries them when its preflight just read them
+    // (credentialBucket's cache), so a page reads the S3 error rather than an
+    // opaque network failure. Never a database read here: a refused request
+    // costs nothing it would not have cost without an Origin.
     const origin = req.headers.get('origin');
     if (origin && t.bucket && !Object.keys(cors).length) {
-      const akid = parseSigV4(req, { presign: true, streaming: true })?.accessKeyId;
-      const vol = akid ? await credentialBucket(akid, t.bucket).catch(() => null) : null;
+      const akid = new URL(req.url).searchParams.get('X-Amz-Credential')?.split('/')[0];
+      const vol = akid ? credentialBucketCached(akid, t.bucket) : undefined;
       const rule = vol ? corsRuleFor(configOf(vol).cors, origin, req.method) : null;
       if (rule) cors = corsHeaders(rule, origin);
     }
@@ -365,6 +370,36 @@ const configOf = (v: Pick<VolumeRecord, 's3Config'>): S3Config => (v.s3Config ??
  * that bucket: a made-up grant names no org's bucket.
  */
 async function credentialBucket(accessKeyId: string, bucket: string): Promise<VolumeRecord | null> {
+  const k = corsLookupKey(accessKeyId, bucket);
+  const hit = corsLookups.get(k);
+  if (hit && hit.until > Date.now()) return hit.vol;
+  const vol = await credentialBucketUncached(accessKeyId, bucket);
+  if (corsLookups.size >= CORS_LOOKUP_MAX) corsLookups.clear();
+  corsLookups.set(k, { vol, until: Date.now() + CORS_LOOKUP_TTL_MS });
+  return vol;
+}
+
+/**
+ * credentialBucket's answers, a moment each (an unknown credential or bucket
+ * too): a preflight costs at most one lookup a credential and bucket a
+ * CORS_LOOKUP_TTL_MS, however many arrive. A bucket configuration written in
+ * this process clears them (forgetCorsLookups); one written in another lands
+ * within CORS_LOOKUP_TTL_MS.
+ */
+const CORS_LOOKUP_TTL_MS = 10_000;
+const CORS_LOOKUP_MAX = 10_000;
+const corsLookups = new Map<string, { vol: VolumeRecord | null; until: number }>();
+const corsLookupKey = (accessKeyId: string, bucket: string) => `${accessKeyId}\0${bucket.toLowerCase()}`;
+/** What credentialBucket last answered for this credential and bucket, without asking again; undefined when it was not asked lately. */
+function credentialBucketCached(accessKeyId: string, bucket: string): VolumeRecord | null | undefined {
+  const hit = corsLookups.get(corsLookupKey(accessKeyId, bucket));
+  return hit && hit.until > Date.now() ? hit.vol : undefined;
+}
+/** Drop every cached preflight lookup: a bucket's S3 configuration changed. */
+export function forgetCorsLookups(): void { corsLookups.clear(); }
+export const __clearCorsLookupsForTests = forgetCorsLookups;
+
+async function credentialBucketUncached(accessKeyId: string, bucket: string): Promise<VolumeRecord | null> {
   const g = isScopedAccessKey(accessKeyId) ? parseVolumeS3AccessKey(accessKeyId) : null;
   const prefix = g ? g.apiKeyPrefix : accessKeyId;
   if (!/^pt_live_[A-Za-z0-9]{1,64}$/.test(prefix) || !BUCKET_RE.test(bucket)) return null;
@@ -393,6 +428,7 @@ async function preflight(req: Request, t: Target, rid: string): Promise<Response
   const cred = new URL(req.url).searchParams.get('X-Amz-Credential')?.split('/')[0];
   const vol = cred && t.bucket ? await credentialBucket(cred, t.bucket) : null;
   const rule = vol ? corsRuleFor(configOf(vol).cors, origin, method, asked) : null;
+  // No such credential, no such bucket, no rules, or none for this origin: one answer, the same for each.
   if (!rule) throw refused;
   return new Response(null, { status: 200, headers: { 'x-amz-request-id': rid, ...corsHeaders(rule, origin, { method, headers: asked }) } });
 }
@@ -1563,49 +1599,84 @@ async function listUploads(ctx: Ctx): Promise<Response> {
   return xmlResponse(xmlDoc(`${out}</ListMultipartUploadsResult>`));
 }
 
-// ── lifecycle ───────────────────────────────────────────────────────────────
+// ── lifecycle and the record GC ─────────────────────────────────────────────
 //
-// A volume's lifecycle rules (vol/s3Config.ts) applied by the region leader:
-// a file under a rule's prefix whose last modification is older than its
-// Expiration.Days is deleted, through the files API as the volume's org (so
-// a deletion is the files API's own, audited and versioned as any other),
-// and a multipart upload older than AbortIncompleteMultipartUpload.Days is
-// dropped (every upload is dropped at 24 h regardless, vol/s3Multipart.ts).
-// Each run is bounded (LIFECYCLE_DELETES_PER_RUN, LIFECYCLE_PAGES_PER_VOLUME);
-// a volume with more to expire continues where the last run stopped.
+// A volume's lifecycle rules (vol/s3Config.ts) applied by the region leader.
+// Only S3 objects expire: a key S3 wrote (a volume_s3_objects row) whose file
+// is still the version S3 wrote, aged by when S3 wrote it, as S3 ages an
+// object by its creation. A file a mount or the files API wrote, or changed
+// since S3 wrote it, never expires, whatever its mtime (tar, cp -p and rsync
+// keep old ones; PATCH sets one). The deletion is the files API's own (as the
+// volume's org: audited and versioned as any other), and the org pays for it
+// as DeleteObjects does: every DELETE_KEYS_PER_TOKEN deletions draw one org
+// write, waited for, so a sweep never runs past the org's write budget. A
+// multipart upload older than AbortIncompleteMultipartUpload.Days is dropped
+// (every upload is dropped at 24 h regardless, vol/s3Multipart.ts).
+//
+// Bounded a run: LIFECYCLE_DELETES_PER_RUN in all, LIFECYCLE_DELETES_PER_VOLUME
+// a volume, LIFECYCLE_RUN_MAX_MS; volumes take turns, so one busy bucket never
+// keeps the rest from theirs, and a volume with more to expire goes on next run.
+//
+// The same loop runs the record GC (gcS3Objects): the rows of deleted volumes,
+// GC_FORGET_PER_RUN a run, and GC_VERIFY_PER_RUN rows of live volumes checked
+// against their file (gone, or another version: the row goes), walking the
+// table in key order a batch a run.
 
 export const LIFECYCLE_EVERY_MS = 10 * 60_000;
-export const LIFECYCLE_DELETES_PER_RUN = 10_000;
-export const LIFECYCLE_PAGES_PER_VOLUME = 20;
-/** A run stops starting new volumes after this; the next run goes on from there. */
+export const LIFECYCLE_DELETES_PER_RUN = 5_000;
+export const LIFECYCLE_DELETES_PER_VOLUME = 1_000;
+/** A run stops starting new work after this; the next run goes on from there. */
 export const LIFECYCLE_RUN_MAX_MS = 5 * 60_000;
+let lifecycleRunMaxMs = LIFECYCLE_RUN_MAX_MS;
+export function __setLifecycleRunMaxMsForTests(ms: number): void { lifecycleRunMaxMs = ms; }
+export const GC_FORGET_PER_RUN = 20_000;
+export const GC_VERIFY_PER_RUN = 1_000;
+const LIFECYCLE_PAGE = 500;
 const DAY_MS = 86_400_000;
-/** Where a rule's walk stopped in the last run: `${volume}\0${prefix}\0${days}` -> the last key read. */
-const lifecycleCursor = new Map<string, string>();
-/** The volume a run starts at: runs take turns, so one busy volume never keeps the rest from theirs. */
+/** The volume a run starts at: runs take turns. */
 let lifecycleStart = 0;
+/** Where the record GC's walk stopped: (volume, path), '' to start over. */
+let gcCursor = { volumeId: '', path: '' };
 
-export type LifecycleRun = { volumes: number; deleted: number; aborted: number; failed: number };
+export type LifecycleRun = { volumes: number; deleted: number; aborted: number; failed: number; kept: number; paced_ms: number };
+export type GcRun = { forgotten_deleted_volumes: number; verified: number; forgotten_stale: number };
+
+/** A system context for the volume `v` of its org, for the files API. */
+function systemCtx(dispatch: Dispatch, v: { id: string; orgId: string }, vol?: VolumeRecord): Ctx {
+  const auth = { orgId: v.orgId, apiKeyId: null, role: 'org' } as AuthCtx;
+  const fwd = new Headers({ 'user-agent': 'platinum-s3-lifecycle' });
+  return { dispatch, auth, bucket: v.id, fwd, grant: null, volume: () => Promise.resolve(vol ?? (v as unknown as VolumeRecord)) } as unknown as Ctx;
+}
+
+/** The file's version now, or null when there is no file there. */
+async function versionNow(ctx: Ctx, path: string): Promise<string | null> {
+  try {
+    const st = await statObject(ctx, path);
+    return st.type === 'file' ? st.version : null;
+  } catch (e) {
+    if (e instanceof S3Err && (e.code === 'NoSuchKey' || e.code === 'NoSuchBucket')) return null;
+    throw e;
+  }
+}
 
 /** One pass over every volume in this region with lifecycle rules. `now` is the clock the ages are read against. */
 export async function sweepS3Lifecycle(dispatch: Dispatch, now = Date.now()): Promise<LifecycleRun> {
-  const out: LifecycleRun = { volumes: 0, deleted: 0, aborted: 0, failed: 0 };
+  const out: LifecycleRun = { volumes: 0, deleted: 0, aborted: 0, failed: 0, kept: 0, paced_ms: 0 };
   const rows = await db.select({ id: volumes.id, orgId: volumes.orgId, name: volumes.name, s3Config: volumes.s3Config }).from(volumes)
     .where(and(isNull(volumes.deletedAt), eq(volumes.driver, 'vold'), sql`${volumes.s3Config} -> 'lifecycle' IS NOT NULL`));
   rows.sort((a, b) => (a.id < b.id ? -1 : 1));
   const first = rows.length ? lifecycleStart++ % rows.length : 0;
-  const started = Date.now();
+  const deadline = Date.now() + lifecycleRunMaxMs;
   for (const v of [...rows.slice(first), ...rows.slice(0, first)]) {
-    if (out.deleted >= LIFECYCLE_DELETES_PER_RUN || Date.now() - started > LIFECYCLE_RUN_MAX_MS) break;
+    if (out.deleted >= LIFECYCLE_DELETES_PER_RUN || Date.now() > deadline) break;
     const rules = (v.s3Config as S3Config | null)?.lifecycle?.filter((r) => r.enabled) ?? [];
     if (!rules.length) continue;
     out.volumes++;
-    const auth = { orgId: v.orgId, apiKeyId: null, role: 'org' } as AuthCtx;
-    const fwd = new Headers({ 'user-agent': 'platinum-s3-lifecycle' });
-    const ctx = { dispatch, auth, bucket: v.id, fwd, grant: null, volume: () => Promise.resolve(v as unknown as VolumeRecord) } as unknown as Ctx;
+    const ctx = systemCtx(dispatch, v);
+    const budget = { left: Math.min(LIFECYCLE_DELETES_PER_VOLUME, LIFECYCLE_DELETES_PER_RUN - out.deleted), drawn: 0 };
     for (const [i, r] of rules.entries()) {
       try {
-        if (r.expiration_days !== undefined) await expireRule(ctx, `${v.id}\0${r.prefix}\0${r.expiration_days}`, r.prefix, now - r.expiration_days * DAY_MS, out);
+        if (r.expiration_days !== undefined) await expireRule(ctx, v.id, r.prefix, new Date(now - r.expiration_days * DAY_MS), out, budget, deadline);
         if (r.abort_incomplete_multipart_upload_days !== undefined) {
           const cutoff = now - r.abort_incomplete_multipart_upload_days * DAY_MS;
           for (const u of await openUploads(v.orgId, v.id).catch(() => [])) {
@@ -1623,29 +1694,82 @@ export async function sweepS3Lifecycle(dispatch: Dispatch, now = Date.now()): Pr
   return out;
 }
 
-async function expireRule(ctx: Ctx, cursorKey: string, prefix: string, cutoffMs: number, out: LifecycleRun): Promise<void> {
-  let after = lifecycleCursor.get(cursorKey);
-  for (let page = 0; page < LIFECYCLE_PAGES_PER_VOLUME; page++) {
-    const p = await listKeys(volumeLister(ctx, undefined), { prefix, delimiter: false, after, max: 1000 });
-    const expired = p.items.filter((it) => it.entry && it.entry.type !== 'dir' && it.entry.mtime > 0 && it.entry.mtime < cutoffMs).map((it) => it.key);
-    for (const key of expired) {
-      if (out.deleted >= LIFECYCLE_DELETES_PER_RUN) { lifecycleCursor.set(cursorKey, after ?? ''); return; }
-      try { await deleteOne(ctx, key); out.deleted++; } catch { out.failed++; }
-    }
-    if (!p.truncated || p.next === undefined) { lifecycleCursor.delete(cursorKey); return; }
-    after = p.next;
+/** The org write a block of DELETE_KEYS_PER_TOKEN sweep deletions costs, waited for; false once the run's deadline would pass. */
+async function lifecycleWriteToken(ctx: Ctx, deadline: number, out: LifecycleRun): Promise<boolean> {
+  const t0 = Date.now();
+  try {
+    await deleteWriteToken(ctx, deadline);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    out.paced_ms += Date.now() - t0;
   }
-  lifecycleCursor.set(cursorKey, after ?? '');
 }
 
-/** Run sweepS3Lifecycle every LIFECYCLE_EVERY_MS while this process is the region leader. */
+async function expireRule(ctx: Ctx, volumeId: string, prefix: string, cutoff: Date, out: LifecycleRun, budget: { left: number; drawn: number }, deadline: number): Promise<void> {
+  let after = '';
+  for (;;) {
+    const page = await objectsWrittenBefore(volumeId, `/${prefix}`, cutoff, after, LIFECYCLE_PAGE);
+    for (const row of page) {
+      if (budget.left <= 0 || Date.now() > deadline) return;
+      after = row.path;
+      // Still the file S3 wrote? Changed or gone outside S3: not an S3 object any more; the file stays.
+      const now = await versionNow(ctx, row.path);
+      if (now !== row.version) {
+        out.kept++;
+        await forgetIfVersion(volumeId, row.path, row.version).catch(() => {});
+        continue;
+      }
+      // Paced as DeleteObjects is: one org write per DELETE_KEYS_PER_TOKEN deletions.
+      if (budget.drawn % DELETE_KEYS_PER_TOKEN === 0 && !(await lifecycleWriteToken(ctx, deadline, out))) return;
+      budget.drawn++;
+      try {
+        await deleteOne(ctx, row.path.slice(1));
+        out.deleted++;
+        budget.left--;
+      } catch {
+        out.failed++;
+      }
+    }
+    if (page.length < LIFECYCLE_PAGE) return;
+  }
+}
+
+/**
+ * One bounded pass of the record GC: rows of deleted volumes (up to
+ * GC_FORGET_PER_RUN), then GC_VERIFY_PER_RUN rows of live volumes checked
+ * against their file, from where the last pass stopped.
+ */
+export async function gcS3Objects(dispatch: Dispatch): Promise<GcRun> {
+  const out: GcRun = { forgotten_deleted_volumes: 0, verified: 0, forgotten_stale: 0 };
+  out.forgotten_deleted_volumes = await forgetDeletedVolumesObjects(GC_FORGET_PER_RUN);
+  const rows = await objectsAfter(gcCursor, GC_VERIFY_PER_RUN);
+  gcCursor = rows.length < GC_VERIFY_PER_RUN ? { volumeId: '', path: '' } : { volumeId: rows[rows.length - 1]!.volumeId, path: rows[rows.length - 1]!.path };
+  for (const r of rows) {
+    out.verified++;
+    try {
+      const now = await versionNow(systemCtx(dispatch, { id: r.volumeId, orgId: r.orgId }), r.path);
+      if (now !== r.version) { await forgetIfVersion(r.volumeId, r.path, r.version); out.forgotten_stale++; }
+    } catch {
+      // Unknown (the volume did not answer): kept; the next cycle asks again.
+    }
+  }
+  return out;
+}
+
+/** Run sweepS3Lifecycle, then gcS3Objects, every LIFECYCLE_EVERY_MS while this process is the region leader. */
 export function startVolumeS3LifecycleLoop(isLeader: () => boolean, dispatch: Dispatch, everyMs = LIFECYCLE_EVERY_MS): () => void {
   let running = false;
   const t = setInterval(() => {
     if (running || !isLeader()) return;
     running = true;
-    sweepS3Lifecycle(dispatch)
-      .then((r) => { if (r.deleted || r.aborted || r.failed) console.log(`[volume-s3] lifecycle: ${r.deleted} expired, ${r.aborted} uploads aborted, ${r.failed} failed, over ${r.volumes} volumes`); })
+    (async () => {
+      const r = await sweepS3Lifecycle(dispatch);
+      if (r.deleted || r.aborted || r.failed) console.log(`[volume-s3] lifecycle: ${r.deleted} expired, ${r.kept} kept (changed outside S3), ${r.aborted} uploads aborted, ${r.failed} failed, over ${r.volumes} volumes, ${r.paced_ms} ms waiting on the write budget`);
+      const g = await gcS3Objects(dispatch);
+      if (g.forgotten_deleted_volumes || g.forgotten_stale) console.log(`[volume-s3] record GC: ${g.forgotten_deleted_volumes} rows of deleted volumes, ${g.forgotten_stale} of ${g.verified} checked stale`);
+    })()
       .catch((e) => console.warn(`[volume-s3] lifecycle run failed: ${logSafe((e as any)?.message ?? e)}`))
       .finally(() => { running = false; });
   }, everyMs);

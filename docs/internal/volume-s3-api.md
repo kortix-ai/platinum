@@ -144,8 +144,16 @@ adds `x-amz-checksum-<algo>` and `x-amz-checksum-type` (FULL_OBJECT, or
 COMPOSITE after a multipart upload) on a whole-object read. A row holds for
 the file version it was written as: a file changed through a mount or the
 files API answers as one with no row (Content-Type from the extension, no
-metadata, no checksum) until S3 writes it again. A delete through S3 deletes
-the row. A non-passive Content-Type is still served as an attachment under
+metadata, no checksum) until S3 writes it again. Every S3 write leaves a row,
+metadata or not: it is what makes the file an S3 object (lifecycle expires only
+those). The table is bounded: a delete through S3 deletes the row, deleting the
+volume deletes its rows (in the background, up to 50,000; the rest by the GC),
+and the region leader's GC (`gcS3Objects`, every 10 minutes) deletes up to
+20,000 rows of deleted volumes a run and checks 1,000 rows of live volumes a
+run against their file, deleting a row whose file is gone or changed outside S3.
+So the table holds at most one row per object S3 wrote that still exists, plus
+the rows of files changed or deleted outside S3 since the GC last passed them
+(a full pass takes rows / 1,000 runs of 10 minutes). A non-passive Content-Type is still served as an attachment under
 the CSP sandbox (`guardObjectHeaders`).
 
 Keys must spell a path back exactly: no empty, `.` or `..` segments, each
@@ -225,16 +233,26 @@ the org while they wait.
 - `cors`: S3 CORS rules. An OPTIONS preflight is answered before any
   credential by the rules of the bucket the URL names; a bucket name is an
   org's own, so the org is the one the URL's presigned `X-Amz-Credential`
-  names (a preflight with none is refused). Signed answers carry
+  names, and only when that credential is a live key of the org (a scoped
+  one: of the volume it names). A preflight with no credential, an unknown
+  one, an unknown bucket, no rules, or no rule for the origin all get the same
+  403. A lookup is cached 10 s (per credential and bucket; cleared when this
+  process writes a bucket's configuration). Signed answers carry
   `Access-Control-Allow-Origin`, `-Expose-Headers` and `Vary` for an allowed
-  origin. `Access-Control-Allow-Credentials` is never sent.
+  origin; a refused one carries them only when its preflight's lookup is
+  cached (no database read on the error path).
+  `Access-Control-Allow-Credentials` is never sent.
 - `lifecycle`: rules of a prefix, `Expiration.Days` and/or
   `AbortIncompleteMultipartUpload.DaysAfterInitiation`. A Date, transitions,
   noncurrent versions, tag and size filters are `501`, never stored. The
-  region leader runs `sweepS3Lifecycle` every 10 minutes: files under the
-  prefix last modified before the cutoff are deleted through the files API
-  as the org, at most 10,000 a run and 20 listing pages a rule (a volume
-  with more continues next run). Every upload is dropped at 24 h regardless.
+  region leader runs `sweepS3Lifecycle` every 10 minutes. Only S3 objects
+  expire: a key S3 wrote (a `volume_s3_objects` row) whose file is still the
+  version S3 wrote, aged by when S3 wrote it. A file a mount or the files API
+  wrote (whatever its mtime) or changed since is never deleted. Deletions go
+  through the files API as the org and are paced on the org's write budget as
+  DeleteObjects is (one write per 10 deletions, waited for): at most 5,000 a
+  run, 1,000 a volume, 5 minutes; volumes take turns. Every upload is dropped
+  at 24 h regardless.
 - `upload`: `max_object_bytes` (`EntityTooLarge`) and `content_types`
   (`type/subtype`, `type/*`, `*/*`; `AccessDenied` otherwise) on PutObject,
   presigned PUT, CopyObject, CreateMultipartUpload (type), UploadPart and
