@@ -107,9 +107,12 @@ export const DIRECT_WS_MAX_MESSAGE_BYTES = 1024 * 1024;
 export const DIRECT_WS_HELD_BUDGET_BYTES = 512 * 1024 * 1024;
 export const DIRECT_WS_HELD_BUDGET_CEILING = 2 * 1024 * 1024 * 1024;
 export const DIRECT_WS_DEFAULT_PER_SANDBOX = 64;
-/** Per client network (a /24, a /64), not per address: a customer's NAT, or another host's
- *  masqueraded guests, is one address for many clients (directNetKey). */
-export const DIRECT_WS_DEFAULT_PER_NET = 256;
+/** Per client address and per org, each at most 3/4 of the process's sockets: one address (a
+ *  customer's agent fleet behind one cloud NAT, a host's masqueraded guests) or one org gets most
+ *  of a host, never all of it. Not per /24: a network's share would lock out every tenant behind a
+ *  NAT in it when one address there fills it. */
+export const DIRECT_WS_DEFAULT_PER_ADDR = 384;
+export const DIRECT_WS_DEFAULT_PER_ORG = 384;
 /** A kept-alive direct connection idle this long is closed (before its first request, Bun's own ~10 s). */
 export const DIRECT_IDLE_TIMEOUT_S = 10;
 /** Requests in flight on the listener at once; past it, 503 before anything else. */
@@ -120,7 +123,7 @@ const intEnv = (raw: string | undefined, dflt: number, lo: number, hi: number): 
   return Number.isSafeInteger(v) ? Math.min(hi, Math.max(lo, v)) : dflt;
 };
 
-export type DirectWsLimits = { maxMessageBytes: number; heldBudgetBytes: number; maxActive: number; maxPerSandbox: number; maxPerNet: number };
+export type DirectWsLimits = { maxMessageBytes: number; heldBudgetBytes: number; maxActive: number; maxPerSandbox: number; maxPerAddr: number; maxPerOrg: number };
 
 /** The direct listener's WebSocket limits from its environment: the env may lower the message cap,
  *  never raise it past 1 MiB, and every socket count is held to what fits the held-bytes budget. */
@@ -131,24 +134,9 @@ export function directWsLimits(env: Record<string, string | undefined>): DirectW
   return {
     maxMessageBytes, heldBudgetBytes, maxActive,
     maxPerSandbox: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_SANDBOX, DIRECT_WS_DEFAULT_PER_SANDBOX, 1, maxActive)),
-    maxPerNet: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_NET, DIRECT_WS_DEFAULT_PER_NET, 1, maxActive)),
+    maxPerAddr: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_ADDR, Math.floor(maxActive * DIRECT_WS_DEFAULT_PER_ADDR / 512), 1, maxActive)),
+    maxPerOrg: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_ORG, Math.floor(maxActive * DIRECT_WS_DEFAULT_PER_ORG / 512), 1, maxActive)),
   };
-}
-
-/** The network a client address is counted in: its /24, or its /64. An IPv4-mapped IPv6 address
- *  is its IPv4 address. Anything else comes back as is. */
-export function directNetKey(ip: string): string {
-  const a = ip.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]!;
-  const v4 = /^(?:::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(a);
-  if (v4) return `${v4[1]}.${v4[2]}.${v4[3]}.0/24`;
-  if (!a.includes(':')) return a;
-  const [head, tail] = a.includes('::') ? a.split('::') as [string, string] : [a, ''];
-  const h = head ? head.split(':') : [];
-  const t = tail ? tail.split(':') : [];
-  if (t.some((g) => g.includes('.')) || h.length + t.length > 8) return a;
-  const groups = [...h, ...Array(8 - h.length - t.length).fill('0'), ...t];
-  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return a;
-  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
 }
 
 /** Ports the direct listener never takes: SSH, the edge's own :80 and the CP-facing 8080. */
@@ -178,7 +166,22 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
   // Every direct WebSocket counted, in all, per sandbox and per client address, with the counter the
   // CP gateway uses for its own (clientAdmission.ts), to the limits above.
   const wsLimits = directWsLimits(env);
-  const wsAdmission = createProxyAdmission({ maxActive: wsLimits.maxActive, maxPerSandbox: wsLimits.maxPerSandbox, maxPerIp: wsLimits.maxPerNet });
+  const wsAdmission = createProxyAdmission({ maxActive: wsLimits.maxActive, maxPerSandbox: wsLimits.maxPerSandbox, maxPerIp: wsLimits.maxPerAddr });
+  // Each org's direct WebSockets, against wsLimits.maxPerOrg (the CP's admission names the org).
+  const perOrg = new Map<string, number>();
+  function acquireOrg(org: string): (() => void) | null {
+    if (!org) return () => {};
+    const n = perOrg.get(org) ?? 0;
+    if (n >= wsLimits.maxPerOrg) return null;
+    perOrg.set(org, n + 1);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const left = (perOrg.get(org) ?? 1) - 1;
+      if (left > 0) perOrg.set(org, left); else perOrg.delete(org);
+    };
+  }
   const admission = makeDirectAdmission({
     async ask(a, signal): Promise<DirectAdmitAnswer> {
       const res = await doFetch(`${deps.cpBase}/internal/hosts/self/direct-admit`, {
@@ -267,8 +270,13 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
       },
     };
     if (upgrade) {
-      try { call.direct!.release = wsAdmission.acquire(parsed.shortId, clientIp ? directNetKey(clientIp) : 'unknown'); }
-      catch (e) {
+      const releaseOrg = acquireOrg(route.orgId ?? '');
+      if (!releaseOrg) return edgeVerdict('Too many WebSocket connections', 503, 'direct-websockets-org-cap', { 'retry-after': '1' });
+      try {
+        const releaseSocket = wsAdmission.acquire(parsed.shortId, clientIp || 'unknown');
+        call.direct!.release = () => { releaseSocket(); releaseOrg(); };
+      } catch (e) {
+        releaseOrg();
         if (!(e instanceof ProxyAdmissionRefused)) throw e;
         return edgeVerdict('Too many WebSocket connections', 503, `direct-websockets-${e.scope}-cap`, { 'retry-after': String(e.retryAfterS) });
       }

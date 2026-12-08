@@ -6,7 +6,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test';
 import { mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeDirectRouting, directWsLimits, directNetKey, DIRECT_WS_MAX_MESSAGE_BYTES, DIRECT_WS_HELD_BUDGET_BYTES, type GuestCall } from './directListener';
+import { makeDirectRouting, directWsLimits, DIRECT_WS_MAX_MESSAGE_BYTES, DIRECT_WS_HELD_BUDGET_BYTES, type GuestCall } from './directListener';
 import { signDirectClose, DIRECT_CLOSE_ACK_HEADER } from './directRouting';
 
 const SECRET = 'direct-listener-test-secret-0123456789abcdef';
@@ -314,13 +314,13 @@ test('a new certificate on disk is picked up without dropping the listener; a br
 
 test('limits: client messages at most 1 MiB, and only as many sockets as fit a 512 MiB budget at that size', () => {
   const d = directWsLimits({});
-  expect(d).toEqual({ maxMessageBytes: 1024 * 1024, heldBudgetBytes: 512 * 1024 * 1024, maxActive: 512, maxPerSandbox: 64, maxPerNet: 256 });
+  expect(d).toEqual({ maxMessageBytes: 1024 * 1024, heldBudgetBytes: 512 * 1024 * 1024, maxActive: 512, maxPerSandbox: 64, maxPerAddr: 384, maxPerOrg: 384 });
   // The env may lower the message cap, never raise it; every count stays inside the budget.
-  for (const env of [{ EDGE_DIRECT_WS_MAX_MESSAGE_BYTES: String(64 << 20) }, { EDGE_DIRECT_WS_MAX_PER_SANDBOX: '100000' }, { EDGE_DIRECT_WS_HELD_BUDGET_BYTES: String(64 << 30) }, { EDGE_DIRECT_WS_MAX_PER_NET: 'x' }]) {
+  for (const env of [{ EDGE_DIRECT_WS_MAX_MESSAGE_BYTES: String(64 << 20) }, { EDGE_DIRECT_WS_MAX_PER_SANDBOX: '100000' }, { EDGE_DIRECT_WS_HELD_BUDGET_BYTES: String(64 << 30) }, { EDGE_DIRECT_WS_MAX_PER_ADDR: 'x' }]) {
     const l = directWsLimits(env);
     expect(l.maxMessageBytes).toBeLessThanOrEqual(DIRECT_WS_MAX_MESSAGE_BYTES);
     expect(l.maxActive * l.maxMessageBytes).toBeLessThanOrEqual(2 * 1024 * 1024 * 1024);
-    expect(Math.max(l.maxPerSandbox, l.maxPerNet)).toBeLessThanOrEqual(l.maxActive);
+    expect(Math.max(l.maxPerSandbox, l.maxPerAddr, l.maxPerOrg)).toBeLessThanOrEqual(l.maxActive);
   }
   expect(directWsLimits({ EDGE_DIRECT_WS_MAX_MESSAGE_BYTES: String(256 << 10) }).maxActive).toBe(DIRECT_WS_HELD_BUDGET_BYTES / (256 << 10));
 });
@@ -459,14 +459,29 @@ test('the close socket cannot be bound: startControl throws (server.ts exits), i
   expect(() => r.startControl()).toThrow();
 });
 
-test('client networks: a /24 or a /64 is one client for the WebSocket cap', () => {
-  expect(directNetKey('203.0.113.7')).toBe('203.0.113.0/24');
-  expect(directNetKey('203.0.113.250')).toBe('203.0.113.0/24');
-  expect(directNetKey('::ffff:198.51.100.9')).toBe('198.51.100.0/24');
-  expect(directNetKey('2001:db8:aa:bb:1:2:3:4')).toBe('2001:db8:aa:bb::/64');
-  expect(directNetKey('2001:db8:aa:bb::9')).toBe('2001:db8:aa:bb::/64');
-  expect(directNetKey('2001:DB8::1')).toBe('2001:db8:0:0::/64');
-  expect(directNetKey('unknown')).toBe('unknown');
+test('WebSocket caps per org and per address, not per /24: the org past its cap is refused, another address of the same /24 is not', async () => {
+  reset();
+  const r = makeRouting({ EDGE_DIRECT_WS_MAX_PER_ORG: '2', EDGE_DIRECT_WS_MAX_PER_ADDR: '3' });
+  const t = await token(SBX, 8080, { x: Math.floor(Date.now() / 1000) + 1700 });
+  const up = (addr: string) => r.fetch(new Request(`https://${HOSTNAME}/ws?t=${t}`, {
+    headers: { host: HOSTNAME, upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' },
+  }), { requestIP: () => ({ address: addr }), upgrade: () => true, pendingRequests: 0 } as any);
+  expect(await up('198.51.100.7')).toBeUndefined();
+  expect(await up('198.51.100.8')).toBeUndefined();
+  // The org (org_x, from the CP's admission) has its 2.
+  const third = await up('198.51.100.9');
+  expect(third?.status).toBe(503);
+  expect(third?.headers.get('x-pt-edge-verdict')).toBe('direct-websockets-org-cap');
+  // Per address: a second org's sockets from one address stop at 3, while a neighbour in the same
+  // /24 is not counted against it (before: one /24 cap for both).
+  const r2 = makeRouting({ EDGE_DIRECT_WS_MAX_PER_ORG: '100', EDGE_DIRECT_WS_MAX_PER_ADDR: '2' });
+  const up2 = (addr: string) => r2.fetch(new Request(`https://${HOSTNAME}/ws?t=${t}`, {
+    headers: { host: HOSTNAME, upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' },
+  }), { requestIP: () => ({ address: addr }), upgrade: () => true, pendingRequests: 0 } as any);
+  expect(await up2('203.0.113.7')).toBeUndefined();
+  expect(await up2('203.0.113.7')).toBeUndefined();
+  expect((await up2('203.0.113.7'))?.headers.get('x-pt-edge-verdict')).toBe('direct-websockets-ip-cap');
+  expect(await up2('203.0.113.8')).toBeUndefined();
 });
 
 test('EDGE_DIRECT_PORT on SSH, :80, 8080 or the edge\'s own port: refused, the listener stays off', () => {
