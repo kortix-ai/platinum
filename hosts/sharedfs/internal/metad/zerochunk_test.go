@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 // A zero tail chunk named again after the sweep trashed it is claimed (put
@@ -51,5 +53,27 @@ func TestZeroChunkClaimedOnReuse(t *testing.T) {
 				f.countKind("recipes"), f.countKind("packs"))
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A merge publish that grows a file past many chunks it names no bytes of
+// stores (claims) the zero chunk once for the plan, not once a chunk: a
+// file grown by a terabyte would otherwise store it 262144 times, each a
+// hash of a chunk of zeros and a copy to the peer, inside one publish.
+func TestZeroChunkClaimedOncePerMerge(t *testing.T) {
+	e := newEnv(t, nil)
+	c := e.dial("v", "A", false, "")
+	f := c.ok(create(root, "sparse")).Inode.Ino
+	const n = 400
+	size := int64(n)*wire2.ChunkSize + 100 // 400 zero chunks and a tail
+	in := c.ok(wire2.Req{Op: wire2.OPublish, Ino: f, Size: size, Mtime: 1, Merge: true,
+		Patch: []wire2.PatchEnt{{I: n, M: true, R: []int64{0, 100}}}, Data: make([]byte, 100)}).Inode
+	if in.Size != size || in.NChunks != n+1 {
+		t.Fatalf("grown to %d bytes, %d chunks", in.Size, in.NChunks)
+	}
+	// the full-length zero chunk once a plan (the premerge's and the
+	// transaction's); the 100-byte tail was written: a job, not a zero chunk
+	if z := e.s.stats.zeroClaims.Load(); z < 1 || z > 2 {
+		t.Fatalf("%d zero chunk claims for one merge of %d zero chunks, want one a plan", z, n)
 	}
 }
