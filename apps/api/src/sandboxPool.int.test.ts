@@ -264,3 +264,24 @@ dbTest('a daily window fills its bucket to its size once, keeps it past the TTL,
   await keepSandboxPoolsOnce(deps);
   expect(retired.sort()).toEqual([left[1], left[2]].sort());
 });
+
+dbTest('a burst of 100 plain creates at once: from the pool each answers within a few claims of the org lock; the regular path waits on it for whole creates', async () => {
+  const pct = (xs: number[], p: number) => { const s = [...xs].sort((a, b) => a - b); return Math.round(s[Math.min(s.length - 1, Math.floor(p * s.length))]!); };
+  const burst = async () => Promise.all(Array.from({ length: 100 }, async () => {
+    const t0 = performance.now(); const r = await post({ template: tpl }); return { ms: performance.now() - t0, via: r.body?.via, status: r.status };
+  }));
+  // Room for 100 more 1-vCPU sandboxes on the host and in the org.
+  await pg`UPDATE hosts SET cpu_total = 512, ram_total_mb = 1048576, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0 WHERE id = ${host}`;
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2, maxTotalCpu: 1000, maxTotalRamMb: 4_000_000, maxTotalDiskGb: 100_000, inflight: 1000,
+    spawnBurst: 1000, spawnRatePerS: 1000, spawnIpBurst: 1000, spawnIpRatePerS: 1000, sandboxes: 5000 } });
+  await post({ template: tpl }); // warm the path
+  const regular = await burst();
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+  for (let i = 0; i < 100; i++) await pooled();
+  const pool = await burst();
+  const ok = (rs: typeof pool) => rs.filter((r) => r.status === 201).map((r) => r.ms);
+  console.log(`[sandbox-pool] 100 at once, local Postgres: regular path ${ok(regular).length} created, p50 ${pct(ok(regular), 0.5)} ms p95 ${pct(ok(regular), 0.95)} ms; `
+    + `pool ${pool.filter((r) => r.via === 'pool').length} claimed, p50 ${pct(ok(pool), 0.5)} ms p95 ${pct(ok(pool), 0.95)} ms`);
+  expect(pool.filter((r) => r.via === 'pool').length).toBe(100);
+  expect(pct(ok(pool), 0.95)).toBeLessThan(pct(ok(regular), 0.95));
+}, 120_000);
