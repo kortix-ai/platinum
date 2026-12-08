@@ -30,12 +30,19 @@ table inet platinum_filter {
         ip daddr 127.0.0.0/8 counter reject with icmp port-unreachable
         ct state established,related accept
     }
+    # The direct listener's per-source connection cap (apps/edge/src/directListener.ts): anyone may
+    # open a TLS connection to :443, and one address holding thousands would hold the listener.
+    # infra/scripts/ensure-direct-listener-firewall.sh keeps a live host's chain in step.
+    set direct_src4 { type ipv4_addr; size 65535; flags dynamic; }
+    set direct_src6 { type ipv6_addr; size 65535; flags dynamic; }
     chain input {
         type filter hook input priority 0;
         ct state {established, related} accept
         iifname "lo" accept
         ip protocol icmp accept
         ip6 nexthdr icmpv6 accept
+        tcp dport 443 ct state new add @direct_src4 { ip saddr ct count over 128 } counter reject with tcp reset comment "pt-direct-limit"
+        tcp dport 443 ct state new add @direct_src6 { ip6 saddr ct count over 128 } counter reject with tcp reset comment "pt-direct-limit"
         tcp dport {22, 80, 443, 3000, 8080} accept
         # direct tcp exposures (apps/edge/src/directTcp.ts); ensure-direct-tcp-firewall.sh keeps it in sync
         tcp dport 20000-29999 accept comment "pt-direct-tcp"

@@ -1,13 +1,16 @@
 // THE CONTROL PLANE'S CLOUDFLARE DNS WRITES, FOR DIRECT ROUTING ONLY (directCert.ts).
 //
-// A host's direct name `*.<label>.h.<sandbox domain>` is a DNS-only A record to the host's public
-// address, and its certificate's DNS-01 proof is a TXT record at `_acme-challenge.<label>.h.<…>`.
+// A host's direct name `*.<label>.<direct suffix>` is a DNS-only A record to the host's public
+// address, and its certificate's DNS-01 proof is a TXT record at `_acme-challenge.<label>.<…>`.
 // The CP writes both with PT_CLOUDFLARE_DNS_TOKEN (Zone:DNS:Edit); hosts never hold it.
 //
-// The token can edit every record in the zone, which also holds the API's and the dashboard's
-// names, so every write here is fenced: a name must sit strictly under `h.<sandbox domain>`
-// (directSuffix), and a delete removes only a record this module just looked up by that exact
-// name and type. Nothing here can touch another name.
+// The suffix is a registrable domain of its own (directSuffix.ts) in its own Cloudflare zone, and
+// the token is scoped to that zone. Every write here is fenced all the same: a name must sit
+// strictly under the suffix, and a delete removes only a record this module just looked up by that
+// exact name and type (or listed under the suffix). Nothing here can touch another name.
+//
+// Each A record's comment names the region and host it was made for (directRecordComment): the
+// zone is shared by every region, and a region's reconciler (directCert.ts) touches only its own.
 
 const API = 'https://api.cloudflare.com/client/v4';
 
@@ -20,6 +23,18 @@ export function underSuffix(name: string, suffix: string): boolean {
   const n = name.toLowerCase(), s = suffix.toLowerCase().replace(/^\.+/, '');
   return !!s && n.endsWith(`.${s}`) && n.length > s.length + 1 && /^[a-z0-9*_.-]+$/.test(n) && !n.includes('..');
 }
+
+/** The comment on a host's A record: who made it, for which region and host. */
+export function directRecordComment(region: string, hostId: string): string {
+  return `platinum direct routing region=${region || 'single'} host=${hostId}`;
+}
+/** The region and host a record's comment names, or null for a record this code did not tag. */
+export function parseRecordComment(comment: string | null | undefined): { region: string; hostId: string } | null {
+  const m = /^platinum direct routing region=([a-z0-9-]+) host=([A-Za-z0-9_-]+)$/.exec(comment ?? '');
+  return m ? { region: m[1]!, hostId: m[2]! } : null;
+}
+
+export type DnsRecord = { id: string; name: string; content: string; type: string; comment?: string | null };
 
 export function makeCloudflareDns(deps: CfDeps) {
   const doFetch = deps.fetchImpl ?? fetch;
@@ -50,23 +65,24 @@ export function makeCloudflareDns(deps: CfDeps) {
     if (!underSuffix(name, deps.suffix)) throw new DnsRefused(`refusing a DNS write for ${name}: not under ${deps.suffix}`);
   }
 
-  async function find(type: 'A' | 'TXT', name: string): Promise<{ id: string; content: string; name: string }[]> {
+  async function find(type: 'A' | 'TXT', name: string): Promise<DnsRecord[]> {
     fence(name);
     const z = await zone();
-    const rows = await call('GET', `/zones/${z}/dns_records?type=${type}&name=${encodeURIComponent(name)}&per_page=50`) as { id: string; content: string; name: string; type: string }[];
+    const rows = await call('GET', `/zones/${z}/dns_records?type=${type}&name=${encodeURIComponent(name)}&per_page=50`) as DnsRecord[];
     // Exact name and type only, whatever the API's matching does.
     return rows.filter((r) => r.name.toLowerCase() === name.toLowerCase() && r.type === type);
   }
 
-  /** `name` A `ip`, DNS-only: created, or the one record of that name moved to `ip`. */
-  async function upsertA(name: string, ip: string): Promise<'created' | 'updated' | 'unchanged'> {
+  /** `name` A `ip`, DNS-only, with `comment` (directRecordComment): created, or the one record of
+   *  that name moved to `ip`. */
+  async function upsertA(name: string, ip: string, comment = 'platinum direct routing (apps/api/src/directCert.ts)'): Promise<'created' | 'updated' | 'unchanged'> {
     fence(name);
     if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) throw new DnsRefused(`not an IPv4 address: ${ip}`);
     const z = await zone();
     const rows = await find('A', name);
-    const body = { type: 'A', name, content: ip, ttl: 300, proxied: false, comment: 'platinum direct routing (apps/api/src/directCert.ts)' };
+    const body = { type: 'A', name, content: ip, ttl: 300, proxied: false, comment };
     if (!rows.length) { await call('POST', `/zones/${z}/dns_records`, body); return 'created'; }
-    if (rows.length === 1 && rows[0]!.content === ip) return 'unchanged';
+    if (rows.length === 1 && rows[0]!.content === ip && (rows[0] as DnsRecord).comment === comment) return 'unchanged';
     await call('PUT', `/zones/${z}/dns_records/${rows[0]!.id}`, body);
     for (const extra of rows.slice(1)) await call('DELETE', `/zones/${z}/dns_records/${extra.id}`);
     return 'updated';
@@ -77,6 +93,25 @@ export function makeCloudflareDns(deps: CfDeps) {
     const rows = await find('A', name);
     for (const r of rows) await call('DELETE', `/zones/${z}/dns_records/${r.id}`);
     return rows.length;
+  }
+
+  /** Every A record strictly under the suffix (the reconciler's view), page by page. */
+  async function listA(): Promise<DnsRecord[]> {
+    const z = await zone();
+    const out: DnsRecord[] = [];
+    for (let page = 1; page <= 100; page++) {
+      const rows = await call('GET', `/zones/${z}/dns_records?type=A&per_page=100&page=${page}`) as DnsRecord[];
+      out.push(...rows.filter((r) => r.type === 'A' && underSuffix(r.name, deps.suffix)));
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
+  /** Delete one record listed by listA (fenced by its name like every write). */
+  async function deleteA(r: DnsRecord): Promise<void> {
+    fence(r.name);
+    if (r.type !== 'A') throw new DnsRefused(`refusing to delete a ${r.type} record with deleteA`);
+    await call('DELETE', `/zones/${await zone()}/dns_records/${r.id}`);
   }
 
   async function addTxt(name: string, value: string): Promise<void> {
@@ -93,7 +128,7 @@ export function makeCloudflareDns(deps: CfDeps) {
     return rows.length;
   }
 
-  return { upsertA, removeA, addTxt, removeTxt };
+  return { upsertA, removeA, listA, deleteA, addTxt, removeTxt };
 }
 
 /**

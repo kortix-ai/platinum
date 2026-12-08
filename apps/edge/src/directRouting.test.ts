@@ -2,7 +2,7 @@
 // (directAdmission.ts) that keeps a page load from becoming a control-plane flood.
 import { test, expect } from 'bun:test';
 import {
-  directHostLabel, directHostname, directSuffix, directWildcard, isLiveTokenShape, parseDirectHost, screenPathLike,
+  directHostLabel, directHostname, directWildcard, isLiveTokenShape, parseDirectHost, screenPathLike,
   signDirectClose, verifyDirectClose, DIRECT_CLOSE_BLOCK_MS_MAX,
 } from './directRouting';
 import { makeDirectAdmission, parseAdmitResponse, type DirectAdmitAnswer } from './directAdmission';
@@ -14,7 +14,6 @@ test('a host\'s label is its id without host_, one lower-case DNS label, or noth
   expect(directHostLabel('host_PCEXPTXW50F9BEYY71K2GRKZ62')).toBe('pcexptxw50f9beyy71k2grkz62');
   expect(directHostLabel('h1')).toBe('h1');
   for (const bad of ['', null, undefined, 'host_', 'a.b', 'a_b', '-x', 'x-', 'x'.repeat(64)]) expect(directHostLabel(bad as any)).toBeNull();
-  expect(directSuffix('.sbx-dev.platinum.dev.')).toBe('h.sbx-dev.platinum.dev');
   expect(directWildcard('h1', 'h.sbx.example')).toBe('*.h1.h.sbx.example');
   expect(directHostname(9222, `sbx_${S.toUpperCase()}`, 'h1', 'h.sbx.example')).toBe(`9222-${S}.h1.h.sbx.example`);
 });
@@ -116,4 +115,18 @@ test('a CP answer that is not well formed is a refusal, never a route', () => {
   expect(parseAdmitResponse(500, { reason: 'x' })).toMatchObject({ ok: false, status: 502 });
   expect(parseAdmitResponse(200, { ok: true, cache_ms: 5, route: { id: 'sbx_A', state: 'running', ports: [1, 'x'], internal_ip: '10.42.1.2' } }))
     .toMatchObject({ ok: true, route: { fullId: 'sbx_A', ports: [1], internalIp: '10.42.1.2' } });
+});
+
+test('admission: one sandbox cannot take every slot: at most 8 of its asks in flight', async () => {
+  let open!: () => void;
+  const gate = new Promise<void>((r) => { open = r; });
+  const adm = makeDirectAdmission({ ask: async () => { await gate; return { ok: false, status: 404, reason: 'x', cacheMs: 0 }; } });
+  const mine = Array.from({ length: 8 }, (_, i) => adm.admit({ shortId: 'a', port: 1, token: `t${i}`, upgrade: false }));
+  expect(await adm.admit({ shortId: 'a', port: 1, token: 't9', upgrade: false })).toMatchObject({ ok: false, status: 503, reason: 'direct-admission-busy' });
+  // Another sandbox still gets its ask.
+  const other = adm.admit({ shortId: 'b', port: 1, token: 'u', upgrade: false });
+  expect(adm.inFlight()).toBe(9);
+  open();
+  await Promise.all([...mine, other]);
+  expect(adm.inFlight()).toBe(0);
 });

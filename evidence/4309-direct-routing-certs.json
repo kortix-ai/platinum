@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "direct-routing-certs",
   "pr": 4309,
-  "commit": "3fd4220eec4207bc9304fa15353675c6c1c384fd",
+  "commit": "01a87fc5f9878f158310bc89ede9a70f6c73d4de",
   "claim": "Each host's direct-routing wildcard is issued by the control plane over ACME DNS-01 for a CSR the host makes: 0 to 1 issued for a Dev host name, 99 s, key never sent.",
   "metrics": [
     {
@@ -46,7 +46,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres 16, migrated, bun test src/directCert.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On main directCert.ts and POST /internal/hosts/self/direct-cert do not exist: the import fails and all 4 tests fail."
+      "without_change": "On main directCert.ts and the route are absent. On 4ad9f9785 (before the review fixes) 4 of 8 fail: a suffix under platinum.dev was accepted; forget deleted the row with no DNS configuration; followHostAddress and the reconciler did not exist."
     },
     {
       "id": "apps/edge/src/directCert.test.ts",
@@ -61,7 +61,8 @@
       "kind": "unit",
       "command": "cd apps/api && bun test src/cloudflareDns.test.ts",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "On 4ad9f9785 the listing test fails: listA, deleteA and the region/host record comment did not exist, so no pass could find a record whose host is gone."
     },
     {
       "id": "apps/edge/src/directListener.test.ts",
@@ -99,6 +100,10 @@
     {
       "what": "the pre-prod gate on this head",
       "why": "PR heads no longer run on the load lane; the lane's CP has no DNS token, so the gate runs network.direct_routing in off mode."
+    },
+    {
+      "what": "the DNS reconciler against a live Cloudflare zone",
+      "why": "the direct domain and its zone are the owner's step (PR body); until then directCert.int.test.ts runs it against a fake Cloudflare that pages like the API."
     }
   ],
   "rollback": "Set flags.direct_routing_certs false: no new orders; issued certificates stay on hosts until they expire. Or git revert this PR; it has no migration.",

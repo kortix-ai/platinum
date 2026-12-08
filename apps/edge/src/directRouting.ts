@@ -43,11 +43,9 @@ export function directHostLabel(hostId: string | null | undefined): string | nul
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l) ? l : null;
 }
 
-/** The suffix every host's direct names sit under: `h.<sandbox domain>`. */
-export function directSuffix(sbxDomain: string): string | null {
-  const d = sbxDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
-  return d && /^[a-z0-9.-]+$/.test(d) ? `h.${d}` : null;
-}
+// The suffix every host's direct names sit under is its own registrable domain, never the
+// dashboard's (apps/api/src/directSuffix.ts says why and refuses one that is): EDGE_DIRECT_SUFFIX
+// here, PT_DIRECT_SUFFIX on the control plane, the same value.
 
 /** One host's wildcard: `*.<label>.<suffix>`, the only name its certificate carries. */
 export function directWildcard(label: string, suffix: string): string {

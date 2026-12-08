@@ -3717,6 +3717,9 @@ regionLeader.runAsLeader(() => {
   // Same shape, for audit: rows this region committed locally before answering
   // are carried to the global audit_events (audit.ts, auditOutboxShip.ts).
   startAuditOutboxShipper();
+  // This region's direct-routing DNS (directCert.ts): records of hosts that are gone are deleted,
+  // records on an old address moved. A no-op without the direct domain's DNS configuration.
+  void import('./directCert').then(({ startDirectDnsReconciler }) => startDirectDnsReconciler(() => regionLeader.isLeader()));
 });
 // Memory self-watch. Deliberately NOT a leader singleton: every colour has its
 // own cgroup and its own way to die, and the eight OOM kills of 2026-08-07/08

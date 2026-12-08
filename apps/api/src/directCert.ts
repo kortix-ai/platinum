@@ -1,7 +1,9 @@
 // A HOST'S DIRECT-ROUTING CERTIFICATE AND DNS NAME, ISSUED BY THE CONTROL PLANE.
 //
 // The host edge (apps/edge/src/directCert.ts) makes its own key and sends a CSR for exactly
-// `*.<host label>.h.<PT_SBX_DOMAIN>` to POST /internal/hosts/self/direct-cert with the host's key.
+// `*.<host label>.<PT_DIRECT_SUFFIX>` to POST /internal/hosts/self/direct-cert with the host's key.
+// The suffix is a registrable domain of its own, never the dashboard's (directSuffix.ts): with one
+// that is not, nothing is ordered and no DNS is written.
 // This module answers it:
 //
 //   - 403 direct-certs-off unless flags.direct_routing_certs; 503 direct-certs-unconfigured
@@ -11,13 +13,21 @@
 //     200 with it (and the A record moved if the host's address changed);
 //   - otherwise this process claims the host's order (one at a time, region-wide, through a
 //     conditional upsert of its region_state row) and answers 202; the order runs in the
-//     background: the DNS-only A record `*.<label>.h.<domain>` → the host's public address, then
+//     background: the DNS-only A record `*.<label>.<suffix>` → the host's public address, then
 //     ACME DNS-01 (acme.ts) with the TXT record up only while the authorization needs it, finalized
 //     with the host's CSR. The certificate is kept only if it names that wildcard and that key.
 //
 // The private key is never here: a certificate is public, and is all the row holds. At most
-// ORDERS_PER_DAY orders per host per day (Let's Encrypt allows 5 for one name set a week). A host
-// deleted from the fleet (api/cluster.ts) loses its A record and its row (forgetDirectHost).
+// ORDERS_PER_DAY orders per host per day (Let's Encrypt allows 5 for one name set a week).
+//
+// A host's A record never outlives the host or its address (a released address's next owner could
+// prove HTTP-01 for any name under the wildcard):
+//   - a host deleted from the fleet (api/cluster.ts) loses its A record FIRST, retried, and only
+//     then its row (forgetDirectHost); a removal that fails keeps the row for the reconciler;
+//   - a host that registers with a new address moves its record at once (followHostAddress);
+//   - the region leader reconciles the zone every DIRECT_DNS_RECONCILE_MS (reconcileDirectDns):
+//     this region's records of hosts that are gone are deleted, those pointing at an old address
+//     are moved, and rows of hosts that are gone are forgotten.
 
 import { createECDH, createHash, createPrivateKey, hkdfSync, X509Certificate, type KeyObject } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
@@ -26,8 +36,11 @@ import { db } from './db/client';
 import { hosts } from './db/schema';
 import { cfgBool, K } from './config';
 import { accountKeyFromPem, LETS_ENCRYPT, makeAcme, type Dns01 } from './acme';
-import { makeCloudflareDns, waitForTxt } from './cloudflareDns';
-import { directHostLabel, directSuffix, directWildcard } from '../../edge/src/directRouting';
+import { getDomain } from 'tldts';
+import { directRecordComment, makeCloudflareDns, parseRecordComment, waitForTxt, type DnsRecord } from './cloudflareDns';
+import { directSuffixConfig } from './directSuffix';
+import { PT_REGION } from './cpRegion';
+import { directHostLabel, directWildcard } from '../../edge/src/directRouting';
 
 export const CERT_KEY_PREFIX = 'edge.direct.cert.';
 export const RENEW_BEFORE_MS = 30 * 24 * 3600_000;
@@ -66,14 +79,21 @@ export type DirectCertConfig =
   | { ok: false; why: string };
 
 export function directCertConfig(env: Record<string, string | undefined> = process.env): DirectCertConfig {
-  const suffix = directSuffix(env.PT_SBX_DOMAIN ?? '');
-  if (!suffix) return { ok: false, why: 'PT_SBX_DOMAIN is unset' };
+  // Its own registrable domain, or nothing at all (directSuffix.ts says why).
+  const dom = directSuffixConfig(env);
+  if (dom.problem !== null) return { ok: false, why: dom.problem };
+  const suffix = dom.suffix;
+  // The zone the token edits is the suffix's own: its registrable domain unless PT_CLOUDFLARE_ZONE
+  // names a zone delegated further down, and never one the suffix is not inside.
+  const zone = (env.PT_CLOUDFLARE_ZONE?.trim().toLowerCase().replace(/^\.+|\.+$/g, '')) || getDomain(suffix) || '';
+  if (!zone || (suffix !== zone && !suffix.endsWith(`.${zone}`)) || getDomain(zone) !== getDomain(suffix)) {
+    return { ok: false, why: `PT_CLOUDFLARE_ZONE ${zone || '(none)'} is not the zone of PT_DIRECT_SUFFIX ${suffix}` };
+  }
   const token = env.PT_CLOUDFLARE_DNS_TOKEN?.trim();
   if (!token) return { ok: false, why: 'PT_CLOUDFLARE_DNS_TOKEN is unset' };
   let accountKey: KeyObject | null = null;
   try { accountKey = acmeAccountKey(env); } catch (e) { return { ok: false, why: `PT_ACME_ACCOUNT_KEY: ${(e as Error).message}` }; }
   if (!accountKey) return { ok: false, why: 'no ACME account key (PT_ACME_ACCOUNT_KEY, or PT_SECRETS_KEY to derive one)' };
-  const zone = env.PT_CLOUDFLARE_ZONE?.trim() || suffix.split('.').slice(-2).join('.');
   const contact = env.PT_ACME_EMAIL?.trim() ? [`mailto:${env.PT_ACME_EMAIL.trim()}`] : undefined;
   return { ok: true, token, zone, suffix, directoryUrl: env.PT_ACME_DIRECTORY?.trim() || LETS_ENCRYPT, accountKey, ...(contact ? { contact } : {}) };
 }
@@ -146,7 +166,7 @@ export type CertDeps = {
   issue?: (args: { hostId: string; name: string; ip: string; csr: Uint8Array; config: Extract<DirectCertConfig, { ok: true }> }) => Promise<string>;
   now?: () => number;
   /** Moves the A record (tests replace Cloudflare). */
-  moveA?: (name: string, ip: string, config: Extract<DirectCertConfig, { ok: true }>) => Promise<void>;
+  moveA?: (name: string, ip: string, config: Extract<DirectCertConfig, { ok: true }>, comment: string) => Promise<void>;
   /** Tests await the background order. */
   onOrder?: (p: Promise<void>) => void;
 };
@@ -177,7 +197,7 @@ export async function requestDirectCert(hostId: string, raw: unknown, deps: Cert
     // The host moved address: its A record follows, the certificate stays.
     if (rec.ip !== host.ip) {
       try {
-        await (deps.moveA ?? ((n, ip, c) => makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix }).upsertA(n, ip).then(() => {})))(name, host.ip, config);
+        await (deps.moveA ?? defaultMoveA)(name, host.ip, config, directRecordComment(PT_REGION, hostId));
         await writeCertRecord(hostId, { ...rec, ip: host.ip });
       } catch (e) { return refuse(503, 'direct-dns-unavailable', { why: (e as Error).message.slice(0, 200) }); }
     }
@@ -211,9 +231,9 @@ export async function requestDirectCert(hostId: string, raw: unknown, deps: Cert
 
 /** The order itself, on Cloudflare and ACME: the A record first, then DNS-01 with the TXT record up
  *  only for as long as the authorization needs it. */
-export async function issueWith(a: { name: string; ip: string; csr: Uint8Array; config: Extract<DirectCertConfig, { ok: true }> }): Promise<string> {
+export async function issueWith(a: { hostId: string; name: string; ip: string; csr: Uint8Array; config: Extract<DirectCertConfig, { ok: true }> }): Promise<string> {
   const dns = makeCloudflareDns({ token: a.config.token, zone: a.config.zone, suffix: a.config.suffix });
-  await dns.upsertA(a.name, a.ip);
+  await dns.upsertA(a.name, a.ip, directRecordComment(PT_REGION, a.hostId));
   const acme = makeAcme({ directoryUrl: a.config.directoryUrl, accountKey: a.config.accountKey, contact: a.config.contact, log: (l) => console.warn(l) });
   return acme.issue(a.name, a.csr, {
     present: async (c: Dns01) => {
@@ -224,13 +244,144 @@ export async function issueWith(a: { name: string; ip: string; csr: Uint8Array; 
   });
 }
 
-/** A host left the fleet: its A record and its certificate row go too (best effort, logged). */
-export async function forgetDirectHost(hostId: string, config: DirectCertConfig = directCertConfig()): Promise<void> {
+const defaultMoveA = (n: string, ip: string, c: Extract<DirectCertConfig, { ok: true }>, comment: string) =>
+  makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix }).upsertA(n, ip, comment).then(() => {});
+
+type Dns = Pick<ReturnType<typeof makeCloudflareDns>, 'upsertA' | 'removeA' | 'listA' | 'deleteA'>;
+export type DnsDeps = { config?: DirectCertConfig; dns?: Dns; sleep?: (ms: number) => Promise<void>; attempts?: number; region?: string };
+const dnsFor = (c: Extract<DirectCertConfig, { ok: true }>, deps: DnsDeps): Dns => deps.dns ?? makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix });
+
+/** `f`, up to `attempts` times, 1 s then 4 s then 16 s apart. */
+async function retried<T>(f: () => Promise<T>, deps: DnsDeps): Promise<T> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const attempts = Math.max(1, deps.attempts ?? 3);
+  for (let i = 1; ; i++) {
+    try { return await f(); } catch (e) {
+      if (i >= attempts) throw e;
+      await sleep(1000 * 4 ** (i - 1));
+    }
+  }
+}
+
+/**
+ * A host left the fleet. Its A record goes FIRST, retried; only once it is gone does the row that
+ * says it exists. 'none': the host never had a direct name here. 'kept': the record could not be
+ * removed (no DNS configuration, or Cloudflare kept failing): the row stays, and the region's
+ * reconciler removes both once it can. Never throws.
+ */
+export async function forgetDirectHost(hostId: string, deps: DnsDeps = {}): Promise<'removed' | 'kept' | 'none'> {
+  const rec = await readCertRecord(hostId).catch(() => null);
+  if (!rec) return 'none';
+  const config = deps.config ?? directCertConfig();
   const label = directHostLabel(hostId);
+  if (label && config.ok) {
+    try {
+      const removed = await retried(() => dnsFor(config, deps).removeA(directWildcard(label, config.suffix)), deps);
+      if (removed) console.log(`[direct-cert] ${hostId}: removed ${removed} A record(s) for ${directWildcard(label, config.suffix)}`);
+    } catch (e) {
+      console.error(`[direct-cert] ${hostId}: its A record could not be removed (${(e as Error).message.slice(0, 200)}): the row stays, the reconciler retries`);
+      return 'kept';
+    }
+  } else if (label) {
+    console.error(`[direct-cert] ${hostId}: its A record ${rec.name} cannot be removed without DNS configuration (${config.ok ? '' : config.why}): the row stays, the reconciler removes both once configured`);
+    return 'kept';
+  }
   await db.execute(sql`DELETE FROM region_state WHERE key = ${CERT_KEY_PREFIX + hostId}`);
-  if (!label || !config.ok) return;
-  const removed = await makeCloudflareDns({ token: config.token, zone: config.zone, suffix: config.suffix }).removeA(directWildcard(label, config.suffix));
-  if (removed) console.log(`[direct-cert] ${hostId}: removed ${removed} A record(s) for ${directWildcard(label, config.suffix)}`);
+  return 'removed';
+}
+
+/**
+ * The host registered (api/hosts.ts): if it has a direct name and its address changed, the A record
+ * follows at once, and the row with it, so direct URLs (certServes) wait for the record. Never throws.
+ */
+export async function followHostAddress(hostId: string, deps: DnsDeps = {}): Promise<'moved' | 'unchanged' | 'none' | 'failed'> {
+  try {
+    const rec = await readCertRecord(hostId);
+    if (!rec || rec.status !== 'issued') return 'none';
+    const [host] = await db.select({ ip: hosts.publicIp }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    if (!host?.ip || host.ip === rec.ip) return 'unchanged';
+    const config = deps.config ?? directCertConfig();
+    if (!config.ok) { console.error(`[direct-cert] ${hostId}: address changed to ${host.ip} but DNS is not configured (${config.why})`); return 'failed'; }
+    await retried(() => dnsFor(config, deps).upsertA(rec.name, host.ip!, directRecordComment(deps.region ?? PT_REGION, hostId)), deps);
+    await writeCertRecord(hostId, { ...rec, ip: host.ip });
+    console.log(`[direct-cert] ${hostId}: ${rec.name} moved to ${host.ip}`);
+    return 'moved';
+  } catch (e) {
+    console.error(`[direct-cert] ${hostId}: moving its A record failed (${(e as Error).message.slice(0, 200)}); the reconciler retries`);
+    return 'failed';
+  }
+}
+
+export const DIRECT_DNS_RECONCILE_MS = 2 * 60_000;
+/** At most this many records deleted in one pass: a bug or an empty read never wipes the zone. */
+export const RECONCILE_MAX_DELETES = 20;
+
+export type ReconcileResult = { deleted: string[]; moved: string[]; forgotten: string[]; foreign: number; untagged: number; skipped?: string };
+
+/**
+ * One pass over the direct zone, for this region. Records whose comment names another region are
+ * not looked at; records without this code's comment are counted, never touched. Of this region's:
+ *   - a host that no longer exists, or has no address: the record is deleted;
+ *   - a host whose address differs: the record is moved, and its row with it;
+ * then rows of hosts that no longer exist are forgotten (record first, forgetDirectHost).
+ */
+export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileResult> {
+  const out: ReconcileResult = { deleted: [], moved: [], forgotten: [], foreign: 0, untagged: 0 };
+  const config = deps.config ?? directCertConfig();
+  if (!config.ok) return { ...out, skipped: config.why };
+  const region = (deps.region ?? PT_REGION) || 'single';
+  const hostRows = rowsOf(await db.execute(sql`SELECT id, public_ip FROM hosts`)) as { id: string; public_ip: string | null }[];
+  if (!hostRows.length) return { ...out, skipped: 'no hosts read: nothing is deleted on an empty answer' };
+  const byId = new Map(hostRows.map((h) => [h.id, h.public_ip]));
+  const dns = dnsFor(config, deps);
+  const records: DnsRecord[] = await dns.listA();
+  for (const r of records) {
+    const tag = parseRecordComment(r.comment);
+    if (!tag) { out.untagged++; continue; }
+    if (tag.region !== region) { out.foreign++; continue; }
+    const label = directHostLabel(tag.hostId);
+    // The record must be the host's own wildcard; anything else under the suffix with our tag is stale.
+    const own = !!label && r.name.toLowerCase() === directWildcard(label, config.suffix);
+    const ip = byId.get(tag.hostId);
+    if (!own || ip === undefined || !ip) {
+      if (out.deleted.length >= RECONCILE_MAX_DELETES) continue;
+      await dns.deleteA(r);
+      out.deleted.push(r.name);
+      console.log(`[direct-cert] reconcile: deleted ${r.name} → ${r.content} (${!own ? 'not the host\'s wildcard' : ip === undefined ? `host ${tag.hostId} is gone` : `host ${tag.hostId} has no address`})`);
+    } else if (r.content !== ip) {
+      await dns.upsertA(r.name, ip, directRecordComment(region === 'single' ? '' : region, tag.hostId));
+      const rec = await readCertRecord(tag.hostId);
+      if (rec) await writeCertRecord(tag.hostId, { ...rec, ip });
+      out.moved.push(r.name);
+      console.log(`[direct-cert] reconcile: moved ${r.name} ${r.content} → ${ip}`);
+    }
+  }
+  const rows = rowsOf(await db.execute(sql`SELECT key FROM region_state WHERE key LIKE ${CERT_KEY_PREFIX + '%'}`)) as { key: string }[];
+  for (const { key } of rows) {
+    const hostId = key.slice(CERT_KEY_PREFIX.length);
+    if (byId.has(hostId)) continue;
+    if ((await forgetDirectHost(hostId, { ...deps, config, dns })) === 'removed') out.forgotten.push(hostId);
+  }
+  if (out.untagged) console.warn(`[direct-cert] reconcile: ${out.untagged} A record(s) under ${config.suffix} carry no platinum comment: left alone`);
+  return out;
+}
+
+let reconciling = false;
+/** The region leader's loop (server.ts): a pass every DIRECT_DNS_RECONCILE_MS while it leads. */
+export function startDirectDnsReconciler(isLeader: () => boolean): void {
+  const tick = async () => {
+    if (reconciling || !isLeader()) return;
+    reconciling = true;
+    try {
+      const r = await reconcileDirectDns();
+      if (r.deleted.length || r.moved.length || r.forgotten.length) console.log(`[direct-cert] reconcile: ${JSON.stringify(r)}`);
+    } catch (e) {
+      console.error(`[direct-cert] reconcile failed: ${(e as Error).message.slice(0, 300)}`);
+    } finally { reconciling = false; }
+  };
+  const t = setInterval(() => { void tick(); }, DIRECT_DNS_RECONCILE_MS);
+  t.unref?.();
+  void tick();
 }
 
 /** The host's direct name is usable now: a certificate issued for it with more than a day left,

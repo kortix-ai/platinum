@@ -29,7 +29,7 @@
 // path (applyDirectSecurityHeaders).
 
 import { readFileSync } from 'node:fs';
-import { applyDirectSecurityHeaders, DIRECT_CLOSE_HEADER, directHostLabel, isLiveTokenShape, parseDirectHost, screenPathLike, verifyDirectClose } from './directRouting';
+import { applyDirectSecurityHeaders, DIRECT_CLOSE_HEADER, DIRECT_CONTROL_HOST, directHostLabel, isLiveTokenShape, parseDirectHost, screenPathLike, verifyDirectClose } from './directRouting';
 import { makeDirectAdmission, parseAdmitResponse, type DirectAdmitAnswer, type DirectRoute } from './directAdmission';
 import { makeDirectSockets, parseSyncResponse, type DirectSocket } from './directSockets';
 import { createProxyAdmission, ProxyAdmissionRefused } from './clientAdmission';
@@ -69,7 +69,7 @@ export type GuestCall<R extends DirectRoute = any> = {
   };
 };
 
-type Srv = { requestIP(req: Request): { address: string } | null };
+type Srv = { requestIP(req: Request): { address: string } | null; pendingRequests?: number };
 type Upgradeable = Srv & Record<string, any>;
 
 export type DirectRoutingDeps = {
@@ -94,6 +94,46 @@ export type DirectRoutingDeps = {
   serve?: typeof Bun.serve;
 };
 
+// ── what one tenant may make this process hold ───────────────────────────────
+//
+// Bun.serve assembles each client→guest WebSocket message, up to maxPayloadLength, before the relay
+// sees it, and holds a half-sent one for as long as the socket lives (transportAdmission.ts). On :80
+// only the control planes connect, and the edge's 8 MiB cap is theirs; here anyone with a token
+// does. So the direct listener takes client messages of at most 1 MiB (CDP commands are small: what
+// is large is the browser's answers and events, guest→client, which the relay streams and charges
+// to edgeWsBudget), and sockets only as many as fit DIRECT_WS_HELD_BUDGET_BYTES at that size:
+// 512 MiB / 1 MiB = 512 in all, 64 per sandbox, 64 per client address. A client that needs larger
+// commands (Fetch.fulfillRequest with a big body) uses cdp_url, through the control plane.
+export const DIRECT_WS_MAX_MESSAGE_BYTES = 1024 * 1024;
+export const DIRECT_WS_HELD_BUDGET_BYTES = 512 * 1024 * 1024;
+export const DIRECT_WS_HELD_BUDGET_CEILING = 2 * 1024 * 1024 * 1024;
+export const DIRECT_WS_DEFAULT_PER_SANDBOX = 64;
+export const DIRECT_WS_DEFAULT_PER_IP = 64;
+/** A kept-alive direct connection idle this long is closed (before its first request, Bun's own ~10 s). */
+export const DIRECT_IDLE_TIMEOUT_S = 10;
+/** Requests in flight on the listener at once; past it, 503 before anything else. */
+export const DIRECT_MAX_PENDING_REQUESTS = 1024;
+
+const intEnv = (raw: string | undefined, dflt: number, lo: number, hi: number): number => {
+  const v = raw === undefined || raw.trim() === '' ? NaN : Math.floor(Number(raw));
+  return Number.isSafeInteger(v) ? Math.min(hi, Math.max(lo, v)) : dflt;
+};
+
+export type DirectWsLimits = { maxMessageBytes: number; heldBudgetBytes: number; maxActive: number; maxPerSandbox: number; maxPerIp: number };
+
+/** The direct listener's WebSocket limits from its environment: the env may lower the message cap,
+ *  never raise it past 1 MiB, and every socket count is held to what fits the held-bytes budget. */
+export function directWsLimits(env: Record<string, string | undefined>): DirectWsLimits {
+  const maxMessageBytes = intEnv(env.EDGE_DIRECT_WS_MAX_MESSAGE_BYTES, DIRECT_WS_MAX_MESSAGE_BYTES, 1024, DIRECT_WS_MAX_MESSAGE_BYTES);
+  const heldBudgetBytes = intEnv(env.EDGE_DIRECT_WS_HELD_BUDGET_BYTES, DIRECT_WS_HELD_BUDGET_BYTES, 16 * 1024 * 1024, DIRECT_WS_HELD_BUDGET_CEILING);
+  const maxActive = Math.max(1, Math.floor(heldBudgetBytes / maxMessageBytes));
+  return {
+    maxMessageBytes, heldBudgetBytes, maxActive,
+    maxPerSandbox: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_SANDBOX, DIRECT_WS_DEFAULT_PER_SANDBOX, 1, maxActive)),
+    maxPerIp: Math.min(maxActive, intEnv(env.EDGE_DIRECT_WS_MAX_PER_IP, DIRECT_WS_DEFAULT_PER_IP, 1, maxActive)),
+  };
+}
+
 export function makeDirectRouting(deps: DirectRoutingDeps) {
   const env = deps.env;
   const log = deps.log ?? ((l: string) => console.log(l));
@@ -111,20 +151,24 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
   const leaseMs = msFromEnv(env.EDGE_DIRECT_LEASE_MS, 30_000);
   const reloadMs = msFromEnv(env.EDGE_DIRECT_TLS_RELOAD_MS, 60_000);
 
+  const idleTimeoutS = intEnv(env.EDGE_DIRECT_IDLE_TIMEOUT_S, DIRECT_IDLE_TIMEOUT_S, 2, 120);
+  const maxPendingRequests = intEnv(env.EDGE_DIRECT_MAX_PENDING_REQUESTS, DIRECT_MAX_PENDING_REQUESTS, 1, 65_536);
+  // The loopback port the CP's close reaches this listener's process on, relayed by :80 (control).
+  const controlPort = intEnv(env.EDGE_DIRECT_CONTROL_PORT, 18_446, 1024, 65_535);
+
   const sockets = makeDirectSockets({ leaseMs, log });
-  // One client address's direct WebSockets: the CP gateway's preview WebSocket caps
-  // (apps/api/src/proxyAdmission.ts: 256 per address, 1024 per sandbox), the same counter.
-  const wsAdmission = createProxyAdmission({
-    maxActive: 16_384,
-    maxPerSandbox: Math.max(1, Math.min(16_384, Number(env.EDGE_DIRECT_WS_MAX_PER_SANDBOX ?? '') || 1024)),
-    maxPerIp: Math.max(1, Math.min(256, Number(env.EDGE_DIRECT_WS_MAX_PER_IP ?? '') || 256)),
-  });
+  // Every direct WebSocket counted, in all, per sandbox and per client address, with the counter the
+  // CP gateway uses for its own (clientAdmission.ts), to the limits above.
+  const wsLimits = directWsLimits(env);
+  const wsAdmission = createProxyAdmission({ maxActive: wsLimits.maxActive, maxPerSandbox: wsLimits.maxPerSandbox, maxPerIp: wsLimits.maxPerIp });
   const admission = makeDirectAdmission({
     async ask(a, signal): Promise<DirectAdmitAnswer> {
       const res = await doFetch(`${deps.cpBase}/internal/hosts/self/direct-admit`, {
         method: 'POST',
         headers: { authorization: `Bearer ${deps.cpToken}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ short_id: a.shortId, port: a.port, token: a.token, upgrade: a.upgrade }),
+        // The suffix this listener serves: the CP refuses one that is not its own direct domain, or
+        // that sits inside the dashboard's or the API's domain (apps/api/src/directRouting.ts).
+        body: JSON.stringify({ short_id: a.shortId, port: a.port, token: a.token, upgrade: a.upgrade, suffix }),
         signal,
       });
       return parseAdmitResponse(res.status, await res.json().catch(() => null));
@@ -215,6 +259,12 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
 
   async function fetchHandler(req: Request, srv: Upgradeable): Promise<Response> {
     let resp: Response | undefined;
+    // Before any work: a listener holding this many requests answers the next one at once.
+    if (typeof srv.pendingRequests === 'number' && srv.pendingRequests > maxPendingRequests) {
+      resp = edgeVerdict('Direct listener busy', 503, 'direct-busy', { 'retry-after': '1' });
+      applyDirectSecurityHeaders(resp.headers);
+      return resp;
+    }
     try { resp = await serve(req, srv); }
     catch (e: any) {
       console.error(`[edge-direct] ${String(req.headers.get('host') ?? '-').slice(0, 200)} ERR ${e?.message ?? e}`);
@@ -235,6 +285,8 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
   const base = deps.wsHandlers;
   const websocket = {
     ...base,
+    // Client→guest messages at most 1 MiB here, whatever :80 allows (module comment above).
+    maxPayloadLength: wsLimits.maxMessageBytes,
     open(ws: DirectSocket & Record<string, any>) { if (!sockets.register(ws)) return; base.open(ws); },
     message(ws: DirectSocket & Record<string, any>, m: any) {
       const d = ws.data.direct;
@@ -244,7 +296,9 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
     close(ws: DirectSocket & Record<string, any>, code?: number, reason?: string) { sockets.unregister(ws); base.close(ws, code, reason); },
   };
 
-  /** The control plane's close (directRouting.ts DIRECT_CLOSE_*), on :80 behind the peer gate. */
+  /** The control plane's close (directRouting.ts DIRECT_CLOSE_*), in the process that holds the
+   *  direct sockets. It arrives on :80 behind the peer gate; when the listener runs in its own
+   *  process (EDGE_ROLE=direct) :80 relays it here over loopback (forwardControl). */
   async function control(req: Request, url: URL): Promise<Response> {
     if (req.method !== 'POST' || url.pathname !== '/close') return deps.notFound('direct-control');
     const claim = await verifyDirectClose(deps.hmacSecret, req.headers.get(DIRECT_CLOSE_HEADER));
@@ -253,6 +307,46 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
     admission.forgetSandbox(claim.s.replace(/^sbx_/i, '').toLowerCase());
     log(`[edge-direct] control plane closed ${claim.s}: ${closed} direct socket(s), direct refused for ${claim.b} ms`);
     return Response.json({ closed, blocked_ms: claim.b });
+  }
+
+  /**
+   * :80's half when the listener runs in its own process: the CP's close, relayed as it came to that
+   * process's loopback control port, and its answer back. Nothing listening there is a process that
+   * holds no direct socket (they end with it) and admits none until it is up again, after which every
+   * admission reads the handoff the close is for: answered as closed, 0. Any other failure is a 503,
+   * and the handoff does not start.
+   */
+  async function forwardControl(req: Request, url: URL): Promise<Response> {
+    if (req.method !== 'POST' || url.pathname !== '/close') return deps.notFound('direct-control');
+    const claim = req.headers.get(DIRECT_CLOSE_HEADER);
+    if (!claim) return edgeVerdict('direct close refused', 403, 'direct-close-refused');
+    try {
+      const r = await doFetch(`http://127.0.0.1:${controlPort}/close`, {
+        method: 'POST', headers: { host: DIRECT_CONTROL_HOST, [DIRECT_CLOSE_HEADER]: claim },
+        signal: AbortSignal.timeout(5_000),
+      });
+      return new Response(await r.text(), { status: r.status, headers: { 'content-type': r.headers.get('content-type') ?? 'application/json' } });
+    } catch (e: any) {
+      if (/ECONNREFUSED|Unable to connect|ConnectionRefused/i.test(String(e?.code ?? '') + ' ' + String(e?.message ?? e))) {
+        return Response.json({ closed: 0, listener: 'not running' });
+      }
+      return edgeVerdict('direct listener did not answer the close', 503, 'direct-close-unavailable', { 'retry-after': '1' });
+    }
+  }
+
+  let controlServer: { stop(force?: boolean): unknown } | null = null;
+  /** The loopback control port of a direct-only process (EDGE_ROLE=direct). Claim-checked like :80. */
+  function startControl(): void {
+    if (controlServer || !enabled) return;
+    controlServer = (deps.serve ?? Bun.serve)({
+      hostname: '127.0.0.1', port: controlPort,
+      fetch: (req: Request) => {
+        const url = new URL(req.url, 'http://localhost');
+        if ((req.headers.get('host') ?? '').toLowerCase() !== DIRECT_CONTROL_HOST) return deps.notFound('direct-control');
+        return control(req, url);
+      },
+    } as any);
+    log(`[edge-direct] control on 127.0.0.1:${controlPort}`);
   }
 
   // ── the listener and its certificate ─────────────────────────────────────
@@ -278,7 +372,11 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
         port, hostname: bind, reusePort: true,
         tls: { cert: tls.cert, key: tls.key },
         maxRequestBodySize: deps.maxRequestBodyBytes,
-        idleTimeout: deps.idleTimeoutS,
+        // Short: a kept-alive connection left silent costs this long (Bun sweeps every few seconds),
+        // not the :80 edge's 35 s. Before its first request (TLS done or never started) Bun holds a
+        // connection ~10 s whatever this says; nftables' per-source cap bounds how many (pt-direct-limit).
+        // A forward raises it for its own request (server.ts EDGE_HEAD_HOLD_S), an open body re-arms it.
+        idleTimeout: idleTimeoutS,
         fetch: fetchHandler as any,
         websocket: websocket as any,
       } as any);
@@ -295,26 +393,31 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
   }
 
   let syncing = false;
-  /** One report to the CP (directSockets.ts), after closing what has no lease left. */
+  /** One round of reports to the CP (directSockets.ts), after closing what has no lease left: every
+   *  open socket in pages of SYNC_MAX_GROUPS, none left out. A page that fails keeps its counts. */
   async function sync(): Promise<void> {
     sockets.expireLeases();
     if (syncing) return;
-    const t = sockets.takeReport();
-    if (!t) return;
+    const pages = sockets.takeReports();
+    if (!pages.length) return;
     syncing = true;
     try {
-      const res = await doFetch(`${deps.cpBase}/internal/hosts/self/direct-sync`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${deps.cpToken}`, 'content-type': 'application/json' },
-        body: JSON.stringify(t.report),
-        signal: AbortSignal.timeout(5_000),
-      });
-      const closes = res.ok ? parseSyncResponse(await res.json().catch(() => null)) : null;
-      if (closes) sockets.applySync(t, closes);
-      else { sockets.failSync(t); console.warn(`[edge-direct] sync refused: control plane ${res.status}`); }
-    } catch (e: any) {
-      sockets.failSync(t);
-      console.warn(`[edge-direct] sync failed: ${e?.message ?? e}`);
+      for (const t of pages) {
+        try {
+          const res = await doFetch(`${deps.cpBase}/internal/hosts/self/direct-sync`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${deps.cpToken}`, 'content-type': 'application/json' },
+            body: JSON.stringify(t.report),
+            signal: AbortSignal.timeout(5_000),
+          });
+          const closes = res.ok ? parseSyncResponse(await res.json().catch(() => null)) : null;
+          if (closes) sockets.applySync(t, closes);
+          else { sockets.failSync(t); console.warn(`[edge-direct] sync refused: control plane ${res.status}`); }
+        } catch (e: any) {
+          sockets.failSync(t);
+          console.warn(`[edge-direct] sync failed: ${e?.message ?? e}`);
+        }
+      }
     } finally { syncing = false; }
   }
 
@@ -350,11 +453,13 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
     if (certTimer) clearTimeout(certTimer);
     server?.stop(true);
     server = null;
+    controlServer?.stop(true);
+    controlServer = null;
   }
 
   return {
     enabled, problems, label, suffix, port,
-    serve, fetch: fetchHandler, websocket, control, start, stop, sync, listen, certs,
+    serve, fetch: fetchHandler, websocket, control, forwardControl, startControl, start, stop, sync, listen, wsLimits, certs,
     sockets, admission,
     listeningPort: () => server?.port ?? null,
   };

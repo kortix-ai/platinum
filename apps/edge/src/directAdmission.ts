@@ -34,10 +34,14 @@ export function makeDirectAdmission(deps: {
   ask: (a: DirectAdmitAsk, signal: AbortSignal) => Promise<DirectAdmitAnswer>;
   now?: () => number;
   maxInFlight?: number;
+  /** Asks for one sandbox at once: one tenant's cheap tokens cannot take every slot. */
+  maxInFlightPerSandbox?: number;
   timeoutMs?: number;
 }) {
   const now = deps.now ?? (() => Date.now());
   const maxInFlight = deps.maxInFlight ?? 64;
+  const maxPerSandbox = deps.maxInFlightPerSandbox ?? 8;
+  const perSandbox = new Map<string, number>();
   const timeoutMs = deps.timeoutMs ?? ADMIT_TIMEOUT_MS;
   const cache = new Map<string, Entry>();
   const inFlight = new Map<string, Promise<DirectAdmitAnswer>>();
@@ -63,9 +67,11 @@ export function makeDirectAdmission(deps: {
     if (hit) cache.delete(key);
     const running = inFlight.get(key);
     if (running) return running;
-    if (inFlight.size >= maxInFlight) {
+    const sbx = a.shortId.toLowerCase();
+    if (inFlight.size >= maxInFlight || (perSandbox.get(sbx) ?? 0) >= maxPerSandbox) {
       return { ok: false, status: 503, reason: 'direct-admission-busy', cacheMs: 0, retryAfterS: 1 };
     }
+    perSandbox.set(sbx, (perSandbox.get(sbx) ?? 0) + 1);
     const p = (async (): Promise<DirectAdmitAnswer> => {
       try {
         const answer = await deps.ask(a, AbortSignal.timeout(timeoutMs));
@@ -76,6 +82,8 @@ export function makeDirectAdmission(deps: {
         return { ok: false, status: 503, reason: 'direct-admission-unavailable', cacheMs: 0, retryAfterS: 1 };
       } finally {
         inFlight.delete(key);
+        const left = (perSandbox.get(sbx) ?? 1) - 1;
+        if (left > 0) perSandbox.set(sbx, left); else perSandbox.delete(sbx);
       }
     })();
     inFlight.set(key, p);

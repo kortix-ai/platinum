@@ -45,6 +45,19 @@ initObservability().catch((e) => console.error('[observability] init failed (non
 assertSupportedBunRuntime(undefined, process.env, console.error, { onUnsupported: 'warn' });
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
+// What this process serves (directListener.ts):
+//   proxy   :80 (the default, and the platinum-edge-proxy unit): previews from the control plane and
+//           direct TCP. EDGE_DIRECT_PORT is ignored: the direct listener is another process's.
+//   direct  the direct TLS listener alone (the platinum-edge-direct unit): a tenant that floods it or
+//           fills its memory takes down only it, never :80 and every other tenant's previews. The
+//           CP's close still arrives on :80, which relays it here over loopback.
+//   all     both in one process: local development and tests.
+const EDGE_ROLE = (() => {
+  const r = (process.env.EDGE_ROLE ?? '').trim().toLowerCase();
+  if (r === 'direct' || r === 'all') return r;
+  if (r && r !== 'proxy') console.error(`[edge] EDGE_ROLE=${JSON.stringify(process.env.EDGE_ROLE)} is not proxy|direct|all: running as proxy`);
+  return 'proxy' as const;
+})();
 // Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
 // transaction pooler (PlanetScale PSBouncer): server-side prepared statements
 // can't be reused across pooled connections. Harmless on a direct connection
@@ -408,7 +421,7 @@ process.on('uncaughtException', (err) => {
 // on the shared admin token sets HOST_ID instead (render-edge-env.sh).
 // PT_DIRECT_TCP=0 turns it off.
 const HOST_ID = (process.env.HOST_ID ?? '').trim() || 'self';
-const directTcp = process.env.PT_DIRECT_TCP === '0' ? null : createDirectTcp({
+const directTcp = process.env.PT_DIRECT_TCP === '0' || EDGE_ROLE === 'direct' ? null : createDirectTcp({
   async fetchBindings(report) {
     const res = await fetch(`${CP_BASE}/internal/hosts/${encodeURIComponent(HOST_ID)}/tcp-bindings`, {
       method: 'POST',
@@ -443,7 +456,7 @@ if (directTcp) {
   setInterval(tick, Number(process.env.PT_DIRECT_TCP_REFRESH_MS ?? 5_000)).unref?.();
   console.log(`[edge-direct] on for host ${HOST_ID}`);
 } else {
-  console.log('[edge-direct] off (PT_DIRECT_TCP=0)');
+  console.log(`[edge-direct] off (${EDGE_ROLE === 'direct' ? 'EDGE_ROLE=direct' : 'PT_DIRECT_TCP=0'})`);
 }
 
 // Drain buffered error events on shutdown, then exit (edge has no other
@@ -482,7 +495,7 @@ const direct = makeDirectRouting({
   maxRequestBodyBytes: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
 });
 
-const server = Bun.serve<WSData>({
+const server = EDGE_ROLE === 'direct' ? null : Bun.serve<WSData>({
   port: PORT,
   maxRequestBodySize: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
   idleTimeout: EDGE_IDLE_TIMEOUT_S,
@@ -500,7 +513,7 @@ const server = Bun.serve<WSData>({
     // route lookup, no wake and no guest (peerGate.ts).
     if (peerGate.check(srv.requestIP(req)?.address, host) === 'refuse') return notFound('peer-not-trusted');
     // The control plane's close for the direct listener (directRouting.ts DIRECT_CLOSE_*), claim-checked.
-    if (host.toLowerCase() === DIRECT_CONTROL_HOST) return direct.control(req, url);
+    if (host.toLowerCase() === DIRECT_CONTROL_HOST) return EDGE_ROLE === 'all' ? direct.control(req, url) : direct.forwardControl(req, url);
     const parsed = parseHost(host);
     if (!parsed) return notFound('host-format');
 
@@ -821,5 +834,10 @@ async function rejudgeStale(shortId: string, route: Route, fresh: NonNullable<Fr
   return { ok: true, route: gate.route, justWoke: gate.justWoke };
 }
 
-console.log(`[edge-proxy] listening on :${server.port}`);
-direct.start();
+if (server) console.log(`[edge-proxy] listening on :${server.port}`);
+if (EDGE_ROLE === 'proxy') {
+  if (process.env.EDGE_DIRECT_PORT) console.log('[edge-direct] the direct listener runs in its own process (platinum-edge-direct, EDGE_ROLE=direct); this one relays its close');
+} else {
+  direct.start();
+  if (EDGE_ROLE === 'direct') direct.startControl();
+}
