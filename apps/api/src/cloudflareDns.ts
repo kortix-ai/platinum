@@ -219,6 +219,22 @@ export function makeCloudflareDns(deps: CfDeps) {
     }
   }
 
+  /** Remove the installation claims holding exactly `value` (a takeover of this installation's own). */
+  async function removeClaim(value: string): Promise<number> {
+    if (!parseClaim(value)) throw new DnsRefused('not an installation claim');
+    const z = await zone();
+    const rows = (await find('TXT', claimName(deps.suffix))).filter((r) => r.content.replace(/^"|"$/g, '') === value);
+    for (const r of rows) await call('DELETE', `/zones/${z}/dns_records/${r.id}`);
+    return rows.length;
+  }
+
+  /** Change one A record's comment, by its id, and nothing else about it (a migration of its tag). */
+  async function setComment(r: DnsRecord, comment: string): Promise<void> {
+    fence(r.name);
+    if (r.type !== 'A' || !/^[A-Za-z0-9]{1,64}$/.test(r.id)) throw new DnsRefused('not an A record listed by listA');
+    await call('PATCH', `/zones/${await zone()}/dns_records/${r.id}`, { comment });
+  }
+
   async function addTxt(name: string, value: string): Promise<void> {
     fence(name);
     if (!/^[A-Za-z0-9_-]{20,100}$/.test(value)) throw new DnsRefused('not an ACME DNS-01 value');
@@ -233,7 +249,7 @@ export function makeCloudflareDns(deps: CfDeps) {
     return rows.length;
   }
 
-  return { upsertA, removeA, listA, deleteA, ensureCaa, listCaa, listClaims, addClaim, addTxt, removeTxt };
+  return { upsertA, removeA, listA, deleteA, setComment, ensureCaa, listCaa, listClaims, addClaim, removeClaim, addTxt, removeTxt };
 }
 
 /**

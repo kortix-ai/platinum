@@ -35,6 +35,7 @@ function fakeCf(records: { id: string; type: string; name: string; content: stri
     const m = /^\/client\/v4\/zones\/z1\/dns_records\/(\w+)$/.exec(u.pathname);
     if (m && method === 'PUT') { const r = records.find((x) => x.id === m[1])!; const b = JSON.parse(init.body); r.content = b.content; r.comment = b.comment; return ok({}); }
     if (m && method === 'DELETE') { records.splice(records.findIndex((x) => x.id === m[1]), 1); return ok({}); }
+    if (m && method === 'PATCH') { const r = records.find((x) => x.id === m[1])!; Object.assign(r, JSON.parse(init.body)); return ok({}); }
     return Response.json({ success: false, errors: [{ message: 'no' }] }, { status: 404 });
   }) as unknown as typeof fetch;
   return { calls, fetchImpl, records };
@@ -181,4 +182,21 @@ test('installation claims: TXT at _platinum-direct.<suffix>, only claim values, 
   expect(f.records.at(-1)).toMatchObject({ type: 'TXT', name: `_platinum-direct.${SUFFIX}` });
   expect(parseClaim(f.records.at(-1)!.content)).toEqual({ install: 'pt-dev', owner: 'BBBBBBBBBBBBBBBBBBBBBB' });
   await expect(dns.addClaim('anything else')).rejects.toThrow(/not an installation claim/);
+});
+
+test('setComment changes one record\'s comment by its id (never another of the same name); removeClaim removes only that claim', async () => {
+  const { claimValue } = await import('./cloudflareDns');
+  const name = `*.h7.${SUFFIX}`;
+  const f = fakeCf([
+    { id: 'a1', type: 'A', name, content: '1.1.1.1', comment: 'old' },
+    { id: 'a2', type: 'A', name, content: '2.2.2.2', comment: 'another region' },
+    { id: 't1', type: 'TXT', name: `_platinum-direct.${SUFFIX}`, content: `"${claimValue('pt-dev', 'A'.repeat(22))}"` },
+    { id: 't2', type: 'TXT', name: `_platinum-direct.${SUFFIX}`, content: `"${claimValue('pt-other', 'B'.repeat(22))}"` },
+  ]);
+  const dns = makeCloudflareDns({ token: 'cf-token', zone: 'platinum.dev', suffix: SUFFIX, fetchImpl: f.fetchImpl });
+  await dns.setComment({ id: 'a1', type: 'A', name, content: '1.1.1.1' }, 'new');
+  expect(f.records.filter((r) => r.type === 'A').map((r) => [r.id, r.content, r.comment])).toEqual([['a1', '1.1.1.1', 'new'], ['a2', '2.2.2.2', 'another region']]);
+  await expect(dns.setComment({ id: 'x', type: 'A', name: 'api.platinum.dev', content: '' }, 'n')).rejects.toThrow(/refusing/);
+  expect(await dns.removeClaim(claimValue('pt-dev', 'A'.repeat(22)))).toBe(1);
+  expect(f.records.filter((r) => r.type === 'TXT').map((r) => r.id)).toEqual(['t2']);
 });
