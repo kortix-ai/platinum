@@ -42,7 +42,7 @@
     {
       "id": "verify/giga/checks_browsers_region_default.py::browsers.region_default",
       "kind": "giga",
-      "command": "Benchmaxxer / dynamic + pre-prod gate (not run at commit). Serial, browsers_on, operator key: baseline create; grant and set a made-up browserRegion, require 400 unknown region; with a second listed region require a landing there; grant taken back, require the baseline; restore both fields",
+      "command": "Benchmaxxer / dynamic + pre-prod gate (not run at commit). Serial, browsers_on, operator key: baseline create; grant and set another configured region as browserRegion: listed (hosts), require a landing there; configured without hosts, require the same answer as a create naming it; grant taken back, require the baseline; restore both fields",
       "result": "pass",
       "fails_without_change": false
     }

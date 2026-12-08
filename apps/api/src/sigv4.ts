@@ -196,8 +196,17 @@ export class SigV4BodyError extends Error {
   }
 }
 
-/** A flexible checksum the request carries: its algorithm, and its value (a header's, or a trailer's once the body has ended). */
-type DeclaredChecksum = { algo: ChecksumAlgo; value: () => string | undefined };
+/**
+ * A flexible checksum the request carries: its algorithm, and its value (a
+ * header's, or a trailer's once the body has ended). `presetEmpty`: a
+ * presigned URL's query value that is the digest of no bytes, which S3 SDKs
+ * sign by default (the JavaScript SDK from 3.729 computes it over the empty
+ * body it has when presigning); it holds only when the body is empty.
+ */
+type DeclaredChecksum = { algo: ChecksumAlgo; value: () => string | undefined; presetEmpty?: boolean };
+
+/** The digest of no bytes, per algorithm. */
+const EMPTY_DIGEST = (algo: ChecksumAlgo) => checksummer(algo).digest();
 
 /**
  * The x-amz-checksum-<algo> a request declares, as a header or (x-amz-trailer)
@@ -211,7 +220,9 @@ function declaredChecksum(req: Request, trailers: Map<string, string>, presigned
   // A presigned URL carries its checksum in the query (the SDK hoists the
   // header there, and the signature covers it): the same declaration.
   const query: Array<[string, string]> = presigned ? [...new URL(req.url).searchParams].filter(([k]) => k.toLowerCase() === k && k.startsWith('x-amz-checksum-')) : [];
-  for (const [k, v] of [...req.headers, ...query]) {
+  const fromQuery = new Set(query);
+  for (const entry of [...req.headers, ...query]) {
+    const [k, v] = entry;
     const m = /^x-amz-checksum-([a-z0-9]+)$/.exec(k);
     if (!m || m[1] === 'mode' || m[1] === 'type' || m[1] === 'algorithm') continue;
     named++;
@@ -219,7 +230,7 @@ function declaredChecksum(req: Request, trailers: Map<string, string>, presigned
     if (!isChecksumAlgo(algo)) continue;
     const value = v.trim();
     if (!checksumShapeOk(algo, value)) throw new SigV4BodyError('InvalidDigest', `x-amz-checksum-${algo} is not a base64 ${algo} digest`);
-    found.push({ algo, value: () => value });
+    found.push({ algo, value: () => value, presetEmpty: fromQuery.has(entry) && value === EMPTY_DIGEST(algo) });
   }
   const t = req.headers.get('x-amz-trailer')?.trim().toLowerCase();
   const m = t ? /^x-amz-checksum-([a-z0-9]+)$/.exec(t) : null;
@@ -297,6 +308,11 @@ function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md
         if (want === undefined) throw new SigV4BodyError('IncompleteBody', `the body ended without the x-amz-checksum-${ck.d.algo} trailer it named`);
         if (!checksumShapeOk(ck.d.algo, want)) throw new SigV4BodyError('InvalidDigest', `x-amz-checksum-${ck.d.algo} is not a base64 ${ck.d.algo} digest`);
         const got = cs.digest();
+        // The SDK's preset empty-body digest on a presigned URL, under a body
+        // that is not empty: no checksum was declared for these bytes. S3
+        // answers 200 for it, and so must this; nothing is kept for it. A
+        // header, a trailer, or any other query value is held to the bytes.
+        if (got !== want && ck.d.presetEmpty && n > 0) { if (held) ctl.enqueue(held); return; }
         if (got !== want) throw new SigV4BodyError('BadDigest', `The ${ck.d.algo.toUpperCase()} you specified did not match the calculated checksum.`);
         ck.done(got);
       }

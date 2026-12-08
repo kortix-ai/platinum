@@ -32,9 +32,28 @@ type Exec = { execute: (q: any) => Promise<any> };
 const SUPPLY_TTL_MS = 30_000;
 let supplyCache: { at: number; value: Supply | null } | null = null;
 
-/** Placeable supply of this region: ready, uncordoned, heartbeating hosts × the allocation ratios. */
-export async function regionSupply(ex: Exec = db, now = Date.now()): Promise<Supply | null> {
-  if (supplyCache && now - supplyCache.at < SUPPLY_TTL_MS) return supplyCache.value;
+/** A background read of the supply (regionSupply `ahead`) in flight. */
+let supplyAhead: Promise<unknown> | null = null;
+
+/** Placeable supply of this region: ready, uncordoned, heartbeating hosts × the allocation ratios.
+ *  `ahead` (a fast warm-pool claim, browsers/warmPool.ts): an entry at least half its TTL old is
+ *  answered as it is and read again in the background, so steady callers never wait for the read; no
+ *  entry is ever served past the TTL. */
+export async function regionSupply(ex: Exec = db, now = Date.now(), ahead = false): Promise<Supply | null> {
+  if (supplyCache && now - supplyCache.at < SUPPLY_TTL_MS) {
+    if (ahead && !supplyAhead && now - supplyCache.at >= SUPPLY_TTL_MS / 2) {
+      const sent = Date.now();
+      supplyAhead = readSupply(ex).then((value) => { supplyCache = { at: sent, value }; }).finally(() => { supplyAhead = null; });
+    }
+    return supplyCache.value;
+  }
+  const value = await readSupply(ex);
+  supplyCache = { at: now, value };
+  return value;
+}
+
+/** One read of the region's supply; null when it fails (logged). */
+async function readSupply(ex: Exec): Promise<Supply | null> {
   let value: Supply | null = null;
   try {
     const rows = await ex.execute(sql`
@@ -56,7 +75,6 @@ export async function regionSupply(ex: Exec = db, now = Date.now()): Promise<Sup
     console.warn(`[org-pool] region supply unavailable, share ceiling not applied: ${e?.message ?? e}`);
     value = null;
   }
-  supplyCache = { at: now, value };
   return value;
 }
 
