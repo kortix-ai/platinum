@@ -27,7 +27,9 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { regionState } from './db/schema';
-import { cfgJson, K } from './config';
+import { cfgJson, K, orgPoolLimits } from './config';
+import { fillBudget, maxRegionShare, minFreeVcpu, regionRoom, type RegionRoom } from './browsers/poolCapacity';
+import { pgTextArray } from './scheduler';
 import { PT_REGION } from './cpRegion';
 import { refuseWhen, refusalDetail, pipelinedTransaction } from './db/pipeline';
 import { creditGateRefusal } from './billingGate';
@@ -126,24 +128,32 @@ export function poolRefusal(raw: Record<string, unknown>, ctx: { idempotencyKey:
 
 /** This process's notes not yet in region_state: org -> bucket key -> ms. */
 const pendingDemand = new Map<string, Map<string, number>>();
-let demandFlushAt = 0;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
 const DEMAND_FLUSH_MS = 2_000;
 
-/** A plain create of a granted org noted its bucket: the leader fills it on its next pass. */
+/** A plain create of a granted org noted its bucket: written within DEMAND_FLUSH_MS, on any control plane. */
 export function noteDemand(orgId: string, b: Bucket, now = Date.now()): void {
   if (!validBucket(b)) return;
-  let m = pendingDemand.get(orgId);
-  if (!m) pendingDemand.set(orgId, (m = new Map()));
-  m.set(bucketKey(b), now);
-  if (now - demandFlushAt >= DEMAND_FLUSH_MS) {
-    demandFlushAt = now;
-    void flushDemand(now).catch((e) => console.warn(`[sandbox-pool] noting demand: ${(e as Error).message}`));
+  requeue({ [orgId]: { [bucketKey(b)]: now } });
+  flushTimer ??= setTimeout(() => {
+    flushTimer = null;
+    void flushDemand().catch((e) => console.warn(`[sandbox-pool] noting demand: ${(e as Error).message}`));
+  }, DEMAND_FLUSH_MS);
+  (flushTimer as { unref?: () => void }).unref?.();
+}
+
+function requeue(notes: DemandRow): void {
+  for (const [org, buckets] of Object.entries(notes)) {
+    let m = pendingDemand.get(org);
+    if (!m) pendingDemand.set(org, (m = new Map()));
+    for (const [k, at] of Object.entries(buckets)) m.set(k, Math.max(at, m.get(k) ?? 0));
   }
 }
 
 type DemandRow = Record<string, Record<string, number>>;
 
-/** Merges this process's notes into region_state, keeping each bucket's later time and dropping old ones. */
+/** Merges this process's notes into region_state, keeping each bucket's later time and dropping old ones.
+ *  A failed write keeps the notes for the next one. */
 export async function flushDemand(now = Date.now()): Promise<void> {
   if (!pendingDemand.size) return;
   const mine: DemandRow = {};
@@ -151,7 +161,8 @@ export async function flushDemand(now = Date.now()): Promise<void> {
   pendingDemand.clear();
   // One statement: the row's value and these notes, merged per org and bucket in SQL (the later wins), so
   // two control planes noting at once both land.
-  await db.execute(sql`
+  try {
+    await db.execute(sql`
     INSERT INTO ${regionState} (key, value, updated_by) VALUES (${DEMAND_KEY}, ${JSON.stringify(mine)}::jsonb, 'sandbox-pool')
     ON CONFLICT (key) DO UPDATE SET value = (
       SELECT COALESCE(jsonb_object_agg(o.org, o.buckets), '{}'::jsonb) FROM (
@@ -165,6 +176,10 @@ export async function flushDemand(now = Date.now()): Promise<void> {
           ) u WHERE at > ${now - DEMAND_MS} GROUP BY org, bucket
         ) g GROUP BY org
       ) o), updated_by = 'sandbox-pool', updated_at = now()`);
+  } catch (e) {
+    requeue(mine);
+    throw e;
+  }
 }
 
 /** The buckets each granted org wants now: its latest MAX_BUCKETS noted within DEMAND_MS. */
@@ -226,7 +241,7 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
     WITH pick AS (
       SELECT s.id FROM sandboxes s
        WHERE s.org_id = ${orgId} AND s.metadata->>'pool' = 'true' AND s.metadata->>'pool_key' = ${key}
-         AND s.deleted_at IS NULL AND s.state = 'running'
+         AND s.deleted_at IS NULL AND s.state = 'running' AND NOT (s.metadata ? 'pool_retiring')
        ORDER BY s.created_at, s.id LIMIT 1 FOR UPDATE SKIP LOCKED
     ), s AS (
       UPDATE sandboxes x SET
@@ -238,7 +253,7 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
              auto_resume = ${f.autoResume}::boolean,
              expires_at = ${f.expiresAt ? f.expiresAt.toISOString() : null}::timestamptz,
              last_activity_at = ${now}::timestamptz
-        FROM pick WHERE x.id = pick.id AND x.org_id = ${orgId} AND x.metadata->>'pool' = 'true'
+        FROM pick WHERE x.id = pick.id AND x.org_id = ${orgId} AND x.metadata->>'pool' = 'true' AND NOT (x.metadata ? 'pool_retiring')
       RETURNING x.id, x.host_id, x.region, x.placed_pool
     ), w AS (
       UPDATE sandbox_billing_watermark SET billed_through = ${now}::timestamptz,
@@ -248,8 +263,8 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
     )
     SELECT s.id, s.host_id, s.region, s.placed_pool, (SELECT count(*) FROM w)::int AS billed FROM s`;
   // None ready: the claim answers no row and changes nothing, so its COMMIT commits nothing (null below). No
-  // separate statement checks it: one without parameters is sent ahead of a described one (postgres.js), so it
-  // would run before the claim.
+  // refusal checks it: a refuseWhen whose detail is a constant is folded when the statement is planned and
+  // fails whatever its condition (the room check's detail names a column, so it is evaluated per row).
   // The claimed sandbox counts against the org's pool now (it lost the mark): with it, and with every create
   // admitted and in flight, the pool must be within its caps; else the transaction rolls back.
   const room = sql`SELECT ${refuseWhen(sql`r.admitted IS NOT TRUE`, sql`'no_room ' || coalesce(r.admitted::text, 'none')`)} AS refused
@@ -272,14 +287,18 @@ type SQL = ReturnType<typeof sql>;
 
 // ── the keeper ──────────────────────────────────────────────────────────────
 
-/** A pooled sandbox as the keeper sees it. */
-export type PooledSandbox = { id: string; orgId: string; key: string; state: string; createdAt: Date };
+/** A pooled sandbox as the keeper sees it. `cpu`: its size; `placed`: on a host, so in its allocation. */
+export type PooledSandbox = { id: string; orgId: string; key: string; state: string; createdAt: Date; cpu?: number; placed?: boolean };
 
-export async function pooledSandboxes(): Promise<PooledSandbox[]> {
+/** The pooled sandboxes of these orgs only (the granted ones, and those that noted demand lately, whose
+ *  leftovers a lost grant leaves): read through the org's live-row index, never a scan of every sandbox. */
+export async function pooledSandboxes(orgIds: string[]): Promise<PooledSandbox[]> {
+  if (!orgIds.length) return [];
   const rows = await db.execute(sql`
-    SELECT id, org_id, metadata->>'pool_key' AS key, state, created_at FROM sandboxes
-     WHERE deleted_at IS NULL AND metadata->>'pool' = 'true' AND metadata ? 'pool_key'`) as Array<{ id: string; org_id: string; key: string; state: string; created_at: Date | string }>;
-  return rows.map((r) => ({ id: r.id, orgId: r.org_id, key: r.key, state: r.state, createdAt: new Date(r.created_at) }));
+    SELECT id, org_id, metadata->>'pool_key' AS key, state, created_at, cpu, host_id IS NOT NULL AS placed FROM sandboxes
+     WHERE org_id = ANY(${pgTextArray(orgIds)}::text[]) AND deleted_at IS NULL
+       AND metadata->>'pool' = 'true' AND metadata ? 'pool_key'`) as Array<{ id: string; org_id: string; key: string; state: string; created_at: Date | string; cpu: number; placed: boolean }>;
+  return rows.map((r) => ({ id: r.id, orgId: r.org_id, key: r.key, state: r.state, createdAt: new Date(r.created_at), cpu: Number(r.cpu), placed: !!r.placed }));
 }
 
 /** Why the keeper deletes a pooled sandbox now, or null to keep it. */
@@ -294,7 +313,7 @@ export function retireReason(p: PooledSandbox, wanted: Map<string, Bucket[]>, no
   return null;
 }
 
-/** How many fills each (org, bucket) needs: its size less the pooled ones not being retired. */
+/** How many fills each (org, bucket) needs: its size less the pooled ones not being retired (ready or coming up). */
 export function fillsNeeded(wanted: Map<string, Bucket[]>, kept: PooledSandbox[], sizeOf: (orgId: string) => number): Array<{ orgId: string; bucket: Bucket; n: number }> {
   const have = new Map<string, number>();
   for (const p of kept) have.set(`${p.orgId} ${p.key}`, (have.get(`${p.orgId} ${p.key}`) ?? 0) + 1);
@@ -311,21 +330,35 @@ export function fillsNeeded(wanted: Map<string, Bucket[]>, kept: PooledSandbox[]
 
 export type KeeperDeps = {
   fill: (orgId: string, b: Bucket) => Promise<string | null>;
+  /** Deletes a pooled sandbox only if it is still pooled (retirePooled): false when a create claimed it first. */
   retire: (orgId: string, id: string, why: string) => Promise<boolean>;
+  /** The region's room (browsers/poolCapacity.ts regionRoom): pooled sandboxes stay within its share and floor. */
+  room?: () => Promise<RegionRoom>;
 };
 
 /** Fills at once, per org and in all. */
 const FILLS_PER_ORG = 2, FILLS_ALL = 6;
-const inflight = new Map<string, number>();
+/** Fills started and not yet finished: per org, and per "<org> <bucket key>". */
+const orgInflight = new Map<string, number>();
+const bucketInflight = new Map<string, number>();
 const backoff = new Map<string, { until: number; ms: number }>();
 const BACKOFF_MS = 30_000, BACKOFF_MAX_MS = 10 * 60_000;
+const bump = (m: Map<string, number>, k: string, d: number) => m.set(k, Math.max(0, (m.get(k) ?? 0) + d));
 
-/** One pass: retire what must go, start the fills each granted org's buckets need. The fills run on. */
-export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): Promise<{ retired: string[]; started: number }> {
+/**
+ * One pass: retire what must go, then start the fills each granted org's buckets need. The fills run on.
+ * Pooled sandboxes count against no org's pool until claimed, so the region bounds them, as the browser
+ * pool's (browsers/poolCapacity.ts fillBudget): at most browsers.warm_pool_max_region_share of the region's
+ * allocatable vCPU, and never leaving it less than browsers.warm_pool_min_free_vcpu free for creates. One
+ * org's pooled vCPU also stays within its own cap (orgPoolLimits maxTotalCpu).
+ */
+export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): Promise<{ retired: string[]; started: number; budget: number }> {
   await flushDemand(now).catch((e) => console.warn(`[sandbox-pool] noting demand: ${(e as Error).message}`));
   const granted = sandboxWarmPoolOrgs();
-  const wanted = wantedBuckets(granted.length ? await readDemand() : {}, granted, now);
-  const rows = await pooledSandboxes();
+  const demand = await readDemand();
+  const wanted = wantedBuckets(demand, granted, now);
+  // Granted orgs, and orgs whose notes are still on record (a grant taken back leaves their pooled ones).
+  const rows = await pooledSandboxes([...new Set([...granted, ...Object.keys(demand)])]);
   const retired: string[] = [];
   for (const p of rows) {
     const why = retireReason(p, wanted, now);
@@ -333,14 +366,26 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
     if (await deps.retire(p.orgId, p.id, why).catch((e) => { console.warn(`[sandbox-pool] retiring ${p.id}: ${(e as Error).message}`); return false; })) retired.push(p.id);
   }
   const kept = rows.filter((p) => !retired.includes(p.id));
-  let started = 0, all = [...inflight.values()].reduce((a, b) => a + b, 0);
-  for (const { orgId, bucket, n } of fillsNeeded(wanted, kept, sandboxWarmPoolSize)) {
+  const needs = fillsNeeded(wanted, kept, sandboxWarmPoolSize);
+  if (!needs.length) return { retired, started: 0, budget: 0 };
+  const room = await (deps.room ?? regionRoom)().catch(() => ({ allocatable: 0, free: 0 }));
+  const pooledCpu = kept.reduce((a, p) => a + (p.cpu ?? 0), 0);
+  const unplacedCpu = kept.reduce((a, p) => a + (p.placed ? 0 : (p.cpu ?? 0)), 0);
+  let budget = fillBudget(room, pooledCpu, unplacedCpu, maxRegionShare(), minFreeVcpu()).cpu;
+  const orgCpu = new Map<string, number>();
+  for (const p of kept) orgCpu.set(p.orgId, (orgCpu.get(p.orgId) ?? 0) + (p.cpu ?? 0));
+  let started = 0, all = [...orgInflight.values()].reduce((a, b) => a + b, 0);
+  for (const { orgId, bucket, n } of needs) {
     const k = `${orgId} ${bucketKey(bucket)}`;
     const bo = backoff.get(k);
     if (bo && bo.until > now) continue;
-    for (let i = 0; i < n; i++) {
-      if ((inflight.get(k) ?? 0) + i >= n || (inflight.get(orgId) ?? 0) >= FILLS_PER_ORG || all >= FILLS_ALL) break;
-      inflight.set(orgId, (inflight.get(orgId) ?? 0) + 1); inflight.set(k, (inflight.get(k) ?? 0) + 1); all++; started++;
+    const orgCap = orgPoolLimits(orgId).maxTotalCpu;
+    // Fills already started for this bucket may not show as rows yet: n less them.
+    for (let i = 0; i < n - (bucketInflight.get(k) ?? 0); i++) {
+      if ((orgInflight.get(orgId) ?? 0) >= FILLS_PER_ORG || all >= FILLS_ALL) break;
+      if (budget < bucket.cpu || (orgCpu.get(orgId) ?? 0) + bucket.cpu > orgCap) break;
+      budget -= bucket.cpu; orgCpu.set(orgId, (orgCpu.get(orgId) ?? 0) + bucket.cpu);
+      bump(orgInflight, orgId, 1); bump(bucketInflight, k, 1); all++; started++;
       void deps.fill(orgId, bucket)
         .then((id) => { if (id) backoff.delete(k); else throw new Error('no sandbox'); })
         .catch((e) => {
@@ -348,13 +393,23 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
           backoff.set(k, { until: Date.now() + ms, ms });
           console.warn(`[sandbox-pool] fill ${k} failed (next in ${Math.round(ms / 1000)} s): ${(e as Error).message}`);
         })
-        .finally(() => {
-          inflight.set(orgId, Math.max(0, (inflight.get(orgId) ?? 1) - 1));
-          inflight.set(k, Math.max(0, (inflight.get(k) ?? 1) - 1));
-        });
+        .finally(() => { bump(orgInflight, orgId, -1); bump(bucketInflight, k, -1); });
     }
   }
-  return { retired, started };
+  return { retired, started, budget };
+}
+
+/**
+ * Takes a pooled sandbox out of the pool for deletion, only if it is still pooled: marked retiring (so no
+ * claim picks it) under its row lock. A create that claimed it first holds or held that lock and took the
+ * pool mark off, so this finds no row and the sandbox is the caller's, never deleted here.
+ */
+export async function retirePooled(orgId: string, id: string): Promise<boolean> {
+  const rows = await db.execute(sql`
+    UPDATE sandboxes SET metadata = metadata || '{"pool_retiring": true}'::jsonb
+     WHERE id = ${id} AND org_id = ${orgId} AND metadata->>'pool' = 'true' AND deleted_at IS NULL
+    RETURNING id`) as Array<{ id: string }>;
+  return rows.length > 0;
 }
 
 /** The org's own auth for a fill or a retire: the pool is per org, made under its own grants and quota. */
@@ -375,6 +430,8 @@ export async function routeDeps(): Promise<KeeperDeps> {
       return res.body.id;
     },
     retire: async (orgId, id, why) => {
+      // Claimed meanwhile: it is the caller's now, never deleted.
+      if (!await retirePooled(orgId, id)) return false;
       const res = await internalRequest(poolAuth(orgId), 'DELETE', `/${id}`);
       if (res.status >= 300 && res.status !== 404) throw new Error(`delete answered ${res.status}`);
       console.log(`[sandbox-pool] retired ${id} (${orgId}): ${why}`);
@@ -408,6 +465,7 @@ export function startSandboxWarmPool(isLeader: () => boolean): void {
 
 /** Tests: forget the keeper's in-process state. */
 export function __resetSandboxPoolForTests(): void {
-  inflight.clear(); backoff.clear(); pendingDemand.clear(); demandFlushAt = 0; running = false; kicked = false;
+  orgInflight.clear(); bucketInflight.clear(); backoff.clear(); pendingDemand.clear(); running = false; kicked = false;
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
 }
 

@@ -13,7 +13,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { K, loadConfig, __setConfigValueForTest } from './config';
 import { sandboxesRoute } from './api/sandboxes';
-import { bucketKey, flushDemand, keepSandboxPoolsOnce, DEMAND_KEY, __resetSandboxPoolForTests, type Bucket } from './sandboxPool';
+import { bucketKey, flushDemand, keepSandboxPoolsOnce, retirePooled, DEMAND_KEY, __resetSandboxPoolForTests, type Bucket } from './sandboxPool';
 
 const pg = intPg(4);
 let org = '', other = '', tpl = '', host = '';
@@ -155,6 +155,7 @@ dbTest("a plain create notes its bucket; the keeper fills a noted bucket to its 
   const r = await keepSandboxPoolsOnce({
     fill: async (o, b) => { fills.push(`${o} ${bucketKey(b)}`); return 'sbx_fake'; },
     retire: async (_o, id) => { retired.push(id); return true; },
+    room: async () => ({ allocatable: 1000, free: 1000 }),
   });
   expect(retired).toContain(stale);
   expect(retired).not.toContain(kept);
@@ -174,4 +175,49 @@ dbTest('a create from the pool answers in 3 sequential round trips: the gate rea
   expect(r.result.body?.via, JSON.stringify(r.result.body)).toBe('pool');
   console.log(`[sandbox-pool] claim: ${r.rt} round trips, ${Math.round(ms)} ms at 10 ms a round trip\n  ${r.stmts.map((x: any) => `d${x.depth} ${x.sql.slice(0, 90)}`).join('\n  ')}`);
   expect(r.rt).toBeLessThanOrEqual(3);
+});
+
+dbTest('the keeper never deletes a sandbox a create claimed first: retiring takes only a row still pooled, and a claim skips one being retired', async () => {
+  const claimedFirst = await pooled(org, { ageS: 60 });
+  const r = await post({ template: tpl });
+  expect(r.body?.id).toBe(claimedFirst);
+  // The keeper read it as pooled before the claim; its retire now finds it the caller's.
+  expect(await retirePooled(org, claimedFirst)).toBe(false);
+  expect((await row(claimedFirst)).state).toBe('running');
+  // Still pooled: marked retiring, and the next create does not take it.
+  const old = await pooled(org, { ageS: 60 });
+  expect(await retirePooled(org, old)).toBe(true);
+  expect((await row(old)).metadata.pool_retiring).toBe(true);
+  const r2 = await post({ template: tpl });
+  expect(r2.body?.via).not.toBe('pool');
+});
+
+dbTest("a sandbox-scoped key's create (born a child of its scope root) takes the regular path, so its key can see what it made", async () => {
+  const id = await pooled();
+  const root = await makeSandbox(pg, { orgId: org, templateId: tpl }, { state: 'running' });
+  auth = { role: 'org', orgId: org, orgRole: 'owner', apiKeyId: 'key_sbxpool_scoped', userId: 'user_sbxpool', scopes: [`sandbox:${root}`, 'sandboxes:write'] };
+  const r = await post({ template: tpl });
+  expect(r.body?.via).not.toBe('pool');
+  expect((await row(id)).metadata.pool).toBe(true);
+});
+
+dbTest("the keeper fills within the region's room: nothing when the region is at its free floor, and one org's pooled vCPU within its cap", async () => {
+  await post({ template: tpl });
+  await flushDemand();
+  const fills: string[] = [];
+  const deps = (free: number) => ({
+    fill: async (o: string, b: Bucket) => { fills.push(`${o} ${bucketKey(b)}`); return 'sbx_fake'; },
+    retire: async () => true,
+    room: async () => ({ allocatable: 1000, free }),
+  });
+  // At the floor (browsers.warm_pool_min_free_vcpu, 32 by default): no fill.
+  expect((await keepSandboxPoolsOnce(deps(32))).started).toBe(0);
+  __resetSandboxPoolForTests();
+  // One vCPU above it: one 1-vCPU fill, though the org's size is 2.
+  expect((await keepSandboxPoolsOnce(deps(33))).started).toBe(1);
+  __resetSandboxPoolForTests();
+  // The org's own cap: 1 vCPU in all, one pooled already.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2, maxTotalCpu: 1 } });
+  await pooled();
+  expect((await keepSandboxPoolsOnce(deps(1000))).started).toBe(0);
 });

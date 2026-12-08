@@ -6162,7 +6162,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!poolMark && !serviceMeta && sandboxWarmPoolSize(auth.orgId) > 0
       && (!poolOwnRegion || poolBucketRegion === poolOwnRegion)
       && !poolRefusal(createJson as Record<string, unknown>, { idempotencyKey: !!idemKey, service: false, query: poolQuery })
-      && !mountSpecs.length && !netPolicy && !attachSet.length && !reqPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus) {
+      && !mountSpecs.length && !netPolicy && !attachSet.length && !reqPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus
+      // A parent the handler set (a sandbox-scoped key's create is born a child of its scope root): the claim
+      // writes no parent, so such a create takes the regular path, or its key could not see what it made.
+      && !body.parent_id) {
       const bucket = { templateId: tpl.id, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, region: poolBucketRegion };
       noteDemand(auth.orgId, bucket);
       const claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
@@ -6175,6 +6178,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }).catch((e) => { console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
       if (claimed) {
         timing.mark('pool_claim');
+        // A row cached while it was pooled would answer the caller's first exec or files 404 (pooledBrowserSandbox).
+        invalidateSbx(claimed.id);
         kickSandboxPool();
         await audit(auth, 'sandbox.create', claimed.id, c);
         fireForget('webhook.sandbox.created.pool', import('../webhookEmitter').then(({ fireWebhook }) =>
