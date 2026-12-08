@@ -37,7 +37,7 @@ import { hosts } from './db/schema';
 import { cfgBool, K } from './config';
 import { accountKeyFromPem, LETS_ENCRYPT, makeAcme, type Dns01 } from './acme';
 import { getDomain } from 'tldts';
-import { caaValue, directRecordComment, makeCloudflareDns, parseRecordComment, waitForTxt, type DnsRecord, type RecordTag } from './cloudflareDns';
+import { caaValue, directRecordComment, makeCloudflareDns, parseRecordComment, randomCase, waitForTxt, type DnsRecord, type RecordTag } from './cloudflareDns';
 import { directSuffixConfig } from './directSuffix';
 import { PT_REGION } from './cpRegion';
 import { directHostLabel, directWildcard } from '../../edge/src/directRouting';
@@ -47,11 +47,12 @@ export const RENEW_BEFORE_MS = 30 * 24 * 3600_000;
 export const ORDER_STALE_MS = 15 * 60_000;
 export const ORDERS_PER_DAY = 3;
 
-/** The lane this CP serves (PT_ENV: production, staging, dev): with the region and the suffix, what
- *  each record it makes is tagged with (cloudflareDns.ts directRecordComment). */
-export const currentLane = (): string => (process.env.PT_ENV || process.env.NODE_ENV || 'dev').trim().toLowerCase();
-const tagFor = (hostId: string, suffix: string, over: { lane?: string; region?: string } = {}): RecordTag =>
-  ({ lane: over.lane ?? currentLane(), region: (over.region ?? PT_REGION) || 'single', suffix, hostId });
+/** What each record this CP makes is tagged with (cloudflareDns.ts directRecordComment): its
+ *  installation (PT_DIRECT_INSTALLATION_ID, required), region and suffix, and the host. */
+const tagFor = (hostId: string, config: { installation: string; suffix: string }, over: { region?: string } = {}): RecordTag =>
+  ({ install: config.installation, region: (over.region ?? PT_REGION) || 'single', suffix: config.suffix, hostId });
+/** region_state: the ACME account this region orders with, and its CAA issuer (authorizedCaa). */
+export const ACME_ACCOUNT_KEY = 'edge.direct.acme_account';
 
 export type CertRecord = {
   name: string; status: 'pending' | 'issued' | 'failed'; spki: string; ip?: string;
@@ -81,7 +82,7 @@ export function acmeAccountKey(env: Record<string, string | undefined>): KeyObje
 }
 
 export type DirectCertConfig =
-  | { ok: true; token: string; zone: string; suffix: string; directoryUrl: string; accountKey: KeyObject; contact?: string[] }
+  | { ok: true; token: string; zone: string; suffix: string; installation: string; directoryUrl: string; accountKey: KeyObject; contact?: string[] }
   | { ok: false; why: string };
 
 export function directCertConfig(env: Record<string, string | undefined> = process.env): DirectCertConfig {
@@ -95,13 +96,20 @@ export function directCertConfig(env: Record<string, string | undefined> = proce
   if (!zone || (suffix !== zone && !suffix.endsWith(`.${zone}`)) || getDomain(zone) !== getDomain(suffix)) {
     return { ok: false, why: `PT_CLOUDFLARE_ZONE ${zone || '(none)'} is not the zone of PT_DIRECT_SUFFIX ${suffix}` };
   }
+  // Which installation's records are this CP's (cloudflareDns.ts directRecordComment): one id per
+  // lane and deployment, set on purpose. Nothing defaults it: two lanes tagging alike would each
+  // take the other's records for its own.
+  const installation = (env.PT_DIRECT_INSTALLATION_ID ?? '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{2,39}$/.test(installation)) {
+    return { ok: false, why: 'PT_DIRECT_INSTALLATION_ID is unset or not 3-40 of [a-z0-9-]: without it this control plane\'s DNS records cannot be told from another lane\'s, so it orders and reconciles nothing' };
+  }
   const token = env.PT_CLOUDFLARE_DNS_TOKEN?.trim();
   if (!token) return { ok: false, why: 'PT_CLOUDFLARE_DNS_TOKEN is unset' };
   let accountKey: KeyObject | null = null;
   try { accountKey = acmeAccountKey(env); } catch (e) { return { ok: false, why: `PT_ACME_ACCOUNT_KEY: ${(e as Error).message}` }; }
   if (!accountKey) return { ok: false, why: 'no ACME account key (PT_ACME_ACCOUNT_KEY, or PT_SECRETS_KEY to derive one)' };
   const contact = env.PT_ACME_EMAIL?.trim() ? [`mailto:${env.PT_ACME_EMAIL.trim()}`] : undefined;
-  return { ok: true, token, zone, suffix, directoryUrl: env.PT_ACME_DIRECTORY?.trim() || LETS_ENCRYPT, accountKey, ...(contact ? { contact } : {}) };
+  return { ok: true, token, zone, suffix, installation, directoryUrl: env.PT_ACME_DIRECTORY?.trim() || LETS_ENCRYPT, accountKey, ...(contact ? { contact } : {}) };
 }
 
 // ── the CSR's public key ─────────────────────────────────────────────────────
@@ -203,7 +211,7 @@ export async function requestDirectCert(hostId: string, raw: unknown, deps: Cert
     // The host moved address: its A record follows, the certificate stays.
     if (rec.ip !== host.ip) {
       try {
-        await (deps.moveA ?? defaultMoveA)(name, host.ip, config, directRecordComment(tagFor(hostId, config.suffix)));
+        await (deps.moveA ?? defaultMoveA)(name, host.ip, config, directRecordComment(tagFor(hostId, config)));
         await writeCertRecord(hostId, { ...rec, ip: host.ip });
       } catch (e) { return refuse(503, 'direct-dns-unavailable', { why: (e as Error).message.slice(0, 200) }); }
     }
@@ -249,7 +257,19 @@ export type IssueDeps = {
   dns?: Pick<ReturnType<typeof makeCloudflareDns>, 'upsertA' | 'ensureCaa' | 'addTxt' | 'removeTxt'>;
   acme?: Pick<ReturnType<typeof makeAcme>, 'account' | 'issue'>;
   waitTxt?: typeof waitForTxt;
+  remember?: (a: { uri: string; issuer: string }) => Promise<void>;
 };
+
+async function rememberAccount(a: { uri: string; issuer: string }): Promise<void> {
+  await db.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${ACME_ACCOUNT_KEY}, ${JSON.stringify(a)}::jsonb, 'direct-cert', now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`);
+}
+async function rememberedAccount(): Promise<{ uri: string; issuer: string } | null> {
+  const [r] = rowsOf(await db.execute(sql`SELECT value FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`));
+  const v = typeof r?.value === 'string' ? JSON.parse(r.value) : r?.value;
+  return v && typeof v.uri === 'string' && typeof v.issuer === 'string' ? v : null;
+}
 
 /** The order itself, on Cloudflare and ACME: the CAA record that lets only this account issue (and
  *  only by DNS-01) first, then the A record, then DNS-01 with the TXT record up only for as long as
@@ -259,10 +279,12 @@ export async function issueWith(a: { hostId: string; name: string; ip: string; c
   const acme = deps.acme ?? makeAcme({ directoryUrl: a.config.directoryUrl, accountKey: a.config.accountKey, contact: a.config.contact, log: (l) => console.warn(l) });
   const issuer = caaIssuer(a.config);
   if (issuer) {
-    const made = await dns.ensureCaa(caaValue(issuer, await acme.account()));
-    if (made) console.log(`[direct-cert] CAA at ${a.config.suffix}: only ${issuer}, this account, DNS-01 (${made} record(s) added)`);
+    const uri = await acme.account();
+    const made = await dns.ensureCaa(caaValue(issuer, uri), a.config.installation);
+    if (made.added || made.removed) console.log(`[direct-cert] CAA at ${a.config.suffix}: only ${issuer}, this account, DNS-01 (${made.added} added, ${made.removed} outdated removed)`);
+    await (deps.remember ?? rememberAccount)({ uri, issuer });
   } else console.warn(`[direct-cert] no CAA kept at ${a.config.suffix}: set PT_ACME_CAA_ISSUER for ${a.config.directoryUrl}`);
-  await dns.upsertA(a.name, a.ip, directRecordComment(tagFor(a.hostId, a.config.suffix)));
+  await dns.upsertA(a.name, a.ip, directRecordComment(tagFor(a.hostId, a.config)));
   const wait = deps.waitTxt ?? waitForTxt;
   return acme.issue(a.name, a.csr, {
     present: async (c: Dns01) => {
@@ -276,18 +298,28 @@ export async function issueWith(a: { hostId: string; name: string; ip: string; c
 const defaultMoveA = (n: string, ip: string, c: Extract<DirectCertConfig, { ok: true }>, comment: string) =>
   makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix }).upsertA(n, ip, comment).then(() => {});
 
-type Dns = Pick<ReturnType<typeof makeCloudflareDns>, 'upsertA' | 'removeA' | 'listA' | 'deleteA'>;
-export type DnsDeps = { config?: DirectCertConfig; dns?: Dns; sleep?: (ms: number) => Promise<void>; attempts?: number; region?: string; lane?: string };
-const dnsFor = (c: Extract<DirectCertConfig, { ok: true }>, deps: DnsDeps): Dns => deps.dns ?? makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix });
+type Dns = Pick<ReturnType<typeof makeCloudflareDns>, 'upsertA' | 'removeA' | 'listA' | 'deleteA'> & Partial<Pick<ReturnType<typeof makeCloudflareDns>, 'ensureCaa'>>;
+export type CaaResolver = (name: string, zone: string) => Promise<{ issue?: string; issuewild?: string; critical?: number }[]>;
+export type DnsDeps = {
+  config?: DirectCertConfig; dns?: Dns; sleep?: (ms: number) => Promise<void>; attempts?: number; region?: string;
+  /** Overall time for a forget (the host delete answers within it): past it, 'kept'. */
+  deadlineMs?: number;
+  /** The CAA records the zone's own nameservers serve at the suffix (authorizedCaa). */
+  caa?: CaaResolver;
+  alert?: (message: string) => void;
+};
+const dnsFor = (c: Extract<DirectCertConfig, { ok: true }>, deps: DnsDeps, deadline?: number): Dns =>
+  deps.dns ?? makeCloudflareDns({ token: c.token, zone: c.zone, suffix: c.suffix, ...(deadline ? { deadline } : {}) });
 
-/** `f`, up to `attempts` times, 1 s then 4 s then 16 s apart. */
-async function retried<T>(f: () => Promise<T>, deps: DnsDeps): Promise<T> {
+/** `f`, up to `attempts` times, 1 s then 4 s then 16 s apart, never sleeping past `deadline`. */
+async function retried<T>(f: () => Promise<T>, deps: DnsDeps, deadline?: number): Promise<T> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const attempts = Math.max(1, deps.attempts ?? 3);
   for (let i = 1; ; i++) {
     try { return await f(); } catch (e) {
-      if (i >= attempts) throw e;
-      await sleep(1000 * 4 ** (i - 1));
+      const wait = 1000 * 4 ** (i - 1);
+      if (i >= attempts || (deadline !== undefined && Date.now() + wait >= deadline)) throw e;
+      await sleep(wait);
     }
   }
 }
@@ -299,13 +331,27 @@ async function retried<T>(f: () => Promise<T>, deps: DnsDeps): Promise<T> {
  * reconciler removes both once it can. Never throws.
  */
 export async function forgetDirectHost(hostId: string, deps: DnsDeps = {}): Promise<'removed' | 'kept' | 'none'> {
+  if (!deps.deadlineMs) return forgetNow(hostId, deps);
+  // Bounded as a whole: Cloudflare calls are cut to what is left, and past the deadline the answer
+  // is 'kept' whatever is still in flight (the row stays; the reconciler finishes the job).
+  const deadline = Date.now() + deps.deadlineMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'kept'>((r) => { timer = setTimeout(() => r('kept'), deps.deadlineMs); });
+  try {
+    const r = await Promise.race([forgetNow(hostId, deps, deadline), late]);
+    if (r === 'kept' && Date.now() >= deadline) console.error(`[direct-cert] ${hostId}: DNS removal not done within ${deps.deadlineMs} ms: the row stays, the reconciler finishes it`);
+    return r;
+  } finally { clearTimeout(timer); }
+}
+
+async function forgetNow(hostId: string, deps: DnsDeps, deadline?: number): Promise<'removed' | 'kept' | 'none'> {
   const rec = await readCertRecord(hostId).catch(() => null);
   if (!rec) return 'none';
   const config = deps.config ?? directCertConfig();
   const label = directHostLabel(hostId);
   if (label && config.ok) {
     try {
-      const removed = await retried(() => dnsFor(config, deps).removeA(directWildcard(label, config.suffix)), deps);
+      const removed = await retried(() => dnsFor(config, deps, deadline).removeA(directWildcard(label, config.suffix)), deps, deadline);
       if (removed) console.log(`[direct-cert] ${hostId}: removed ${removed} A record(s) for ${directWildcard(label, config.suffix)}`);
     } catch (e) {
       console.error(`[direct-cert] ${hostId}: its A record could not be removed (${(e as Error).message.slice(0, 200)}): the row stays, the reconciler retries`);
@@ -331,7 +377,7 @@ export async function followHostAddress(hostId: string, deps: DnsDeps = {}): Pro
     if (!host?.ip || host.ip === rec.ip) return 'unchanged';
     const config = deps.config ?? directCertConfig();
     if (!config.ok) { console.error(`[direct-cert] ${hostId}: address changed to ${host.ip} but DNS is not configured (${config.why})`); return 'failed'; }
-    await retried(() => dnsFor(config, deps).upsertA(rec.name, host.ip!, directRecordComment(tagFor(hostId, config.suffix, deps))), deps);
+    await retried(() => dnsFor(config, deps).upsertA(rec.name, host.ip!, directRecordComment(tagFor(hostId, config, deps))), deps);
     await writeCertRecord(hostId, { ...rec, ip: host.ip });
     console.log(`[direct-cert] ${hostId}: ${rec.name} moved to ${host.ip}`);
     return 'moved';
@@ -345,7 +391,11 @@ export const DIRECT_DNS_RECONCILE_MS = 2 * 60_000;
 /** At most this many records deleted in one pass: a bug or an empty read never wipes the zone. */
 export const RECONCILE_MAX_DELETES = 20;
 
-export type ReconcileResult = { deleted: string[]; moved: string[]; created: string[]; forgotten: string[]; foreign: number; untagged: number; odd: number; skipped?: string };
+export type ReconcileResult = {
+  deleted: string[]; moved: string[]; created: string[]; forgotten: string[]; foreign: number; untagged: number; odd: number; skipped?: string;
+  /** What the zone's nameservers serve as CAA at the suffix (authorizedCaa). */
+  caa?: { verdict: 'ours-only' | 'others-may-issue' | 'unchecked'; others?: string[]; why?: string };
+};
 
 /**
  * One pass over the direct zone, for this lane, region and suffix. A record is this CP's only when
@@ -361,17 +411,19 @@ export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileR
   const out: ReconcileResult = { deleted: [], moved: [], created: [], forgotten: [], foreign: 0, untagged: 0, odd: 0 };
   const config = deps.config ?? directCertConfig();
   if (!config.ok) return { ...out, skipped: config.why };
-  const me = tagFor('', config.suffix, deps);
-  const hostRows = rowsOf(await db.execute(sql`SELECT id, public_ip FROM hosts`)) as { id: string; public_ip: string | null }[];
+  const me = tagFor('', config, deps);
+  const hostRows = rowsOf(await db.execute(sql`SELECT id, public_ip, state FROM hosts`)) as { id: string; public_ip: string | null; state: string }[];
   if (!hostRows.length) return { ...out, skipped: 'no hosts read: nothing is deleted on an empty answer' };
-  const byId = new Map(hostRows.map((h) => [h.id, h.public_ip]));
+  // A host that is gone or lost has no direct name: its address may already be someone else's.
+  const byId = new Map(hostRows.filter((h) => h.state !== 'gone' && h.state !== 'lost').map((h) => [h.id, h.public_ip]));
+  const known = new Map(hostRows.map((h) => [h.id, h.state]));
   const dns = dnsFor(config, deps);
   const records: DnsRecord[] = await dns.listA();
   const present = new Set(records.map((r) => r.name.toLowerCase()));
   for (const r of records) {
     const tag = parseRecordComment(r.comment);
     if (!tag) { out.untagged++; continue; }
-    if (tag.lane !== me.lane || tag.region !== me.region || tag.suffix !== config.suffix) { out.foreign++; continue; }
+    if (tag.install !== me.install || tag.region !== me.region || tag.suffix !== config.suffix) { out.foreign++; continue; }
     const label = directHostLabel(tag.hostId);
     // Exactly the tagged host's wildcard, one label under the suffix; anything else is skipped.
     if (!label || r.name.toLowerCase() !== directWildcard(label, config.suffix)) { out.odd++; continue; }
@@ -380,7 +432,7 @@ export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileR
       if (out.deleted.length >= RECONCILE_MAX_DELETES) continue;
       await dns.deleteA(r);
       out.deleted.push(r.name);
-      console.log(`[direct-cert] reconcile: deleted ${r.name} → ${r.content} (host ${tag.hostId} ${ip === undefined ? 'is gone' : 'has no address'})`);
+      console.log(`[direct-cert] reconcile: deleted ${r.name} → ${r.content} (host ${tag.hostId} ${ip === undefined ? `is ${known.get(tag.hostId) ?? 'not in the fleet'}` : 'has no address'})`);
     } else if (r.content !== ip) {
       await dns.upsertA(r.name, ip, directRecordComment({ ...me, hostId: tag.hostId }));
       const rec = await readCertRecord(tag.hostId);
@@ -392,10 +444,14 @@ export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileR
   const rows = rowsOf(await db.execute(sql`SELECT key, value FROM region_state WHERE key LIKE ${CERT_KEY_PREFIX + '%'}`)) as { key: string; value: unknown }[];
   for (const { key, value } of rows) {
     const hostId = key.slice(CERT_KEY_PREFIX.length);
-    if (!byId.has(hostId)) {
+    // Not in the fleet, or retired: forgotten (record first). Lost: its record is gone (above) and
+    // its row kept, so a host that comes back gets its name again without a new order.
+    const state = known.get(hostId);
+    if (state === undefined || state === 'gone') {
       if ((await forgetDirectHost(hostId, { ...deps, config, dns })) === 'removed') out.forgotten.push(hostId);
       continue;
     }
+    if (!byId.has(hostId)) continue;
     // An issued certificate for this suffix whose record is missing (deleted by hand, or by an
     // earlier reconciler): the host's name points nowhere until it is made again.
     const rec = (typeof value === 'string' ? JSON.parse(value) : value) as CertRecord | null;
@@ -408,7 +464,44 @@ export async function reconcileDirectDns(deps: DnsDeps = {}): Promise<ReconcileR
     console.log(`[direct-cert] reconcile: re-created ${rec.name} → ${ip}`);
   }
   if (out.untagged || out.odd) console.warn(`[direct-cert] reconcile: ${out.untagged} untagged and ${out.odd} unexpected record(s) under ${config.suffix}: left alone`);
+  out.caa = await authorizedCaa(config, dns, deps);
   return out;
+}
+
+/**
+ * Who may get a certificate under the suffix, as the zone's own nameservers answer (not the API:
+ * Cloudflare adds CAA records for its own CAAs, without an account, to any zone with Universal SSL
+ * on once one CAA record exists, and those never show in the API). Ours is `<issuer>; accounturi=
+ * <this region's account>; validationmethods=dns-01` (ensureCaa, repaired here when it went missing).
+ * Any other issue/issuewild value lets someone else (whoever holds a host's released address, with
+ * HTTP-01) get a certificate for a direct name: alerted, every pass, until it is gone.
+ */
+export async function authorizedCaa(config: Extract<DirectCertConfig, { ok: true }>, dns: Dns, deps: DnsDeps = {}): Promise<NonNullable<ReconcileResult['caa']>> {
+  const acct = await rememberedAccount().catch(() => null);
+  if (!acct) return { verdict: 'unchecked', why: 'no order yet: no account to hold the CAA records to' };
+  const ours = caaValue(acct.issuer, acct.uri);
+  if (dns.ensureCaa) await dns.ensureCaa(ours, config.installation).catch((e) => console.error(`[direct-cert] CAA repair at ${config.suffix} failed: ${(e as Error).message}`));
+  let served: { issue?: string; issuewild?: string }[];
+  try { served = await (deps.caa ?? authoritativeCaa)(config.suffix, config.zone); }
+  catch (e) { return { verdict: 'unchecked', why: `the zone's nameservers did not answer: ${(e as Error).message.slice(0, 120)}` }; }
+  const others = served.flatMap((r) => [r.issue, r.issuewild]).filter((v): v is string => typeof v === 'string' && v.trim() !== ours);
+  if (!others.length) return { verdict: 'ours-only' };
+  const msg = `[direct-cert] CAA at ${config.suffix} lets others than this account issue: ${[...new Set(others)].join(' | ')}. `
+    + 'Whoever later holds a host\'s released address can get a certificate for its direct name. Turn Universal SSL off on the direct zone and remove those records.';
+  console.error(msg);
+  (deps.alert ?? ((m: string) => { void import('./observability').then(({ captureMessage }) => captureMessage(m, 'error', { alertKey: 'direct-caa', region: PT_REGION || 'home' })).catch(() => {}); }))(msg);
+  return { verdict: 'others-may-issue', others: [...new Set(others)] };
+}
+
+/** CAA at `name`, from `zone`'s own nameservers, with random letter case (waitForTxt says why). */
+async function authoritativeCaa(name: string, zone: string): Promise<{ issue?: string; issuewild?: string }[]> {
+  const { Resolver, promises: dnsp } = await import('node:dns');
+  const ips: string[] = [];
+  for (const ns of await dnsp.resolveNs(zone)) ips.push(...await dnsp.resolve4(ns).catch(() => [] as string[]));
+  if (!ips.length) throw new Error(`no nameserver address for ${zone}`);
+  const r = new Resolver({ timeout: 3_000, tries: 2 });
+  r.setServers(ips);
+  return new Promise((ok, no) => r.resolveCaa(randomCase(name), (e, v) => (e ? (e.code === 'ENODATA' || e.code === 'ENOTFOUND' ? ok([]) : no(e)) : ok(v as any))));
 }
 
 let reconciling = false;
@@ -419,7 +512,7 @@ export function startDirectDnsReconciler(isLeader: () => boolean): void {
     reconciling = true;
     try {
       const r = await reconcileDirectDns();
-      if (r.deleted.length || r.moved.length || r.forgotten.length) console.log(`[direct-cert] reconcile: ${JSON.stringify(r)}`);
+      if (r.deleted.length || r.moved.length || r.created.length || r.forgotten.length || r.caa?.verdict === 'others-may-issue') console.log(`[direct-cert] reconcile: ${JSON.stringify(r)}`);
     } catch (e) {
       console.error(`[direct-cert] reconcile failed: ${(e as Error).message.slice(0, 300)}`);
     } finally { reconciling = false; }

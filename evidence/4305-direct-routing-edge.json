@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "direct-routing-edge",
   "pr": 4305,
-  "commit": "1e5e37fd4839da07f52927bbebfb248bf17fd471",
+  "commit": "be591d0f7d95fc3668b80e6b6b21a2885e8ebe86",
   "claim": "A CDP round trip sent straight to the browser's host edge instead of through the region CP: Dev p50 15.83 ms to 14.91 ms, 1200 samples per path, one client.",
   "metrics": [
     {
@@ -72,6 +72,24 @@
       "n_after": 2,
       "where": "local",
       "source": "same run, total cap 7: before, the 20 half-open handshakes filled the SYN-time total and 10.212.0.2 got 0 of 2; after, half-open handshakes are not counted and it got 2 of 2."
+    },
+    {
+      "name": "fin_stuck_connections_counted_seconds",
+      "unit": "s",
+      "before": 84,
+      "after": 14,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "two network namespaces, kernel 6.8.0-88: the generated rules at 3 per address; 3 connections whose client never sees the server's FIN (it drops it), then a new connection from that address every 2 s until one is admitted. Before: the same rules without the ct timeout set lines (default fin_wait 120 s). After: with them (5 s)."
+    },
+    {
+      "name": "connections_past_a_cap_refused",
+      "unit": "connections",
+      "after": 3,
+      "n": 8,
+      "where": "local",
+      "source": "sudo bash infra/scripts/direct-conncount-selftest.sh on kernel 6.8.0-88 (the boot self-test, the generated rules at 2 per address, 4 per /24, 5 in all): 8 connections, ok ok refused ok ok refused ok refused: the third from one address, the fifth in the /24 and the sixth in all were reset."
     }
   ],
   "tests": [
@@ -105,7 +123,7 @@
       "command": "cd apps/edge && bun test src/directListener.test.ts (Bun 1.4.2)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On 9f051c6ae (before the re-review fixes) 5 fail: the close relay was TCP and passed an unsigned answer from a squatter; a failed bind did not throw; WebSocket caps were per address; ports 22, 80 and 8080 were accepted."
+      "without_change": "On bd7e2b6a8 (before the round-3 fixes) 2 fail: WebSocket caps were per /24 (256), with no per-org cap, so an org past its share was admitted and a /24 neighbour was counted against an address."
     },
     {
       "id": "apps/edge/src/directRouting.test.ts",
@@ -144,7 +162,7 @@
       "command": "bash infra/test/ensure-direct-listener-firewall.test.sh",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On 9f051c6ae the caps counted at the SYN (ct state new), per address, 4096 in all: the test wants them once per completed handshake, per /24 and /64, ahead of the established accept."
+      "without_change": "On bd7e2b6a8 it fails at once: no shared rule generator, no conntrack timeouts on the port, no per-address cap (only per /24 and in all)."
     },
     {
       "id": "infra/test/edge-direct-unit.test.sh",
@@ -161,6 +179,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "On 9f051c6ae 5 of 38 fail: no unix probe, no revival of a failed unit, alerts always named platinum-edge-proxy, no direct watchdog units."
+    },
+    {
+      "id": "infra/test/direct-conncount-selftest.test.sh",
+      "kind": "unit",
+      "command": "bash infra/test/direct-conncount-selftest.test.sh (sudo; network namespaces)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On bd7e2b6a8 there is no self-test and the direct unit starts without one; with caps that do not count (as on a kernel that skips confirmed connections) nothing would say so."
     }
   ],
   "eval": [

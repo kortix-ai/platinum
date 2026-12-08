@@ -96,42 +96,74 @@ test('listA: every A record under the suffix, across pages, nothing else; delete
   await expect(dns.deleteA({ id: 'api', type: 'A', name: 'api.platinum.dev', content: '5.5.5.5' })).rejects.toThrow(/refusing/);
   await dns.deleteA(listed[0]!);
   expect(f.records.some((r) => r.id === 'a0')).toBe(false);
-  const tag = { lane: 'staging', region: 'us-east', suffix: SUFFIX, hostId: 'host_01ABC' };
+  const tag = { install: 'pt-staging', region: 'us-east', suffix: SUFFIX, hostId: 'host_01ABC' };
   expect(parseRecordComment(directRecordComment(tag))).toEqual(tag);
-  expect(parseRecordComment(directRecordComment({ ...tag, lane: '', region: '' }))).toEqual({ ...tag, lane: 'dev', region: 'single' });
+  expect(parseRecordComment(directRecordComment({ ...tag, install: '', region: '' }))).toEqual({ ...tag, install: 'none', region: 'single' });
+  // The round-2 tag (lane=, from an unset PT_ENV): not this code's any more, left alone.
+  expect(parseRecordComment(`platinum direct routing lane=dev region=single suffix=${SUFFIX} host=host_01ABC`)).toBeNull();
   // Untagged, or tagged before lanes and suffixes were named: not this code's to touch.
   expect(parseRecordComment('platinum direct routing (apps/api/src/directCert.ts)')).toBeNull();
   expect(parseRecordComment('platinum direct routing region=us-east host=host_01ABC')).toBeNull();
   // An upsert carries the comment, and a record without it is not "unchanged".
   const name = `*.tagged.${SUFFIX}`;
   expect(await dns.upsertA(name, '1.2.3.4')).toBe('created');
-  const c = directRecordComment({ lane: 'dev', region: 'eu-west', suffix: SUFFIX, hostId: 'host_x' });
+  const c = directRecordComment({ install: 'pt-dev', region: 'eu-west', suffix: SUFFIX, hostId: 'host_x' });
   expect(await dns.upsertA(name, '1.2.3.4', c)).toBe('updated');
   expect(f.records.find((r) => r.name === name)!.comment).toBe(c);
   expect(await dns.upsertA(name, '1.2.3.4', c)).toBe('unchanged');
 });
 
-test('CAA at the suffix: only this ACME account, only DNS-01, issue and issuewild; once; nothing else written', async () => {
-  const { caaValue } = await import('./cloudflareDns');
-  const calls: { method: string; body?: any; q?: string }[] = [];
-  const caa: { id: string; type: string; name: string; content: string; data: { flags: number; tag: string; value: string } }[] = [];
+test('CAA at the suffix: only this ACME account, only DNS-01; once; this installation\'s outdated pair removed, others\' kept; "identical record" counts as made', async () => {
+  const { caaValue, caaComment } = await import('./cloudflareDns');
+  const calls: { method: string; path: string; body?: any }[] = [];
+  const name = 'h.platinum-direct.example';
+  const caa: { id: string; type: string; name: string; content: string; comment?: string; data: { flags: number; tag: string; value: string } }[] = [];
+  let duplicateOnce = false;
   const fetchImpl = (async (input: any, init: any = {}) => {
     const u = new URL(String(input));
     const method = init.method ?? 'GET';
-    calls.push({ method, body: init.body ? JSON.parse(init.body) : undefined, q: u.search });
+    calls.push({ method, path: u.pathname, body: init.body ? JSON.parse(init.body) : undefined });
     const ok = (result: unknown) => Response.json({ success: true, result });
     if (u.pathname === '/client/v4/zones') return ok([{ id: 'z1', name: u.searchParams.get('name') }]);
     if (method === 'GET') return ok(caa.filter((r) => r.name === u.searchParams.get('name')));
+    if (method === 'DELETE') { caa.splice(caa.findIndex((r) => u.pathname.endsWith(`/${r.id}`)), 1); return ok({}); }
+    if (duplicateOnce) { duplicateOnce = false; return Response.json({ success: false, errors: [{ code: 81058, message: 'An identical record already exists.' }] }, { status: 400 }); }
     const b = JSON.parse(init.body);
-    caa.push({ id: `c${caa.length}`, type: b.type, name: b.name, content: '', data: b.data });
+    caa.push({ id: `c${caa.length}${Math.random().toString(36).slice(2, 6)}`, type: b.type, name: b.name, content: '', comment: b.comment, data: b.data });
     return ok({});
   }) as unknown as typeof fetch;
-  const dns = makeCloudflareDns({ token: 'cf-token', zone: 'platinum-direct.example', suffix: 'h.platinum-direct.example', fetchImpl });
-  const v = caaValue('letsencrypt.org', 'https://acme-v02.api.letsencrypt.org/acme/acct/4091389941');
-  expect(v).toBe('letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/4091389941; validationmethods=dns-01');
-  expect(await dns.ensureCaa(v)).toBe(2);
-  expect(caa.map((r) => [r.name, r.data.tag, r.data.value])).toEqual([['h.platinum-direct.example', 'issue', v], ['h.platinum-direct.example', 'issuewild', v]]);
-  expect(await dns.ensureCaa(v)).toBe(0);
-  await expect(dns.ensureCaa('evil.example; accounturi=x')).rejects.toThrow(/not a CAA value/);
-  expect(calls.filter((c) => c.method !== 'GET').length).toBe(2);
+  const dns = makeCloudflareDns({ token: 'cf-token', zone: 'platinum-direct.example', suffix: name, fetchImpl });
+  const v1 = caaValue('letsencrypt.org', 'https://acme-v02.api.letsencrypt.org/acme/acct/1');
+  const v2 = caaValue('letsencrypt.org', 'https://acme-v02.api.letsencrypt.org/acme/acct/2');
+  expect(v1).toBe('letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1; validationmethods=dns-01');
+  // Another installation's pair, and a record this code did not write.
+  caa.push({ id: 'o1', type: 'CAA', name, content: '', comment: caaComment('pt-other'), data: { flags: 0, tag: 'issue', value: v2 } });
+  caa.push({ id: 'h1', type: 'CAA', name, content: '', comment: 'by hand', data: { flags: 0, tag: 'iodef', value: 'mailto:x@example.com' } });
+  expect(await dns.ensureCaa(v1, 'pt-dev')).toEqual({ added: 2, removed: 0 });
+  expect(await dns.ensureCaa(v1, 'pt-dev')).toEqual({ added: 0, removed: 0 });
+  // The account changes: the new pair is added, this installation's old pair removed, nothing else.
+  const v3 = caaValue('letsencrypt.org', 'https://acme-v02.api.letsencrypt.org/acme/acct/3');
+  expect(await dns.ensureCaa(v3, 'pt-dev')).toEqual({ added: 2, removed: 2 });
+  expect(caa.map((r) => `${r.comment}|${r.data.tag}|${r.data.value}`).sort()).toEqual([
+    `${caaComment('pt-dev')}|issue|${v3}`, `${caaComment('pt-dev')}|issuewild|${v3}`, `${caaComment('pt-other')}|issue|${v2}`, 'by hand|iodef|mailto:x@example.com',
+  ].sort());
+  // Cloudflare says the record already exists (two regions racing): that is made, not an error.
+  caa.splice(caa.findIndex((r) => r.comment === caaComment('pt-dev') && r.data.tag === 'issue'), 1);
+  duplicateOnce = true;
+  expect(await dns.ensureCaa(v3, 'pt-dev')).toEqual({ added: 0, removed: 0 });
+  await expect(dns.ensureCaa('evil.example; accounturi=x', 'pt-dev')).rejects.toThrow(/not a CAA value/);
+});
+
+test('a deadline: no call starts after it, and one in flight is cut to what is left', async () => {
+  let started = 0;
+  const fetchImpl = (async (_input: any, init: any = {}) => {
+    started++;
+    await new Promise((_, no) => init.signal?.addEventListener('abort', () => no(new Error('aborted'))));
+  }) as unknown as typeof fetch;
+  const t0 = Date.now();
+  const dns = makeCloudflareDns({ token: 'cf-token', zone: 'z.example', suffix: 'h.z.example', fetchImpl, deadline: Date.now() + 300 });
+  await expect(dns.removeA('*.a.h.z.example')).rejects.toThrow();
+  expect(Date.now() - t0).toBeLessThan(2_000);
+  await expect(dns.removeA('*.a.h.z.example')).rejects.toThrow(/deadline passed/);
+  expect(started).toBe(1);
 });
