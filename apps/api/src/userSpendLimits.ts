@@ -25,6 +25,7 @@ import { monthStartMs } from './spendLimits';
 import { CLAIM_CHECK_UNJOINED } from './settlementClaimCheck';
 import { GATE_MAX_AGE_MS, staleGatePolicy, warnStaleGate, verdictWithoutRead, type GateVerdict } from './spendGatePolicy';
 import { cachedLocal, localIsGuardOnly } from './spendLocalCache';
+import { billingReadDb } from './billingReadDb';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 
@@ -160,7 +161,8 @@ async function userPeriodSpendFast(
   if (!localIsGuardOnly()) return userPeriodSpendMicros(orgId, userId, periodStartMs, ex);
   const [shipped, local] = await Promise.all([
     shippedUserSpend(orgId, userId, periodStartMs, ex),
-    cachedLocal(`user:${orgId}:${userId}:${periodStartMs}`, () => localUserSpend(orgId, userId, periodStartMs, ex), opts.budgetMs ?? 400),
+    // On the billing loops' client, not the caller's pool: see spendLimits.orgPeriodSpendFast.
+    cachedLocal(`user:${orgId}:${userId}:${periodStartMs}`, () => localUserSpend(orgId, userId, periodStartMs, billingReadDb()), opts.budgetMs ?? 400),
   ]);
   return combineUser(local ?? { sandbox: 0, volume: 0 }, shipped);
 }

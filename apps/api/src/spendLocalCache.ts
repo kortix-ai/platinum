@@ -31,12 +31,37 @@ import { cfgString, K } from './config';
 
 /** A local sum this recent is used as is. */
 const LOCAL_FRESH_MS = 5 * 60_000;
+/**
+ * AN EXPENSIVE SUM IS KEPT LONGER: for LOCAL_COST_REUSE times what its read
+ * took, at least LOCAL_FRESH_MS and at most LOCAL_FRESH_MAX_MS. So a read of
+ * up to 10 s occupies the database for at most 1/360 of the time per key.
+ *
+ * Prod 2026-12-08/09, 24 h: the guard's month-to-date read logged 114 times
+ * past 1 s outside any request (p50 4.8 s, max 12.2 s, waiting on IO), every
+ * few minutes all day, and the hedge sent it a second time 44 times. At 14:16 a
+ * browser read queued behind one of them, 7.75 s into IO, the minute the status
+ * page's `select 1` took 6.1 s. A read that costs 5 s is now reused for 30
+ * minutes instead of 5; a read of a few ms is refreshed every five minutes as
+ * before. (Callers also run it on the billing loops' client now: spendLimits.ts.)
+ *
+ * An older sum is still right for what it is used for: spend never falls within
+ * a period, so it stays a lower bound, and the record (the global row plus the
+ * pending accruals) is read fresh on every call.
+ */
+const LOCAL_COST_REUSE = 360;
+const LOCAL_FRESH_MAX_MS = 60 * 60_000;
 /** Retry after a failed read: one minute, doubling, at most an hour. */
 const RETRY_MIN_MS = 60_000;
 const RETRY_MAX_MS = 60 * 60_000;
 const MAX_ENTRIES = 20_000;
 
-type Entry<T> = { value?: T; at: number; inflight?: Promise<void>; failures: number; retryAt: number };
+/** How long a local sum whose read took `costMs` is used as is. */
+export function localFreshMs(costMs: number): number {
+  const scaled = Number.isFinite(costMs) && costMs > 0 ? LOCAL_COST_REUSE * costMs : 0;
+  return Math.min(LOCAL_FRESH_MAX_MS, Math.max(LOCAL_FRESH_MS, scaled));
+}
+
+type Entry<T> = { value?: T; at: number; costMs: number; inflight?: Promise<void>; failures: number; retryAt: number };
 const cache = new Map<string, Entry<unknown>>();
 const counters = { hits: 0, stale: 0, misses: 0, failures: 0 };
 
@@ -60,14 +85,15 @@ export async function cachedLocal<T>(key: string, compute: () => Promise<T>, bud
       for (const [k, v] of cache) if (!v.inflight && now - v.at > RETRY_MAX_MS) cache.delete(k);
       while (cache.size >= MAX_ENTRIES) { const k = cache.keys().next(); if (k.done) break; cache.delete(k.value); }
     }
-    e = { at: 0, failures: 0, retryAt: 0 };
+    e = { at: 0, costMs: 0, failures: 0, retryAt: 0 };
     cache.set(key, e as Entry<unknown>);
   }
-  if (e.value !== undefined && now - e.at < LOCAL_FRESH_MS) { counters.hits++; return e.value; }
+  if (e.value !== undefined && now - e.at < localFreshMs(e.costMs)) { counters.hits++; return e.value; }
   if (!e.inflight && now >= e.retryAt) {
     const entry = e;
+    const t0 = performance.now();
     entry.inflight = compute().then(
-      (v) => { entry.value = v; entry.at = Date.now(); entry.failures = 0; entry.retryAt = 0; },
+      (v) => { entry.value = v; entry.at = Date.now(); entry.costMs = performance.now() - t0; entry.failures = 0; entry.retryAt = 0; },
       (err: any) => {
         counters.failures++;
         entry.failures++;
@@ -78,7 +104,7 @@ export async function cachedLocal<T>(key: string, compute: () => Promise<T>, bud
   }
   if (e.inflight && budgetMs > 0) await Promise.race([e.inflight, sleep(budgetMs)]);
   if (e.value === undefined) { counters.misses++; return null; }
-  if (Date.now() - e.at >= LOCAL_FRESH_MS) counters.stale++; else counters.hits++;
+  if (Date.now() - e.at >= localFreshMs(e.costMs)) counters.stale++; else counters.hits++;
   return e.value;
 }
 
