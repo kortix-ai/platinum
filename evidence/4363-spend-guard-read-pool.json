@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "spend-guard-read-pool",
   "pr": 4363,
-  "commit": "f58559bcaaf298561509c4a62c2171118896e04c",
-  "claim": "The spend guard's month-to-date read runs on the unhedged billing read client, and a 4.8 s read is reused 28.8 min instead of 5 (2.08 reads/h, was 12).",
+  "commit": "33a665940ba2a3e179780bbf7f812aba7605fd17",
+  "claim": "The spend guard's month-to-date read runs one at a time on its own unhedged connection, and a 4.8 s read is reused 28.8 min instead of 5 (2.08 reads/h, was 12).",
   "metrics": [
     {
       "name": "prod_guard_read_slow_runs_outside_requests",
@@ -23,7 +23,7 @@
       "n": 44,
       "where": "prod",
       "window": "2026-12-08 ~15:30 to 2026-12-09 ~15:30 UTC",
-      "source": "Same journal window, grep -F '[db.hedge]' on the same statement text: 44 re-sends, the re-sent copy answered at p50 7,963 ms, max 13,344 ms. billingReadDb is not hedged (db/client.ts hedgesFor, BACKGROUND_READERS). After: not deployed (not_measured)."
+      "source": "Same journal window, grep -F '[db.hedge]' on the same statement text: 44 re-sends, the re-sent copy answered at p50 7,963 ms, max 13,344 ms. spendGuardReadDb has one connection and is listed in BACKGROUND_READERS, so it is never hedged (db/client.ts hedgesFor). After: not deployed (not_measured)."
     },
     {
       "name": "guard_reads_per_hour_at_prod_read_cost",
@@ -79,12 +79,36 @@
       "without_change": "On main's spendLocalCache.ts: 'Expected: 1, Received: 2' (a 1 s read was read again 5.5 minutes later) and localFreshMs is not a function: 2 pass, 2 fail."
     },
     {
+      "id": "apps/api/src/spendLocalCache.test.ts::guard reads run one at a time in a process, whatever keys the sweep refreshes at once",
+      "kind": "unit",
+      "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/spendLocalCache.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On f6b10d3c9 (and main) three keys refreshed in one tick ran together: 'Expected: 1, Received: 3'."
+    },
+    {
+      "id": "apps/api/src/spendLocalCache.test.ts::a cheap read queued behind an expensive one keeps the five-minute window",
+      "kind": "unit",
+      "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/spendLocalCache.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On f6b10d3c9 the quick read's wait for the shared connection (1 s) counted as its cost and kept it 6 min: 'Expected: 2, Received: 1'."
+    },
+    {
+      "id": "apps/api/src/db/hedgeBackgroundReaders.test.ts::which pools hedge > the billing loops and the status page do not",
+      "kind": "unit",
+      "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/db/hedgeBackgroundReaders.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On f6b10d3c9 hedgesFor(2, 'platinum-cp-spendguard-PID') is true: 'Expected: false, Received: true'."
+    },
+    {
       "id": "apps/api/src/spendGuardReadPool.int.test.ts",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=<fresh local PG17, db:migrate + apps/api/migrations/*.sql> /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/spendGuardReadPool.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On main's spendLimits.ts and userSpendLimits.ts the guard reads waiting on a held billing_events lock come from application 'platinum-cp-294024' (the request pool), not 'platinum-cp-billing-*': 0 pass, 2 fail."
+      "without_change": "On main the guard reads waiting on a held billing_events lock come from 'platinum-cp-294024' (the request pool), and on this PR's first head (f6b10d3c9) from 'platinum-cp-billing-392464'; expected 'platinum-cp-spendguard-*': 0 pass, 2 fail."
     },
     {
       "id": "apps/api/src/api/billing.hardening.test.ts::GET /usage reads the other regions' share on the same client as the usage itself, not the request pool",
@@ -106,10 +130,10 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "f58559bcaaf298561509c4a62c2171118896e04c",
+      "commit": "33a665940ba2a3e179780bbf7f812aba7605fd17",
       "result": "pass",
-      "detail": "Local CI-equivalent run on this commit, bun 1.4.2, fresh migrated PG: 23 files that touch the changed modules or the billing read client, 0 failures (new: spendGuardReadPool.int 2, spendLocalCache 4, billing.hardening 78; also failclosed.int, sweepCost.int, zerolimit.int, spendGate*.int, userSpendLimits.bulk.int, billingCandidateRead.int, billingWatermarkCandidates.int, hotPathIndexes.int); bunx tsc --noEmit in apps/api exit 0.",
-      "source": "cd apps/api && for f in src/spendGuardReadPool.int.test.ts src/spendLocalCache.test.ts src/api/billing.hardening.test.ts src/spendLimits.failclosed.int.test.ts src/billingWatermarkCandidates.int.test.ts; do bun test $f; done && bunx tsc --noEmit"
+      "detail": "Local run on this commit, bun 1.4.2, one reused migrated PG: 27 files on the changed modules, billing read client and pool budget; 26 green (new: spendLocalCache 6, spendGuardReadPool.int 2, hedgeBackgroundReaders 3, billing.hardening 78). hotPathIndexes.int (sandboxes plans, untouched) alternates 19/0 and 18/1 on the reused DB; CI runs it pristine. tsc exit 0.",
+      "source": "cd apps/api && for f in src/spendLocalCache.test.ts src/spendGuardReadPool.int.test.ts src/api/billing.hardening.test.ts src/db/hedgeBackgroundReaders.test.ts src/db/poolSizing.test.ts src/spendLimits.failclosed.int.test.ts; do bun test $f; done && bunx tsc --noEmit"
     }
   ],
   "not_measured": [
@@ -119,14 +143,14 @@
     },
     {
       "what": "prod guard-read activity after deploy",
-      "why": "Not deployed. After release, the 24 h journal grep on the prod CP should show no [db.background.slow] or [db.hedge] line for this statement, and pg_stat_activity shows it under platinum-cp-billing-PID about twice an hour."
+      "why": "Not deployed. After release, the 24 h journal grep on the prod CP should show no [db.background.slow] or [db.hedge] line for this statement, and pg_stat_activity shows it under platinum-cp-spendguard-PID about twice an hour."
     },
     {
       "what": "live-dev eval and pre-prod gate run",
       "why": "Not deployed: the change reaches Dev on merge, and the gate runs on the release candidate."
     }
   ],
-  "rollback": "Revert the PR: the guard goes back to a 5-minute refresh on the caller's pool and the usage route's cross-region read to the request pool. No schema or config change.",
+  "rollback": "Revert the PR: the guard goes back to a 5-minute refresh on the caller's pool, without its own connection, and the usage route's cross-region read to the request pool. No schema or config change.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/4363"
   ]
