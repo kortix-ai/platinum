@@ -647,6 +647,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			stopVM(sandboxID)
 			return "", fmt.Errorf("clone IP verify: %w", verr)
 		}
+		waitGuestNetSettled(sandboxID)
 		// Fix the frozen guest clock + start the net keepalive (the real fix for
 		// the missed-RX-interrupt stall) — see guestSyncClock / startGuestNetKeepalive.
 		guestSyncClock(sandboxID)
@@ -1512,6 +1513,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		stopVM(sandboxID)
 		return "", fmt.Errorf("restoreClone IP verify: %w", err)
 	}
+	waitGuestNetSettled(sandboxID)
 
 	// Land the sandbox's env in the GUEST's /etc/pt-env before this clone is
 	// reported running. The snapshot's file carries only the BUILDER env and
@@ -2118,6 +2120,49 @@ func setGuestMAC(sandboxID, mac string) {
 		sandboxID, mac, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error)
 }
 
+// guestLinkSettleLoop waits (60 x 25 ms, at most 1.5 s) until the guest's eth0 is
+// operationally up and, when the guest has IPv6, holds its link-local address. It
+// uses shell builtins (read, case) and only sleep besides, so an image without
+// cat or grep is not held to the bound for a missing tool; a missing sleep makes
+// it end sooner, never later. $R is a root prefix (empty in a guest) for tests.
+// It leaves the number of 25 ms steps it waited in $i.
+const guestLinkSettleLoop = `i=0; while [ $i -lt 60 ]; do s=; read -r s 2>/dev/null <"$R/sys/class/net/eth0/operstate"; ` +
+	`case "$s" in up|unknown) d=1; read -r d 2>/dev/null <"$R/proc/sys/net/ipv6/conf/eth0/disable_ipv6"; ` +
+	`[ "$d" = 1 ] && break; [ -r "$R/proc/net/if_inet6" ] || break; ll=; ` +
+	`while read -r a _ _ _ _ n; do case "$a/$n" in fe80*/eth0) ll=1;; esac; done <"$R/proc/net/if_inet6"; ` +
+	`[ -n "$ll" ] && break;; esac; i=$((i+1)); sleep 0.025 2>/dev/null; done`
+
+// waitGuestNetSettled holds a restore, after its IPv4 verify has passed and before
+// the sandbox is handed out, until the guest's link has settled (guestLinkSettleLoop).
+// The verify can pass as soon as the guest answers on its new address, while the
+// kernel creates eth0's IPv6 link-local address only when the link's carrier
+// event is processed after a MAC restamp's bounce, which can come later. A
+// restored Chromium then saw a new address after the create had answered and
+// failed navigations with net::ERR_NETWORK_CHANGED (prod 2026-12-09: 9 of 11
+// fresh browsers, the address 30-163 ms after the create; with restoreFastNet the
+// bounce is the in-VM agent's, which has no wait of its own). Best effort and
+// bounded: a guest that cannot run it, or never settles, is handed out as before.
+func waitGuestNetSettled(sandboxID string) {
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
+	if err != nil {
+		log.Printf("[host-agent] %s net settle dial: %v", sandboxID, err)
+		return
+	}
+	defer conn.Close()
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + "R=; " + guestLinkSettleLoop + `; echo "$i"`}}); err != nil {
+		log.Printf("[host-agent] %s net settle write: %v", sandboxID, err)
+		return
+	}
+	var r guestResp
+	if err := readJSON(conn, &r, 3*time.Second); err != nil {
+		log.Printf("[host-agent] %s net settle read: %v", sandboxID, err)
+		return
+	}
+	if n := strings.TrimSpace(r.Stdout); n != "0" {
+		log.Printf("[host-agent] %s net settle: waited %s x 25 ms for eth0's link (exit=%d err=%q)", sandboxID, n, r.ExitCode, r.Error)
+	}
+}
+
 // setGuestMACScript is setGuestMAC's in-guest half. The link bounce makes the
 // kernel drop eth0's IPv6 link-local address and add a new one (from the new
 // MAC) as TENTATIVE: duplicate address detection holds it there for 1-2 s (a
@@ -2137,24 +2182,23 @@ func setGuestMAC(sandboxID, mac string) {
 // default and left alone. Paths are under $PT_SETMAC_ROOT (empty in a guest)
 // so a test can run it on a fake root.
 //
-// It then waits (60 x 25 ms, at most 1.5 s) until eth0 is operationally up and,
-// when the guest has IPv6, holds its new link-local address. The kernel creates
+// It then waits (guestLinkSettleLoop, at most 1.5 s) until eth0 is operationally
+// up and, when the guest has IPv6, holds its new link-local address. The kernel creates
 // that address only when the link's carrier comes up, after `ip link set eth0
 // up` has returned, and the host's IPv4 verify could pass before it: prod
 // 2026-12-09, the address appeared after the create had returned in 2 of 3
 // fresh browsers on one host and 3 of 4 on the EU general hosts, and Chromium
 // failed 3 of 6 navigations made in the first 2 s with net::ERR_NETWORK_CHANGED.
 // The wait is usually 30-150 ms, it runs before reconfigure_net, and it is
-// bounded so a guest whose link never reports up is not held.
+// bounded so a guest whose link never reports up is not held. An org with
+// restoreFastNet skips this stamp (the in-VM agent restamps natively, with no
+// such wait in agents baked before #4366): waitGuestNetSettled, after the
+// verify, covers both paths.
 func setGuestMACScript(mac string) string {
 	return fmt.Sprintf(`R=${PT_SETMAC_ROOT:-}; cur=$(cat "$R/sys/class/net/eth0/address" 2>/dev/null); `+
 		`if [ "$cur" != %q ]; then echo 0 >"$R/proc/sys/net/ipv6/conf/eth0/accept_dad" 2>/dev/null; `+
 		`if ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; then `+
-		`i=0; while [ $i -lt 60 ]; do `+
-		`case "$(cat "$R/sys/class/net/eth0/operstate" 2>/dev/null)" in up|unknown) `+
-		`{ [ "$(cat "$R/proc/sys/net/ipv6/conf/eth0/disable_ipv6" 2>/dev/null || echo 1)" = 1 ] || `+
-		`grep -q '^fe80.* eth0$' "$R/proc/net/if_inet6" 2>/dev/null; } && break;; esac; `+
-		`i=$((i+1)); sleep 0.025; done; fi; fi; `+
+		guestLinkSettleLoop+`; fi; fi; `+
 		`printf '%%s' "$(cat "$R/sys/class/net/eth0/address" 2>/dev/null)"`, mac, mac)
 }
 

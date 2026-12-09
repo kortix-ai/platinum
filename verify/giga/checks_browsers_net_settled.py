@@ -9,7 +9,8 @@ the EU general hosts), and 3 of 6 navigations made in the first 2 s failed.
 
 Per fresh browser (console_events, which no warm-pool bucket serves, so each is a new restore), right after
 the create answers and at the same time:
-  - the guest's addresses and routes are watched for 2.5 s: after the first sample nothing may change;
+  - the guest's addresses and routes are sampled 100 times, 25 ms apart (about 3 s with the exec's own cost):
+    after the first sample nothing may change;
   - two navigations go out through CDP: neither may fail with ERR_NETWORK_CHANGED.
 """
 import threading
@@ -19,7 +20,7 @@ from checks_browsers import _Cdp, _create_running, browsers_on, failure_metric
 
 N = 4
 PAGES = ("https://example.com/", "https://www.iana.org/help/example-domains")
-# Every 25 ms for 2.5 s: eth0's IPv4 address, the IPv4 and IPv6 default routes and every IPv6 address of eth0
+# 100 samples 25 ms apart (about 3 s): eth0's IPv4 address, the IPv4 and IPv6 default routes and every IPv6 address of eth0
 # (/proc, so it needs nothing in the image); one line per distinct state, with its time since the watch began.
 WATCH = r'''t0=$(date +%s%N); prev=""; i=0
 snap() { awk '$6=="eth0" {print "v6", $1}' /proc/net/if_inet6 2>/dev/null; awk 'NR>1 && $2=="00000000" {print "v4default", $1, $3}' /proc/net/route 2>/dev/null
@@ -53,10 +54,19 @@ def browsers_fresh_network_settled(ctx):
             bid, sid, url = _create_running(ctx, {"console_events": True})
             try:
                 watch = {}
-                t = threading.Thread(target=lambda: watch.update(out=ctx.exec(sid, WATCH, check_rc=False)[0]))
+
+                def _watch():
+                    try:
+                        watch["out"] = ctx.exec(sid, WATCH, check_rc=False)[0]
+                    except BaseException as e:  # raised again below, in the check's own thread
+                        watch["error"] = e
+
+                t = threading.Thread(target=_watch)
                 t.start()
                 errs = _navigate_twice(url)
                 t.join(timeout=60)
+                if "error" in watch:
+                    raise watch["error"]
                 states = [l for l in (watch.get("out") or "").splitlines() if l.startswith("+")]
                 if not states:
                     raise Fail(f"browser {i}: the address watch printed nothing")
