@@ -47,7 +47,7 @@ import {
   browserSpec, DEFAULT_BROWSER_VCPU, type BrowserVcpu,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  ACTION_SPEED_ENV, UNLOCKED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
@@ -62,6 +62,7 @@ import {
 } from './proxy';
 import { EXIT_RACE_BUDGET_MS, refusedOutright, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
+import { browserUnlockedFor } from './unlocked';
 import { installExtensions } from './extensionsGuest';
 import { freshResidentialExit, profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
@@ -1696,6 +1697,9 @@ async function initializeSteps(
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
       ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),
+      // The unlocked browser (browsers/unlocked.ts): the org's grant, and nothing in this create the in-VM layers protect.
+      ...(browserUnlockedFor(auth.orgId, { restricted, sealed: !!input.sealed, credentials: !!input.credentialIds?.length, profile: !!input.profileId,
+        captcha: !!input.captcha || !!input.solve_captchas || !!input.auto, pool: !!input.pool }) ? { [UNLOCKED_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
@@ -1715,7 +1719,8 @@ async function initializeSteps(
       fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
+      // The unlocked switch list is the regular template's supervisor's (image.ts UNLOCKED_ENV), never a live image's.
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat || browserUnlockedFor(auth.orgId, { restricted, pool: !!input.pool }),
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     // A warm-pool fill whose bucket has fewer than its floor off the org's preferred hosts keeps that floor

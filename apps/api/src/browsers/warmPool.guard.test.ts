@@ -34,6 +34,7 @@ const NOT_IN_KEY: Record<string, string> = {
   notePlace: 'notes the place a create of the org named, for its pool\'s keys and fills (the place is in the key itself, poolClass)',
   noteViewport: 'notes the viewport a create of the org asked for, for its pool\'s fills to draw their screens for (claims check each browser\'s screen); changes no browser',
   sealedExtensionRefusal: 'extensions and sealed profiles only, which are never pooled',
+  browserUnlockedFor: 'a pool fill is never unlocked (browsers/unlocked.ts refuses input.pool), so no pooled browser carries it',
 };
 
 describe('the warm pool key covers every org setting a create reads', () => {

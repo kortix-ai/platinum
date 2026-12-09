@@ -269,6 +269,38 @@ export const CHROMIUM_FLAGS_CAMO3 = camo3(CHROMIUM_FLAGS);
 export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
 
 /**
+ * The unlocked browser (flags.browser_unlocked, off by default; an org's browserUnlocked, browsers/unlocked.ts
+ * browserUnlockedFor). Each browser is a single-tenant Cloud Hypervisor VM, so some of Chromium's own
+ * isolation inside it duplicates the VM's and costs CPU and memory on a 2 vCPU guest. A browser whose create
+ * has it gets UNLOCKED_ENV=1 in its env, and its supervisor starts Chromium with the same switch list
+ * changed by UNLOCKED_SWITCHES (the file chromium-unlocked.flags or chromium-camo3-unlocked.flags). Never for
+ * a restricted browser: the supervisor also refuses it when the env names CDP_ACCESS_ENV, and the create
+ * never asks for it for a restricted, sealed, credentialed, profiled or CAPTCHA-solving browser, nor a warm
+ * pool's fill (browsers/unlocked.ts): there the in-VM layers keep secrets from the pages a client drives.
+ * Without it, Chromium gets the switches it had before, byte for byte.
+ *
+ * Kept: site isolation off (--disable-site-isolation-trials, and IsolateOrigins and site-per-process in
+ * --disable-features): the pages of different sites share renderer processes again, as Chrome's own
+ * low-memory Android devices do, so a page with cross-site frames runs fewer processes. A page reads
+ * nothing of it (Dev, 2026-12-09: the camouflage checks' own reads, waves 3 and 4, identical).
+ * Measured and left out (evidence/<pr>-browser-unlocked.json): --no-zygote (more CPU at each start, each
+ * child initialized from scratch: 1440 -> 1585 ms p50), Safe Browsing and the other network-side checks off
+ * by policy (no change), the guest CDP proxy bypassed (the fingerprint is the proxy's: a page read the
+ * guest's real GPU, cores, platform and the client's own stack frames), the ICMP keepalive stopped (a
+ * host-side workaround for a virtio-net RX stall; 1.9% of a vCPU).
+ */
+export const UNLOCKED_ENV = 'PT_BROWSER_UNLOCKED';
+export const UNLOCKED_SWITCHES = { add: ['--disable-site-isolation-trials'], disableFeatures: ['IsolateOrigins', 'site-per-process'] } as const;
+const unlocked = (flags: readonly string[]) => {
+  if (!flags.some((f) => f.startsWith('--disable-features='))) throw new Error('unlocked: no --disable-features= switch to add to');
+  return [...flags.map((f) => (f.startsWith('--disable-features=') ? `${f},${UNLOCKED_SWITCHES.disableFeatures.join(',')}` : f)), ...UNLOCKED_SWITCHES.add];
+};
+export const CHROMIUM_FLAGS_UNLOCKED = unlocked(CHROMIUM_FLAGS);
+export const CHROMIUM_FLAGS_CAMO3_UNLOCKED = unlocked(CHROMIUM_FLAGS_CAMO3);
+export const HEADFUL_FLAGS_UNLOCKED = unlocked(HEADFUL_FLAGS);
+export const HEADFUL_FLAGS_CAMO3_UNLOCKED = unlocked(HEADFUL_FLAGS_CAMO3);
+
+/**
  * The page every Chromium start opens, headless or headful, full or restricted CDP. Without one,
  * Chromium opens its New Tab page, which the image's managed policy sends to
  * https://start.duckduckgo.com/ (NewTabPageLocation): a network load at every start, through the
@@ -930,6 +962,8 @@ export function strictStealth(minified: string): string {
 const guestBundle = (flags: readonly string[], camoFlags: readonly string[], extra: Record<string, string> = {}) => brotliCompressSync(JSON.stringify({
   'chromium.flags': flags.join(' '),
   'chromium-camo3.flags': camoFlags.join(' '),
+  'chromium-unlocked.flags': unlocked(flags).join(' '),
+  'chromium-camo3-unlocked.flags': unlocked(camoFlags).join(' '),
   'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
   'stealth.cjs': strictStealth(minifier.transformSync(STEALTH_JS)),
   'origin-guard.cjs': shrinker.transformSync(ORIGIN_GUARD_JS),
@@ -965,7 +999,7 @@ for (const src of [CDP_PROXY_JS, STEALTH_JS, ORIGIN_GUARD_JS, PROXY_FORWARDER_JS
   if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
 }
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
-for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS, ...CHROMIUM_FLAGS_CAMO3, ...HEADFUL_FLAGS_CAMO3]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS, ...CHROMIUM_FLAGS_CAMO3, ...HEADFUL_FLAGS_CAMO3, ...CHROMIUM_FLAGS_UNLOCKED, ...HEADFUL_FLAGS_CAMO3_UNLOCKED]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
 
 /** Set in the capture builder's environment only (BROWSER_RECIPE.capture_env). */
 const CAPTURE_ENV = 'PT_BROWSER_CAPTURE';
@@ -1465,6 +1499,7 @@ while :; do
   e=; [ -f $L/env ] && e=$(cat $L/env)
   u=; case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e" u="--system-font-family=${SYSTEM_FONT}";; esac
   cf=chromium.flags; case "$${CAMO_ENV}" in 3|4) cf=chromium-camo3.flags;; esac
+  [ "$${UNLOCKED_ENV}" = 1 ] && [ -z "$${CDP_ACCESS_ENV}" ] && cf=${"$"}{cf%.flags}-unlocked.flags
 ${display ? `${BEFORE_HEADFUL_START}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
