@@ -211,15 +211,15 @@ const vmSliceRefusePct = (): number => cfgNumber(K.VM_SLICE_REFUSE_PCT);
 //     day one. Fail-closed would empty the fleet the moment this deploys.
 // Thresholds are hardcoded on purpose (not operator knobs) except the two refuse
 // percentages. Callers embed this after their capacity/region/family predicates.
-export const hostHealthGate = () => sql`
-        COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
-    AND COALESCE((metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
-    AND COALESCE((metadata->>'vm_slice_mem_pct')::float, 0) < ${vmSliceRefusePct()}
+export const hostHealthGate = (md: SQL = sql`metadata`) => sql`
+        COALESCE((${md}->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
+    AND COALESCE((${md}->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
+    AND COALESCE((${md}->>'vm_slice_mem_pct')::float, 0) < ${vmSliceRefusePct()}
     AND COALESCE(proxy_reachable, true)
-    AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
-                    / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
-    AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
-    AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
+    AND COALESCE((1 - (${md}->'diskUsage'->>'fsAvailBytes')::float
+                    / NULLIF((${md}->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
+    AND COALESCE((${md}->>'load1')::float, 0) <= cpu_total * 1.5
+    AND COALESCE(${md}->>'cordoned', '') <> 'true'`;
 
 /**
  * WHY the fleet had nothing to offer.
@@ -540,13 +540,13 @@ const committedRootfsBytes = () => sql`
             AND s.deleted_at IS NULL
             AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
         )`;
-const safeRootfsBytes = () => sql`${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)`;
+const safeRootfsBytes = (md: SQL = sql`metadata`) => sql`${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((${md}->'diskUsage'->>'fsTotalBytes')::float, 0)`;
 
-export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_BYTES) => sql`
+export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_BYTES, md: SQL = sql`metadata`) => sql`
     COALESCE(
       (${committedRootfsBytes()} + ${incomingBytes}
       )::float
-        <= ${safeRootfsBytes()},
+        <= ${safeRootfsBytes(md)},
       true)`;
 
 /**
@@ -761,16 +761,39 @@ function volRequirement(req: { minVolV?: number; volFingerprint?: string | null;
   return { minVolV: Math.max(0, req.minVolV ?? 0), fingerprint: req.volFingerprint ?? null, minChunkV: Math.max(0, req.minVolChunkV ?? 0), minSharedfsV: Math.max(0, req.minSharedfsV ?? 0) };
 }
 const volAsks = (v: VolRequirement) => v.minVolV > 0 || v.minSharedfsV > 0;
-function volGate(v: VolRequirement) {
+function volGate(v: VolRequirement, md: SQL = sql`${hosts.metadata}`) {
   if (!volAsks(v)) return sql`TRUE`;
   const sfs = v.minSharedfsV > 0
-    ? sql` AND (CASE WHEN (${hosts.metadata}->>'sharedfsV') ~ '^[0-9]{1,9}$' THEN (${hosts.metadata}->>'sharedfsV')::int ELSE 0 END) >= ${v.minSharedfsV}`
+    ? sql` AND (CASE WHEN (${md}->>'sharedfsV') ~ '^[0-9]{1,9}$' THEN (${md}->>'sharedfsV')::int ELSE 0 END) >= ${v.minSharedfsV}`
     : sql``;
   if (v.minVolV <= 0) return sql`(TRUE${sfs})`;
-  const chunk = v.minChunkV > 0 ? sql` AND COALESCE((${hosts.metadata}->>'volChunkV')::int, 0) >= ${v.minChunkV}` : sql``;
+  const chunk = v.minChunkV > 0 ? sql` AND COALESCE((${md}->>'volChunkV')::int, 0) >= ${v.minChunkV}` : sql``;
   return v.fingerprint
     ? sql`(${hosts.volV} >= ${v.minVolV} AND ${hosts.volConfigFingerprint} = ${v.fingerprint}${chunk}${sfs})`
     : sql`(${hosts.volV} >= ${v.minVolV}${chunk}${sfs})`;
+}
+
+/**
+ * Each candidate host's metadata, unpacked ONCE per host for the placement read: a
+ * `CROSS JOIN LATERAL ... u` whose `u.md` is the metadata without templatePresence, and
+ * (only when a template's locality ranks) `u.tp`, that host's templatePresence templates.
+ *
+ * WHY. hosts.metadata is ~150 KB raw on a general host, 146 KB of it templatePresence
+ * (prod 2026-12-09), stored compressed out of line. Postgres unpacks a column value
+ * again for every expression that reads it, and the candidate WHERE plus the ranking
+ * read it ~25 times per host (health, disk, cpu features, s3, snapshot and template
+ * locality, the lottery). Prod, 30 such reads at once over the EU general hosts: p50
+ * 158 ms, max 189 ms. Unpacked once per host: p50 25 ms, max 35 ms (no metadata at
+ * all: 17 ms). A burst of creates paid that on every reservation.
+ *
+ * OFFSET 0 keeps the planner from folding the subquery back into the scan, which
+ * would put every read back on the stored value. Every key the reads use is in `md`:
+ * `-` removes only the top-level templatePresence, which only `tp` serves.
+ */
+function placementMetadata(withTemplates: boolean): SQL {
+  return sql`CROSS JOIN LATERAL (SELECT ${hosts.metadata} - 'templatePresence' AS md${withTemplates
+    ? sql`, ${hosts.metadata}->'templatePresence'->'templates' AS tp`
+    : sql``} OFFSET 0) u`;
 }
 
 function allocationStatement(
@@ -813,8 +836,8 @@ function allocationStatement(
   const prefer = preferHostIds && preferHostIds.length ? preferHostIds : null;
   return sql`
     WITH cand AS (
-      SELECT id FROM ${hosts}
-      WHERE ${candidateHostsWhere(req, gpus, datacenters, exclude, family, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, pool, guestKernel, memoryImageCpuFeatures, admitted, ramOvercommit)}${onlyHostId ? sql` AND id = ${onlyHostId}` : sql``}
+      SELECT id FROM ${hosts} ${placementMetadata(!!preferTemplateDir)}
+      WHERE ${candidateHostsWhere(req, gpus, datacenters, exclude, family, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, pool, guestKernel, memoryImageCpuFeatures, admitted, ramOvercommit, sql`u.md`)}${onlyHostId ? sql` AND id = ${onlyHostId}` : sql``}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true
@@ -847,7 +870,7 @@ function allocationStatement(
           ? sql`(
               CASE WHEN EXISTS (
                 SELECT 1 FROM jsonb_array_elements(
-                         COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                         COALESCE(u.md->'snapshotTemplates', '[]'::jsonb)
                        ) s
                  WHERE s->>'name' = ${preferSnapshotName}
               ) THEN 1 ELSE 0 END
@@ -858,13 +881,13 @@ function allocationStatement(
               CASE WHEN
                 ${preferTemplateDir ? sql`EXISTS (
                   SELECT 1 FROM jsonb_array_elements(
-                           COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)
+                           COALESCE(u.tp, '[]'::jsonb)
                          ) p
                    WHERE p->>'name' = ${preferTemplateDir}
                      AND COALESCE((p->>'hasRootfs')::boolean, false)
                 )` : sql`false`}
                 OR ${preferTemplateId
-                  ? recentTemplateMaterialization(preferTemplateId)
+                  ? recentTemplateMaterialization(preferTemplateId, sql`u.md`)
                   : sql`false`}
               THEN 1 ELSE 0 END
             ) DESC,`
@@ -991,7 +1014,7 @@ function allocationStatement(
               (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) * 100.0
                 / GREATEST(ram_total_mb * ${ramAllocRatioSql()}, 1),
               1)::float, 2)
-          * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
+          * GREATEST(100.0 - COALESCE((u.md->>'cpu_used_pct')::float, 100), 1)::float
           -- I/O-idle de-rating. A host stalled on disk I/O (high PSI io_pressure_pct —
           -- archive/backup/restore byte-movement) reads a LOW cpu_used_pct, so the
           -- cpu-idle term above over-favours exactly the hosts that are byte-moving and
@@ -1007,11 +1030,11 @@ function allocationStatement(
           -- hostHealthGate's io philosophy. A DE-RATING, never a filter: every eligible
           -- host still wins outright once the fleet's I/O is level, and random() still
           -- breaks ties within a sub-heartbeat burst.
-          * (GREATEST(100.0 - COALESCE((metadata->>'io_pressure_pct')::float, 0), 1)::float / 100.0)
+          * (GREATEST(100.0 - COALESCE((u.md->>'io_pressure_pct')::float, 0), 1)::float / 100.0)
           * random()
         ) DESC
       LIMIT 1
-      FOR UPDATE
+      FOR UPDATE OF ${hosts}
     )
     UPDATE ${hosts}
        SET cpu_allocated     = cpu_allocated     + ${req.cpu},
@@ -1080,6 +1103,8 @@ function candidateHostsWhere(
   // memory refuse applies whatever it is. No SQL comment says so: at factor 1 the
   // statement text must stay today's, byte for byte.
   ramOvercommit: number,
+  // Each host's metadata, unpacked (placementMetadata): every read below goes to this value.
+  md: SQL = sql`metadata`,
 ): SQL {
   return sql`state = 'ready' AND ${admitted}
         -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
@@ -1097,7 +1122,7 @@ function candidateHostsWhere(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
-        AND ${volGate(vol)}
+        AND ${volGate(vol, md)}
         -- Guest-kernel gate: a template boots only on a host whose guest kernel
         -- is the one it was built with (its rootfs carries only that kernel's
         -- vsock/virtiofs modules). Inert for a template with no recorded kernel;
@@ -1112,7 +1137,7 @@ function candidateHostsWhere(
         -- dead/conflicting host can only restore its memory image by pulling CAS
         -- refs from S3. Filter that capability BEFORE the atomic allocation so a
         -- non-S3 host is never booked and then abandoned by the caller.
-        AND ${requireS3Configured ? sql`COALESCE(metadata->>'s3Configured', 'false') = 'true'` : sql`true`}
+        AND ${requireS3Configured ? sql`COALESCE(${md}->>'s3Configured', 'false') = 'true'` : sql`true`}
         -- A memory snapshot resumes with its original vsock CID. Unlike a cold
         -- create, relocation cannot silently pick a new one without rewriting
         -- the snapshot/stop-meta and breaking CP↔guest routing. Refuse targets
@@ -1136,20 +1161,20 @@ function candidateHostsWhere(
         -- ...and family is not enough: the same CPU under a different kernel
         -- can offer a different CPUID, and CH refuses a restore that needs a
         -- feature the host lacks (cpuFeatures.ts, rig 2026-11-02: RDSEED).
-        AND ${cpuFeaturesGate(memoryImageCpuFeatures, sql`metadata`)}
+        AND ${cpuFeaturesGate(memoryImageCpuFeatures, md)}
         AND extract(epoch from now() - last_heartbeat) < 30
         -- Fail-CLOSED on missing/stale metadata: a host that didn't ship
         -- cpu_used_pct in its last heartbeat is treated as saturated.
         -- Old/broken agents stop winning bids until they're upgraded — the
         -- 30 s heartbeat-age check above already requires a fresh heartbeat,
         -- so this only excludes hosts whose agent literally omits the field.
-        AND ${hostHealthGate()}
+        AND ${hostHealthGate(md)}
         -- Over-provision guard (NEW placement only — resume/scheduleOnHost/
         -- reserveCapacity are pinned to an existing host and MUST NOT be
         -- blocked here). Refuses committing another thin-provisioned rootfs
         -- onto a host whose projected worst-case footprint would exceed a safe
         -- fraction of its REAL disk — the ENOSPC-from-overcommit fix.
-        AND ${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}`;
+        AND ${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb), md)}`;
 }
 
 /**
@@ -1171,7 +1196,7 @@ function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; 
         ? sql`(
               CASE WHEN EXISTS (
                 SELECT 1 FROM jsonb_array_elements(
-                         COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                         COALESCE(u.md->'snapshotTemplates', '[]'::jsonb)
                        ) s
                  WHERE s->>'name' = ${a.preferSnap}
               ) THEN 1 ELSE 0 END
@@ -1182,13 +1207,13 @@ function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; 
               CASE WHEN
                 ${a.preferTpl ? sql`EXISTS (
                   SELECT 1 FROM jsonb_array_elements(
-                           COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)
+                           COALESCE(u.tp, '[]'::jsonb)
                          ) p
                    WHERE p->>'name' = ${a.preferTpl}
                      AND COALESCE((p->>'hasRootfs')::boolean, false)
                 )` : sql`false`}
                 OR ${a.preferTplId
-                  ? recentTemplateMaterialization(a.preferTplId)
+                  ? recentTemplateMaterialization(a.preferTplId, sql`u.md`)
                   : sql`false`}
               THEN 1 ELSE 0 END
             )`
@@ -1201,12 +1226,12 @@ function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; 
               (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) * 100.0
                 / GREATEST(ram_total_mb * ${ramAllocRatioSql()}, 1),
               1)::float, 2)
-          * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
-          * (GREATEST(100.0 - COALESCE((metadata->>'io_pressure_pct')::float, 0), 1)::float / 100.0)
+          * GREATEST(100.0 - COALESCE((u.md->>'cpu_used_pct')::float, 100), 1)::float
+          * (GREATEST(100.0 - COALESCE((u.md->>'io_pressure_pct')::float, 0), 1)::float / 100.0)
           * random()
       )::float8 AS score
-      FROM ${hosts}
-     WHERE ${candidateHostsWhere(req, a.gpus, a.datacenters, a.exclude, a.family, a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, pool, a.guestKernel, a.memoryImageCpuFeatures, sql`TRUE`, a.ramOvercommit)}
+      FROM ${hosts} ${placementMetadata(!!a.preferTpl)}
+     WHERE ${candidateHostsWhere(req, a.gpus, a.datacenters, a.exclude, a.family, a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, pool, a.guestKernel, a.memoryImageCpuFeatures, sql`TRUE`, a.ramOvercommit, sql`u.md`)}
   `;
 }
 
