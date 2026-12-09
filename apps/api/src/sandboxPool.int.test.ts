@@ -204,6 +204,25 @@ dbTest('the keeper\'s own pass publishes the count: a retiring pooled sandbox an
   } finally { claim.mockRestore(); }
 });
 
+dbTest('a fill that comes up counts at once: the next create claims it before the keeper\'s next pass', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 1, inflight: 1000, spawnBurst: 1000, spawnRatePerS: 1000, spawnIpBurst: 1000, spawnIpRatePerS: 1000 } });
+  await post({ template: tpl });   // notes the bucket, so the keeper wants it
+  await flushDemand();
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+  // The pass finds none ready (count 0) and fills one; the fill comes up as a real pooled sandbox.
+  let filled = '';
+  const r = await keepSandboxPoolsOnce({ fill: async () => (filled = await pooled()), retire: async () => false, room: async () => ({ allocatable: 1000, free: 1000 }) });
+  expect(r.started).toBe(1);
+  for (let i = 0; i < 50 && !filled; i++) await new Promise((res) => setTimeout(res, 10));
+  await new Promise((res) => setTimeout(res, 20)); // the fill's .then settles
+  const claim = spyOn(poolModule, 'claimPooledSandbox');
+  try {
+    const rs = await Promise.all(Array.from({ length: 3 }, () => post({ template: tpl })));
+    expect(rs.filter((x) => x.body?.via === 'pool').map((x) => x.body.id)).toEqual([filled]);
+    expect(claim.mock.calls.length).toBe(1);
+  } finally { claim.mockRestore(); }
+});
+
 dbTest('a claimed name another live sandbox holds: no claim, and the pooled sandbox stays pooled', async () => {
   const id = await pooled();
   const taken = await makeSandbox(pg, { orgId: org, templateId: tpl }, { state: 'running' });
