@@ -1,0 +1,95 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-lean-launch",
+ "pr": 4378,
+ "commit": "f2266eb80767ebfee4659f50938a9e029672fd08",
+ "claim": "A granted org's browsers start Chromium with no omnibox popup WebUI renderer: on Dev its own CPU in a start's first 10 s 2260 -> 1720 ms p50, one process and 63 MB PSS fewer.",
+ "metrics": [
+  {
+   "name": "chromium_cpu_first_10s_of_a_start_p50",
+   "unit": "ms",
+   "before": 2260,
+   "after": 1720,
+   "n_before": 10,
+   "n_after": 9,
+   "where": "dev",
+   "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcleanreal.ts tpl_01M9E9NG4MV6F2PTHABTB7DTR3 10: restores of a global Dev template built from this commit's BROWSER_TEMPLATE_BUILD (wctest-lean-browser-3d8e0ae1-f897e382, the same recipe hash as browser-3d8e0ae1-f897e382) on Dev hosts, PT_BROWSER_LEAN=1 or unset alternated; utime+stime of every Chromium process 10 s after its start (wc/chromecpu.cjs). Paired difference p50 -370 ms over 9 rounds; one cold boot (no capture) left out."
+  },
+  {
+   "name": "chromium_processes_after_start",
+   "unit": "processes",
+   "before": 11,
+   "after": 10,
+   "n_before": 10,
+   "n_after": 9,
+   "where": "dev",
+   "source": "Same runs: Chromium processes in the guest; with the grant no process has --top-chrome-webui and DevTools lists no chrome://omnibox-popup.top-chrome target (before: 1 and 2 in every run)."
+  },
+  {
+   "name": "dropped_renderer_memory_pss",
+   "unit": "MB",
+   "before": 63,
+   "after": 0,
+   "n": 1,
+   "where": "dev",
+   "source": "A Dev browser of main (2 vCPU, 2 GB): its smaps_rollup in /proc of the --top-chrome-webui renderer, Pss 62911 kB, Rss 139892 kB; with the grant that process does not exist (wcleanreal.ts above)."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/image.test.ts",
+   "kind": "shell",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the file does not load: SyntaxError Export named 'LEAN_ENV' not found in image.ts (the lean lists and the supervisor's choice of them do not exist)."
+  },
+  {
+   "id": "apps/api/src/browsers/leanLaunchFlag.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/leanLaunchFlag.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the file does not load: browserLeanLaunchEnabled is not exported by config.ts."
+  },
+  {
+   "id": "verify/giga/test_browsers_lean_launch.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_lean_launch",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against main's image.ts: test_features_and_override_are_the_apis errors, LEAN_DISABLED_FEATURES is not in image.ts."
+  },
+  {
+   "id": "verify/giga/checks_browsers_lean_launch.py::browsers.lean_launch",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check browsers.lean_launch (heavy, serial; runs in the pre-prod gate)",
+   "result": "not_run",
+   "fails_without_change": false,
+   "without_change": "Not run yet: the lane runs it on this head. Its guest probe on a Dev browser of main reads the off state (features absent, 1 WebUI process, 2 omnibox targets), which the check's on verdict refuses."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "f2266eb80767ebfee4659f50938a9e029672fd08",
+   "result": "pass",
+   "detail": "This commit's browser template (recipe hash f897e382) built as a global Dev template and captured on two Dev hosts: 9 restores with PT_BROWSER_LEAN=1 ran Chromium with both features off and no top-chrome WebUI process; 10 without ran it as before.",
+   "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcleanreal.ts; template tpl_01M9E9NG4MV6F2PTHABTB7DTR3"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test browsers.lean_launch on the lane",
+   "why": "Needs this head deployed; the bench lane runs it. Recorded here once it has."
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "Not run by hand; the gate runs at release on the candidate."
+  }
+ ],
+ "rollback": "Unset limits.org_overrides[org].browserLeanLaunch (or leave flags.browser_lean_launch off, the default); revert the PR to remove the lean lists.",
+ "links": [
+  "apps/api/src/browsers/image.ts"
+ ]
+}
