@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Platinum } from '../src/index';
 import {
   __resetRegionalRoutes, callerTag, createShape, learnedCreateFallback, regionalRuntime,
-  DOWN_MS, LANDED_TTL_MS, MAX_LANDINGS, RegionalRoutes,
+  DOWN_MS, LANDED_SESSION_TTL_MS, LANDED_TTL_MS, MAX_LANDINGS, RegionalRoutes, landedTtlFor,
 } from '../src/regional';
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from '../src/errors';
 import { retryRuntime } from '../src/retry';
@@ -85,7 +85,8 @@ afterEach(() => {
   }
 });
 
-const hosted = (fetch: typeof globalThis.fetch, extra: object = {}) => new Platinum({ token: 'tok', fetch, ...extra });
+// An API key (pt_live_…): its landings last LANDED_TTL_MS. A session token's last LANDED_SESSION_TTL_MS.
+const hosted = (fetch: typeof globalThis.fetch, extra: object = {}) => new Platinum({ token: 'pt_live_tok', fetch, ...extra });
 
 describe('browser creates that name no region', () => {
   test('the first goes to the default host; once it answered us-east, the next go to us-east naming it', async () => {
@@ -101,7 +102,7 @@ describe('browser creates that name no region', () => {
     ]);
     // The body is the caller's, plus the region; the answer is the server's as is.
     expect(r.calls[1].body).toEqual({ name: 'b', region: 'us-east' });
-    expect(r.calls[1].auth).toBe('Bearer tok');
+    expect(r.calls[1].auth).toBe('Bearer pt_live_tok');
     expect([first.region, second.region, third.region]).toEqual(['us-east', 'us-east', 'us-east']);
   });
 
@@ -163,6 +164,19 @@ describe('browser creates that name no region', () => {
       `POST ${HOME}/v1/browsers`,
       `POST ${HOME}/v1/browsers`,
     ]);
+  });
+
+  test('a session token (not a pt_live_ key) re-learns after LANDED_SESSION_TTL_MS: its active organization can change', async () => {
+    const r = recorder(prod);
+    const c = new Platinum({ token: 'session-token-abc', fetch: r.fetch });
+    await c.browsers.create();
+    clock += LANDED_SESSION_TTL_MS - 1;
+    await c.browsers.create();
+    clock += 2;
+    await c.browsers.create();
+    expect(r.seen()).toEqual([`POST ${HOME}/v1/browsers`, `POST ${US}/v1/browsers us-east`, `POST ${HOME}/v1/browsers`]);
+    expect(landedTtlFor('pt_live_x')).toBe(LANDED_TTL_MS);
+    expect(landedTtlFor('session-token-abc')).toBe(LANDED_SESSION_TTL_MS);
   });
 
   test('the browser a learned create made is then reached on its region\'s host', async () => {
@@ -258,15 +272,44 @@ describe('falling back to the default host', () => {
   });
 
   test.each([
-    ['an edge 502 with no Platinum code', () => new Response('<html>502</html>', { status: 502 })],
-    ['a control plane 503', () => json(503, { code: 'no_capacity', error: 'no placeable host' })],
-    ['a control plane 500', () => json(500, { code: 'internal', error: 'boom' })],
-  ])('%s: the caller\'s body goes home once; the learned region stays', async (_n, fail) => {
+    ['a control plane 503 refusal with its code (no_capacity)', () => json(503, { code: 'no_capacity', error: 'no placeable host' })],
+    ['a 500 that says Should-Retry: true', () => new Response(JSON.stringify({ code: 'internal', error: 'x' }), { status: 500, headers: { 'should-retry': 'true' } })],
+    ['a 502 marked retryable: true', () => json(502, { code: 'upstream', error: 'x', retryable: true })],
+  ])('%s: nothing was made, so the caller\'s body goes home once; the learned region stays', async (_n, fail) => {
     const { r, c, out } = await learnedThen(fail);
     expect(out.region).toBe('us-east');
     expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/browsers us-east`, `POST ${HOME}/v1/browsers`]);
     await c.browsers.create();
     expect(r.seen()[3]).toBe(`POST ${US}/v1/browsers us-east`);
+  });
+
+  test.each([
+    ['a control plane 500 (the create may be saved)', () => json(500, { code: 'internal', error: 'boom' })],
+    ['an edge 502 with no Platinum code (the API process died mid-request)', () => new Response('<html>502</html>', { status: 502 })],
+    ['a 503 with no code (an edge, not the control plane\'s refusal)', () => new Response('<html>503</html>', { status: 503 })],
+    ['an edge 520', () => new Response('<html>520</html>', { status: 520 })],
+  ])('%s stands: a create that may have been made is never sent again', async (_n, fail) => {
+    const { r, out } = await learnedThen(fail);
+    expect(out).toBeInstanceOf(PlatinumError);
+    expect(r.calls.slice(1).filter((x) => x.origin === HOME)).toEqual([]);
+  });
+
+  test('a sandbox create saved in us-east that answers 500: exactly one sandbox is made, and the 500 is the answer', async () => {
+    const saved: string[] = [];
+    const r = recorder((c) => {
+      if (c.method !== 'POST' || c.path !== '/v1/sandboxes') return prod(c);
+      const region = c.body?.region ?? 'us-east';
+      saved.push(region);                                   // committed in us-east, whichever host took it
+      if (saved.length === 1) return prod(c);               // the learning create answers normally
+      return json(500, { code: 'internal', error: 'committed, then failed to answer' });
+    });
+    const c = hosted(r.fetch);
+    await c.sandboxes.create({ template: 'us-tpl' });
+    const out = await c.sandboxes.create({ template: 'us-tpl' }).then((v) => v, (e) => e);
+    expect(out).toBeInstanceOf(PlatinumError);
+    expect((out as PlatinumError).status).toBe(500);
+    expect(saved).toEqual(['us-east', 'us-east']);          // two creates asked for, two made: no third
+    expect(r.seen()).toEqual([`POST ${HOME}/v1/sandboxes`, `POST ${US}/v1/sandboxes us-east`]);
   });
 
   test.each([

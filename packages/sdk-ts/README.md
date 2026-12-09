@@ -80,10 +80,12 @@ region's control plane. With the default URL, the client skips that hop:
   answer's `region`: a browser lands in its organization's default browser region, a sandbox in its template's).
   Later ones, from any client in the process with the same token, go to that region's host with the region named,
   which is where the default URL would have forwarded them. Each answer is the same; the Atlantic round trip is gone.
-  What was learned steers for 10 minutes, then one create asks the default URL again. Sandbox creates with an
-  `image`, volumes, a pool, a runner, GPUs, a parent or an `Idempotency-Key` always go as written. A learned create
-  the regional host refuses for its region (`region_not_enabled`, unknown region, template not there), cannot be
-  connected to, or answers with a 5xx other than a 504 is sent, as written, to the default URL once.
+  What was learned steers for 10 minutes (1 minute for a token that is not a `pt_live_` key, whose organization can
+  change), then one create asks the default URL again. Sandbox creates with an `image`, volumes, a pool, a runner,
+  GPUs, a parent or an `Idempotency-Key` always go as written. A learned create the regional host refuses for its
+  region (`region_not_enabled`, unknown region, template not there), cannot be connected to, or refuses before doing
+  any work (a 503 with its own code, or a 5xx marked retryable) is sent, as written, to the default URL once. Any
+  other 5xx stands: the create may have been made.
   `PLATINUM_REGIONAL_CREATES=0` turns this part off alone;
 - lists, templates, keys, billing, profiles and webhooks stay on the default URL.
 
