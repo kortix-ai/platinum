@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createPhaseClock } from './createPhaseClock';
@@ -154,4 +154,17 @@ test('prepareMounts charges its steps in order, on the create clock', () => {
     return i;
   });
   expect([...order].sort((a, b) => a - b)).toEqual(order);
+});
+
+describe('note: overlapping work shown, never summed', () => {
+  test('notes print after the phases as name~=ms and leave the phase sum equal to the total', () => {
+    let t = 0;
+    const c = createPhaseClock(() => t);
+    t = 10; c.note('admit', 8); c.note('resv', 10);
+    c.mark('reserve');
+    t = 25; c.mark('commit');
+    c.note('bad', Number.NaN); c.note('neg', -1);
+    expect(c.line()).toBe('total=25 reserve=10 commit=15 admit~=8 resv~=10');
+    expect(c.phases().reduce((n, [, ms]) => n + ms, 0)).toBe(25);
+  });
 });

@@ -6630,19 +6630,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Owned by the request, not a transaction callback: read-only backend and
     // connection retries must never acquire a second admission/reservation.
     const acquireGates = () => gates ??= (async (): Promise<Response | null> => {
+      // The two halves of `reserve`, side by side, each timed to when it settled (timing.note: shown, not summed),
+      // so a burst's reserve queue says which half it is: the org admission or the host reservation.
+      const reserveT0 = performance.now();
+      const settledAt = (name: string) => () => timing.note(name, performance.now() - reserveT0);
       const [admission, reservation] = await Promise.allSettled([
         (async () => {
           if (!skipSpawnLock) return null;
           const pool = effectiveOrgPool(auth.orgId, await regionSupply());
+          settledAt('supply')();
           return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
           });
-        })(),
+        })().finally(settledAt('admit')),
         // An org with spawnFewerRoundTrips gets the reserved host's facts back
         // from the reservation itself (reservedFactsAttempt, in the transaction).
-        reserveEarly ? reserveHost(fewerRoundTrips ? { ...unpinnedPlacement(undefined, null), returnHostFacts: true } : unpinnedPlacement(undefined, null))
-          : Promise.resolve(undefined),
+        (reserveEarly ? reserveHost(fewerRoundTrips ? { ...unpinnedPlacement(undefined, null), returnHostFacts: true } : unpinnedPlacement(undefined, null))
+          : Promise.resolve(undefined)).finally(settledAt('resv')),
       ]);
       if (reservation.status === 'fulfilled') early = reservation.value;
       const adm = admission.status === 'fulfilled' ? admission.value : null;
