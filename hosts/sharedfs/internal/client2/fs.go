@@ -371,6 +371,12 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 			req.Mtime = mt.UnixNano()
 		}
 	}
+	if req.Set == wire2.SetMtime {
+		if fd := c.fileIf(n.ino); fd != nil && fd.foldMtime(req.Mtime) {
+			c.stats.mtimeFolded.Add(1)
+			req.Set = 0
+		}
+	}
 	if req.Set != 0 {
 		if _, errno := c.setattrEntry(req); errno != 0 {
 			if errno == syscall.ENOENT && c.goneAttr(n.ino) != nil {

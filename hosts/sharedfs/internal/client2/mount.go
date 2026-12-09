@@ -293,6 +293,7 @@ func (c *Client) Stats() map[string]any {
 		"resyncs": c.stats.resyncs.Load(), "keep_cache_opens": c.stats.keepCache.Load(), "page_runs": c.stats.pageRuns.Load(), "c1_known": c.stats.c1Known.Load(), "c1_kept": c.stats.c1Kept.Load(),
 		"open_getattrs":  c.stats.openGetattr.Load(),
 		"replaced_attrs": c.stats.replacedAttr.Load(),
+		"mtime_folded":   c.stats.mtimeFolded.Load(),
 		"leases":         c.stats.leases.Load(), "releases": c.stats.releases.Load(), "recalls": c.stats.recalls.Load(), "trash_rotations": c.stats.trashRotations.Load(),
 		"local_ops": c.stats.localOps.Load(), "batches": c.stats.batches.Load(), "batch_fails": c.stats.batchFails.Load(),
 		"lost_ops_reported": c.stats.lostOps.Load(), "cancelled_ops": c.stats.cancelled.Load(),

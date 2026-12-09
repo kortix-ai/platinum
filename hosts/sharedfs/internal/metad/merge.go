@@ -253,6 +253,9 @@ func (s *Server) mergePlan(c *txc, in *wire2.Inode, size int64, r *wire2.Req, ds
 		cur = l
 	}
 	var jobs []*mergeJob
+	// zero chunks this plan stored, by length: claimed once a plan, not once
+	// a chunk (a file grown by 1 TiB names one chunk of zeros 262144 times)
+	zeros := map[int64]string{}
 	for i, d := range want {
 		j := &mergeJob{k: mergeKey{i: i, ln: min(cs, size-int64(i)*cs)}, rs: d.rs, data: d.data}
 		if inline && i == 0 {
@@ -266,13 +269,16 @@ func (s *Server) mergePlan(c *txc, in *wire2.Inode, size int64, r *wire2.Req, ds
 			continue
 		}
 		if len(d.rs) == 0 && j.k.cur == "" && j.curB == nil {
-			zs, err := c.v.chunks()
-			if err != nil {
-				return nil, nil, fail(wire2.EIO, "merge: zero chunk: %v", err)
-			}
-			sha, err := s.zeroChunk(zs, j.k.ln)
-			if err != nil {
-				return nil, nil, fail(wire2.EIO, "merge: zero chunk: %v", err)
+			sha, ok := zeros[j.k.ln]
+			if !ok {
+				zs, err := c.v.chunks()
+				if err != nil {
+					return nil, nil, fail(wire2.EIO, "merge: zero chunk: %v", err)
+				}
+				if sha, err = s.zeroChunk(zs, j.k.ln); err != nil {
+					return nil, nil, fail(wire2.EIO, "merge: zero chunk: %v", err)
+				}
+				zeros[j.k.ln] = sha
 			}
 			h, _ := clist.Parse(sha)
 			ents = append(ents, clist.Ent{I: i, H: h})
@@ -446,23 +452,18 @@ func (p *pendMerge) result() string {
 	return ""
 }
 
-// zeroChunk: the name of ln zero bytes, stored (once per length).
+// zeroChunk: the name of ln zero bytes, stored. Stored on every use, never
+// named from a cache: a file naming it relies on it as on a dedupe hit, so
+// each use claims it (recipes.go). putRaw of bytes the store holds is that
+// claim: it refreshes an old recipe, puts back one the sweep took, and
+// stores again a local copy that is gone. Once a merge plan a length
+// (mergePlan): a chunk of a file grown with no bytes written in it.
 func (s *Server) zeroChunk(cs *ChunkStore, ln int64) (string, error) {
-	k := zeroKey{cs.org, ln}
-	if v, ok := s.zeros.Load(k); ok {
-		return v.(string), nil
-	}
+	s.stats.zeroClaims.Add(1)
 	b := make([]byte, ln)
 	sha := shaHex(b)
 	if err := cs.putRaw(sha, b); err != nil {
 		return "", err
 	}
-	s.zeros.Store(k, sha)
 	return sha, nil
-}
-
-// zeroKey names a stored zero chunk: its store's org and its length.
-type zeroKey struct {
-	org string
-	ln  int64
 }

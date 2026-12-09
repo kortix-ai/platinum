@@ -132,6 +132,7 @@ import * as dbClient from '../db/client';
 import { db } from '../db/client';
 import { LIVE_POLL_DB_MAX } from '../db/poolSize';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
+import { screenPathLike } from '../../../edge/src/directRouting';
 import { createWsBudget, rateLimitedBudgetLog } from '../../../edge/src/wsBudget';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { isCurrent, restrictedRecord } from './restrictedGate';
@@ -772,14 +773,9 @@ const refused = (reason: string, status = 404) => new Response('Live link refuse
   status, headers: { 'x-pt-edge-verdict': `live-${reason}`, 'cache-control': 'no-store' },
 });
 
-/** A path the guest could take for its display stream. The guest takes SCREEN_PATH exactly as it
- *  receives it (guest/screen.cjs); this judges loosely (any `.pt` segment, any case, decoded), so
- *  no spelling an edge or a proxy might normalize on the way reaches the screen unchecked. */
-export function screenPathLike(pathname: string): boolean {
-  let p = pathname;
-  for (let i = 0; i < 3; i++) { try { const d = decodeURIComponent(p); if (d === p) break; p = d; } catch { break; } }
-  return /(^|[/\\])\.pt([/\\?#;]|$)/i.test(p);
-}
+/** A path the guest could take for its display stream: the edge's rule (apps/edge/src/directRouting.ts),
+ *  shared so the host edge's direct listener refuses exactly what this relay refuses. */
+export { screenPathLike };
 
 /** An upgrade toward a browser's display stream that carries no live link (a preview token in the
  *  query or a header): refused, before any edge leg. Null for anything else. */

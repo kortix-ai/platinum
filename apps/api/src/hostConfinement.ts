@@ -105,6 +105,12 @@ const ALLOWED: Route[] = [
   // direct tcp exposures of the sandboxes placed on it and reports their
   // activity. Pinned to the caller's own id by hostSelfGuard.
   'POST /internal/hosts/:hostId/tcp-bindings',
+  // Direct routing (apps/edge/src/directListener.ts): the host's EDGE asks whether a direct
+  // request is admitted, and reports its open direct sockets and what it served. Pinned to the
+  // caller's own id by hostSelfGuard; every decision compares the sandbox's host with it.
+  'POST /internal/hosts/:hostId/direct-admit',
+  'POST /internal/hosts/:hostId/direct-sync',
+  'GET /internal/hosts/:hostId/direct-fleet',
   // The host's runner cache (apps/runner-cache): which runner VM is at a guest
   // address on this host. Pinned to the caller's own id by hostSelfGuard.
   'POST /internal/hosts/:hostId/runner-cache/binding',
