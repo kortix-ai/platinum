@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -63,6 +64,12 @@ func (c *Client) kernelSync(fd *fileData) {
 			}
 			c.selfMu.Unlock()
 		}()
+		if h := kernelSyncHook.Load(); h != nil {
+			if err := (*h)(fd.ino); err != nil {
+				done <- err
+				return
+			}
+		}
 		done <- syncPath(filepath.Join(c.cfg.Mountpoint, p), fd.ino)
 	}()
 	select {
@@ -71,15 +78,22 @@ func (c *Client) kernelSync(fd *fileData) {
 			return
 		}
 		c.vlogf("kernel sync ino=%d %s: %v (invalidating instead)", fd.ino, p, err)
-	case <-time.After(kernelSyncWait):
-		c.logf("kernel sync ino=%d %s: no answer in %v (invalidating instead)", fd.ino, p, kernelSyncWait)
+	case <-time.After(time.Duration(kernelSyncWait.Load())):
+		c.logf("kernel sync ino=%d %s: no answer in %v (invalidating instead)", fd.ino, p, time.Duration(kernelSyncWait.Load()))
 	}
 	// the path is not the file any more, or the kernel did not answer:
 	// write back what is dirty at least
 	kn.NotifyContent(0, 0)
 }
 
-const kernelSyncWait = 2 * time.Second
+// kernelSyncWait (ns) bounds the wait in line; kernelSyncHook runs ahead
+// of each sync (tests: a sync that fails or is slow).
+var (
+	kernelSyncWait atomic.Int64
+	kernelSyncHook atomic.Pointer[func(ino uint64) error]
+)
+
+func init() { kernelSyncWait.Store(int64(2 * time.Second)) }
 
 // syncPath fsyncs the file at p if it is inode ino.
 func syncPath(p string, ino uint64) error {
