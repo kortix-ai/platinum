@@ -2,8 +2,8 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "sdk-create-503-once",
  "pr": 4377,
- "commit": "b0c96dbdd9867ee00cabf6ed44b2302c2424cd3d",
- "claim": "Both SDKs stop re-sending a create the API saved and answered 503: on Prod one sandboxes.create that got 503 tcp_ports_exhausted made 4 sandboxes, now 1.",
+ "commit": "789ce5a5e5f1099e0dc7cb3e2ef11887810f9dea",
+ "claim": "A create the API saved and answered 503 is sent once (one sandbox, not 4); a database drop before its COMMIT is marked retryable, so it is still re-sent and succeeds.",
  "metrics": [
   {
    "name": "Prod: sandboxes one Python sandboxes.create made, answered 503 tcp_ports_exhausted after its save",
@@ -132,6 +132,21 @@
    "without_change": "FAIL in run 20261209T210412-719ae4: 4 sandboxes for one call"
   },
   {
+   "id": "apps/api/src/api/sandboxes.create-drop-retry.int.test.ts: SDK against the create handler and apiOnError",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=<throwaway migrated Postgres> bun test src/api/sandboxes.create-drop-retry.int.test.ts (bun 1.3.14): 11 pass, the TS SDK driving the real handler",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's apiOnError.ts: the before-COMMIT case fails (a drop on all 3 server attempts answers an unmarked 503 and the SDK, now strict, stops: no sandbox); with gh/main's sdk-ts src: both after-COMMIT cases fail (the SDK sends the create again after a COMMIT whose answer was lost)"
+  },
+  {
+   "id": "apps/api/src/createCommit.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/createCommit.test.ts: a dropped connection or a deadlock before a tracked create's COMMIT answers 503 retryable with Should-Retry: true; after it, or on an untracked route, unmarked",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
    "id": "packages/sdk-ts/test/retry.test.ts: create POSTs and 503",
    "kind": "unit",
    "command": "cd packages/sdk-ts && bun test test/retry.test.ts (bun 1.3.14, fake fetch)",
@@ -169,6 +184,13 @@
    "result": "pass",
    "detail": "sdk.create_503_once and sdk.create_503_once_ts against Prod bench-lab: each SDK at this commit made one sandbox for one create call the API saved and answered 503 tcp_ports_exhausted; gh/main's made 4",
    "source": "giga runs 20261209T210404-13e538 (after) and 20261209T210412-719ae4 (before)"
+  },
+  {
+   "kind": "ci",
+   "commit": "789ce5a5e5f1099e0dc7cb3e2ef11887810f9dea",
+   "result": "pass",
+   "detail": "The server half at this commit: the create drop-retry integration file (11 pass, a migrated Postgres 17), the createCommit unit tests, apiOnError's tests, the browser and sandbox create test files, infra/ci guards; apps/api tsc clean",
+   "source": "bun test (apps/api) against a throwaway database on the local Postgres, bun test infra/ci"
   }
  ],
  "not_measured": [
@@ -179,6 +201,14 @@
   {
    "what": "how often these 503s reached customers",
    "why": "the API logs answers, not the SDK's re-sends; a duplicate shows as a second create from the same key a second later, which no current report isolates"
+  },
+  {
+   "what": "the share of Prod create 503s that came before COMMIT",
+   "why": "the API did not record which side of COMMIT a dropped connection fell on before this change; from its release the retryable answers are countable by their error text"
+  },
+  {
+   "what": "a pre-prod gate run and a live-dev eval of the server half",
+   "why": "apps/api/src changes reach Dev on merge and the lane through the release gate, which runs sdk.create_503_once and sdk.create_503_once_ts with the rest of the release; a development agent does not dispatch either"
   }
  ],
  "rollback": "git revert of the merge commit; no flag, no server or schema change",
@@ -187,6 +217,7 @@
   "packages/sdk-py/platinum/_retry.py",
   "apps/api/src/api/sandboxes.ts",
   "apps/api/src/apiOnError.ts",
-  "apps/api/src/browsers/service.ts"
+  "apps/api/src/browsers/service.ts",
+  "apps/api/src/createCommit.ts"
  ]
 }
