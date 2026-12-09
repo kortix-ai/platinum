@@ -1179,7 +1179,7 @@ function forgetBatcher() {
   };
   return {
     add: (volumeId: string, path: string) => {
-      pending.push({ volumeId, path, deletedAt: new Date() });
+      pending.push({ volumeId, path, deletedAt: new Date(Date.now()) }); // the time the file went, for forgetDeleted: no row is deleted here
       if (pending.length >= FORGET_BATCH_KEYS) send();
     },
     flush: async () => { if (pending.length) send(); await Promise.all(inFlight); },
