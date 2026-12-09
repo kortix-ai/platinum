@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "org-default-pool",
   "pr": 4364,
-  "commit": "b5b746f69d4ef7d7e695975504f12ea1f03ac3a3",
+  "commit": "5c65343162245e8a2a45af56c13df531fc485d71",
   "claim": "With a granted defaultPool, an org's creates that name no pool land in that pool (general when full). Prod, same benches: fs-io 62.1 -> 76.2, rootfs 64.1 -> 76.2.",
   "metrics": [
     {
@@ -51,6 +51,22 @@
       "without_change": "defaultPoolFrom does not exist on main: the file fails to import it."
     },
     {
+      "id": "apps/api/src/sandboxPool.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54322/pt_defpool_328731 bun test src/sandboxPool.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against main's sandboxPool.ts, 'a claim takes only a sandbox filled under its org's placement pool now' fails: Expected not \"pool\" (a sandbox pooled for the general fleet was claimed by an org whose default is now a dedicated pool). With the change: 15 pass."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.inheritedPool.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.inheritedPool.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "inheritedPoolFrom does not exist on main (a copy re-asked its source's pool whatever the grant): the file fails to import it."
+    },
+    {
       "id": "verify/giga/checks_org_default_pool.py::sandbox.org_default_pool",
       "kind": "giga",
       "command": "cd verify/giga && python3 giga.py run --target lane --only sandbox.org_default_pool",
@@ -62,9 +78,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "b5b746f69d4ef7d7e695975504f12ea1f03ac3a3",
+      "commit": "5c65343162245e8a2a45af56c13df531fc485d71",
       "result": "pass",
-      "detail": "Local CI-equivalent run: sandboxes.pool integration 11 pass (twice), hostPools unit 14, sandboxPool + createPhaseClock + guard tests 67, config override-field tests 54, verify/giga pytest 1424 + test_org_default_pool 3, tsc --noEmit exit 0.",
+      "detail": "Local CI-equivalent run on this commit: 144 pass across sandboxes.pool + sandboxPool integration, sandboxPool, hostPools, inheritedPool, config override-field, openapi, createPhaseClock and guard tests; verify/giga pytest 1424 (+ test_org_default_pool 4); tsc --noEmit exit 0.",
       "source": "cd apps/api && bunx tsc -p . --noEmit && bun test src/hostPools.test.ts src/config.validate.test.ts && DATABASE_URL=... bun test src/api/sandboxes.pool.int.test.ts; cd verify/giga && python3 -m pytest -q"
     }
   ],
@@ -76,6 +92,10 @@
     {
       "what": "live-dev eval and pre-prod gate run",
       "why": "Off by default (no org has defaultPool). It reaches Dev on merge and is enabled per org afterwards."
+    },
+    {
+      "what": "create latency of a defaulted create",
+      "why": "A defaulted create has two placement tiers (its pool, then general), so it takes the regular create path, not the one-tier terminal-gates path: the same as an explicit pool with fallback 'any' today."
     }
   ],
   "rollback": "Unset the org's default (PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"defaultPool\"]}): its next creates go to the general fleet. Or revert the PR."
