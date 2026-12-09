@@ -850,12 +850,22 @@ umask 022
 # platinum-edge-env-sync unit re-renders it from the per-host key the agent
 # adopts on its first register (post-reboot) and restarts the edge.
 bash infra/scripts/render-edge-env.sh /etc/platinum/host.env /etc/platinum/edge-proxy.env
+# With the edge's units, the direct listener's (apps/edge/src/directListener.ts), its
+# OnFailure alert, its watchdog and the fleet addresses' timer, as host-install.sh
+# installs them. Installed only: the listener runs once an operator turns direct
+# routing on for this host.
 install -m 0644 \\
   infra/systemd/platinum-edge-proxy.service \\
   infra/systemd/platinum-edge-proxy-alert.service \\
   infra/systemd/platinum-edge-env-sync.service \\
   infra/systemd/platinum-edge-watchdog.service \\
   infra/systemd/platinum-edge-watchdog.timer \\
+  infra/systemd/platinum-edge-direct.service \\
+  infra/systemd/platinum-edge-direct-alert.service \\
+  infra/systemd/platinum-edge-direct-watchdog.service \\
+  infra/systemd/platinum-edge-direct-watchdog.timer \\
+  infra/systemd/platinum-direct-fleet.service \\
+  infra/systemd/platinum-direct-fleet.timer \\
   /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable platinum-edge-proxy platinum-edge-env-sync
@@ -874,6 +884,13 @@ echo "[install] edge-proxy active on :${edgePort} (loopback HTTP \$(curl -sS -o 
 # stops answering routed requests. Armed only once the edge is up.
 systemctl enable --now platinum-edge-watchdog.timer \\
   || echo "[install] WARN platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
+# The direct listener's watchdog idles while the listener is off. The fleet addresses'
+# timer is WantedBy= the listener, so enabling it only links it there: it runs where
+# the listener runs. Neither enables the listener.
+systemctl enable --now platinum-edge-direct-watchdog.timer \\
+  || echo "[install] WARN platinum-edge-direct-watchdog.timer not enabled: a hung or failed direct listener on this host will not be restarted"
+systemctl enable platinum-direct-fleet.timer \\
+  || echo "[install] WARN platinum-direct-fleet.timer not linked under the direct listener"
 
 ` : '';
   const deployKeyStage = hostDeployKeyStage(process.env.PT_HOST_DEPLOY_PUBKEY);
