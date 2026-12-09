@@ -253,7 +253,7 @@ describe('a start whose env is big', () => {
     const claim = src.slice(src.indexOf('const claim = async () => {'), src.indexOf('const answer = '));
     const at = (s: string) => claim.indexOf(s);
     // The claim answers within hosts.poll_claim_deadline_ms (hostCommandClaim.ts claimHostCommandsWithin).
-    expect(at('const { rows: claimed, late } = await claimHostCommandsWithin(id, max, pollClaimDeadlineMs());')).toBeGreaterThan(0);
+    expect(at('const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs')).toBeGreaterThan(0);
     expect(at('const refs = await attachArchiveRefs(claimed);')).toBeGreaterThan(at('claimHostCommandsWithin'));
     expect(at('const out = await attachEnvByRef(refs);')).toBeGreaterThan(at('attachArchiveRefs'));
     expect(claim).toContain('return out;');
