@@ -196,7 +196,7 @@ class FakeCtx:
         self.notes.append(msg)
 
 
-def run(world, key=True, first=0.05):
+def run(world, key=True, first=0.05, pauses=None):
     ctx = FakeCtx(world, key)
     dropped = []
     with mock.patch.object(te, "shared_template", lambda c: ("tpl_synthetic_src", "giga-deep-synthetic")), \
@@ -204,7 +204,7 @@ def run(world, key=True, first=0.05):
             mock.patch.object(te, "upload_presigned", lambda c, u, d: None), \
             mock.patch.object(te, "wait_template", lambda c, t, s: "ready"), \
             mock.patch.object(te, "drop_template", lambda c, t: dropped.append(t) or (200, {})), \
-            mock.patch.object(te.core, "request_pause", lambda *a, **k: None), \
+            mock.patch.object(te.core, "request_pause", lambda c, s, *a, **k: pauses.append(s) if pauses is not None else None), \
             mock.patch.object(te, "PATCH_MB", 0), mock.patch.object(te, "FIRST_DELAY_S", first), \
             mock.patch.object(te, "MIN_DELAY_S", 0.0125), mock.patch.object(te, "MAX_DELAY_S", 0.4), \
             mock.patch.object(te, "SETTLE_S", 1):
@@ -284,6 +284,17 @@ class DeleteDuringMaterialize(unittest.TestCase):
         self.assertEqual(ctx.metrics.get("exercised_attempt"), 2)
         # aimed 1.2 s later (picked 0.05 s after the DELETE, materialization 0.5..2.0 s), held to MAX_DELAY_S 0.4
         self.assertEqual(ctx.metrics.get("delete_after_s"), 0.4)
+
+    def test_the_flag_goes_on_once_for_every_attempt_and_back_once(self):
+        # Gate of 2026-12-09: six attempts each turned the flag on (a 25 s config refresh) and off again; 363 s.
+        w = World(["early", "early", "serialized"])
+        pauses = []
+        ctx, _, err = run(w, pauses=pauses)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics.get("exercised_attempt"), 3)
+        self.assertEqual(w.flag_at_delete, [True, True, True])
+        self.assertEqual(w.config_calls, [PREWARM_OFF, ("PUT", True), ("DELETE", None), PREWARM_UNSET])
+        self.assertEqual(pauses, [te.CONFIG_REFRESH_S, te.CONFIG_REFRESH_S])  # prewarm off, the flag's one turn-on
 
     def test_a_late_eviction_sends_the_next_delete_sooner(self):
         w = World(["late", "serialized"])
