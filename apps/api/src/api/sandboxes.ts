@@ -61,7 +61,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { bucketKey, claimMayFind, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted } from '../sandboxPool';
+import { bucketKey, claimMayFind, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted, type ClaimedRoute } from '../sandboxPool';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -111,7 +111,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -3877,6 +3877,24 @@ function storeExecRoute(id: string, p: ExecRoutePrime): void {
   primeSandboxRegion(id, route.host_region ?? row.region ?? null);
 }
 
+/**
+ * flags.exec_route_prime for a warm-pool claim (POST /v1/sandboxes answered from the org's pool): the claimed
+ * sandbox has been running since it was pooled, so no host report primes it, and its first exec waited for the
+ * same three reads in a row a fresh one did (prod 2026-12-09, a bench org: first exec 93-118 ms in the control
+ * plane against ~50 ms for the next ones). The claim's own statement returned the host address and region at its
+ * commit (sandboxPool.ts Claimed.route): stored as the dial and the region router would have read them, for their
+ * own TTLs. The row is read now, without waiting, through the same fenced load the exec does (loadSbxCached), so
+ * the exec that follows the 201 finds it; a lifecycle write after the claim wins as for any read.
+ */
+function primeClaimedExecRoute(auth: AuthCtx, id: string, route: ClaimedRoute): void {
+  forgetProxyRoute(id);
+  try { primeReadinessProxy(id, route); } catch { /* a host outside this region: the dial's own lookup refuses it */ }
+  primeSandboxRegion(id, route.host_region ?? null);
+  const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
+  sbxFence.load(id, () => sandboxLiteRowById(auth, id),
+    (row) => { if (row && sbxCache.size < 10_000) sbxCache.set(key, { row, expires: Date.now() + CACHE_TTL_MS }); }).catch(() => {});
+}
+
 /** A host report moved `id` off running: drop the row and the address an earlier prime may hold. */
 export function dropExecRoute(id: string): void {
   invalidateSbx(id);
@@ -6216,11 +6234,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
         autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
         caps: effectiveOrgPool(auth.orgId, await regionSupply()),
+        withRoute: execRoutePrimeEnabled(auth.orgId),
       }).catch((e) => { console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
       if (claimed) {
         timing.mark('pool_claim');
         // A row cached while it was pooled would answer the caller's first exec or files 404 (pooledBrowserSandbox).
         invalidateSbx(claimed.id);
+        if (claimed.route) primeClaimedExecRoute(auth, claimed.id, claimed.route);
         kickSandboxPool();
         await audit(auth, 'sandbox.create', claimed.id, c);
         fireForget('webhook.sandbox.created.pool', import('../webhookEmitter').then(({ fireWebhook }) =>
