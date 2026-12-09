@@ -158,6 +158,7 @@ mkdir -p "$CONF"
 		X-Content-Type-Options nosniff
 		+Content-Security-Policy "frame-ancestors https://platinum.dev https://www.platinum.dev https://app.platinum.dev"
 		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		X-Robots-Tag "noindex, nofollow"
 	}
 	reverse_proxy 127.0.0.1:3000 {
