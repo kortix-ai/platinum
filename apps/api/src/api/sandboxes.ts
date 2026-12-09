@@ -142,6 +142,7 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
+import { trackCreateCommit } from '../createCommit';
 import type { ServiceMetadata } from '../compat/core/dispatch';
 import { browserPreferHostIds } from '../browsers/preferHosts';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
@@ -5064,6 +5065,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // A `runner` body is the wrapper's (runners/apiRunner.ts): it becomes an ordinary create body, and the create below is unchanged.
   .post('/', (c) => withRunnerCreate(c, async () => {
     const auth = c.get('auth');
+    // Where this create's point of no return is (createCommit.ts): a database
+    // failure before it answers 503 `retryable: true`, one after it does not.
+    // The sandbox row is written only in the spawn transaction below, or taken
+    // by a warm-pool claim: `sent` once either may have reached the database.
+    const createCommit = trackCreateCommit(c as any);
+    let poolClaimSent = false;
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // One [create-timing] line per cold create; see createPhaseClock.ts.
     const timing = createPhaseClock();
@@ -6211,12 +6218,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const bucket = { templateId: tpl.id, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, region: poolBucketRegion };
       noteDemand(auth.orgId, bucket);
       // An org with windows only has nothing pooled outside them: no claim, so no admission lock taken for nothing.
-      const claimed = !claimMayFind(auth.orgId, bucket, Date.now()) ? null : await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
-        name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
-        autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
-        autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
-        caps: effectiveOrgPool(auth.orgId, await regionSupply()),
-      }).catch((e) => { console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
+      // A claim that fails may still have taken a pooled sandbox for this org (its answer lost): from the
+      // moment it is sent this create may exist (createCommit). One that answers "none" took nothing.
+      let claimFailed = false;
+      const claimed = !claimMayFind(auth.orgId, bucket, Date.now()) ? null : await (async () => {
+        const caps = effectiveOrgPool(auth.orgId, await regionSupply());
+        poolClaimSent = true; createCommit.sent = true;
+        const got = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
+          name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
+          autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
+          autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
+          caps,
+        }).catch((e) => { claimFailed = true; console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
+        if (!got && !claimFailed) { poolClaimSent = false; createCommit.sent = false; }
+        return got;
+      })();
       if (claimed) {
         timing.mark('pool_claim');
         // A row cached while it was pooled would answer the caller's first exec or files 404 (pooledBrowserSandbox).
@@ -6712,11 +6728,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
       spawnBodyDone = false;
       spawnCommitDispatched = false;
+      // A re-run follows only a proven rollback (alsoRetry below): nothing of the last attempt stands.
+      createCommit.sent = poolClaimSent;
       committedAudit = undefined;
       committedMountsRead = undefined;
       committedSecretsRead = undefined;
       const r = await fn(...a);
       spawnBodyDone = true;
+      createCommit.sent = true;   // COMMIT follows: a drop from here may have kept the sandbox
       return r;
     };
     const spawnBurst = orgSpawnBurstQueue(auth.orgId);
@@ -7572,6 +7591,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Keep the ordinary entry point for its existing failure/retry hooks.
       const dispatchingCommit = () => {
         spawnCommitDispatched = true;
+        createCommit.sent = true;
         const tail = createAuditTail(c, sbxId);
         // The live response SELECT follows COMMIT, not a precommit snapshot.
         // Waiting creates still read after their wait and host mount reports.

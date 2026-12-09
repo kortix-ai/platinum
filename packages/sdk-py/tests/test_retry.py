@@ -168,7 +168,6 @@ SAVED = {"error": "committed, then failed to answer", "sandbox_id": "sbx_1"}
     ("tcp_ports_exhausted", lambda c: c.sandboxes.create(template="t", expose=[{"port": 22, "protocol": "tcp"}])),
     ("unavailable", lambda c: c.sandboxes.create(template="t")),
     ("browser_not_ready", lambda c: c.browsers.create()),
-    ("unavailable", lambda c: c.volumes.create("v")),
     ("no_capacity", lambda c: c.sandboxes.create(template="t")),
 ])
 def test_a_create_503_that_may_follow_the_save_is_sent_once(fake_clock: List[float], code: str, call: Any) -> None:
@@ -192,6 +191,25 @@ def test_async_create_503_unavailable_is_sent_once() -> None:
     with pytest.raises(PlatinumError):
         call_async(h, "POST", "/v1/sandboxes", json={"template": "t"})
     assert len(bodies) == 1
+
+
+@pytest.mark.parametrize("call,made", [
+    (lambda c: c.sandboxes.create(template="t"), {"id": "sbx_1", "state": "running", "host_id": "h"}),
+    (lambda c: c.browsers.create(), {"id": "brw_1", "status": "running"}),
+])
+def test_a_database_failure_before_a_creates_commit_is_sent_again_and_succeeds(call: Any, made: Any) -> None:
+    before = j(503, {"code": "unavailable", "error": "database connection reset, retry (before the create was saved)", "retryable": True},
+               {"should-retry": "true"})
+    h, bodies = server([before, j(201, made)])
+    out = call(sync(h))
+    assert (out.id if hasattr(out, "id") else out["id"]) == made["id"]
+    assert len(bodies) == 2
+
+
+def test_a_create_route_the_api_does_not_track_yet_keeps_the_old_rule() -> None:
+    h, bodies = server([j(503, {"code": "unavailable", "error": "database connection reset, retry"}), j(201, {"id": "vol_1", "name": "v"})])
+    sync(h).volumes.create("v")
+    assert len(bodies) == 2
 
 
 def test_a_create_503_marked_retryable_is_sent_again() -> None:

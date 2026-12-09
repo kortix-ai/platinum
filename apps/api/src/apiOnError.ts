@@ -13,10 +13,25 @@ import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
 import { captureException } from './observability';
 import { isReadOnlyDbError, isDatabaseUnavailableError, isTransientDbConnectionError } from './dbErrors';
 import { maybeLogDbBlockers } from './dbBlockers';
+import { createNotSent } from './createCommit';
 import { isRpcReplyTooLarge } from './api/guestFileErrors';
 
 // ASYNC. The overload branch below awaits the shed brake; Hono resolves a
 // promise returned from onError exactly as it does from a handler.
+// A database failure answered 503 `unavailable`. On a tracked create that has
+// sent nothing that can keep it (createCommit.ts: the drop came before its
+// COMMIT), the transaction rolled back and the same request is safe to send
+// again: said so, in the header and the body, which is what the SDKs act on for
+// a create (they no longer re-send an unmarked one: it can be a COMMIT that
+// landed with its acknowledgement lost). Anything else answers as before.
+function dbUnavailable(c: any, error: string): Response {
+  if (createNotSent(c)) {
+    c.header('Should-Retry', 'true');
+    return c.json({ error: `${error} (before the create was saved)`, code: 'unavailable', retryable: true }, 503);
+  }
+  return c.json({ error, code: 'unavailable' }, 503);
+}
+
 export async function apiOnError(err: any, c: any): Promise<Response> {
   // Statement timeout / lock timeout: snapshot what was blocking (background,
   // rate-limited, never throws).
@@ -125,7 +140,7 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
   // both, in dbErrors.isTransientDbConnectionError.
   if (isTransientDbConnectionError(err)) {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
-    return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
+    return dbUnavailable(c, 'database connection reset, retry');
   }
   // Read-only database. Server-side Postgres error (SQLSTATE 25006), returned
   // when the connected node is a standby in recovery or has
@@ -160,7 +175,7 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
       const auth = c.get('auth') as AuthCtx | undefined;
       captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbReadOnly: true });
     } catch { /* enrichment must never mask the original error */ }
-    return c.json({ error: 'database is read-only, retry', code: 'unavailable' }, 503);
+    return dbUnavailable(c, 'database is read-only, retry');
   }
   // The rest of the "the database could not serve this" classes: connection
   // exception (08), insufficient resources (53), operator intervention (57 —
@@ -176,7 +191,7 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
       captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbUnavailable: err?.code });
     } catch { /* enrichment must never mask the original error */ }
     c.header('Retry-After', String(shedRetryAfterSeconds()));
-    return c.json({ error: 'database unavailable, retry', code: 'unavailable' }, 503);
+    return dbUnavailable(c, 'database unavailable, retry');
   }
   // A deadlock (40P01) that outlived its retries (db/retry.ts withRetry): the
   // transaction rolled back whole and the same request can succeed, so the
@@ -189,7 +204,7 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
       captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbDeadlock: true });
     } catch { /* enrichment must never mask the original error */ }
     c.header('Retry-After', '1');
-    return c.json({ error: 'deadlock detected, retry', code: 'unavailable' }, 503);
+    return dbUnavailable(c, 'deadlock detected, retry');
   }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything

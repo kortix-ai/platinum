@@ -129,6 +129,7 @@ test('an abort during the wait stops the retries', async () => {
 describe('create POSTs and 503', () => {
   const saved503 = (code: string) => () => json(503, { code, error: 'committed, then failed to answer', sandbox_id: 'sbx_1' });
   const made = (s: { bodies: string[] }) => s.bodies.length;
+  const made_ = made;
 
   test.each([
     ['sandboxes.create({ expose }) answered 503 tcp_ports_exhausted (created without its exposures)', 'tcp_ports_exhausted',
@@ -137,8 +138,6 @@ describe('create POSTs and 503', () => {
       (c: Platinum) => c.sandboxes.create({ template: 't' })],
     ['browsers.create answered 503 browser_not_ready (the browser is kept)', 'browser_not_ready',
       (c: Platinum) => c.browsers.create()],
-    ['volumes.create answered 503 unavailable', 'unavailable',
-      (c: Platinum) => c.volumes.create('v')],
     ['a code the API does not list as refused-before-create', 'no_capacity',
       (c: Platinum) => c.sandboxes.create({ template: 't' })],
   ])('%s: sent once', async (_n, code, call) => {
@@ -155,6 +154,23 @@ describe('create POSTs and 503', () => {
     const sbx = await client(s.fetch).sandboxes.create({ template: 't' });
     expect(sbx.id).toBe('sbx_1');
     expect(made(s)).toBe(2);
+  });
+
+  test.each([
+    ['sandboxes.create', (c: Platinum) => c.sandboxes.create({ template: 't' }), { id: 'sbx_1', state: 'running', host_id: 'h' }],
+    ['browsers.create', (c: Platinum) => c.browsers.create(), { id: 'brw_1', status: 'running' }],
+  ] as const)('%s: a database failure before its COMMIT (503 unavailable, retryable: true) is sent again and succeeds', async (_n, call, made) => {
+    const before = () => json(503, { code: 'unavailable', error: 'database connection reset, retry (before the create was saved)', retryable: true }, { 'should-retry': 'true' });
+    const s = server([before, () => json(201, made)]);
+    const out = await call(client(s.fetch)) as { id: string };
+    expect(out.id).toBe(made.id);
+    expect(made_(s)).toBe(2);
+  });
+
+  test('a create route the API does not track yet keeps the old rule: volumes.create answered 503 unavailable is sent again', async () => {
+    const s = server([() => json(503, { code: 'unavailable', error: 'database connection reset, retry' }), () => json(201, { id: 'vol_1', name: 'v' })]);
+    await client(s.fetch).volumes.create('v');
+    expect(made_(s)).toBe(2);
   });
 
   test('a create 503 the server marks retryable (Should-Retry: true) is sent again', async () => {

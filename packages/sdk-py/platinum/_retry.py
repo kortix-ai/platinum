@@ -42,6 +42,14 @@ _CREATE_POST = re.compile("^/v1/(?:" + "|".join([
 ]) + ")/?$")
 
 
+# The creates whose API marks a database failure that came before their COMMIT
+# (apps/api/src/createCommit.ts): 503 ``unavailable`` with ``retryable: true``.
+# Unmarked, theirs may be a COMMIT that landed with its acknowledgement lost, so
+# it is not sent again. Other create routes do not mark it yet, and keep the old
+# rule for ``unavailable``.
+_COMMIT_TRACKED = re.compile(r"^/v1/(?:sandboxes|browsers)/?$")
+
+
 def is_create_post(method: str, path: str) -> bool:
     """Whether a request makes something: its 503 is sent again only when the
     server said nothing was made (REFUSED_BEFORE_CREATE)."""
@@ -119,10 +127,14 @@ def should_retry(err: BaseException, method: str, path: Optional[str] = None) ->
     if told is not None:
         return told
     # A create's 503 may follow the save: only a code the API answers before a
-    # create makes anything is sent again. Sent again, any other made a second
-    # sandbox or browser, up to ``retries`` more.
+    # create makes anything is sent again, or one it marked retryable above (a
+    # database failure before the COMMIT of a sandbox or browser create). Sent
+    # again, any other made a second sandbox or browser, up to ``retries`` more.
     if err.status == 503 and path is not None and is_create_post(method, path):
-        return getattr(err, "code", None) in REFUSED_BEFORE_CREATE
+        code = getattr(err, "code", None)
+        if code in REFUSED_BEFORE_CREATE:
+            return True
+        return code == "unavailable" and _COMMIT_TRACKED.match(path.split("?")[0]) is None
     if err.status in (429, 503):
         return True
     if err.status in (502, 504):

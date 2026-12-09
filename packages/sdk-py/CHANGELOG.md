@@ -10,7 +10,10 @@
   backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
   sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
   anything (`platinum._retry.REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…).
-  Every other request keeps the old rule.
+  The API now marks a database failure that came before a sandbox or browser create's COMMIT as retryable (`retryable:
+  true`, `Should-Retry: true`), so those creates are still sent again and succeed; an unmarked `unavailable` on them
+  (a COMMIT whose acknowledgement was lost) is not. Other create routes keep re-sending `unavailable` until the API
+  marks theirs. Every other request keeps the old rule.
 
 ## 0.11.0
 

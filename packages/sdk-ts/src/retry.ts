@@ -67,6 +67,13 @@ export function isCreatePost(method: string, path: string): boolean {
   return method.toUpperCase() === 'POST' && CREATE_POST.test(path.split('?')[0]);
 }
 
+// The creates whose API marks a database failure that came before their COMMIT
+// (apps/api/src/createCommit.ts): 503 `unavailable` with `retryable: true` and
+// Should-Retry: true. Unmarked, theirs may be a COMMIT that landed with its
+// acknowledgement lost, so it is not sent again. Other create routes do not
+// mark it yet, and keep the old rule for `unavailable`.
+const COMMIT_TRACKED = /^\/v1\/(?:sandboxes|browsers)\/?$/;
+
 /** The response headers that steer a retry, kept with the error they made. */
 const hints = new WeakMap<object, { shouldRetry?: boolean; retryAfterS?: number }>();
 
@@ -127,10 +134,12 @@ export function shouldRetry(e: unknown, method: string, path?: string): boolean 
   if (told === true || told === false) return told;
   // A create's 503 may follow the save (tcp_ports_exhausted, unavailable after
   // a lost COMMIT ack, browser_not_ready): only a code the API answers before a
-  // create makes anything is sent again. Sent again, any other made a second
-  // sandbox or browser, up to `retries` more.
+  // create makes anything is sent again, or one it marked retryable above (a
+  // database failure before the COMMIT of a sandbox or browser create). Sent
+  // again, any other made a second sandbox or browser, up to `retries` more.
   if (e.status === 503 && path !== undefined && isCreatePost(method, path)) {
-    return e.code !== undefined && REFUSED_BEFORE_CREATE.has(e.code);
+    if (e.code !== undefined && REFUSED_BEFORE_CREATE.has(e.code)) return true;
+    return e.code === 'unavailable' && !COMMIT_TRACKED.test(path.split('?')[0]);
   }
   if (e.status === 429 || e.status === 503) return true;
   if (e.status === 502 || e.status === 504) return idempotent;
