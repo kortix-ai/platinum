@@ -192,6 +192,10 @@ type Client struct {
 	log     *log.Logger
 	dataDir string
 
+	// selfSyncs: kernelSync calls in flight per inode (kernelsync.go)
+	selfMu    sync.Mutex
+	selfSyncs map[uint64]int
+
 	mu     sync.Mutex // inodes, dirs, files, knodes
 	inodes map[uint64]*wire2.Inode
 	dirs   map[uint64]*dirc
@@ -345,6 +349,7 @@ type stats struct {
 	kernDrops      atomic.Int64 // dentries of evicted records the kernel was asked to drop (cachebudget.go)
 	catchupBytes   atomic.Int64
 	keepCache      atomic.Int64
+	pageRuns       atomic.Int64 // write-back runs sent (pagebase.go)
 	openGetattr    atomic.Int64
 	replacedAttr   atomic.Int64 // GETATTRs of a renamed-over node answered with its last attrs (fs.go)
 	leases         atomic.Int64
@@ -433,6 +438,7 @@ func New(cfg Config) (*Client, error) {
 		inodes:    map[uint64]*wire2.Inode{},
 		dirs:      map[uint64]*dirc{},
 		files:     map[uint64]*fileData{},
+		selfSyncs: map[uint64]int{},
 		openFiles: map[*fileData]struct{}{},
 		knodes:    map[uint64]*node{},
 		stop:      make(chan struct{}),

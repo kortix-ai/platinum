@@ -548,7 +548,17 @@ func (c *Client) lockScope(ino uint64) []*fileData {
 // were before and writes its change over them.
 func (c *Client) lockRelease(ino uint64) syscall.Errno {
 	var first syscall.Errno
-	for _, fd := range c.lockScope(ino) {
+	scope := c.lockScope(ino)
+	if len(scope) > 1 && scope[0].ino == ino {
+		// the locked file goes last: a shared lock on it can be granted on
+		// another mount while this one publishes, and what it indexes (an
+		// SQLite -shm the -wal's frames) must be there before it is
+		scope = append(scope[1:], scope[0])
+	}
+	for _, fd := range scope {
+		c.kernelSync(fd) // a write through a shared mmap (kernelsync.go)
+	}
+	for _, fd := range scope {
 		fd.mu.Lock()
 		dirty := fd.isDirty() || fd.unk != nil
 		fd.mu.Unlock()
@@ -755,7 +765,9 @@ func (r *lockRaw) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 
 // Flush (every close): the closing process's POSIX locks on the file go.
 func (r *lockRaw) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
-	if in.LockOwner != 0 {
+	// kernelSync's close drops no locks: the mount holds none, and one
+	// dropped here would publish, sync and close again (kernelsync.go)
+	if in.LockOwner != 0 && !r.c.selfCall(in.NodeId, in.Caller.Pid) {
 		r.c.dropLocks(in.NodeId, in.LockOwner, "p")
 	}
 	return r.RawFileSystem.Flush(cancel, in)

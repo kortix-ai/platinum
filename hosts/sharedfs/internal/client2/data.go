@@ -93,7 +93,10 @@ type fileData struct {
 	spec      map[int]uint8 // chunks landed by speculation, not read yet (kind)
 	writers   int
 	opens     int
-	gone      bool // unlinked (last link) locally: publishes are no-ops
+	// pages: the kernel's cached pages of a small file open for writing,
+	// as it read them (pagebase.go)
+	pages map[int64][]byte
+	gone  bool // unlinked (last link) locally: publishes are no-ops
 	// sharedNew: created here in shared mode (not an O_EXCL lock file:
 	// createEntry) and not published since: metad holds the name with no
 	// content, so its first publish commits before it returns (publish),
@@ -815,6 +818,7 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	fd.appendOnly, fd.appendBuf = false, nil
 	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
 	if err == nil {
+		fd.notePageWrite(off, data[:n])
 		fd.kickMerge()
 	}
 	return n, err
@@ -1025,6 +1029,7 @@ func (fd *fileData) truncateLocked(n int64) error {
 	if err := fd.fhFor(n).Truncate(n); err != nil {
 		return err
 	}
+	fd.notePageTruncate(n)
 	if n > fd.size && !fd.sizeDirty {
 		// only extends: zeros past our EOF, like a write past it. The
 		// chunks it zero-fills are holes (another mount's chunks there win

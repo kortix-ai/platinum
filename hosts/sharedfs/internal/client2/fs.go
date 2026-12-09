@@ -519,6 +519,13 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		time.Sleep(time.Duration(d))
 	}
 	c := n.c
+	if c.selfOpen(ctx, n.ino) && flags&syscall.O_ACCMODE == syscall.O_RDONLY {
+		fd, err := c.file(n.ino)
+		if err != nil {
+			return nil, 0, syscall.EIO
+		}
+		return n.openSelf(fd) // kernelSync's (kernelsync.go)
+	}
 	if errno := c.may(ctx, n, openMask(flags)); errno != 0 {
 		return nil, 0, errno
 	}
@@ -551,6 +558,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	h := &handle{n: n, fd: fd, write: acc == syscall.O_WRONLY || acc == syscall.O_RDWR, append: flags&syscall.O_APPEND != 0}
 	fd.ensureCurrent()
 	fd.addOpen()
+	// the first writer of a small file drops the pages the kernel cached
+	// before it: a page written through a map must have a base (pagebase.go)
+	rebase := h.write && fd.writers == 0 && fd.size <= pageBaseMax
 	if h.write {
 		fd.writers++
 	}
@@ -562,7 +572,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		}
 	}
 	ff := c.openFlags(c.parentOf(n.ino), h.write) | appendOpenFlags(h)
-	if !dirty && n.pageVer.Load() == ver && ver != 0 {
+	if !dirty && !rebase && n.pageVer.Load() == ver && ver != 0 {
 		ff |= fuse.FOPEN_KEEP_CACHE
 		c.stats.keepCache.Add(1)
 	}
@@ -893,6 +903,7 @@ type handle struct {
 	fd     *fileData
 	write  bool
 	append bool
+	self   bool // kernelSync's handle (kernelsync.go)
 	done   atomic.Bool
 	// locked: a lock was taken through this handle; lockLost: one of them
 	// was lost, and writes through it fail EIO until it is closed (locks.go)
@@ -924,6 +935,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 		h.n.c.logf("read ino=%d off=%d: %v", h.fd.ino, off, err)
 		return nil, syscall.EIO
 	}
+	h.fd.notePageRead(off, dest, n)
 	return fuse.ReadResultData(dest[:n]), 0
 }
 
@@ -973,6 +985,9 @@ func (h *handle) Flush(ctx context.Context) syscall.Errno {
 func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	h.fd.c.revalOther(ctx, "fsync", h.fd.ino)
 	defer track("fsync_fh").done()
+	if h.self {
+		return 0 // the kernel has its writes here: lockRelease publishes them
+	}
 	if h.fd.isLost() || h.writeLost() {
 		return syscall.EIO
 	}
@@ -1001,6 +1016,9 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	fd.dropOpen()
 	if h.write {
 		fd.writers--
+	}
+	if fd.writers == 0 {
+		fd.pages = nil // no shared writable map is left (pagebase.go)
 	}
 	if fd.opens == 0 && (fd.lost || fd.gone) {
 		fd.dropCache()
