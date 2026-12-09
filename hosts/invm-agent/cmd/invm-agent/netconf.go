@@ -387,7 +387,9 @@ func hasLinkLocal6(index int) bool {
 		if m.Header.Type != syscall.RTM_NEWADDR || len(m.Data) < 8 {
 			continue
 		}
-		if m.Data[0] == syscall.AF_INET6 && m.Data[3] == syscall.RT_SCOPE_LINK &&
+		// Not while tentative (IFA_F_TENTATIVE, in the ifaddrmsg flags): an image
+		// with DAD on would flip that flag after the wait (the 12-04 change).
+		if m.Data[0] == syscall.AF_INET6 && m.Data[3] == syscall.RT_SCOPE_LINK && m.Data[2]&ifaFTentative == 0 &&
 			binary.LittleEndian.Uint32(m.Data[4:8]) == uint32(index) {
 			return true
 		}
@@ -416,7 +418,10 @@ func waitLinkSettled(iface string) bool {
 // clear_ip6) on reconfigure_net. IPv6 is strictly second: it is applied after
 // IPv4, and a failure here is logged and never fails the IPv4 path.
 
-const ifaFNodad = 0x02 // IFA_F_NODAD: the host guarantees the address is unique
+const (
+	ifaFNodad     = 0x02 // IFA_F_NODAD: the host guarantees the address is unique
+	ifaFTentative = 0x40 // IFA_F_TENTATIVE: duplicate address detection has not finished
+)
 
 // parseIP6Config validates the host's IPv6 pair. ok is false (and nothing is
 // applied) unless both are real IPv6 values and the gateway is on-link.
