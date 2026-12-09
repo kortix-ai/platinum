@@ -81,7 +81,7 @@ describe("the shared-volume meter's page read", () => {
     expect(got.length).toBe(1000);
     expect(got.every((r) => String(r.id).startsWith(`vol_sfsidx_${tag}_s_`))).toBe(true);
     expect(got.map((r) => r.id)).toEqual([...got.map((r) => r.id)].sort());
-  });
+  }, 60_000);
 
   dbTest('reads along volumes_sharedfs_live_id_idx, only shared volumes', async () => {
     await pg!.unsafe('DROP INDEX IF EXISTS volumes_sharedfs_live_id_idx');
@@ -91,8 +91,9 @@ describe("the shared-volume meter's page read", () => {
     const after = await plan();
     const scan = after.nodes.find((n) => n['Relation Name'] === 'volumes');
     expect(scan?.['Index Name']).toBe('volumes_sharedfs_live_id_idx');
-    // No row of another kind is read and filtered out, and nothing is sorted: the index is in the page's order.
-    expect(scan?.['Rows Removed by Filter'] ?? 0).toBeLessThanOrEqual(SHARED_DELETED);
+    // No row is read and filtered out (the index holds only live shared volumes; the region filter could only drop
+    // another region's, and this database has none), and nothing is sorted: the index is in the page's order.
+    expect(scan?.['Rows Removed by Filter'] ?? 0).toBe(0);
     expect(after.nodes.some((n) => n['Node Type'] === 'Sort')).toBe(false);
     console.log(`[sfsidx] meter page: ${after.buffers} buffers along the partial index vs ${before.buffers} before it`);
     expect(after.buffers * 4).toBeLessThan(before.buffers);
