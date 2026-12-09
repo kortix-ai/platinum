@@ -6,17 +6,31 @@
 // outside this process can construct: authMiddleware takes it instead of
 // reading a credential.
 import type { AuthCtx } from './auth';
+import type { VolumeRecord } from './vol/commits';
+import { namesVolume } from './vol/paths';
 
 const identities = new WeakMap<Request, AuthCtx>();
+const knownVolumes = new WeakMap<Request, VolumeRecord>();
 
 /** The host internal requests are addressed to: never an S3 host, never a preview host. */
 export const INTERNAL_ORIGIN = 'http://cp.internal';
 
-export function internalRequest(path: string, init: RequestInit, auth: AuthCtx): Request {
+/**
+ * `volume`: the sender's own fresh read of a live volume, so a volume route
+ * whose `:v` names it takes it instead of reading the row again.
+ */
+export function internalRequest(path: string, init: RequestInit, auth: AuthCtx, volume?: VolumeRecord): Request {
   const req = new Request(INTERNAL_ORIGIN + path, init.body instanceof ReadableStream ? { ...init, duplex: 'half' } as RequestInit : init);
   identities.set(req, auth);
+  if (volume) knownVolumes.set(req, volume);
   return req;
 }
 
 /** The identity an internal request was sent with; undefined for every request from outside. */
 export const internalAuth = (req: Request): AuthCtx | undefined => identities.get(req);
+
+/** The volume an internal request was sent with, when it is `v` of `orgId`; undefined otherwise. */
+export function internalVolume(req: Request, orgId: string, v: string): VolumeRecord | undefined {
+  const k = knownVolumes.get(req);
+  return k && k.orgId === orgId && namesVolume(k, v) ? k : undefined;
+}
