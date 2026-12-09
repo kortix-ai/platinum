@@ -12,13 +12,20 @@ import "time"
 // the statement (CONNECTION_CLOSED), and the next request takes another connection.
 // Prod 2026-12-09, 100 creates at once: several completions were refused so, and
 // each waited the old first backoff of 500 ms (then 1 s, 2 s) before the sandbox
-// could be reported running, on the create's own clock. The whole window stays as
-// long as before (~3.4 s against ~3.5 s), so a control plane that is really down is
-// not hammered any harder.
+// could be reported running, on the create's own clock. Against a control plane that
+// is really down, the attempts before the background resends start are as many and
+// as spread as before: 5 in 5.4 s, against 4 in 7.5 s.
 var completeRetryDelays = []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, time.Second, 2 * time.Second}
 
+// completeHandoffGap: the wait after the last attempt fails, before the caller hands
+// the completion to redeliverCompletion, whose first resend goes out at once. The old
+// loop slept 4 s there; without a gap, the fifth attempt and that resend would go out
+// back to back against a control plane that is down.
+const completeHandoffGap = 2 * time.Second
+
 // postCompleteWithRetry delivers a completion with post, retrying after each delay
-// in completeRetryDelays. It returns the last error, nil once one attempt succeeds.
+// in completeRetryDelays. It returns nil once one attempt succeeds; otherwise the last
+// error, after completeHandoffGap.
 func postCompleteWithRetry(post func() error, sleep func(time.Duration)) error {
 	err := post()
 	for _, d := range completeRetryDelays {
@@ -27,6 +34,9 @@ func postCompleteWithRetry(post func() error, sleep func(time.Duration)) error {
 		}
 		sleep(d)
 		err = post()
+	}
+	if err != nil {
+		sleep(completeHandoffGap)
 	}
 	return err
 }

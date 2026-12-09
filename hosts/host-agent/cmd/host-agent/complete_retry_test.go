@@ -32,8 +32,8 @@ func TestPostCompleteWithRetryGivesUpAfterTheWindow(t *testing.T) {
 	if !errors.Is(err, boom) || calls != 5 {
 		t.Fatalf("err=%v calls=%d, want the last error after 5 attempts", err, calls)
 	}
-	if total != 3400*time.Millisecond {
-		t.Fatalf("waited %v in all, want 3.4s (the old window was ~3.5s)", total)
+	if total != 5400*time.Millisecond {
+		t.Fatalf("waited %v in all, want 5.4s: 3.4s between attempts, 2s before the background resends (the old loop: 7.5s)", total)
 	}
 }
 
