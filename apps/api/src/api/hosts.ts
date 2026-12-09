@@ -61,7 +61,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
-import { claimHostCommands } from '../hostCommandClaim';
+import { claimHostCommandsWithin } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
 import { touchActivity } from '../sandboxProxy';
@@ -82,6 +82,21 @@ import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
 import { gitMirrorSource } from '../runners/caches';
+
+/** hosts.poll_claim_deadline_ms (hostCommandClaim.ts claimHostCommandsWithin), 0 when unset or unreadable. */
+function pollClaimDeadlineMs(): number {
+  try { const v = cfgNumber(K.POLL_CLAIM_DEADLINE_MS); return Number.isFinite(v) && v > 0 ? v : 0; } catch { return 0; }
+}
+let lateClaims = 0, lateClaimLogAt = 0;
+/** One line at most every 10 s, with the count since the last. */
+function noteLateClaim(hostId: string): void {
+  lateClaims++;
+  const now = Date.now();
+  if (now - lateClaimLogAt < 10_000) return;
+  console.warn(`[poll] claim for ${hostId} had no answer in ${pollClaimDeadlineMs()}ms: answered empty, the host polls again `
+    + `and anything it took goes out again after 3 s (${lateClaims} late claim(s) since the last line)`);
+  lateClaimLogAt = now; lateClaims = 0;
+}
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
@@ -3041,7 +3056,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let phases: PollPhases = { claim: 0, archive: 0, env: 0 };
     const claim = async () => {
       const t0 = performance.now();
-      const claimed = await claimHostCommands(id, max);
+      const { rows: claimed, late } = await claimHostCommandsWithin(id, max, pollClaimDeadlineMs());
+      if (late) noteLateClaim(id);
       const t1 = performance.now();
       const refs = await attachArchiveRefs(claimed);
       const t2 = performance.now();

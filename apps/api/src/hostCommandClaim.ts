@@ -39,6 +39,32 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
   return await db.execute(claimHostCommandsSql(hostId, max)) as any[];
 }
 
+/**
+ * The poll's claim, answered within `deadlineMs` (hosts.poll_claim_deadline_ms) or as nothing.
+ *
+ * WHY. A statement sent on a database connection that went silent waits for TCP to give up on it, and a claim is a
+ * write, so no read hedge re-sends it (db/readOnlyRetry.ts). Prod 2026-12-09, 100 creates at once: one host's claim
+ * had no answer for 3.4 s after its long poll had already timed out on the host, so what it took was answered to no
+ * one, and that host's commands reached it 12.5 s after their creates committed (the other hosts: p50 61 ms).
+ *
+ * SAFE. A late claim is answered empty and the host polls again at once, on another connection. If the late claim
+ * did run, the rows it took are in_progress and unacked, and the next claim hands them out again 3 s after they were
+ * picked (claimHostCommandsSql: picked_at < now() - 3 s); that is the rule a delivery the host never acked already
+ * lives by. Its eventual answer or error is dropped. 0: wait however long the claim takes, as before.
+ */
+export async function claimHostCommandsWithin(hostId: string, max: number, deadlineMs: number,
+  claim: (hostId: string, max: number) => Promise<any[]> = claimHostCommands): Promise<{ rows: any[]; late: boolean }> {
+  const p = claim(hostId, max);
+  if (!(deadlineMs > 0)) return { rows: await p, late: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((r) => { timer = setTimeout(() => r(null), deadlineMs); (timer as any).unref?.(); });
+  try {
+    const rows = await Promise.race([p, deadline]);
+    if (rows === null) { p.catch(() => {}); return { rows: [], late: true }; }
+    return { rows, late: false };
+  } finally { clearTimeout(timer); }
+}
+
 /** The claim statement itself, for claimHostCommands and for a test that
  *  checks how Postgres plans it. */
 export function claimHostCommandsSql(hostId: string, max: number) {
