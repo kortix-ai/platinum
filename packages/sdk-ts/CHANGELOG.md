@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+- Learned creates: with the default URL, a `browsers.create()` or `sandboxes.create()` that names no region goes to
+  `https://api.platinum.dev` until one such create has answered where they land; later ones (same token, any client in
+  the process) go straight to that region's host with the region named, which is where the default host would have
+  forwarded them, so the answer is the same. A browser lands in its organization's default browser region, a sandbox
+  in its template's (learned per template); sandbox creates with an image, volumes, a pool, a runner, GPUs, a parent
+  or an `Idempotency-Key` always go as written. Learned for 10 minutes. A regional refusal of the region, a connection
+  that never opened, or a 5xx other than a 504 sends the create, as written, to the default host once. Measured on
+  Prod from a us-east caller: a region-less `sandboxes.create()` from a us-east template 263.7 → 60.7 ms p50 (n=10); a
+  browser create whose default region is us-east costs 482.6 ms p50 through the default host and 91.0 ms sent to
+  us-east as a learned create sends it (n=12 each). `PLATINUM_REGIONAL_CREATES=0` turns it off.
+
 ## 0.13.0
 
 Regional routing (#4266): a call about a us-east sandbox or browser goes straight to `https://us-east.api.platinum.dev`

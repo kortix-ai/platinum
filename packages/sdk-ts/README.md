@@ -64,6 +64,7 @@ const sbx = await dn.sandboxes.create({ image }, { waitForRunning: true, waitTim
 | `timeoutMs` | `60000` | Per-request timeout (file transfer calls override per call) |
 | `fetch` | global fetch | Transport override (mocked tests) |
 | `regionalRouting` / `PLATINUM_REGIONAL_ROUTING` | on for `https://api.platinum.dev`, off for any other URL | Send calls about a sandbox or browser to its region's API host; `false` or `PLATINUM_REGIONAL_ROUTING=0` turns it off |
+| `PLATINUM_REGIONAL_CREATES` | on wherever regional routing is | `0` keeps creates that name no region on the default URL (see below) |
 
 ### Regional routing
 
@@ -75,7 +76,16 @@ region's control plane. With the default URL, the client skips that hop:
 - every later call about that sandbox or browser (`get`, `exec`, files, processes, `cdpUrl`, `liveUrl`, `delete`, …),
   by handle or by bare id, from any client in the process, goes to the host its row names (`api_url`, else its
   `region`'s host from `GET /v1/regions`);
-- lists, templates, keys, billing, profiles, webhooks and creates that name no region stay on the default URL.
+- a create that names no region goes to the default URL until one such create has shown where they land (its
+  answer's `region`: a browser lands in its organization's default browser region, a sandbox in its template's).
+  Later ones, from any client in the process with the same token, go to that region's host with the region named,
+  which is where the default URL would have forwarded them. Each answer is the same; the Atlantic round trip is gone.
+  What was learned steers for 10 minutes, then one create asks the default URL again. Sandbox creates with an
+  `image`, volumes, a pool, a runner, GPUs, a parent or an `Idempotency-Key` always go as written. A learned create
+  the regional host refuses for its region (`region_not_enabled`, unknown region, template not there), cannot be
+  connected to, or answers with a 5xx other than a 504 is sent, as written, to the default URL once.
+  `PLATINUM_REGIONAL_CREATES=0` turns this part off alone;
+- lists, templates, keys, billing, profiles and webhooks stay on the default URL.
 
 A call the regional host cannot serve is sent to the default URL once, within the call's timeout: a connection that
 never opened (any call), a dropped connection or an edge's 5xx on a `GET`/`HEAD`/`DELETE`, or a 404 for the sandbox

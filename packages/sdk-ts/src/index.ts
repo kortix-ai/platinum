@@ -60,12 +60,16 @@ export interface PlatinumOptions {
   /** Send each call about a sandbox or browser straight to the API host of
    *  its region (e.g. `https://us-east.api.platinum.dev`), and a create that
    *  names a region to that region's host, instead of through the default
-   *  host, which forwards them. Default: on for the hosted API
-   *  (`https://api.platinum.dev`), off for any other `apiUrl`. `false` (or the
-   *  environment variable PLATINUM_REGIONAL_ROUTING=0) keeps every call on
-   *  `apiUrl`, except a sandbox handle's, which pins to the sandbox's
-   *  `api_url` as before. A call the regional host cannot serve goes to the
-   *  default host once; see `src/regional.ts`. */
+   *  host, which forwards them. A create that names no region goes to the
+   *  default host until one such create has shown where they land (its
+   *  answer's `region`); later ones go to that region's host with the region
+   *  named, which is where the default host would have sent them
+   *  (PLATINUM_REGIONAL_CREATES=0 turns this part off alone). Default: on for
+   *  the hosted API (`https://api.platinum.dev`), off for any other `apiUrl`.
+   *  `false` (or the environment variable PLATINUM_REGIONAL_ROUTING=0) keeps
+   *  every call on `apiUrl`, except a sandbox handle's, which pins to the
+   *  sandbox's `api_url` as before. A call the regional host cannot serve goes
+   *  to the default host once; see `src/regional.ts`. */
   regionalRouting?: boolean;
 }
 
@@ -1843,7 +1847,7 @@ export type { VolumeHolder } from './errors.js';
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
-import { RegionalRoutes, createRegion, isBareResource, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
+import { RegionalRoutes, callerTag, createRegion, createShape, isBareResource, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
@@ -1914,6 +1918,10 @@ export class Platinum {
    *  by every client of the same default host in this process, so a client
    *  made per call still routes a resource another client created. */
   readonly _routes: RegionalRoutes | null;
+  /** @internal Who learned where creates land (a digest of the token), and
+   *  whether region-less creates may follow it (PLATINUM_REGIONAL_CREATES). */
+  private readonly _caller: string;
+  private readonly _learnCreates: boolean;
 
   /** `routes` is internal: forOrigin() passes its own to the pinned client. */
   constructor(opts: PlatinumOptions = {}, routes?: RegionalRoutes | null) {
@@ -1938,6 +1946,9 @@ export class Platinum {
     const routingEnv = typeof process !== 'undefined' ? process.env?.PLATINUM_REGIONAL_ROUTING : undefined;
     this._routes = routes !== undefined ? routes
       : regionalRoutesFor(this.apiUrl, DEFAULT_API_URL, opts.regionalRouting, routingEnv);
+    this._caller = callerTag(token);
+    const createsEnv = typeof process !== 'undefined' ? process.env?.PLATINUM_REGIONAL_CREATES : undefined;
+    this._learnCreates = !/^(0|false|off|no)$/i.test((createsEnv ?? '').trim());
   }
 
   /**
@@ -2008,23 +2019,47 @@ export class Platinum {
     const deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
     const routes = this._routes;
     let origin = routes ? await this.originFor(routes, method, path, body) : this.apiUrl;
+    // A create that names no region (regional.ts LEARNED CREATES): `landing` is
+    // its (caller, shape) key; `learned`, while it goes to the region such a
+    // create was seen landing in, with that region named in the body.
+    const shape = routes && !once && this._learnCreates && this.apiUrl === routes.home && !opts?.rawResponse
+      ? createShape(method, path, body, opts?.headers) : null;
+    const landing = shape === null ? null : `${this._caller}\u0000${shape}`;
+    let learned: { region: string; host: string } | null = null;
+    if (landing !== null) {
+      // A learned region the map holds no host for yet waits for GET /v1/regions
+      // (already under way since the create that taught it), as a create naming it would.
+      const region = routes!.landedRegion(landing);
+      if (region !== null && routes!.hostOfRegion(region) === undefined && routes!.needsRegions(region)) {
+        await routes!.readRegions(() => this.call('GET', '/v1/regions', undefined, { timeoutMs: 5_000 }, 0));
+      }
+      learned = routes!.learnedCreate(landing);
+      if (learned) origin = learned.host;
+    }
     for (let attempt = 0; ; ) {
       try {
-        const answer = await this.send<T>(origin, method, path, body, opts);
+        const sent = learned ? { ...(body as Record<string, unknown>), region: learned.region } : body;
+        const answer = await this.send<T>(origin, method, path, sent, opts);
         if (routes && !opts?.rawResponse) routes.learn(method, path, answer);
+        // The default host's answer to the caller's own region-less body: where
+        // such creates land now.
+        if (landing !== null && !learned && origin === routes!.home) this.landed(routes!, landing, answer);
         return answer;
       } catch (e: unknown) {
         // A regional host that could not serve the call: the default host
         // gets it once, within the deadline, before (and apart from) the
-        // retries below.
+        // retries below. A learned create goes there as the caller wrote it.
         // A caller whose own signal fired (a raw read's deadline, a cancel) made
         // this failure: it says nothing about the host, and resending is moot.
         if (routes && origin !== routes.home && !opts?.signal?.aborted) {
-          const verdict = regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path), routed: routedId(path) !== null });
+          const verdict = learned ? learnedCreateFallback(e)
+            : regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path), routed: routedId(path) !== null });
           if (verdict) {
             routes.failed(origin, path, verdict);
+            if (learned && verdict.forget) routes.forgetLanding(landing!);
             if (verdict.resend && !once && retryRuntime.now() < deadline) {
               origin = routes.home;
+              learned = null;
               continue;
             }
           }
@@ -2041,6 +2076,17 @@ export class Platinum {
         if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
         throw e;
       }
+    }
+  }
+
+  /** Remembers where a region-less create landed. A region the map holds no
+   *  host for yet is looked up in GET /v1/regions in the background (at most
+   *  once per REGIONS_TTL_MS), so the next create can use it. */
+  private landed(routes: RegionalRoutes, landing: string, answer: unknown): void {
+    routes.landed(landing, answer);
+    const region = routes.landedRegion(landing);
+    if (region !== null && routes.hostOfRegion(region) === undefined && routes.needsRegions(region)) {
+      void routes.readRegions(() => this.call('GET', '/v1/regions', undefined, { timeoutMs: 5_000 }, 0));
     }
   }
 

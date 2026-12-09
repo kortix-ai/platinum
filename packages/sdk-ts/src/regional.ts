@@ -18,9 +18,12 @@
 //     resource's host. That is the row's `api_url` when it has one, else the
 //     host of its `region`.
 //   - POST /v1/sandboxes and POST /v1/browsers that name a region with a host
-//     of its own: that host. A create that names no region stays on the
-//     default host: a regional control plane places such a create in its own
-//     region, or refuses it.
+//     of its own: that host.
+//   - A create that names no region (see LEARNED CREATES below): the default
+//     host, until this process has seen where such a create of the same caller
+//     lands; then that region's host, with the region named in the body. Sent
+//     region-less to a regional control plane it would land in that control
+//     plane's own region, so it is never sent there unnamed.
 //   - everything else (lists, templates, regions, billing, keys, profiles,
 //     webhooks): the default host. A regional control plane lists only its own
 //     rows for an organization without a second-region grant.
@@ -59,6 +62,41 @@
 //         the call resent. A handle's host was named by the server: its 404
 //         stands. A create's 404 stands: a create may have done work first.
 //     A client-side timeout is not sent again elsewhere: its time is spent.
+//
+// LEARNED CREATES
+// A create that names no region lands where the server decides: a browser in
+// its organization's default browser region (limits browserRegion) or else in
+// the browser template's region; a sandbox in its template's region. For a US
+// organization that is us-east, reached through api.platinum.dev: two Atlantic
+// legs per create. So:
+//   - The first such create goes to the default host, region-less, as before.
+//     Its answer's `region` is where creates of that shape land: remembered per
+//     (caller, kind, template) for LANDED_TTL_MS. "Caller" is a digest of the
+//     token: two organizations in one process never share what they learned.
+//   - Later ones go to that region's host (from the region map, never from an
+//     answer) with `region` named, which is what the default host's own hop
+//     does (api/browsers.ts applies the default region as if named;
+//     api/sandboxes.ts forwards a template's create to its region), so the
+//     answer is the same one. A region served by the default host changes
+//     nothing.
+//   - Only for bodies whose fields cannot move a create (createShape): no
+//     image, volumes, parent, snapshot, runner, pool, worker, runtime or GPUs;
+//     a sandbox create with an Idempotency-Key stays as it is (the key is bound
+//     to the body's hash). A client pinned to a regional host never learns.
+//   - When LANDED_TTL_MS has passed, one create goes to the default host again
+//     and learns afresh: an organization whose default region changed is
+//     followed within that window.
+//   - A regional failure sends the create, as the caller wrote it, to the
+//     default host once, within the call's deadline (learnedCreateFallback):
+//     a host it could not connect to (marked down); a 5xx, unless the answer
+//     said not to retry or is a gateway timeout (504: the control plane may
+//     still be making it); region_not_enabled, an unknown region, or a template
+//     not resident there (these three also forget the learned region: the
+//     default host decides again). A dropped connection after the request
+//     went out (the host is skipped after it), a timeout, and every other 4xx
+//     stand, as for any create: the default host would have sent it to the
+//     same region.
+//   PLATINUM_REGIONAL_CREATES=0 turns learned creates off alone.
 
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from './errors.js';
 import { pinnableOrigin } from './origin.js';
@@ -78,6 +116,11 @@ export const DOWN_MS = 5 * 60_000;
 export const REGIONS_TTL_MS = 10 * 60_000;
 /** Resources remembered per default host, oldest dropped first. */
 export const MAX_REMEMBERED = 10_000;
+/** How long the region a region-less create landed in steers later creates of
+ *  the same shape before one goes to the default host to learn it again. */
+export const LANDED_TTL_MS = 10 * 60_000;
+/** Learned create regions remembered per default host, oldest dropped first. */
+export const MAX_LANDINGS = 1_000;
 
 /** Clock and timer, replaceable in tests. Not public API. */
 export const regionalRuntime = {
@@ -181,6 +224,94 @@ export function isBareResource(path: string): boolean {
   return m?.[2] !== undefined && m[3] === undefined;
 }
 
+// Sandbox create fields that cannot change where a region-less create lands
+// (api/sandboxes.ts: the region asked for, else a mounted volume's, else the
+// template's). Any other field (image, volumes, volume_ids, root_volume,
+// scratch_from, parent_id, runner, pool, pool_fallback, worker, runtime, gpus,
+// and every field this SDK does not know yet) keeps the create on the default
+// host, region-less, as before.
+const NEUTRAL_SANDBOX_FIELDS = new Set([
+  'template', 'templateID', 'name', 'cpu', 'ram_mb', 'ramMb', 'disk_gb', 'diskGb', 'scratch_gb',
+  'metadata', 'envVars', 'env', 'ssh_keys', 'auto_stop_minutes', 'auto_archive_days', 'auto_delete_days',
+  'auto_resume', 'max_cost_usd', 'backup_interval_min', 'ttl_seconds', 'language', 'wait', 'skipWarmPool',
+  'expose', 'network', 'allow_internet_access', 'allowInternetAccess', 'secrets',
+]);
+
+/**
+ * The shape of a create whose landing region may be learned and reused: a
+ * POST /v1/sandboxes or /v1/browsers that names no region, as a key ("browsers",
+ * or "sandboxes" + its template), or null. A browser lands by its organization
+ * alone (default browser region, else the browser template's); every create
+ * field but `region` is region-free (profiles, credentials, extensions, keys
+ * are global). A sandbox lands by its template, so only a body of neutral
+ * fields qualifies, and not with an Idempotency-Key: the server binds the key
+ * to the body's hash, and naming the region changes the body.
+ */
+export function createShape(method: string, path: string, body: unknown, headers?: Record<string, string>): string | null {
+  if (method.toUpperCase() !== 'POST') return null;
+  const m = RESOURCE_PATH.exec(path);
+  if (!m || m[2] !== undefined || m[3] !== undefined) return null;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const b = body as Record<string, unknown>;
+  if (b.region !== undefined) return null;
+  if (m[1] === 'browsers') return 'browsers';
+  for (const k of Object.keys(headers ?? {})) if (k.toLowerCase() === 'idempotency-key') return null;
+  for (const [k, v] of Object.entries(b)) {
+    if (v === undefined || NEUTRAL_SANDBOX_FIELDS.has(k)) continue;
+    if (k === 'gpus' && v === 0) continue;
+    return null;
+  }
+  const tpl = typeof b.template === 'string' ? b.template : typeof b.templateID === 'string' ? b.templateID : '';
+  return `sandboxes\u0000${tpl}`;
+}
+
+/** A digest of a token, so learned creates are kept per caller without
+ *  keeping the token itself in the shared map (53-bit cyrb53; not a secret). */
+export function callerTag(token: string): string {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < token.length; i++) {
+    const ch = token.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+/**
+ * What a learned create (one the SDK sent to a regional host with the learned
+ * region named) does after it failed there, or null when the failure stands.
+ * `resend`: send the caller's own body to the default host once. `down`: skip
+ * the host for DOWN_MS. `forget`: drop the learned region.
+ */
+export function learnedCreateFallback(e: unknown): RegionalVerdict | null {
+  if (!(e instanceof PlatinumError) || e instanceof PlatinumTimeoutError) return null;
+  if (e instanceof PlatinumConnectionError) {
+    if (/aborted by caller/.test(e.message)) return null;
+    // Never reached the server: nothing was made. A connection dropped after
+    // the request went out may have made it: that stands, as for any create;
+    // the host is skipped either way.
+    return { resend: failedToConnect(e), down: true, forget: false };
+  }
+  const body = e.body && typeof e.body === 'object' ? e.body as Record<string, unknown> : {};
+  // The region is the problem: refused for the organization, unknown to the
+  // server, or the template is not there. Nothing was made; the default host
+  // decides where the create lands.
+  if ((e.status === 403 && e.code === 'region_not_enabled')
+      || (e.status === 400 && Array.isArray(body.valid_regions))
+      || (e.status === 409 && e.code === 'template_not_resident')) {
+    return { resend: true, down: false, forget: true };
+  }
+  if (e.status === 409 && e.code === 'cross_region_in_process') return { resend: true, down: false, forget: true };
+  // A 5xx: the control plane, or the edge in front of it, failed the create
+  // (a browser create that fails cleans up what it made). Not a 504: a gateway
+  // that stopped waiting says nothing of a create the control plane may still
+  // finish, and the default host's hop crosses the same gateway.
+  if (e.status >= 500 && e.status !== 504 && toldToRetry(e) !== false) return { resend: true, down: false, forget: false };
+  return null;
+}
+
 /**
  * Where calls go, for every client of one default host in this process:
  * region → host, resource id → host, and the hosts that could not be reached.
@@ -189,6 +320,8 @@ export class RegionalRoutes {
   private readonly regions = new Map<string, string>();
   private readonly ids = new Map<string, string>();
   private readonly down = new Map<string, number>();
+  // (caller, create shape) → the region such a create landed in, and until when that steers.
+  private readonly landings = new Map<string, { region: string; until: number }>();
   private regionsReadAt = Number.NEGATIVE_INFINITY;
   private regionsRead: Promise<void> | null = null;
 
@@ -280,6 +413,39 @@ export class RegionalRoutes {
 
   /** The host the map holds for a region, if any. */
   hostOfRegion(region: string): string | undefined { return this.regions.get(region); }
+
+  /** Where a create of `key` (callerTag + createShape) should go instead of the
+   *  default host: the region it was seen landing in within LANDED_TTL_MS and
+   *  that region's host, when the map holds one other than the default host
+   *  and it is not down. null: send it to the default host as it is. */
+  learnedCreate(key: string): { region: string; host: string } | null {
+    const r = this.landedRegion(key);
+    if (r === null) return null;
+    const host = this.regions.get(r);
+    return host && host !== this.home && !this.isDown(host) ? { region: r, host } : null;
+  }
+
+  /** The region a create of `key` was last seen landing in, while it is fresh. */
+  landedRegion(key: string): string | null {
+    const l = this.landings.get(key);
+    if (!l) return null;
+    if (l.until > regionalRuntime.now()) return l.region;
+    this.landings.delete(key);
+    return null;
+  }
+
+  /** Learns where a region-less create of `key` landed, from the default
+   *  host's answer to it. An answer without a region teaches nothing. */
+  landed(key: string, answer: unknown): void {
+    const region = answer && typeof answer === 'object' ? (answer as { region?: unknown }).region : undefined;
+    if (typeof region !== 'string' || !region) return;
+    this.landings.delete(key);
+    this.landings.set(key, { region, until: regionalRuntime.now() + LANDED_TTL_MS });
+    if (this.landings.size > MAX_LANDINGS) this.landings.delete(this.landings.keys().next().value as string);
+  }
+
+  /** Forgets where creates of `key` land: the next one asks the default host. */
+  forgetLanding(key: string): void { this.landings.delete(key); }
 
   private usable(host: string | undefined): string {
     return host && host !== this.home && !this.isDown(host) ? host : this.home;
