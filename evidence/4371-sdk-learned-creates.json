@@ -62,6 +62,14 @@
    "without_change": "with gh/main's src/index.ts and src/regional.ts: 3 of 13 fail; every create of the us-east-default browser and us-east template cases takes the forwarding hop (4 hops where the change needs 1 for the browsers), and the lost-grant case never reaches the regional host"
   },
   {
+   "id": "packages/sdk-ts/test/regional-creates.test.ts + regional-routing-two-hosts.test.ts: a learned create's 5xx",
+   "kind": "integration",
+   "command": "cd packages/sdk-ts && bun test test/regional-creates.test.ts test/regional-routing-two-hosts.test.ts (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "at e2f697c97 (before the review fix) 7 fail: a sandbox create committed in us-east that answers 500 was sent again through the default host (two sandboxes made, one id returned), and a 500, an edge 502, a code-less 503 and a 520 went home instead of standing"
+  },
+  {
    "id": "packages/sdk-ts/test/regional-creates.test.ts",
    "kind": "unit",
    "command": "cd packages/sdk-ts && bun test test/regional-creates.test.ts (bun 1.3.14, recording fetch)",
@@ -92,6 +100,13 @@
    "result": "pass",
    "detail": "This commit's TS SDK ran the before/after workload in the metrics from the us-east runner with no error (63 creates, all deleted) and the giga check sdk.learned_create_region against Prod bench-lab: learned creates went to https://us-east.api.platinum.dev naming us-east and were served; creates that land in eu-west stayed on the default host region-less",
    "source": "/root/learned-creates/result.json on the runner (summarized in the metrics); giga run 20261209T200625-5eea2e"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "da91842be5d388d5aee0fb6c87e9a0d3ef2f692c",
+   "result": "pass",
+   "detail": "After the review fix (a learned create's 5xx re-sends only when the server said nothing was made; session tokens learn for 60 s), the giga check sdk.learned_create_region against Prod bench-lab: first region-less create on https://api.platinum.dev, second on https://us-east.api.platinum.dev naming us-east, both landed in us-east. The success path the metrics time is unchanged by the fix",
+   "source": "giga run 20261209T203554-96673f (target prod-bench-lab-us, template tpl_01M973FCFVM5YNW5EFMK7A43G0)"
   }
  ],
  "not_measured": [
