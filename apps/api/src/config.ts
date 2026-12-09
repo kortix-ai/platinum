@@ -426,6 +426,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Browsers: the hosts one org's browser creates and warm-pool fills try first, in place of
   // browsers.prefer_hosts (browserPreferHostsFor, browsers/preferHosts.ts). [] = no preference for it.
   'browserPreferHosts',
+  // Browsers: the pooled browsers of each of one org's buckets kept off its preferred hosts, in place of
+  // browsers.warm_pool_fallback_floor (browserWarmPoolFallbackFloorFor, browsers/preferHosts.ts).
+  'browserWarmPoolFallbackFloor',
   // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
   'browserRegion',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
@@ -566,6 +569,11 @@ const INFERENCE_MODEL_ID = /^[a-z0-9][a-z0-9.-]{0,63}$/;
 // lowercase 64-character rule is a subset. No whitespace, never empty.
 export const ORG_DEFAULT_TEMPLATE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 
+/** The most ready browsers one org may be given per bucket (limits.org_overrides[org].browserWarmPoolSize),
+ *  above browsers.warm_pool_size's own maximum: an org that creates 50 at once needs 26 or more for its
+ *  median create to be a claim. */
+export const BROWSER_WARM_POOL_ORG_SIZE_MAX = 64;
+
 /** A browsers.prefer_hosts list (also limits.org_overrides[org].browserPreferHosts): host ids, or
  *  `zone:<zone>` for every host registered in that zone. Null when valid, else why not. */
 export const PREFER_HOSTS_MAX = 32;
@@ -643,6 +651,12 @@ export function validateOrgOverrides(v: unknown): string | null {
         // A whole number; one above BROWSER_WARM_POOL_ORG_SIZE_MAX is stored but read as that
         // (browserWarmPoolSizeFor). The admin PATCH refuses it outright.
         if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.browserWarmPoolSize must be a non-negative whole number, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'browserWarmPoolFallbackFloor') {
+        // A whole number; one above BROWSER_WARM_POOL_ORG_SIZE_MAX is stored but read as that
+        // (browserWarmPoolFallbackFloorFor). The admin PATCH refuses it outright.
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.browserWarmPoolFallbackFloor must be a non-negative whole number, got ${j(raw)}`;
         continue;
       }
       if (field === 'browserWarmPoolSizes') {
@@ -1427,8 +1441,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.warm_pool_buckets': { type: 'string', default: 'headless,headless:US,headful,headful:US', validate: (v) => (typeof v === 'string' && v.length <= 400 && v.split(',').every((b) => /^(headless|headful)(:[A-Z]{2})?(:restricted)?$/.test(b.trim())) ? null : 'must be a comma list of headless or headful, each optionally :CC (a managed-proxy country, two capital letters), then optionally :restricted'), category: 'limits', description: 'Browsers: the buckets of the warm pool (browsers.warm_pool_size). headless or headful, with no proxy; with :CC, on the managed residential proxy in that country; with :restricted, cdp_access "restricted" (the CDP filter written and proven at the fill, as a cold create does). A create is served from a bucket only when it asks for exactly that kind, network and CDP access.' },
   'browsers.warm_pool_max_region_share': { type: 'number', default: 0.25, min: 0, max: 1, category: 'limits', description: 'Browsers: the most of a region\'s allocatable vCPU (its ready general-pool hosts\' cpu_total at overcommit.cpu_alloc_ratio) that warm-pool browsers may hold, all orgs together (browsers/poolCapacity.ts). A pooled browser counts against no org\'s resource pool until its claim, and a one-host region has no fleet-share ceiling, so without this one org\'s pool could take a region\'s whole host. The region leader starts no fill past it, and logs once when fills stop. 0: no fills.' },
   'browsers.warm_pool_min_free_vcpu': { type: 'number', default: 32, min: 0, max: 100000, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of vCPU, got ${j(v)}`), category: 'limits', description: 'Browsers: the free vCPU of a region (its ready general-pool hosts\' allocatable vCPU less what sandboxes hold) that warm-pool fills never take: a fill that would leave less is not started, logged once (browsers/poolCapacity.ts). A create that still finds no host with room retires pooled browsers on one host to make it, then places again (browsers/service.ts evictPooledFor).' },
-  'browsers.prefer_hosts': { type: 'json', default: [], validate: preferHostsError, category: 'limits', description: 'Browsers: the hosts a browser create and a warm-pool fill try FIRST (browsers/preferHosts.ts), e.g. ["host_01ABC…"] or ["zone:vin1"] (every host registered in that zone). A preference, never a fence: it only ranks the hosts placement would take anyway (after warm-snapshot and template locality, before queue depth and the free-room lottery), so a preferred host that is full, cordoned, draining, unhealthy, not heard from or past a refuse line is simply not a candidate and the create lands on another host, as it does today. A create that succeeds without it succeeds with it. Other sandboxes ignore it. A warm-pool claim takes a pooled browser on a preferred host first; the pool keeps browsers.warm_pool_fallback_floor of each bucket on other hosts, so a create that falls back is still served warm. One org gets its own list with limits.org_overrides[orgId].browserPreferHosts ([] = none for that org). [] (the default): no effect.' },
-  'browsers.warm_pool_fallback_floor': { type: 'number', default: 1, min: 0, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of browsers, got ${j(v)}`), category: 'limits', description: 'Browsers: while an org\'s browsers have preferred hosts (browsers.prefer_hosts), the pooled browsers of each of its warm-pool buckets the keeper keeps on OTHER hosts (browsers/preferHosts.ts): a fill finding fewer there than this prefers the other hosts instead, so the fallback a full or unhealthy preferred host leaves is warm too. Claims take preferred-host browsers first, so these wait for the fallback. 0: no floor. No effect without preferred hosts.' },
+  'browsers.prefer_hosts': { type: 'json', default: [], validate: preferHostsError, category: 'limits', description: 'Browsers: the hosts a browser create and a warm-pool fill try FIRST (browsers/preferHosts.ts), e.g. ["host_01ABC…"] or ["zone:vin1"] (every host registered in that zone). A preference, never a fence: it only ranks the hosts placement would take anyway (after warm-snapshot and template locality, before queue depth and the free-room lottery), so a preferred host that is full, cordoned, draining, unhealthy, not heard from or past a refuse line is simply not a candidate and the create lands on another host, as it does today. A create that succeeds without it succeeds with it. Other sandboxes ignore it. A warm-pool claim takes a pooled browser on a preferred host first; the pool keeps browsers.warm_pool_fallback_floor (one org\'s own: limits.org_overrides[orgId].browserWarmPoolFallbackFloor) of each bucket on other hosts, so a create that falls back is still served warm. One org gets its own list with limits.org_overrides[orgId].browserPreferHosts ([] = none for that org). [] (the default): no effect.' },
+  'browsers.warm_pool_fallback_floor': { type: 'number', default: 1, min: 0, max: BROWSER_WARM_POOL_ORG_SIZE_MAX, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of browsers, got ${j(v)}`), category: 'limits', description: 'Browsers: while an org\'s browsers have preferred hosts (browsers.prefer_hosts), the pooled browsers of each of its warm-pool buckets the keeper keeps on OTHER hosts (browsers/preferHosts.ts): a fill finding fewer there than this prefers the other hosts instead, so the fallback a full or unhealthy preferred host leaves is warm too, and a burst larger than the preferred hosts serve well is split across hosts. Claims take preferred-host browsers first, so these wait until the preferred hosts\' are taken. Up to 64, the largest bucket; at or above a bucket\'s size, its whole pool waits on other hosts. One org gets its own with limits.org_overrides[orgId].browserWarmPoolFallbackFloor (e.g. 25 of a 50-browser bucket). 0: no floor. No effect without preferred hosts.' },
   'browsers.warm_pool_ttl_minutes': { type: 'number', default: 20, min: 2, max: 240, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of minutes, got ${j(v)}`), category: 'limits', description: 'Browsers: the longest a pooled browser waits for a create (browsers/warmPool.ts). Older, it is deleted and replaced, never reused: a managed exit can move while its browser waits, and the fingerprint follows the exit as the check found it at the fill.' },
   'browsers.warm_pool_fills': { type: 'number', default: 2, min: 1, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of fills, got ${j(v)}`), category: 'limits', description: 'Browsers: warm-pool fills each granted org may have in flight at once (browsers/warmPool.ts keeper); the keeper never runs more than this or 6, whichever is larger, in all. A fill is a whole browser create (2-3 s), so this sets how fast a pool refills. At 2 (the default), a client that creates and deletes plain browsers back to back, about one every 0.5 s while the pool serves it, empties a bucket faster than it refills and meets a cold create every third time (Dev 2026-12-06, pool size 2: 67 of 100 creates served from the pool, total p50 0.45 s, p95 4.1 s). Each fill is a create under the org\'s own admission and capacity, so raise it with browsers.warm_pool_size for an org whose creates come in runs.' },
   'browsers.warm_pool_idle_minutes': { type: 'number', default: 30, min: 0, max: 1440, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of minutes, got ${j(v)}`), category: 'limits', description: 'Browsers: a bucket of an org\'s warm pool (browsers.warm_pool_buckets) that no create has claimed from in this region for this long keeps only browsers.warm_pool_idle_floor ready browsers instead of its size (browsers/warmPool.ts): the region leader retires the rest, oldest first, so a bucket nobody uses does not hold its size in idle browsers. Its next claim brings it back to its size at once (the keeper refills at browsers.warm_pool_fills). A bucket with no claim on record (a new grant, a new bucket) starts at the floor. Claims are counted per region: each region\'s keeper sees its own. A bucket the org sized by name (limits.org_overrides[orgId].browserWarmPoolSizes) keeps its size for 48 hours after its last claim in the region (or after the keeper first saw that size there), so it is ready for a burst hours after the last, and a region the org no longer creates in gives it back. 0: no bucket shrinks.' },
@@ -3198,10 +3212,6 @@ export function browserVcpu4Anywhere(): boolean {
   catch { return false; }
 }
 
-/** The most ready browsers one org may be given per bucket (limits.org_overrides[org].browserWarmPoolSize),
- *  above browsers.warm_pool_size's own maximum: an org that creates 50 at once needs 26 or more for its
- *  median create to be a claim. */
-export const BROWSER_WARM_POOL_ORG_SIZE_MAX = 64;
 /** Why a sandboxWarmPoolWindows value is refused, or null (sandboxPool.ts PoolWindow; the same rules as its windowsError,
  *  which a test holds equal: config.ts cannot import sandboxPool.ts, which imports it). */
 export function sandboxPoolWindowsError(raw: unknown): string | null {
@@ -3272,6 +3282,24 @@ export function browserWarmPoolBucketSize(orgId: string, bucket: string): { size
     if (typeof own === 'number' && Number.isSafeInteger(own) && own >= 0) return { size: Math.min(own, BROWSER_WARM_POOL_ORG_SIZE_MAX), own: true };
   } catch { /* the org's size */ }
   return { size: base, own: false };
+}
+
+/**
+ * The pooled browsers each of one org's warm-pool buckets keeps off its preferred hosts (browsers/preferHosts.ts
+ * wantsFloorFill): its own (limits.org_overrides[org].browserWarmPoolFallbackFloor, 0 to
+ * BROWSER_WARM_POOL_ORG_SIZE_MAX, a larger stored value read as the maximum), else
+ * browsers.warm_pool_fallback_floor. A count, as the global key and the bucket sizes are: a host serves so many
+ * browsers well whatever its bucket's size. Never throws: a config read that fails is the default, 1.
+ */
+export function browserWarmPoolFallbackFloorFor(orgId: string): number {
+  try {
+    const own = (cfgJson<Record<string, { browserWarmPoolFallbackFloor?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserWarmPoolFallbackFloor;
+    if (typeof own === 'number' && Number.isSafeInteger(own) && own >= 0) return Math.min(own, BROWSER_WARM_POOL_ORG_SIZE_MAX);
+  } catch { /* the platform's */ }
+  try {
+    const v = cfgNumber(K.BROWSERS_WARM_POOL_FALLBACK_FLOOR);
+    return Number.isFinite(v) ? Math.min(Math.max(0, Math.floor(v)), BROWSER_WARM_POOL_ORG_SIZE_MAX) : 1;
+  } catch { return 1; }
 }
 
 /** Whether a granted org has any bucket above 0: its size for every bucket, or one bucket's own. */
@@ -4641,6 +4669,13 @@ export async function patchOrgOverride(
     const v = set.browserWarmPoolSize;
     if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > BROWSER_WARM_POOL_ORG_SIZE_MAX) {
       throw new Error(`set.browserWarmPoolSize must be an integer from 0 to ${BROWSER_WARM_POOL_ORG_SIZE_MAX} (unset it for browsers.warm_pool_size), got ${JSON.stringify(v)}`);
+    }
+  }
+  // browserWarmPoolFallbackFloorFor clamps past the maximum too: refused here, as browserWarmPoolSize is.
+  if (set.browserWarmPoolFallbackFloor !== undefined) {
+    const v = set.browserWarmPoolFallbackFloor;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > BROWSER_WARM_POOL_ORG_SIZE_MAX) {
+      throw new Error(`set.browserWarmPoolFallbackFloor must be an integer from 0 to ${BROWSER_WARM_POOL_ORG_SIZE_MAX} (unset it for browsers.warm_pool_fallback_floor), got ${JSON.stringify(v)}`);
     }
   }
   if (set.sandboxWarmPoolWindows !== undefined) {
