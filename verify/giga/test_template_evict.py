@@ -5,8 +5,9 @@ materialization is done and the control plane records template_evict_deferred: t
 unlinks the directory under the writer: the materialization is retried after "rename ... no such file or
 directory" and the check fails. An eviction the host does not report as meeting the writer (before it, after
 it, or alongside it with nothing reported) proves nothing: the attempt is repeated, sooner or later, and never
-passes. Other templates' evictions on the same host are not the check's. The flag is on only around each
-DELETE, templatePublishPrewarm is off for the run, and both are put back as read, also after a failure."""
+passes. Other templates' evictions on the same host are not the check's. The flag is on from the first
+DELETE to the end of the check, templatePublishPrewarm is off for the run, and both are put back as read, also
+after a failure; a skip whose put-back failed is a failure."""
 import datetime
 import threading
 import time
@@ -196,11 +197,11 @@ class FakeCtx:
         self.notes.append(msg)
 
 
-def run(world, key=True, first=0.05, pauses=None):
+def run(world, key=True, first=0.05, pauses=None, presign=None):
     ctx = FakeCtx(world, key)
     dropped = []
     with mock.patch.object(te, "shared_template", lambda c: ("tpl_synthetic_src", "giga-deep-synthetic")), \
-            mock.patch.object(te, "presign", lambda c: ("build-contexts/synthetic", "https://s3.invalid/x")), \
+            mock.patch.object(te, "presign", presign or (lambda c: ("build-contexts/synthetic", "https://s3.invalid/x"))), \
             mock.patch.object(te, "upload_presigned", lambda c, u, d: None), \
             mock.patch.object(te, "wait_template", lambda c, t, s: "ready"), \
             mock.patch.object(te, "drop_template", lambda c, t: dropped.append(t) or (200, {})), \
@@ -295,6 +296,26 @@ class DeleteDuringMaterialize(unittest.TestCase):
         self.assertEqual(w.flag_at_delete, [True, True, True])
         self.assertEqual(w.config_calls, [PREWARM_OFF, ("PUT", True), ("DELETE", None), PREWARM_UNSET])
         self.assertEqual(pauses, [te.CONFIG_REFRESH_S, te.CONFIG_REFRESH_S])  # prewarm off, the flag's one turn-on
+
+    def test_a_skip_whose_flag_put_back_failed_is_a_failure(self):
+        # The flag is on across attempts, so a later attempt's skip (object storage 503) can leave it on.
+        w = World(["early", "serialized"])
+        real_req, calls = w.req, []
+
+        def req(method, path, body=None, headers=None):
+            if method == "DELETE" and path.startswith(f"/internal/admin/config/{te.FLAG}"):
+                return 500, {"error": "down"}, 1.0
+            return real_req(method, path, body, headers)
+        w.req = req
+
+        def presign(c):
+            calls.append(1)
+            if len(calls) > 1:
+                raise Skip("object storage answered 503")
+            return "build-contexts/synthetic", "https://s3.invalid/x"
+        ctx, _, err = run(w, presign=presign)
+        self.assertIsInstance(err, Fail)
+        self.assertIn(f"restoring {te.FLAG} -> 500", str(err))
 
     def test_a_late_eviction_sends_the_next_delete_sooner(self):
         w = World(["late", "serialized"])

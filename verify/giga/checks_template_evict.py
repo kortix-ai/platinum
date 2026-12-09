@@ -370,10 +370,11 @@ def next_patch_mb(patch_mb, window_s):
 
 
 def attempt(ctx, admin, settings, src, name, delay_s, patch_mb=None):
-    """One template: built, materialized, deleted while the host writes it with the flag on for that DELETE,
-    both host commands and their events read back. The flag stays on from the first attempt to the check's
-    restore(): each turn-on costs a config refresh (CONFIG_REFRESH_S), and the gate of 2026-12-09 paid six of
-    them (363 s, the gate's last serial check). Only evictions read the flag, and this check runs alone."""
+    """One template: built, materialized, deleted while the host writes it with the flag on, both host
+    commands and their events read back. The flag stays on from the first attempt to the check's restore():
+    each turn-on costs a config refresh (CONFIG_REFRESH_S), and the gate of 2026-12-09 paid six of them (363 s,
+    the gate's last serial check). The check runs alone (giga.py serial_plan); evictions and the heartbeat's
+    orphan-template reap read the flag, and with it on that reap only defers a directory a writer holds."""
     tid = patched_template(ctx, src, name, patch_mb)
     seen = None
     try:
@@ -433,7 +434,8 @@ def attempt(ctx, admin, settings, src, name, delay_s, patch_mb=None):
 def delete_during_materialize(ctx):
     """DELETE a template while a host is materializing it (POST /v1/templates/:id/materialize on a from-patch
     template no host holds; templatePublishPrewarm off for the check's org), with
-    flags.template_eviction_serialized on for that DELETE (set with the operator key, then put back). The
+    flags.template_eviction_serialized on from the first DELETE to the end (set with the operator key, then put
+    back; a put-back that fails fails the check, also after a skip). The
     host must say the two met: a template_evict_deferred event for the delete's own eviction, or a retry or
     failure of either command that lost the race. Then the caller's materialization did not answer 502, the
     materialization and the eviction both ended done, and no event of the two says rename ... no such file or
@@ -472,7 +474,7 @@ def delete_during_materialize(ctx):
     finally:
         with ctx.cleanup_phase():
             problems = settings.restore()
-        if problems and err is None:
+        if problems and (err is None or isinstance(err, Skip)):  # a skip must not hide a flag left on
             raise Fail("; ".join(problems))
         for p in problems:
             ctx.note(p)
