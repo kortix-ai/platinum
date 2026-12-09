@@ -348,6 +348,7 @@ type stats struct {
 	keepCache      atomic.Int64
 	openGetattr    atomic.Int64
 	replacedAttr   atomic.Int64 // GETATTRs of a renamed-over node answered with its last attrs (fs.go)
+	mtimeFolded    atomic.Int64 // utimes of a file being written here carried by its publish (foldMtime)
 	leases         atomic.Int64
 	releases       atomic.Int64
 	recalls        atomic.Int64
