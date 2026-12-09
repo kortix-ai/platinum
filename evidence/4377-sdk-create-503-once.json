@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "sdk-create-503-once",
  "pr": 4377,
- "commit": "338d5488095d232fb906796a1dae6bbefb6264bf",
+ "commit": "cd10f6ed514a29a56a2569e6336d0c3c44023139",
  "claim": "A create the API saved and answered 503 is sent once (one sandbox, not 4); a database drop before its COMMIT is marked retryable, so it is still re-sent and succeeds.",
  "metrics": [
   {
@@ -145,6 +145,14 @@
    "command": "cd apps/api && bun test src/createCommit.test.ts (13 pass): a Postgres-client drop before a tracked create's point of no return is retryable; after it, untracked, a bare ECONNRESET/EPIPE/Socket is closed, after a forward (a reset fetch included): unmarked; an auth-middleware drop on the tracked POSTs: retryable",
    "result": "pass",
    "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/runners/apiRunner.int.test.ts: a database drop once the cache copies exist",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/runners/apiRunner.int.test.ts -t 'database drop once the cache copies' (migrated throwaway database): the TS SDK's runners.create, the lease makes its copies then drops: 503 unmarked, 1 POST, 1 set",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the beforeLease mark the 503 is retryable (Received: true) and the SDK sends the runner create again, forking another set of copies"
   },
   {
    "id": "packages/sdk-ts/test/retry.test.ts: create POSTs and 503",
