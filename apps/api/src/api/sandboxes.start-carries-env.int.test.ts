@@ -250,7 +250,7 @@ describe('a start whose env is big', () => {
   dbTest('the poll route runs the env decorator on every claim', async () => {
     const src = await Bun.file(new URL('./hosts.ts', import.meta.url)).text();
     // Each step is timed now ([poll-timing]); the order is the fence: claim, archive refs, env.
-    const claim = src.slice(src.indexOf('const claim = async () => {'), src.indexOf('const answer = '));
+    const claim = src.slice(src.indexOf('const claim = async ('), src.indexOf('const answer = '));
     const at = (s: string) => claim.indexOf(s);
     // The claim answers within hosts.poll_claim_deadline_ms (hostCommandClaim.ts claimHostCommandsWithin).
     expect(at('const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs')).toBeGreaterThan(0);
