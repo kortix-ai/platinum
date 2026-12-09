@@ -111,7 +111,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -6017,11 +6017,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     // Host pool. Normalized so 'general' is the same request as no pool, and
     // the fallback is only meaningful (and only stored) alongside a pool.
-    const reqPool = normalizePool(body.pool);
-    if (!reqPool && body.pool_fallback) {
+    const askedPool = normalizePool(body.pool);
+    if (!askedPool && body.pool_fallback) {
       return c.json({ error: 'pool_fallback is only meaningful with a pool', code: 'bad_request' }, 400);
     }
-    const reqPoolFallback = reqPool ? (body.pool_fallback ?? 'any') : null;
+    // THE ORG'S DEFAULT POOL (orgDefaultPool, off unless granted): a create that names no pool at all goes to the
+    // org's granted default pool when it has room, else the general fleet ('any': a default never refuses a create).
+    // Its warm-pool fills (poolMark) follow it, so pooled sandboxes sit where its creates would. Not a browser's
+    // sandbox (its own placement, browsers/preferHosts.ts), a runner's (runners.host_pool), or a cross-org actor's;
+    // a caller that names 'general' keeps the general fleet.
+    const defaultPool = body.pool === undefined && !serviceMeta && !c.get('runnerCreate') && !isCrossOrgActor(auth)
+      ? orgDefaultPool(auth?.orgId) : null;
+    const reqPool = askedPool ?? defaultPool;
+    const reqPoolFallback = askedPool ? (body.pool_fallback ?? 'any') : defaultPool ? 'any' : null;
     // A runner create's pool is runners.host_pool, which every org's runner VMs may use (runners/apiRunner.ts).
     if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool) && c.get('runnerCreate')?.pool !== reqPool) {
       return c.json({
@@ -6182,7 +6190,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!poolMark && !serviceMeta && sandboxWarmPoolGranted(auth.orgId)
       && (!poolOwnRegion || poolBucketRegion === poolOwnRegion)
       && !poolRefusal(createJson as Record<string, unknown>, { idempotencyKey: !!idemKey, service: false, query: poolQuery })
-      && !mountSpecs.length && !netPolicy && !attachSet.length && !reqPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus
+      && !mountSpecs.length && !netPolicy && !attachSet.length && !askedPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus
       // A parent the handler set (a sandbox-scoped key's create is born a child of its scope root): the claim
       // writes no parent, so such a create takes the regular path, or its key could not see what it made.
       && !body.parent_id) {

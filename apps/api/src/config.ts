@@ -302,6 +302,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // A dedicated host pool is granted per org too (orgMayUsePool), for the same
   // reason: a reserved pool any org can name is not reserved.
   'pools',
+  // The granted pool one org's creates go to when they name none (orgDefaultPool); unset = the general fleet.
+  'defaultPool',
   'apps',
   // Named-model inference for one org while flags.inference_enabled is off.
   'inference',
@@ -4164,6 +4166,28 @@ export function grantedPoolsFrom(map: unknown, orgId: string | null | undefined)
 export function orgGrantedPools(orgId: string | null | undefined): string[] {
   try { return grantedPoolsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
   catch { return []; }
+}
+
+/** The dedicated pool this org's creates go to when they name no pool:
+ *  limits.org_overrides[orgId].defaultPool, e.g. {"pools":["fast"],"defaultPool":"fast"}.
+ *
+ *  Only a pool the org is also granted (pools) counts: a default is a placement
+ *  preference, never a way past the grant. 'general', absent or not granted = none,
+ *  and the create goes to the general fleet as before. A create placed by its org's
+ *  default falls back to the general fleet when the pool has no room (pool_fallback
+ *  'any'), so a full pool never refuses a create its caller did not aim at it. */
+export function defaultPoolFrom(map: unknown, orgId: string | null | undefined): string | null {
+  if (!orgId || !map || typeof map !== 'object') return null;
+  const r = (map as any)?.[orgId]?.defaultPool;
+  if (typeof r !== 'string' || !r) return null;
+  const pool = r.toLowerCase();
+  if (pool === 'general') return null;
+  return grantedPoolsFrom(map, orgId).includes(pool) ? pool : null;
+}
+
+export function orgDefaultPool(orgId: string | null | undefined): string | null {
+  try { return defaultPoolFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
+  catch { return null; }
 }
 
 /** The private inference models (inferenceModels.ts, `private: true`) this org
