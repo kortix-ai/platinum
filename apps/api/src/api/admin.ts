@@ -34,7 +34,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, orgGrantedPools, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -3111,6 +3111,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.set && Object.hasOwn(body.set, 'pools') &&
       (!Array.isArray(body.set.pools) || body.set.pools.some((p: unknown) => typeof p !== 'string' || !POOL_NAME_RE.test(p)))) {
       return c.json({ error: `pools must be an array of pool names (${POOL_NAME_MSG})` }, 400);
+    }
+    // Default pool (orgDefaultPool): one granted dedicated pool. A default outside the grant would be ignored
+    // at every create and come back on its own the day the pool is granted again, so the grant this patch
+    // leaves behind must hold the default it leaves behind: setting one, or changing pools under one.
+    if (body.set && Object.hasOwn(body.set, 'defaultPool')) {
+      const p = body.set.defaultPool;
+      if (typeof p !== 'string' || !POOL_NAME_RE.test(p) || p === 'general') {
+        return c.json({ error: `defaultPool must be one dedicated pool name (${POOL_NAME_MSG}), not 'general'; unset it for the general fleet` }, 400);
+      }
+    }
+    if (body.set && (Object.hasOwn(body.set, 'defaultPool') || Object.hasOwn(body.set, 'pools')) || (body.unset ?? []).includes('pools')) {
+      const unset: string[] = body.unset ?? [];
+      const stored = (cfgJson<Record<string, { defaultPool?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.defaultPool;
+      const dflt = body.set && Object.hasOwn(body.set, 'defaultPool') ? body.set.defaultPool
+        : unset.includes('defaultPool') ? null : (typeof stored === 'string' && stored ? stored : null);
+      const pools = unset.includes('pools') ? [] : body.set && Object.hasOwn(body.set, 'pools') ? body.set.pools : orgGrantedPools(orgId);
+      if (dflt && !(Array.isArray(pools) && pools.includes(dflt))) {
+        return c.json({ error: `defaultPool '${dflt}' would be outside this organization's pools grant; grant it ({"set":{"pools":["${dflt}"],"defaultPool":"${dflt}"}}) or unset defaultPool in the same patch`, code: 'pool_not_granted' }, 400);
+      }
     }
     const auth = c.get('auth');
     try {

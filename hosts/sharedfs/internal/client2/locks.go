@@ -548,7 +548,17 @@ func (c *Client) lockScope(ino uint64) []*fileData {
 // were before and writes its change over them.
 func (c *Client) lockRelease(ino uint64) syscall.Errno {
 	var first syscall.Errno
-	for _, fd := range c.lockScope(ino) {
+	scope := c.lockScope(ino)
+	if len(scope) > 1 && scope[0].ino == ino {
+		// the locked file goes last: a shared lock on it can be granted on
+		// another mount while this one publishes, and what it indexes (an
+		// SQLite -shm the -wal's frames) must be there before it is
+		scope = append(scope[1:], scope[0])
+	}
+	for _, fd := range scope {
+		c.kernelSync(fd) // a write through a shared mmap (kernelsync.go)
+	}
+	for _, fd := range scope {
 		fd.mu.Lock()
 		dirty := fd.isDirty() || fd.unk != nil
 		fd.mu.Unlock()
@@ -576,8 +586,27 @@ func (c *Client) lockRelease(ino uint64) syscall.Errno {
 // (a read may have adopted it while the event's invalidation is still
 // queued) before the lock is returned.
 func (c *Client) lockBarrier(ino uint64) {
-	for _, fd := range c.lockScope(ino) {
-		in, errno := c.getattr(fd.ino, true) // observes it into fd
+	scope := c.lockScope(ino)
+	// every file's state is asked of metad after the grant, all at once:
+	// each answer is at least what the last holder committed before it
+	// unlocked, whichever is asked first
+	ins := make([]*wire2.Inode, len(scope))
+	errs := make([]syscall.Errno, len(scope))
+	if len(scope) == 1 {
+		ins[0], errs[0] = c.getattr(scope[0].ino, true)
+	} else {
+		var wg sync.WaitGroup
+		for k, fd := range scope {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ins[k], errs[k] = c.getattr(fd.ino, true) // observes it into fd
+			}()
+		}
+		wg.Wait()
+	}
+	for k, fd := range scope {
+		in, errno := ins[k], errs[k]
 		if errno != 0 {
 			continue
 		}
@@ -755,7 +784,9 @@ func (r *lockRaw) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 
 // Flush (every close): the closing process's POSIX locks on the file go.
 func (r *lockRaw) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
-	if in.LockOwner != 0 {
+	// kernelSync's close drops no locks: the mount holds none, and one
+	// dropped here would publish, sync and close again (kernelsync.go)
+	if in.LockOwner != 0 && !r.c.selfCall(in.NodeId, in.Caller.Pid) {
 		r.c.dropLocks(in.NodeId, in.LockOwner, "p")
 	}
 	return r.RawFileSystem.Flush(cancel, in)

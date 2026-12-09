@@ -368,7 +368,8 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
         return norm(q.sql.slice(i, to ? q.sql.indexOf(to, i) : undefined), q.params);
       };
       const rankWhere = after(rank, 'FROM "hosts"');
-      expect(rankWhere.text.startsWith('WHERE ')).toBe(true);
+      // Each host's metadata unpacked once (scheduler.ts placementMetadata), then the candidate WHERE over it.
+      expect(rankWhere.text).toMatch(/^CROSS JOIN LATERAL \(SELECT "hosts"\."metadata" - 'templatePresence' AS md, .* OFFSET 0\) u WHERE /);
       expect(rankWhere).toEqual(after(alloc, 'SELECT id FROM "hosts"', 'ORDER BY'));
     } finally {
       ac.abort();

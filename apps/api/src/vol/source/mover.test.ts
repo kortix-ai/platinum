@@ -158,6 +158,33 @@ describe('import', () => {
     expect(Buffer.compare(Buffer.from(r.volume.file('big.bin')!.bytes), Buffer.from(big))).toBe(0);
   });
 
+  test('a source that ignores Range is cut off at the block: its whole-object 200 is never buffered', async () => {
+    const r = rig();
+    const big = new Uint8Array(6 * 1024 * 1024).map((_, i) => (i * 13) & 255);
+    r.bucket.set('data/big.bin', big);
+    let pulled = 0;
+    const get = r.bucket.get.bind(r.bucket);
+    r.bucket.get = async (key, opts = {}) => {
+      if (!opts.range) return get(key, opts);
+      // A hostile endpoint: 200 and an endless body, whatever the range.
+      return new Response(new ReadableStream<Uint8Array>({ pull(c) { pulled += 1 << 20; c.enqueue(new Uint8Array(1 << 20)); if (pulled >= 256 << 20) c.close(); } }));
+    };
+    const err = await runImport(r.deps).then(() => null, (e) => e);
+    expect(err?.code).toBe('source_unreachable');
+    expect(pulled).toBeLessThanOrEqual(8 << 20);
+  });
+
+  test('a ranged read must be the range asked: wrong Content-Range, long Content-Length and long bodies are refused', async () => {
+    const { readRange } = await import('./mover');
+    const body = (n: number) => new Uint8Array(n);
+    const code = (p: Promise<unknown>) => p.then(() => null, (e) => e.code);
+    expect(await code(readRange(new Response(body(10), { status: 206, headers: { 'content-range': 'bytes 0-9/100' } }), 10, 19, 100))).toBe('source_unreachable');
+    expect(await code(readRange(new Response(body(10), { status: 200 }), 10, 19, 100))).toBe('source_unreachable');
+    expect(await code(readRange(new Response(body(20), { status: 206, headers: { 'content-range': 'bytes 10-19/100' } }), 10, 19, 100))).toBe('source_unreachable');
+    expect((await readRange(new Response(body(10), { status: 206, headers: { 'content-range': 'bytes 10-19/100' } }), 10, 19, 100)).byteLength).toBe(10);
+    expect((await readRange(new Response(body(100), { status: 200 }), 0, 99, 100)).byteLength).toBe(100);
+  });
+
   test('a large bucket is imported page by page: records and volume state are read per page, never whole', async () => {
     const r = rig('');
     r.bucket.pageSize = PAGE_KEYS;

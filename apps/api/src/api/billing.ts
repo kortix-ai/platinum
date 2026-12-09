@@ -1541,7 +1541,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Whole settled hours from the hourly rollup, edges raw (getOrgUsageFromRollup).
     const usage = await getOrgUsageFromRollup(orgId, since, usageReadDb());
     usage.sandboxes_created = await countSandboxesCreated(orgId, Date.parse(usage.since), usageReadDb());
-    const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since));
+    // On this route's own client like every other read here: it is an exact
+    // month-to-date aggregate per period, seconds of IO for a heavy org.
+    const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since), usageReadDb());
     if (other > 0) {
       usage.by_event['other_regions/-'] = { units: 0, micros: other, rows: 0 };
       usage.total_micros += other;

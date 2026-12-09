@@ -1,0 +1,139 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-untar-mtime-fold",
+  "pr": 4352,
+  "commit": "41daeae46150326feac720ebcd67eb7972c3740e",
+  "claim": "On a shared volume over FDB in shared mode, untar of 4998 files takes 27803 ms instead of 36682 ms, and extracted files keep tar's mtime (0 of 4998 did before).",
+  "metrics": [
+    {
+      "name": "shared mode: tar xf of a 4998-file / 1821-dir / 21 MB node_modules-like tree, wall",
+      "unit": "ms",
+      "before": 36681.9,
+      "after": 27803.4,
+      "n": 3,
+      "where": "bench",
+      "source": "jang /srv/sfsperf/sqlf: RID=s ./run.sh \"base new\" 3 shared 2000 5000 (own metad on 127.0.0.1:7895/7896 per run, FDB and S3 prefix sqlf plus the run tag, FUSE mount with -no-leases, sfsb.py work; builds alternated base, new per round), then python3 sum.py base,new shared 3: work:untar [36683,36629,36682] vs [27803,27739,29387]. base = be6b9e1e3, new = 41daeae46. Tarball nm-mt.tar from mknm.py (seed 42) with mtime 499162500 on every entry"
+    },
+    {
+      "name": "shared mode: metad setattr ops during the untar",
+      "unit": "ops",
+      "before": 6819,
+      "after": 1821,
+      "n": 3,
+      "where": "bench",
+      "source": "Same runs, metad GET /stats ops.setattr delta across the untar phase in res/{base,new}-shared-r{1,2,3}-work.json: 6819 in each base run, 1821 in each new run (the directory times); client /stats mtime_folded 4998 in each new run"
+    },
+    {
+      "name": "extracted files whose mtime on a second mount equals the tar time after the untar",
+      "unit": "files",
+      "before": 0,
+      "after": 4998,
+      "n": 4998,
+      "where": "bench",
+      "source": "jang: two FUSE mounts of one volume, tar xf nm-mt.tar on mount a, then python3 tarchk.py on mount b (lstat mtime == 499162500 s), shared and lease mode, base vs new: file_bad 4998 vs file_ok 4998 in both modes"
+    },
+    {
+      "name": "shared mode: 2000 x open(O_CREAT|O_EXCL) + 4 KiB write + close, wall",
+      "unit": "ms",
+      "before": 7869.2,
+      "after": 7897.5,
+      "n": 3,
+      "where": "bench",
+      "source": "Same shared runs, work:create_write_4k [7898,7869,7852] vs [7938,7897,7874] (no utimes in this phase: within run-to-run spread)"
+    },
+    {
+      "name": "shared mode: 5000 x empty create in one dir, wall",
+      "unit": "ms",
+      "before": 10538.8,
+      "after": 10550.0,
+      "n": 3,
+      "where": "bench",
+      "source": "Same shared runs, work:create_empty_big [10525,10539,10561] vs [10569,10550,10525]"
+    },
+    {
+      "name": "lease mode: tar xf of the same tree, wall",
+      "unit": "ms",
+      "before": 760.7,
+      "after": 734.6,
+      "n": 3,
+      "where": "bench",
+      "source": "jang: RID=l ./run.sh \"base new\" 3 lease 2000 5000, python3 sum.py base,new lease 3: work:untar [761,822,752] vs [735,745,734]; create_write_4k 119.4 vs 119.1, create_empty_big 157.4 vs 158.0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/foldmtime_test.go::TestUtimesOfFileBeingWrittenSticks",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -count=1 -run TestUtimesOfFileBeingWrittenSticks ./internal/client2/ on 41daeae46: PASS (shared and leased subtests)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With fs.go put back to be6b9e1e3 (git stash push fs.go): FAIL in both subtests, foldmtime_test.go:76: fstat after futimens: mtime 1796811045406969000, want 499162500000000000"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2 + internal/metad packages",
+      "kind": "integration",
+      "command": "jang, tree of 41daeae46: go test -race -count=1 -timeout 90m ./internal/client2/ (ok, 533.7s) and ./internal/metad/ (ok, 241.5s)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "jang cross-mount mtime check (/srv/sfsperf/sqlf/xm.py)",
+      "kind": "e2e",
+      "command": "jang, two FUSE mounts (a, b) of one volume on a private metad, shared and lease mode: write+futimens+close, write+fchmod+futimens+close, futimens+write+close, write+utimensat(path)+close on a, then stat on a and b",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "base be6b9e1e3: every case shows the last write's clock (e.g. b:mt=1796810888737437791) where the set time 499162500000000000 is expected, in both modes; new: the set time on a, on b and in fstat before close; futimens followed by a write shows the write's time in both builds"
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "Mac, DB=postgres://127.0.0.1:5432/pt_evidence_sfs_sqlf (scratch, both migration lanes) clients/ptfs/e2e/start.sh on 41daeae46, which builds metad from this tree, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "41daeae46150326feac720ebcd67eb7972c3740e",
+      "detail": "volume.mount_ops PASS (run 20261209T101724-531785) on the local ptfs e2e stack, metad built from this head",
+      "source": "clients/ptfs/e2e/start.sh then python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "41daeae46150326feac720ebcd67eb7972c3740e",
+      "detail": "jang alternating base/new, 3 rounds each in shared and lease mode: shared untar -24.2%; create, stat, readdir, cold walk and mount time within run-to-run spread",
+      "source": "jang /srv/sfsperf/sqlf/run.sh and sum.py",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run for this PR. The lane's giga suite does not report per-op latency of a shared-mode mount; the numbers come from the jang bench above"
+    },
+    {
+      "what": "dynamic test that fails without the change",
+      "why": "volume.mount_ops goes through the files API and metad, not the FUSE client that this change touches, so it passes either way. TestUtimesOfFileBeingWrittenSticks and the jang cross-mount check are the discriminating tests"
+    },
+    {
+      "what": "untar of a tarball whose entries carry mtime 0 (the epoch)",
+      "why": "A time <= 0 keeps the old setattr path, because a publish's mtime 0 means now. Such files keep today's behaviour (last write's clock) and cost. Not benchmarked"
+    },
+    {
+      "what": "directory mtimes after untar",
+      "why": "Unchanged by this PR: 1683 of 1821 dirs differ from the tar time on both builds, against 1262 of 1822 on local ext4 for the same tarball. The gap was not investigated"
+    },
+    {
+      "what": "concurrent writers, several metads, and a multi-machine FDB cluster",
+      "why": "Only one sequential client on a single-box FDB was benchmarked"
+    }
+  ],
+  "rollback": "Revert the PR: a utimes of a file being written goes to metad as its own setattr again. No key, format or schema change.",
+  "links": [
+    "hosts/sharedfs/internal/client2/fs.go",
+    "hosts/sharedfs/internal/client2/data.go",
+    "hosts/sharedfs/internal/client2/foldmtime_test.go"
+  ]
+}

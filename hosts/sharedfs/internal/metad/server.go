@@ -85,6 +85,10 @@ type Config struct {
 	// Scheduled history GC (gcsched.go): keep this much history (0 = off),
 	// one pass per GCEvery (default 1 h) across all metads of the store.
 	GCKeep, GCEvery time.Duration
+	// tailPoll: the stream tailer's pause after a busy read; 0 is the
+	// SFS_TAIL_POLL_US default. Tests set it per server, so a test never
+	// writes a package variable a tailer goroutine is reading.
+	tailPoll time.Duration
 }
 
 func DefaultConfig() Config {
@@ -96,7 +100,6 @@ type Server struct {
 	cfg    Config
 	kv     KV
 	chunks *ChunkStore
-	zeros  sync.Map // length -> name of a stored chunk of that many zeros (merge.go)
 
 	mu   sync.Mutex
 	vols map[string]*Volume
@@ -386,6 +389,7 @@ type srvStats struct {
 	// delta chunks merge publishes computed (merge.go; premerge and attempts)
 	mergedChunks atomic.Int64
 	mergedInTxn  atomic.Int64 // of which inside a transaction (another writer changed the chunk after premerge)
+	zeroClaims   atomic.Int64 // zero chunks stored (claimed) for files grown with no bytes (merge.go zeroChunk)
 	// list blocks written (chunklist.go; counted per attempt)
 	lbWritten, lbBytes atomic.Int64
 	resyncs            atomic.Int64
@@ -487,7 +491,7 @@ func (s *Server) Stats() map[string]any {
 	s.mu.Unlock()
 	cs := s.orgs
 	out := map[string]any{
-		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "merged_chunks": s.stats.mergedChunks.Load(), "merged_in_txn": s.stats.mergedInTxn.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
+		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "merged_chunks": s.stats.mergedChunks.Load(), "merged_in_txn": s.stats.mergedInTxn.Load(), "zero_claims": s.stats.zeroClaims.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
 		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": s.chunks.Durability(),
 		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "lock_recalls": s.stats.lockRecalls.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(), "group_halvings": groupHalvings.Load(),
@@ -534,11 +538,14 @@ func (s *Server) httpHandler() http.Handler {
 		if !s.chunkAccess(w, r) {
 			return
 		}
+		replica, ok := s.chunkPutAccess(w, r)
+		if !ok {
+			return
+		}
 		cs, ok := s.orgStore(w, r)
 		if !ok {
 			return
 		}
-		replica := r.Header.Get("X-Sfs-Replica") != ""
 		if !replica {
 			// room for its body before it is read (admitput.go)
 			n := r.ContentLength

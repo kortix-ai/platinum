@@ -804,7 +804,7 @@ async function waitReady(sandboxId: string, answered: unknown, runningDeadline: 
 
 const wsScheme = (url: string) => url.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
 
-async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<{ cdp_url: string; expires_at: string }> {
+async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<{ cdp_url: string; expires_at: string; cdp_url_direct?: string }> {
   let minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
   if (!minted) {
     // The exposure was revoked (an unexpose, the operator's sweep): put it back (needs running), as
@@ -828,11 +828,15 @@ async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<
       throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
     }
   }
-  return { cdp_url: wsScheme(minted.url), expires_at: minted.expiresAt.toISOString() };
+  const cdp_url = wsScheme(minted.url);
+  // The same URL on the browser's own host, when its org holds direct routing and that host serves
+  // it (directUrl.ts); the control-plane URL stays the one every client can use.
+  const direct = (await import('../directUrl').then(({ directTwinFor }) => directTwinFor(sandboxId, auth.orgId ?? undefined)).catch(() => null))?.(cdp_url) ?? null;
+  return { cdp_url, expires_at: minted.expiresAt.toISOString(), ...(direct ? { cdp_url_direct: direct } : {}) };
 }
 
-const withCdp = (v: BrowserView, cdp: { cdp_url: string; expires_at: string }) =>
-  ({ ...v, cdp_url: cdp.cdp_url, cdp_url_expires_at: cdp.expires_at });
+const withCdp = (v: BrowserView, cdp: { cdp_url: string; expires_at: string; cdp_url_direct?: string }) =>
+  ({ ...v, cdp_url: cdp.cdp_url, cdp_url_expires_at: cdp.expires_at, ...(cdp.cdp_url_direct ? { cdp_url_direct: cdp.cdp_url_direct } : {}) });
 
 // ── cleanup ─────────────────────────────────────────────────────────────────
 

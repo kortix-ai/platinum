@@ -192,6 +192,10 @@ type Client struct {
 	log     *log.Logger
 	dataDir string
 
+	// selfSyncs: kernelSync calls in flight per inode (kernelsync.go)
+	selfMu    sync.Mutex
+	selfSyncs map[uint64]int
+
 	mu     sync.Mutex // inodes, dirs, files, knodes
 	inodes map[uint64]*wire2.Inode
 	dirs   map[uint64]*dirc
@@ -233,6 +237,7 @@ type Client struct {
 	// (its result is in the caches) only when its stamp is done.
 	doneStamp string
 	unsettled string        // highest acked stamp a settle gave up on (smu)
+	acked     string        // highest commit stamp metad answered this client with (smu; Head)
 	caught    string        // the stream has applied the log through here (smu; proof.go)
 	evGen     atomic.Uint64 // bumped per applied event: reads that raced one are not cached
 	// fillMu orders cache fills against event application: the applier
@@ -345,8 +350,12 @@ type stats struct {
 	kernDrops      atomic.Int64 // dentries of evicted records the kernel was asked to drop (cachebudget.go)
 	catchupBytes   atomic.Int64
 	keepCache      atomic.Int64
+	pageRuns       atomic.Int64 // write-back runs sent (pagebase.go)
+	c1Known        atomic.Int64 // merge publishes whose answer named the list (merge.go c1Keep)
+	c1Kept         atomic.Int64 // ... whose cached chunk hashed to it and stayed present
 	openGetattr    atomic.Int64
 	replacedAttr   atomic.Int64 // GETATTRs of a renamed-over node answered with its last attrs (fs.go)
+	mtimeFolded    atomic.Int64 // utimes of a file being written here carried by its publish (foldMtime)
 	leases         atomic.Int64
 	releases       atomic.Int64
 	recalls        atomic.Int64
@@ -433,6 +442,7 @@ func New(cfg Config) (*Client, error) {
 		inodes:    map[uint64]*wire2.Inode{},
 		dirs:      map[uint64]*dirc{},
 		files:     map[uint64]*fileData{},
+		selfSyncs: map[uint64]int{},
 		openFiles: map[*fileData]struct{}{},
 		knodes:    map[uint64]*node{},
 		stop:      make(chan struct{}),
@@ -785,6 +795,25 @@ func (c *Client) setDone(st string) {
 	}
 	c.scond.Broadcast()
 	c.smu.Unlock()
+}
+
+// noteAcked records the commit stamp of an answered request.
+func (c *Client) noteAcked(st string) {
+	c.smu.Lock()
+	if st > c.acked {
+		c.acked = st
+	}
+	c.smu.Unlock()
+}
+
+// Head is a stamp of the volume at least as new as every commit metad has
+// answered this client for and every event its stream has applied ("" when
+// there is neither): a reply to a write can name the volume's state after
+// it without asking metad again.
+func (c *Client) Head() string {
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	return max(c.acked, c.doneStamp)
 }
 
 // settle waits until the stream applied the event of our own mutation (and

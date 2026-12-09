@@ -61,6 +61,16 @@ export function quotaItem(q: number | null): { max_bytes: number } | { no_limit:
   return q === null ? { no_limit: true } : { max_bytes: Math.max(0, Math.trunc(q)) };
 }
 
+/** One page of this region's live shared volumes, in id order after `after`: the meter's read, along
+ *  volumes_sharedfs_live_id_idx (migrations/2026-12-09-volumes-sharedfs-meter-index.sql). */
+export function sharedfsPageSql(after: string, region: string | null) {
+  return sql`
+      SELECT id, org_id, max_bytes, size_gb, logical_bytes, unique_bytes, swept_at FROM volumes
+       WHERE fs_type = 'sharedfs' AND driver = 'vold' AND deleted_at IS NULL AND id > ${after}
+         ${region ? sql`AND region IS NOT DISTINCT FROM ${region}` : sql``}
+       ORDER BY id LIMIT ${PAGE}`;
+}
+
 /** Whether a measured stored figure should be written to unique_bytes (the bill). */
 export function billMoves(prev: number, next: number, sweptAt: Date | null, now = Date.now()): boolean {
   if (next === prev) return sweptAt === null || now - sweptAt.getTime() >= BILL_EVERY_MS;
@@ -88,11 +98,7 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
   const room = new Map<string, number | null>();
   let after = '';
   for (;;) {
-    const rows = await db.execute(sql`
-      SELECT id, org_id, max_bytes, size_gb, logical_bytes, unique_bytes, swept_at FROM volumes
-       WHERE fs_type = 'sharedfs' AND driver = 'vold' AND deleted_at IS NULL AND id > ${after}
-         ${PT_REGION ? sql`AND region IS NOT DISTINCT FROM ${PT_REGION}` : sql``}
-       ORDER BY id LIMIT ${PAGE}`) as Row[];
+    const rows = await db.execute(sharedfsPageSql(after, PT_REGION || null)) as Row[];
     if (!rows.length) break;
     after = rows[rows.length - 1]!.id;
     out.volumes += rows.length;

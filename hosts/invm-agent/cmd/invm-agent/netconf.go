@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -234,12 +235,38 @@ func dadOff(iface string) {
 	_ = os.WriteFile(ipv6ConfDir+"/"+iface+"/accept_dad", []byte("0\n"), 0o644)
 }
 
+// The kernel operations netconfApply makes, as variables so a test can record
+// their order without a kernel.
+var (
+	nlInterfaceByName = net.InterfaceByName
+	nlSetMAC          = ifSetMAC
+	nlIPv4Prefixes    = ipv4Prefixes
+	nlAddrFlush       = addrFlush
+	nlIfUp            = ifUp
+	nlLinkSettle      = waitLinkSettled
+	nlAddrAdd         = addrAdd
+	nlRouteDefault    = routeReplaceDefault
+)
+
 // netconfApply is the full native sequence: set the unique per-clone MAC (restore
 // clones share the snapshot's baked MAC otherwise — see ifSetMAC), flush old IPv4
-// addrs, add the new one, link up (lo too — harmless if already up), default
-// route via gw.
-func netconfApply(iface, ipStr string, prefix int, gwStr, macStr string) error {
-	ifi, err := net.InterfaceByName(iface)
+// addrs, link up (lo too — harmless if already up), wait for a bounced link to
+// settle, beforeIPv4 (reconfigure_net's IPv6 half), then the IPv4 address and the
+// default route via gw.
+//
+// The IPv4 address goes on last because it is what the host's verify reads: once
+// the guest answers on it, the create is handed out. A MAC change bounces the link,
+// and the kernel creates eth0's IPv6 link-local address only when the carrier
+// returns; with IPv4 added first, the verify could pass before that, and a restored
+// Chromium saw the new address after the create had answered and failed a
+// navigation with net::ERR_NETWORK_CHANGED (prod 2026-12-09: 9 of 11 fresh
+// browsers had the address appear 30-163 ms after the create returned).
+//
+// An interface already holding exactly ip/prefix keeps it: the host re-sends
+// reconfigure_net every ~50 ms until it sees the guest, and a flush and re-add
+// each time is itself an address change.
+func netconfApply(iface, ipStr string, prefix int, gwStr, macStr string, beforeIPv4 func()) error {
+	ifi, err := nlInterfaceByName(iface)
 	if err != nil {
 		return fmt.Errorf("iface %s: %w", iface, err)
 	}
@@ -247,6 +274,8 @@ func netconfApply(iface, ipStr string, prefix int, gwStr, macStr string) error {
 	if ip == nil || ip.To4() == nil {
 		return fmt.Errorf("bad ip %q", ipStr)
 	}
+	want := netip.PrefixFrom(netip.AddrFrom4([4]byte(ip.To4())), prefix)
+	bounced := false
 	if macStr != "" {
 		mac, merr := net.ParseMAC(macStr)
 		if merr != nil {
@@ -257,31 +286,128 @@ func netconfApply(iface, ipStr string, prefix int, gwStr, macStr string) error {
 		// bounce the link each round.
 		if ifi.HardwareAddr.String() != mac.String() {
 			dadOff(iface)
-			if err := ifSetMAC(iface, mac); err != nil {
+			if err := nlSetMAC(iface, mac); err != nil {
 				return fmt.Errorf("set mac: %w", err)
 			}
+			bounced = true
 		}
 	}
-	if err := addrFlush(ifi.Index); err != nil {
-		return fmt.Errorf("flush: %w", err)
+	have, err := nlIPv4Prefixes(ifi)
+	if err != nil {
+		return fmt.Errorf("list: %w", err)
 	}
-	if err := addrAdd(ifi.Index, ip, prefix); err != nil {
-		return fmt.Errorf("addr add: %w", err)
+	keep := len(have) == 1 && have[0] == want
+	if !keep {
+		if err := nlAddrFlush(ifi.Index); err != nil {
+			return fmt.Errorf("flush: %w", err)
+		}
 	}
-	_ = ifUp("lo")
-	if err := ifUp(iface); err != nil {
+	_ = nlIfUp("lo")
+	if err := nlIfUp(iface); err != nil {
 		return fmt.Errorf("link up: %w", err)
+	}
+	if bounced {
+		nlLinkSettle(iface)
+	}
+	if beforeIPv4 != nil {
+		beforeIPv4()
+	}
+	if !keep {
+		if err := nlAddrAdd(ifi.Index, ip, prefix); err != nil {
+			return fmt.Errorf("addr add: %w", err)
+		}
 	}
 	if gwStr != "" {
 		gw := net.ParseIP(gwStr)
 		if gw == nil || gw.To4() == nil {
 			return fmt.Errorf("bad gw %q", gwStr)
 		}
-		if err := routeReplaceDefault(ifi.Index, gw); err != nil {
+		if err := nlRouteDefault(ifi.Index, gw); err != nil {
 			return fmt.Errorf("route: %w", err)
 		}
 	}
 	return nil
+}
+
+// ipv4Prefixes lists the IPv4 addresses the interface holds.
+func ipv4Prefixes(ifi *net.Interface) ([]netip.Prefix, error) {
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Prefix
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok || n.IP.To4() == nil {
+			continue
+		}
+		ones, _ := n.Mask.Size()
+		out = append(out, netip.PrefixFrom(netip.AddrFrom4([4]byte(n.IP.To4())), ones))
+	}
+	return out, nil
+}
+
+// The settle wait is bounded so a link that never reports up does not hold the
+// guest.
+var (
+	linkSettleTimeout = 1500 * time.Millisecond
+	linkSettleStep    = 25 * time.Millisecond
+	nlHasLinkLocal6   = hasLinkLocal6
+)
+
+// linkSettled reports whether iface is operationally up (IFF_RUNNING: operstate up,
+// or unknown for a driver without carrier reporting) and, when it has IPv6, already
+// holds its link-local address (the kernel adds that when the carrier returns after
+// a bounce). Netlink, not /sys or /proc/net: those show the network namespace of
+// whoever mounted or opened them. host-agent setGuestMACScript waits for the same.
+func linkSettled(iface string) bool {
+	ifi, err := nlInterfaceByName(iface)
+	if err != nil || ifi.Flags&net.FlagRunning == 0 {
+		return false
+	}
+	d, err := os.ReadFile(ipv6ConfDir + "/" + iface + "/disable_ipv6")
+	if err != nil || strings.TrimSpace(string(d)) == "1" {
+		return true // no IPv6 on this link: no link-local address will come
+	}
+	return nlHasLinkLocal6(ifi.Index)
+}
+
+// hasLinkLocal6 reports whether interface index holds an IPv6 link-local address.
+// A kernel without IPv6 answers no table: nothing will come, so it reports true.
+func hasLinkLocal6(index int) bool {
+	tab, err := syscall.NetlinkRIB(syscall.RTM_GETADDR, syscall.AF_INET6)
+	if err != nil {
+		return true
+	}
+	msgs, err := syscall.ParseNetlinkMessage(tab)
+	if err != nil {
+		return false
+	}
+	for _, m := range msgs {
+		if m.Header.Type != syscall.RTM_NEWADDR || len(m.Data) < 8 {
+			continue
+		}
+		// Not while tentative (IFA_F_TENTATIVE, in the ifaddrmsg flags): an image
+		// with DAD on would flip that flag after the wait (the 12-04 change).
+		if m.Data[0] == syscall.AF_INET6 && m.Data[3] == syscall.RT_SCOPE_LINK && m.Data[2]&ifaFTentative == 0 &&
+			binary.LittleEndian.Uint32(m.Data[4:8]) == uint32(index) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitLinkSettled polls linkSettled until it holds or linkSettleTimeout passes.
+func waitLinkSettled(iface string) bool {
+	deadline := time.Now().Add(linkSettleTimeout)
+	for !linkSettled(iface) {
+		if time.Now().After(deadline) {
+			log.Printf("[netconf] %s not settled after %v (operstate up and an IPv6 link-local address): going on", iface, linkSettleTimeout)
+			return false
+		}
+		time.Sleep(linkSettleStep)
+	}
+	return true
 }
 
 // ── IPv6 ────────────────────────────────────────────────────────────
@@ -292,7 +418,10 @@ func netconfApply(iface, ipStr string, prefix int, gwStr, macStr string) error {
 // clear_ip6) on reconfigure_net. IPv6 is strictly second: it is applied after
 // IPv4, and a failure here is logged and never fails the IPv4 path.
 
-const ifaFNodad = 0x02 // IFA_F_NODAD: the host guarantees the address is unique
+const (
+	ifaFNodad     = 0x02 // IFA_F_NODAD: the host guarantees the address is unique
+	ifaFTentative = 0x40 // IFA_F_TENTATIVE: duplicate address detection has not finished
+)
 
 // parseIP6Config validates the host's IPv6 pair. ok is false (and nothing is
 // applied) unless both are real IPv6 values and the gateway is on-link.
@@ -547,7 +676,7 @@ func bootNetconf4(c cmdlineNet) {
 			}
 		}
 	}
-	if err := netconfApply("eth0", c.ip, c.mask, c.gw, ""); err != nil {
+	if err := netconfApply("eth0", c.ip, c.mask, c.gw, "", nil); err != nil {
 		fmt.Fprintf(os.Stderr, "[invm-agent] boot netconf failed: %v\n", err)
 	} else {
 		fmt.Fprintf(os.Stderr, "[invm-agent] boot netconf applied natively: eth0 %s/%d gw %s\n", c.ip, c.mask, c.gw)

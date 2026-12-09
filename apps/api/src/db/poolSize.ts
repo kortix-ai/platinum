@@ -57,6 +57,16 @@ export const BILLING_READ_DB_MAX = 2;
 export const USAGE_READ_DB_MAX = 2;
 
 /**
+ * Connections of the spend guard's read client (spendGuardReadDb.ts): the
+ * month-to-date local sums behind spend caps (spendLocalCache.ts) read there,
+ * one at a time, never on a pool a request or another loop queues on. One:
+ * nobody waits on a guard read past its budget, and the billing loops' client
+ * carries the settlement scan the fresh record depends on. Counted in the
+ * server budget like the others.
+ */
+export const SPEND_GUARD_DB_MAX = 1;
+
+/**
  * Connections of the admin panel's analytics client (adminReadDb.ts): the
  * cached aggregates behind capacity.json, capacity-plan.json, top-orgs.json
  * and billing.json are read there, never on the request pool. One: they
