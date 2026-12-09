@@ -67,7 +67,7 @@
    "command": "cd packages/sdk-ts && bun test test/regional-creates.test.ts test/regional-routing-two-hosts.test.ts (bun 1.3.14)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "at e2f697c97 (before the review fix) 7 fail: a sandbox create committed in us-east that answers 500 was sent again through the default host (two sandboxes made, one id returned), and a 500, an edge 502, a code-less 503 and a 520 went home instead of standing"
+   "without_change": "at e2f697c97 7 fail (a sandbox create committed in us-east that answers 500 was sent again through the default host: two made, one id); at a0b91b6a6 10 fail: a 503 tcp_ports_exhausted, unavailable or browser_not_ready after a saved create was sent again (a second sandbox or browser), and with retries: 0 a 503 capacity was still re-sent"
   },
   {
    "id": "packages/sdk-ts/test/regional-creates.test.ts",
@@ -107,6 +107,13 @@
    "result": "pass",
    "detail": "After the review fix (a learned create's 5xx re-sends only when the server said nothing was made; session tokens learn for 60 s), the giga check sdk.learned_create_region against Prod bench-lab: first region-less create on https://api.platinum.dev, second on https://us-east.api.platinum.dev naming us-east, both landed in us-east. The success path the metrics time is unchanged by the fix",
    "source": "giga run 20261209T203554-96673f (target prod-bench-lab-us, template tpl_01M973FCFVM5YNW5EFMK7A43G0)"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "1805f955f54e715d232b1ffb890ca322f6128f53",
+   "result": "pass",
+   "detail": "After the second review fix (a learned create's 503 goes home only for codes answered before anything is made, a standing 5xx is not retried on the regional host, retries: 0 honoured), sdk.learned_create_region against Prod bench-lab: first region-less create on https://api.platinum.dev, second on https://us-east.api.platinum.dev naming us-east, both in us-east",
+   "source": "giga run 20261209T204725-24f1b2 (target prod-bench-lab-us, template tpl_01M973FCFVM5YNW5EFMK7A43G0)"
   }
  ],
  "not_measured": [
