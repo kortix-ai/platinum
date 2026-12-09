@@ -54,7 +54,38 @@ test('an expensive read is refreshed once its reuse is over, and the last value 
   const later = Date.now() + 61 * MIN;                  // past 360 x 1 s and past the hour cap
   // Budget 0, as the sweep calls it: the last known value answers at once.
   expect(await cachedLocal('org:over', r.fn, 0, later)).toEqual({ sandbox: 1, volume: 0 });
+  await Bun.sleep(20);
   expect(r.calls).toBe(2);                              // the refresh started in the background
   await Bun.sleep(1_100);
   expect(await cachedLocal('org:over', r.fn, 0)).toEqual({ sandbox: 2, volume: 0 });
+});
+
+/** A stand-in for one database connection: statements run on it one after another. */
+function oneConnection() {
+  let tail: Promise<void> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => { const run = tail.then(fn); tail = run.then(() => {}, () => {}); return run; };
+}
+
+test('guard reads run one at a time in a process, whatever keys the sweep refreshes at once', async () => {
+  let active = 0, most = 0;
+  const read = (ms: number) => async () => { active++; most = Math.max(most, active); await Bun.sleep(ms); active--; return { sandbox: 1, volume: 0 }; };
+  // The sweep: every expired key at budget 0, all started in the same tick.
+  await Promise.all([cachedLocal('org:a', read(150), 0), cachedLocal('org:b', read(150), 0), cachedLocal('user:a:u', read(150), 0)]);
+  await Bun.sleep(600);
+  expect(most).toBe(1);                                 // the previous head ran all three together
+});
+
+test('a cheap read queued behind an expensive one keeps the five-minute window', async () => {
+  const conn = oneConnection();
+  const slow = { calls: 0, fn: () => conn(async () => { slow.calls++; await Bun.sleep(1_000); return { sandbox: 1, volume: 0 }; }) };
+  const quick = { calls: 0, fn: () => conn(async () => { quick.calls++; return { sandbox: 2, volume: 0 }; }) };
+  await cachedLocal('org:slow', slow.fn, 0);
+  await cachedLocal('org:quick', quick.fn, 0);
+  await Bun.sleep(1_200);                               // both landed
+  const later = Date.now() + 5.5 * MIN;
+  await cachedLocal('org:slow', slow.fn, 0, later);
+  await cachedLocal('org:quick', quick.fn, 0, later);
+  await Bun.sleep(50);                                  // a refresh starts in its turn, in the background
+  expect(slow.calls).toBe(1);                           // 1 s read: reused 6 minutes
+  expect(quick.calls).toBe(2);                          // its wait was not its cost: refreshed at 5.5 min
 });

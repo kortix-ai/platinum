@@ -42,7 +42,7 @@ const LOCAL_FRESH_MS = 5 * 60_000;
  * browser read queued behind one of them, 7.75 s into IO, the minute the status
  * page's `select 1` took 6.1 s. A read that costs 5 s is now reused for 30
  * minutes instead of 5; a read of a few ms is refreshed every five minutes as
- * before. (Callers also run it on the billing loops' client now: spendLimits.ts.)
+ * before. (It runs on its own one-connection client: spendGuardReadDb.ts.)
  *
  * An older sum is still right for what it is used for: spend never falls within
  * a period, so it stays a lower bound, and the record (the global row plus the
@@ -74,6 +74,21 @@ export function localIsGuardOnly(): boolean {
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
+ * ONE GUARD READ AT A TIME IN A PROCESS. The sweep refreshes every expired key
+ * in the same tick (budget 0 waits for none), and each member cap adds two
+ * statements. Run together they would queue on the database client anyway, and
+ * the wait would be counted as each read's cost: a 20 ms read behind a 12 s one
+ * would be kept for an hour. Taken in turn, a read is timed from its own turn,
+ * so its cost is the database's answer time and nothing else.
+ */
+let guardTail: Promise<void> = Promise.resolve();
+function inTurn<T>(fn: () => Promise<T>): Promise<T> {
+  const run = guardTail.then(fn);
+  guardTail = run.then(() => {}, () => {});
+  return run;
+}
+
+/**
  * `compute()`'s last value for `key`: fresh when it is, else refreshed in the
  * background (single-flight) and waited for at most `budgetMs`; the last value
  * known when the refresh is not done in time; null when there never was one.
@@ -91,9 +106,12 @@ export async function cachedLocal<T>(key: string, compute: () => Promise<T>, bud
   if (e.value !== undefined && now - e.at < localFreshMs(e.costMs)) { counters.hits++; return e.value; }
   if (!e.inflight && now >= e.retryAt) {
     const entry = e;
-    const t0 = performance.now();
-    entry.inflight = compute().then(
-      (v) => { entry.value = v; entry.at = Date.now(); entry.costMs = performance.now() - t0; entry.failures = 0; entry.retryAt = 0; },
+    entry.inflight = inTurn(async () => {
+      const t0 = performance.now();
+      const v = await compute();
+      return { v, costMs: performance.now() - t0 };
+    }).then(
+      ({ v, costMs }) => { entry.value = v; entry.at = Date.now(); entry.costMs = costMs; entry.failures = 0; entry.retryAt = 0; },
       (err: any) => {
         counters.failures++;
         entry.failures++;

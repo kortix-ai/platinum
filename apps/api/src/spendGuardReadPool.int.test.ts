@@ -1,5 +1,6 @@
-// The spend guard's month-to-date read runs on the billing loops' client,
-// never on the request pool, whatever pool the caller holds.
+// The spend guard's month-to-date read runs on its own one-connection client
+// (spendGuardReadDb.ts), never on the request pool, the shared background lane
+// or the billing loops' client, whatever pool the caller holds.
 //
 // PROD 2026-12-09 14:16 UTC (CP journal): a connection of the shared
 // background lane was 7,752 ms into this read, waiting on IO/AioIoCompletion,
@@ -84,7 +85,7 @@ async function waitingClients(like: string, start: () => Promise<unknown>): Prom
   }
 }
 
-dbTest('the org guard read of the sweep and of GET /limits runs on the billing read client, not the request pool', async () => {
+dbTest('the org guard read of the sweep and of GET /limits runs on the spend guard client, not the request pool', async () => {
   const { setUsageLimits, evaluateSpendLimits, getUsageLimits } = await import('./spendLimits');
   const { __resetLocalSpendCache } = await import('./spendLocalCache');
   // 'dual' (prod runs 'accumulators'): the local sum is only a guard, read in the background.
@@ -97,16 +98,16 @@ dbTest('the org guard read of the sweep and of GET /limits runs on the billing r
   __resetLocalSpendCache();
   const sweep = await waitingClients('%SUM(quantity) AS units%', () => evaluateSpendLimits([o], { notify: false }));
   expect(sweep.length).toBeGreaterThan(0);
-  for (const app of sweep) expect(app).toStartWith('platinum-cp-billing-');
+  for (const app of sweep) expect(app).toStartWith('platinum-cp-spendguard-');
 
-  // GET /v1/billing/limits: answered within its budget, the read left on the billing client.
+  // GET /v1/billing/limits: answered within its budget, the read left on the guard's client.
   __resetLocalSpendCache();
   const route = await waitingClients('%SUM(quantity) AS units%', () => getUsageLimits(o));
   expect(route.length).toBeGreaterThan(0);
-  for (const app of route) expect(app).toStartWith('platinum-cp-billing-');
+  for (const app of route) expect(app).toStartWith('platinum-cp-spendguard-');
 });
 
-dbTest('the member guard read runs on the billing read client, not the request pool', async () => {
+dbTest('the member guard read runs on the spend guard client, not the request pool', async () => {
   const { setUserLimit, getUserLimit } = await import('./userSpendLimits');
   const { __resetLocalSpendCache } = await import('./spendLocalCache');
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
@@ -119,5 +120,5 @@ dbTest('the member guard read runs on the billing read client, not the request p
   // getUserSpendMicros; its user_id predicate is past pg_stat_activity's 1 kB of query text.
   const apps = await waitingClients('%SELECT COALESCE(SUM((CASE%', () => getUserLimit(o, u));
   expect(apps.length).toBeGreaterThan(0);
-  for (const app of apps) expect(app).toStartWith('platinum-cp-billing-');
+  for (const app of apps) expect(app).toStartWith('platinum-cp-spendguard-');
 });
