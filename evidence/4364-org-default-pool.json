@@ -1,0 +1,82 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "org-default-pool",
+  "pr": 4364,
+  "commit": "b5b746f69d4ef7d7e695975504f12ea1f03ac3a3",
+  "claim": "With a granted defaultPool, an org's creates that name no pool land in that pool (general when full). Prod, same benches: fs-io 62.1 -> 76.2, rootfs 64.1 -> 76.2.",
+  "metrics": [
+    {
+      "name": "fs_io_benchmark_score",
+      "unit": "score",
+      "before": 62.1,
+      "after": 76.2,
+      "n": 1,
+      "where": "prod",
+      "source": "prod bench-lab org, sandbox-fs-io.bench.ts via ~/dev/sbx-bench/bin/run_set_prod.sh at 7c9bce0b0c49, 2026-12-09: general fleet 14:55 (runs/2026-12-09-fasthost) vs every create naming pool=fast, fallback none 15:08 (runs/2026-12-09-fasthost-b; the placement this feature gives a pool-less create). The bench's like queries 1752.6 -> 786.3 ms."
+    },
+    {
+      "name": "rootfs_benchmark_score",
+      "unit": "score",
+      "before": 64.1,
+      "after": 76.2,
+      "n": 1,
+      "where": "prod",
+      "source": "same runs, rootfs.bench.ts: seqWrite 457.9 -> 1421.3 MB/s, small files 246.6 -> 458.2 ops/s."
+    },
+    {
+      "name": "single_core_sha256_throughput",
+      "unit": "MB/s",
+      "before": 843.8,
+      "after": 1892.1,
+      "n": 3,
+      "where": "prod",
+      "source": "same runs, cpu.bench.ts (dd | openssl dgst -sha256 in an 8 vCPU sandbox), median of 3; per-vCPU all-core 656.7 -> 1579.0 MB/s."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.pool.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54322/pt_defpool_328731 bun test src/api/sandboxes.pool.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against main's sandboxes.ts: 'a create that names no pool goes to the granted default pool' Expected \"fast-332001\" Received null; 'a full default pool never refuses' Expected \"fast-332001\" Received null (9 pass, 2 fail). With the change: 11 pass, twice."
+    },
+    {
+      "id": "apps/api/src/hostPools.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/hostPools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "defaultPoolFrom does not exist on main: the file fails to import it."
+    },
+    {
+      "id": "verify/giga/checks_org_default_pool.py::sandbox.org_default_pool",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target lane --only sandbox.org_default_pool",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Unit-run against a fake API (verify/giga/test_org_default_pool.py, 3 pass): a control plane that ignores the default fails with 'did not take the org's default pool', and the org's pools and defaultPool go back as read. It runs on the lane at the pre-prod gate."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "b5b746f69d4ef7d7e695975504f12ea1f03ac3a3",
+      "result": "pass",
+      "detail": "Local CI-equivalent run: sandboxes.pool integration 11 pass (twice), hostPools unit 14, sandboxPool + createPhaseClock + guard tests 67, config override-field tests 54, verify/giga pytest 1424 + test_org_default_pool 3, tsc --noEmit exit 0.",
+      "source": "cd apps/api && bunx tsc -p . --noEmit && bun test src/hostPools.test.ts src/config.validate.test.ts && DATABASE_URL=... bun test src/api/sandboxes.pool.int.test.ts; cd verify/giga && python3 -m pytest -q"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "placement onto a pool host on the lane",
+      "why": "The lane has no dedicated host, and moving one of its two hosts into a pool would take it from the gate's other checks. The lane check proves the default and the spill; the int tests prove placement on a pool host."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Off by default (no org has defaultPool). It reaches Dev on merge and is enabled per org afterwards."
+    }
+  ],
+  "rollback": "Unset the org's default (PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"defaultPool\"]}): its next creates go to the general fleet. Or revert the PR."
+}
