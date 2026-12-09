@@ -280,14 +280,22 @@ export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
  * Without it, Chromium gets the switches it had before, byte for byte.
  *
  * Kept: site isolation off (--disable-site-isolation-trials, and IsolateOrigins and site-per-process in
- * --disable-features): the pages of different sites share renderer processes again, as Chrome's own
- * low-memory Android devices do, so a page with cross-site frames runs fewer processes. A page reads
- * nothing of it (Dev, 2026-12-09: the camouflage checks' own reads, waves 3 and 4, identical).
- * Measured and left out (evidence/<pr>-browser-unlocked.json): --no-zygote (more CPU at each start, each
- * child initialized from scratch: 1440 -> 1585 ms p50), Safe Browsing and the other network-side checks off
- * by policy (no change), the guest CDP proxy bypassed (the fingerprint is the proxy's: a page read the
- * guest's real GPU, cores, platform and the client's own stack frames), the ICMP keepalive stopped (a
- * host-side workaround for a virtio-net RX stall; 1.9% of a vCPU).
+ * --disable-features): the frames of different sites share renderer processes again, as on Chrome's
+ * low-memory Android devices. Measured on Dev (2026-12-09, 2 vCPU, Xeon E5-2640 v3; the switches put on a
+ * running browser and Chromium restarted): a page with six cross-site iframes loads in 878 ms against
+ * 1238 (p50, n 9 and 10), Chromium spends 1690 ms of CPU on it against 2350, with 2 renderers against 9
+ * and 423 MB of PSS against 494. The third-party throughput loop (Wikipedia, no cross-site frame) does
+ * not move (paired task ratio 1.015, 95% CI 0.965-1.074, 20 pairs). A page reads nothing of it: the
+ * camouflage checks' own reads (waves 3 and 4: toString frames, lies, scrollbar, autoplay, WebGL limits,
+ * cores, the gzip OS byte, a client's stack frames) and navigator, screen, canvas and permission reads are
+ * a browser's own without it, its drawn GPU being each browser's own.
+ *
+ * Measured and left out, on the same loop and host (20 pairs each; Chromium's CPU in a start's first 10 s,
+ * n 8): --no-zygote (loop ratio 1.042, start CPU 1440 -> 1585 ms: each child initializes from scratch);
+ * Safe Browsing and the other network-side checks off by policy (loop 1.029, start 1440 -> 1415); the guest
+ * CDP proxy bypassed (loop 22% slower without its screenshot and context handling, and the fingerprint is
+ * the proxy's: a page read the guest's real GPU, cores and platform and the client's own stack frames);
+ * the ICMP keepalive stopped (loop 1.020; 1.9% of a vCPU, but it holds off a virtio-net RX stall).
  */
 export const UNLOCKED_ENV = 'PT_BROWSER_UNLOCKED';
 export const UNLOCKED_SWITCHES = { add: ['--disable-site-isolation-trials'], disableFeatures: ['IsolateOrigins', 'site-per-process'] } as const;
