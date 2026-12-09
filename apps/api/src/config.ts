@@ -213,7 +213,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   // TIER_RATE_FIELDS: a fraction of a create per second is a real setting.
   'spawnBurst', 'spawnIpBurst',
   // One org's write bucket (orgMutLimits): its burst. The rate is in TIER_RATE_FIELDS.
-  'mutBurst',
+  // s3MutBurst: the same for its S3 object writes (writeLimit.ts orgS3WriteDecision).
+  'mutBurst', 's3MutBurst',
   // Browsers: one org's CAPTCHA solves and their spend per UTC day (browsers/captcha.ts orgCaptchaCaps).
   'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
   // One org's /exec output cap in MiB (orgExecOutputMaxBytes). Typed here only;
@@ -222,7 +223,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 ]);
 
 // Rates: any non-negative finite number (0.5 creates/s tightens an abusive org).
-const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePerS']);
+const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePerS', 's3MutRatePerS']);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
@@ -381,8 +382,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserIdleTimeoutMinutes',
   // Spawn request rate for one org: orgSpawnLimits().
   'spawnRatePerS', 'spawnBurst', 'spawnIpRatePerS', 'spawnIpBurst',
-  // One org's write bucket: orgMutLimits().
-  'mutRatePerS', 'mutBurst',
+  // One org's write bucket, and its S3 object write bucket: orgMutLimits().
+  'mutRatePerS', 'mutBurst', 's3MutRatePerS', 's3MutBurst',
   // Long commands over one /exec for one org: flags.exec_long_stream, execLongStreamEnabled().
   'execLongStream',
   // One org's own guest disk limits in place of each host's: orgDiskLimits().
@@ -1360,7 +1361,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. The bounded RPO is on for everyone; per-org volRpo = false stays as the incident switch.', internal: true },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured providers (RESIDENTIAL_PROXY_PROVIDERS, an ordered list such as brightdata,iproyal; RESIDENTIAL_PROXY_PROVIDER is a list of one; default iproyal; each provider credential in its own env keys, OPS.md 6c), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off. limits.org_overrides[orgId].residentialProvider = "brightdata" puts the new residential sessions of one org on that provider while it is configured and healthy; a session keeps its provider afterwards.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
-  'flags.exec_route_prime': { type: 'boolean', default: false, category: 'flags', description: 'PERF: when a host reports a sandbox running, the state UPDATE that records it also returns the row (without env_vars) and its host\'s address, in the same statement, and this control plane stores them in the three per-sandbox caches POST /:id/exec reads before it dials the host: the row (1 s), the host address (5 s) and the host region (30 s). Each holds exactly what its own read would have returned at that commit, for the same TTL as that read, and a lifecycle write in between wins (invalidateSbx). A host report that moves the sandbox to any other state drops the row and the address. The first exec after a create, start or resume then waits for no database round trip before its RPC instead of three (region, row, address; 14 ms each on prod, longer when the pool is busy). Per org: limits.org_overrides[org].execRoutePrime (true/false) wins over this. OFF (default) = every one of these reads as before.' },
+  'flags.exec_route_prime': { type: 'boolean', default: false, category: 'flags', description: 'PERF: when a host reports a sandbox running, the state UPDATE that records it also returns the row (without env_vars) and its host\'s address, in the same statement, and this control plane stores them in the three per-sandbox caches POST /:id/exec reads before it dials the host: the row (1 s), the host address (5 s) and the host region (30 s). Each holds exactly what its own read would have returned at that commit, for the same TTL as that read, and a lifecycle write in between wins (invalidateSbx). A host report that moves the sandbox to any other state drops the row and the address. A warm-pool claim (sandboxPool.ts) primes the same: its statement returns the host address and region, and it reads the row without waiting. The first exec after a create, start, resume or warm-pool claim then waits for no database round trip before its RPC instead of three (region, row, address; 14 ms each on prod, longer when the pool is busy). Per org: limits.org_overrides[org].execRoutePrime (true/false) wins over this. OFF (default) = every one of these reads as before.' },
   'flags.exec_wait_coming_up': { type: 'boolean', default: false, category: 'flags', description: 'POST /:id/exec on a sandbox in provisioning, starting, resuming or restoring waits for it (up to 30 s, inside the request budget) instead of answering 409 sandbox_not_running. Per org: limits.org_overrides[org].execWaitComingUp (true/false) wins over this. OFF = 409 at once, as before.' },
   'db.background_pool': { type: 'boolean', default: false, category: 'flags', description: 'PERF: statements a timer, sweeper or leader loop sends from outside any request go to a small background pool (db/lane.ts, db/client.ts syncBackgroundPool) instead of the request pool, where they queued users behind them. Off: everything as before. Takes effect within one config refresh.' },
   'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
@@ -4372,8 +4373,12 @@ export const ORG_MUT_BURST_MAX = 10000;
  * its tier, and values clamp to ORG_MUT_*_MAX. A platform rate of 0 (the
  * limiter switched off) stays 0. An org with neither field is limited exactly
  * as before. Never throws.
+ *
+ * `bucket: 's3Mut'` reads the org's S3 object write bucket instead
+ * (s3MutRatePerS / s3MutBurst, platform PT_ORG_S3_WRITE_RATE / _BURST:
+ * writeLimit.ts orgS3WriteDecision), under the same rules and maxima.
  */
-export function orgMutLimits(orgId: string, ratePerS: number, burst: number): { ratePerS: number; burst: number } {
+export function orgMutLimits(orgId: string, ratePerS: number, burst: number, bucket: 'mut' | 's3Mut' = 'mut'): { ratePerS: number; burst: number } {
   try {
     const o = resolveOrgEntry(orgId) as Record<string, unknown> | undefined;
     if (!o || typeof o !== 'object' || ratePerS <= 0) return { ratePerS, burst };
@@ -4381,7 +4386,7 @@ export function orgMutLimits(orgId: string, ratePerS: number, burst: number): { 
       const v = o[k];
       return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, max) : undefined;
     };
-    return { ratePerS: own('mutRatePerS', ORG_MUT_RATE_MAX) ?? ratePerS, burst: own('mutBurst', ORG_MUT_BURST_MAX) ?? burst };
+    return { ratePerS: own(`${bucket}RatePerS`, ORG_MUT_RATE_MAX) ?? ratePerS, burst: own(`${bucket}Burst`, ORG_MUT_BURST_MAX) ?? burst };
   } catch { return { ratePerS, burst }; }
 }
 
@@ -4619,6 +4624,8 @@ export async function patchOrgOverride(
     ['spawnIpBurst', REGISTRY[K.SPAWN_ORG_BURST].max!, true],
     ['mutRatePerS', ORG_MUT_RATE_MAX, false],
     ['mutBurst', ORG_MUT_BURST_MAX, true],
+    ['s3MutRatePerS', ORG_MUT_RATE_MAX, false],
+    ['s3MutBurst', ORG_MUT_BURST_MAX, true],
   ] as const) {
     const v = set[field];
     if (v === undefined) continue;

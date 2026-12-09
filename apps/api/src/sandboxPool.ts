@@ -283,9 +283,20 @@ export type ClaimFields = {
   expiresAt: Date | null;
   /** The org's resource caps now (orgPool.ts effectiveOrgPool). */
   caps: { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number };
+  /** Also return the claimed sandbox's host address and region (Claimed.route), for the exec route prime. */
+  withRoute?: boolean;
 };
 
-export type Claimed = { id: string; hostId: string | null; region: string | null; placedPool: string | null; pool: string | null; poolFallback: string | null };
+export type Claimed = {
+  id: string; hostId: string | null; region: string | null; placedPool: string | null; pool: string | null; poolFallback: string | null;
+  /** ClaimFields.withRoute: the claimed sandbox's host address and region at the claim's commit, in the shape the exec
+   *  path's own address read returns (invmAgent.ts ReadinessProxyRow), plus host_region (crossRegionProxy.ts). */
+  route?: ClaimedRoute | null;
+};
+/** The host of a claimed sandbox, as the exec path's reads would see it at the claim's commit. */
+export type ClaimedRoute = {
+  public_ip: string; internal_ip: string | null; region: string | null; proxy_via: string | null; host_alive: boolean; host_region: string | null;
+};
 
 /**
  * Takes the oldest ready pooled sandbox of the org's bucket `key` for a create, in one round trip (BEGIN,
@@ -330,7 +341,12 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
         FROM s WHERE sandbox_billing_watermark.sandbox_id = s.id
       RETURNING 1
     )
-    SELECT s.id, s.host_id, s.region, s.placed_pool, s.pool, s.pool_fallback, (SELECT count(*) FROM w)::int AS billed FROM s`;
+    SELECT s.id, s.host_id, s.region, s.placed_pool, s.pool, s.pool_fallback, (SELECT count(*) FROM w)::int AS billed${f.withRoute
+      // The columns vsockProxyURLFor and readHostRegion read, from the same commit (a hosts primary-key read; never metadata).
+      ? sql`, (SELECT json_build_object('public_ip', h.public_ip, 'internal_ip', h.internal_ip, 'region', h.region,
+               'proxy_via', h.proxy_via, 'host_alive', h.last_heartbeat > now() - interval '60 seconds',
+               'host_region', COALESCE(h.region, s.region)) FROM hosts h WHERE h.id = s.host_id) AS route`
+      : sql``} FROM s`;
   // None ready: the claim answers no row and changes nothing, so its COMMIT commits nothing (null below). No
   // refusal checks it: a refuseWhen whose detail is a constant is folded when the statement is planned and
   // fails whatever its condition (the room check's detail names a column, so it is evaluated per row).
@@ -343,8 +359,11 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
   try {
     return await pipelinedTransaction(db, async (tx) => {
       const answers = await tx.send([...checks, claim, room], { commit: true });
-      const [row] = answers[checks.length] as Array<{ id: string; host_id: string | null; region: string | null; placed_pool: string | null; pool: string | null; pool_fallback: string | null; billed: number }>;
-      return row?.id ? { id: row.id, hostId: row.host_id, region: row.region, placedPool: row.placed_pool, pool: row.pool ?? null, poolFallback: row.pool_fallback ?? null } : null;
+      const [row] = answers[checks.length] as Array<{ id: string; host_id: string | null; region: string | null; placed_pool: string | null; pool: string | null; pool_fallback: string | null; billed: number; route?: ClaimedRoute | null }>;
+      return row?.id ? {
+        id: row.id, hostId: row.host_id, region: row.region, placedPool: row.placed_pool, pool: row.pool ?? null, poolFallback: row.pool_fallback ?? null,
+        ...(f.withRoute ? { route: row.route ?? null } : {}),
+      } : null;
     });
   } catch (e) {
     // A refusal (none ready, no room, the gate) or a name already taken: nothing claimed.

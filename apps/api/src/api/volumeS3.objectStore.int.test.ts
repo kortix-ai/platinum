@@ -387,15 +387,23 @@ dbTest('lifecycle: a prefix + Expiration.Days rule deletes what is older, only u
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/s3-then-mount`)).status).toBe(200);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/s3-only`)).status).toBe(404);
 
-  // Paced on the org's write budget, as DeleteObjects is: with the budget spent and no time to wait
+  // Paced on the org's S3 write budget, as DeleteObjects is: with the budget spent and no time to wait
   // for it, the sweep deletes nothing. Before: up to 10,000 deletions a run, none charged.
   expect((await call(o.s3, 'PUT', `/${b}/tmp/paced`, { body: 'x' })).status).toBe(200);
-  while (orgWriteDecision(o.org, 'DELETE', '/v1/volumes').ok) { /* spend the burst */ }
+  // (At 1/s: the default 200/s would refill a token inside the 20 ms run.)
+  const { orgS3WriteDecision } = await import('../writeLimit');
+  process.env.PT_ORG_S3_WRITE_RATE = '1';
+  process.env.PT_ORG_S3_WRITE_BURST = '1';
   // (Asserted on this bucket's key: the sweep also visits every other volume in the database.)
   __setLifecycleRunMaxMsForTests(20);
   try {
+    while (orgS3WriteDecision(o.org).ok) { /* spend the burst */ }
     await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
-  } finally { __setLifecycleRunMaxMsForTests(LIFECYCLE_RUN_MAX_MS); }
+  } finally {
+    __setLifecycleRunMaxMsForTests(LIFECYCLE_RUN_MAX_MS);
+    delete process.env.PT_ORG_S3_WRITE_RATE;
+    delete process.env.PT_ORG_S3_WRITE_BURST;
+  }
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/paced`)).status).toBe(200);
 }, 60_000);
 
