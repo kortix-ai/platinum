@@ -16,6 +16,15 @@
    "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcleanreal.ts tpl_01M9E9NG4MV6F2PTHABTB7DTR3 10: restores of a global Dev template built from this commit's BROWSER_TEMPLATE_BUILD (wctest-lean-browser-3d8e0ae1-f897e382, the same recipe hash as browser-3d8e0ae1-f897e382) on Dev hosts, PT_BROWSER_LEAN=1 or unset alternated; utime+stime of every Chromium process 10 s after its start (wc/chromecpu.cjs). Paired difference p50 -370 ms over 9 rounds; one cold boot (no capture) left out."
   },
   {
+   "name": "chromium_cpu_first_10s_idle_restart_p50",
+   "unit": "ms",
+   "before": 1370,
+   "after": 805,
+   "n": 8,
+   "where": "dev",
+   "source": "EMULATION on one 2 vCPU Dev browser of main (one guest, so no host or VM difference): wcstart.ts 8 base,omni2, Chromium restarted on its own list or on it with --disable-features plus WebUIOmniboxPopup,WebUIOmniboxAimPopup, alternated, idle on about:blank 10 s; min-max 1320-1480 without, 770-820 with (startcpu3.jsonl)."
+  },
+  {
    "name": "chromium_processes_after_start",
    "unit": "processes",
    "before": 11,
@@ -33,6 +42,15 @@
    "n": 1,
    "where": "dev",
    "source": "A Dev browser of main (2 vCPU, 2 GB): its smaps_rollup in /proc of the --top-chrome-webui renderer, Pss 62911 kB, Rss 139892 kB; with the grant that process does not exist (wcleanreal.ts above)."
+  },
+  {
+   "name": "throughput_loop_right_after_a_start_task_ms_p50",
+   "unit": "ms",
+   "before": 3812,
+   "after": 3818,
+   "n": 16,
+   "where": "dev",
+   "source": "EMULATION: wcab.ts 16 base,f:omni2 with WC_SETTLE=0 (the third-party throughput loop's 10 actions started as soon as the restarted Chromium answers): paired task ratio 0.971, 95% CI 0.907-1.033, faster in 11 of 16; actions/s p50 2.62 both. The start-up saving does not show in that loop at this n."
   }
  ],
  "tests": [
