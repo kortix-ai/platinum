@@ -774,26 +774,43 @@ function volGate(v: VolRequirement, md: SQL = sql`${hosts.metadata}`) {
 }
 
 /**
- * Each candidate host's metadata, unpacked ONCE per host for the placement read: a
- * `CROSS JOIN LATERAL ... u` whose `u.md` is the metadata without templatePresence, and
- * (only when a template's locality ranks) `u.tp`, that host's templatePresence templates.
+ * Each candidate host's metadata, unpacked ONCE per host for a placement read: a `CROSS JOIN
+ * LATERAL ... u` whose `u.md` is the metadata without templatePresence, and `u.tpl_local` whether
+ * the host holds `preferTemplateDir`'s rootfs (false when no template's locality ranks).
  *
  * WHY. hosts.metadata is ~150 KB raw on a general host, 146 KB of it templatePresence
  * (prod 2026-12-09), stored compressed out of line. Postgres unpacks a column value
  * again for every expression that reads it, and the candidate WHERE plus the ranking
- * read it ~25 times per host (health, disk, cpu features, s3, snapshot and template
- * locality, the lottery). Prod, 30 such reads at once over the EU general hosts: p50
- * 158 ms, max 189 ms. Unpacked once per host: p50 25 ms, max 35 ms (no metadata at
- * all: 17 ms). A burst of creates paid that on every reservation.
+ * read it ~25 times per host (health, disk, CPU features, runner kinds, S3, snapshot and
+ * template locality, the lottery). Prod, 30 such reads at once over the EU general
+ * hosts: p50 158 ms, max 189 ms; unpacked once per host: p50 25 ms, max 35 ms (no
+ * metadata at all: 17 ms). A burst of creates paid that on every reservation.
  *
- * OFFSET 0 keeps the planner from folding the subquery back into the scan, which
- * would put every read back on the stored value. Every key the reads use is in `md`:
- * `-` removes only the top-level templatePresence, which only `tp` serves.
+ * Two unpacks per host: `md`, and the template presence for `tpl_local`. Only a boolean
+ * of the presence leaves the subquery: a locking read keeps a copy of every row of `u`
+ * (for its re-check after a lock wait), and the presence itself would carry ~146 KB a
+ * host through the sort. OFFSET 0 keeps the planner from folding the subquery into the
+ * scan, which would put every read back on the stored value. Every key a gate or the
+ * ranking reads is in `md`: `-` removes only the top-level templatePresence.
+ *
+ * AFTER A LOCK WAIT (allocationStatement's FOR UPDATE OF hosts): the re-check of the
+ * waited-for row reads its new columns but this copy of `u`, so the metadata gates
+ * (cordon, health, CPU features, runner kinds, S3) are as of the statement's snapshot,
+ * as they are for every row the statement did not wait on. A reservation that waited
+ * behind a write of that metadata (a cordon, a heartbeat) places as one that ran just
+ * before it, an order the same race allowed without a wait. The capacity columns, the
+ * pool and the counters are re-checked on the new row as before.
  */
-function placementMetadata(withTemplates: boolean): SQL {
-  return sql`CROSS JOIN LATERAL (SELECT ${hosts.metadata} - 'templatePresence' AS md${withTemplates
-    ? sql`, ${hosts.metadata}->'templatePresence'->'templates' AS tp`
-    : sql``} OFFSET 0) u`;
+function placementMetadata(preferTemplateDir: string | null): SQL {
+  return sql`CROSS JOIN LATERAL (SELECT ${hosts.metadata} - 'templatePresence' AS md, ${preferTemplateDir
+    ? sql`EXISTS (
+        SELECT 1 FROM jsonb_array_elements(
+                 COALESCE(${hosts.metadata}->'templatePresence'->'templates', '[]'::jsonb)
+               ) p
+         WHERE p->>'name' = ${preferTemplateDir}
+           AND COALESCE((p->>'hasRootfs')::boolean, false)
+      )`
+    : sql`false`} AS tpl_local OFFSET 0) u`;
 }
 
 function allocationStatement(
@@ -836,7 +853,7 @@ function allocationStatement(
   const prefer = preferHostIds && preferHostIds.length ? preferHostIds : null;
   return sql`
     WITH cand AS (
-      SELECT id FROM ${hosts} ${placementMetadata(!!preferTemplateDir)}
+      SELECT id FROM ${hosts} ${placementMetadata(preferTemplateDir)}
       WHERE ${candidateHostsWhere(req, gpus, datacenters, exclude, family, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, pool, guestKernel, memoryImageCpuFeatures, admitted, ramOvercommit, sql`u.md`)}${onlyHostId ? sql` AND id = ${onlyHostId}` : sql``}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
@@ -879,13 +896,7 @@ function allocationStatement(
         ${preferTemplateDir || preferTemplateId
           ? sql`(
               CASE WHEN
-                ${preferTemplateDir ? sql`EXISTS (
-                  SELECT 1 FROM jsonb_array_elements(
-                           COALESCE(u.tp, '[]'::jsonb)
-                         ) p
-                   WHERE p->>'name' = ${preferTemplateDir}
-                     AND COALESCE((p->>'hasRootfs')::boolean, false)
-                )` : sql`false`}
+                ${preferTemplateDir ? sql`u.tpl_local` : sql`false`}
                 OR ${preferTemplateId
                   ? recentTemplateMaterialization(preferTemplateId, sql`u.md`)
                   : sql`false`}
@@ -1041,7 +1052,7 @@ function allocationStatement(
            ram_allocated_mb  = ram_allocated_mb  + ${req.ramMb},
            disk_allocated_gb = disk_allocated_gb + ${req.diskGb},
            gpu_allocated     = gpu_allocated     + ${gpus}
-     WHERE id IN (SELECT id FROM cand)
+     WHERE id = (SELECT id FROM cand)
        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated)         >= ${req.cpu}
        -- Atomic re-check; must mirror the cand WHERE reserve exactly, otherwise
        -- two concurrent allocations could both slip past the ratio ceiling.
@@ -1130,7 +1141,7 @@ function candidateHostsWhere(
         AND ${guestKernelGate(guestKernel)}
         -- Runner-kind gate: a host may only be offered work it can execute.
         -- Inert while every host runs microVMs (see hostRunnerKindGate).
-        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
+        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME, md)}
         AND ${datacenters ? sql`region = ANY(${textArrayParam(datacenters)})` : sql`true`}
         AND ${exclude ? sql`id <> ALL(${textArrayParam(exclude)})` : sql`true`}
         -- Some placements have no source-host fallback: a stopped sandbox on a
@@ -1205,13 +1216,7 @@ function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; 
       ${a.preferTpl || a.preferTplId
         ? sql`(
               CASE WHEN
-                ${a.preferTpl ? sql`EXISTS (
-                  SELECT 1 FROM jsonb_array_elements(
-                           COALESCE(u.tp, '[]'::jsonb)
-                         ) p
-                   WHERE p->>'name' = ${a.preferTpl}
-                     AND COALESCE((p->>'hasRootfs')::boolean, false)
-                )` : sql`false`}
+                ${a.preferTpl ? sql`u.tpl_local` : sql`false`}
                 OR ${a.preferTplId
                   ? recentTemplateMaterialization(a.preferTplId, sql`u.md`)
                   : sql`false`}
@@ -1230,7 +1235,7 @@ function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; 
           * (GREATEST(100.0 - COALESCE((u.md->>'io_pressure_pct')::float, 0), 1)::float / 100.0)
           * random()
       )::float8 AS score
-      FROM ${hosts} ${placementMetadata(!!a.preferTpl)}
+      FROM ${hosts} ${placementMetadata(a.preferTpl)}
      WHERE ${candidateHostsWhere(req, a.gpus, a.datacenters, a.exclude, a.family, a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, pool, a.guestKernel, a.memoryImageCpuFeatures, sql`TRUE`, a.ramOvercommit, sql`u.md`)}
   `;
 }
