@@ -1050,6 +1050,9 @@ func binPath(name string) string {
 	return name
 }
 
+// reconfigureNetMu serialises reconfigure_net's network changes (see its goroutine).
+var reconfigureNetMu sync.Mutex
+
 func doReconfigureNet(r req) resp {
 	iface := r.Iface
 	if iface == "" {
@@ -1104,10 +1107,18 @@ func doReconfigureNet(r req) resp {
 	go func() {
 		// brief delay so the OK response makes it back over the now-doomed connection
 		time.Sleep(20 * time.Millisecond)
+		// One at a time: the host re-sends reconfigure_net every ~50 ms until it
+		// sees the guest, and a copy that finds the MAC already stamped must not
+		// put IPv4 on while the first is still waiting for the bounced link.
+		reconfigureNetMu.Lock()
+		defer reconfigureNetMu.Unlock()
+		// IPv6 before IPv4 (netconfApply's beforeIPv4): the host's verify reads
+		// IPv4, so once it passes the guest's whole network is final.
+		v6 := false
 		// Native netlink first — works in EVERY image (no iproute2/python
 		// dependency; slim images ship neither and used to silently end up
 		// with no network at all). The `ip` command chain stays as fallback.
-		if nerr := netconfApply(iface, r.IP, mask, r.Gateway, r.Mac); nerr != nil {
+		if nerr := netconfApply(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6Reconfigure(iface, r); v6 = true }); nerr != nil {
 			log.Printf("[reconfigure_net] native netconf failed (%v) — falling back to ip(8)", nerr)
 			for _, s := range steps {
 				out, err := exec.Command(binPath(s[0]), s[1:]...).CombinedOutput()
@@ -1116,9 +1127,12 @@ func doReconfigureNet(r req) resp {
 				}
 			}
 		}
-		// IPv6 after IPv4, never instead of it: the host's verify gate and every
-		// ingress path are IPv4.
-		netconf6Reconfigure(iface, r)
+		// The ip(8) fallback, or a native failure before the hook: IPv6 still
+		// follows IPv4, never instead of it (the host's verify gate and every
+		// ingress path are IPv4).
+		if !v6 {
+			netconf6Reconfigure(iface, r)
+		}
 		// Provoke a gratuitous ARP so the host bridge learns the new IP→MAC binding immediately.
 		_ = exec.Command(binPath("arping"), "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
 	}()
