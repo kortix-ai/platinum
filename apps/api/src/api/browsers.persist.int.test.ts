@@ -28,6 +28,8 @@ const log: string[] = [];
 const real = { dispatch: await import('../compat/core/dispatch'), invm: await import('../invmAgent') };
 // The next sandbox create is refused before any sandbox exists (a quota or credit refusal).
 let refuseCreate = false;
+// The env the last sandbox create carried (what the guest's supervisor reads).
+let lastCreateEnv: Record<string, string> = {};
 
 mock.module('../compat/core/dispatch', () => ({
   ...real.dispatch,
@@ -35,6 +37,7 @@ mock.module('../compat/core/dispatch', () => ({
   internalRequest: async (auth: any, method: string, path: string, body?: any, _q?: any, service?: any) => {
     if (method === 'POST' && path === '/') {
       if (refuseCreate) { refuseCreate = false; return { status: 402, body: { error: 'out of credits', code: 'insufficient_credits' } }; }
+      lastCreateEnv = body.envVars ?? {};
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId, hostId }, { state: 'running' });
       await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb, started_at = now(), auto_stop_minutes = ${body.auto_stop_minutes ?? 0},
                  metadata = ${pg.json({ ...(body.metadata ?? {}), ...(service ?? {}), exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
@@ -667,6 +670,41 @@ dbTest('load-profile refusals: unknown profile 404, a browser not running 409, a
   expect(ops(reader.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
   expect(await holderOf(mine)).toBe(p.id);
   for (const id of [b.id, p.id, reader.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
+});
+
+// browsers/unlocked.ts: a browser started unlocked (site isolation off) is recorded on its row, and no profile ever
+// loads into it, state or full: a full load restarts Chromium under the same env, so it would stay unlocked.
+dbTest('load-profile refuses a browser that started unlocked (409 browser_unlocked) before anything reaches it; the same org\'s browser created from a profile starts locked', async () => {
+  const pid = await newProfile(org, 'load-unlocked');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${pid}/state`, STATE)).status).toBe(200);
+  const full = await newProfile(org, 'load-unlocked-full', 'full');
+  expect((await appAs(org).request(`/v1/browsers/profiles/${full}/archive`, { method: 'PUT', headers: { 'content-type': 'application/zstd' }, body: profileArchive() })).status).toBe(200);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserUnlocked: true } });
+  try {
+    const u = (await call(org, 'POST', '/v1/browsers', {})).body;
+    expect(lastCreateEnv.PT_BROWSER_UNLOCKED).toBe('1');
+    expect((await browserRow(u.id)).unlocked_at).not.toBeNull();
+    log.length = 0;
+    for (const profile of [pid, full]) {
+      const r = await call(org, 'POST', `/v1/browsers/${u.id}/load-profile`, { profile_id: profile });
+      expect([r.status, r.body.code]).toEqual([409, 'browser_unlocked']);
+    }
+    // Refused before the guest was touched: nothing wiped, unpacked or loaded.
+    expect(ops(u.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
+    expect(loaded).toEqual([]);
+
+    // The grant, but a create from a profile: locked, recorded so, and a load into it goes through.
+    const locked = (await call(org, 'POST', '/v1/browsers', { profile_id: pid })).body;
+    expect(lastCreateEnv.PT_BROWSER_UNLOCKED).toBeUndefined();
+    expect((await browserRow(locked.id)).unlocked_at).toBeNull();
+    expect((await call(org, 'POST', `/v1/browsers/${locked.id}/load-profile`, { profile_id: pid })).status).toBe(200);
+    for (const id of [u.id, locked.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
+  } finally { __setConfigValueForTest(K.ORG_OVERRIDES, undefined); }
+  // Without the grant: locked.
+  const plain = (await call(org, 'POST', '/v1/browsers', {})).body;
+  expect(lastCreateEnv.PT_BROWSER_UNLOCKED).toBeUndefined();
+  expect((await browserRow(plain.id)).unlocked_at).toBeNull();
+  await call(org, 'DELETE', `/v1/browsers/${plain.id}`);
 });
 
 // ── the review's cases ──────────────────────────────────────────────────────

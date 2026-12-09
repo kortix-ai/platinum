@@ -62,7 +62,7 @@ import {
 } from './proxy';
 import { EXIT_RACE_BUDGET_MS, refusedOutright, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
-import { browserUnlockedFor } from './unlocked';
+import { browserUnlockedFor, unlockInputOf } from './unlocked';
 import { installExtensions } from './extensionsGuest';
 import { freshResidentialExit, profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
@@ -1163,6 +1163,9 @@ export async function createBrowser(
   // is, on the guest's own OS.
   let machine = input.fingerprint === false || !current
     ? null : machineFor(input, id, browserDefaultPlatform());
+  // The unlocked browser (unlocked.ts), decided once here: the row records it (unlocked_at, which load-profile refuses),
+  // and the same answer is the guest's env and the live-image exclusion in initializeSteps.
+  const unlocked = browserUnlockedFor(auth.orgId, unlockInputOf(input));
   const insert = (q: Pick<typeof db, 'insert'>) => q.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
@@ -1177,6 +1180,7 @@ export async function createBrowser(
     ...(input.credentialIds?.length ? { credentialIds: input.credentialIds } : {}),
     cdpAccess: input.cdp_access ?? 'full',
     sealedAt: input.sealed ? new Date() : null, pristineAt: new Date(),
+    ...(unlocked ? { unlockedAt: new Date() } : {}),
     ...(input.pool && poolKey ? { poolKey } : {}),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
@@ -1230,7 +1234,7 @@ export async function createBrowser(
       throw e;
     }
   }
-  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal, cap?.token ?? null) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal, cap?.token ?? null, unlocked) };
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
@@ -1525,6 +1529,7 @@ export function drawFingerprint(seed: string, kind: BrowserKind, fin: Fingerprin
 async function initialize(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null, machine: Required<Machine> | null = null, gone?: AbortSignal, captchaToken: string | null = null,
+  unlocked = false,
 ) {
   // Its client left (createBrowser): the browser is deleted at once, and the waits below stop.
   let abandoning: Promise<void> | null = null;
@@ -1532,7 +1537,7 @@ async function initialize(
   gone?.addEventListener('abort', onGone, { once: true });
   if (gone?.aborted) onGone();
   try {
-    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, machine, gone, captchaToken);
+    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, machine, gone, captchaToken, unlocked);
   } catch (e) {
     if (!abandoning) throw e;
     await abandoning;
@@ -1545,6 +1550,7 @@ async function initialize(
 async function initializeSteps(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null, wbaToken: string | null, machine: Required<Machine> | null, gone: AbortSignal | undefined, captchaToken: string | null,
+  unlocked: boolean,
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
@@ -1697,9 +1703,8 @@ async function initializeSteps(
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
       ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),
-      // The unlocked browser (browsers/unlocked.ts): the org's grant, and nothing in this create the in-VM layers protect.
-      ...(browserUnlockedFor(auth.orgId, { restricted, sealed: !!input.sealed, credentials: !!input.credentialIds?.length, profile: !!input.profileId,
-        captcha: !!input.captcha || !!input.solve_captchas || !!input.auto, pool: !!input.pool }) ? { [UNLOCKED_ENV]: '1' } : {}),
+      // The unlocked browser (browsers/unlocked.ts), as createBrowser decided and recorded it (browsers.unlocked_at).
+      ...(unlocked ? { [UNLOCKED_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
@@ -1719,8 +1724,9 @@ async function initializeSteps(
       fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      // The unlocked switch list is the regular template's supervisor's (image.ts UNLOCKED_ENV), never a live image's.
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat || browserUnlockedFor(auth.orgId, { restricted, pool: !!input.pool }),
+      // The unlocked switch list is the regular template's supervisor's (image.ts UNLOCKED_ENV), never a live image's:
+      // the same decision as the env above, so a granted org's create that stays locked keeps its live image.
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat || unlocked,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     // A warm-pool fill whose bucket has fewer than its floor off the org's preferred hosts keeps that floor

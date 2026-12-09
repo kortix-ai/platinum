@@ -77,6 +77,7 @@ import { sealedExtensionRefusal } from './extensions';
 import { type ProfileUsage, profileUsage } from './usage';
 import { PROFILE_IN_USE, checkNotHeld, mayWrite, profileInUse, releaseByOwner } from './profileLease';
 import { MAX_PROFILE_ORIGINS } from './profileGuest';
+import { BROWSER_UNLOCKED } from './unlocked';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
 export const MAX_PROFILE_STATE_BYTES = 4 * 1024 * 1024;
@@ -661,11 +662,18 @@ export const PERSIST_PROFILE_MISMATCH = 'persist_profile_mismatch';
  * writes its cookies and storage straight back, and stores a capture never finds (IndexedDB, Cache
  * Storage) stay. The browser keeps its fingerprint and exit. A sealed profile marks the browser
  * (it saves only into sealed profiles from then on). A persist browser loads only its own profile,
- * and keeps writing to it; a profile another live browser holds is refused (409 profile_in_use).
+ * and keeps writing to it; a profile another live browser holds is refused (409 profile_in_use). A browser that
+ * started unlocked (unlocked.ts, browsers.unlocked_at) loads none (409 browser_unlocked): its Chromium runs with site
+ * isolation off, and a full profile's load restarts it under the same env, so it would stay off.
  */
 export async function loadProfile(auth: AuthCtx, browserId: string, profileId: string): Promise<ProfileView & { chromium_restarted: boolean }> {
   const row = await load(auth, profileId);
   const b = await getBrowser(auth, browserId);
+  const [u] = await db.select({ unlockedAt: browsers.unlockedAt }).from(browsers).where(eq(browsers.id, b.id)).limit(1);
+  if (u?.unlockedAt) {
+    throw new BrowserError(409, BROWSER_UNLOCKED, 'this browser started unlocked (its org\'s browserUnlocked grant: site isolation off), '
+      + 'and a profile never loads into one: create a browser from the profile instead (profile_id), which starts locked');
+  }
   if (b.persist && b.profile_id !== row.id) {
     throw new BrowserError(409, PERSIST_PROFILE_MISMATCH, `this browser persists into profile ${b.profile_id} (persist: true); it loads only that profile`);
   }

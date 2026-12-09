@@ -37,6 +37,14 @@ class UnlockedCheck(unittest.TestCase):
         for want in (True, False):
             self.assertIn("no Chromium", c.verdict("x", want, ""))
 
+    def test_load_refusal(self):
+        self.assertIsNone(c.load_refused(409, {"code": "browser_unlocked", "error": "x"}))
+        self.assertIn("-> 200", c.load_refused(200, {"id": "bpf_1"}))
+        self.assertIn("-> 409", c.load_refused(409, {"code": "browser_not_running"}))
+        # The code is the API's (browsers/unlocked.ts BROWSER_UNLOCKED).
+        unl = open(os.path.join(os.path.dirname(IMAGE_TS), "unlocked.ts")).read()
+        self.assertIn("export const BROWSER_UNLOCKED = 'browser_unlocked';", unl)
+
     def test_guest_command_is_valid_sh(self):
         self.assertEqual(subprocess.run(["sh", "-n", "-c", c.GUEST]).returncode, 0)
 

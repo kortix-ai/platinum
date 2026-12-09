@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { __setConfigValueForTest, browserUnlockedEnabled, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
 import { UNLOCKED_ENV } from './image';
-import { browserUnlockedFor, unlockRefusal } from './unlocked';
+import { browserUnlockedFor, unlockInputOf, unlockRefusal } from './unlocked';
 
 afterEach(() => {
   __setConfigValueForTest(K.BROWSER_UNLOCKED, undefined);
@@ -51,9 +51,28 @@ test('the override is patchable per org and must be a boolean', () => {
   expect(configValidationError(def, { org_a: { browserUnlocked: 1 } })).toContain('browserUnlocked must be a boolean');
 });
 
-test('the create asks with its own restricted, sealed, credentials, profile, CAPTCHA and pool, and passes the env the supervisor reads', () => {
+test('the create asks with its own restricted, sealed, credentials, profile, CAPTCHA and pool; one answer is its env, its row and its live-image exclusion', () => {
   expect(UNLOCKED_ENV).toBe('PT_BROWSER_UNLOCKED');
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserUnlocked: true } });
+  const ask = (input: Parameters<typeof unlockInputOf>[0]) => unlockRefusal('org_a', unlockInputOf(input));
+  expect(ask({})).toBeNull();
+  expect(ask({ cdp_access: 'full' })).toBeNull();
+  expect(ask({ cdp_access: 'restricted' })).toBe('restricted CDP');
+  expect(ask({ sealed: true })).toBe('a sealed profile');
+  expect(ask({ credentialIds: ['cred_1'] })).toBe('saved credentials');
+  expect(ask({ credentialIds: [] })).toBeNull();
+  expect(ask({ profileId: 'bpf_1' })).toBe('a profile');
+  expect(ask({ captcha: { solve: 'manual' } })).toBe('CAPTCHA solving');
+  expect(ask({ solve_captchas: true })).toBe('CAPTCHA solving');
+  expect(ask({ auto: { captcha: true } })).toBe('CAPTCHA solving');
+  expect(ask({ pool: { kind: 'headless' } })).toBe('a warm pool fill');
+  // service.ts decides once (createBrowser) and hands that answer on: the guest's env and liveEligible's guestSteps
+  // read the one boolean, so a granted org's create that stays locked (a profile, credentials, CAPTCHA) keeps its
+  // live image. Before, guestSteps asked again with only restricted and pool.
   const service = readFileSync(join(import.meta.dir, 'service.ts'), 'utf8');
-  expect(service).toContain(`...(browserUnlockedFor(auth.orgId, { restricted, sealed: !!input.sealed, credentials: !!input.credentialIds?.length, profile: !!input.profileId,
-        captcha: !!input.captcha || !!input.solve_captchas || !!input.auto, pool: !!input.pool }) ? { [UNLOCKED_ENV]: '1' } : {}),`);
+  expect(service.match(/browserUnlockedFor\(/g)?.length).toBe(1);
+  expect(service).toContain('const unlocked = browserUnlockedFor(auth.orgId, unlockInputOf(input));');
+  expect(service).toContain('...(unlocked ? { [UNLOCKED_ENV]: \'1\' } : {}),');
+  expect(service).toMatch(/guestSteps: [^\n]*\|\| unlocked,/);
+  expect(service).toContain('...(unlocked ? { unlockedAt: new Date() } : {}),');
 });

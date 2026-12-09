@@ -6,11 +6,13 @@ browsers.unlocked grants `browserUnlocked` and camouflage wave 3 to its own org 
 (Skip without one), waits for the config to reach the control plane, and then:
   - a full browser: Chromium's own command line (read in the guest) has --disable-site-isolation-trials and both
     features in --disable-features, and the camouflage check's page (checks_browsers_camouflage.PAGE) reads Chrome's
-    answers (problems() is None);
+    answers (problems() is None); and a load-profile into it is refused with 409 browser_unlocked (a profile's sessions
+    never run with site isolation off; profiles.ts loadProfile reads browsers.unlocked_at);
   - a restricted browser of the same org: its Chromium has none of them (unlocked.ts refuses it, and so does the guest);
   - with the grant off again, a full browser: none of them.
 Each browser is deleted and both grants are put back as they were.
 """
+import os
 import time
 
 from core import Fail, check
@@ -48,6 +50,26 @@ def verdict(label, want, out):
     return None
 
 
+def load_refused(code, body):
+    """None when a load-profile into an unlocked browser was refused as it must be, else what came back."""
+    if code == 409 and isinstance(body, dict) and body.get("code") == "browser_unlocked":
+        return None
+    return f"load-profile into the unlocked browser -> {code}: {str(body)[:200]}"
+
+
+def _load_profile_refused(ctx, browser_id):
+    code, p, _ = ctx.req("POST", "/v1/browsers/profiles", {"name": f"giga-unlocked-{os.urandom(4).hex()}"})
+    if code != 201 or not isinstance(p, dict):
+        raise Fail(f"create a profile -> {code}: {str(p)[:200]}")
+    try:
+        code, r, _ = ctx.req("POST", f"/v1/browsers/{browser_id}/load-profile", {"profile_id": p["id"]}, timeout=240, retry_503=False)
+        bad = load_refused(code, r)
+        if bad:
+            raise Fail(bad)
+    finally:
+        ctx.req("DELETE", f"/v1/browsers/profiles/{p['id']}")
+
+
 def _browser(ctx, label, body, want, camo):
     code, b, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-unlocked-{label}", **body}, timeout=240, retry_503=False)
     if code != 201 or not isinstance(b, dict) or b.get("status") != "running":
@@ -62,6 +84,8 @@ def _browser(ctx, label, body, want, camo):
             bad = problems(r, gesture_popup)
             if bad:
                 raise Fail(f"{label}: unlocked, {bad}")
+        if want:
+            _load_profile_refused(ctx, b["id"])
         return {"browser": label, "unlocked": want}
     finally:
         ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
@@ -69,8 +93,8 @@ def _browser(ctx, label, body, want, camo):
 
 @check("browsers.unlocked", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_unlocked(ctx):
-    """A full browser of an org granted browserUnlocked runs Chromium with site isolation off and reads as Chrome to a page;
-    a restricted one of the same org, and a full one without the grant, run it as before."""
+    """A full browser of an org granted browserUnlocked runs Chromium with site isolation off, reads as Chrome to a page and
+    loads no profile; a restricted one of the same org, and a full one without the grant, run it as before."""
     with browsers_on(ctx), failure_metric(ctx), wave3_granted(ctx):
         seen = []
         with wave3_granted(ctx, "browserUnlocked"):

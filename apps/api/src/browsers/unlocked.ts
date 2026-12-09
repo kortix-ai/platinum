@@ -6,6 +6,13 @@
 // never unlocked: a claim may add CAPTCHA solving or a viewport to a pooled browser after the fill, so the pool holds
 // only browsers every create may take. The guest refuses the switches again for a restricted browser (image.ts
 // supervisor), whatever its env says.
+//
+// The create decides once (unlockInputOf, browserUnlockedFor), and that one answer is the env the guest reads, the
+// live-image exclusion (service.ts liveEligible guestSteps) and browsers.unlocked_at on the row. The row is what later
+// calls see: the env lives only in the sandbox, and a full profile's load restarts Chromium under the same env, so a
+// load-profile into an unlocked browser would put a profile's sessions into a Chromium with site isolation off. It is
+// refused (profiles.ts loadProfile, 409 browser_unlocked). Attaching credentials later needs restricted CDP, and manual
+// CAPTCHA solving needs captcha at the create, so neither reaches an unlocked browser.
 import { browserUnlockedEnabled } from '../config';
 
 export type UnlockInput = {
@@ -25,3 +32,18 @@ export function unlockRefusal(orgId: string, c: UnlockInput): string | null {
 }
 
 export const browserUnlockedFor = (orgId: string, c: UnlockInput): boolean => unlockRefusal(orgId, c) === null;
+
+/** What of a create's input the decision reads: the create path and its tests ask with the same mapping. */
+export function unlockInputOf(input: {
+  cdp_access?: string | null; sealed?: boolean; credentialIds?: readonly string[] | null; profileId?: string | null;
+  captcha?: unknown; solve_captchas?: boolean; auto?: unknown; pool?: unknown;
+}): UnlockInput {
+  return {
+    restricted: input.cdp_access === 'restricted', sealed: !!input.sealed, credentials: !!input.credentialIds?.length,
+    profile: !!input.profileId, captcha: !!input.captcha || !!input.solve_captchas || !!input.auto, pool: !!input.pool,
+  };
+}
+
+/** The code load-profile answers for a browser that started unlocked (browsers.unlocked_at). */
+export const BROWSER_UNLOCKED = 'browser_unlocked';
+
