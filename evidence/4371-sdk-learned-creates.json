@@ -1,0 +1,139 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sdk-learned-creates",
+ "pr": 4371,
+ "commit": "2e7344838e5bb6b68b8eca6a61fee55c8935f8d7",
+ "claim": "The TS SDK sends a region-less create straight to the region such creates land in once it saw one land: on Prod from us-east, a us-east template's create fell from 265.0 to 42.4 ms p50.",
+ "metrics": [
+  {
+   "name": "sandboxes.create({ template }) naming no region, us-east template, fresh client per call",
+   "unit": "ms",
+   "before": 265.0,
+   "after": 42.4,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "prod",
+   "source": "node bench.mjs 12 10 3 (GAP_MS=5000) inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org), 2026-12-09T20:09Z: before = gh/main's packages/sdk-ts built at 70302db7f, after = this branch built at 2e7344838e5b, both bundles loaded in one process with a new Platinum client per operation, variants rotating every iteration; median of the run's samples; every browser and sandbox made was deleted; template tpl_01M973FCFVM5YNW5EFMK7A43G0, 1 vCPU / 512 MB, no wait"
+  },
+  {
+   "name": "the same sandbox create naming region us-east, sent straight to us-east (the reference a learned create must match)",
+   "unit": "ms",
+   "after": 39.8,
+   "n": 10,
+   "where": "prod",
+   "source": "node bench.mjs 12 10 3 (GAP_MS=5000) inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org), 2026-12-09T20:09Z: before = gh/main's packages/sdk-ts built at 70302db7f, after = this branch built at 2e7344838e5b, both bundles loaded in one process with a new Platinum client per operation, variants rotating every iteration; median of the run's samples; every browser and sandbox made was deleted"
+  },
+  {
+   "name": "browser create, org default region us-east: via api.platinum.dev vs straight to us-east",
+   "unit": "ms",
+   "before": 443.2,
+   "after": 80.6,
+   "n_before": 12,
+   "n_after": 12,
+   "where": "prod",
+   "source": "node bench.mjs 12 10 3 (GAP_MS=5000: 5 s between browser creates, so the warm pool is refilled for each) in the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab), 2026-12-09T20:09Z, gh/main's SDK: before = body region us-east sent to api.platinum.dev (the server applies an org's default browser region as if named, then forwards), after = the same body sent to us-east.api.platinum.dev, as a learned create sends it; variants alternating, fresh client per call, median; all browsers deleted"
+  },
+  {
+   "name": "the forwarded browser create (region us-east via api.platinum.dev), back to back with a 2 s gap",
+   "unit": "ms",
+   "before": 247.6,
+   "n": 12,
+   "where": "prod",
+   "source": "node bench.mjs 12 10 3 (2 s between rounds) inside the same runner, 2026-12-09T20:00Z, gh/main's SDK with regionalRouting: false; median of 12"
+  },
+  {
+   "name": "region-less browsers.create() in bench-lab (lands in eu-west): sent to the default host as written",
+   "unit": "count",
+   "before": 3,
+   "after": 3,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "prod",
+   "source": "node bench.mjs 12 10 3 (GAP_MS=5000) inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org), 2026-12-09T20:09Z: before = gh/main's packages/sdk-ts built at 70302db7f, after = this branch built at 2e7344838e5b, both bundles loaded in one process with a new Platinum client per operation, variants rotating every iteration; median of the run's samples; every browser and sandbox made was deleted; the recording fetch logged each POST's origin and body region: 3/3 per variant on https://api.platinum.dev with no region, every answer region eu-west"
+  }
+ ],
+ "tests": [
+  {
+   "id": "packages/sdk-ts/test/regional-routing-two-hosts.test.ts (creates that name no region, two hosts)",
+   "kind": "integration",
+   "command": "cd packages/sdk-ts && bun test test/regional-routing-two-hosts.test.ts (bun 1.3.14; two real loopback HTTP servers, the default one forwarding like the eu-west control plane)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's src/index.ts and src/regional.ts: 3 of 13 fail; every create of the us-east-default browser and us-east template cases takes the forwarding hop (4 hops where the change needs 1 for the browsers), and the lost-grant case never reaches the regional host"
+  },
+  {
+   "id": "packages/sdk-ts/test/regional-creates.test.ts + regional-routing-two-hosts.test.ts: a learned create's 5xx",
+   "kind": "integration",
+   "command": "cd packages/sdk-ts && bun test test/regional-creates.test.ts test/regional-routing-two-hosts.test.ts (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "at e2f697c97 7 fail (a sandbox create committed in us-east that answers 500 was sent again through the default host: two made, one id); at a0b91b6a6 10 fail: a 503 tcp_ports_exhausted, unavailable or browser_not_ready after a saved create was sent again (a second sandbox or browser), and with retries: 0 a 503 capacity was still re-sent"
+  },
+  {
+   "id": "packages/sdk-ts/test/regional-creates.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/regional-creates.test.ts (bun 1.3.14, recording fetch)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's src the file does not load: createShape, learnedCreateFallback, callerTag and LANDED_TTL_MS do not exist (1 fail, 0 pass)"
+  },
+  {
+   "id": "verify/giga/checks_sdk_learned_creates.py::sdk.learned_create_region",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=<scratch targets: api.platinum.dev, bench-lab key file, us-east template tpl_01M973FCFVM5YNW5EFMK7A43G0> python3 giga.py run --target prod-bench-lab-us --check sdk.learned_create_region: PASS run 20261209T200625-5eea2e; Dev (pt-base, one region): PASS run 20261209T200624-d273e7",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same Prod run with gh/main's packages/sdk-ts/src: FAIL, run 20261209T200639-62f5a5, the second create went to https://api.platinum.dev, not https://us-east.api.platinum.dev (us-east's api_url)"
+  },
+  {
+   "id": "packages/sdk-ts (whole suite)",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test && bun x tsc -p tsconfig.json --noEmit (bun 1.3.14): 422 pass, 2 skip, 0 fail",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-prod",
+   "commit": "2e7344838e5bb6b68b8eca6a61fee55c8935f8d7",
+   "result": "pass",
+   "detail": "This commit's TS SDK ran the before/after workload in the metrics from the us-east runner with no error (63 creates, all deleted) and the giga check sdk.learned_create_region against Prod bench-lab: learned creates went to https://us-east.api.platinum.dev naming us-east and were served; creates that land in eu-west stayed on the default host region-less",
+   "source": "/root/learned-creates/result.json on the runner (summarized in the metrics); giga run 20261209T200625-5eea2e"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "da91842be5d388d5aee0fb6c87e9a0d3ef2f692c",
+   "result": "pass",
+   "detail": "After the review fix (a learned create's 5xx re-sends only when the server said nothing was made; session tokens learn for 60 s), the giga check sdk.learned_create_region against Prod bench-lab: first region-less create on https://api.platinum.dev, second on https://us-east.api.platinum.dev naming us-east, both landed in us-east. The success path the metrics time is unchanged by the fix",
+   "source": "giga run 20261209T203554-96673f (target prod-bench-lab-us, template tpl_01M973FCFVM5YNW5EFMK7A43G0)"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "1805f955f54e715d232b1ffb890ca322f6128f53",
+   "result": "pass",
+   "detail": "After the second review fix (a learned create's 503 goes home only for codes answered before anything is made, a standing 5xx is not retried on the regional host, retries: 0 honoured), sdk.learned_create_region against Prod bench-lab: first region-less create on https://api.platinum.dev, second on https://us-east.api.platinum.dev naming us-east, both in us-east",
+   "source": "giga run 20261209T204725-24f1b2 (target prod-bench-lab-us, template tpl_01M973FCFVM5YNW5EFMK7A43G0)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a region-less browser create of an organization whose default browser region is us-east, through the SDK end to end on Prod",
+   "why": "no organization we may write to has limits.org_overrides browserRegion today, and setting one is a Prod config write outside this read-only measurement; the metric above times the exact two requests involved, and the two-host integration test drives the SDK path"
+  },
+  {
+   "what": "a pre-prod gate run with this change",
+   "why": "SDK-only change (no apps/api/src, hosts or edge); the gate runs the release's verify/giga, including sdk.learned_create_region, on the load lane after merge; a development agent does not dispatch it"
+  },
+  {
+   "what": "the Python SDK",
+   "why": "not in this PR; the TypeScript SDK is the client this change targets"
+  }
+ ],
+ "rollback": "git revert of the merge commit. In a released SDK: PLATINUM_REGIONAL_CREATES=0 (this part only), or PLATINUM_REGIONAL_ROUTING=0 / regionalRouting: false (all regional routing). No server or schema change",
+ "links": [
+  "packages/sdk-ts/src/regional.ts",
+  "packages/sdk-ts/test/regional-creates.test.ts",
+  "verify/giga/checks_sdk_learned_creates.py"
+ ]
+}

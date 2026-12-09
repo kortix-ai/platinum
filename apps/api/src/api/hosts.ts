@@ -38,7 +38,7 @@ import {
   LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
   type StartRestoreInfo,
 } from '../startRestore';
-import { rateAllow } from '../rateLimit';
+import { clientIp, rateAllow } from '../rateLimit';
 import { peerGroupsForHost, resetPeerGroupCache } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -1696,6 +1696,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
+    // A host with a direct-routing name that came back on a new address: its A record follows now,
+    // not at its next certificate check (directCert.ts followHostAddress). Background, never fatal;
+    // one region_state read when the host has no direct name.
+    if (body.publicIp) {
+      void import('../directCert').then(({ followHostAddress }) => followHostAddress(id))
+        .catch((e) => console.error(`[direct-cert] ${id}: address follow failed: ${(e as Error).message}`));
+    }
     // Surface a host that registered into a region we don't recognise. The
     // agent defaults REGION to "fr-par" when unset, so a mis-provisioned or
     // legacy host can claim a region it isn't in — which silently mis-places
@@ -1963,6 +1970,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
+    // The address this host's authenticated heartbeat arrives from: the only one the direct
+    // listeners exempt for it (directFleet.ts), never the address it reports about itself.
+    void import('../directFleet').then(({ noteHostAddress }) => noteHostAddress(id, clientIp(c.req.raw.headers))).catch(() => {});
     const body = parseHostHeartbeatBody(await c.req.json(), id);
     if (body.heldCommands) void failVolCommandsOfDeadAgent(id, body.heldCommands);
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
@@ -6445,6 +6455,96 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       for (let i = 0; i < Math.min(n, 10_000); i++) bumpRequests(r.sbx_id, r.org_id, r.user_id ?? null, r.internal_org === true);
     }
     return c.json({ bindings: bindingsFromRows(rows) });
+  })
+  // DIRECT ROUTING (apps/edge/src/directRouting.ts, apps/api/src/directRouting.ts): the host's
+  // EDGE asks, with the host's own key, whether a direct request for one of its sandboxes is
+  // admitted (direct-admit), and reports its open direct sockets, the requests it served and the
+  // sandboxes it saw active (direct-sync), answered with the sockets to close. Only about
+  // sandboxes placed on the caller's host: the host id comes from the key (`self`) or is pinned to
+  // it, and every decision compares the sandbox's host_id with it.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/direct-admit', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // One ask per new direct connection, and per admission TTL for plain HTTP on one token.
+    if (!rateAllow(`direct-admit:${hostId}`, envFloat('PT_DIRECT_ADMIT_RATE_PER_S', 100), envInt('PT_DIRECT_ADMIT_BURST', 400))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ ok: false, reason: 'rate-limited', cache_ms: 0 }, 429);
+    }
+    // Loaded on first use: the host routes' own imports stay as they were (directRouting.ts reads browsers).
+    const { admitDirect } = await import('../directRouting');
+    const r = await admitDirect(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // DIRECT ROUTING CERTIFICATE (apps/api/src/directCert.ts): the host's EDGE sends a CSR for its own
+  // wildcard, made with a key that never leaves it; answered 202 while the CP orders it, then 200
+  // with the certificate. Pinned to the caller's own host like the routes beside it.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/direct-cert', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // The edge asks every 30 s while an order runs, every few hours otherwise.
+    if (!rateAllow(`direct-cert:${hostId}`, envFloat('PT_DIRECT_CERT_RATE_PER_S', 0.2), envInt('PT_DIRECT_CERT_BURST', 5))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(30)));
+      return c.json({ reason: 'rate-limited' }, 429);
+    }
+    const { requestDirectCert } = await import('../directCert');
+    const r = await requestDirectCert(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/direct-sync', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // Every 2 s from each host with direct traffic.
+    if (!rateAllow(`direct-sync:${hostId}`, envFloat('PT_DIRECT_SYNC_RATE_PER_S', 2), envInt('PT_DIRECT_SYNC_BURST', 8))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const { syncDirect } = await import('../directRouting');
+    const r = await syncDirect(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // The fleet's addresses (direct-listener-rules.sh direct_fleet4): every tenant on a host egresses
+  // through its one address, so the host's direct listener gives fleet addresses their own bucket
+  // instead of the per-address cap. Read by infra/scripts/ensure-direct-fleet-set.sh, as root, every
+  // 5 min. Only the addresses ready, draining or quarantined hosts' authenticated heartbeats came
+  // from in the last 15 min (directFleet.ts), never a row's self-reported public_ip.
+  .get('/:id/direct-fleet', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    if (!rateAllow(`direct-fleet:${hostId}`, envFloat('PT_DIRECT_FLEET_RATE_PER_S', 0.1), envInt('PT_DIRECT_FLEET_BURST', 3))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(10)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const { fleetAddresses } = await import('../directFleet');
+    const v4 = await fleetAddresses();
+    return c.json({ v4 });
   })
   // RUNNER CACHE BINDING (apps/runner-cache): the host's runner cache asks,
   // with the host's own key, which runner VM is at a guest address on this

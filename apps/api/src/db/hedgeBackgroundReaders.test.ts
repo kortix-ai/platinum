@@ -8,6 +8,8 @@ describe('which pools hedge', () => {
   test('the billing loops and the status page do not', () => {
     expect(hedgesFor(2, `platinum-cp-billing-${process.pid}`)).toBe(false);
     expect(hedgesFor(2, `platinum-cp-status-${process.pid}`)).toBe(false);
+    // The spend guard's month-to-date read: even if its client ever grows past one connection.
+    expect(hedgesFor(2, `platinum-cp-spendguard-${process.pid}`)).toBe(false);
   });
   test('a pool a request waits on still does', () => {
     expect(hedgesFor(4, `platinum-cp-global-${process.pid}`)).toBe(true);

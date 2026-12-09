@@ -120,7 +120,7 @@ Webhook events (subscribe like any other):
 | `browser.captcha_failed` | It did not pass. Carries `code`: `captcha_unsolvable`, `captcha_repeats`, `clearance_rejected` (the site did not take a solved clearance), `page_navigated` (the page moved on while it was solved: the token was not used, the solve is still billed, and `GET /v1/browsers/{id}/captcha` shows the code on that solve), `slide_rejected` (DataDome did not take the browser's slide: start a new browser on another exit), `solver_unavailable`, `solver_out_of_balance`, `needs_own_exit` (a challenge page bound to the browser's address, on a browser without a shared proxy of its own), `captcha_unsupported`. Free unless noted. |
 | `browser.captcha_limit_reached` | A cap refused a solve. Carries `scope` (`browser` or `org`) and `limit` (`solves`, `spend` or `attempts`). |
 
-`GET /v1/browsers/{id}` shows `captcha` (the mode and the caps in force). `GET /v1/browsers/{id}/captcha` lists the solves and their prices and totals them, for a deleted browser too.
+`GET /v1/browsers/{id}` shows `captcha` (the mode and the caps in force). `GET /v1/browsers/{id}/captcha` lists the solves and their prices and totals them, for a deleted browser too. A solved, billed solve whose token was not used carries `code`: `page_navigated` (the page moved on), or `passed_meanwhile` (where the carry is on: the widget passed by itself while the solve was carried to it, reported as a free pass).
 
 ## What it costs
 

@@ -1,0 +1,86 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "metad-memkv-sorted-blocks",
+  "pr": 4336,
+  "commit": "e2c5fd03f830b24dc777fdd7b27b5609a9a00afa",
+  "claim": "On a memory-store metad, 2000 write+read pairs in a store already holding 200k keys take 1.21 ms instead of 92.0 ms, so PUT cost no longer grows with a volume's history.",
+  "metrics": [
+    {
+      "name": "2000 write+read pairs on a memKV holding 200k keys (best of 3 tries per run, median of 3 runs)",
+      "unit": "ms",
+      "before": 92.0,
+      "after": 1.21,
+      "n": 3,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test -count=3 -run TestMemKVWriteCostIndependentOfSize -v ./internal/metad/ on e2c5fd03f (after: 1.208, 1.219, 1.190 ms) and with internal/metad/kv.go from the merge base deb7c2ded (before: 92.72, 92.00, 91.68 ms); the test's t.Logf line, macOS laptop"
+    },
+    {
+      "name": "same pairs, 200k-key store over empty store",
+      "unit": "ratio",
+      "before": 87.8,
+      "after": 1.2,
+      "n": 3,
+      "where": "local",
+      "source": "Same runs: before ratios 50.0x, 87.8x, 96.8x as the test printed them (median 87.8); after 1.208/1.339, 1.219/0.992, 1.190/0.995 ms from its log line = 0.90x, 1.23x, 1.20x (median 1.20)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/kvindex_test.go::TestMemKVWriteCostIndependentOfSize",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -count=3 -run TestMemKVWriteCostIndependentOfSize -v ./internal/metad/ on e2c5fd03f (3 of 3 PASS)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With kv.go from deb7c2ded (one sorted slice): 3 of 3 FAIL, e.g. kvindex_test.go:124: writes in a 200k-key store took 92.0ms, 87.8x the empty store's 1.05ms (bound is 5x + 20 ms)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/kvindex_test.go::TestKeyIndexMatchesSorted",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -count=1 -run TestKeyIndexMatchesSorted -v ./internal/metad/ on e2c5fd03f (PASS, 0.61s)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "DB=postgres://127.0.0.1:5432/pt_evidence_sfs_4328 (scratch, both migration lanes) clients/ptfs/e2e/start.sh on e2c5fd03f, which builds metad from this tree (memory store) with its file API, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e2c5fd03f830b24dc777fdd7b27b5609a9a00afa",
+      "detail": "volume.mount_ops PASS (run 20261209T012953-deeb83) on the local ptfs e2e stack, whose metad runs the memory store this PR changes: files-API writes, listing versions, symlink, attrs and If-Match. The block-volume refusal step was not reached: no block host in that stack",
+      "source": "clients/ptfs/e2e/start.sh then python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    },
+    {
+      "kind": "ci",
+      "commit": "e2c5fd03f830b24dc777fdd7b27b5609a9a00afa",
+      "detail": "Tests run 48189727056 on this head (Linux): go (hosts/sharedfs) and go-sharedfs metad-a, metad-b, client2-a, client2-b all success",
+      "source": "gh run view 48189727056 --json jobs (GitHub Actions workflow tests.yml on e2c5fd03f830)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run for this PR. Prod and the lane run metad on FDB, not the memory store this PR changes, so the gate does not reach this code"
+    },
+    {
+      "what": "a giga check that fails without the change",
+      "why": "The change alters the cost of a write as the store grows, not any API answer; a light giga run makes a few dozen keys, far below where the slice copy costs anything. TestMemKVWriteCostIndependentOfSize is the discriminating test"
+    },
+    {
+      "what": "files-API PUT/s across rounds (PR body: 1207 down to 313 PUT/s before, 2183-4923 after)",
+      "why": "That repro's exact command is not recorded, so it is not used as a metric here"
+    }
+  ],
+  "rollback": "Revert the PR: memKV goes back to one sorted slice. Only the in-process memory store changes; no key, format or schema change.",
+  "links": [
+    "hosts/sharedfs/internal/metad/kvindex.go",
+    "hosts/sharedfs/internal/metad/kvindex_test.go"
+  ]
+}

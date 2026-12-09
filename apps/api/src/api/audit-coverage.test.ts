@@ -101,6 +101,9 @@ const EXEMPT: Record<string, string> = {
   // per connection (activity, one metered request per opened connection), neither
   // of which the CP path audits either.
   'hosts.ts:POST:/:id/tcp-bindings': 'machine channel — the edge polls its direct tcp bindings; records activity + request counts only',
+  'hosts.ts:POST:/:id/direct-admit': 'machine channel — the host edge asks whether one direct request is admitted (directRouting.ts); a read, plus the host mark a handoff\'s close reads',
+  'hosts.ts:POST:/:id/direct-cert': 'machine channel — the host edge sends a CSR for its own wildcard; the CP orders it (one region_state row per host) and answers the certificate',
+  'hosts.ts:POST:/:id/direct-sync': 'machine channel — the host edge reports its open direct sockets and what it served; records activity + request counts only, answers which sockets to close',
 
   // ── Per-operation data-plane I/O inside a sandbox. A busy box does thousands
   // of file ops; auditing each would bury the control-plane events. This is the

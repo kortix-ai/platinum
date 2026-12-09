@@ -58,7 +58,10 @@ test('the depth key ranks BELOW locality and ABOVE the resource lottery', () => 
   const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
   const order = SRC.slice(SRC.indexOf('      ORDER BY'), SRC.indexOf('      LIMIT 1'));
   const snapshot = order.indexOf("s->>'name' = ${preferSnapshotName}");
-  const rootfs = order.indexOf("p->>'name' = ${preferTemplateDir}");
+  // The rootfs presence is read once per host in placementMetadata; the ORDER BY ranks by its boolean.
+  const rootfs = order.indexOf('${preferTemplateDir ? sql`u.tpl_local`');
+  const lateral = SRC.slice(SRC.indexOf('function placementMetadata('), SRC.indexOf('function allocationStatement('));
+  expect(lateral).toContain("p->>'name' = ${preferTemplateDir}");
   const depth = order.indexOf('${hostInFlightDepth()} ASC,');
   const lottery = order.indexOf('ram_total_mb * ${ramAllocRatioSql()}');
   for (const [i, what] of [[snapshot, 'snapshot locality'], [rootfs, 'rootfs locality'],

@@ -17,7 +17,14 @@ const hits = { home: [] as string[], regional: [] as string[] };
 let forwards = 0;
 let regionalStatus = 0;     // when set, the regional EDGE answers every client request with it (no Platinum code)
 let cpStatus = 0;           // when set, the regional CONTROL PLANE answers every request with it (a Platinum code)
+let cpCode = 'no_capacity'; // the code it answers with
 let seq = 0;
+// Where a create that names no region lands, read alike by both control planes (the server's config):
+// the organization's default browser region, and each template's region. Unset: the serving control plane's.
+let browserDefault: string | null = null;
+const templateRegion: Record<string, string> = { 'us-tpl': 'us-east' };
+let usGranted = true;       // false: the organization may no longer use us-east (403 region_not_enabled)
+let saveThen500 = false;    // the us-east control plane commits a create, then answers 500 (api/sandboxes.ts, 2026-11-13)
 
 let home: Server;
 let regional: Server;
@@ -43,18 +50,22 @@ function controlPlane(mine: 'eu-west' | 'us-east', log: string[]) {
       return new Response(`<html>${regionalStatus} Bad Gateway</html>`, { status: regionalStatus, headers: { 'content-type': 'text/html' } });
     }
     // The regional control plane itself refusing: every caller, forwarded or not, gets the same answer.
-    if (mine === 'us-east' && cpStatus) return json(cpStatus, { code: 'no_capacity', error: 'no placeable host' });
+    if (mine === 'us-east' && cpStatus) return json(cpStatus, { code: cpCode, error: 'no placeable host' });
     if (url.pathname === '/v1/regions') return json(200, [{ region: 'eu-west', label: 'EU West', api_url: HOME }, { region: 'us-east', label: 'US East', api_url: PUBLIC_REGIONAL }]);
     const m = /^\/v1\/(sandboxes|browsers)(?:\/([^/]+))?(\/.*)?$/.exec(url.pathname);
     if (!m) return json(404, { code: 'not_found' });
     const kind = m[1] === 'sandboxes' ? 'sandbox' : 'browser';
     if (!m[2]) {
       if (req.method === 'GET') return json(200, { rows: [...rows.values()].filter((r) => r.kind === kind && !r.deleted).map(view), total: 0, has_more: false });
-      const body = await req.json() as { region?: string };
-      const region = body.region ?? mine;
+      const body = await req.json() as { region?: string; template?: string };
+      // A default the organization may no longer use is no default (api/browsers.ts).
+      const preset = kind === 'browser' ? (browserDefault === 'us-east' && !usGranted ? null : browserDefault) : templateRegion[body.template ?? ''];
+      const region = body.region ?? preset ?? mine;
+      if (region === 'us-east' && !usGranted) return json(403, { code: 'region_not_enabled', error: "region 'us-east' is not enabled for this organization", region });
       if (region !== mine) { forwards++; return forward(req, url, body); }
       const id = `${kind === 'sandbox' ? 'sbx' : 'brw'}_${mine === 'us-east' ? 'US' : 'EU'}${++seq}`;
       rows.set(id, { id, region, kind, deleted: false });
+      if (saveThen500 && mine === 'us-east') return json(500, { code: 'internal', error: 'committed, then failed to answer' });
       return json(201, view(rows.get(id)!));
     }
     const row = rows.get(m[2]);
@@ -99,6 +110,7 @@ beforeEach(() => {
   __resetRegionalRoutes();
   hits.home.length = 0; hits.regional.length = 0;
   forwards = 0; regionalStatus = 0; cpStatus = 0;
+  browserDefault = null; usGranted = true; saveThen500 = false; cpCode = 'no_capacity';
   PUBLIC_REGIONAL = REGIONAL;
 });
 
@@ -196,5 +208,97 @@ describe('two hosts, real sockets', () => {
     expect(got.id).toBe(eu.id);
     expect(hits.regional).toEqual([`GET /v1/sandboxes/${eu.id}`]);
     expect(hits.home.at(-1)).toBe(`GET /v1/sandboxes/${eu.id}`);
+  });
+});
+
+describe('creates that name no region, two hosts', () => {
+  test("an organization whose browsers default to us-east: the first create takes the hop, the next go straight, naming us-east", async () => {
+    browserDefault = 'us-east';
+    const c = client();
+    const first = await c.browsers.create();
+    const later = [await client().browsers.create(), await client().browsers.create(), await c.browsers.create()];
+    expect([first, ...later].map((b) => b.region)).toEqual(['us-east', 'us-east', 'us-east', 'us-east']);
+    expect(forwards).toBe(1);
+    expect(hits.home.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers']);
+    expect(hits.regional.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers', 'POST /v1/browsers', 'POST /v1/browsers', 'POST /v1/browsers']);
+    // And what they made is then served where it lives.
+    await c.browsers.delete(later[0].id);
+    expect(forwards).toBe(1);
+  });
+
+  test('a us-east template\'s sandboxes: the first create takes the hop, the next go straight; a global template\'s stay home', async () => {
+    const c = client();
+    await c.sandboxes.create({ template: 'us-tpl' });
+    const s2 = await c.sandboxes.create({ template: 'us-tpl' });
+    const eu = [await c.sandboxes.create({ template: 'pt-base' }), await c.sandboxes.create({ template: 'pt-base' })];
+    expect(s2.client.apiUrl).toBe(REGIONAL);
+    expect(eu.map((s) => s.client.apiUrl)).toEqual([HOME, HOME]);
+    expect(forwards).toBe(1);
+  });
+
+  test('the regional host cannot be reached: learned creates go to the default host, region-less, and succeed', async () => {
+    browserDefault = 'us-east';
+    const c = client();
+    await c.browsers.create();
+    PUBLIC_REGIONAL = closedPort();
+    c._routes!.learn('GET', '/v1/regions', [{ region: 'eu-west', api_url: HOME }, { region: 'us-east', api_url: PUBLIC_REGIONAL }]);
+    const b = await c.browsers.create();
+    expect(b.region).toBe('us-east');
+    expect(forwards).toBe(2);
+  });
+
+  test('the regional edge answers 502: the learned create stands (it may have been made); the default host is not asked', async () => {
+    browserDefault = 'us-east';
+    const c = client();
+    await c.browsers.create();
+    regionalStatus = 502;
+    await expect(c.browsers.create()).rejects.toMatchObject({ status: 502 });
+    expect(forwards).toBe(1);
+    expect(hits.home.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers']);
+  });
+
+  test('a us-east control plane that saves the sandbox and answers 500: exactly one sandbox is made', async () => {
+    const c = client();
+    await c.sandboxes.create({ template: 'us-tpl' });
+    const before = [...rows.values()].filter((r) => r.kind === 'sandbox' && r.region === 'us-east').length;
+    saveThen500 = true;
+    await expect(c.sandboxes.create({ template: 'us-tpl' })).rejects.toMatchObject({ status: 500 });
+    saveThen500 = false;
+    expect([...rows.values()].filter((r) => r.kind === 'sandbox' && r.region === 'us-east').length).toBe(before + 1);
+    expect(forwards).toBe(1);
+  });
+
+  test("the us-east control plane refuses with 503 capacity (nothing made): the create goes home, which forwards it to the same refusal", async () => {
+    browserDefault = 'us-east';
+    const c = client({ retries: 1 });
+    await c.browsers.create();
+    cpStatus = 503; cpCode = 'capacity';
+    const before = hits.regional.length;
+    await expect(c.browsers.create()).rejects.toMatchObject({ status: 503, code: 'capacity' });
+    expect(hits.home.filter((h) => h.startsWith('POST')).length).toBeGreaterThanOrEqual(2);
+    expect(forwards).toBeGreaterThanOrEqual(2);
+    expect(hits.regional.length).toBeGreaterThan(before);
+  });
+
+  test('retries: 0: the same refusal stands on the regional host; nothing is sent again', async () => {
+    browserDefault = 'us-east';
+    const c = client();                                   // retries: 0
+    await c.browsers.create();
+    cpStatus = 503; cpCode = 'capacity';
+    await expect(c.browsers.create()).rejects.toMatchObject({ status: 503, code: 'capacity' });
+    expect(hits.home.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers']);
+  });
+
+  test('the organization lost its us-east grant: the learned create is refused there, goes home region-less, lands in eu-west, and that is learned', async () => {
+    browserDefault = 'us-east';
+    const c = client();
+    await c.browsers.create();
+    usGranted = false;
+    const b = await c.browsers.create();
+    expect(b.region).toBe('eu-west');
+    const next = await c.browsers.create();
+    expect(next.region).toBe('eu-west');
+    expect(hits.regional.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers', 'POST /v1/browsers']);
+    expect(hits.home.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers', 'POST /v1/browsers', 'POST /v1/browsers']);
   });
 });

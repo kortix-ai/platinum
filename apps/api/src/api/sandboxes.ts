@@ -30,7 +30,7 @@ import { MAX_RESIDENTIAL_SESSION, residentialBudgetRefusal, residentialProxyEnab
 import { checkResidentialExit, type SandboxExit } from '../residentialExit';
 import { hasTargeting, targetOf } from '../residentialTargeting';
 import { db } from '../db/client';
-import { inOrder, pipelinedTransaction } from '../db/pipeline';
+import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
@@ -61,6 +61,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { bucketKey, claimMayFind, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted, type ClaimedRoute } from '../sandboxPool';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -110,7 +111,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -784,6 +785,28 @@ const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
 /** The furthest ahead an exit race's deadline may be (browsers/exitRace.ts EXIT_RACE_HOLD_MS is 3 s). */
 const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
 /**
+ * The bucket a sandbox warm-pool fill names (sandboxPool.ts routeDeps), or null. Read from the request's env,
+ * which only the in-process dispatcher fills (compat/core/dispatch.ts internalRequest's `service`): an HTTP
+ * request's env is the Bun server, so no caller can mark its own create. Its own channel, apart from the
+ * browsers service's (serviceMetadataOf), whose presence the create reads as a browser's.
+ */
+/** The host-pool request a copy (fork, clone) of `sbx` sends: the source's own, so it is placed like the box
+ *  was, while its org may still use that pool (grantedPoolsFrom over `overrides`). A pool whose grant is gone,
+ *  or an org default since removed (orgDefaultPool), is not asked for again: the copy is then a create that names
+ *  no pool, never a 403 pool_not_enabled for a pool its caller did not name. */
+export function inheritedPoolFrom(overrides: unknown, sbx: { orgId: string; pool?: string | null; poolFallback?: string | null })
+  : { pool?: string; pool_fallback?: 'any' | 'none' } {
+  const src = poolPlacementOf(sbx);
+  if (!src.pool || (src.pool !== 'general' && !grantedPoolsFrom(overrides, sbx.orgId).includes(src.pool))) return {};
+  return { pool: src.pool, pool_fallback: src.poolFallback };
+}
+
+export function sandboxPoolMarkOf(c: { env?: unknown }): string | null {
+  const k = (c.env as { __serviceMetadata?: { sandbox_pool?: unknown } } | undefined)?.__serviceMetadata?.sandbox_pool;
+  return typeof k === 'string' && parseBucketKey(k) ? k : null;
+}
+
+/**
  * The reserved metadata an in-process service asked a create to carry
  * (compat/core/dispatch.ts internalRequest's `service`), or null. Read from the
  * request's env, which only that dispatcher fills: an HTTP request's env is the
@@ -934,9 +957,10 @@ const CreateBody = z.object({
   // Host pool (src/hostPools.ts) — e.g. 'fast'. Placed on a host in that pool
   // when one has room; otherwise `pool_fallback` decides: 'any' (the default)
   // places on the general fleet, 'none' refuses with the no-capacity 503.
-  // Omitted (or 'general') = the general fleet only; a dedicated pool is never
-  // used for a create that does not name it. A dedicated pool needs a per-org
-  // grant (limits.org_overrides[org].pools). Not to be confused with the
+  // 'general' = the general fleet only. Omitted = the general fleet, or the
+  // org's default pool when an operator set one with its grant (orgDefaultPool,
+  // fallback 'any'). A dedicated pool needs a per-org grant
+  // (limits.org_overrides[org].pools). Not to be confused with the
   // reserved metadata.pool key below, which marks warm-pool VMs.
   pool:               poolNameSchema.optional(),
   pool_fallback:      poolFallbackSchema.optional(),
@@ -1835,16 +1859,27 @@ function copyInsertPipelined(
   // The child's values, as the ordinary transaction inserts them (region may be SQL).
   row: (cid: number) => { id: string; metadata: Record<string, unknown>; [column: string]: unknown },
   payload: (cid: number) => Record<string, unknown>,
+  // Where the child goes (a clone: the source's host; a create from a durable snapshot: the snapshot's), and
+  // the snapshot that must still be there when the child is written (FOR SHARE until the commit, as the
+  // ordinary transaction's read: gone, the transaction rolls back and SnapshotGoneError is thrown).
+  at: { hostId?: string; snapshotId?: string | null } = {},
 ): Promise<number> {
-  return writeWithVsockCid(sbx.hostId!, (cid) => pipelinedTransaction(db, async (tx) => {
+  const hostId = at.hostId ?? sbx.hostId!;
+  const snapshotHeld = at.snapshotId
+    // The detail names a column (held.n): a constant one is folded when the statement is planned, and the
+    // refusal's cast then fails whatever the condition says.
+    ? sqlExpr`SELECT ${refuseWhen(sqlExpr`held.n = 0`, sqlExpr`'snapshot_gone ' || held.n::text`)} AS refused
+        FROM (SELECT count(*) AS n FROM (SELECT 1 FROM snapshots WHERE id = ${at.snapshotId} FOR SHARE) s) held`
+    : null;
+  return writeWithVsockCid(hostId, (cid) => pipelinedTransaction(db, async (tx) => {
     await lockedPoolRecheckPipelined(tx, sbx);
     const values = row(cid);
     const command = await cloneCommandInsert({
-      hostId: sbx.hostId!, sandboxId: values.id, op: 'sandbox.clone', payload: payload(cid),
+      hostId, sandboxId: values.id, op: 'sandbox.clone', payload: payload(cid),
       replayKnown: { metadata: values.metadata, hasLiveSecrets: false, hasVolMounts: false, secretPolicyV: null },
     }, tx);
-    await tx.send([tx.insert(sandboxes).values(values as typeof sandboxes.$inferInsert), command.insert, ensureWatermarkStatement(values.id, new Date())], { commit: true });
-  }), { firstUnprobed: true });
+    await tx.send([...(snapshotHeld ? [snapshotHeld] : []), tx.insert(sandboxes).values(values as typeof sandboxes.$inferInsert), command.insert, ensureWatermarkStatement(values.id, new Date())], { commit: true });
+  }).catch((e) => { if (snapshotHeld && refusalDetail(e)?.startsWith('snapshot_gone')) throw new SnapshotGoneError(); throw e; }), { firstUnprobed: true });
 }
 
 // Reject path inputs that escape the intended subtree. The actual filesystem
@@ -2826,6 +2861,8 @@ async function deleteSnapshotRow(c: any, auth: AuthCtx, sbx: typeof sandboxes.$i
 
 /** The snapshot a from-snapshot restores was deleted before its child was written. */
 class SnapshotGoneError extends Error {}
+/** Tests only: a step run just before a restore's child is written (a concurrent snapshot delete, in its window). */
+export const restoreSnapshotHook: { beforeWrite: null | (() => Promise<void>) } = { beforeWrite: null };
 
 /**
  * A new sandbox restored from `snapId`, a snapshot of `sbx` held on `hostId`:
@@ -2840,7 +2877,9 @@ async function restoreSnapshotAsNewSandbox(
   // ahead: the clone route's prefetch (spawnFewerRoundTrips): its template read, and the pipelined
   // insert, which only a clone onto the source's own host takes (from-snapshot re-checks the
   // snapshot inside its transaction, and may place on the snapshot's host).
-  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null } | false | null } = {},
+  // ahead.pipelined: the same two-flight insert for a create from a durable snapshot (its org's
+  // spawnFewerRoundTrips), onto the snapshot's host, with the snapshot held in the second flight.
+  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null; pipelined?: boolean } | false | null } = {},
 ): Promise<{ ok: true; id: string } | { ok: false; res: Response }> {
   const newId = `sbx_${ulid()}`;
   // A `sandbox:<id>` key's clone is born a child of its scope root, as its
@@ -2893,7 +2932,9 @@ async function restoreSnapshotAsNewSandbox(
   try {
     // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined), for a clone
     // onto the source's own host only.
+    if (restoreSnapshotHook.beforeWrite) await restoreSnapshotHook.beforeWrite();
     if (ahead && hostId === sbx.hostId && !opts.requireSnapshot) newCid = await copyInsertPipelined(sbx, cloneRow, clonePayload);
+    else if (ahead && ahead.pipelined) newCid = await copyInsertPipelined(sbx, cloneRow, clonePayload, { hostId, snapshotId: opts.requireSnapshot ? snapId : null });
     else newCid = await writeWithVsockCid(hostId, (cid) => db.transaction(async (tx) => {
       await lockedPoolRecheck(tx, sbx);
       // from-snapshot: the snapshot must still be there when the child is
@@ -3008,9 +3049,11 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
   const copyParent = confinedCopyParent(sbx, confinementRoots(auth));
   if (copyParent) body.parent_id = copyParent;
   // Same host-pool request as the source, so a fork of a pooled box is placed
-  // like the box was.
-  const srcPool = poolPlacementOf(sbx);
-  if (srcPool.pool) { body.pool = srcPool.pool; body.pool_fallback = srcPool.poolFallback; }
+  // like the box was, while the org may still use that pool. A pool whose grant is
+  // gone (or an org default since removed, orgDefaultPool) is not re-asked for: the
+  // copy is then a create that names no pool (403 pool_not_enabled otherwise, for a
+  // pool the caller never named).
+  Object.assign(body, inheritedPoolFrom(cfgJson<unknown>(K.ORG_OVERRIDES), sbx));
   const qs = c.req.query('wait_for_state') ? `?wait_for_state=${encodeURIComponent(c.req.query('wait_for_state'))}` : '';
   // The source's network policy rides in the context, as the root-volume grant
   // does: the create applies it to the TAP before the copy boots, so a copy of
@@ -3068,6 +3111,9 @@ type ExposedPort = {
   /** tcp + direct only: the same port on the sandbox's own host, one hop and no
    *  control plane in the path. It follows the host: re-read it after a move. */
   direct?: boolean; direct_host?: string; direct_url?: string;
+  /** http, private: the same URL on the sandbox's own host (direct routing, directUrl.ts), when its
+   *  org holds the grant and the host serves it. */
+  url_direct?: string;
 };
 /**
  * What exposePorts' unlocked fast path reads: metadata.exposures and
@@ -3829,6 +3875,24 @@ function storeExecRoute(id: string, p: ExecRoutePrime): void {
   forgetProxyRoute(id);
   try { primeReadinessProxy(id, route); } catch { /* the dial's own lookup refuses it */ }
   primeSandboxRegion(id, route.host_region ?? row.region ?? null);
+}
+
+/**
+ * flags.exec_route_prime for a warm-pool claim (POST /v1/sandboxes answered from the org's pool): the claimed
+ * sandbox has been running since it was pooled, so no host report primes it, and its first exec waited for the
+ * same three reads in a row a fresh one did (prod 2026-12-09, a bench org: first exec 93-118 ms in the control
+ * plane against ~50 ms for the next ones). The claim's own statement returned the host address and region at its
+ * commit (sandboxPool.ts Claimed.route): stored as the dial and the region router would have read them, for their
+ * own TTLs. The row is read now, without waiting, through the same fenced load the exec does (loadSbxCached), so
+ * the exec that follows the 201 finds it; a lifecycle write after the claim wins as for any read.
+ */
+function primeClaimedExecRoute(auth: AuthCtx, id: string, route: ClaimedRoute): void {
+  forgetProxyRoute(id);
+  try { primeReadinessProxy(id, route); } catch { /* a host outside this region: the dial's own lookup refuses it */ }
+  primeSandboxRegion(id, route.host_region ?? null);
+  const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
+  sbxFence.load(id, () => sandboxLiteRowById(auth, id),
+    (row) => { if (row && sbxCache.size < 10_000) sbxCache.set(key, { row, expires: Date.now() + CACHE_TTL_MS }); }).catch(() => {});
 }
 
 /** A host report moved `id` off running: drop the row and the address an earlier prime may hold. */
@@ -5108,6 +5172,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
     // A placement hint (browsers/preferHosts.ts), never the sandbox's own metadata.
     if (serviceMeta?.hostFloor) delete (raw.metadata as Record<string, unknown>).hostFloor;
+    // A sandbox warm-pool fill (sandboxPool.ts): platform inventory (metadata.pool, as a pooled browser's
+    // sandbox) until a create claims it, keyed by its bucket.
+    const poolMark = sandboxPoolMarkOf(c);
+    if (poolMark) raw.metadata = { ...raw.metadata, pool: true, pool_key: poolMark };
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
@@ -5981,11 +6049,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     // Host pool. Normalized so 'general' is the same request as no pool, and
     // the fallback is only meaningful (and only stored) alongside a pool.
-    const reqPool = normalizePool(body.pool);
-    if (!reqPool && body.pool_fallback) {
+    const askedPool = normalizePool(body.pool);
+    if (!askedPool && body.pool_fallback) {
       return c.json({ error: 'pool_fallback is only meaningful with a pool', code: 'bad_request' }, 400);
     }
-    const reqPoolFallback = reqPool ? (body.pool_fallback ?? 'any') : null;
+    // THE ORG'S DEFAULT POOL (orgDefaultPool, off unless granted): a create that names no pool at all goes to the
+    // org's granted default pool when it has room, else the general fleet ('any': a default never refuses a create).
+    // Its warm-pool fills (poolMark) follow it, so pooled sandboxes sit where its creates would. Not a browser's
+    // sandbox (its own placement, browsers/preferHosts.ts), a runner's (runners.host_pool), or a cross-org actor's;
+    // a caller that names 'general' keeps the general fleet.
+    const defaultPool = body.pool === undefined && !serviceMeta && !c.get('runnerCreate') && !isCrossOrgActor(auth)
+      ? orgDefaultPool(auth?.orgId) : null;
+    const reqPool = askedPool ?? defaultPool;
+    const reqPoolFallback = askedPool ? (body.pool_fallback ?? 'any') : defaultPool ? 'any' : null;
     // A runner create's pool is runners.host_pool, which every org's runner VMs may use (runners/apiRunner.ts).
     if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool) && c.get('runnerCreate')?.pool !== reqPool) {
       return c.json({
@@ -6137,6 +6213,53 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     timing.mark('p_credit');
+    // The org's sandbox warm pool (sandboxPool.ts; limits.org_overrides[org].sandboxWarmPool, off unless
+    // granted): a plain create (poolRefusal) of this control plane's own region notes its bucket and takes a
+    // ready sandbox of it, answering at once. None ready, no room, or any refusal: the regular path below.
+    const poolOwnRegion = PT_REGION ? normalizeToPublicRegion(landingRegionFor(null, PT_REGION)) : null;
+    const poolBucketRegion = effectiveRegion ?? poolOwnRegion;
+    const poolQuery = Object.keys(c.req.query()).some((k) => k !== 'wait_for_state' && k !== 'wait_timeout_ms');
+    if (!poolMark && !serviceMeta && sandboxWarmPoolGranted(auth.orgId)
+      && (!poolOwnRegion || poolBucketRegion === poolOwnRegion)
+      && !poolRefusal(createJson as Record<string, unknown>, { idempotencyKey: !!idemKey, service: false, query: poolQuery })
+      && !mountSpecs.length && !netPolicy && !attachSet.length && !askedPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus
+      // A parent the handler set (a sandbox-scoped key's create is born a child of its scope root): the claim
+      // writes no parent, so such a create takes the regular path, or its key could not see what it made.
+      && !body.parent_id) {
+      const bucket = { templateId: tpl.id, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, region: poolBucketRegion };
+      noteDemand(auth.orgId, bucket);
+      // An org with windows only has nothing pooled outside them: no claim, so no admission lock taken for nothing.
+      const claimed = !claimMayFind(auth.orgId, bucket, Date.now()) ? null : await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
+        name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
+        autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
+        autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
+        caps: effectiveOrgPool(auth.orgId, await regionSupply()),
+        withRoute: execRoutePrimeEnabled(auth.orgId),
+      }).catch((e) => { console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
+      if (claimed) {
+        timing.mark('pool_claim');
+        // A row cached while it was pooled would answer the caller's first exec or files 404 (pooledBrowserSandbox).
+        invalidateSbx(claimed.id);
+        if (claimed.route) primeClaimedExecRoute(auth, claimed.id, claimed.route);
+        kickSandboxPool();
+        await audit(auth, 'sandbox.create', claimed.id, c);
+        fireForget('webhook.sandbox.created.pool', import('../webhookEmitter').then(({ fireWebhook }) =>
+          fireWebhook(auth.orgId, 'sandbox.created', {
+            sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
+            cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, via: 'pool',
+          })));
+        const timingLine = timing.line();
+        const poolTimingLog = `[create-timing] ${claimed.id} org=${auth.orgId} host=${claimed.hostId} pool ${timingLine}`;
+        console.log(poolTimingLog);
+        recordCreateTiming({ sandboxId: claimed.id, orgId: auth.orgId, hostId: claimed.hostId ?? '', line: timingLine });
+        const region = poolBucketRegion ?? publicRegionForDatacenter(claimed.region);
+        return c.json({
+          id: claimed.id, name: body.name ?? null, state: 'running', host_id: claimed.hostId, via: 'pool',
+          region, api_url: apiOriginForRegion(region), pool: claimed.pool, pool_fallback: claimed.poolFallback, placed_pool: claimed.placedPool,
+          ...(ttlExpiresAt ? { expires_at: expiresAtJson(ttlExpiresAt) } : {}),
+        }, 201);
+      }
+    }
     // Booting an existing volume as the root disk: its preparation is reads
     // only (the volume, its live mounts, its head), so it starts here, beside
     // the mounts' below, instead of after them. Only when every check the
@@ -6527,19 +6650,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Owned by the request, not a transaction callback: read-only backend and
     // connection retries must never acquire a second admission/reservation.
     const acquireGates = () => gates ??= (async (): Promise<Response | null> => {
+      // The two halves of `reserve`, side by side, each timed to when it settled (timing.note: shown, not summed),
+      // so a burst's reserve queue says which half it is: the org admission or the host reservation.
+      const reserveT0 = performance.now();
+      const settledAt = (name: string) => () => timing.note(name, performance.now() - reserveT0);
       const [admission, reservation] = await Promise.allSettled([
         (async () => {
           if (!skipSpawnLock) return null;
           const pool = effectiveOrgPool(auth.orgId, await regionSupply());
+          settledAt('supply')();
           return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
           });
-        })(),
+        })().finally(settledAt('admit')),
         // An org with spawnFewerRoundTrips gets the reserved host's facts back
         // from the reservation itself (reservedFactsAttempt, in the transaction).
-        reserveEarly ? reserveHost(fewerRoundTrips ? { ...unpinnedPlacement(undefined, null), returnHostFacts: true } : unpinnedPlacement(undefined, null))
-          : Promise.resolve(undefined),
+        (reserveEarly ? reserveHost(fewerRoundTrips ? { ...unpinnedPlacement(undefined, null), returnHostFacts: true } : unpinnedPlacement(undefined, null))
+          : Promise.resolve(undefined)).finally(settledAt('resv')),
       ]);
       if (reservation.status === 'fulfilled') early = reservation.value;
       const adm = admission.status === 'fulfilled' ? admission.value : null;
@@ -7658,7 +7786,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       poolEvictionsLeft--;
       const pinned = outcome.pinnedHostId;
       const evicted = await import('../browsers/service')
-        .then(({ evictPooledFor }) => evictPooledFor({ cpu: body.cpu, ramMb: body.ram_mb, pool: reqPool, region: effectiveRegion, hostId: pinned }))
+        .then(({ evictPooledFor }) => evictPooledFor({ cpu: body.cpu, ramMb: body.ram_mb, pool: askedPool, region: effectiveRegion, hostId: pinned }))
         .catch((e) => { console.warn(`[sandboxes] pooled browsers could not be evicted for a create: ${(e as Error).message}`); return 0; });
       if (evicted > 0) {
         await reconcileHostCapacity(null).catch(() => {});
@@ -7966,7 +8094,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // net for the deploy window, where the old color still serves creates.
     // A warm-pool browser's sandbox (browsers/warmPool.ts) is no caller's until a create claims it:
     // its org gets no webhook for it.
-    if (!serviceMeta?.pool) fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
+    if (!serviceMeta?.pool && !poolMark) fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
@@ -12272,10 +12400,26 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const found = await loadOrgSnapshot(auth, snapId);
     if (!found || found.snap.kind !== 'user') return err(c, 404, 'snapshot_not_found', 'snapshot not found');
     const { snap, sbx } = found;
+    // The checks below read independent rows: sent together, one round trip instead of five before the restore
+    // is dispatched (prod 2026-12-07: 282 ms of an 831 ms restore went by before the host had the command). They
+    // are still answered in the same order, so the first refusal is the same one as before.
+    const hostId = snap.hostId ?? sbx.hostId;
+    // The source's template too (restoreSnapshotAsNewSandbox's `ahead`): read beside them, not after the
+    // host's capacity is reserved. A refusal below leaves it unread.
+    // A native promise (as copyReadsAhead's): a drizzle query runs again on every then.
+    const tplAhead = Promise.resolve(copySourceTemplateRow(sbx.templateId));
+    tplAhead.catch(() => {});
+    const [sealed, gateReason, pv, rootVol, hostRows] = await Promise.all([
+      browserSandboxSealed(sbx.id, sbx.metadata),
+      auth.role !== 'admin' ? creditGateBlockReason(auth.orgId) : Promise.resolve(false as const),
+      poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb),
+      import('../vol/rootVolume').then((m) => m.isRootSandbox(sbx.id)),
+      hostId ? db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : Promise.resolve([]),
+    ]);
     // A snapshot of a browser's sandbox that holds a sealed profile's state copies that state
     // (browsers/sealedSandbox.ts): refused for every key, as a template from it is (api/templates.ts).
     // Its sandbox's row, read above: a sandbox that is no browser's costs nothing here.
-    if (await browserSandboxSealed(sbx.id, sbx.metadata)) {
+    if (sealed) {
       const refusal = sealedRefusal('starting a sandbox from its snapshot');
       await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: sbx.id, status: 'denied', metadata: { code: refusal.body.code, what: 'from-snapshot', snapshot_id: snapId } });
       return c.json(refusal.body, refusal.status);
@@ -12283,23 +12427,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.deletedAt && !snap.durable) {
       return err(c, 410, 'snapshot_gone', 'the snapshot was removed with its sandbox; an organization with durable snapshots keeps them after the sandbox is deleted');
     }
-    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
     if (gateReason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     if (gateReason === 'org_suspended') return suspendedResponse(c, auth.orgId);
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
+    // After the credit gate, as before: a refused create spends no spawn token.
     const throttled = await spawnThrottled(c, auth);
     if (throttled) return throttled;
-    {
-      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
-      if (pv) return c.json(poolExceededBody(pv), 429);
-    }
-    if (await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+    if (pv) return c.json(poolExceededBody(pv), 429);
+    if (rootVol) {
       return err(c, 409, 'root_volume', 'a sandbox whose root disk is a volume has no disk snapshots to start from: fork its root volume (POST /v1/volumes/:v/fork) instead');
     }
-    const hostId = snap.hostId ?? sbx.hostId;
-    const [host] = hostId ? await db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : [];
+    const [host] = hostRows;
     // The host's disk is the snapshot's only copy: a host that is gone took it.
     if (!hostId || !host || host.state === 'gone') {
       return err(c, 410, 'snapshot_gone', 'the host that held this snapshot is gone, and the snapshot with it; delete it to stop its storage bill');
@@ -12309,7 +12449,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // Unlike clone, no volume_busy refusal: a user snapshot is a disk image only,
     // and a sandbox booted from it carries none of the source's mounts.
-    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true });
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true, ahead: { template: tplAhead, pipelined: auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId) } });
     if (!made.ok) return made.res;
     const state = await maybeWait(c, made.id, 'resuming');
     return c.json({ id: made.id, snapshot_id: snapId, snapshot_of: sbx.id, state }, 201);
@@ -13650,6 +13790,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (c.get('orgExposeCharged' as any) && auth.orgId) orgExposeRefund(auth.orgId, id);
     } else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
+    // A private http port's URL on the sandbox's own host, when its org holds direct routing and the
+    // host serves it (directUrl.ts). The org is known: one without the grant costs no read.
+    if (out.protocol === 'http' && !out.public && out.token) {
+      const direct = (await import('../directUrl').then(({ directTwinFor }) => directTwinFor(id, auth.orgId ?? undefined)).catch(() => null))?.(out.url) ?? null;
+      if (direct) out = { ...out, url_direct: direct };
+    }
     return c.json({ ...out, sandbox_id: id });
   })
 

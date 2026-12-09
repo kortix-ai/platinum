@@ -22,7 +22,7 @@ function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at
   const doc = { frames: [{ id: 'T1', loaderId: 'L1', url: SHOP }, { id: 'C1', loaderId: 'LC1', url: SHOP }] as Frame[], caps: [] as any[],
     drawn: true, script: true, pageHost: null as string | null,
     // `filled`: the widget holds a token of its own (it passed); `gate`: a frame tree read made once a carried token
-    // claimed its widget (land) waits for it.
+    // claimed its widget (land, landing) waits for it.
     filled: false, gate: null as Promise<void> | null };
   const asked: Array<{ challenge: any; answer: (a: any) => void }> = [];
   const reports: any[] = [];
@@ -33,7 +33,7 @@ function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at
     solve: (challenge: any) => new Promise((answer) => asked.push({ challenge, answer })) });
   a.c = { close: () => {}, send: async (method: string, params: any) => {
     if (method === 'Page.getFrameTree') {
-      if (doc.gate && a.preempted.size) await doc.gate;
+      if (doc.gate && a.landing.size) await doc.gate;
       const [top, ...kids] = doc.frames;
       return { frameTree: { frame: { id: top.id, loaderId: top.loaderId, url: top.url }, childFrames: kids.map((f) => ({ frame: { id: f.id, loaderId: f.loaderId, url: f.url, parentId: top.id } })) } };
     }
@@ -419,11 +419,11 @@ describe('third review: a carried token going in holds its widget to the end, an
     let openTree = () => {};
     doc.gate = new Promise((r) => { openTree = r; });
     asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
-    // The carried token claimed the widget (preempted) and waits on its frame tree read.
-    await until(() => a.preempted.size > 0);
+    // The carried token claimed the widget (landing) and waits on its frame tree read.
+    await until(() => a.landing.size > 0);
     release();
-    // L2 back: it ends with the carried pass, and its pass frees the widget (busy) and its preempted mark.
-    expect((await second)[0]).toMatchObject({ outcome: 'solved', carried: true, solve_id: 'cap_1' });
+    // L2 back while the token is going in: it asks nothing and ends (deferred), and its pass frees the widget (busy).
+    expect((await second)[0]).toMatchObject({ outcome: 'deferred' });
     // A look from the new frame's commit, while the token is still going in.
     const third = a.pass('P');
     await sleep(50);
@@ -452,6 +452,8 @@ describe('third review: a carried token going in holds its widget to the end, an
     expect(await a.pass('P')).toEqual([]);
     expect(asked).toHaveLength(1);
     expect(reports.some((e) => e.event === 'captcha.injected')).toBe(false);
+    // The paid solve is said to be unused (the control plane stamps its row).
+    expect(reports.filter((e) => e.code === 'passed_meanwhile').map((e) => [e.event, e.solve_id])).toEqual([['captcha.failed', 'cap_1']]);
     a.stop();
   });
 
@@ -492,6 +494,109 @@ describe('third review: a carried token going in holds its widget to the end, an
     expect(injectRecaptcha.call(empty.doc, 'CARRIED-TOKEN-0123456789-0123456789', RC, 'shop.example')).toBe(1);
     expect(empty.rc.value).toBe('CARRIED-TOKEN-0123456789-0123456789');
     expect(injectRecaptcha.call(page('other.example').doc, 'CARRIED-TOKEN-0123456789-0123456789', RC, 'shop.example')).toBe(-1);
+  });
+});
+
+describe('follow-up: a pass the widget earned itself is its own, and a carried token is refused only by its own widget\'s field', () => {
+  test('the widget\'s own look sees it pass while a carried token goes in: the free pass is reported, the solve flagged unused, and the carried result is not that look\'s', async () => {
+    const { a, doc, asked, reports, writes, navigate, until } = rig({ wait: { turnstile: 600 } });
+    doc.caps = [widget('C1', 'LC1')];
+    const first = a.pass('P');
+    await sleep(150);
+    navigate();
+    doc.caps = [widget('C2', 'LC2')];
+    // L2: the new widget's own look, waiting.
+    const second = a.pass('P');
+    await until(() => asked.length === 1);
+    let openTree = () => {};
+    doc.gate = new Promise((r) => { openTree = r; });
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    await until(() => a.landing.size > 0);
+    // While the carried token goes in, the widget passes by itself, and its own look sees it.
+    doc.filled = true;
+    doc.caps = [widget('C2', 'LC2', { solved: true })];
+    await sleep(600);
+    openTree();
+    expect((await first)[0]).toMatchObject({ outcome: 'failed', code: 'passed_meanwhile', solve_id: 'cap_1' });
+    expect((await second)[0]).not.toMatchObject({ carried: true });
+    expect(writes).toEqual([]);
+    expect(asked).toHaveLength(1);
+    expect(reports.filter((e) => e.event === 'captcha.solved' && e.method === 'waited')).toHaveLength(1);
+    expect(reports.filter((e) => e.code === 'passed_meanwhile').map((e) => e.solve_id)).toEqual(['cap_1']);
+    expect(reports.some((e) => e.event === 'captcha.injected')).toBe(false);
+    a.stop();
+  });
+
+  // A page of two widgets, in the page's own shape: each a container naming its sitekey, its own field and callback.
+  type El = { attrs: Record<string, string>; kids: El[]; parentElement: El | null; value?: string; textContent?: string;
+    getAttribute(n: string): string | null; querySelectorAll(q: string): El[]; querySelector(q: string): El | null; dispatchEvent(): boolean };
+  const el = (attrs: Record<string, string> = {}, kids: El[] = [], value?: string): El => {
+    const e: El = { attrs, kids, parentElement: null, value, textContent: value, getAttribute: (n) => attrs[n] ?? null, dispatchEvent: () => true,
+      querySelectorAll: (q) => { const out: El[] = []; const walk = (x: El) => { for (const k of x.kids) { if (match(k, q)) out.push(k); walk(k); } }; walk(e); return out; },
+      querySelector: (q) => e.querySelectorAll(q)[0] ?? null };
+    for (const k of kids) k.parentElement = e;
+    return e;
+  };
+  // The selectors the page functions use, matched on this small tree.
+  const match = (x: El, q: string) => q.split(',').some((one) => {
+    const sel = one.trim().split(' ').pop()!;
+    if (/name="cf-turnstile-response"/.test(sel)) return x.attrs.name === 'cf-turnstile-response';
+    if (/name="g-recaptcha-response"|id\^="g-recaptcha-response"/.test(sel)) return x.attrs.name === 'g-recaptcha-response';
+    if (sel === '[data-sitekey]') return 'data-sitekey' in x.attrs;
+    if (sel === '.g-recaptcha[data-sitekey]') return x.attrs.class === 'g-recaptcha' && 'data-sitekey' in x.attrs;
+    if (sel === '.g-recaptcha[data-callback]') return x.attrs.class === 'g-recaptcha' && 'data-callback' in x.attrs;
+    if (sel === '.cf-turnstile[data-callback]') return x.attrs.class === 'cf-turnstile' && 'data-callback' in x.attrs;
+    if (sel === '.cf-turnstile') return x.attrs.class === 'cf-turnstile';
+    return false;
+  });
+  const twoWidgets = (cls: string, field: string, a: string, b: string) => {
+    const calls: string[] = [];
+    const fa = el({ name: field }, [], a), fb = el({ name: field }, [], b);
+    const root = el({}, [el({ class: cls, 'data-sitekey': 'KEY-A', 'data-callback': 'onA' }, [fa]), el({ class: cls, 'data-sitekey': 'KEY-B', 'data-callback': 'onB' }, [fb])]);
+    const doc: any = { location: { hostname: 'shop.example' }, defaultView: { onA: (t: string) => calls.push('A:' + t), onB: (t: string) => calls.push('B:' + t) },
+      querySelectorAll: root.querySelectorAll, querySelector: root.querySelector, createElement: () => el({ name: field }) };
+    return { doc, fa, fb, calls };
+  };
+  const OWN_A = 'WIDGET-A-S-OWN-TOKEN-0123456789';
+  const CARRIED = 'CARRIED-TOKEN-0123456789-0123456789';
+
+  test('in the page, two Turnstile widgets: the other widget\'s token does not refuse a carried token for this one; only this one\'s field and callback get it', () => {
+    const p = twoWidgets('cf-turnstile', 'cf-turnstile-response', OWN_A, '');
+    expect(injectTurnstile.call(p.doc, CARRIED, null, 'shop.example', 'KEY-B')).toMatchObject({ fields: 1, called: 1 });
+    expect([p.fa.value, p.fb.value, p.calls]).toEqual([OWN_A, CARRIED, ['B:' + CARRIED]]);
+    // This widget's own token refuses it.
+    const q = twoWidgets('cf-turnstile', 'cf-turnstile-response', '', OWN_A);
+    expect(injectTurnstile.call(q.doc, CARRIED, null, 'shop.example', 'KEY-B')).toEqual({ refused: 'solved' });
+    expect([q.fa.value, q.fb.value, q.calls]).toEqual(['', OWN_A, []]);
+  });
+
+  test('in the page, a widget whose page put its field outside its container: the document\'s field is its own (refused when it holds a token, else written)', () => {
+    for (const [cls, field, fn] of [['g-recaptcha', 'g-recaptcha-response', injectRecaptcha], ['cf-turnstile', 'cf-turnstile-response', injectTurnstile]] as const) {
+      const make = (v: string) => {
+        const f = el({ name: field }, [], v);
+        const root = el({}, [el({ class: cls, 'data-sitekey': 'KEY-B', 'data-callback': 'onB' }), f]);
+        const calls: string[] = [];
+        const doc: any = { location: { hostname: 'shop.example' }, defaultView: { onB: (t: string) => calls.push(t) },
+          querySelectorAll: root.querySelectorAll, querySelector: root.querySelector, createElement: () => el({ name: field }) };
+        return { doc, f, calls };
+      };
+      const call = (doc: any) => (cls === 'g-recaptcha' ? (fn as any).call(doc, CARRIED, 'KEY-B', 'shop.example') : (fn as any).call(doc, CARRIED, null, 'shop.example', 'KEY-B'));
+      const held = make(OWN_A);
+      expect(call(held.doc)).toEqual(cls === 'g-recaptcha' ? -2 : { refused: 'solved' });
+      expect([held.f.value, held.calls]).toEqual([OWN_A, []]);
+      const empty = make('');
+      call(empty.doc);
+      expect([empty.f.value, empty.calls]).toEqual([CARRIED, [CARRIED]]);
+    }
+  });
+
+  test('in the page, two reCAPTCHA v2 widgets: the other widget\'s token does not refuse a carried token for this one; only this one\'s field and callback get it', () => {
+    const p = twoWidgets('g-recaptcha', 'g-recaptcha-response', OWN_A, '');
+    expect(injectRecaptcha.call(p.doc, CARRIED, 'KEY-B', 'shop.example')).toBe(1);
+    expect([p.fa.value, p.fb.value, p.calls]).toEqual([OWN_A, CARRIED, ['B:' + CARRIED]]);
+    const q = twoWidgets('g-recaptcha', 'g-recaptcha-response', '', OWN_A);
+    expect(injectRecaptcha.call(q.doc, CARRIED, 'KEY-B', 'shop.example')).toBe(-2);
+    expect([q.fa.value, q.fb.value, q.calls]).toEqual(['', OWN_A, []]);
   });
 });
 

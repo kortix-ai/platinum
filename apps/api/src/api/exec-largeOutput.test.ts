@@ -86,6 +86,7 @@ const { finishStreams, streamHolds, _resetStreamHoldsForTests } = await import('
 const { apiOnError } = await import('../apiOnError');
 const { __setConfigValueForTest } = await import('../config');
 const replyBudget = await import('../execReplyBudget');
+const rateLimit = await import('../rateLimit');
 
 const ORG = 'org_big';
 const ORG2 = 'org_other';
@@ -98,7 +99,7 @@ const SBX = {
   internalIp: '10.0.0.2', vsockCid: 4242, envVars: {}, metadata: {}, language: 'python',
 };
 const SBX2 = { ...SBX, id: 'sbx_other', orgId: ORG2 };
-/** A sandbox of ORG with its own exec rate bucket (50/s, bursts of 100), for the 100-call burst. */
+/** A sandbox of ORG with its own exec rate bucket (50/s, bursts of 100), for the bursts; beforeEach refills it. */
 const SBX_BURST = { ...SBX, id: 'sbx_burst' };
 Object.assign(SANDBOXES, { [SBX.id]: SBX, [SBX2.id]: SBX2, [SBX_BURST.id]: SBX_BURST });
 
@@ -205,6 +206,11 @@ afterAll(async () => {
 beforeEach(() => {
   seen.length = 0; abandoned.length = 0; enqueued = 0; hostMode = 'new'; beforeAnswer = async () => {}; cutAfter = null; holdLarge = null;
   replyBudget.__resetExecReplyBudgetForTest();
+  // Every test starts with full rate buckets. The per-sandbox exec bucket (50/s, burst 100) is not under test
+  // here, but the bursts share sandboxes: the two large-burst tests spend 42 of sbx_burst's tokens, and the
+  // 100-call test after them only passed once ~0.8 s had refilled them. On a fast runner they took 0.66 s and
+  // the last 10 of the 100 calls were 429 (staging deploy-cp 48375954900, both attempts, 2026-12-09).
+  rateLimit.__resetBucketsForTest();
   __setConfigValueForTest('limits.org_overrides', {});
 });
 
