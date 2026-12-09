@@ -12,6 +12,7 @@ import (
 	mrand "math/rand"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strings"
@@ -39,9 +40,12 @@ type store struct {
 	gone  []context.Context
 	end   []context.CancelCauseFunc
 	until []int64
-	vol   string
-	oq    atomic.Pointer[string] // "?o=<org>": the org whose store holds the volume's chunks ("" none)
-	hc    *http.Client
+	// answered: unix ns of the last chunk request each metad answered
+	// (any status): one answering others is slow, not hung (stalled)
+	answered []atomic.Int64
+	vol      string
+	oq       atomic.Pointer[string] // "?o=<org>": the org whose store holds the volume's chunks ("" none)
+	hc       *http.Client
 	// cred: the control plane's credential, as the hello carries it ("" or
 	// nil: none), sent with every chunk request (wire2.AccessHeader). A
 	// metad that predates it ignores the header.
@@ -90,7 +94,8 @@ func newStore(addr, vol, org, id string) *store {
 	d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 2 * time.Second}
 	tr := &http.Transport{DialContext: d.DialContext, MaxIdleConnsPerHost: putWidth, MaxConnsPerHost: putWidth, IdleConnTimeout: 90 * time.Second}
 	st := &store{bases: bases, vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second},
-		puts: make(chan struct{}, putWidth), until: make([]int64, len(bases))}
+		puts: make(chan struct{}, putWidth), until: make([]int64, len(bases)),
+		answered: make([]atomic.Int64, len(bases))}
 	for range bases {
 		g, end := context.WithCancelCause(context.Background())
 		st.gone, st.end = append(st.gone, g), append(st.end, end)
@@ -164,19 +169,53 @@ func (s *store) order() []int {
 	return append(out, late...)
 }
 
-// attemptCtx: the context of one chunk request to metad i: it ends after
-// lim (0: no limit beyond ctx), or when that metad is given up on (lost).
+// attemptCtx: the context of one chunk request to metad i: it ends lim
+// after the request got its connection (0: no limit beyond ctx; the wait
+// for one of the transport's putWidth connections, behind this client's
+// other chunk requests, is not counted, and the dial has its own timeout),
+// or when that metad is given up on (lost).
 func (s *store) attemptCtx(ctx context.Context, i int, lim time.Duration) (context.Context, context.CancelFunc) {
 	s.bmu.Lock()
 	gone := s.gone[i]
 	s.bmu.Unlock()
 	actx, cancel := context.WithCancelCause(ctx)
 	stop := context.AfterFunc(gone, func() { cancel(context.Cause(gone)) })
-	tctx, tcancel := actx, context.CancelFunc(func() {})
-	if lim > 0 {
-		tctx, tcancel = context.WithTimeout(actx, lim)
+	var mu sync.Mutex
+	var timer *time.Timer
+	done := false
+	actx = httptrace.WithClientTrace(actx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			mu.Lock()
+			if lim > 0 && timer == nil && !done {
+				timer = time.AfterFunc(lim, func() { cancel(errNoAnswer) })
+			}
+			mu.Unlock()
+		},
+		GotFirstResponseByte: func() { s.answered[i].Store(time.Now().UnixNano()) },
+	})
+	return actx, func() {
+		stop()
+		mu.Lock()
+		done = true
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel(nil)
 	}
-	return tctx, func() { stop(); tcancel(); cancel(nil) }
+}
+
+// errNoAnswer: a chunk request's connection got no answer within its
+// attempt's limit.
+var errNoAnswer = fmt.Errorf("no answer in time: %w", context.DeadlineExceeded)
+
+// stalled: a request to metad i got no answer within lim. It is tried last
+// for a while (demote) unless it answered another request within lim: a
+// metad that answers others is busy, not hung, and stays where it is.
+func (s *store) stalled(i int, lim time.Duration) {
+	if time.Since(time.Unix(0, s.answered[i].Load())) > lim {
+		s.demote(i)
+	}
 }
 
 // attemptLimit: how long one request to a metad may go unanswered. One
@@ -334,9 +373,10 @@ func (s *store) putChunk(ctx context.Context, sha string, raw []byte) error {
 func (s *store) putDelta(ctx context.Context, sha string, d chunkDelta, raw []byte) (ok, old bool) {
 	body := wire2.EncodeDelta(raw, d.spans)
 	i := s.order()[0]
-	ctx, cancel := s.attemptCtx(ctx, i, attemptLimit(ctx, s.attempt, true))
+	lim := attemptLimit(ctx, s.attempt, true)
+	actx, cancel := s.attemptCtx(ctx, i, lim)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "PUT", s.bases[i]+"/chunk/"+sha+s.orgQ(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(actx, "PUT", s.bases[i]+"/chunk/"+sha+s.orgQ(), bytes.NewReader(body))
 	if err != nil {
 		return false, false
 	}
@@ -344,6 +384,9 @@ func (s *store) putDelta(ctx context.Context, sha string, d chunkDelta, raw []by
 	s.auth(req)
 	resp, err := s.hc.Do(req)
 	if err != nil {
+		if errors.Is(context.Cause(actx), errNoAnswer) {
+			s.stalled(i, lim) // the whole-chunk PUT that follows starts elsewhere
+		}
 		return false, false
 	}
 	io.Copy(io.Discard, resp.Body)
@@ -413,8 +456,8 @@ func (s *store) retry(ctx context.Context, attempt time.Duration, f func(ctx con
 				return fmt.Errorf("%w (%w)", err, context.Cause(ctx))
 			}
 			if cut {
-				s.demote(i)
-				if errors.Is(cause, context.DeadlineExceeded) {
+				if errors.Is(cause, errNoAnswer) {
+					s.stalled(i, lim)
 					cause = fmt.Errorf("no answer in %v", lim.Round(time.Millisecond))
 				}
 				err = unavailable(fmt.Errorf("%s: %w", s.bases[i], cause))

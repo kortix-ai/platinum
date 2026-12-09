@@ -147,15 +147,28 @@ func (s *ChunkStore) needsStored(shas []string, d time.Duration) bool {
 	if s.awaitAcked(shas, time.Now().Add(d)) {
 		return true
 	}
+	// asked together (recipePutPar at once, as Missing claims): a batch
+	// whose chunks went through another metad asks S3 about each
+	var wg sync.WaitGroup
+	var bad atomic.Bool
+	sem := make(chan struct{}, recipePutPar)
 	for _, sha := range shas {
-		if !s.storedNow(sha) {
-			return false
-		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(sha string) {
+			defer func() { <-sem; wg.Done() }()
+			if bad.Load() {
+				return
+			}
+			if s.storedNow(sha) {
+				s.noteAcked(sha) // stored: the batch's next transaction need not ask again
+			} else {
+				bad.Store(true)
+			}
+		}(sha)
 	}
-	for _, sha := range shas {
-		s.noteAcked(sha) // stored: the batch's next transaction need not ask again
-	}
-	return true
+	wg.Wait()
+	return !bad.Load()
 }
 
 // needsFailed: a batch whose chunks are not stored (transient: the client
