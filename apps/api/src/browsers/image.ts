@@ -277,7 +277,13 @@ export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
  * a restricted browser: the supervisor also refuses it when the env names CDP_ACCESS_ENV, and the create
  * never asks for it for a restricted, sealed, credentialed, profiled or CAPTCHA-solving browser, nor a warm
  * pool's fill (browsers/unlocked.ts): there the in-VM layers keep secrets from the pages a client drives.
- * Without it, Chromium gets the switches it had before, byte for byte.
+ * Without it, Chromium gets the switches it had before, byte for byte. The create records it on the row
+ * (browsers.unlocked_at), and a load-profile into such a browser is refused (409 browser_unlocked): a full
+ * profile's load restarts Chromium under the same env, so the profile's sessions would run unlocked.
+ *
+ * What a page could tell, and the grant accepts: with site isolation off, a page that embeds a frame of
+ * another site it controls shares a renderer's main thread with it, so that frame's busy loop stalls the
+ * page's own timers, which desktop Chrome (a renderer per site) would not show.
  *
  * Kept: site isolation off (--disable-site-isolation-trials, and IsolateOrigins and site-per-process in
  * --disable-features): the frames of different sites share renderer processes again, as on Chrome's
