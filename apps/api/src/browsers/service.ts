@@ -1150,9 +1150,10 @@ export async function createBrowser(
   // A claim meets the admission a cold create's sandbox create would (warmPool.ts poolAdmits): refused,
   // the create takes the regular path, which answers with its own code (402, 403, 429...).
   if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin', true, fast)) {
-    if (commit) commit.sent = true;   // a claim that throws may have taken a pooled browser (its answer lost)
-    const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal, fast ? { managed: !!bucket.country } : undefined);
-    if (!claimed && commit) commit.sent = false;   // none was taken
+    if (commit) commit.sent = true;   // a claim whose answer is lost may have taken a pooled browser
+    const claim: ClaimOutcome = {};
+    const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal, fast ? { managed: !!bucket.country } : undefined, claim);
+    if (!claimed && commit && claim.noneTaken) commit.sent = false;   // only an explicit "none" clears it
     if (claimed) return claimed;
   }
   // A fill that cannot carry its pool's key (the current template is not ready) makes nothing: an
@@ -1781,11 +1782,12 @@ async function initializeSteps(
       // the same key should try again rather than replay the refusal.
       // The lease first: a row deleted before its lease is released would name a holder no region has.
       await releaseProfile({ id, orgId: auth.orgId, persist: !!input.persist }, auth.role === 'admin');
-      await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt)));
+      const gone = await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt))).returning({ id: browsers.id });
       // The sandbox layer said nothing of its create was saved (a database failure before its COMMIT:
       // retryable, apiOnError.ts) and this browser's row is gone: so is this create, and it says so.
+      // A row this delete did not remove (marked failed meanwhile) still stands: not retryable then.
       const refused = passthrough(res);
-      if (res.body?.retryable === true) refused.extra = { ...refused.extra, retryable: true };
+      if (res.body?.retryable === true && gone.length === 1) refused.extra = { ...refused.extra, retryable: true };
       throw refused;
     }
     if (sandboxId) {
@@ -2081,11 +2083,16 @@ async function claimPlatformAuto(auth: AuthCtx, id: string, input: CreateInput):
   return platformAutoConfig(auth.orgId, m.platform, (p) => drawFingerprint(m.seed ?? id, kind, { ...fin, platform: p }, browserCamoWave(auth.orgId) >= 3));
 }
 
+/** What a warm-pool claim said when it took nothing (createBrowser's point of no return, createCommit.ts). */
+type ClaimOutcome = { noneTaken?: boolean };
+
 async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
   /** flags.browser_fast_claim for this create (createBrowser): `managed`, a managed-proxy bucket's claim. */
   fastClaim?: { managed: boolean },
+  /** Set `noneTaken` when the claim answered that no pooled browser was there: nothing was taken. */
+  outcome?: ClaimOutcome,
 ): Promise<{ status: 200 | 201; body: any } | null> {
   const fast = !!fastClaim;
   // Handed out by the claim with nothing to apply before its answer (no viewport, CAPTCHA agent or ad hosts).
@@ -2141,7 +2148,7 @@ async function claimFromPool(
     console.warn(`[browsers] warm pool claim failed (the regular path): ${e?.message ?? e}`);
     return null;
   }
-  if (!got) return null;
+  if (!got) { if (outcome) outcome.noneTaken = true; return null; }
   kickWarmPool();
   const { id, sandboxId } = got;
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.

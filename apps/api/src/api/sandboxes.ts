@@ -3073,6 +3073,10 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
         mounts: paths,
       }, res.status);
     }
+    // The fork exists whatever the create answered (the reaper removes it): sent again, this copy
+    // would fork the root disk again, so a refusal the SDKs would otherwise re-send says not to
+    // (a 503 `capacity`, or the create's own `retryable: true` for a database failure before its COMMIT).
+    if (res.status === 429 || res.status >= 500) return c.json({ ...out, retryable: false }, res.status);
     return c.json(out, res.status);
   }
   await audit(auth, via === 'clone' ? 'sandbox.clone' : 'sandbox.fork', String(out.id ?? ''), c);
@@ -5071,6 +5075,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // by a warm-pool claim: `sent` once either may have reached the database.
     const createCommit = trackCreateCommit(c as any);
     let poolClaimSent = false;
+    let rootVolumeMade = false;
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // One [create-timing] line per cold create; see createPhaseClock.ts.
     const timing = createPhaseClock();
@@ -6230,7 +6235,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
           caps,
         }).catch((e) => { claimFailed = true; console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
-        if (!got && !claimFailed) { poolClaimSent = false; createCommit.sent = false; }
+        if (!got && !claimFailed) { poolClaimSent = false; createCommit.sent = rootVolumeMade; }
         return got;
       })();
       if (claimed) {
@@ -6394,6 +6399,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (opt !== true && opt.volume !== c.get('rootVolumeGrant') && !mountScopeAllowed(auth, [{ readOnly: false }])) {
           return c.json({ error: 'booting an existing volume as the root disk needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
         }
+        // `root_volume: true` makes and commits a volume here, before the spawn transaction: from now on a
+        // re-send would make another one (createCommit.ts).
+        if (opt === true) { rootVolumeMade = true; createCommit.sent = true; }
         preparedMounts = [await (earlyRoot ?? prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, rootAuthor)), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
@@ -6728,8 +6736,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
       spawnBodyDone = false;
       spawnCommitDispatched = false;
-      // A re-run follows only a proven rollback (alsoRetry below): nothing of the last attempt stands.
-      createCommit.sent = poolClaimSent;
+      // A re-run follows only a proven rollback (alsoRetry below): nothing of the last attempt stands,
+      // but a pool claim or a root volume made before this transaction does.
+      createCommit.sent = poolClaimSent || rootVolumeMade;
       committedAudit = undefined;
       committedMountsRead = undefined;
       committedSecretsRead = undefined;

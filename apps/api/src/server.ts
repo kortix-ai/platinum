@@ -1,6 +1,7 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { configuredPublicAppOrigin, discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
+import { trackCreatesFromTheStart } from './createCommit';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -2006,6 +2007,10 @@ app.get(`${RECORDING_FILE_PATH}/:file`, async (c: any) => {
   return recordingResponse(m[1], token, c.req.header('range'), c.req.query('download') === '1');
 });
 
+// POST /v1/sandboxes and POST /v1/browsers track their point of no return from here, before
+// authentication: a database failure in auth or an admission gate, before the create made
+// anything, answers 503 retryable (createCommit.ts).
+app.use('/v1/*', trackCreatesFromTheStart);
 app.use('/v1/*', authMiddleware);
 
 // Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))

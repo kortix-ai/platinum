@@ -11,7 +11,7 @@ import type { AuthCtx } from './auth';
 import { AuthOverloadedError, AuthUnavailableError } from './authSemaphore';
 import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
 import { captureException } from './observability';
-import { isReadOnlyDbError, isDatabaseUnavailableError, isTransientDbConnectionError } from './dbErrors';
+import { isPostgresClientFailure, isReadOnlyDbError, isDatabaseUnavailableError, isTransientDbConnectionError } from './dbErrors';
 import { maybeLogDbBlockers } from './dbBlockers';
 import { createNotSent } from './createCommit';
 import { isRpcReplyTooLarge } from './api/guestFileErrors';
@@ -24,8 +24,11 @@ import { isRpcReplyTooLarge } from './api/guestFileErrors';
 // again: said so, in the header and the body, which is what the SDKs act on for
 // a create (they no longer re-send an unmarked one: it can be a COMMIT that
 // landed with its acknowledgement lost). Anything else answers as before.
-function dbUnavailable(c: any, error: string): Response {
-  if (createNotSent(c)) {
+// `fromDb`: the failure is the database's for certain (a SQLSTATE, or the Postgres
+// client's own connection code), not a runtime socket error some other connection
+// of the request could have raised.
+function dbUnavailable(c: any, error: string, fromDb = true): Response {
+  if (fromDb && createNotSent(c)) {
     c.header('Should-Retry', 'true');
     return c.json({ error: `${error} (before the create was saved)`, code: 'unavailable', retryable: true }, 503);
   }
@@ -140,7 +143,7 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
   // both, in dbErrors.isTransientDbConnectionError.
   if (isTransientDbConnectionError(err)) {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
-    return dbUnavailable(c, 'database connection reset, retry');
+    return dbUnavailable(c, 'database connection reset, retry', isPostgresClientFailure(err));
   }
   // Read-only database. Server-side Postgres error (SQLSTATE 25006), returned
   // when the connected node is a standby in recovery or has

@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { ConflictError, Platinum, PlatinumError, RateLimitError, ServerError } from '../src/index.js';
-import { REFUSED_BEFORE_CREATE, isCreatePost, retryRuntime } from '../src/retry.js';
+import { COMMIT_TRACKED_ROUTES, CREATE_POST_ROUTES, REFUSED_BEFORE_CREATE, isCreatePost, retryRuntime } from '../src/retry.js';
 
 // A fake clock: sleeps advance it at once, and are recorded.
 let clock = 0;
@@ -198,11 +198,22 @@ describe('create POSTs and 503', () => {
     }
   });
 
+  // One policy in two SDKs: the Python one's lists, read from its source, are these.
+  const py = () => readFileSync(new URL('../../sdk-py/platinum/_retry.py', import.meta.url), 'utf8');
+  const pyStrings = (block: string) => [...block.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]);
+
   test("the Python SDK keeps the same REFUSED_BEFORE_CREATE (platinum/_retry.py)", () => {
-    const py = readFileSync(new URL('../../sdk-py/platinum/_retry.py', import.meta.url), 'utf8');
-    const m = /REFUSED_BEFORE_CREATE[^=]*=\s*frozenset\(\{([^}]*)\}\)/.exec(py);
+    const m = /REFUSED_BEFORE_CREATE[^=]*=\s*frozenset\(\{([^}]*)\}\)/.exec(py());
     expect(m).not.toBeNull();
-    const codes = [...m![1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]).sort();
-    expect(codes).toEqual([...REFUSED_BEFORE_CREATE].sort());
+    expect(pyStrings(m![1]).sort()).toEqual([...REFUSED_BEFORE_CREATE].sort());
+  });
+
+  test('the Python SDK keeps the same create routes and the same commit-tracked creates, in order', () => {
+    const routes = /\nCREATE_POST_ROUTES = \[([\s\S]*?)\n\]/.exec(py());
+    const tracked = /\nCOMMIT_TRACKED_ROUTES = \[([^\]]*)\]/.exec(py());
+    expect(routes).not.toBeNull();
+    expect(tracked).not.toBeNull();
+    expect(pyStrings(routes![1])).toEqual([...CREATE_POST_ROUTES]);
+    expect(pyStrings(tracked![1])).toEqual([...COMMIT_TRACKED_ROUTES]);
   });
 });

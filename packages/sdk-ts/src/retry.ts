@@ -54,12 +54,13 @@ export const REFUSED_BEFORE_CREATE: ReadonlySet<string> = new Set([
 // key, extension or credential, a worker version. A 5xx after the save
 // (503 tcp_ports_exhausted, 503 unavailable after a lost COMMIT ack, a 500)
 // leaves the thing made; sent again, it makes a second one.
-const CREATE_POST = new RegExp('^/v1/(?:' + [
+export const CREATE_POST_ROUTES: readonly string[] = [
   'sandboxes', 'sandboxes/from-snapshot', 'sandboxes/[^/]+/(?:fork|clone|snapshot|backup|keys|ssh-keys)',
   'browsers', 'browsers/(?:profiles|signing-keys|extensions|credentials)',
   'volumes', 'volumes/[^/]+/fork', 'templates', 'templates/from-spec',
   'webhooks', 'secrets', 'workers/[^/]+/versions',
-].join('|') + ')/?$');
+];
+const CREATE_POST = new RegExp('^/v1/(?:' + CREATE_POST_ROUTES.join('|') + ')/?$');
 
 /** Whether a request makes something (a create POST): its 503 is sent again
  *  only when the server said nothing was made (REFUSED_BEFORE_CREATE). */
@@ -72,7 +73,8 @@ export function isCreatePost(method: string, path: string): boolean {
 // Should-Retry: true. Unmarked, theirs may be a COMMIT that landed with its
 // acknowledgement lost, so it is not sent again. Other create routes do not
 // mark it yet, and keep the old rule for `unavailable`.
-const COMMIT_TRACKED = /^\/v1\/(?:sandboxes|browsers)\/?$/;
+export const COMMIT_TRACKED_ROUTES: readonly string[] = ['sandboxes', 'browsers'];
+const COMMIT_TRACKED = new RegExp('^/v1/(?:' + COMMIT_TRACKED_ROUTES.join('|') + ')/?$');
 
 /** The response headers that steer a retry, kept with the error they made. */
 const hints = new WeakMap<object, { shouldRetry?: boolean; retryAfterS?: number }>();

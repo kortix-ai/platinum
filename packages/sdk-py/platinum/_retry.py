@@ -34,12 +34,13 @@ REFUSED_BEFORE_CREATE = frozenset({
 # template, a snapshot, a fork, a clone, or as a runner), a browser, a volume or
 # its fork, a template, a snapshot or backup, a key, a webhook, a secret, a
 # browser profile, signing key, extension or credential, a worker version.
-_CREATE_POST = re.compile("^/v1/(?:" + "|".join([
+CREATE_POST_ROUTES = [
     "sandboxes", "sandboxes/from-snapshot", "sandboxes/[^/]+/(?:fork|clone|snapshot|backup|keys|ssh-keys)",
     "browsers", "browsers/(?:profiles|signing-keys|extensions|credentials)",
     "volumes", "volumes/[^/]+/fork", "templates", "templates/from-spec",
     "webhooks", "secrets", "workers/[^/]+/versions",
-]) + ")/?$")
+]
+_CREATE_POST = re.compile("^/v1/(?:" + "|".join(CREATE_POST_ROUTES) + ")/?$")
 
 
 # The creates whose API marks a database failure that came before their COMMIT
@@ -47,7 +48,8 @@ _CREATE_POST = re.compile("^/v1/(?:" + "|".join([
 # Unmarked, theirs may be a COMMIT that landed with its acknowledgement lost, so
 # it is not sent again. Other create routes do not mark it yet, and keep the old
 # rule for ``unavailable``.
-_COMMIT_TRACKED = re.compile(r"^/v1/(?:sandboxes|browsers)/?$")
+COMMIT_TRACKED_ROUTES = ["sandboxes", "browsers"]
+_COMMIT_TRACKED = re.compile("^/v1/(?:" + "|".join(COMMIT_TRACKED_ROUTES) + ")/?$")
 
 
 def is_create_post(method: str, path: str) -> bool:

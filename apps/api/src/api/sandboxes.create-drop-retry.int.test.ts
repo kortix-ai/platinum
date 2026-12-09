@@ -202,7 +202,7 @@ errorApp.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, 
 errorApp.route('/v1/sandboxes', sandboxesRoute);
 errorApp.onError(apiOnError);
 
-async function sdkCreate() {
+async function sdkCreate(spec: Record<string, unknown> = { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }) {
   // By path, not by a literal specifier: the SDK is checked by its own tsconfig (its DOM types are not the API's).
   const sdk = '../../../../packages/sdk-ts/src';
   const { Platinum } = await import(`${sdk}/index`);
@@ -217,7 +217,7 @@ async function sdkCreate() {
   }) as typeof globalThis.fetch;
   try {
     const out = await new Platinum({ token: 'pt_live_test', apiUrl: 'http://local.test', fetch })
-      .sandboxes.create({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }).then((s: any) => s, (e: any) => e);
+      .sandboxes.create(spec as any).then((s: any) => s, (e: any) => e);
     return { out, posts };
   } finally { retryRuntime.sleep = sleep; }
 }
@@ -262,3 +262,30 @@ for (const landed of [true, false]) {
     expect(await countSandboxes()).toBe(before + (landed ? 1 : 0));
   }));
 }
+
+// `root_volume: true` makes and commits a volume before the spawn transaction (vol/rootVolume.ts
+// createRootVolume). A database failure after it must not answer retryable: a re-send made another volume.
+dbTest('SDK: root_volume: true, a database drop once its volume exists: 503 unmarked, one volume made', async () => {
+  const rootVolume = await import('../vol/rootVolume');
+  const s3 = ['PT_S3_BUCKET', 'PT_S3_ENDPOINT', 'PT_S3_ACCESS_KEY', 'PT_S3_SECRET_KEY'] as const;
+  const savedEnv = s3.map((k) => process.env[k]);
+  for (const k of s3) process.env[k] ||= `test-${k.toLowerCase()}`;          // volumes "available": nothing reaches S3 below
+  const savedOverrides = (await pg!`SELECT value FROM app_config WHERE key = ${K.ORG_OVERRIDES}`)[0]?.value ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...(savedOverrides as object), [ORG]: { ...((savedOverrides as any)[ORG] ?? {}), rootVolume: true } }, 'root-volume-drop-test');
+  let made = 0;
+  const spy = spyOn(rootVolume, 'prepareRootMount').mockImplementation((async () => {
+    made++;                                                                   // the volume is committed here
+    throw dropped();                                                          // then the connection drops
+  }) as any);
+  let r: Awaited<ReturnType<typeof sdkCreate>>;
+  try { r = await sdkCreate({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, root_volume: true }); }
+  finally {
+    spy.mockRestore();
+    await setConfig(K.ORG_OVERRIDES, savedOverrides, 'root-volume-drop-test');
+    s3.forEach((k, i) => { if (savedEnv[i] === undefined) delete process.env[k]; else process.env[k] = savedEnv[i]; });
+  }
+  expect(made).toBe(1);
+  expect(r.posts).toBe(1);
+  expect(r.out?.status).toBe(503);
+  expect(r.out?.body?.retryable).toBeUndefined();
+});

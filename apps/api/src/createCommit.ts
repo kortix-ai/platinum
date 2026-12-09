@@ -16,21 +16,50 @@
 //   POST /v1/sandboxes   the sandbox row is written only in the spawn transaction
 //                        (api/sandboxes.ts spawnBody): sent once that
 //                        transaction's body returned or its COMMIT was
-//                        dispatched, or once a warm-pool claim was sent.
+//                        dispatched, once a warm-pool claim was sent, once a
+//                        `root_volume: true` volume is being made, and once the
+//                        create is forwarded to another region.
 //   POST /v1/browsers    sent once the browser row's INSERT or a warm-pool claim
-//                        was sent (browsers/service.ts createBrowser).
+//                        was sent (browsers/service.ts createBrowser), or the
+//                        create is forwarded to another region.
+// Tracking starts before authentication (server.ts), so a database failure in
+// auth or an admission gate is covered too. Only an error from the Postgres
+// client itself is marked (dbErrors.ts isPostgresClientFailure): a generic socket
+// reset can be another service's (a forward's fetch), not the database's.
 
 const KEY = 'createCommit';
 
 /** A create's point of no return: `sent` once anything that can keep it went out. */
 export interface CreateCommit { sent: boolean }
 
-/** Tracks a create on this request; the route sets `sent` at its point of no return. */
-export function trackCreateCommit(c: { set: (k: string, v: unknown) => void }): CreateCommit {
+/** Tracks a create on this request (or returns the tracking the middleware started); the route sets
+ *  `sent` at its point of no return. */
+export function trackCreateCommit(c: { set: (k: string, v: unknown) => void; get?: (k: string) => unknown }): CreateCommit {
+  const have = (() => { try { return c.get?.(KEY) as CreateCommit | undefined; } catch { return undefined; } })();
+  if (have) return have;
   const commit: CreateCommit = { sent: false };
   c.set(KEY, commit);
   return commit;
 }
+
+/** A tracked create sends itself somewhere else (forwardCreateToRegion): that region may make it, and
+ *  a failure on the way back says nothing of whether it did. No-op on an untracked request. */
+export function markCreateSent(c: unknown): void {
+  try {
+    const commit = (c as { get?: (k: string) => unknown })?.get?.(KEY) as CreateCommit | undefined;
+    if (commit) commit.sent = true;
+  } catch { /* not a Hono context: nothing tracked */ }
+}
+
+const TRACKED = /^\/v1\/(?:sandboxes|browsers)\/?$/;
+
+/** Mounted on /v1/* before authMiddleware (server.ts): POST /v1/sandboxes and POST /v1/browsers are
+ *  tracked from the first middleware that can reach the database, so a failure in auth or an
+ *  admission gate, before the create made anything, answers retryable too. */
+export const trackCreatesFromTheStart = async (c: any, next: () => Promise<void>) => {
+  if (c.req.method === 'POST' && TRACKED.test(c.req.path)) trackCreateCommit(c);
+  await next();
+};
 
 /** Whether this request is a tracked create that has sent nothing that can keep it. */
 export function createNotSent(c: unknown): boolean {
