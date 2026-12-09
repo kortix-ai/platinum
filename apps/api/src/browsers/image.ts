@@ -282,8 +282,9 @@ export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
  * shows only the page, and no process has --top-chrome-webui). A person typing in a headful browser's
  * address bar (a live link) gets Chromium's own native popup instead. A page sees nothing of either: it
  * is browser UI, outside every page, and the fingerprint (switches a page reads, the init script) is
- * untouched. Measured in numbers in its evidence: Chromium's CPU in the first 10 s of a start on a 2 vCPU
- * Dev browser.
+ * untouched. Measured on Dev (2026-12-09, restores of this template's capture, 2 vCPU, Xeon E5/E3 v3 hosts,
+ * alternated): Chromium's own CPU in the first 10 s of a start 2260 -> 1720 ms p50 (n 10 and 9), 11 -> 10
+ * processes; the WebUI renderer it drops held 63 MB PSS (140 MB RSS) of the browser's 2 GB.
  */
 export const LEAN_ENV = 'PT_BROWSER_LEAN';
 export const LEAN_DISABLED_FEATURES = ['WebUIOmniboxPopup', 'WebUIOmniboxAimPopup'] as const;
