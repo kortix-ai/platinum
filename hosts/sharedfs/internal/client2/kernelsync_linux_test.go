@@ -74,3 +74,29 @@ func TestFUSEMmapWriteReachesNextLockHolderSlowSync(t *testing.T) {
 		})
 	}
 }
+
+// The kernel opens a mounted file by its handle (the sync a release does
+// without a path walk): nil for an inode it has, ESTALE for one it has not,
+// never errNoHandle (which would mean the path walk after all).
+func TestFUSESyncByHandle(t *testing.T) {
+	ms := fuseMounts(t, 1)
+	p := filepath.Join(ms[0], "f")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("x"); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncHandle(ms[0], st.Ino); err != nil {
+		t.Fatalf("by handle: %v", err)
+	}
+	if err := syncHandle(ms[0], st.Ino+1<<40); err != syscall.ESTALE {
+		t.Fatalf("unknown inode by handle: %v, want ESTALE", err)
+	}
+}

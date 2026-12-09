@@ -192,9 +192,11 @@ type Client struct {
 	log     *log.Logger
 	dataDir string
 
-	// selfSyncs: kernelSync calls in flight per inode (kernelsync.go)
+	// selfSyncs: kernelSync calls in flight per inode (kernelsync.go);
+	// relLater: releases waiting for one, per inode (releaseLater)
 	selfMu    sync.Mutex
 	selfSyncs map[uint64]int
+	relLater  map[uint64]*relLater
 
 	mu     sync.Mutex // inodes, dirs, files, knodes
 	inodes map[uint64]*wire2.Inode
@@ -443,6 +445,7 @@ func New(cfg Config) (*Client, error) {
 		dirs:      map[uint64]*dirc{},
 		files:     map[uint64]*fileData{},
 		selfSyncs: map[uint64]int{},
+		relLater:  map[uint64]*relLater{},
 		openFiles: map[*fileData]struct{}{},
 		knodes:    map[uint64]*node{},
 		stop:      make(chan struct{}),
