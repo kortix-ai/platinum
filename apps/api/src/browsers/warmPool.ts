@@ -27,7 +27,7 @@ import { db } from '../db/client';
 import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
-  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
+  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserLeanLaunchEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
   browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
@@ -155,6 +155,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
   const cls = {
     b: bucketName(b), t: templateId, r: region ?? '',
     camo: browserCamoWave(orgId), human: browserHumanLikeEnabled(orgId), act: browserActionSpeedEnabled(orgId),
+    // The lean launch picks Chromium's switch list at each start, from the env the fill was made with.
+    ...(browserLeanLaunchEnabled(orgId) ? { lean: 1 } : {}),
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
     // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
     vcpu: browserVcpuFor(orgId),

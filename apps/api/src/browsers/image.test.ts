@@ -18,6 +18,7 @@ import {
   RESTART_CHROMIUM_CMD, RESTART_NOW_FILE, RESTRICTED_POLICY_FILE, SCREEN_BRIDGE, SCREEN_POLICY_FILE, SCREEN_SOCKET, cdpProbeCmd, cdpProbeOk, guestFiles,
   kindOfTemplate, proxyListeningCmd, restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, HUMAN_ENV, WM_READY, ZOOM_RESET,
   CAMO_ENV, CHROMIUM_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3, strictStealth,
+  LEAN_ENV, LEAN_DISABLED_FEATURES, CHROMIUM_FLAGS_LEAN, CHROMIUM_FLAGS_CAMO3_LEAN, HEADFUL_FLAGS_LEAN, HEADFUL_FLAGS_CAMO3_LEAN,
   DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, CAPTCHA_AGENT_READY, captchaAgentInstallCmd,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
@@ -1100,6 +1101,48 @@ test('the supervisor starts Chromium with the wave-3 switches only when the crea
   }
   expect(BROWSER_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
   expect(HEADFUL_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
+});
+
+test('lean launch off: Chromium gets the switches it had before, byte for byte; on: the same with the omnibox popups\' WebUI off', () => {
+  // The lists every browser gets without the grant are main's, as the wave-3 test above pins them.
+  expect([sha(CHROMIUM_FLAGS.join(' ')), sha(HEADFUL_FLAGS.join(' '))]).toEqual(['57fdde4a310beafe', '79c2d24861c4ac9c']);
+  expect(LEAN_DISABLED_FEATURES).toEqual(['WebUIOmniboxPopup', 'WebUIOmniboxAimPopup']);
+  const list = (flags: readonly string[], k: string) => flags.find((f) => f.startsWith(k))!.slice(k.length).split(',');
+  for (const [sup, off, offCamo, on, onCamo] of [
+    [BROWSER_SUPERVISOR, CHROMIUM_FLAGS, CHROMIUM_FLAGS_CAMO3, CHROMIUM_FLAGS_LEAN, CHROMIUM_FLAGS_CAMO3_LEAN],
+    [HEADFUL_SUPERVISOR, HEADFUL_FLAGS, HEADFUL_FLAGS_CAMO3, HEADFUL_FLAGS_LEAN, HEADFUL_FLAGS_CAMO3_LEAN]] as const) {
+    const files = guestFiles(sup);
+    expect(files['chromium.flags']).toBe(off.join(' '));
+    expect(files['chromium-camo3.flags']).toBe(offCamo.join(' '));
+    expect(files['chromium-lean.flags']).toBe(on.join(' '));
+    expect(files['chromium-camo3-lean.flags']).toBe(onCamo.join(' '));
+    for (const [a, b] of [[off, on], [offCamo, onCamo]] as const) {
+      // Every other switch as it was, in order; the disabled features gain the two, at the end.
+      expect(b.filter((f) => !f.startsWith('--disable-features='))).toEqual(a.filter((f) => !f.startsWith('--disable-features=')));
+      expect(list(b, '--disable-features=')).toEqual([...list(a, '--disable-features='), ...LEAN_DISABLED_FEATURES]);
+      // Nothing a page reads moves: the Media Router stays on, the enabled features are the same.
+      expect(list(b, '--disable-features=')).not.toContain('MediaRouter');
+      expect(list(b, '--enable-features=')).toEqual(list(a, '--enable-features='));
+    }
+  }
+});
+
+test('the supervisor starts Chromium from the lean list only when the create asked for it, on either wave', () => {
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const lines = sup.split('\n');
+    const at = lines.findIndex((l) => l.includes('cf=chromium.flags'));
+    expect(lines[at + 1]).toBe(`  [ "$${LEAN_ENV}" = 1 ] && cf=\${cf%.flags}-lean.flags`);
+    const pick = `${lines[at]}\n${lines[at + 1]}`;
+    for (const [camo, l, want] of [['', '', 'chromium.flags'], ['', '1', 'chromium-lean.flags'], ['3', '', 'chromium-camo3.flags'],
+      ['3', '1', 'chromium-camo3-lean.flags'], ['4', '1', 'chromium-camo3-lean.flags'], ['', '0', 'chromium.flags'], ['', 'yes', 'chromium.flags']] as const) {
+      const r = Bun.spawnSync(['sh', '-c', `${pick}\nprintf %s "$cf"`], { env: { PATH: process.env.PATH!, ...(camo ? { [CAMO_ENV]: camo } : {}), ...(l ? { [LEAN_ENV]: l } : {}) } });
+      expect([camo, l, r.stdout.toString()]).toEqual([camo, l, want]);
+      // Each list it can pick is in the guest bundle.
+      expect(guestFiles(sup)[want]).toBeTruthy();
+    }
+  }
+  // The capture builder's warm-up and a live image's Chromium keep the regular list.
+  expect(BROWSER_EXPANDED).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile');
 });
 
 test('the shipped init script: wave 3 strict, the script every other browser gets as it shipped before', () => {

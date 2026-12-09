@@ -269,6 +269,34 @@ export const CHROMIUM_FLAGS_CAMO3 = camo3(CHROMIUM_FLAGS);
 export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
 
 /**
+ * The lean launch (flags.browser_lean_launch, off by default; an org's browserLeanLaunch, config.ts
+ * browserLeanLaunchEnabled): Chromium switches that cut its own work at each start and that no page can
+ * read. A browser whose create has it gets LEAN_ENV=1 in its env, and its supervisor starts Chromium with
+ * the same switch list plus these features off (the file chromium-lean.flags or chromium-camo3-lean.flags
+ * beside the others). Without it Chromium gets the switches it had before, byte for byte.
+ *
+ * LEAN_DISABLED_FEATURES: the omnibox's popups as WebUI pages (the classic one and the AI Mode one). Each
+ * Chromium start loads both into a renderer of their own, chrome://omnibox-popup.top-chrome/ and its
+ * omnibox_popup_aim.html, for an address bar no client of a headless browser ever types into; with them
+ * off, no top-chrome WebUI renderer runs at all (Chrome for Testing 155 on Dev, 2026-12-09: /json/list
+ * shows only the page, and no process has --top-chrome-webui). A person typing in a headful browser's
+ * address bar (a live link) gets Chromium's own native popup instead. A page sees nothing of either: it
+ * is browser UI, outside every page, and the fingerprint (switches a page reads, the init script) is
+ * untouched. Measured in numbers in its evidence: Chromium's CPU in the first 10 s of a start on a 2 vCPU
+ * Dev browser.
+ */
+export const LEAN_ENV = 'PT_BROWSER_LEAN';
+export const LEAN_DISABLED_FEATURES = ['WebUIOmniboxPopup', 'WebUIOmniboxAimPopup'] as const;
+const lean = (flags: readonly string[]) => {
+  if (!flags.some((f) => f.startsWith('--disable-features='))) throw new Error('lean: no --disable-features= switch to add to');
+  return flags.map((f) => (f.startsWith('--disable-features=') ? `${f},${LEAN_DISABLED_FEATURES.join(',')}` : f));
+};
+export const CHROMIUM_FLAGS_LEAN = lean(CHROMIUM_FLAGS);
+export const CHROMIUM_FLAGS_CAMO3_LEAN = lean(CHROMIUM_FLAGS_CAMO3);
+export const HEADFUL_FLAGS_LEAN = lean(HEADFUL_FLAGS);
+export const HEADFUL_FLAGS_CAMO3_LEAN = lean(HEADFUL_FLAGS_CAMO3);
+
+/**
  * The page every Chromium start opens, headless or headful, full or restricted CDP. Without one,
  * Chromium opens its New Tab page, which the image's managed policy sends to
  * https://start.duckduckgo.com/ (NewTabPageLocation): a network load at every start, through the
@@ -930,6 +958,8 @@ export function strictStealth(minified: string): string {
 const guestBundle = (flags: readonly string[], camoFlags: readonly string[], extra: Record<string, string> = {}) => brotliCompressSync(JSON.stringify({
   'chromium.flags': flags.join(' '),
   'chromium-camo3.flags': camoFlags.join(' '),
+  'chromium-lean.flags': lean(flags).join(' '),
+  'chromium-camo3-lean.flags': lean(camoFlags).join(' '),
   'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
   'stealth.cjs': strictStealth(minifier.transformSync(STEALTH_JS)),
   'origin-guard.cjs': shrinker.transformSync(ORIGIN_GUARD_JS),
@@ -965,7 +995,7 @@ for (const src of [CDP_PROXY_JS, STEALTH_JS, ORIGIN_GUARD_JS, PROXY_FORWARDER_JS
   if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
 }
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
-for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS, ...CHROMIUM_FLAGS_CAMO3, ...HEADFUL_FLAGS_CAMO3]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS, ...CHROMIUM_FLAGS_CAMO3, ...HEADFUL_FLAGS_CAMO3, ...CHROMIUM_FLAGS_LEAN, ...HEADFUL_FLAGS_CAMO3_LEAN]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
 
 /** Set in the capture builder's environment only (BROWSER_RECIPE.capture_env). */
 const CAPTURE_ENV = 'PT_BROWSER_CAPTURE';
@@ -1465,6 +1495,7 @@ while :; do
   e=; [ -f $L/env ] && e=$(cat $L/env)
   u=; case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e" u="--system-font-family=${SYSTEM_FONT}";; esac
   cf=chromium.flags; case "$${CAMO_ENV}" in 3|4) cf=chromium-camo3.flags;; esac
+  [ "$${LEAN_ENV}" = 1 ] && cf=${"$"}{cf%.flags}-lean.flags
 ${display ? `${BEFORE_HEADFUL_START}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
