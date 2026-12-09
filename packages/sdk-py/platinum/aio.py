@@ -323,7 +323,7 @@ class AsyncPlatinum:
                         if verdict.resend and not once and runtime.now() < deadline:
                             origin = routes.home
                             continue
-                if attempt < tries and should_retry(e, method):
+                if attempt < tries and should_retry(e, method, path):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
                         await runtime.asleep(wait)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import time
 from typing import Any, Optional
 
@@ -17,6 +18,34 @@ import httpx
 DEFAULT_RETRIES = 3
 
 _IDEMPOTENT = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
+
+#: 503 codes the API answers to a sandbox or browser create only before it made
+#: anything; the TypeScript SDK's src/retry.ts keeps the same set, with where
+#: each one is answered in apps/api/src (its test holds the two equal). Any other
+#: 503 on a create may follow the save: tcp_ports_exhausted (created without its
+#: exposures), unavailable (a lost COMMIT ack, the sandbox committed),
+#: browser_not_ready (the browser is kept).
+REFUSED_BEFORE_CREATE = frozenset({
+    "capacity", "spawn_busy", "creation_disabled", "network_policy_unsupported", "secrets_unsupported_host",
+    "overloaded", "auth_unavailable", "browser_template_unavailable", "browser_recording_unavailable",
+})
+
+# The POSTs that make something (src/retry.ts CREATE_POST): a sandbox (from a
+# template, a snapshot, a fork, a clone, or as a runner), a browser, a volume or
+# its fork, a template, a snapshot or backup, a key, a webhook, a secret, a
+# browser profile, signing key, extension or credential, a worker version.
+_CREATE_POST = re.compile("^/v1/(?:" + "|".join([
+    "sandboxes", "sandboxes/from-snapshot", "sandboxes/[^/]+/(?:fork|clone|snapshot|backup|keys|ssh-keys)",
+    "browsers", "browsers/(?:profiles|signing-keys|extensions|credentials)",
+    "volumes", "volumes/[^/]+/fork", "templates", "templates/from-spec",
+    "webhooks", "secrets", "workers/[^/]+/versions",
+]) + ")/?$")
+
+
+def is_create_post(method: str, path: str) -> bool:
+    """Whether a request makes something: its 503 is sent again only when the
+    server said nothing was made (REFUSED_BEFORE_CREATE)."""
+    return method.upper() == "POST" and _CREATE_POST.match(path.split("?")[0]) is not None
 
 
 class _Runtime:
@@ -67,8 +96,9 @@ def told_to_retry(err: BaseException) -> Optional[bool]:
     return told if told is True or told is False else None
 
 
-def should_retry(err: BaseException, method: str) -> bool:
-    """Whether a request that failed with ``err`` may be sent again."""
+def should_retry(err: BaseException, method: str, path: Optional[str] = None) -> bool:
+    """Whether a request that failed with ``err`` may be sent again. ``path``
+    (the request's) narrows a create POST's 503: see is_create_post."""
     from . import PlatinumConnectionError, PlatinumError, PlatinumTimeoutError
     if not isinstance(err, PlatinumError):
         return False
@@ -88,6 +118,11 @@ def should_retry(err: BaseException, method: str) -> bool:
     told = told_to_retry(err)
     if told is not None:
         return told
+    # A create's 503 may follow the save: only a code the API answers before a
+    # create makes anything is sent again. Sent again, any other made a second
+    # sandbox or browser, up to ``retries`` more.
+    if err.status == 503 and path is not None and is_create_post(method, path):
+        return getattr(err, "code", None) in REFUSED_BEFORE_CREATE
     if err.status in (429, 503):
         return True
     if err.status in (502, 504):

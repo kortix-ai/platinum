@@ -26,6 +26,47 @@ export const retryRuntime = {
 
 const IDEMPOTENT = new Set(['GET', 'HEAD', 'OPTIONS', 'DELETE']);
 
+// 503 codes the API answers to a sandbox or browser create only before it made
+// anything, each checked in apps/api/src (2026-12-09). Any other code stands.
+//   capacity                      api/sandboxes.ts no_capacity: set in the spawn transaction before the
+//                                 sandbox INSERT, or after the transaction rolled back (PTA03); a browser
+//                                 create passes it on only when no sandbox exists (browsers/service.ts,
+//                                 "Refused before any sandbox existed": its row is deleted)
+//   spawn_busy                    spawnAdmission.ts SpawnBusyError, before the spawn transaction
+//   creation_disabled             api/sandboxes.ts operator kill switch, before anything
+//   network_policy_unsupported    api/sandboxes.ts policy_unsupported, before the INSERT ("was NOT created")
+//   secrets_unsupported_host      api/sandboxes.ts secrets_unsupported, before the INSERT ("was NOT created")
+//   overloaded                    server.ts admission shed and authSemaphore.ts: before any handler runs
+//   auth_unavailable              auth.ts session lookup (AuthUnavailableError): before any handler runs
+//   browser_template_unavailable  browsers/service.ts readyTemplate, before the browser row exists
+//   browser_recording_unavailable browsers/service.ts, before the browser row exists
+// Never: unavailable (a lost COMMIT ack lands there with the sandbox committed),
+// tcp_ports_exhausted, browser_not_ready. The Python SDK keeps the same set
+// (platinum/_retry.py REFUSED_BEFORE_CREATE; test/retry.test.ts holds them equal).
+export const REFUSED_BEFORE_CREATE: ReadonlySet<string> = new Set([
+  'capacity', 'spawn_busy', 'creation_disabled', 'network_policy_unsupported', 'secrets_unsupported_host',
+  'overloaded', 'auth_unavailable', 'browser_template_unavailable', 'browser_recording_unavailable',
+]);
+
+// The POSTs that make something: a sandbox (from a template, a snapshot, a
+// fork, a clone, or as a runner), a browser, a volume or its fork, a template,
+// a snapshot or backup, a key, a webhook, a secret, a browser profile, signing
+// key, extension or credential, a worker version. A 5xx after the save
+// (503 tcp_ports_exhausted, 503 unavailable after a lost COMMIT ack, a 500)
+// leaves the thing made; sent again, it makes a second one.
+const CREATE_POST = new RegExp('^/v1/(?:' + [
+  'sandboxes', 'sandboxes/from-snapshot', 'sandboxes/[^/]+/(?:fork|clone|snapshot|backup|keys|ssh-keys)',
+  'browsers', 'browsers/(?:profiles|signing-keys|extensions|credentials)',
+  'volumes', 'volumes/[^/]+/fork', 'templates', 'templates/from-spec',
+  'webhooks', 'secrets', 'workers/[^/]+/versions',
+].join('|') + ')/?$');
+
+/** Whether a request makes something (a create POST): its 503 is sent again
+ *  only when the server said nothing was made (REFUSED_BEFORE_CREATE). */
+export function isCreatePost(method: string, path: string): boolean {
+  return method.toUpperCase() === 'POST' && CREATE_POST.test(path.split('?')[0]);
+}
+
 /** The response headers that steer a retry, kept with the error they made. */
 const hints = new WeakMap<object, { shouldRetry?: boolean; retryAfterS?: number }>();
 
@@ -66,8 +107,9 @@ export function toldToRetry(e: unknown): boolean | undefined {
   return told === true || told === false ? told : undefined;
 }
 
-/** Whether a request that failed with e may be sent again. */
-export function shouldRetry(e: unknown, method: string): boolean {
+/** Whether a request that failed with e may be sent again. `path` (the
+ *  request's) narrows a create POST's 503: see isCreatePost. */
+export function shouldRetry(e: unknown, method: string, path?: string): boolean {
   if (!(e instanceof PlatinumError)) return false;
   const idempotent = IDEMPOTENT.has(method.toUpperCase());
   if (e instanceof PlatinumConnectionError) {
@@ -83,6 +125,13 @@ export function shouldRetry(e: unknown, method: string): boolean {
   if (ran === true || ran === null) return false;
   const told = hints.get(e)?.shouldRetry ?? field(e.body, 'retryable');
   if (told === true || told === false) return told;
+  // A create's 503 may follow the save (tcp_ports_exhausted, unavailable after
+  // a lost COMMIT ack, browser_not_ready): only a code the API answers before a
+  // create makes anything is sent again. Sent again, any other made a second
+  // sandbox or browser, up to `retries` more.
+  if (e.status === 503 && path !== undefined && isCreatePost(method, path)) {
+    return e.code !== undefined && REFUSED_BEFORE_CREATE.has(e.code);
+  }
   if (e.status === 429 || e.status === 503) return true;
   if (e.status === 502 || e.status === 504) return idempotent;
   return false;

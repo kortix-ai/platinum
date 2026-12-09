@@ -1,7 +1,8 @@
 // Which failed requests the client sends again, and how long it waits.
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { ConflictError, Platinum, PlatinumError, RateLimitError, ServerError } from '../src/index.js';
-import { retryRuntime } from '../src/retry.js';
+import { REFUSED_BEFORE_CREATE, isCreatePost, retryRuntime } from '../src/retry.js';
 
 // A fake clock: sleeps advance it at once, and are recorded.
 let clock = 0;
@@ -121,4 +122,71 @@ test('an abort during the wait stops the retries', async () => {
   const s = server([() => json(409, busy), () => json(200, {})]);
   await expect(client(s.fetch).request('GET', '/v1/x', undefined, { signal: new AbortController().signal })).rejects.toBeInstanceOf(ConflictError);
   expect(s.bodies.length).toBe(1);
+});
+
+// A create's 503 (isCreatePost): sent again only when the server said nothing was made. Every 503 carries a
+// code; some follow the save, and a create sent again after one of them made a second sandbox or browser.
+describe('create POSTs and 503', () => {
+  const saved503 = (code: string) => () => json(503, { code, error: 'committed, then failed to answer', sandbox_id: 'sbx_1' });
+  const made = (s: { bodies: string[] }) => s.bodies.length;
+
+  test.each([
+    ['sandboxes.create({ expose }) answered 503 tcp_ports_exhausted (created without its exposures)', 'tcp_ports_exhausted',
+      (c: Platinum) => c.sandboxes.create({ template: 't', expose: [{ port: 22, protocol: 'tcp' }] } as never)],
+    ['sandboxes.create answered 503 unavailable (a lost COMMIT ack, the sandbox committed)', 'unavailable',
+      (c: Platinum) => c.sandboxes.create({ template: 't' })],
+    ['browsers.create answered 503 browser_not_ready (the browser is kept)', 'browser_not_ready',
+      (c: Platinum) => c.browsers.create()],
+    ['volumes.create answered 503 unavailable', 'unavailable',
+      (c: Platinum) => c.volumes.create('v')],
+    ['a code the API does not list as refused-before-create', 'no_capacity',
+      (c: Platinum) => c.sandboxes.create({ template: 't' })],
+  ])('%s: sent once', async (_n, code, call) => {
+    const s = server([saved503(code)]);
+    const out = await call(client(s.fetch)).then((v) => v, (e) => e);
+    expect(out).toBeInstanceOf(PlatinumError);
+    expect([(out as PlatinumError).status, (out as PlatinumError).code]).toEqual([503, code]);
+    expect(made(s)).toBe(1);
+    expect(slept).toEqual([]);
+  });
+
+  test.each([...REFUSED_BEFORE_CREATE])('a create refused with 503 %s (nothing made) is sent again', async (code) => {
+    const s = server([() => json(503, { code, error: 'refused' }), () => json(201, { id: 'sbx_1', state: 'running', host_id: 'h' })]);
+    const sbx = await client(s.fetch).sandboxes.create({ template: 't' });
+    expect(sbx.id).toBe('sbx_1');
+    expect(made(s)).toBe(2);
+  });
+
+  test('a create 503 the server marks retryable (Should-Retry: true) is sent again', async () => {
+    const s = server([() => json(503, { code: 'unavailable', error: 'x' }, { 'should-retry': 'true' }), () => json(201, { id: 'brw_1', status: 'running' })]);
+    await client(s.fetch).browsers.create();
+    expect(made(s)).toBe(2);
+  });
+
+  test('a POST that makes nothing keeps the old rule: an exec answered 503 unavailable is sent again', async () => {
+    const s = server([() => json(503, { code: 'unavailable', error: 'x' }), () => json(200, { result: { stdout: '', exit_code: 0 } })]);
+    await client(s.fetch).request('POST', '/v1/sandboxes/sbx_1/exec', { cmd: ['true'] });
+    expect(made(s)).toBe(2);
+  });
+
+  test('isCreatePost: the routes that make something, and nothing else', () => {
+    for (const p of ['/v1/sandboxes', '/v1/sandboxes/', '/v1/sandboxes/from-snapshot', '/v1/sandboxes/sbx_1/fork', '/v1/sandboxes/sbx_1/clone',
+      '/v1/sandboxes/sbx_1/snapshot', '/v1/sandboxes/sbx_1/backup', '/v1/sandboxes/sbx_1/keys', '/v1/browsers', '/v1/browsers/profiles',
+      '/v1/browsers/signing-keys', '/v1/volumes', '/v1/volumes/vol_1/fork', '/v1/templates', '/v1/templates/from-spec', '/v1/webhooks',
+      '/v1/secrets', '/v1/workers/w/versions', '/v1/sandboxes?wait_for_state=running']) {
+      expect([p, isCreatePost('POST', p)]).toEqual([p, true]);
+    }
+    for (const [m, p] of [['POST', '/v1/sandboxes/sbx_1/exec'], ['POST', '/v1/browsers/brw_1/pause'], ['POST', '/v1/sandboxes/sbx_1/restore'],
+      ['POST', '/v1/volumes/vol_1/commit'], ['GET', '/v1/sandboxes'], ['PATCH', '/v1/sandboxes/sbx_1'], ['POST', '/v1/regions']]) {
+      expect([m, p, isCreatePost(m, p)]).toEqual([m, p, false]);
+    }
+  });
+
+  test("the Python SDK keeps the same REFUSED_BEFORE_CREATE (platinum/_retry.py)", () => {
+    const py = readFileSync(new URL('../../sdk-py/platinum/_retry.py', import.meta.url), 'utf8');
+    const m = /REFUSED_BEFORE_CREATE[^=]*=\s*frozenset\(\{([^}]*)\}\)/.exec(py);
+    expect(m).not.toBeNull();
+    const codes = [...m![1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]).sort();
+    expect(codes).toEqual([...REFUSED_BEFORE_CREATE].sort());
+  });
 });

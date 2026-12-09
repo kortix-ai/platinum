@@ -17,6 +17,16 @@
   us-east costs 443.2 ms p50 through the default host and 80.6 ms sent to us-east as a learned create sends it (n=12
   each). `PLATINUM_REGIONAL_CREATES=0` turns it off.
 
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`
+  times, each making another one: `sandboxes.create({ expose })` answered `tcp_ports_exhausted` (created without its
+  exposures), any create answered `unavailable` after a lost database commit acknowledgement, a browser create
+  answered `browser_not_ready`. A create POST (sandboxes, browsers, volumes, templates, forks, clones, snapshots,
+  backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
+  sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
+  anything (`REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…). Every other
+  request keeps the old rule.
+
 ## 0.13.0
 
 Regional routing (#4266): a call about a us-east sandbox or browser goes straight to `https://us-east.api.platinum.dev`

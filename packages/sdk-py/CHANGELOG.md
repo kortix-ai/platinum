@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`
+  times, each making another one: `sandboxes.create(expose=...)` answered `tcp_ports_exhausted` (created without its
+  exposures), any create answered `unavailable` after a lost database commit acknowledgement, a browser create
+  answered `browser_not_ready`. A create POST (sandboxes, browsers, volumes, templates, forks, clones, snapshots,
+  backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
+  sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
+  anything (`platinum._retry.REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…).
+  Every other request keeps the old rule.
+
 ## 0.11.0
 
 Regional routing (#4266), in `platinum` and `platinum.aio`: a call about a us-east sandbox or browser goes straight to

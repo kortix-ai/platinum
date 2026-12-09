@@ -2073,7 +2073,7 @@ export class Platinum {
           if (learned && !verdict?.resend && e instanceof PlatinumError && e.status >= 500) stands = true;
         }
         // A signal the caller already fired fails every resend at once: stop here.
-        if (!stands && attempt < retries && !opts?.signal?.aborted && shouldRetry(e, method)) {
+        if (!stands && attempt < retries && !opts?.signal?.aborted && shouldRetry(e, method, path)) {
           const wait = retryDelayMs(e, attempt++);
           if (retryRuntime.now() + wait <= deadline && await retryRuntime.sleep(wait, opts?.signal)) continue;
         }

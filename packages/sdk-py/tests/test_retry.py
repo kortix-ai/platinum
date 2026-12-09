@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from platinum import ConflictError, Platinum, PlatinumError, RateLimitError, ServerError
-from platinum._retry import runtime
+from platinum._retry import REFUSED_BEFORE_CREATE, is_create_post, runtime
 from platinum.aio import AsyncPlatinum
 
 BUSY = {"error": "the volume at /data is being pulled", "code": "volume_busy", "retryable": True}
@@ -157,3 +157,60 @@ def test_a_connection_that_never_opened_is_retried_on_post_a_reset_is_not() -> N
     with pytest.raises(PlatinumError):
         sync(reset).request("POST", "/v1/x", json={})
     assert m[0] == 1
+
+
+# A create's 503 (is_create_post): sent again only when the server said nothing was made. Every 503 carries a
+# code; some follow the save, and a create sent again after one of them made a second sandbox or browser.
+SAVED = {"error": "committed, then failed to answer", "sandbox_id": "sbx_1"}
+
+
+@pytest.mark.parametrize("code,call", [
+    ("tcp_ports_exhausted", lambda c: c.sandboxes.create(template="t", expose=[{"port": 22, "protocol": "tcp"}])),
+    ("unavailable", lambda c: c.sandboxes.create(template="t")),
+    ("browser_not_ready", lambda c: c.browsers.create()),
+    ("unavailable", lambda c: c.volumes.create("v")),
+    ("no_capacity", lambda c: c.sandboxes.create(template="t")),
+])
+def test_a_create_503_that_may_follow_the_save_is_sent_once(fake_clock: List[float], code: str, call: Any) -> None:
+    h, bodies = server([j(503, {**SAVED, "code": code})])
+    with pytest.raises(PlatinumError) as e:
+        call(sync(h))
+    assert (e.value.status, e.value.code) == (503, code)
+    assert len(bodies) == 1
+    assert fake_clock == []
+
+
+@pytest.mark.parametrize("code", sorted(REFUSED_BEFORE_CREATE))
+def test_a_create_refused_before_anything_was_made_is_sent_again(code: str) -> None:
+    h, bodies = server([j(503, {"code": code, "error": "refused"}), j(201, {"id": "sbx_1", "state": "running", "host_id": "h"})])
+    assert sync(h).sandboxes.create(template="t").id == "sbx_1"
+    assert len(bodies) == 2
+
+
+def test_async_create_503_unavailable_is_sent_once() -> None:
+    h, bodies = server([j(503, {**SAVED, "code": "unavailable"})])
+    with pytest.raises(PlatinumError):
+        call_async(h, "POST", "/v1/sandboxes", json={"template": "t"})
+    assert len(bodies) == 1
+
+
+def test_a_create_503_marked_retryable_is_sent_again() -> None:
+    h, bodies = server([j(503, {"code": "unavailable", "error": "x"}, {"should-retry": "true"}), j(201, {"id": "brw_1", "status": "running"})])
+    sync(h).browsers.create()
+    assert len(bodies) == 2
+
+
+def test_a_post_that_makes_nothing_keeps_the_old_rule() -> None:
+    h, bodies = server([j(503, {"code": "unavailable", "error": "x"}), j(200, {"ok": True})])
+    assert sync(h).request("POST", "/v1/sandboxes/sbx_1/exec", json={"cmd": ["true"]}) == {"ok": True}
+    assert len(bodies) == 2
+
+
+def test_is_create_post_matches_the_routes_that_make_something() -> None:
+    for p in ["/v1/sandboxes", "/v1/sandboxes/from-snapshot", "/v1/sandboxes/sbx_1/fork", "/v1/sandboxes/sbx_1/clone",
+              "/v1/browsers", "/v1/browsers/profiles", "/v1/volumes", "/v1/volumes/vol_1/fork", "/v1/templates/from-spec",
+              "/v1/webhooks", "/v1/secrets", "/v1/workers/w/versions"]:
+        assert is_create_post("POST", p), p
+    for m, p in [("POST", "/v1/sandboxes/sbx_1/exec"), ("POST", "/v1/browsers/brw_1/pause"), ("GET", "/v1/sandboxes"),
+                 ("POST", "/v1/volumes/vol_1/commit")]:
+        assert not is_create_post(m, p), (m, p)
