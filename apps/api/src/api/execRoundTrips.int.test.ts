@@ -38,7 +38,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, tls: { cert: hostA_CE
 } });
 process.env.PT_VSOCK_PROXY_PORT = String(server.port);
 process.env.PT_VSOCK_PROXY_CA = join(dir, 'ca.pem');
-const { sandboxesRoute, armExecRoutePrime, invalidateSbx } = await import('./sandboxes');
+const { sandboxesRoute, armExecRoutePrime, invalidateSbx, __sbxCachedForTests } = await import('./sandboxes');
 const { hostsRoute } = await import('./hosts');
 const { sandboxRegionRouter, prefetchSandboxRegion, __resetProxyDecisionCacheForTests } = await import('../crossRegionProxy');
 const { __setConfigValueForTest } = await import('../config');
@@ -108,6 +108,8 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   __setConfigValueForTest('limits.org_overrides', {});
+  __setConfigValueForTest('flags.billing_enforced', undefined);
+  __resetSandboxPoolForTests();
   if (DB_READY) {
     for (const id of ids) {
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id=${id}`;
@@ -252,7 +254,9 @@ dbTest('warm-pool claim, execRoutePrime off: its first exec waits for three read
 
 dbTest('warm-pool claim, execRoutePrime on: its first exec dials the host without waiting for the database', async () => {
   const id = await claimedFromPool(true);
-  await Bun.sleep(20);   // the row read the claim started without waiting (a client's next request is a round trip away)
+  // The row read the claim started without waiting (a client's next request is a round trip away).
+  for (let i = 0; i < 100 && !__sbxCachedForTests(id); i++) await Bun.sleep(5);
+  expect(__sbxCachedForTests(id)).toBe(true);
   const { rt, trace } = await firstExec(id);
   expect(trace).not.toContain('host_region');
   expect(trace).not.toContain('SELECT h.public_ip');
