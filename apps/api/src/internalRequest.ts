@@ -12,11 +12,23 @@ const identities = new WeakMap<Request, AuthCtx>();
 /** The host internal requests are addressed to: never an S3 host, never a preview host. */
 export const INTERNAL_ORIGIN = 'http://cp.internal';
 
-export function internalRequest(path: string, init: RequestInit, auth: AuthCtx): Request {
+const auditedBySender = new WeakSet<Request>();
+
+/**
+ * `auditedBySender`: the sender writes the audit row for this request itself
+ * (one DeleteObjects row for up to 1000 per-key deletes, api/volumeS3.ts), so
+ * the route's own audit() writes none (audit.ts). Like the identity, it rides
+ * on the Request object: no header or caller outside this process can set it.
+ */
+export function internalRequest(path: string, init: RequestInit, auth: AuthCtx, opts: { auditedBySender?: boolean } = {}): Request {
   const req = new Request(INTERNAL_ORIGIN + path, init.body instanceof ReadableStream ? { ...init, duplex: 'half' } as RequestInit : init);
   identities.set(req, auth);
+  if (opts.auditedBySender) auditedBySender.add(req);
   return req;
 }
 
 /** The identity an internal request was sent with; undefined for every request from outside. */
 export const internalAuth = (req: Request): AuthCtx | undefined => identities.get(req);
+
+/** True only for an internal request whose sender writes its audit row. */
+export const isAuditedBySender = (req: Request): boolean => auditedBySender.has(req);

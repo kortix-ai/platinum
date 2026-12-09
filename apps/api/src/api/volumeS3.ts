@@ -25,6 +25,7 @@ import { authenticateApiKeyPrefix, type AuthCtx } from '../auth';
 import { db } from '../db/client';
 import { apiKeys, volumes } from '../db/schema';
 import { internalRequest } from '../internalRequest';
+import { auditAs } from '../audit';
 import { SigV4BodyError, credentialKey, parseSigV4, signingKeyIfValid, verifiedBody, type SigV4Request } from '../sigv4';
 import { orgS3WriteDecision } from '../writeLimit';
 import { scopeAllows } from '../scopes';
@@ -222,7 +223,7 @@ async function liveVolume(ctx: Ctx): Promise<VolumeRecord> {
 const FORWARDED = ['x-pt-peer-ip', 'x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'user-agent'];
 
 /** One files-API request for this S3 call, on `bucket` (default: the call's own). */
-function api(ctx: Ctx, method: string, sub: string, query: Record<string, string | number | undefined> = {}, init: { headers?: Record<string, string>; body?: ReadableStream<Uint8Array> | Uint8Array | string | null; json?: unknown; bucket?: string } = {}): Promise<Response> {
+function api(ctx: Ctx, method: string, sub: string, query: Record<string, string | number | undefined> = {}, init: { headers?: Record<string, string>; body?: ReadableStream<Uint8Array> | Uint8Array | string | null; json?: unknown; bucket?: string; auditedBySender?: boolean } = {}): Promise<Response> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(query)) if (v !== undefined) qs.set(k, String(v));
   const headers = new Headers(ctx.fwd);
@@ -231,7 +232,7 @@ function api(ctx: Ctx, method: string, sub: string, query: Record<string, string
   if (init.json !== undefined) { body = JSON.stringify(init.json); headers.set('content-type', 'application/json'); }
   const bucket = init.bucket ?? ctx.bucket;
   const path = `/v1/volumes${bucket ? `/${encodeURIComponent(bucket)}` : ''}${sub}${qs.size ? `?${qs}` : ''}`;
-  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth))).then((res) => {
+  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth, { auditedBySender: init.auditedBySender }))).then((res) => {
     if (res.status >= 500) dispatchedCall.set(res, `${method} ${path.split('?')[0]}`);
     return res;
   });
@@ -1068,9 +1069,10 @@ async function remember(ctx: Ctx, path: string, version: string, m: S3ObjectMeta
   }
 }
 
-async function deleteOne(ctx: Ctx, key: string): Promise<void> {
+/** `inBatch`: one key of a DeleteObjects, whose one audit row deleteObjects writes. */
+async function deleteOne(ctx: Ctx, key: string, inBatch = false): Promise<void> {
   const { path } = objectPath(key);
-  const res = await api(ctx, 'DELETE', '/files', { path });
+  const res = await api(ctx, 'DELETE', '/files', { path }, { auditedBySender: inBatch });
   if (res.ok) {
     const vol = await ctx.volume().catch(() => null);
     if (vol) await forgetObjects(vol.id, [path]).catch(() => {});
@@ -1118,6 +1120,30 @@ async function deleteWriteToken(ctx: Ctx, deadline: number): Promise<void> {
   }
 }
 
+/** Keys an audit row of a DeleteObjects names; the counts cover all of them. */
+const DELETE_AUDIT_KEYS = 10;
+
+/**
+ * One audit row for a DeleteObjects, not one per key: at the org's S3 write
+ * budget a row per key was ~1,900 rows/s, past what the per-org retention trims
+ * (auditRetention.ts). Its per-key deletes write none of their own (deleteOne).
+ */
+async function auditDeleteObjects(ctx: Ctx, results: Array<{ key: string; err: S3Err | null }>): Promise<void> {
+  const errors: Record<string, number> = {};
+  let failed = 0;
+  for (const r of results) if (r.err) { failed++; errors[r.err.code] = (errors[r.err.code] ?? 0) + 1; }
+  const vol = await ctx.volume().catch(() => null);
+  await auditAs(ctx.auth, ctx.fwd, 'volume.file.remove', {
+    resourceType: 'volume', resourceId: vol?.id ?? null,
+    status: failed === results.length ? 'error' : 'ok',
+    metadata: {
+      s3: 'DeleteObjects', bucket: ctx.bucket, keys: results.length, deleted: results.length - failed, failed,
+      ...(failed ? { errors } : {}),
+      paths: results.slice(0, DELETE_AUDIT_KEYS).map((r) => `/${r.key}`),
+    },
+  });
+}
+
 async function deleteObjects(ctx: Ctx): Promise<Response> {
   const xml = await smallBody(ctx);
   if (!/<Delete[\s>]/.test(xml)) throw new S3Err(400, 'MalformedXML', 'the body is not a <Delete> document');
@@ -1145,13 +1171,14 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
           objectPath(results[i]!.key);
           if (ctx.grant && !grantReaches(ctx.grant, results[i]!.key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
           await gate(Math.floor(i / DELETE_KEYS_PER_TOKEN));
-          await deleteOne(ctx, results[i]!.key);
+          await deleteOne(ctx, results[i]!.key, true);
         } catch (e) {
           results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(DELETES_IN_FLIGHT, keys.length) }, worker));
+    await auditDeleteObjects(ctx, results);
     let out = `<DeleteResult xmlns="${NS}">`;
     for (const r of results) {
       if (r.err) out += `<Error>${el('Key', r.key)}${el('Code', r.err.code)}${el('Message', r.err.message)}</Error>`;

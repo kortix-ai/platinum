@@ -19,6 +19,7 @@ const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
 const { volumesRoute } = await import('./volumes');
 const { volumeS3Front, volumeS3Credential } = await import('./volumeS3');
 const { internalAuth } = await import('../internalRequest');
+const { auditSafetyNet, flushAudit } = await import('../audit');
 const { checksumOf } = await import('../s3Checksum');
 
 const pg = intPg();
@@ -36,6 +37,7 @@ app.use('/v1/*', async (c, next) => {
   c.set('auth', a);
   await next();
 });
+app.use('/v1/*', auditSafetyNet);
 app.route('/v1/volumes', volumesRoute);
 
 async function orgWithKey(): Promise<{ org: string; keyId: string; s3: InstanceType<typeof AwsClient> }> {
@@ -251,6 +253,39 @@ dbTest('DeleteObjects draws one S3 write per 10 keys: past the burst a block wai
   expect(took).toBeGreaterThanOrEqual(1500);
   expect((await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text())).not.toContain('<Key>k/');
 }, 60_000);
+
+dbTest('a 1000-key DeleteObjects writes one audit row, not one per key; a single DeleteObject still writes its own', async () => {
+  if (!hasGo) return;
+  const { org, s3 } = await orgWithKey();
+  const b = `s3delaudit-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const keys = Array.from({ length: 1000 }, (_, i) => `k/${String(i).padStart(4, '0')}`);
+  const removes = async () => {
+    await flushAudit();
+    return await pg`SELECT status, metadata FROM audit_events WHERE org_id = ${org} AND action = 'volume.file.remove' ORDER BY created_at` as any[];
+  };
+  await withS3WriteBudget(100_000, 100_000, async () => {
+    for (let i = 0; i < keys.length; i += 50) {
+      const r = await Promise.all(keys.slice(i, i + 50).map((k) => call(s3, 'PUT', `/${b}/${k}`, { body: k })));
+      expect(r.map((x) => x.status)).toEqual(r.map(() => 200));
+    }
+    expect((await call(s3, 'PUT', `/${b}/single`, { body: 'x' })).status).toBe(200);
+    const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
+    expect(r.status).toBe(200);
+    expect((await r.text()).match(/<Deleted>/g)?.length).toBe(1000);
+  });
+  // Before: 1000 rows, one per internal delete.
+  const rows = await removes();
+  expect(rows.length).toBe(1);
+  expect(rows[0].status).toBe('ok');
+  expect(rows[0].metadata).toMatchObject({ s3: 'DeleteObjects', keys: 1000, deleted: 1000, failed: 0 });
+  expect(rows[0].metadata.paths).toEqual(keys.slice(0, 10).map((k) => `/${k}`));
+  // An external request cannot ask for the skip: a plain DeleteObject audits as before.
+  expect((await call(s3, 'DELETE', `/${b}/single`, { headers: { 'x-pt-audited-by-sender': '1' } })).status).toBe(204);
+  const after = await removes();
+  expect(after.length).toBe(2);
+  expect(after[1].metadata).toMatchObject({ path: '/single' });
+}, 180_000);
 
 dbTest('DeleteObjects: keys whose block still waits for the budget at the deadline answer SlowDown and are not deleted', async () => {
   if (!hasGo) return;
