@@ -6231,14 +6231,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // An org with windows only has nothing pooled outside them: no claim, so no admission lock taken for nothing.
       // Only as many claims at once as the keeper last found ready (sandboxPool.ts claimSlot): the rest go on at once.
       const slot = claimMayFind(auth.orgId, bucket, Date.now()) ? claimSlot(auth.orgId, bucket) : null;
-      const claimed = !slot ? null : await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
+      let claimed: Awaited<ReturnType<typeof claimPooledSandbox>> = null;
+      // Given back on every way out, a throw while the claim's own inputs are read included.
+      if (slot) try { claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
         name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
         autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
         autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
         caps: effectiveOrgPool(auth.orgId, await regionSupply()),
         withRoute: execRoutePrimeEnabled(auth.orgId),
       }).catch((e) => { console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
-      slot?.done(!!claimed);
+      } finally { slot.done(!!claimed); }
       if (claimed) {
         timing.mark('pool_claim');
         // A row cached while it was pooled would answer the caller's first exec or files 404 (pooledBrowserSandbox).

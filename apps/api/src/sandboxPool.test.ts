@@ -4,8 +4,9 @@ import { describe, expect, test } from 'bun:test';
 import {
   bucketKey, parseBucketKey, poolRefusal, wantedBuckets, retireReason, fillsNeeded, validBucket,
   DEMAND_MS, MAX_BUCKETS, POOL_TTL_MS, type Bucket, type PooledSandbox,
-  publishReady, claimSlot, __resetSandboxPoolForTests,
+  publishReady, claimSlot, fillDone, __resetSandboxPoolForTests,
 } from './sandboxPool';
+import { K, __setConfigValueForTest } from './config';
 
 const plain = { idempotencyKey: false, service: false, query: false };
 const B: Bucket = { templateId: 'tpl_01M97NVXYMJ9CAHJ6AMCV1F33M', cpu: 8, ramMb: 16384, diskGb: 20, region: 'us-east' };
@@ -151,10 +152,15 @@ describe('claimSlot', () => {
   const pooled = (n: number, over: Partial<{ state: string; key: string; orgId: string }> = {}) =>
     Array.from({ length: n }, () => ({ orgId: org, key, state: 'running', ...over }));
 
-  test('no count yet (a non-leader, or before the first pass): every create may try', () => {
+  test('no count yet (a non-leader, or before the first pass): at most the org\'s pool size at once', () => {
     __resetSandboxPoolForTests();
-    const slots = Array.from({ length: 5 }, () => claimSlot(org, B, 1_000));
-    expect(slots.every((s) => s !== null)).toBe(true);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 3 } });
+    try {
+      const slots = Array.from({ length: 5 }, () => claimSlot(org, B, 1_000));
+      expect(slots.map((s) => s !== null)).toEqual([true, true, true, false, false]);
+      slots[0]!.done(false);
+      expect(claimSlot(org, B, 1_000)).not.toBeNull();
+    } finally { __setConfigValueForTest(K.ORG_OVERRIDES, undefined); }
   });
 
   test('2 ready: 2 claims at once, the third goes on at once; a claim that took one leaves 1', () => {
@@ -177,11 +183,23 @@ describe('claimSlot', () => {
     expect(claimSlot(org, B, 1_100)).toBeNull();
   });
 
-  test('a count older than 10 s is no count: every create may try again', () => {
+  test('a count older than 10 s is no count: the org\'s pool size bounds the claims again', () => {
+    __resetSandboxPoolForTests();
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 1 } });
+    try {
+      publishReady([], 1_000);
+      expect(claimSlot(org, B, 1_100)).toBeNull();
+      expect(claimSlot(org, B, 11_001)).not.toBeNull();
+      expect(claimSlot(org, B, 11_001)).toBeNull();
+    } finally { __setConfigValueForTest(K.ORG_OVERRIDES, undefined); }
+  });
+
+  test('a fill that comes up counts at once, before the next pass', () => {
     __resetSandboxPoolForTests();
     publishReady([], 1_000);
     expect(claimSlot(org, B, 1_100)).toBeNull();
-    expect(claimSlot(org, B, 11_001)).not.toBeNull();
+    fillDone(org, B);
+    expect(claimSlot(org, B, 1_200)).not.toBeNull();
   });
 
   test('done() twice counts once', () => {

@@ -169,10 +169,9 @@ dbTest('with the keeper\'s count of 1 ready, 8 creates at once send 1 claim, not
   const id = await pooled();
   const claim = spyOn(poolModule, 'claimPooledSandbox');
   try {
-    // No count (before any keeper pass): every create tries, as before.
+    // No count (before any keeper pass): claims bounded by the pool's size (2), and the one ready is taken.
     const before = await Promise.all(Array.from({ length: 8 }, () => post({ template: tpl })));
     expect(before.filter((r) => r.body?.via === 'pool').map((r) => r.body.id)).toEqual([id]);
-    expect(claim.mock.calls.length).toBe(8);
     // The keeper's pass: 1 ready. Only 1 of 8 tries; it takes it.
     const again = await pooled();
     publishReady(await pooledSandboxes([org]));
@@ -180,6 +179,27 @@ dbTest('with the keeper\'s count of 1 ready, 8 creates at once send 1 claim, not
     const after = await Promise.all(Array.from({ length: 8 }, () => post({ template: tpl })));
     expect(after.map((r) => r.status), JSON.stringify(after.map((r) => r.body?.code ?? r.body?.error ?? r.body?.via))).toEqual(Array(8).fill(201));
     expect(after.filter((r) => r.body?.via === 'pool').map((r) => r.body.id)).toEqual([again]);
+    expect(claim.mock.calls.length).toBe(1);
+  } finally { claim.mockRestore(); }
+});
+
+dbTest('the keeper\'s own pass publishes the count: a retiring pooled sandbox and one of another pool are not counted', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 3, inflight: 1000, spawnBurst: 1000, spawnRatePerS: 1000, spawnIpBurst: 1000, spawnIpRatePerS: 1000 } });
+  await post({ template: tpl });   // notes the bucket, so the keeper wants it
+  await flushDemand();
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+  const ready = await pooled();
+  const retiring = await pooled();
+  await pg`UPDATE sandboxes SET metadata = metadata || '{"pool_retiring": true}'::jsonb WHERE id = ${retiring}`;
+  const elsewhere = await pooled();
+  await pg`UPDATE sandboxes SET pool = 'another-pool' WHERE id = ${elsewhere}`;
+  // Fills fail here (none comes up), so only what the pass read is counted; retires are left to the claim's own rules.
+  await keepSandboxPoolsOnce({ fill: async () => { throw new Error('no fills in this test'); }, retire: async () => false, room: async () => ({ allocatable: 1000, free: 1000 }) });
+  const claim = spyOn(poolModule, 'claimPooledSandbox');
+  try {
+    const rs = await Promise.all(Array.from({ length: 6 }, () => post({ template: tpl })));
+    expect(rs.every((r) => r.status === 201)).toBe(true);
+    expect(rs.filter((r) => r.body?.via === 'pool').map((r) => r.body.id)).toEqual([ready]);
     expect(claim.mock.calls.length).toBe(1);
   } finally { claim.mockRestore(); }
 });
@@ -324,6 +344,8 @@ dbTest('a burst of 100 plain creates at once: from the pool each answers within 
   const regular = await burst();
   await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
   for (let i = 0; i < 100; i++) await pooled();
+  // The keeper's pass sees the 100 (claimSlot lets as many claims fly as it counted).
+  publishReady(await pooledSandboxes([org]));
   const pool = await burst();
   const ok = (rs: typeof pool) => rs.filter((r) => r.status === 201).map((r) => r.ms);
   console.log(`[sandbox-pool] 100 at once, local Postgres: regular path ${ok(regular).length} created, p50 ${pct(ok(regular), 0.5)} ms p95 ${pct(ok(regular), 0.95)} ms; `

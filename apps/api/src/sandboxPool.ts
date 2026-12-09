@@ -143,9 +143,9 @@ export function claimMayFind(orgId: string, b: Bucket, now: number): boolean {
 // for nothing once the 4 were gone: prod 2026-12-09, 100 creates at once of a bench org with a pool of 4, the
 // claim attempt (in [create-timing] p_mounts) p50 709 ms, p90 755 ms, and each waiting claim held one of the request
 // pool's connections. With a count in hand, only as many claims as there are ready sandboxes go out at once; the
-// rest take the regular path at once. An undercount (a fill finished since the pass) only sends a create down the
-// regular path; no count, or one older than READY_FRESH_MS (not the leader, a stalled keeper): every create tries
-// to claim, as before.
+// rest take the regular path at once. A fill that comes up adds itself (fillDone), so the count lags only claims
+// made by another process. No count, or one older than READY_FRESH_MS (not the leader, a stalled keeper): at most
+// as many claims at once as the bucket can hold (claimCap: the org's size, or an open window's), never more.
 const READY_FRESH_MS = 10_000;
 const ready = new Map<string, number>();
 let readyAt = 0;
@@ -153,11 +153,12 @@ const claimsInFlight = new Map<string, number>();
 const readyKey = (orgId: string, key: string) => `${orgId} ${key}`;
 
 /** The keeper's pass: the ready pooled sandboxes it keeps, by org and bucket. */
-export function publishReady(kept: Array<{ orgId: string; key: string; state: string }>, now = Date.now()): void {
+export function publishReady(kept: Array<{ orgId: string; key: string; state: string; retiring?: boolean }>, now = Date.now()): void {
   ready.clear();
   for (const p of kept) {
-    // The claim's own rule (claimPooledSandbox: state = 'running'), nothing more.
-    if (p.state !== 'running') continue;
+    // The claim's own rule (claimPooledSandbox: running, not being retired). The keeper's kept list has already
+    // left out what it retires now, a sandbox filled under another pool among them.
+    if (p.state !== 'running' || p.retiring) continue;
     const k = readyKey(p.orgId, p.key);
     ready.set(k, (ready.get(k) ?? 0) + 1);
   }
@@ -170,9 +171,9 @@ export function publishReady(kept: Array<{ orgId: string; key: string; state: st
  */
 export function claimSlot(orgId: string, b: Bucket, now = Date.now()): { done(claimed: boolean): void } | null {
   const k = readyKey(orgId, bucketKey(b));
-  const known = readyAt > 0 && now - readyAt < READY_FRESH_MS ? (ready.get(k) ?? 0) : null;
+  const known = readyAt > 0 && now - readyAt < READY_FRESH_MS ? (ready.get(k) ?? 0) : claimCap(orgId, b, now);
   const flying = claimsInFlight.get(k) ?? 0;
-  if (known !== null && flying >= known) return null;
+  if (flying >= known) return null;
   claimsInFlight.set(k, flying + 1);
   let settled = false;
   return {
@@ -184,6 +185,22 @@ export function claimSlot(orgId: string, b: Bucket, now = Date.now()): { done(cl
       if (claimed && ready.has(k)) ready.set(k, Math.max(0, ready.get(k)! - 1));
     },
   };
+}
+
+/** The most pooled sandboxes this bucket can hold now: the org's own size, or an open window's for its template. */
+export function claimCap(orgId: string, b: Bucket, now = Date.now()): number {
+  let cap = sandboxWarmPoolSize(orgId);
+  for (const w of poolWindows(orgId)) {
+    if (w.template === b.templateId && windowStart(w, now, WINDOW_GRACE_MS) !== null) cap = Math.max(cap, w.size);
+  }
+  return cap;
+}
+
+/** A fill of this bucket came up (the keeper's create answered running): one more ready to claim. */
+export function fillDone(orgId: string, b: Bucket): void {
+  if (!readyAt) return;
+  const k = readyKey(orgId, bucketKey(b));
+  ready.set(k, (ready.get(k) ?? 0) + 1);
 }
 
 /** Whether the org has a pool: its own size above 0, or a window. Its plain creates note their buckets; its keeper keeps it. */
@@ -425,17 +442,19 @@ type SQL = ReturnType<typeof sql>;
 // ── the keeper ──────────────────────────────────────────────────────────────
 
 /** A pooled sandbox as the keeper sees it. `cpu`: its size; `placed`: on a host, so in its allocation. */
-export type PooledSandbox = { id: string; orgId: string; key: string; state: string; createdAt: Date; cpu?: number; placed?: boolean; pool?: string | null };
+export type PooledSandbox = { id: string; orgId: string; key: string; state: string; createdAt: Date; cpu?: number; placed?: boolean; pool?: string | null;
+  /** Marked by a retire in flight (retirePooled): no claim takes it. */
+  retiring?: boolean };
 
 /** The pooled sandboxes of these orgs only (the granted ones, and those that noted demand lately, whose
  *  leftovers a lost grant leaves): read through the org's live-row index, never a scan of every sandbox. */
 export async function pooledSandboxes(orgIds: string[]): Promise<PooledSandbox[]> {
   if (!orgIds.length) return [];
   const rows = await db.execute(sql`
-    SELECT id, org_id, metadata->>'pool_key' AS key, state, created_at, cpu, host_id IS NOT NULL AS placed, pool FROM sandboxes
+    SELECT id, org_id, metadata->>'pool_key' AS key, state, created_at, cpu, host_id IS NOT NULL AS placed, pool, metadata ? 'pool_retiring' AS retiring FROM sandboxes
      WHERE org_id IN (${sql.join(orgIds.map((o) => sql`${o}`), sql`, `)}) AND deleted_at IS NULL
-       AND metadata->>'pool' = 'true' AND metadata ? 'pool_key'`) as Array<{ id: string; org_id: string; key: string; state: string; created_at: Date | string; cpu: number; placed: boolean; pool: string | null }>;
-  return rows.map((r) => ({ id: r.id, orgId: r.org_id, key: r.key, state: r.state, createdAt: new Date(r.created_at), cpu: Number(r.cpu), placed: !!r.placed, pool: r.pool ?? null }));
+       AND metadata->>'pool' = 'true' AND metadata ? 'pool_key'`) as Array<{ id: string; org_id: string; key: string; state: string; created_at: Date | string; cpu: number; placed: boolean; pool: string | null; retiring: boolean }>;
+  return rows.map((r) => ({ id: r.id, orgId: r.org_id, key: r.key, state: r.state, createdAt: new Date(r.created_at), cpu: Number(r.cpu), placed: !!r.placed, pool: r.pool ?? null, retiring: !!r.retiring }));
 }
 
 /** Why the keeper deletes a pooled sandbox now, or null to keep it. `poolOf`: the org's placement pool now
@@ -632,7 +651,7 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
       bump(orgInflight, orgId, 1); bump(bucketInflight, k, 1); all++; started++;
       if (wk) { bump(windowFills, wk, 1); windowFillsDirty = true; }
       void deps.fill(orgId, bucket)
-        .then((id) => { if (id) backoff.delete(k); else throw new Error('no sandbox'); })
+        .then((id) => { if (id) { backoff.delete(k); fillDone(orgId, bucket); } else throw new Error('no sandbox'); })
         .catch((e) => {
           // Its count back: a window's allowance is for sandboxes made, not attempts.
           if (wk) { bump(windowFills, wk, -1); windowFillsDirty = true; }
