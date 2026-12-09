@@ -89,15 +89,17 @@
 //     that window.
 //   - A regional failure that says nothing was made sends the create, as the
 //     caller wrote it, to the default host once, within the call's deadline
-//     (learnedCreateFallback): a host it could not connect to (marked down); a
-//     5xx the server marked retryable (Should-Retry: true, retryable: true) or
-//     a 503 refusal with its own code (no_capacity…); region_not_enabled, an
-//     unknown region, or a template not resident there (these three also
-//     forget the learned region: the default host decides again). Any other
-//     5xx (a 500 after the create was saved, an edge's 502 when the API died
-//     mid-request, a 504), a dropped connection after the request went out (the
-//     host is skipped after it), a timeout, and every other 4xx stand, as for
-//     any create: the default host would have sent it to the same region.
+//     (learnedCreateFallback): a host it could not connect to (marked down);
+//     region_not_enabled, an unknown region, or a template not resident there
+//     (these three also forget the learned region: the default host decides
+//     again); and, unless the caller set `retries: 0`, a 5xx the server marked
+//     retryable (Should-Retry: true, retryable: true) or a 503 whose code is
+//     answered only before a create makes anything (REFUSED_BEFORE_CREATE).
+//     Any other 5xx (a 500 or a 503 unavailable after the create was saved, an
+//     edge's 502 when the API died mid-request, a 504), a dropped connection
+//     after the request went out (the host is skipped after it), a timeout, and
+//     every other 4xx stand, as for any create: the default host would have
+//     sent it to the same region.
 //   - What was learned can be stale for up to its TTL: an organization's
 //     default browser region changed, a template moved, or a session token
 //     (not a pt_live_ key) switched its active organization. A session token's
@@ -293,13 +295,38 @@ export function callerTag(token: string): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 
+// 503 codes the API answers to a sandbox or browser create only before it made
+// anything, each checked in apps/api/src (2026-12-09). Any other code stands.
+//   capacity                      api/sandboxes.ts no_capacity: set in the spawn transaction before the
+//                                 sandbox INSERT, or after the transaction rolled back (PTA03); a browser
+//                                 create passes it on only when no sandbox exists (browsers/service.ts,
+//                                 "Refused before any sandbox existed": its row is deleted)
+//   spawn_busy                    spawnAdmission.ts SpawnBusyError, before the spawn transaction
+//   creation_disabled             api/sandboxes.ts operator kill switch, before anything
+//   network_policy_unsupported    api/sandboxes.ts policy_unsupported, before the INSERT ("was NOT created")
+//   secrets_unsupported_host      api/sandboxes.ts secrets_unsupported, before the INSERT ("was NOT created")
+//   overloaded                    server.ts admission shed and authSemaphore.ts: before any handler runs
+//   auth_unavailable              auth.ts session lookup (AuthUnavailableError): before any handler runs
+//   browser_template_unavailable  browsers/service.ts readyTemplate, before the browser row exists
+//   browser_recording_unavailable browsers/service.ts, before the browser row exists
+// Never: unavailable (a lost COMMIT ack lands there with the sandbox committed),
+// tcp_ports_exhausted, browser_not_ready.
+export const REFUSED_BEFORE_CREATE: ReadonlySet<string> = new Set([
+  'capacity', 'spawn_busy', 'creation_disabled', 'network_policy_unsupported', 'secrets_unsupported_host',
+  'overloaded', 'auth_unavailable', 'browser_template_unavailable', 'browser_recording_unavailable',
+]);
+
 /**
  * What a learned create (one the SDK sent to a regional host with the learned
  * region named) does after it failed there, or null when the failure stands.
  * `resend`: send the caller's own body to the default host once. `down`: skip
- * the host for DOWN_MS. `forget`: drop the learned region.
+ * the host for DOWN_MS. `forget`: drop the learned region. `mayRetry`: false
+ * when the caller turned retries off (`retries: 0`): then no 5xx is sent again;
+ * a connection that never opened and a refusal of the region the SDK itself
+ * added still are, since nothing was made and the default host would have
+ * served the create as the caller wrote it.
  */
-export function learnedCreateFallback(e: unknown): RegionalVerdict | null {
+export function learnedCreateFallback(e: unknown, mayRetry = true): RegionalVerdict | null {
   if (!(e instanceof PlatinumError) || e instanceof PlatinumTimeoutError) return null;
   if (e instanceof PlatinumConnectionError) {
     if (/aborted by caller/.test(e.message)) return null;
@@ -319,16 +346,21 @@ export function learnedCreateFallback(e: unknown): RegionalVerdict | null {
   }
   if (e.status === 409 && e.code === 'cross_region_in_process') return { resend: true, down: false, forget: true };
   // A 5xx only when the server said nothing was made: it told the client to
-  // retry (Should-Retry: true, or retryable: true), or refused with a 503 and a
-  // code of its own (no_capacity and the like: a refusal before any work).
-  // Any other 5xx may follow a create that was saved: api/sandboxes.ts commits
-  // a sandbox and can still answer 500 (2026-11-13), and the edge answers 502
-  // when the API process dies mid-request (a blue-green swap). Sent again, the
-  // default host would forward it to the same region and make a second one; it
-  // stands, as the same create sent to the default host would.
+  // retry (Should-Retry: true, or retryable: true), or refused with a 503 whose
+  // code it answers only before a create makes anything (REFUSED_BEFORE_CREATE).
+  // Every 503 carries a code (apiError.ts ensureErrorCode), and some come after
+  // the create was saved: tcp_ports_exhausted ("created without its
+  // exposures"), browser_not_ready (the browser is kept), unavailable (a lost
+  // COMMIT ack, the sandbox committed). A 500 can follow a saved create too
+  // (api/sandboxes.ts, 2026-11-13), and the edge answers 502 when the API
+  // process dies mid-request. Sent again, the default host would forward the
+  // create to the same region and make a second one: those stand, as the same
+  // create sent to the default host would. With retries off (`mayRetry`), no
+  // 5xx is sent again at all.
   if (e.status >= 500) {
+    if (!mayRetry) return null;
     const told = toldToRetry(e);
-    const refused = told === undefined && e.status === 503 && typeof e.code === 'string' && e.code !== '';
+    const refused = told === undefined && e.status === 503 && e.code !== undefined && REFUSED_BEFORE_CREATE.has(e.code);
     return told === true || refused ? { resend: true, down: false, forget: false } : null;
   }
   return null;

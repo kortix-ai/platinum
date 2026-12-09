@@ -1156,8 +1156,9 @@ export class Platinum {
         // retries below. A learned create goes there as the caller wrote it.
         // A caller whose own signal fired (a raw read's deadline, a cancel) made
         // this failure: it says nothing about the host, and resending is moot.
+        let stands = false;
         if (routes && origin !== routes.home && !opts?.signal?.aborted) {
-          const verdict = learned ? learnedCreateFallback(e)
+          const verdict = learned ? learnedCreateFallback(e, retries > 0)
             : regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path), routed: routedId(path) !== null });
           if (verdict) {
             routes.failed(origin, path, verdict);
@@ -1168,9 +1169,14 @@ export class Platinum {
               continue;
             }
           }
+          // A learned create's 5xx that learnedCreateFallback lets stand may have
+          // made the sandbox or browser (a 503 tcp_ports_exhausted, unavailable,
+          // browser_not_ready, a 500): the retries below would send it again to
+          // the same host and make a second one.
+          if (learned && !verdict?.resend && e instanceof PlatinumError && e.status >= 500) stands = true;
         }
         // A signal the caller already fired fails every resend at once: stop here.
-        if (attempt < retries && !opts?.signal?.aborted && shouldRetry(e, method)) {
+        if (!stands && attempt < retries && !opts?.signal?.aborted && shouldRetry(e, method)) {
           const wait = retryDelayMs(e, attempt++);
           if (retryRuntime.now() + wait <= deadline && await retryRuntime.sleep(wait, opts?.signal)) continue;
         }

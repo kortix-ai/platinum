@@ -17,6 +17,7 @@ const hits = { home: [] as string[], regional: [] as string[] };
 let forwards = 0;
 let regionalStatus = 0;     // when set, the regional EDGE answers every client request with it (no Platinum code)
 let cpStatus = 0;           // when set, the regional CONTROL PLANE answers every request with it (a Platinum code)
+let cpCode = 'no_capacity'; // the code it answers with
 let seq = 0;
 // Where a create that names no region lands, read alike by both control planes (the server's config):
 // the organization's default browser region, and each template's region. Unset: the serving control plane's.
@@ -49,7 +50,7 @@ function controlPlane(mine: 'eu-west' | 'us-east', log: string[]) {
       return new Response(`<html>${regionalStatus} Bad Gateway</html>`, { status: regionalStatus, headers: { 'content-type': 'text/html' } });
     }
     // The regional control plane itself refusing: every caller, forwarded or not, gets the same answer.
-    if (mine === 'us-east' && cpStatus) return json(cpStatus, { code: 'no_capacity', error: 'no placeable host' });
+    if (mine === 'us-east' && cpStatus) return json(cpStatus, { code: cpCode, error: 'no placeable host' });
     if (url.pathname === '/v1/regions') return json(200, [{ region: 'eu-west', label: 'EU West', api_url: HOME }, { region: 'us-east', label: 'US East', api_url: PUBLIC_REGIONAL }]);
     const m = /^\/v1\/(sandboxes|browsers)(?:\/([^/]+))?(\/.*)?$/.exec(url.pathname);
     if (!m) return json(404, { code: 'not_found' });
@@ -109,7 +110,7 @@ beforeEach(() => {
   __resetRegionalRoutes();
   hits.home.length = 0; hits.regional.length = 0;
   forwards = 0; regionalStatus = 0; cpStatus = 0;
-  browserDefault = null; usGranted = true; saveThen500 = false;
+  browserDefault = null; usGranted = true; saveThen500 = false; cpCode = 'no_capacity';
   PUBLIC_REGIONAL = REGIONAL;
 });
 
@@ -267,13 +268,25 @@ describe('creates that name no region, two hosts', () => {
     expect(forwards).toBe(1);
   });
 
-  test("the us-east control plane refuses with its own 503 (nothing made): the create goes home once, which forwards it to the same refusal", async () => {
+  test("the us-east control plane refuses with 503 capacity (nothing made): the create goes home, which forwards it to the same refusal", async () => {
     browserDefault = 'us-east';
-    const c = client();
+    const c = client({ retries: 1 });
     await c.browsers.create();
-    cpStatus = 503;
-    await expect(c.browsers.create()).rejects.toMatchObject({ status: 503, code: 'no_capacity' });
-    expect(hits.home.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers', 'POST /v1/browsers']);
+    cpStatus = 503; cpCode = 'capacity';
+    const before = hits.regional.length;
+    await expect(c.browsers.create()).rejects.toMatchObject({ status: 503, code: 'capacity' });
+    expect(hits.home.filter((h) => h.startsWith('POST')).length).toBeGreaterThanOrEqual(2);
+    expect(forwards).toBeGreaterThanOrEqual(2);
+    expect(hits.regional.length).toBeGreaterThan(before);
+  });
+
+  test('retries: 0: the same refusal stands on the regional host; nothing is sent again', async () => {
+    browserDefault = 'us-east';
+    const c = client();                                   // retries: 0
+    await c.browsers.create();
+    cpStatus = 503; cpCode = 'capacity';
+    await expect(c.browsers.create()).rejects.toMatchObject({ status: 503, code: 'capacity' });
+    expect(hits.home.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers']);
   });
 
   test('the organization lost its us-east grant: the learned create is refused there, goes home region-less, lands in eu-west, and that is learned', async () => {
