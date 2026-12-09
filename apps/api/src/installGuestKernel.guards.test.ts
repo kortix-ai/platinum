@@ -57,7 +57,10 @@ test('host.env carries the fleet guest kernel for the host-agent remediation', (
  * Runs the stage for real against a temp _kernel dir: kernel-lib.sh is the real
  * one, get-vmlinux.sh is a stub that records how it was called.
  */
-function runStage(setup: (d: { inst: string; k: string }) => void) {
+function runStage(
+  setup: (d: { inst: string; k: string }) => void,
+  opts: { prelude?: string; getVmlinux?: string; grubDefault?: string; bootKver?: string } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), 'pt-4b-'));
   const inst = join(root, 'inst');
   const k = join(root, '_kernel');
@@ -66,10 +69,15 @@ function runStage(setup: (d: { inst: string; k: string }) => void) {
   mkdirSync(k, { recursive: true });
   cpSync(join(import.meta.dir, '..', '..', '..', 'infra', 'scripts', 'kernel-lib.sh'), join(inst, 'infra', 'scripts', 'kernel-lib.sh'));
   writeFileSync(join(inst, 'infra', 'scripts', 'get-vmlinux.sh'),
-    'echo "GETVMLINUX kver=$PT_GUEST_KVER file=$PT_GUEST_KERNEL_FILE dest=$1"\n');
+    'echo "GETVMLINUX kver=${PT_GUEST_KVER:-} file=${PT_GUEST_KERNEL_FILE:-} dest=$1"\n' + (opts.getVmlinux ?? ''));
+  // Its own GRUB file and /boot: the stage must never read the test machine's.
+  writeFileSync(join(root, 'grub'), opts.grubDefault ? `GRUB_DEFAULT="${opts.grubDefault}"\n` : '');
+  mkdirSync(join(root, 'boot'));
+  if (opts.bootKver) writeFileSync(join(root, 'boot', `vmlinuz-${opts.bootKver}`), '');
   setup({ inst, k });
-  const script = `set -eu\nstage() { :; }\nINSTALL_DIR=${JSON.stringify(inst)}\n` +
-    guestKernelStage().replaceAll('/var/platinum/data/templates/_kernel', k);
+  const script = `set -euo pipefail\nstage() { :; }\nINSTALL_DIR=${JSON.stringify(inst)}\n${opts.prelude ?? ''}\n` +
+    guestKernelStage().replaceAll('/var/platinum/data/templates/_kernel', k)
+      .replaceAll('/etc/default/grub', join(root, 'grub')).replaceAll('"/boot/', `"${root}/boot/`);
   const r = Bun.spawnSync(['bash', '-c', script], { cwd: inst });
   const out = r.stdout.toString() + r.stderr.toString();
   const files = readdirSync(k).sort();
@@ -179,4 +187,90 @@ test('the guest-kernel stage is valid bash', () => {
   const r = Bun.spawnSync(['bash', '-n'], { stdin: new TextEncoder().encode(stage) });
   expect(r.stderr.toString()).toBe('');
   expect(r.exitCode).toBe(0);
+});
+
+// No dist/vmlinux on the control plane: the bundle carries none, and the installer used
+// to stage this host's own PINNED kernel. Prod 2026-12-09: two hosts pinned to
+// 6.8.0-151 staged it as their guest kernel on a fleet that runs 6.8.0-88, and the
+// guest-kernel gate would have refused them every template. The control plane now
+// names the fleet's kernel (FLEET_GUEST_KVER) and how many ready hosts it has.
+// A version no test machine runs, so a host-kernel fallback can never pass by luck.
+const FLEET = '6.8.0-77-fleettest';
+
+test('the installer carries the fleet guest kernel and host count from the control plane, before stage 4b', () => {
+  const at = SRC.indexOf('stage "4b/10 guest kernel (vmlinux)"');
+  const kver = SRC.indexOf("FLEET_GUEST_KVER='${fleetKernel.kver ?? ''}'");
+  const ready = SRC.indexOf('FLEET_HOSTS=${fleetKernel.knownHosts}');
+  expect(kver).toBeGreaterThan(-1);
+  expect(ready).toBeGreaterThan(-1);
+  expect(kver).toBeLessThan(at);
+  expect(ready).toBeLessThan(at);
+  expect(SRC).toContain('const fleetKernel = await fleetGuestKernelForInstall();');
+});
+
+test('both reads select the row shape resolveFleetGuestKernel reads (guest_kernel, n)', () => {
+  const fn = SRC.slice(SRC.indexOf('async function fleetGuestKernelForInstall'), SRC.indexOf("app.get('/install.sh'"));
+  const selects = fn.match(/SELECT guest_kernel, count\(\*\)::int AS n FROM (hosts|templates)/g) ?? [];
+  expect(selects).toEqual(['SELECT guest_kernel, count(*)::int AS n FROM hosts', 'SELECT guest_kernel, count(*)::int AS n FROM templates']);
+  // The host running this installer is 'installing': counting it would make every first host look like a fleet.
+  expect(fn).toContain("WHERE state NOT IN ('gone', 'installing')");
+});
+
+test('no bundled vmlinux: the fleet guest kernel is staged, pinned, never the host\'s own', () => {
+  const r = runStage(() => {}, { prelude: `FLEET_GUEST_KVER='${FLEET}'\nFLEET_HOSTS=6` });
+  try {
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`GETVMLINUX kver=${FLEET} file= dest=${r.k}/vmlinux`);
+    expect(r.out.match(/GETVMLINUX/g)?.length).toBe(1);
+  } finally { r.cleanup(); }
+});
+
+test('no bundled vmlinux and the fleet kernel cannot be sourced: the install stops, with what to do', () => {
+  const r = runStage(() => {}, { prelude: `FLEET_GUEST_KVER='${FLEET}'\nFLEET_HOSTS=6`, getVmlinux: 'exit 1\n' });
+  try {
+    expect(r.code).toBe(16);
+    expect(r.out).toContain(`FATAL: could not stage the fleet guest kernel ${FLEET}`);
+    expect(r.out).toContain(`modules-${FLEET}.tar.zst in the control plane's dist/`);
+    expect(r.out).toContain('PT_GUEST_KERNEL_RESTAGE=1');
+    expect(r.out.match(/GETVMLINUX/g)?.length).toBe(1);
+  } finally { r.cleanup(); }
+});
+
+test('no bundled vmlinux, hosts but no known fleet kernel, or an unreadable fleet: the install stops before staging anything', () => {
+  for (const ready of ['3', '-1']) {
+    const r = runStage(() => {}, { prelude: `FLEET_GUEST_KVER=''\nFLEET_HOSTS=${ready}` });
+    try {
+      expect(r.code).toBe(16);
+      expect(r.out).not.toContain('GETVMLINUX');
+      expect(r.out).toContain('cannot name its fleet\'s guest kernel');
+    } finally { r.cleanup(); }
+  }
+});
+
+test('no bundled vmlinux and no host or template yet: the first host stages its pinned kernel and says so', () => {
+  const pinned = '6.8.0-66-firsttest';
+  const r = runStage(() => {}, {
+    prelude: `FLEET_GUEST_KVER=''\nFLEET_HOSTS=0`,
+    grubDefault: `Advanced options for Ubuntu>Ubuntu, with Linux ${pinned}`, bootKver: pinned,
+  });
+  try {
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('the first host of this deployment');
+    expect(r.out).toContain(`GETVMLINUX kver=${pinned} file= dest=${r.k}/vmlinux`);
+    expect(r.out.match(/GETVMLINUX/g)?.length).toBe(1);
+  } finally { r.cleanup(); }
+});
+
+test('the first host records the kernel it staged for host.env, on the unpinned path too', () => {
+  const r = runStage(() => {}, {
+    prelude: `FLEET_GUEST_KVER=''\nFLEET_HOSTS=0`,
+    getVmlinux: `printf '\\177ELF%2000s Linux version 6.8.0-55-unpinned (b@t) #1\\0' '' > "$1"\n`,
+  });
+  try {
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('GETVMLINUX kver= file=');
+  } finally { r.cleanup(); }
+  const stage = guestKernelStage();
+  const first = stage.slice(stage.indexOf('elif [ "${FLEET_HOSTS:-}" = 0 ]'), stage.indexOf('\n  else\n', stage.indexOf('elif [ "${FLEET_HOSTS:-}" = 0 ]')));
+  expect(first).toContain('FLEET_KVER=$(pt_guest_kver "$K/vmlinux" || true)');
 });

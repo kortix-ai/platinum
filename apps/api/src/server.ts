@@ -159,7 +159,7 @@ import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K,syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -199,7 +199,7 @@ import { buildInfo, healthHandler } from './health';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
-import { fleetModulesBundle } from './guestKernelVersion';
+import { fleetModulesBundle, resolveFleetGuestKernel } from './guestKernelVersion';
 import { hostDeployKeyStage } from './hostDeployKey';
 import { scopeServe } from './db/backgroundStatements';
 import { InternalReqStats, quietInternalRequest } from './internalReqStats';
@@ -709,6 +709,32 @@ async function cpPublicIp(): Promise<string> {
   return ip;
 }
 
+/**
+ * The fleet's guest kernel for stage 4b of /install.sh (resolveFleetGuestKernel in
+ * guestKernelVersion.ts): this control plane's hosts, not gone and not installing (the
+ * host running this installer is 'installing'), else the global templates. A failed
+ * read reports knownHosts -1 and the installer stops instead of guessing, because the
+ * guess it used to make (the host's own pinned kernel) is the one the gate refuses.
+ */
+async function fleetGuestKernelForInstall(): Promise<{ kver: string | null; knownHosts: number }> {
+  const { sql: sqlExpr } = await import('drizzle-orm');
+  const { regionScope } = await import('./regionSql');
+  const { dbGlobal } = await import('./db/global');
+  const r = await resolveFleetGuestKernel({
+    hosts: () => db.execute(sqlExpr`
+      SELECT guest_kernel, count(*)::int AS n FROM hosts
+       WHERE state NOT IN ('gone', 'installing') AND ${regionScope(sqlExpr`region`)}
+       GROUP BY guest_kernel`),
+    templates: () => dbGlobal.execute(sqlExpr`
+      SELECT guest_kernel, count(*)::int AS n FROM templates
+       WHERE state = 'ready'
+       GROUP BY guest_kernel`),
+    unreported: () => cfgString(K.UNREPORTED_GUEST_KERNEL),
+  });
+  if (r.knownHosts < 0) console.warn("[install.sh] could not read the fleet's guest kernel: the installer will stop at stage 4b unless the bundle carries a vmlinux");
+  return r;
+}
+
 app.get('/install.sh', async (c) => {
   // AUTH FIRST — before any process.env secret is read and before cpPublicIp()
   // does its outbound fetch. This script embeds the fleet S3 access/secret pair,
@@ -750,6 +776,8 @@ app.get('/install.sh', async (c) => {
   // setup-vsock-rpc.sh also firewalls it to the control plane, like :18048. At 80
   // the script below is byte-for-byte what it was.
   const edgePort = edgeListenPort();
+  // What stage 4b stages when this control plane has no dist/vmlinux to bundle.
+  const fleetKernel = await fleetGuestKernelForInstall();
   if (vsockToken && !vsockEnabled) {
     // A host that installs, registers, heartbeats and is then NEVER scheduled is
     // indistinguishable from a healthy idle host on every dashboard we have. The
@@ -1196,12 +1224,15 @@ bash infra/ch/install.sh
 # disk, the first sandbox spawn fails-start with "template kernel missing".
 # Prefer the vmlinux shipped INSIDE the bundle (we baked the same 6.8.0-88
 # Ubuntu kernel every fleet host runs, so module-version matches across
-# all hosts). If the bundle didn't carry one (cold-deploy CP that hasn't
-# cached vmlinux yet), fall back to get-vmlinux.sh which tries the public
-# Cloud Hypervisor image mirror — but that mirror has 404'd before, and
-# its fallback (copy local /boot/vmlinuz-\$(uname -r)) yields a different
-# kernel version than pt-base's rootfs has modules for, which surfaces as
-# vsock-timeout on every cold boot. Bundle path is the canonical one.
+# all hosts). A control plane without dist/vmlinux names the fleet's kernel
+# instead (FLEET_GUEST_KVER: what most of its ready hosts report), and this
+# host stages that version or the install stops. FLEET_HOSTS counts the hosts it
+# knows (not gone, not installing; -1: unreadable). Never this host's own kernel,
+# except on the first host of a new deployment: a guest kernel off the fleet's
+# leaves the host ready and refused every template by the guest-kernel gate.
+# Bundle path is the canonical one.
+FLEET_GUEST_KVER='${fleetKernel.kver ?? ''}'
+FLEET_HOSTS=${fleetKernel.knownHosts}
 stage "4b/10 guest kernel (vmlinux)"
 mkdir -p /var/platinum/data/templates/_kernel
 if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
@@ -1240,17 +1271,40 @@ if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
     echo "[install] WARNING: cannot read the bundled vmlinux's kernel version — not staging it; the host-agent self-test will report the guest kernel"
   fi
 else
-  echo "[install] vmlinux missing from bundle (CP hasn't cached one yet) — falling back to get-vmlinux.sh"
-  # 01-bootstrap.sh pinned the host kernel (pin-host-kernel.sh sets GRUB_DEFAULT),
-  # but this install still runs the image's newer kernel until the reboot below.
-  # Stage the PINNED kernel, not uname -r: a guest kernel off the fleet's makes
-  # the scheduler's guest-kernel gate refuse this host every template (node-7,
-  # 2026-11-04: staged 6.8.0-146, ready and never placed on).
-  PINNED_KVER=\$(sed -n 's/^GRUB_DEFAULT=".*with Linux \\(.*\\)"\$/\\1/p' /etc/default/grub 2>/dev/null)
-  if [ -n "\$PINNED_KVER" ] && [ -e "/boot/vmlinuz-\$PINNED_KVER" ]; then
-    PT_GUEST_KVER="\$PINNED_KVER" bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  # This control plane has no dist/vmlinux (infra/deploy-bundle.sh ships one), so
+  # the bundle carries none. Stage the FLEET's guest kernel, never this host's own:
+  # a guest kernel off the fleet's makes the scheduler's guest-kernel gate refuse
+  # this host every template (node-7, 2026-11-04: staged 6.8.0-146, ready and never
+  # placed on; prod 2026-12-09: this branch staged the pinned HOST kernel 6.8.0-151
+  # on a fleet that runs 6.8.0-88). get-vmlinux.sh sources the pinned version from
+  # /boot or the Ubuntu archive and fails when it can do neither.
+  K=/var/platinum/data/templates/_kernel
+  if [ -n "\${FLEET_GUEST_KVER:-}" ]; then
+    FLEET_KVER="\$FLEET_GUEST_KVER"
+    echo "[install] vmlinux missing from bundle: staging the fleet guest kernel \$FLEET_KVER (what this control plane's hosts and templates run)"
+    PT_GUEST_KVER="\$FLEET_KVER" bash infra/scripts/get-vmlinux.sh "\$K/vmlinux" || {
+      echo "[install] FATAL: could not stage the fleet guest kernel \$FLEET_KVER, and this control plane ships no dist/vmlinux. get-vmlinux.sh says why above: the kernel or its modules are not in /boot or the Ubuntu archive (put the fleet's vmlinux and modules-\$FLEET_KVER.tar.zst in the control plane's dist/, infra/deploy-bundle.sh), or VMs or the host-agent are running on a re-run (drain the host, then re-run with PT_GUEST_KERNEL_RESTAGE=1). This host's own kernel is not staged instead: the guest-kernel gate would refuse it every template." >&2
+      exit 16
+    }
+  elif [ "\${FLEET_HOSTS:-}" = 0 ]; then
+    # The first host of a new deployment: no host and no template names a kernel, so
+    # the one this host stages becomes the fleet's. Its PINNED kernel (pin-host-kernel.sh
+    # set GRUB_DEFAULT), not uname -r: this install still runs the image's newer kernel
+    # until the reboot below.
+    PINNED_KVER=\$(sed -n 's/^GRUB_DEFAULT=".*with Linux \\(.*\\)"\$/\\1/p' /etc/default/grub 2>/dev/null || true)
+    echo "[install] vmlinux missing from bundle and no host or template yet (the first host of this deployment): staging this host's kernel \${PINNED_KVER:-\$(uname -r)} as the fleet guest kernel"
+    if [ -n "\$PINNED_KVER" ] && [ -e "/boot/vmlinuz-\$PINNED_KVER" ]; then
+      PT_GUEST_KVER="\$PINNED_KVER" bash infra/scripts/get-vmlinux.sh "\$K/vmlinux"
+    else
+      bash infra/scripts/get-vmlinux.sh "\$K/vmlinux"
+    fi
+    # What was staged, for host.env's PT_GUEST_KVER (the agent names it in every
+    # guest-kernel remediation; empty, get-vmlinux.sh would re-stage unpinned).
+    . "\$INSTALL_DIR/infra/scripts/kernel-lib.sh"
+    FLEET_KVER=\$(pt_guest_kver "\$K/vmlinux" || true)
   else
-    bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+    echo "[install] FATAL: this control plane ships no dist/vmlinux and cannot name its fleet's guest kernel (\${FLEET_HOSTS:-unknown} hosts, -1 meaning its hosts or templates could not be read; none reports a kernel, no template records one, and placement.unreported_guest_kernel is unset). Put the fleet's vmlinux and its modules-<kver>.tar.zst in the control plane's dist/ (infra/deploy-bundle.sh), or set placement.unreported_guest_kernel, and re-run. This host's own kernel is not staged instead: the guest-kernel gate would refuse it every template." >&2
+    exit 16
   fi
 fi
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
@@ -1298,7 +1352,8 @@ PT_L2_ISOLATION=enforce
 # The fleet guest kernel this host was installed with (dist/vmlinux's version,
 # stage 4b). The host-agent names it in every guest-kernel remediation, so an
 # operator re-stages the FLEET kernel — unpinned, get-vmlinux.sh would stage
-# this host's own kernel instead. Empty when the bundle shipped no vmlinux.
+# this host's own kernel instead. Without a bundled vmlinux: the fleet kernel the
+# control plane named, or the first host's own pinned kernel.
 PT_GUEST_KVER=\${FLEET_KVER:-}
 ${[
   // S3 credentials propagated FROM THE CP at install-time. Without these
