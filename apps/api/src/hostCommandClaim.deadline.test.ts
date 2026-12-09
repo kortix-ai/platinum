@@ -41,4 +41,13 @@ describe('claimHostCommandsWithin', () => {
   test('0: waits however long the claim takes (the old path)', async () => {
     expect(await claimHostCommandsWithin('h', 4, 0, after(80, [{ id: 'c3' }]))).toEqual({ rows: [{ id: 'c3' }], late: false });
   });
+
+  test('a late claim that lands with rows hands them to onLate; an empty or failed one does not', async () => {
+    const got: any[][] = [];
+    await claimHostCommandsWithin('h', 4, 10, after(40, [{ id: 'c4' }]), (rows) => got.push(rows));
+    await claimHostCommandsWithin('h', 4, 10, after(40, []), (rows) => got.push(rows));
+    await claimHostCommandsWithin('h', 4, 10, after(40, new Error('gone')), (rows) => got.push(rows));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(got).toEqual([[{ id: 'c4' }]]);
+  });
 });

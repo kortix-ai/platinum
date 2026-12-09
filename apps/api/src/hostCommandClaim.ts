@@ -40,29 +40,51 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
 }
 
 /**
- * The poll's claim, answered within `deadlineMs` (hosts.poll_claim_deadline_ms) or as nothing.
+ * The poll's FIRST claim, answered within `deadlineMs` (hosts.poll_claim_deadline_ms) or as nothing.
  *
  * WHY. A statement sent on a database connection that went silent waits for TCP to give up on it, and a claim is a
- * write, so no read hedge re-sends it (db/readOnlyRetry.ts). Prod 2026-12-09, 100 creates at once: one host's claim
- * had no answer for 3.4 s after its long poll had already timed out on the host, so what it took was answered to no
- * one, and that host's commands reached it 12.5 s after their creates committed (the other hosts: p50 61 ms).
+ * write, so no read hedge re-sends it (db/readOnlyRetry.ts). The host's poll gives the control plane 3 s to start
+ * its answer (host-agent pollHeaderTimeout). Prod 2026-12-09, 100 creates at once: one host's claim had no answer
+ * for 3.4 s, its poll had already timed out on the host, so what the claim took was answered to no one, and that
+ * host's commands reached it up to 12.5 s after their creates committed (the other hosts: p50 61 ms).
  *
- * SAFE. A late claim is answered empty and the host polls again at once, on another connection. If the late claim
- * did run, the rows it took are in_progress and unacked, and the next claim hands them out again 3 s after they were
- * picked (claimHostCommandsSql: picked_at < now() - 3 s); that is the rule a delivery the host never acked already
- * lives by. Its eventual answer or error is dropped. 0: wait however long the claim takes, as before.
+ * A late claim is answered empty (the route answers at once, no long-poll wait, so the host polls again within
+ * its loop's pause, on another connection). If the late claim then lands with rows, `onLate` gets them: the route
+ * gives them back (releaseLateClaim) and wakes the host. Its eventual error is dropped. 0: wait, as before.
  */
 export async function claimHostCommandsWithin(hostId: string, max: number, deadlineMs: number,
-  claim: (hostId: string, max: number) => Promise<any[]> = claimHostCommands): Promise<{ rows: any[]; late: boolean }> {
+  claim: (hostId: string, max: number) => Promise<any[]> = claimHostCommands,
+  onLate?: (rows: any[]) => void): Promise<{ rows: any[]; late: boolean }> {
   const p = claim(hostId, max);
   if (!(deadlineMs > 0)) return { rows: await p, late: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<null>((r) => { timer = setTimeout(() => r(null), deadlineMs); (timer as any).unref?.(); });
   try {
     const rows = await Promise.race([p, deadline]);
-    if (rows === null) { p.catch(() => {}); return { rows: [], late: true }; }
+    if (rows === null) {
+      p.then((late) => { if (late.length && onLate) onLate(late); }).catch(() => {});
+      return { rows: [], late: true };
+    }
     return { rows, late: false };
   } finally { clearTimeout(timer); }
+}
+
+/**
+ * Give back what a late claim took and nobody received: each row back to pending, only while it is still exactly as
+ * that claim left it (in progress, unacked, unfinished, picked at that claim's instant: a later claim that handed it
+ * out again moved picked_at). Returns how many went back. Without this they would wait out the 3 s redelivery rule.
+ */
+export async function releaseLateClaim(hostId: string, rows: any[]): Promise<number> {
+  const picks = rows.filter((r) => r?.id && r?.picked_at).map((r) => ({ id: String(r.id), ms: new Date(r.picked_at).toISOString() }));
+  if (!picks.length) return 0;
+  const released = await db.execute(sql`
+    UPDATE ${hostCommands} hc SET status = 'pending', picked_at = NULL
+      FROM jsonb_to_recordset(${JSON.stringify(picks)}::jsonb) AS x(id text, ms timestamptz)
+     WHERE hc.id = x.id AND hc.host_id = ${hostId}
+       AND hc.status = 'in_progress' AND hc.acked_at IS NULL AND hc.finished_at IS NULL
+       AND date_trunc('milliseconds', hc.picked_at) = x.ms
+    RETURNING hc.id`) as any[];
+  return released.length;
 }
 
 /** The claim statement itself, for claimHostCommands and for a test that
