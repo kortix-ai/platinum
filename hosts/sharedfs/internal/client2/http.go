@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	mrand "math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,11 +26,22 @@ import (
 
 // store is the HTTP content-store client (seqd :7401).
 type store struct {
-	base string
-	alt  []string // other metads' chunk HTTP (comma list in -http): read fallback
-	vol  string
-	oq   atomic.Pointer[string] // "?o=<org>": the org whose store holds the volume's chunks ("" none)
-	hc   *http.Client
+	// bases: every metad's chunk HTTP (comma list in -http), in the ops
+	// list's order. home: the one chunk requests go to first, the metad
+	// the ops connection is on (follow); the others are fallbacks.
+	bases []string
+	home  atomic.Int32
+	// bmu guards gone and until, per metad of bases. gone ends (and is
+	// replaced) when that metad stopped answering (lost): the requests in
+	// flight to it end with it and move on to another. until (unix ns): it
+	// stopped answering lately, so it is tried after the others until then.
+	bmu   sync.Mutex
+	gone  []context.Context
+	end   []context.CancelCauseFunc
+	until []int64
+	vol   string
+	oq    atomic.Pointer[string] // "?o=<org>": the org whose store holds the volume's chunks ("" none)
+	hc    *http.Client
 	// cred: the control plane's credential, as the hello carries it ("" or
 	// nil: none), sent with every chunk request (wire2.AccessHeader). A
 	// metad that predates it ignores the header.
@@ -73,14 +85,111 @@ func newStore(addr, vol, org, id string) *store {
 	if len(bases) == 0 {
 		bases = []string{"http://" + addr}
 	}
-	if i := wire.StartIndex(id, len(bases)); i > 0 {
-		bases = append(append([]string{}, bases[i:]...), bases[:i]...)
+	// a metad that does not even take the connection is not waited for
+	// longer than the ops connection waits for it (conn.dial)
+	d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 2 * time.Second}
+	tr := &http.Transport{DialContext: d.DialContext, MaxIdleConnsPerHost: putWidth, MaxConnsPerHost: putWidth, IdleConnTimeout: 90 * time.Second}
+	st := &store{bases: bases, vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second},
+		puts: make(chan struct{}, putWidth), until: make([]int64, len(bases))}
+	for range bases {
+		g, end := context.WithCancelCause(context.Background())
+		st.gone, st.end = append(st.gone, g), append(st.end, end)
 	}
-	tr := &http.Transport{MaxIdleConnsPerHost: putWidth, MaxConnsPerHost: putWidth, IdleConnTimeout: 90 * time.Second}
-	st := &store{base: bases[0], alt: bases[1:], vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second},
-		puts: make(chan struct{}, putWidth)}
+	st.home.Store(int32(wire.StartIndex(id, len(bases))))
 	st.setOrg(org)
 	return st
+}
+
+// follow: the ops connection is on metad i of n (it answered its hello):
+// chunk requests go there first. A store whose list does not match the
+// ops list (an -http of another length) keeps its home.
+func (s *store) follow(i, n int) {
+	if s == nil || n != len(s.bases) || i < 0 || i >= n {
+		return
+	}
+	s.home.Store(int32(i))
+	s.bmu.Lock()
+	s.until[i] = 0
+	s.bmu.Unlock()
+}
+
+// lost: metad i of n stopped answering (the ops connection heard nothing
+// from it for its silence limit: hung or cut off, not refusing). The chunk
+// requests in flight to it end and go to another metad, and it is tried
+// last for a while (demote).
+func (s *store) lost(i, n int, why error) {
+	if s == nil || n != len(s.bases) || i < 0 || i >= n {
+		return
+	}
+	g, end := context.WithCancelCause(context.Background())
+	s.bmu.Lock()
+	old := s.end[i]
+	s.gone[i], s.end[i] = g, end
+	s.bmu.Unlock()
+	old(why)
+	s.demote(i)
+}
+
+// demote: metad i did not answer a chunk request in time (or at all): it
+// is tried after the others for twice the request deadline. The ops
+// connection moving back to it (follow) ends that at once.
+func (s *store) demote(i int) {
+	d := 2 * s.attempt
+	if d <= 0 {
+		d = 30 * time.Second
+	}
+	s.bmu.Lock()
+	s.until[i] = time.Now().Add(d).UnixNano()
+	s.bmu.Unlock()
+}
+
+// order: the metads to try, by index into bases: home first, then the
+// others in list order after it; those that stopped answering lately last.
+func (s *store) order() []int {
+	n := len(s.bases)
+	h := int(s.home.Load())
+	now := time.Now().UnixNano()
+	out := make([]int, 0, n)
+	var late []int
+	s.bmu.Lock()
+	for k := 0; k < n; k++ {
+		i := (h + k) % n
+		if s.until[i] > now {
+			late = append(late, i)
+		} else {
+			out = append(out, i)
+		}
+	}
+	s.bmu.Unlock()
+	return append(out, late...)
+}
+
+// attemptCtx: the context of one chunk request to metad i: it ends after
+// lim (0: no limit beyond ctx), or when that metad is given up on (lost).
+func (s *store) attemptCtx(ctx context.Context, i int, lim time.Duration) (context.Context, context.CancelFunc) {
+	s.bmu.Lock()
+	gone := s.gone[i]
+	s.bmu.Unlock()
+	actx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(gone, func() { cancel(context.Cause(gone)) })
+	tctx, tcancel := actx, context.CancelFunc(func() {})
+	if lim > 0 {
+		tctx, tcancel = context.WithTimeout(actx, lim)
+	}
+	return tctx, func() { stop(); tcancel(); cancel(nil) }
+}
+
+// attemptLimit: how long one request to a metad may go unanswered. One
+// that hangs (stopped, not refusing: it takes the connection and never
+// answers) must not use up ctx: while another metad is left to try, an
+// attempt gets at most half of what ctx has left.
+func attemptLimit(ctx context.Context, lim time.Duration, more bool) time.Duration {
+	if dl, ok := ctx.Deadline(); ok && more {
+		if r := time.Until(dl) / 2; lim <= 0 || r < lim {
+			lim = max(r, time.Millisecond)
+		}
+	}
+	return lim
 }
 
 // setOrg names the org whose store the chunk requests go to.
@@ -112,10 +221,6 @@ func (s *store) auth(req *http.Request) {
 func shaHex(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
-}
-
-func (s *store) get(ctx context.Context, url string) ([]byte, int, error) {
-	return s.getFrom(ctx, s.base, url)
 }
 
 func (s *store) getFrom(ctx context.Context, base, url string) ([]byte, int, error) {
@@ -162,12 +267,6 @@ func (s *store) getChunk(ctx context.Context, sha string) ([]byte, error) {
 	return raw, err
 }
 
-// writeBases: where chunks are stored: the own metad, then the others when
-// it cannot be reached (a metad killed or restarting). Content addressed:
-// any metad's copy serves (reads fall back across them too), so a publish
-// need not fail while its metad is away.
-func (s *store) writeBases() []string { return append([]string{s.base}, s.alt...) }
-
 func (s *store) missing(ctx context.Context, shas []string) ([]string, error) {
 	js, _ := json.Marshal(shas)
 	var out []string
@@ -200,11 +299,12 @@ var errNoSpace = errors.New("chunk store out of space")
 
 // putChunk stores raw chunk bytes under their sha (sent in the codec's
 // stored form: zstd in an envelope when it pays), on the own metad or
-// another, waiting out a restart (retry). One attempt is bounded only by
-// ctx: a PUT may queue behind the client's other PUTs (putMax).
+// another, waiting out a restart (retry). One attempt is bounded as a GET
+// is (s.attempt: one chunk, answered once durable); a metad that answers
+// none in that is hung, and the PUT goes to another.
 func (s *store) putChunk(ctx context.Context, sha string, raw []byte) error {
 	data := dedupe.Encode(raw)
-	return s.retry(ctx, 0, func(ctx context.Context, base string) error {
+	return s.retry(ctx, s.attempt, func(ctx context.Context, base string) error {
 		req, err := http.NewRequestWithContext(ctx, "PUT", base+"/chunk/"+sha+s.orgQ(), bytes.NewReader(data))
 		if err != nil {
 			return err
@@ -227,13 +327,16 @@ func (s *store) putChunk(ctx context.Context, sha string, raw []byte) error {
 }
 
 // putDelta stores the chunk raw as the ranges d.spans over chunk d.base
-// (wire2/delta.go), on the own metad only, once. false: not stored that
+// (wire2/delta.go), on the first metad of order only, once. false: not stored that
 // way (refused: the base is not there or the result does not hash to sha;
 // any failure): the caller PUTs it whole. old: the metad predates deltas
 // (it took the body for the chunk and answered 400).
 func (s *store) putDelta(ctx context.Context, sha string, d chunkDelta, raw []byte) (ok, old bool) {
 	body := wire2.EncodeDelta(raw, d.spans)
-	req, err := http.NewRequestWithContext(ctx, "PUT", s.base+"/chunk/"+sha+s.orgQ(), bytes.NewReader(body))
+	i := s.order()[0]
+	ctx, cancel := s.attemptCtx(ctx, i, attemptLimit(ctx, s.attempt, true))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "PUT", s.bases[i]+"/chunk/"+sha+s.orgQ(), bytes.NewReader(body))
 	if err != nil {
 		return false, false
 	}
@@ -274,28 +377,33 @@ func httpErr(what string, code int, body []byte) error {
 	return fmt.Errorf("%s: HTTP %d: %s", what, code, bytes.TrimSpace(body))
 }
 
-// retry sends one chunk request (f, idempotent) to the metads, own first,
-// until one takes it. While none does (errUnavailable from each: a metad
-// restarting, or killed with no other up) it waits and sends it again, 50
-// ms doubling to 1 s, jittered, as the ops connection reconnects
-// (conn.loop). It gives up when ctx ends, or once the store has been
-// unavailable for s.outage: then the error wraps context.DeadlineExceeded
-// (the publish answers ETIMEDOUT, as an ops request past its deadline
-// does). Any other failure is final for that metad and the next is tried;
-// when every metad answered so, the first such error is returned (507
-// wins: the caller answers ENOSPC). An attempt past s.attempt is a stalled
-// store, not a restarting one: final too.
+// retry sends one chunk request (f, idempotent) to the metads, own first
+// (order), until one takes it. While none does (errUnavailable from each:
+// a metad restarting, killed or hung, with no other up) it waits and sends
+// it again, 50 ms doubling to 1 s, jittered, as the ops connection
+// reconnects (conn.loop). It gives up when ctx ends, or once the store has
+// been unavailable for s.outage: then the error wraps
+// context.DeadlineExceeded (the publish answers ETIMEDOUT, as an ops
+// request past its deadline does). Any other failure is final for that
+// metad and the next is tried; when every metad answered so, the first
+// such error is returned (507 wins: the caller answers ENOSPC).
+//
+// One attempt waits at most attempt, and at most half of what ctx has left
+// while another metad remains (attemptLimit), and ends when its metad is
+// given up on (lost). A metad that did not answer in that is hung, not
+// refusing: unavailable, tried last for a while (demote), and the request
+// goes on to the next one while ctx lasts.
 func (s *store) retry(ctx context.Context, attempt time.Duration, f func(ctx context.Context, base string) error) error {
 	back := 50 * time.Millisecond
 	for {
 		var final, last error
-		for _, b := range s.writeBases() {
-			actx, cancel := ctx, context.CancelFunc(func() {})
-			if attempt > 0 {
-				actx, cancel = context.WithTimeout(ctx, attempt)
-			}
-			err := f(actx, b)
-			stalled := err != nil && actx.Err() != nil
+		order := s.order()
+		for n, i := range order {
+			lim := attemptLimit(ctx, attempt, n < len(order)-1)
+			actx, cancel := s.attemptCtx(ctx, i, lim)
+			err := f(actx, s.bases[i])
+			cut := err != nil && actx.Err() != nil
+			cause := context.Cause(actx)
 			cancel()
 			if err == nil {
 				s.downSince.Store(0)
@@ -304,10 +412,14 @@ func (s *store) retry(ctx context.Context, attempt time.Duration, f func(ctx con
 			if ctx.Err() != nil {
 				return fmt.Errorf("%w (%w)", err, context.Cause(ctx))
 			}
-			if stalled {
-				err = fmt.Errorf("%w (no answer in %v)", err, attempt)
+			if cut {
+				s.demote(i)
+				if errors.Is(cause, context.DeadlineExceeded) {
+					cause = fmt.Errorf("no answer in %v", lim.Round(time.Millisecond))
+				}
+				err = unavailable(fmt.Errorf("%s: %w", s.bases[i], cause))
 			}
-			if stalled || !errors.Is(err, errUnavailable) {
+			if !errors.Is(err, errUnavailable) {
 				if final == nil || errors.Is(err, errNoSpace) && !errors.Is(final, errNoSpace) {
 					final = err
 				}

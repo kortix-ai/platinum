@@ -37,6 +37,7 @@ type conn struct {
 	needConn chan struct{}
 	ai       atomic.Int64 // index into the metad list
 	cur      string       // metad of the live connection
+	curIdx   int          // its index in the metad list (wmu)
 	stamp    atomic.Value // string: last applied versionstamp (resume point)
 	hello    wire2.HelloOK
 	lastRecv atomic.Int64 // unix ns of the last frame read (health.go)
@@ -93,7 +94,8 @@ func (k *conn) connected() bool {
 func (k *conn) dial() error {
 	cfg := &k.c.cfg
 	addrs := wire.Addrs(cfg.Metad) // comma list = failover set
-	addr := addrs[int(k.ai.Load()%int64(len(addrs)))]
+	idx := int(k.ai.Load() % int64(len(addrs)))
+	addr := addrs[idx]
 	nc, err := wire.DialTuned(addr, 5*time.Second)
 	if err != nil {
 		k.ai.Add(1)
@@ -172,6 +174,7 @@ func (k *conn) dial() error {
 	gen := k.gen
 	k.up = true
 	k.upSince = time.Now()
+	k.curIdx = idx
 	k.pmu.Lock()
 	var re []*call
 	for _, cl := range k.inflight {
@@ -195,6 +198,7 @@ func (k *conn) dial() error {
 		return werr
 	}
 	k.cur = addr
+	k.c.st.follow(idx, len(addrs)) // chunk requests go where the ops connection is
 	k.c.logf("connected metad=%s vol=%s from=%q head=%s resent=%d epoch=%s", addr, cfg.Vol, from, ok.Head, len(re), k.c.epoch)
 	if ok.Access != nil {
 		k.c.credApplied(*ok.Access)
