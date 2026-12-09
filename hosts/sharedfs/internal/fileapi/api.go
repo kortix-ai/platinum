@@ -44,6 +44,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -384,6 +385,29 @@ func (a *API) head(vol string) (string, error) {
 	return s.head, nil
 }
 
+// headAfterWrite: the volume's head after a write just made through its
+// writer, taken from the writer (Client.Head: at least the write's own
+// commit) rather than from a new metad session per reply. Any writer open
+// now either made the write or opened after it was committed (its hello
+// head is past it). Without one, metad is asked.
+func (a *API) headAfterWrite(vol string) string {
+	a.w.mu.Lock()
+	var c *client2.Client
+	if w := a.w.vols[vol]; w != nil {
+		c = w.c
+	}
+	a.w.mu.Unlock()
+	if c != nil {
+		if gone, _ := c.Gone(); !gone {
+			if h := c.Head(); h != "" {
+				return h
+			}
+		}
+	}
+	h, _ := a.head(vol)
+	return h
+}
+
 // at opens a session as of the request's `at` (a stamp), or as of the head
 // now. nil, "" when the volume does not exist yet (and no `at` was named).
 func (a *API) at(r *http.Request) (*sess, error) {
@@ -617,7 +641,7 @@ func (a *API) hPut(w http.ResponseWriter, r *http.Request) {
 
 // answer replies with an entry and the volume's head after the change.
 func (a *API) answer(w http.ResponseWriter, r *http.Request, status int, e any) {
-	h, _ := a.head(r.PathValue("vol"))
+	h := a.headAfterWrite(r.PathValue("vol"))
 	out := map[string]any{"entry": e, "stamp": nil}
 	if h != "" {
 		out["stamp"] = h
