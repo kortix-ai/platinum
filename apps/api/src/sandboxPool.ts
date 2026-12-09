@@ -137,6 +137,55 @@ export function claimMayFind(orgId: string, b: Bucket, now: number): boolean {
   return poolWindows(orgId).some((w) => w.template === b.templateId && windowStart(w, now, WINDOW_GRACE_MS) !== null);
 }
 
+// READY COUNTS: how many pooled sandboxes of each org's bucket the keeper's last pass found ready, less the claims
+// this process made since. A claim takes the org's admission lock and runs its room check, whether or not a sandbox
+// is there to take (claimPooledSandbox), so a burst against a pool of 4 made every create wait its turn on that lock
+// for nothing once the 4 were gone: prod 2026-12-09, 100 creates at once of a bench org with a pool of 4, the
+// claim attempt (in [create-timing] p_mounts) p50 709 ms, p90 755 ms, and each waiting claim held one of the request
+// pool's connections. With a count in hand, only as many claims as there are ready sandboxes go out at once; the
+// rest take the regular path at once. An undercount (a fill finished since the pass) only sends a create down the
+// regular path; no count, or one older than READY_FRESH_MS (not the leader, a stalled keeper): every create tries
+// to claim, as before.
+const READY_FRESH_MS = 10_000;
+const ready = new Map<string, number>();
+let readyAt = 0;
+const claimsInFlight = new Map<string, number>();
+const readyKey = (orgId: string, key: string) => `${orgId} ${key}`;
+
+/** The keeper's pass: the ready pooled sandboxes it keeps, by org and bucket. */
+export function publishReady(kept: Array<{ orgId: string; key: string; state: string }>, now = Date.now()): void {
+  ready.clear();
+  for (const p of kept) {
+    // The claim's own rule (claimPooledSandbox: state = 'running'), nothing more.
+    if (p.state !== 'running') continue;
+    const k = readyKey(p.orgId, p.key);
+    ready.set(k, (ready.get(k) ?? 0) + 1);
+  }
+  readyAt = now;
+}
+
+/**
+ * May this create try to claim from its bucket now? Null: every ready sandbox of the bucket is already being claimed
+ * (or none is ready), so the regular path. Otherwise call done() once, with whether the claim took one.
+ */
+export function claimSlot(orgId: string, b: Bucket, now = Date.now()): { done(claimed: boolean): void } | null {
+  const k = readyKey(orgId, bucketKey(b));
+  const known = readyAt > 0 && now - readyAt < READY_FRESH_MS ? (ready.get(k) ?? 0) : null;
+  const flying = claimsInFlight.get(k) ?? 0;
+  if (known !== null && flying >= known) return null;
+  claimsInFlight.set(k, flying + 1);
+  let settled = false;
+  return {
+    done(claimed: boolean) {
+      if (settled) return;
+      settled = true;
+      const left = (claimsInFlight.get(k) ?? 1) - 1;
+      if (left > 0) claimsInFlight.set(k, left); else claimsInFlight.delete(k);
+      if (claimed && ready.has(k)) ready.set(k, Math.max(0, ready.get(k)! - 1));
+    },
+  };
+}
+
 /** Whether the org has a pool: its own size above 0, or a window. Its plain creates note their buckets; its keeper keeps it. */
 export function sandboxWarmPoolGranted(orgId: string): boolean {
   return sandboxWarmPoolSize(orgId) > 0 || poolWindows(orgId).length > 0;
@@ -541,6 +590,7 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
   for (const p of surplus(rows.filter((x) => !marked.has(x.id)), sizeOf)) toRetire.push({ p, why: 'its bucket is above its size now' });
   const retired = await retireAll(deps, toRetire);
   const kept = rows.filter((p) => !retired.includes(p.id) && !marked.has(p.id));
+  publishReady(kept, now);
   const needs = fillsNeeded(wanted, kept, sizeOf);
   if (!needs.length) return { retired, started: 0, budget: 0 };
   if (held.size) await loadWindowFills(now).catch((e) => console.warn(`[sandbox-pool] reading window fills: ${(e as Error).message}`));
@@ -674,6 +724,7 @@ export function startSandboxWarmPool(isLeader: () => boolean): void {
 /** Tests: forget the keeper's in-process state. */
 export function __resetSandboxPoolForTests(): void {
   orgInflight.clear(); bucketInflight.clear(); backoff.clear(); windowFills.clear(); windowFillsDirty = false; windowFillsLoaded = false; pendingDemand.clear(); running = false; kicked = false;
+  ready.clear(); readyAt = 0; claimsInFlight.clear();
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
 }
 

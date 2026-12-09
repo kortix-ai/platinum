@@ -7,13 +7,14 @@
 //
 // Run:
 //   DATABASE_URL=... bun test src/sandboxPool.int.test.ts
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { K, loadConfig, __setConfigValueForTest } from './config';
 import { sandboxesRoute } from './api/sandboxes';
-import { bucketKey, flushDemand, keepSandboxPoolsOnce, retirePooled, DEMAND_KEY, __resetSandboxPoolForTests, type Bucket } from './sandboxPool';
+import { bucketKey, flushDemand, keepSandboxPoolsOnce, retirePooled, pooledSandboxes, publishReady, DEMAND_KEY, __resetSandboxPoolForTests, type Bucket } from './sandboxPool';
+import * as poolModule from './sandboxPool';
 
 const pg = intPg(4);
 let org = '', other = '', tpl = '', host = '';
@@ -160,6 +161,27 @@ dbTest('two creates at once with one ready: one claims it, the other takes the r
   const claims = [a, b].filter((r) => r.body?.via === 'pool');
   expect(claims.length).toBe(1);
   expect(claims[0]!.body.id).toBe(id);
+});
+
+dbTest('with the keeper\'s count of 1 ready, 8 creates at once send 1 claim, not 8: the other 7 skip the org lock', async () => {
+  // Room for 16 regular creates that stay provisioning (no host here completes them).
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2, inflight: 1000, spawnBurst: 1000, spawnRatePerS: 1000, spawnIpBurst: 1000, spawnIpRatePerS: 1000 } });
+  const id = await pooled();
+  const claim = spyOn(poolModule, 'claimPooledSandbox');
+  try {
+    // No count (before any keeper pass): every create tries, as before.
+    const before = await Promise.all(Array.from({ length: 8 }, () => post({ template: tpl })));
+    expect(before.filter((r) => r.body?.via === 'pool').map((r) => r.body.id)).toEqual([id]);
+    expect(claim.mock.calls.length).toBe(8);
+    // The keeper's pass: 1 ready. Only 1 of 8 tries; it takes it.
+    const again = await pooled();
+    publishReady(await pooledSandboxes([org]));
+    claim.mockClear();
+    const after = await Promise.all(Array.from({ length: 8 }, () => post({ template: tpl })));
+    expect(after.map((r) => r.status), JSON.stringify(after.map((r) => r.body?.code ?? r.body?.error ?? r.body?.via))).toEqual(Array(8).fill(201));
+    expect(after.filter((r) => r.body?.via === 'pool').map((r) => r.body.id)).toEqual([again]);
+    expect(claim.mock.calls.length).toBe(1);
+  } finally { claim.mockRestore(); }
 });
 
 dbTest('a claimed name another live sandbox holds: no claim, and the pooled sandbox stays pooled', async () => {
