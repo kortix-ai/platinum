@@ -28,6 +28,7 @@
 // key on runner = "api" (abuse, the free allowance) cannot be claimed or
 // dodged by a caller's tag.
 
+import { markCreateSent } from '../createCommit';
 import { z } from 'zod';
 import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -210,6 +211,9 @@ export async function planRunner(
   auth: AuthCtx, json: Record<string, unknown>, deps: Pick<PlanDeps, 'lease' | 'volumesRefusal'> = planDeps,
   /** The org's runners in its other regions; none by default. */
   peers: () => Promise<PeerCounts> = async () => NO_PEERS,
+  /** Called just before the first cache copy is made: from there a re-send of this create would fork
+   *  another set (withRunnerCreate marks the create sent, createCommit.ts). */
+  beforeLease?: () => void,
 ): Promise<RunnerPlan | Refusal> {
   if (!runnersOn()) return refuse(404, 'runners_disabled', 'runners are not enabled on this deployment');
   const parsed = RunnerSpec.safeParse(json.runner);
@@ -287,6 +291,7 @@ export async function planRunner(
   }
   let copies: CacheCopy[] = [];
   try {
+    if (r.caches.length) beforeLease?.();
     copies = await deps.lease(auth.orgId, r.caches.map((c) => ({ tag: c.tag, path: c.path, size_gb: c.size_gb })), copyGroupName());
   } catch (e) {
     returnSpawn(auth.orgId);
@@ -441,7 +446,9 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   let replay = keyed && await replayIsLive(auth, idemKey!);
   let plan: RunnerPlan | null = null;
   if (!replay) {
-    const p = await planRunner(auth, body, planDeps, peers);
+    // Its cache copies are made before the create runs: once they are, a database failure is never
+    // answered retryable (createCommit.ts), or a re-send would fork another set.
+    const p = await planRunner(auth, body, planDeps, peers, () => markCreateSent(c));
     if ('status' in p) {
       // A cap refusal for a key whose sandbox went live meanwhile (the first
       // try of this create committed while this one counted): its replay,
