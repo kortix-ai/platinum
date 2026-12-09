@@ -64,15 +64,26 @@ const resolve = (hosts: unknown, templates: unknown = [], unreported: unknown = 
     unreported: () => { if (unreported instanceof Error) throw unreported; return unreported; },
   });
 
-test('the fleet guest kernel is the one most of its hosts run', async () => {
+test('with no template to go by, the fleet guest kernel is the one most ready hosts run', async () => {
   expect(await resolve(rows(['6.8.0-88-generic', 7], ['6.8.0-151-generic', 1], [null, 2])))
     .toEqual({ kver: '6.8.0-88-generic', knownHosts: 10 });
 });
 
-test('a host that reports none counts as placement.unreported_guest_kernel, as the gate does', async () => {
+test('the templates decide over the hosts: reinstalling a host that staged the wrong kernel', async () => {
+  // Prod 2026-12-09: 6.8.0-151 staged on a 6.8.0-88 fleet. In a small region its own row ties or wins
+  // (and "6.8.0-151" sorts before "6.8.0-88"), but every template it must run was built on 6.8.0-88.
+  expect(await resolve(rows(['6.8.0-151-generic', 1]), rows(['6.8.0-88-generic', 40])))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 1 });
+  expect(await resolve(rows(['6.8.0-151-generic', 1], ['6.8.0-88-generic', 1]), rows(['6.8.0-88-generic', 40], ['6.8.0-151-generic', 2])))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 2 });
+});
+
+test('an unstamped template or an unreporting host counts as placement.unreported_guest_kernel, as the gate does', async () => {
   // Four silent hosts the gate treats as 6.8.0-88 outvote one 6.8.0-100 (prod 2026-10-15).
   expect(await resolve(rows([null, 4], ['6.8.0-100-generic', 1]), [], '6.8.0-88-generic'))
     .toEqual({ kver: '6.8.0-88-generic', knownHosts: 5 });
+  expect(await resolve(rows(['6.8.0-100-generic', 1]), rows([null, 30], ['6.8.0-100-generic', 2]), '6.8.0-88-generic'))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 1 });
 });
 
 test('a tie goes to the version that sorts first, so every install gets one answer', async () => {
@@ -80,7 +91,7 @@ test('a tie goes to the version that sorts first, so every install gets one answ
   expect((await resolve(rows(['6.8.0-88-generic', 2], ['6.8.0-90-generic', 2]))).kver).toBe('6.8.0-88-generic');
 });
 
-test('no host names a kernel: the templates do (a new region\'s first host), then the setting', async () => {
+test('a new region\'s first host follows the templates; with neither, the setting; with nothing at all, none', async () => {
   expect(await resolve([], rows(['6.8.0-88-generic', 40], ['6.8.0-100-generic', 3])))
     .toEqual({ kver: '6.8.0-88-generic', knownHosts: 0 });
   expect(await resolve(rows([null, 2]), rows([null, 5]), '6.8.0-88-generic'))
@@ -93,6 +104,7 @@ test('a failed read is -1, never a guess', async () => {
   expect(await resolve(new Error('db down'))).toEqual({ kver: null, knownHosts: -1 });
   expect(await resolve({ rows: [] })).toEqual({ kver: null, knownHosts: -1 });
   expect(await resolve([], new Error('global db down'))).toEqual({ kver: null, knownHosts: -1 });
+  expect(await resolve(rows(['6.8.0-88-generic', 1]), new Error('global db down'))).toEqual({ kver: null, knownHosts: -1 });
   // The setting is read defensively: a throw is "unset".
   expect(await resolve(rows(['6.8.0-88-generic', 1]), [], new Error('config'))).toEqual({ kver: '6.8.0-88-generic', knownHosts: 1 });
 });

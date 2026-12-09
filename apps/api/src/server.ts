@@ -159,7 +159,7 @@ import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K,syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -711,10 +711,11 @@ async function cpPublicIp(): Promise<string> {
 
 /**
  * The fleet's guest kernel for stage 4b of /install.sh (resolveFleetGuestKernel in
- * guestKernelVersion.ts): this control plane's hosts, not gone and not installing (the
- * host running this installer is 'installing'), else the global templates. A failed
- * read reports knownHosts -1 and the installer stops instead of guessing, because the
- * guess it used to make (the host's own pinned kernel) is the one the gate refuses.
+ * guestKernelVersion.ts): the kernel the global templates were built on, else this
+ * control plane's ready hosts' (the host running this installer is not ready). A
+ * failed read reports knownHosts -1 and the installer stops instead of guessing,
+ * because the guess it used to make (the host's own pinned kernel) is the one the
+ * gate refuses.
  */
 async function fleetGuestKernelForInstall(): Promise<{ kver: string | null; knownHosts: number }> {
   const { sql: sqlExpr } = await import('drizzle-orm');
@@ -723,7 +724,7 @@ async function fleetGuestKernelForInstall(): Promise<{ kver: string | null; know
   const r = await resolveFleetGuestKernel({
     hosts: () => db.execute(sqlExpr`
       SELECT guest_kernel, count(*)::int AS n FROM hosts
-       WHERE state NOT IN ('gone', 'installing') AND ${regionScope(sqlExpr`region`)}
+       WHERE state = 'ready' AND ${regionScope(sqlExpr`region`)}
        GROUP BY guest_kernel`),
     templates: () => dbGlobal.execute(sqlExpr`
       SELECT guest_kernel, count(*)::int AS n FROM templates
@@ -1227,7 +1228,7 @@ bash infra/ch/install.sh
 # all hosts). A control plane without dist/vmlinux names the fleet's kernel
 # instead (FLEET_GUEST_KVER: what most of its ready hosts report), and this
 # host stages that version or the install stops. FLEET_HOSTS counts the hosts it
-# knows (not gone, not installing; -1: unreadable). Never this host's own kernel,
+# knows (ready; -1: unreadable). Never this host's own kernel,
 # except on the first host of a new deployment: a guest kernel off the fleet's
 # leaves the host ready and refused every template by the guest-kernel gate.
 # Bundle path is the canonical one.

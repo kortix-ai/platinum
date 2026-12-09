@@ -83,15 +83,17 @@ function majorityKernel(rows: ReadonlyArray<KernelCountRow>, assumed: string | n
 
 /**
  * The guest kernel a host must stage when the install bundle carries no vmlinux, and
- * how many hosts this control plane knows (not gone, not installing).
+ * how many ready hosts this control plane has.
  *
- * The fleet's: the kernel most of its hosts run, an unreporting host counting as
- * placement.unreported_guest_kernel. With no host to go by (a new region's first host,
- * or a fleet replaced whole), the kernel most templates were built on: templates are
- * global and the gate matches them to hosts. Else the setting. knownHosts 0 with no
- * kernel is the first host of a new deployment, whose own kernel becomes the fleet's;
- * -1 means a read failed. Anything else that is not the fleet's kernel leaves the new
- * host ready and refused every template by the guest-kernel gate (guestKernel.ts).
+ * The kernel the placement gate will match the new host against (guestKernel.ts):
+ * the one most templates were built on (templates are global; an unstamped one
+ * counts as placement.unreported_guest_kernel, as the gate counts it), else the one
+ * most of this control plane's ready hosts run (an unreporting host counting the
+ * same way), else the setting. Templates first: in the repair case, reinstalling a
+ * host that staged the wrong kernel (6.8.0-151 on a 6.8.0-88 fleet, prod
+ * 2026-12-09), that host's own row could otherwise tie or outvote the fleet in a
+ * small region. knownHosts 0 with no kernel is the first host of a new deployment,
+ * whose own kernel becomes the fleet's; -1 means a read failed.
  */
 export async function resolveFleetGuestKernel(read: {
   hosts: () => Promise<unknown>;
@@ -100,14 +102,12 @@ export async function resolveFleetGuestKernel(read: {
 }): Promise<{ kver: string | null; knownHosts: number }> {
   let assumed: string | null = null;
   try { assumed = kverOrNull(read.unreported()); } catch {}
-  let hostRows: unknown;
-  try { hostRows = await read.hosts(); } catch { return { kver: null, knownHosts: -1 }; }
-  if (!Array.isArray(hostRows)) return { kver: null, knownHosts: -1 };
+  let hostRows: unknown, templateRows: unknown;
+  try { [hostRows, templateRows] = await Promise.all([read.hosts(), read.templates()]); } catch { return { kver: null, knownHosts: -1 }; }
+  if (!Array.isArray(hostRows) || !Array.isArray(templateRows)) return { kver: null, knownHosts: -1 };
   const knownHosts = (hostRows as KernelCountRow[]).reduce((a, r) => a + Math.max(0, Math.trunc(Number(r.n) || 0)), 0);
-  const fromHosts = majorityKernel(hostRows as KernelCountRow[], assumed);
-  if (fromHosts) return { kver: fromHosts, knownHosts };
-  let templateRows: unknown;
-  try { templateRows = await read.templates(); } catch { return { kver: null, knownHosts: -1 }; }
-  if (!Array.isArray(templateRows)) return { kver: null, knownHosts: -1 };
-  return { kver: majorityKernel(templateRows as KernelCountRow[], assumed) ?? assumed, knownHosts };
+  const kver = majorityKernel(templateRows as KernelCountRow[], assumed)
+    ?? majorityKernel(hostRows as KernelCountRow[], assumed)
+    ?? assumed;
+  return { kver, knownHosts };
 }

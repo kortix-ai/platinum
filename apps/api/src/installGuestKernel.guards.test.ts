@@ -77,7 +77,8 @@ function runStage(
   setup({ inst, k });
   const script = `set -euo pipefail\nstage() { :; }\nINSTALL_DIR=${JSON.stringify(inst)}\n${opts.prelude ?? ''}\n` +
     guestKernelStage().replaceAll('/var/platinum/data/templates/_kernel', k)
-      .replaceAll('/etc/default/grub', join(root, 'grub')).replaceAll('"/boot/', `"${root}/boot/`);
+      .replaceAll('/etc/default/grub', join(root, 'grub')).replaceAll('"/boot/', `"${root}/boot/`) +
+    '\necho "FLEET_KVER=${FLEET_KVER:-}"\n';
   const r = Bun.spawnSync(['bash', '-c', script], { cwd: inst });
   const out = r.stdout.toString() + r.stderr.toString();
   const files = readdirSync(k).sort();
@@ -212,8 +213,8 @@ test('both reads select the row shape resolveFleetGuestKernel reads (guest_kerne
   const fn = SRC.slice(SRC.indexOf('async function fleetGuestKernelForInstall'), SRC.indexOf("app.get('/install.sh'"));
   const selects = fn.match(/SELECT guest_kernel, count\(\*\)::int AS n FROM (hosts|templates)/g) ?? [];
   expect(selects).toEqual(['SELECT guest_kernel, count(*)::int AS n FROM hosts', 'SELECT guest_kernel, count(*)::int AS n FROM templates']);
-  // The host running this installer is 'installing': counting it would make every first host look like a fleet.
-  expect(fn).toContain("WHERE state NOT IN ('gone', 'installing')");
+  // Ready hosts only: the host running this installer is not one, nor are draining or lost ones.
+  expect(fn).toContain("WHERE state = 'ready'");
 });
 
 test('no bundled vmlinux: the fleet guest kernel is staged, pinned, never the host\'s own', () => {
@@ -269,6 +270,7 @@ test('the first host records the kernel it staged for host.env, on the unpinned 
   try {
     expect(r.code).toBe(0);
     expect(r.out).toContain('GETVMLINUX kver= file=');
+    expect(r.out).toContain('FLEET_KVER=6.8.0-55-unpinned');
   } finally { r.cleanup(); }
   const stage = guestKernelStage();
   const first = stage.slice(stage.indexOf('elif [ "${FLEET_HOSTS:-}" = 0 ]'), stage.indexOf('\n  else\n', stage.indexOf('elif [ "${FLEET_HOSTS:-}" = 0 ]')));
