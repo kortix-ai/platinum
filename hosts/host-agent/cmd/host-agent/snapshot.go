@@ -2136,10 +2136,25 @@ func setGuestMAC(sandboxID, mac string) {
 // kernel skips DAD only when both all/ and eth0/ are below 1; all/ is 0 by
 // default and left alone. Paths are under $PT_SETMAC_ROOT (empty in a guest)
 // so a test can run it on a fake root.
+//
+// It then waits (60 x 25 ms, at most 1.5 s) until eth0 is operationally up and,
+// when the guest has IPv6, holds its new link-local address. The kernel creates
+// that address only when the link's carrier comes up, after `ip link set eth0
+// up` has returned, and the host's IPv4 verify could pass before it: prod
+// 2026-12-09, the address appeared after the create had returned in 2 of 3
+// fresh browsers on one host and 3 of 4 on the EU general hosts, and Chromium
+// failed 3 of 6 navigations made in the first 2 s with net::ERR_NETWORK_CHANGED.
+// The wait is usually 30-150 ms, it runs before reconfigure_net, and it is
+// bounded so a guest whose link never reports up is not held.
 func setGuestMACScript(mac string) string {
 	return fmt.Sprintf(`R=${PT_SETMAC_ROOT:-}; cur=$(cat "$R/sys/class/net/eth0/address" 2>/dev/null); `+
 		`if [ "$cur" != %q ]; then echo 0 >"$R/proc/sys/net/ipv6/conf/eth0/accept_dad" 2>/dev/null; `+
-		`ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
+		`if ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; then `+
+		`i=0; while [ $i -lt 60 ]; do `+
+		`case "$(cat "$R/sys/class/net/eth0/operstate" 2>/dev/null)" in up|unknown) `+
+		`{ [ "$(cat "$R/proc/sys/net/ipv6/conf/eth0/disable_ipv6" 2>/dev/null || echo 1)" = 1 ] || `+
+		`grep -q '^fe80.* eth0$' "$R/proc/net/if_inet6" 2>/dev/null; } && break;; esac; `+
+		`i=$((i+1)); sleep 0.025; done; fi; fi; `+
 		`printf '%%s' "$(cat "$R/sys/class/net/eth0/address" 2>/dev/null)"`, mac, mac)
 }
 
