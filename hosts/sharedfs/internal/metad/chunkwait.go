@@ -27,8 +27,8 @@ import (
 // is taken out of the group (nothing of it commits), waits outside any
 // transaction (needsWait), and runs again. A chunk never acked here within
 // that (a PUT through another metad, or a PUT that failed and the client
-// gave up on) is asked of the store itself: S3 for -durability s3 (Missing,
-// which also claims it, as a PUT does), else the local copy. Not there: the
+// gave up on) is asked of the store itself: S3 for -durability s3
+// (storedNow, which also claims it, as a PUT does), else the local copy. Not there: the
 // batch fails with a transient error and the client resends it (its
 // uploads, which it retries until they succeed, are waited for first).
 
@@ -112,13 +112,28 @@ func (s *ChunkStore) awaitAcked(shas []string, deadline time.Time) bool {
 
 // storedNow: sha is stored as durably as a PUT's answer says, asked of
 // the store (the slow path: a chunk not acked here).
+//
+// -durability s3: a chunk this metad has no copy of may have been PUT
+// through another metad of the store (the client's own metad, while the
+// batch came here after its ops connection failed over). Missing answers
+// such a chunk "missing" without asking S3 (a client then PUTs it again,
+// which costs bytes, not correctness); here that answer held the batch
+// until its lease was recalled and broken. S3 is asked (claimChunk, which
+// also claims it, as a PUT does).
 func (s *ChunkStore) storedNow(sha string) bool {
 	if !validSha(sha) {
 		return false
 	}
 	if s.s3 != nil && s.durability == "s3" {
 		miss, err := s.Missing([]string{sha})
-		return err == nil && len(miss) == 0
+		if err != nil {
+			return false
+		}
+		if len(miss) == 0 {
+			return true
+		}
+		ok, err := s.claimChunk(mustSHA(sha))
+		return err == nil && ok
 	}
 	s.mu.Lock()
 	e := s.ents[sha]
