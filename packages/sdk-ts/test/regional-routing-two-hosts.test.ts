@@ -23,6 +23,7 @@ let seq = 0;
 let browserDefault: string | null = null;
 const templateRegion: Record<string, string> = { 'us-tpl': 'us-east' };
 let usGranted = true;       // false: the organization may no longer use us-east (403 region_not_enabled)
+let saveThen500 = false;    // the us-east control plane commits a create, then answers 500 (api/sandboxes.ts, 2026-11-13)
 
 let home: Server;
 let regional: Server;
@@ -63,6 +64,7 @@ function controlPlane(mine: 'eu-west' | 'us-east', log: string[]) {
       if (region !== mine) { forwards++; return forward(req, url, body); }
       const id = `${kind === 'sandbox' ? 'sbx' : 'brw'}_${mine === 'us-east' ? 'US' : 'EU'}${++seq}`;
       rows.set(id, { id, region, kind, deleted: false });
+      if (saveThen500 && mine === 'us-east') return json(500, { code: 'internal', error: 'committed, then failed to answer' });
       return json(201, view(rows.get(id)!));
     }
     const row = rows.get(m[2]);
@@ -107,7 +109,7 @@ beforeEach(() => {
   __resetRegionalRoutes();
   hits.home.length = 0; hits.regional.length = 0;
   forwards = 0; regionalStatus = 0; cpStatus = 0;
-  browserDefault = null; usGranted = true;
+  browserDefault = null; usGranted = true; saveThen500 = false;
   PUBLIC_REGIONAL = REGIONAL;
 });
 
@@ -244,14 +246,34 @@ describe('creates that name no region, two hosts', () => {
     expect(forwards).toBe(2);
   });
 
-  test('the regional edge answers 502: the learned create goes home once and succeeds there', async () => {
+  test('the regional edge answers 502: the learned create stands (it may have been made); the default host is not asked', async () => {
     browserDefault = 'us-east';
     const c = client();
     await c.browsers.create();
     regionalStatus = 502;
-    const b = await c.browsers.create();
-    expect(b.region).toBe('us-east');
-    expect(forwards).toBe(2);
+    await expect(c.browsers.create()).rejects.toMatchObject({ status: 502 });
+    expect(forwards).toBe(1);
+    expect(hits.home.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers']);
+  });
+
+  test('a us-east control plane that saves the sandbox and answers 500: exactly one sandbox is made', async () => {
+    const c = client();
+    await c.sandboxes.create({ template: 'us-tpl' });
+    const before = [...rows.values()].filter((r) => r.kind === 'sandbox' && r.region === 'us-east').length;
+    saveThen500 = true;
+    await expect(c.sandboxes.create({ template: 'us-tpl' })).rejects.toMatchObject({ status: 500 });
+    saveThen500 = false;
+    expect([...rows.values()].filter((r) => r.kind === 'sandbox' && r.region === 'us-east').length).toBe(before + 1);
+    expect(forwards).toBe(1);
+  });
+
+  test("the us-east control plane refuses with its own 503 (nothing made): the create goes home once, which forwards it to the same refusal", async () => {
+    browserDefault = 'us-east';
+    const c = client();
+    await c.browsers.create();
+    cpStatus = 503;
+    await expect(c.browsers.create()).rejects.toMatchObject({ status: 503, code: 'no_capacity' });
+    expect(hits.home.filter((h) => h.startsWith('POST'))).toEqual(['POST /v1/browsers', 'POST /v1/browsers']);
   });
 
   test('the organization lost its us-east grant: the learned create is refused there, goes home region-less, lands in eu-west, and that is learned', async () => {

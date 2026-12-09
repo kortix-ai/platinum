@@ -987,7 +987,7 @@ export type { VolumeHolder } from './errors.js';
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
-import { RegionalRoutes, callerTag, createRegion, createShape, isBareResource, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
+import { RegionalRoutes, callerTag, createRegion, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
   Volume, Volumes, VolumeListing, VolumeMountSpec, VolumeUploader, SandboxVolume, SandboxVolumes,
@@ -1025,6 +1025,7 @@ export class Platinum {
    *  whether region-less creates may follow it (PLATINUM_REGIONAL_CREATES). */
   private readonly _caller: string;
   private readonly _learnCreates: boolean;
+  private readonly _landedTtl: number;
 
   /** `routes` is internal: forOrigin() passes its own to the pinned client. */
   constructor(opts: PlatinumOptions = {}, routes?: RegionalRoutes | null) {
@@ -1050,6 +1051,7 @@ export class Platinum {
     this._routes = routes !== undefined ? routes
       : regionalRoutesFor(this.apiUrl, DEFAULT_API_URL, opts.regionalRouting, routingEnv);
     this._caller = callerTag(token);
+    this._landedTtl = landedTtlFor(token);
     const createsEnv = typeof process !== 'undefined' ? process.env?.PLATINUM_REGIONAL_CREATES : undefined;
     this._learnCreates = !/^(0|false|off|no)$/i.test((createsEnv ?? '').trim());
   }
@@ -1186,7 +1188,7 @@ export class Platinum {
    *  host for yet is looked up in GET /v1/regions in the background (at most
    *  once per REGIONS_TTL_MS), so the next create can use it. */
   private landed(routes: RegionalRoutes, landing: string, answer: unknown): void {
-    routes.landed(landing, answer);
+    routes.landed(landing, answer, this._landedTtl);
     const region = routes.landedRegion(landing);
     if (region !== null && routes.hostOfRegion(region) === undefined && routes.needsRegions(region)) {
       void routes.readRegions(() => this.call('GET', '/v1/regions', undefined, { timeoutMs: 5_000 }, 0));

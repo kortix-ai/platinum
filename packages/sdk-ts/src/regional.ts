@@ -83,19 +83,25 @@
 //     image, volumes, parent, snapshot, runner, pool, worker, runtime or GPUs;
 //     a sandbox create with an Idempotency-Key stays as it is (the key is bound
 //     to the body's hash). A client pinned to a regional host never learns.
-//   - When LANDED_TTL_MS has passed, one create goes to the default host again
-//     and learns afresh: an organization whose default region changed is
-//     followed within that window.
-//   - A regional failure sends the create, as the caller wrote it, to the
-//     default host once, within the call's deadline (learnedCreateFallback):
-//     a host it could not connect to (marked down); a 5xx, unless the answer
-//     said not to retry or is a gateway timeout (504: the control plane may
-//     still be making it); region_not_enabled, an unknown region, or a template
-//     not resident there (these three also forget the learned region: the
-//     default host decides again). A dropped connection after the request
-//     went out (the host is skipped after it), a timeout, and every other 4xx
-//     stand, as for any create: the default host would have sent it to the
-//     same region.
+//   - When LANDED_TTL_MS has passed (LANDED_SESSION_TTL_MS for a token that is
+//     not a pt_live_ key), one create goes to the default host again and learns
+//     afresh: an organization whose default region changed is followed within
+//     that window.
+//   - A regional failure that says nothing was made sends the create, as the
+//     caller wrote it, to the default host once, within the call's deadline
+//     (learnedCreateFallback): a host it could not connect to (marked down); a
+//     5xx the server marked retryable (Should-Retry: true, retryable: true) or
+//     a 503 refusal with its own code (no_capacity…); region_not_enabled, an
+//     unknown region, or a template not resident there (these three also
+//     forget the learned region: the default host decides again). Any other
+//     5xx (a 500 after the create was saved, an edge's 502 when the API died
+//     mid-request, a 504), a dropped connection after the request went out (the
+//     host is skipped after it), a timeout, and every other 4xx stand, as for
+//     any create: the default host would have sent it to the same region.
+//   - What was learned can be stale for up to its TTL: an organization's
+//     default browser region changed, a template moved, or a session token
+//     (not a pt_live_ key) switched its active organization. A session token's
+//     landings last LANDED_SESSION_TTL_MS.
 //   PLATINUM_REGIONAL_CREATES=0 turns learned creates off alone.
 
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from './errors.js';
@@ -119,8 +125,16 @@ export const MAX_REMEMBERED = 10_000;
 /** How long the region a region-less create landed in steers later creates of
  *  the same shape before one goes to the default host to learn it again. */
 export const LANDED_TTL_MS = 10 * 60_000;
+/** The same, for a token that is not an API key (pt_live_…): a session's
+ *  active organization can change under the same token (apps/api auth.ts). */
+export const LANDED_SESSION_TTL_MS = 60_000;
 /** Learned create regions remembered per default host, oldest dropped first. */
 export const MAX_LANDINGS = 1_000;
+
+/** How long what a token's creates taught steers its later creates. */
+export function landedTtlFor(token: string): number {
+  return /^pt_live_/.test(token) ? LANDED_TTL_MS : LANDED_SESSION_TTL_MS;
+}
 
 /** Clock and timer, replaceable in tests. Not public API. */
 export const regionalRuntime = {
@@ -304,11 +318,19 @@ export function learnedCreateFallback(e: unknown): RegionalVerdict | null {
     return { resend: true, down: false, forget: true };
   }
   if (e.status === 409 && e.code === 'cross_region_in_process') return { resend: true, down: false, forget: true };
-  // A 5xx: the control plane, or the edge in front of it, failed the create
-  // (a browser create that fails cleans up what it made). Not a 504: a gateway
-  // that stopped waiting says nothing of a create the control plane may still
-  // finish, and the default host's hop crosses the same gateway.
-  if (e.status >= 500 && e.status !== 504 && toldToRetry(e) !== false) return { resend: true, down: false, forget: false };
+  // A 5xx only when the server said nothing was made: it told the client to
+  // retry (Should-Retry: true, or retryable: true), or refused with a 503 and a
+  // code of its own (no_capacity and the like: a refusal before any work).
+  // Any other 5xx may follow a create that was saved: api/sandboxes.ts commits
+  // a sandbox and can still answer 500 (2026-11-13), and the edge answers 502
+  // when the API process dies mid-request (a blue-green swap). Sent again, the
+  // default host would forward it to the same region and make a second one; it
+  // stands, as the same create sent to the default host would.
+  if (e.status >= 500) {
+    const told = toldToRetry(e);
+    const refused = told === undefined && e.status === 503 && typeof e.code === 'string' && e.code !== '';
+    return told === true || refused ? { resend: true, down: false, forget: false } : null;
+  }
   return null;
 }
 
@@ -435,12 +457,12 @@ export class RegionalRoutes {
   }
 
   /** Learns where a region-less create of `key` landed, from the default
-   *  host's answer to it. An answer without a region teaches nothing. */
-  landed(key: string, answer: unknown): void {
+   *  host's answer to it, for `ttl` ms. An answer without a region teaches nothing. */
+  landed(key: string, answer: unknown, ttl: number = LANDED_TTL_MS): void {
     const region = answer && typeof answer === 'object' ? (answer as { region?: unknown }).region : undefined;
     if (typeof region !== 'string' || !region) return;
     this.landings.delete(key);
-    this.landings.set(key, { region, until: regionalRuntime.now() + LANDED_TTL_MS });
+    this.landings.set(key, { region, until: regionalRuntime.now() + ttl });
     if (this.landings.size > MAX_LANDINGS) this.landings.delete(this.landings.keys().next().value as string);
   }
 
