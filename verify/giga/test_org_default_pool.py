@@ -78,6 +78,15 @@ class OrgDefaultPool(unittest.TestCase):
         self.assertEqual(ctx.patches[1], {"set": {"pools": ["fast"]}, "unset": ["defaultPool"]})
         self.assertEqual(ctx.entry, {"pools": ["fast"]})
 
+    def test_a_stored_default_outside_its_grant_is_unset_not_written_back(self):
+        ctx = FakeCtx({"pools": ["fast"], "defaultPool": "gpu"})
+        ctx.notes = []
+        ctx.note = ctx.notes.append
+        self.assertIsNone(run(ctx))
+        self.assertEqual(ctx.patches[1], {"set": {"pools": ["fast"]}, "unset": ["defaultPool"]})
+        self.assertEqual(ctx.entry, {"pools": ["fast"]})
+        self.assertIn("outside its pools grant", ctx.notes[0])
+
     def test_a_control_plane_that_ignores_the_default_fails_and_still_puts_it_back(self):
         ctx = FakeCtx({}, defaulted=False)
         err = run(ctx)

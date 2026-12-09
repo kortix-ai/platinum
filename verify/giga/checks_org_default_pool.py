@@ -68,8 +68,17 @@ def org_default_pool(ctx):
                 back["set"][field] = old[field]
             else:
                 back["unset"].append(field)
+        # A default outside the grant (stored before the PATCH refused one) cannot be written back: it is
+        # unset, which every create already treated it as.
+        if "defaultPool" in back["set"] and back["set"]["defaultPool"] not in (back["set"].get("pools") or []):
+            ctx.note(f"the org's defaultPool {back['set']['defaultPool']!r} was outside its pools grant: unset, not restored")
+            del back["set"]["defaultPool"]
+            back["unset"].append("defaultPool")
         if not back["set"]:
             del back["set"]
         if not back["unset"]:
             del back["unset"]
         _patch(ctx, key, org, back)
+        # Every node rereads the overrides within 20 s: until then a create elsewhere could still take the
+        # run's pool as its default, so the next check starts after that.
+        time.sleep(CONFIG_REREAD_S)

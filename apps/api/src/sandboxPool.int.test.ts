@@ -114,6 +114,28 @@ dbTest('an image create, a create naming another size, or one with env takes no 
   expect((await row(id)).metadata.pool).toBe(true);
 });
 
+dbTest("a claim takes only a sandbox filled under its org's placement pool now (orgDefaultPool); the rest stay pooled", async () => {
+  const P = `fast-sbxpool-${process.pid}`;
+  const stale = await pooled(org);   // filled for the general fleet (its pool column empty)
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2, pools: [P], defaultPool: P } });
+  try {
+    as(org);
+    const r = await post({ template: tpl });
+    expect(r.status).toBe(201);
+    expect(r.body?.via).not.toBe('pool');
+    expect((await row(stale)).metadata.pool).toBe(true);
+    // One filled under the default pool is claimed, and the answer says the pool it was placed by.
+    const fresh = await pooled(org);
+    await pg`UPDATE sandboxes SET pool = ${P}, pool_fallback = 'any' WHERE id = ${fresh}`;
+    const r2 = await post({ template: tpl });
+    expect(r2.status).toBe(201);
+    expect(r2.body).toMatchObject({ id: fresh, via: 'pool', pool: P, pool_fallback: 'any' });
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2 } });
+    await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${stale}`;
+  }
+});
+
 dbTest('an org without the grant never claims, even a pooled sandbox of its own', async () => {
   const id = await pooled(other);
   as(other);

@@ -85,6 +85,16 @@ describe('keeper arithmetic', () => {
     expect(retireReason(row({ state: 'provisioning', createdAt: new Date(now - 6 * 60_000) }), wanted, now)).toBe('its sandbox is still provisioning');
     expect(retireReason(row({ state: 'provisioning' }), wanted, now)).toBeNull();
   });
+
+  test("retires a pooled sandbox filled under another placement pool than its org's now (orgDefaultPool)", () => {
+    const fast = (o: string) => (o === 'org_a' ? 'fast' : null);
+    expect(retireReason(row({ pool: 'fast' }), wanted, now, false, fast)).toBeNull();
+    expect(retireReason(row({ pool: null }), wanted, now, false, fast)).toBe("its org's placement pool is now fast, not general");
+    expect(retireReason(row({ pool: 'fast' }), wanted, now, false, () => null)).toBe("its org's placement pool is now general, not fast");
+    expect(retireReason(row({ pool: null }), wanted, now, false, () => null)).toBeNull();
+    // A row read without its pool (an older keeper's shape) is not judged on it.
+    expect(retireReason(row(), wanted, now, false, fast)).toBeNull();
+  });
   test("fills each wanted bucket up to its org's size, counting the ones still coming up", () => {
     expect(fillsNeeded(wanted, [], () => 3)).toEqual([{ orgId: 'org_a', bucket: B, n: 3 }]);
     expect(fillsNeeded(wanted, [row(), row({ id: 'sbx_2', state: 'provisioning' })], () => 3)).toEqual([{ orgId: 'org_a', bucket: B, n: 1 }]);

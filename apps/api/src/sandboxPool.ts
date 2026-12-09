@@ -27,7 +27,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { regionState } from './db/schema';
-import { cfgJson, K, orgPoolLimits, sandboxPoolWindowsError } from './config';
+import { cfgJson, K, orgDefaultPool, orgPoolLimits, sandboxPoolWindowsError } from './config';
 import type { RegionRoom } from './browsers/poolCapacity';
 import { PT_REGION } from './cpRegion';
 import { refuseWhen, refusalDetail, pipelinedTransaction } from './db/pipeline';
@@ -285,7 +285,7 @@ export type ClaimFields = {
   caps: { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number };
 };
 
-export type Claimed = { id: string; hostId: string | null; region: string | null; placedPool: string | null };
+export type Claimed = { id: string; hostId: string | null; region: string | null; placedPool: string | null; pool: string | null; poolFallback: string | null };
 
 /**
  * Takes the oldest ready pooled sandbox of the org's bucket `key` for a create, in one round trip (BEGIN,
@@ -307,6 +307,10 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
       SELECT s.id FROM sandboxes s
        WHERE s.org_id = ${orgId} AND s.metadata->>'pool' = 'true' AND s.metadata->>'pool_key' = ${key}
          AND s.deleted_at IS NULL AND s.state = 'running' AND NOT (s.metadata ? 'pool_retiring')
+         -- Filled under the org's placement as it is now (its default pool, orgDefaultPool, or none): a sandbox
+         -- pooled before that changed is the keeper's to retire, never a claim's (a lost grant must not hand out
+         -- a dedicated host's sandbox, nor a new default a general one).
+         AND s.pool IS NOT DISTINCT FROM ${orgDefaultPool(orgId)}
        ORDER BY s.created_at, s.id LIMIT 1 FOR UPDATE SKIP LOCKED
     ), s AS (
       UPDATE sandboxes x SET
@@ -319,14 +323,14 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
              expires_at = ${f.expiresAt ? f.expiresAt.toISOString() : null}::timestamptz,
              last_activity_at = ${now}::timestamptz
         FROM pick WHERE x.id = pick.id AND x.org_id = ${orgId} AND x.metadata->>'pool' = 'true' AND NOT (x.metadata ? 'pool_retiring')
-      RETURNING x.id, x.host_id, x.region, x.placed_pool
+      RETURNING x.id, x.host_id, x.region, x.placed_pool, x.pool, x.pool_fallback
     ), w AS (
       UPDATE sandbox_billing_watermark SET billed_through = ${now}::timestamptz,
              storage_billed_through = ${now}::timestamptz, updated_at = now()
         FROM s WHERE sandbox_billing_watermark.sandbox_id = s.id
       RETURNING 1
     )
-    SELECT s.id, s.host_id, s.region, s.placed_pool, (SELECT count(*) FROM w)::int AS billed FROM s`;
+    SELECT s.id, s.host_id, s.region, s.placed_pool, s.pool, s.pool_fallback, (SELECT count(*) FROM w)::int AS billed FROM s`;
   // None ready: the claim answers no row and changes nothing, so its COMMIT commits nothing (null below). No
   // refusal checks it: a refuseWhen whose detail is a constant is folded when the statement is planned and
   // fails whatever its condition (the room check's detail names a column, so it is evaluated per row).
@@ -339,8 +343,8 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
   try {
     return await pipelinedTransaction(db, async (tx) => {
       const answers = await tx.send([...checks, claim, room], { commit: true });
-      const [row] = answers[checks.length] as Array<{ id: string; host_id: string | null; region: string | null; placed_pool: string | null; billed: number }>;
-      return row?.id ? { id: row.id, hostId: row.host_id, region: row.region, placedPool: row.placed_pool } : null;
+      const [row] = answers[checks.length] as Array<{ id: string; host_id: string | null; region: string | null; placed_pool: string | null; pool: string | null; pool_fallback: string | null; billed: number }>;
+      return row?.id ? { id: row.id, hostId: row.host_id, region: row.region, placedPool: row.placed_pool, pool: row.pool ?? null, poolFallback: row.pool_fallback ?? null } : null;
     });
   } catch (e) {
     // A refusal (none ready, no room, the gate) or a name already taken: nothing claimed.
@@ -353,25 +357,28 @@ type SQL = ReturnType<typeof sql>;
 // ── the keeper ──────────────────────────────────────────────────────────────
 
 /** A pooled sandbox as the keeper sees it. `cpu`: its size; `placed`: on a host, so in its allocation. */
-export type PooledSandbox = { id: string; orgId: string; key: string; state: string; createdAt: Date; cpu?: number; placed?: boolean };
+export type PooledSandbox = { id: string; orgId: string; key: string; state: string; createdAt: Date; cpu?: number; placed?: boolean; pool?: string | null };
 
 /** The pooled sandboxes of these orgs only (the granted ones, and those that noted demand lately, whose
  *  leftovers a lost grant leaves): read through the org's live-row index, never a scan of every sandbox. */
 export async function pooledSandboxes(orgIds: string[]): Promise<PooledSandbox[]> {
   if (!orgIds.length) return [];
   const rows = await db.execute(sql`
-    SELECT id, org_id, metadata->>'pool_key' AS key, state, created_at, cpu, host_id IS NOT NULL AS placed FROM sandboxes
+    SELECT id, org_id, metadata->>'pool_key' AS key, state, created_at, cpu, host_id IS NOT NULL AS placed, pool FROM sandboxes
      WHERE org_id IN (${sql.join(orgIds.map((o) => sql`${o}`), sql`, `)}) AND deleted_at IS NULL
-       AND metadata->>'pool' = 'true' AND metadata ? 'pool_key'`) as Array<{ id: string; org_id: string; key: string; state: string; created_at: Date | string; cpu: number; placed: boolean }>;
-  return rows.map((r) => ({ id: r.id, orgId: r.org_id, key: r.key, state: r.state, createdAt: new Date(r.created_at), cpu: Number(r.cpu), placed: !!r.placed }));
+       AND metadata->>'pool' = 'true' AND metadata ? 'pool_key'`) as Array<{ id: string; org_id: string; key: string; state: string; created_at: Date | string; cpu: number; placed: boolean; pool: string | null }>;
+  return rows.map((r) => ({ id: r.id, orgId: r.org_id, key: r.key, state: r.state, createdAt: new Date(r.created_at), cpu: Number(r.cpu), placed: !!r.placed, pool: r.pool ?? null }));
 }
 
-/** Why the keeper deletes a pooled sandbox now, or null to keep it. */
-export function retireReason(p: PooledSandbox, wanted: Map<string, Bucket[]>, now: number, held = false): string | null {
+/** Why the keeper deletes a pooled sandbox now, or null to keep it. `poolOf`: the org's placement pool now
+ *  (orgDefaultPool, null = the general fleet); a sandbox filled under another one is no claim's any more. */
+export function retireReason(p: PooledSandbox, wanted: Map<string, Bucket[]>, now: number, held = false,
+  poolOf?: (orgId: string) => string | null): string | null {
   if (p.state === 'failed-start' || p.state === 'stopped' || p.state === 'archived' || p.state === 'deleted') return `its sandbox is ${p.state}`;
   const buckets = wanted.get(p.orgId);
   if (!buckets) return 'its org has no pool now';
   if (!buckets.some((b) => bucketKey(b) === p.key)) return 'no create wants its bucket now';
+  if (poolOf && p.pool !== undefined && (p.pool ?? null) !== poolOf(p.orgId)) return `its org's placement pool is now ${poolOf(p.orgId) ?? 'general'}, not ${p.pool ?? 'general'}`;
   // In a window that holds its bucket (`held`) it waits for the burst, however long the window runs.
   if (now - p.createdAt.getTime() > POOL_TTL_MS && !held) return `it waited ${Math.round(POOL_TTL_MS / 60_000)} min`;
   // One stuck before running this long is not coming up.
@@ -507,7 +514,7 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
   const rows = await pooledSandboxes([...new Set([...granted, ...Object.keys(demand)])]);
   const toRetire: Array<{ p: PooledSandbox; why: string }> = [];
   for (const p of rows) {
-    const why = retireReason(p, wanted, now, held.has(`${p.orgId} ${p.key}`));
+    const why = retireReason(p, wanted, now, held.has(`${p.orgId} ${p.key}`), orgDefaultPool);
     if (why) toRetire.push({ p, why });
   }
   // Above its size now (a window ended, or the org's size went down): ready ones first, the newest.

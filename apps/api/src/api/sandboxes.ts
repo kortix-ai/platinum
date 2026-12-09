@@ -111,7 +111,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -790,6 +790,17 @@ const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
  * request's env is the Bun server, so no caller can mark its own create. Its own channel, apart from the
  * browsers service's (serviceMetadataOf), whose presence the create reads as a browser's.
  */
+/** The host-pool request a copy (fork, clone) of `sbx` sends: the source's own, so it is placed like the box
+ *  was, while its org may still use that pool (grantedPoolsFrom over `overrides`). A pool whose grant is gone,
+ *  or an org default since removed (orgDefaultPool), is not asked for again: the copy is then a create that names
+ *  no pool, never a 403 pool_not_enabled for a pool its caller did not name. */
+export function inheritedPoolFrom(overrides: unknown, sbx: { orgId: string; pool?: string | null; poolFallback?: string | null })
+  : { pool?: string; pool_fallback?: 'any' | 'none' } {
+  const src = poolPlacementOf(sbx);
+  if (!src.pool || (src.pool !== 'general' && !grantedPoolsFrom(overrides, sbx.orgId).includes(src.pool))) return {};
+  return { pool: src.pool, pool_fallback: src.poolFallback };
+}
+
 export function sandboxPoolMarkOf(c: { env?: unknown }): string | null {
   const k = (c.env as { __serviceMetadata?: { sandbox_pool?: unknown } } | undefined)?.__serviceMetadata?.sandbox_pool;
   return typeof k === 'string' && parseBucketKey(k) ? k : null;
@@ -946,9 +957,10 @@ const CreateBody = z.object({
   // Host pool (src/hostPools.ts) — e.g. 'fast'. Placed on a host in that pool
   // when one has room; otherwise `pool_fallback` decides: 'any' (the default)
   // places on the general fleet, 'none' refuses with the no-capacity 503.
-  // Omitted (or 'general') = the general fleet only; a dedicated pool is never
-  // used for a create that does not name it. A dedicated pool needs a per-org
-  // grant (limits.org_overrides[org].pools). Not to be confused with the
+  // 'general' = the general fleet only. Omitted = the general fleet, or the
+  // org's default pool when an operator set one with its grant (orgDefaultPool,
+  // fallback 'any'). A dedicated pool needs a per-org grant
+  // (limits.org_overrides[org].pools). Not to be confused with the
   // reserved metadata.pool key below, which marks warm-pool VMs.
   pool:               poolNameSchema.optional(),
   pool_fallback:      poolFallbackSchema.optional(),
@@ -3037,9 +3049,11 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
   const copyParent = confinedCopyParent(sbx, confinementRoots(auth));
   if (copyParent) body.parent_id = copyParent;
   // Same host-pool request as the source, so a fork of a pooled box is placed
-  // like the box was.
-  const srcPool = poolPlacementOf(sbx);
-  if (srcPool.pool) { body.pool = srcPool.pool; body.pool_fallback = srcPool.poolFallback; }
+  // like the box was, while the org may still use that pool. A pool whose grant is
+  // gone (or an org default since removed, orgDefaultPool) is not re-asked for: the
+  // copy is then a create that names no pool (403 pool_not_enabled otherwise, for a
+  // pool the caller never named).
+  Object.assign(body, inheritedPoolFrom(cfgJson<unknown>(K.ORG_OVERRIDES), sbx));
   const qs = c.req.query('wait_for_state') ? `?wait_for_state=${encodeURIComponent(c.req.query('wait_for_state'))}` : '';
   // The source's network policy rides in the context, as the root-volume grant
   // does: the create applies it to the TAP before the copy boots, so a copy of
@@ -6221,7 +6235,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const region = poolBucketRegion ?? publicRegionForDatacenter(claimed.region);
         return c.json({
           id: claimed.id, name: body.name ?? null, state: 'running', host_id: claimed.hostId, via: 'pool',
-          region, api_url: apiOriginForRegion(region), pool: null, pool_fallback: null, placed_pool: claimed.placedPool,
+          region, api_url: apiOriginForRegion(region), pool: claimed.pool, pool_fallback: claimed.poolFallback, placed_pool: claimed.placedPool,
           ...(ttlExpiresAt ? { expires_at: expiresAtJson(ttlExpiresAt) } : {}),
         }, 201);
       }
@@ -7747,7 +7761,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       poolEvictionsLeft--;
       const pinned = outcome.pinnedHostId;
       const evicted = await import('../browsers/service')
-        .then(({ evictPooledFor }) => evictPooledFor({ cpu: body.cpu, ramMb: body.ram_mb, pool: reqPool, region: effectiveRegion, hostId: pinned }))
+        .then(({ evictPooledFor }) => evictPooledFor({ cpu: body.cpu, ramMb: body.ram_mb, pool: askedPool, region: effectiveRegion, hostId: pinned }))
         .catch((e) => { console.warn(`[sandboxes] pooled browsers could not be evicted for a create: ${(e as Error).message}`); return 0; });
       if (evicted > 0) {
         await reconcileHostCapacity(null).catch(() => {});
