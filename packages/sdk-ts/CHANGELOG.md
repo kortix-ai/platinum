@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.13.1
+
+Learned creates (#4371): a US caller's `browsers.create()` or `sandboxes.create()` that names no region goes straight
+to the region such creates land in, once the client has seen one land, instead of through `https://api.platinum.dev`,
+which forwards it. Also the volume S3 credentials and bucket configuration (#4322), resumable and verifiable volume
+source syncs (#4325), and the API types of the releases since 0.13.0. The 0.10 line gets learned creates as 0.10.3.
+
 ### Added
 - Learned creates: with the default URL, a `browsers.create()` or `sandboxes.create()` that names no region goes to
   `https://api.platinum.dev` until one such create has answered where they land; later ones (same token, any client in
@@ -16,6 +23,23 @@
   `sandboxes.create()` from a us-east template 265.0 → 42.4 ms p50 (n=10); a browser create whose default region is
   us-east costs 443.2 ms p50 through the default host and 80.6 ms sent to us-east as a learned create sends it (n=12
   each). `PLATINUM_REGIONAL_CREATES=0` turns it off.
+- `volumes.s3Credentials({ volume?, prefix?, access?, ttlSeconds?, maxObjectBytes?, contentTypes? })`: credentials for
+  the volume S3 API (volumes are buckets, file paths are keys): this API key's own credential for every volume it may
+  reach, or, with `volume`, a scoped one for that bucket and `prefix`, `read` or `read-write`, expiring after
+  `ttlSeconds` (default 3600, at most 604800). `volumes.s3Config(nameOrId)` / `volumes.setS3Config(nameOrId, config |
+  null)` read and replace a volume's bucket configuration: CORS rules, lifecycle rules, upload limits
+  (`VolumeS3Config`). (#4322)
+- Volume sources (#4325): `vol.syncSource('verify')` compares the volume with its bucket (count, size, MD5 or SHA-256)
+  and writes neither; `vol.syncSource('import', { resume: true })` continues the last failed or cancelled import where
+  it stopped; `vol.cancelSourceSync()` stops the running sync. A source's credentials take a `sessionToken` (temporary
+  credentials), and a `custom` endpoint may carry the path its S3 API is served under. `VolumeSourceRun` gains
+  `scanned` / `scanned_bytes`, `resumable` and a verify run's `summary`; its `state` can be `canceled`, a source's
+  `verifying`.
+
+### Changed
+- API types (`src/generated/schema.d.ts`): `cdp_url_direct` on a browser's CDP URL and `url_direct` on a sandbox's
+  exposures, for an organization with direct routing (#4313); the ptfs symlink and chmod/mtime routes and versions in
+  shared-volume file listings (#4318); request and response schemas for the public endpoints that lacked them (#4359).
 
 ### Fixed
 - A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`

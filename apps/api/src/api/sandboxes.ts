@@ -61,7 +61,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { bucketKey, claimMayFind, claimPooledSandbox, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted, type ClaimedRoute } from '../sandboxPool';
+import { bucketKey, claimMayFind, claimPooledSandbox, claimSlot, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted, type ClaimedRoute } from '../sandboxPool';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -6241,22 +6241,25 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const bucket = { templateId: tpl.id, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, region: poolBucketRegion };
       noteDemand(auth.orgId, bucket);
       // An org with windows only has nothing pooled outside them: no claim, so no admission lock taken for nothing.
+      // Only as many claims at once as the keeper last found ready (sandboxPool.ts claimSlot): the rest go on at once.
+      const slot = claimMayFind(auth.orgId, bucket, Date.now()) ? claimSlot(auth.orgId, bucket) : null;
+      let claimed: Awaited<ReturnType<typeof claimPooledSandbox>> = null;
       // A claim that fails may still have taken a pooled sandbox for this org (its answer lost): from the
       // moment it is sent this create may exist (createCommit). One that answers "none" took nothing.
       let claimFailed = false;
-      const claimed = !claimMayFind(auth.orgId, bucket, Date.now()) ? null : await (async () => {
+      // Given back on every way out, a throw while the claim's own inputs are read included.
+      if (slot) try {
         const caps = effectiveOrgPool(auth.orgId, await regionSupply());
         poolClaimSent = true; createCommit.sent = true;
-        const got = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
+        claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
           name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
           autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
           autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
           caps,
           withRoute: execRoutePrimeEnabled(auth.orgId),
         }).catch((e) => { claimFailed = true; console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
-        if (!got && !claimFailed) { poolClaimSent = false; createCommit.sent = rootVolumeMade; }
-        return got;
-      })();
+        if (!claimed && !claimFailed) { poolClaimSent = false; createCommit.sent = rootVolumeMade; }
+      } finally { slot.done(!!claimed); }
       if (claimed) {
         timing.mark('pool_claim');
         // A row cached while it was pooled would answer the caller's first exec or files 404 (pooledBrowserSandbox).

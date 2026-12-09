@@ -4,7 +4,9 @@ import { describe, expect, test } from 'bun:test';
 import {
   bucketKey, parseBucketKey, poolRefusal, wantedBuckets, retireReason, fillsNeeded, validBucket,
   DEMAND_MS, MAX_BUCKETS, POOL_TTL_MS, type Bucket, type PooledSandbox,
+  publishReady, claimSlot, fillDone, __resetSandboxPoolForTests,
 } from './sandboxPool';
+import { K, __setConfigValueForTest } from './config';
 
 const plain = { idempotencyKey: false, service: false, query: false };
 const B: Bucket = { templateId: 'tpl_01M97NVXYMJ9CAHJ6AMCV1F33M', cpu: 8, ramMb: 16384, diskGb: 20, region: 'us-east' };
@@ -138,5 +140,75 @@ describe('daily windows', () => {
     expect(got.get(bucketKey(B))?.w.size).toBe(100);      // the larger of two on one bucket
     expect(windowBuckets(noted, [{ utc: '10:00', minutes: 30, size: 100, template: B.templateId }], now).size).toBe(0);
     expect(windowBuckets({ [bucketKey(B)]: now - DEMAND_MS - 1 }, [{ utc: '08:45', minutes: 45, size: 100, template: B.templateId }], now).size).toBe(0);
+  });
+});
+
+// A claim takes the org's admission lock whether or not a sandbox is there (claimPooledSandbox): prod 2026-12-09,
+// 100 creates at once against a pool of 4 waited p50 709 ms for that lock. Only as many claims as the keeper last
+// found ready go out at once; without a fresh count, every create tries, as before.
+describe('claimSlot', () => {
+  const org = 'org_claimslot';
+  const key = bucketKey(B);
+  const pooled = (n: number, over: Partial<{ state: string; key: string; orgId: string }> = {}) =>
+    Array.from({ length: n }, () => ({ orgId: org, key, state: 'running', ...over }));
+
+  test('no count yet (a non-leader, or before the first pass): at most the org\'s pool size at once', () => {
+    __resetSandboxPoolForTests();
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 3 } });
+    try {
+      const slots = Array.from({ length: 5 }, () => claimSlot(org, B, 1_000));
+      expect(slots.map((s) => s !== null)).toEqual([true, true, true, false, false]);
+      slots[0]!.done(false);
+      expect(claimSlot(org, B, 1_000)).not.toBeNull();
+    } finally { __setConfigValueForTest(K.ORG_OVERRIDES, undefined); }
+  });
+
+  test('2 ready: 2 claims at once, the third goes on at once; a claim that took one leaves 1', () => {
+    __resetSandboxPoolForTests();
+    publishReady(pooled(2), 1_000);
+    const a = claimSlot(org, B, 1_100), b = claimSlot(org, B, 1_100), c = claimSlot(org, B, 1_100);
+    expect([!!a, !!b, !!c]).toEqual([true, true, false]);
+    a!.done(true);           // took one: 1 ready, 1 claim in flight
+    expect(claimSlot(org, B, 1_200)).toBeNull();
+    b!.done(false);          // found none (another process took it): 1 ready, none in flight
+    const d = claimSlot(org, B, 1_300);
+    expect(d).not.toBeNull();
+    d!.done(true);
+    expect(claimSlot(org, B, 1_400)).toBeNull();   // the last one is gone until the next pass
+  });
+
+  test('only running sandboxes of the same org and bucket count', () => {
+    __resetSandboxPoolForTests();
+    publishReady([...pooled(1, { state: 'provisioning' }), ...pooled(1, { state: 'stopped' }), ...pooled(1, { key: 'other' }), ...pooled(1, { orgId: 'org_other' })], 1_000);
+    expect(claimSlot(org, B, 1_100)).toBeNull();
+  });
+
+  test('a count older than 10 s is no count: the org\'s pool size bounds the claims again', () => {
+    __resetSandboxPoolForTests();
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 1 } });
+    try {
+      publishReady([], 1_000);
+      expect(claimSlot(org, B, 1_100)).toBeNull();
+      expect(claimSlot(org, B, 11_001)).not.toBeNull();
+      expect(claimSlot(org, B, 11_001)).toBeNull();
+    } finally { __setConfigValueForTest(K.ORG_OVERRIDES, undefined); }
+  });
+
+  test('a fill that comes up counts at once, before the next pass', () => {
+    __resetSandboxPoolForTests();
+    publishReady([], 1_000);
+    expect(claimSlot(org, B, 1_100)).toBeNull();
+    fillDone(org, B);
+    expect(claimSlot(org, B, 1_200)).not.toBeNull();
+  });
+
+  test('done() twice counts once', () => {
+    __resetSandboxPoolForTests();
+    publishReady(pooled(1), 1_000);
+    const a = claimSlot(org, B, 1_100)!;
+    a.done(false); a.done(false);
+    const b = claimSlot(org, B, 1_200);
+    expect(b).not.toBeNull();
+    expect(claimSlot(org, B, 1_200)).toBeNull();
   });
 });
