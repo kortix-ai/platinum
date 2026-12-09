@@ -124,14 +124,6 @@
    "without_change": "with gh/main's packages/sdk-py and packages/sdk-ts sources: FAIL run 20261209T210412-719ae4, one create call made 4 sandboxes in each SDK (all deleted after)"
   },
   {
-   "id": "verify/giga/checks_sdk_create_retry.py::sdk.create_503_once_ts",
-   "kind": "giga",
-   "command": "the same run, the TypeScript SDK under bun: PASS run 20261209T210404-13e538",
-   "result": "pass",
-   "fails_without_change": true,
-   "without_change": "FAIL in run 20261209T210412-719ae4: 4 sandboxes for one call"
-  },
-  {
    "id": "apps/api/src/api/sandboxes.create-drop-retry.int.test.ts: SDK against the create handler and apiOnError",
    "kind": "integration",
    "command": "cd apps/api && DATABASE_URL=postgres://…@127.0.0.1:54322/pt_test_c503b (a throwaway database, bun run db:migrate) bun test src/api/sandboxes.create-drop-retry.int.test.ts (bun 1.3.14): 12 pass, the TS SDK driving the real handler",
@@ -209,6 +201,10 @@
   }
  ],
  "not_measured": [
+  {
+   "what": "sdk.create_503_once_ts, the TypeScript-SDK giga check, on the release gate's lane",
+   "why": "the gate stages verify/giga and packages/sdk-py, not packages/sdk-ts, so it skips there (sdk.create_503_once, the Python one, runs); on Prod bench-lab it PASSED, 1 sandbox (run 20261209T210404-13e538), and made 4 with main's SDK (run 20261209T210412-719ae4)"
+  },
   {
    "what": "the giga checks on Dev",
    "why": "Dev answered every create 503 capacity at 21:03 UTC (no sandbox made, retried as a refusal before creation), so the check ran on Prod bench-lab instead"
