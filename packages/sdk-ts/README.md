@@ -83,9 +83,10 @@ region's control plane. With the default URL, the client skips that hop:
   What was learned steers for 10 minutes (1 minute for a token that is not a `pt_live_` key, whose organization can
   change), then one create asks the default URL again. Sandbox creates with an `image`, volumes, a pool, a runner,
   GPUs, a parent or an `Idempotency-Key` always go as written. A learned create the regional host refuses for its
-  region (`region_not_enabled`, unknown region, template not there), cannot be connected to, or refuses before doing
-  any work (a 503 with its own code, or a 5xx marked retryable) is sent, as written, to the default URL once. Any
-  other 5xx stands: the create may have been made.
+  region (`region_not_enabled`, unknown region, template not there) or cannot be connected to is sent, as written, to
+  the default URL once; so is one refused before anything was made (a 503 `capacity`, `spawn_busy`,
+  `creation_disabled`, `overloaded`… or a 5xx marked retryable), unless `retries: 0`. Any other 5xx stands, with no
+  retry anywhere: the create may have been made.
   `PLATINUM_REGIONAL_CREATES=0` turns this part off alone;
 - lists, templates, keys, billing, profiles and webhooks stay on the default URL.
 

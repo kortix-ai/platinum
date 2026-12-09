@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Platinum } from '../src/index';
 import {
   __resetRegionalRoutes, callerTag, createShape, learnedCreateFallback, regionalRuntime,
-  DOWN_MS, LANDED_SESSION_TTL_MS, LANDED_TTL_MS, MAX_LANDINGS, RegionalRoutes, landedTtlFor,
+  DOWN_MS, LANDED_SESSION_TTL_MS, LANDED_TTL_MS, MAX_LANDINGS, REFUSED_BEFORE_CREATE, RegionalRoutes, landedTtlFor,
 } from '../src/regional';
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from '../src/errors';
 import { retryRuntime } from '../src/retry';
@@ -272,10 +272,10 @@ describe('falling back to the default host', () => {
   });
 
   test.each([
-    ['a control plane 503 refusal with its code (no_capacity)', () => json(503, { code: 'no_capacity', error: 'no placeable host' })],
+    ...[...REFUSED_BEFORE_CREATE].map((code) => [`a 503 ${code} (answered only before anything is made)`, () => json(503, { code, error: 'refused' })] as const),
     ['a 500 that says Should-Retry: true', () => new Response(JSON.stringify({ code: 'internal', error: 'x' }), { status: 500, headers: { 'should-retry': 'true' } })],
     ['a 502 marked retryable: true', () => json(502, { code: 'upstream', error: 'x', retryable: true })],
-  ])('%s: nothing was made, so the caller\'s body goes home once; the learned region stays', async (_n, fail) => {
+  ])('%s: the caller\'s body goes home once; the learned region stays', async (_n, fail) => {
     const { r, c, out } = await learnedThen(fail);
     expect(out.region).toBe('us-east');
     expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/browsers us-east`, `POST ${HOME}/v1/browsers`]);
@@ -284,32 +284,66 @@ describe('falling back to the default host', () => {
   });
 
   test.each([
-    ['a control plane 500 (the create may be saved)', () => json(500, { code: 'internal', error: 'boom' })],
+    ['a 500 (the create may be saved)', () => json(500, { code: 'internal', error: 'boom' })],
+    ['a 503 tcp_ports_exhausted (created without its exposures)', () => json(503, { code: 'tcp_ports_exhausted', error: 'x; sandbox sbx_1 was created without its exposures', sandbox_id: 'sbx_1' })],
+    ['a 503 browser_not_ready (the browser is kept)', () => json(503, { code: 'browser_not_ready', error: 'browser brw_1 started, but its CDP URL could not be issued' })],
+    ['a 503 unavailable (a lost COMMIT ack)', () => json(503, { code: 'unavailable', error: 'database connection reset, retry' })],
+    ['a 503 with a code not on the list', () => json(503, { code: 'no_capacity', error: 'x' })],
     ['an edge 502 with no Platinum code (the API process died mid-request)', () => new Response('<html>502</html>', { status: 502 })],
     ['a 503 with no code (an edge, not the control plane\'s refusal)', () => new Response('<html>503</html>', { status: 503 })],
     ['an edge 520', () => new Response('<html>520</html>', { status: 520 })],
-  ])('%s stands: a create that may have been made is never sent again', async (_n, fail) => {
+  ])('%s stands: sent once, never again, here or at home', async (_n, fail) => {
     const { r, out } = await learnedThen(fail);
     expect(out).toBeInstanceOf(PlatinumError);
-    expect(r.calls.slice(1).filter((x) => x.origin === HOME)).toEqual([]);
+    expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/browsers us-east`]);
   });
 
-  test('a sandbox create saved in us-east that answers 500: exactly one sandbox is made, and the 500 is the answer', async () => {
+  test.each([
+    ['sandboxes', 500, 'internal'],
+    ['sandboxes', 503, 'tcp_ports_exhausted'],
+    ['sandboxes', 503, 'unavailable'],
+    ['browsers', 503, 'browser_not_ready'],
+  ] as const)('a %s create saved in us-east that answers %i %s: exactly one is made, and that answer is the caller\'s', async (kind, status, code) => {
     const saved: string[] = [];
     const r = recorder((c) => {
-      if (c.method !== 'POST' || c.path !== '/v1/sandboxes') return prod(c);
-      const region = c.body?.region ?? 'us-east';
-      saved.push(region);                                   // committed in us-east, whichever host took it
+      if (c.method !== 'POST' || c.path !== `/v1/${kind}`) return prod(c);
+      saved.push(c.body?.region ?? 'us-east');              // committed in us-east, whichever host took it
       if (saved.length === 1) return prod(c);               // the learning create answers normally
-      return json(500, { code: 'internal', error: 'committed, then failed to answer' });
+      return json(status, { code, error: 'committed, then failed to answer' });
     });
     const c = hosted(r.fetch);
-    await c.sandboxes.create({ template: 'us-tpl' });
-    const out = await c.sandboxes.create({ template: 'us-tpl' }).then((v) => v, (e) => e);
+    const make = () => kind === 'sandboxes' ? c.sandboxes.create({ template: 'us-tpl' }) : c.browsers.create();
+    await make();
+    const out = await make().then((v) => v, (e) => e);
     expect(out).toBeInstanceOf(PlatinumError);
-    expect((out as PlatinumError).status).toBe(500);
+    expect([(out as PlatinumError).status, (out as PlatinumError).code]).toEqual([status, code]);
     expect(saved).toEqual(['us-east', 'us-east']);          // two creates asked for, two made: no third
-    expect(r.seen()).toEqual([`POST ${HOME}/v1/sandboxes`, `POST ${US}/v1/sandboxes us-east`]);
+    expect(r.seen()).toEqual([`POST ${HOME}/v1/${kind}`, `POST ${US}/v1/${kind} us-east`]);
+  });
+
+  test('retries: 0: no 5xx is sent again, not even a refusal before anything was made', async () => {
+    let failing = true;
+    const r = recorder((c) => c.origin === US && c.method === 'POST' && failing ? json(503, { code: 'capacity', error: 'no room' }) : prod(c));
+    const c = hosted(r.fetch, { retries: 0 });
+    await c.browsers.create();
+    const out = await c.browsers.create().then((v) => v, (e) => e);
+    failing = false;
+    expect((out as PlatinumError).code).toBe('capacity');
+    expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/browsers us-east`]);
+  });
+
+  test.each([
+    ['a connection that never opened', () => refused()],
+    ['403 region_not_enabled (the region the SDK added)', () => json(403, { code: 'region_not_enabled', error: 'x', region: 'us-east' })],
+  ])('retries: 0: %s still goes home once: nothing was made, and the default host serves the create as written', async (_n, fail) => {
+    let failing = true;
+    const r = recorder((c) => c.origin === US && c.method === 'POST' && failing ? fail() : prod(c));
+    const c = hosted(r.fetch, { retries: 0 });
+    await c.browsers.create();
+    const b = await c.browsers.create({ name: 'b' });
+    failing = false;
+    expect(b.region).toBe('us-east');
+    expect(r.seen().slice(1)).toEqual([`POST ${US}/v1/browsers us-east`, `POST ${HOME}/v1/browsers`]);
   });
 
   test.each([

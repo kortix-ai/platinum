@@ -9,12 +9,13 @@
   forwarded them, so the answer is the same. A browser lands in its organization's default browser region, a sandbox
   in its template's (learned per template); sandbox creates with an image, volumes, a pool, a runner, GPUs, a parent
   or an `Idempotency-Key` always go as written. Learned for 10 minutes (1 minute for a token that is not a `pt_live_`
-  key). A regional refusal of the region, a connection that never opened, or a refusal before any work (a 503 with its
-  own code, or a 5xx marked retryable) sends the create, as written, to the default host once; any other 5xx stands,
-  since the create may have been made. Measured on Prod from a us-east caller: a region-less `sandboxes.create()` from
-  a us-east template 265.0 → 42.4 ms p50 (n=10); a browser create whose default region is us-east costs 443.2 ms p50
-  through the default host and 80.6 ms sent to us-east as a learned create sends it (n=12 each).
-  `PLATINUM_REGIONAL_CREATES=0` turns it off.
+  key). A regional refusal of the region or a connection that never opened sends the create, as written, to the
+  default host once; so does a refusal made before anything was created (a 503 `capacity`, `spawn_busy`,
+  `creation_disabled`, `overloaded`…, or a 5xx marked retryable), unless `retries: 0`. Any other 5xx stands with no
+  retry anywhere, since the create may have been made. Measured on Prod from a us-east caller: a region-less
+  `sandboxes.create()` from a us-east template 265.0 → 42.4 ms p50 (n=10); a browser create whose default region is
+  us-east costs 443.2 ms p50 through the default host and 80.6 ms sent to us-east as a learned create sends it (n=12
+  each). `PLATINUM_REGIONAL_CREATES=0` turns it off.
 
 ## 0.13.0
 
