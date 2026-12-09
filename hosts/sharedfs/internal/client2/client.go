@@ -350,6 +350,8 @@ type stats struct {
 	catchupBytes   atomic.Int64
 	keepCache      atomic.Int64
 	pageRuns       atomic.Int64 // write-back runs sent (pagebase.go)
+	c1Known        atomic.Int64 // merge publishes whose answer named the list (merge.go c1Keep)
+	c1Kept         atomic.Int64 // ... whose cached chunk hashed to it and stayed present
 	openGetattr    atomic.Int64
 	replacedAttr   atomic.Int64 // GETATTRs of a renamed-over node answered with its last attrs (fs.go)
 	leases         atomic.Int64
