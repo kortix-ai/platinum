@@ -80,14 +80,23 @@ if [ "$VERIFY_ONLY" = 0 ]; then
   else
     # One transaction: the objects, every rule of another version out, this version's in (inserted
     # bottom-up so they read top-down first in the chain). nft applies all of it or none of it.
-    # Piped on stdin, never through a file: a file at a predictable path under a world-writable
-    # directory could be put there first by someone else, and nft would apply it as root.
+    # Built whole first, checked complete, then piped once on stdin (never through a file: a file
+    # at a predictable path under a world-writable directory could be put there first by someone
+    # else, and nft would apply it as root). A generator that dies half-way leaves nothing to pipe,
+    # so nft never commits a partial transaction.
     handles="$("$NFT" -a list chain inet platinum_filter input | grep -F "comment \"$TAG" | sed -n 's/.*# handle \([0-9]\+\).*/\1/p' | sort -rn || true)"
-    if ! {
-      direct_listener_objects | while IFS= read -r obj; do echo "add $obj" | sed -E 's/^add (set|ct timeout) ([a-z0-9_]+) /add \1 inet platinum_filter \2 /'; done
-      for h in $handles; do echo "delete rule inet platinum_filter input handle $h"; done
-      tac <<<"$RULES" | while IFS= read -r rule; do echo "insert rule inet platinum_filter input $rule"; done
-    } | "$NFT" -f -; then
+    objs="$(direct_listener_objects)" || { echo "ensure-direct-listener-firewall: the objects could not be generated; nothing applied" >&2; exit 1; }
+    inserts="$(tac <<<"$RULES")" || { echo "ensure-direct-listener-firewall: the rules could not be ordered; nothing applied" >&2; exit 1; }
+    tx=""
+    while IFS= read -r obj; do
+      tx+="$(sed -E 's/^(set|ct timeout) ([a-z0-9_]+) /add \1 inet platinum_filter \2 /' <<<"$obj")"$'\n'
+    done <<<"$objs"
+    for h in $handles; do tx+="delete rule inet platinum_filter input handle $h"$'\n'; done
+    while IFS= read -r rule; do [ -n "$rule" ] && tx+="insert rule inet platinum_filter input $rule"$'\n'; done <<<"$inserts"
+    if [ "$(grep -c '^add ' <<<"$tx")" != "$(grep -c . <<<"$objs")" ] || [ "$(grep -c '^insert rule ' <<<"$tx")" != "$WANT" ]; then
+      echo "ensure-direct-listener-firewall: the transaction is incomplete; nothing applied" >&2; exit 1
+    fi
+    if ! printf '%s' "$tx" | "$NFT" -f -; then
       echo "ensure-direct-listener-firewall: the transaction was refused; the chain is as it was" >&2; exit 1
     fi
     echo "ensure-direct-listener-firewall: input now caps tcp $PORT ($PER_ADDR per address, $PER_NET per /24 or /64, $TOTAL in all; $VERSION)"

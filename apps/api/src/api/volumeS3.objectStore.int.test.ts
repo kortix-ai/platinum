@@ -167,7 +167,10 @@ dbTest('If-None-Match: * publishes once (412 on the repeat), and HEAD with x-amz
   expect([pget.status, pget.headers.get('x-amz-checksum-sha256')]).toEqual([200, sha]);
   const pputUrl = (crc: string) => o.s3.sign(`${S3}/${b}/cas/presigned?x-id=PutObject&x-amz-sdk-checksum-algorithm=CRC32&x-amz-checksum-crc32=${encodeURIComponent(crc)}`, { method: 'PUT', aws: { signQuery: true } });
   const emptyCrc = await app.fetch(new Request((await pputUrl('AAAAAA==')).url, { method: 'PUT', body: 'real bytes', headers: { 'content-length': '10' } }));
-  expect([emptyCrc.status, await code(emptyCrc)]).toEqual([400, 'BadDigest']);
+  // The SDK's preset empty-body CRC32 under a body: S3 takes it (volumeS3.compat.int.test.ts); any other value is held to the bytes.
+  expect(emptyCrc.status, await emptyCrc.clone().text()).toBe(200);
+  const wrongCrc = await app.fetch(new Request((await pputUrl(checksumOf('crc32', Buffer.from('other')))).url, { method: 'PUT', body: 'real bytes', headers: { 'content-length': '10' } }));
+  expect([wrongCrc.status, await code(wrongCrc)]).toEqual([400, 'BadDigest']);
   const rightCrc = await app.fetch(new Request((await pputUrl(checksumOf('crc32', Buffer.from('real bytes')))).url, { method: 'PUT', body: 'real bytes', headers: { 'content-length': '10' } }));
   expect(rightCrc.status, await rightCrc.clone().text()).toBe(200);
   // A ranged GET carries no whole-object checksum.

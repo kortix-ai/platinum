@@ -376,7 +376,7 @@ dbTest('CAA as the zone\'s nameservers serve it: our pair must be there, only ac
   } finally { await pg!`DELETE FROM region_state WHERE key = ${ACME_ACCOUNT_KEY}`; __resetCaaChecksForTest(); }
 });
 
-dbTest('the installation id is claimed under the suffix with the installation\'s own secret: rotations take over, another installation stops orders and reconciling', async () => {
+dbTest('the installation id is claimed under the suffix with the installation\'s own secret: a rotated secret takes over, anyone else (an ACME-key fingerprint included) stops orders and reconciling', async () => {
   await pg!`DELETE FROM region_state WHERE key = ${INSTALL_OWNERS_KEY}`;
   try {
     const owner = installationOwner(config);
@@ -390,10 +390,11 @@ dbTest('the installation id is claimed under the suffix with the installation\'s
     // The ACME account key (or PT_SECRETS_KEY) rotated: the owner does not change.
     const rotated = { ...config, accountKey: acmeAccountKey({ PT_SECRETS_KEY: '7a'.repeat(32) })! };
     expect(installationOwner(rotated)).toBe(owner);
-    // The previous version's claim (the ACME key's fingerprint) is this installation's: taken over.
+    // A claim by the ACME key's fingerprint (what an unreleased earlier version wrote, on Dev at most):
+    // not this installation's proof, so not taken over; it is removed by hand if ever met.
     const legacy = fakeDns([], { claims: [claimValue(INSTALL, jwkThumbprint(config.accountKey).slice(0, 22))] });
-    expect(await claimInstallation(config, legacy.dns as any)).toEqual({ ok: true });
-    expect(legacy.claims).toEqual([claimValue(INSTALL, owner)]);
+    expect((await claimInstallation(config, legacy.dns as any)).ok).toBe(false);
+    expect(legacy.claims).toEqual([claimValue(INSTALL, jwkThumbprint(config.accountKey).slice(0, 22))]);
     // The installation secret rotated: the old owner is in this database, so it is taken over too.
     const next = { ...config, installationSecret: 'y'.repeat(40) };
     const rot = fakeDns([], { claims: [claimValue(INSTALL, owner)] });

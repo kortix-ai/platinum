@@ -380,6 +380,28 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 	fd.mu.Unlock()
 }
 
+// foldMtime: a utimes of the modification time alone on a file this mount
+// is writing (an open write handle, data not published yet) is kept here
+// and committed by that publish (close, fsync), not by a setattr of its
+// own: tar's write + futimens + close costs one commit, not two. It is
+// also the only way the time sticks: the publish carries the file's
+// mtime, which was the last write's clock, so a setattr committed before
+// it was overwritten at close. Other mounts see the time when they see
+// the data, at the close, as they see a write's mtime. Not taken (false,
+// a setattr as before) while a publish is out with fd.mu released (its
+// commit resets mtime), for O_APPEND data, and for a time <= 0 (a
+// publish's 0 means "now"; localAttr shows only times > 0). fd.mu taken.
+func (fd *fileData) foldMtime(mt int64) bool {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if mt <= 0 || fd.writers == 0 || !fd.have || !fd.isDirty() || fd.gone || fd.lost || fd.dropped ||
+		fd.appendOnly || fd.unk != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 {
+		return false
+	}
+	fd.mtime = mt
+	return true
+}
+
 // reopenIdle opens the cache file closeIdle closed, before anything reads
 // it. If the file is gone from the local disk (removed to free a full disk,
 // a cleanup of the cache directory), what this mount knew of its bytes is

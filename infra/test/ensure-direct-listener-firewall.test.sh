@@ -77,6 +77,12 @@ cp "$PT_FAKE_CHAIN" "$TMP/chain.before"
 set +e; PT_FAKE_FAIL_TX=1 bash "$SCRIPT" >/dev/null 2>&1; rc=$?; set -e
 [ "$rc" = 1 ] && cmp -s "$PT_FAKE_CHAIN" "$TMP/chain.before" || fail "a refused transaction changed the chain or did not fail (rc=$rc)"
 pass "a chain without the caps does not verify; a refused transaction changes nothing and fails"
+# A generator that dies half-way (here `tac`, after two rules): nothing reaches nft, the chain is as it was.
+mkdir -p "$TMP/brokenbin"; printf '#!/usr/bin/env bash\nhead -2\nexit 1\n' > "$TMP/brokenbin/tac"; chmod +x "$TMP/brokenbin/tac"
+: > "$PT_FAKE_NFT_LOG"
+set +e; PATH="$TMP/brokenbin:$PATH" bash "$SCRIPT" >/dev/null 2>&1; rc=$?; set -e
+[ "$rc" = 1 ] && cmp -s "$PT_FAKE_CHAIN" "$TMP/chain.before" && ! grep -q '^-f' "$PT_FAKE_NFT_LOG" || fail "a half-built transaction reached nft (rc=$rc): $(cat "$PT_FAKE_NFT_LOG")"
+pass "a generator that dies half-way applies nothing: no partial transaction reaches nft"
 
 : > "$PT_FAKE_NFT_LOG"
 out=$(bash "$SCRIPT")

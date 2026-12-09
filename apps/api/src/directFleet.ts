@@ -9,6 +9,11 @@
 // listed only for hosts that are ready, draining or quarantined and were heard from in the last
 // SEEN_FRESH_MS. A host reaching the control plane over a private network is seen at a private
 // address, which is never listed: its tenants keep the per-address cap.
+//
+// The trust boundary is the same as scheduling's: a host's own key can move it to ready
+// (POST /internal/hosts/:id/state), and a ready host is given sandboxes and reaches this list
+// alike. Whoever holds a live host key, and so can take tenants' sandboxes, can also have its one
+// observed address counted in the fleet's bucket instead of the per-address cap; nothing more.
 
 import { sql } from 'drizzle-orm';
 import { BlockList, isIPv4 } from 'node:net';

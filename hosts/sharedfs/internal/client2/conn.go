@@ -520,6 +520,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 		if cl.again.Load() && cl.resp != nil {
 			cl.resp.Resent = true
 		}
+		if cl.resp != nil && cl.resp.Errno == 0 && cl.resp.Stamp != "" {
+			k.c.noteAcked(cl.resp.Stamp)
+		}
 		return cl.resp, nil
 	case <-tc:
 		// a late reply is dropped (no inflight entry); the op itself is
