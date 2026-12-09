@@ -366,6 +366,8 @@ func (v *Volume) sharedTxn(rtx Tx, os []*sgOp) (any, error) {
 	if len(os) > 1 {
 		lead.cid, lead.ep = os[0].cid, os[0].ep
 		lead.prefetchMany([][]wire2.Req{reqs}, nil)
+	} else {
+		lead.prefetchOne(reqs[0])
 	}
 	var headF Future
 	head := func() string {
