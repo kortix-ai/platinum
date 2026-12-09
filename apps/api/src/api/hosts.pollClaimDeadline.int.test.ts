@@ -66,11 +66,15 @@ dbTest('a late first claim answers empty at once; its rows come back and the nex
     const first = await poll();
     expect(first.ids).toEqual([]);
     expect(first.ms).toBeLessThan(1_000);        // not the 8 s long-poll wait
-    // The late claim lands, takes the command, and gives it back.
+    // The late claim lands, takes the command, and makes it due again: still in progress, picked more than 3 s ago.
     let r: any;
-    for (let i = 0; i < 100; i++) { r = await row(cmd); if (r.status === 'pending' && r.picked_at === null && i > 3) break; await Bun.sleep(10); }
-    expect(r.status).toBe('pending');
-    expect(r.picked_at).toBeNull();
+    for (let i = 0; i < 100; i++) {
+      r = await row(cmd);
+      if (r.picked_at && Date.now() - new Date(r.picked_at).getTime() > 3_000) break;
+      await Bun.sleep(10);
+    }
+    expect(r.status).toBe('in_progress');
+    expect(Date.now() - new Date(r.picked_at).getTime()).toBeGreaterThan(3_000);
     const second = await poll();
     expect(second.ids).toEqual([cmd]);
     expect(deadlines[0]).toBe(2000);
@@ -81,7 +85,7 @@ dbTest('a late first claim answers empty at once; its rows come back and the nex
   } finally { spy.mockRestore(); }
 }, 20_000);
 
-dbTest('releaseLateClaim gives back only rows still as that claim left them', async () => {
+dbTest('releaseLateClaim makes due again only rows still as that claim left them, and never marks one untaken', async () => {
   const [a, b, c] = [await pendingCommand(), await pendingCommand(), await pendingCommand()];
   const rows = await claimModule.claimHostCommands(hostId, 50);
   const ours = rows.filter((x: any) => [a, b, c].includes(x.id));
@@ -89,7 +93,9 @@ dbTest('releaseLateClaim gives back only rows still as that claim left them', as
   await pg!`UPDATE host_commands SET acked_at = now() WHERE id = ${b}`;                                  // the host got it after all
   await pg!`UPDATE host_commands SET picked_at = picked_at + interval '5 seconds' WHERE id = ${c}`;       // a later claim handed it out again
   expect(await claimModule.releaseLateClaim(hostId, ours)).toBe(1);
-  expect((await row(a)).status).toBe('pending');
+  // a: still in progress (never "untaken"), and the next claim hands it out again at once.
+  expect((await row(a)).status).toBe('in_progress');
+  expect((await claimModule.claimHostCommands(hostId, 50)).map((x: any) => x.id)).toEqual([a]);
   expect((await row(b)).status).toBe('in_progress');
   expect((await row(c)).status).toBe('in_progress');
   await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id IN (${a}, ${b}, ${c})`;

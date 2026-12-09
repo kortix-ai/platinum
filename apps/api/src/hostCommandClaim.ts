@@ -50,11 +50,12 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
  *
  * A late claim is answered empty (the route answers at once, no long-poll wait, so the host polls again within
  * its loop's pause, on another connection). If the late claim then lands with rows, `onLate` gets them: the route
- * gives them back (releaseLateClaim) and wakes the host. Its eventual error is dropped. 0: wait, as before.
+ * makes them due again (releaseLateClaim) and wakes the host. If it fails, `onLate` gets null (whatever it may
+ * have taken is due 3 s after it was picked). An empty one calls nothing. 0: wait, as before.
  */
 export async function claimHostCommandsWithin(hostId: string, max: number, deadlineMs: number,
   claim: (hostId: string, max: number) => Promise<any[]> = claimHostCommands,
-  onLate?: (rows: any[]) => void): Promise<{ rows: any[]; late: boolean }> {
+  onLate?: (rows: any[] | null) => void): Promise<{ rows: any[]; late: boolean }> {
   const p = claim(hostId, max);
   if (!(deadlineMs > 0)) return { rows: await p, late: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -62,7 +63,7 @@ export async function claimHostCommandsWithin(hostId: string, max: number, deadl
   try {
     const rows = await Promise.race([p, deadline]);
     if (rows === null) {
-      p.then((late) => { if (late.length && onLate) onLate(late); }).catch(() => {});
+      p.then((late) => { if (late.length) onLate?.(late); }, () => onLate?.(null)).catch(() => {});
       return { rows: [], late: true };
     }
     return { rows, late: false };
@@ -70,15 +71,18 @@ export async function claimHostCommandsWithin(hostId: string, max: number, deadl
 }
 
 /**
- * Give back what a late claim took and nobody received: each row back to pending, only while it is still exactly as
- * that claim left it (in progress, unacked, unfinished, picked at that claim's instant: a later claim that handed it
- * out again moved picked_at). Returns how many went back. Without this they would wait out the 3 s redelivery rule.
+ * Make what a late claim took due again at once: each row stays in progress (an unacked row is not proof the host
+ * never got it: an earlier poll may have delivered it and its ack be slow, and pending + picked_at NULL means "the
+ * host has not taken it" to api/volumes.ts apiCommitCommand and buildScheduler.ts reconcileQueuedBuilds), with its
+ * picked_at moved back past the 3 s redelivery line, so the next claim hands it out again; the host keeps one run
+ * per command id. Only rows still exactly as that claim left them (in progress, unacked, unfinished, picked at that
+ * claim's instant: a later claim that handed one out again moved picked_at). Returns how many were made due.
  */
 export async function releaseLateClaim(hostId: string, rows: any[]): Promise<number> {
   const picks = rows.filter((r) => r?.id && r?.picked_at).map((r) => ({ id: String(r.id), ms: new Date(r.picked_at).toISOString() }));
   if (!picks.length) return 0;
   const released = await db.execute(sql`
-    UPDATE ${hostCommands} hc SET status = 'pending', picked_at = NULL
+    UPDATE ${hostCommands} hc SET picked_at = now() - interval '3 seconds 1 millisecond'
       FROM jsonb_to_recordset(${JSON.stringify(picks)}::jsonb) AS x(id text, ms timestamptz)
      WHERE hc.id = x.id AND hc.host_id = ${hostId}
        AND hc.status = 'in_progress' AND hc.acked_at IS NULL AND hc.finished_at IS NULL

@@ -3075,7 +3075,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const claim = async (deadlineMs = 0) => {
       const t0 = performance.now();
       const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs, undefined,
-        (rows) => { void releaseLateClaim(id, rows).then((n) => { if (n) wakeHost(id); }).catch(() => {}); });
+        (rows) => {
+          // Landed with rows: due again now, and the host told. Failed: what it may have taken is due 3 s after it
+          // was picked, so the host is told then.
+          if (rows) void releaseLateClaim(id, rows).then((n) => { if (n) wakeHost(id); }).catch(() => {});
+          else setTimeout(() => wakeHost(id), 3_100).unref?.();
+        });
       if (late) { firstLate = true; noteLateClaim(id); }
       const t1 = performance.now();
       const refs = await attachArchiveRefs(claimed);
