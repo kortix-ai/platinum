@@ -586,8 +586,27 @@ func (c *Client) lockRelease(ino uint64) syscall.Errno {
 // (a read may have adopted it while the event's invalidation is still
 // queued) before the lock is returned.
 func (c *Client) lockBarrier(ino uint64) {
-	for _, fd := range c.lockScope(ino) {
-		in, errno := c.getattr(fd.ino, true) // observes it into fd
+	scope := c.lockScope(ino)
+	// every file's state is asked of metad after the grant, all at once:
+	// each answer is at least what the last holder committed before it
+	// unlocked, whichever is asked first
+	ins := make([]*wire2.Inode, len(scope))
+	errs := make([]syscall.Errno, len(scope))
+	if len(scope) == 1 {
+		ins[0], errs[0] = c.getattr(scope[0].ino, true)
+	} else {
+		var wg sync.WaitGroup
+		for k, fd := range scope {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ins[k], errs[k] = c.getattr(fd.ino, true) // observes it into fd
+			}()
+		}
+		wg.Wait()
+	}
+	for k, fd := range scope {
+		in, errno := ins[k], errs[k]
 		if errno != 0 {
 			continue
 		}
