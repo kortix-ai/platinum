@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "sdk-create-503-once",
  "pr": 4377,
- "commit": "789ce5a5e5f1099e0dc7cb3e2ef11887810f9dea",
+ "commit": "338d5488095d232fb906796a1dae6bbefb6264bf",
  "claim": "A create the API saved and answered 503 is sent once (one sandbox, not 4); a database drop before its COMMIT is marked retryable, so it is still re-sent and succeeds.",
  "metrics": [
   {
@@ -134,15 +134,15 @@
   {
    "id": "apps/api/src/api/sandboxes.create-drop-retry.int.test.ts: SDK against the create handler and apiOnError",
    "kind": "integration",
-   "command": "cd apps/api && DATABASE_URL=postgres://…@127.0.0.1:54322/pt_test_c503 (a throwaway database, bun run db:migrate) bun test src/api/sandboxes.create-drop-retry.int.test.ts (bun 1.3.14): 11 pass, the TS SDK driving the real handler",
+   "command": "cd apps/api && DATABASE_URL=postgres://…@127.0.0.1:54322/pt_test_c503b (a throwaway database, bun run db:migrate) bun test src/api/sandboxes.create-drop-retry.int.test.ts (bun 1.3.14): 12 pass, the TS SDK driving the real handler",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with gh/main's apiOnError.ts: the before-COMMIT case fails (a drop on all 3 server attempts answers an unmarked 503 and the SDK, now strict, stops: no sandbox); with gh/main's sdk-ts src: both after-COMMIT cases fail (the SDK sends the create again after a COMMIT whose answer was lost)"
+   "without_change": "gh/main's apiOnError.ts: the before-COMMIT case fails (unmarked 503, the strict SDK stops); gh/main's sdk-ts src: both after-COMMIT cases fail (the create is sent again); without the root_volume mark, a drop once its volume exists made 4 volumes for one call (1 with it)"
   },
   {
    "id": "apps/api/src/createCommit.test.ts",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/createCommit.test.ts: a dropped connection or a deadlock before a tracked create's COMMIT answers 503 retryable with Should-Retry: true; after it, or on an untracked route, unmarked",
+   "command": "cd apps/api && bun test src/createCommit.test.ts (13 pass): a Postgres-client drop before a tracked create's point of no return is retryable; after it, untracked, a bare ECONNRESET/EPIPE/Socket is closed, after a forward (a reset fetch included): unmarked; an auth-middleware drop on the tracked POSTs: retryable",
    "result": "pass",
    "fails_without_change": false
   },
@@ -191,6 +191,13 @@
    "result": "pass",
    "detail": "The server half at this commit: the create drop-retry integration file (11 pass, a migrated Postgres 17), the createCommit unit tests, apiOnError's tests, the browser and sandbox create test files, infra/ci guards; apps/api tsc clean",
    "source": "bun test (apps/api) against a throwaway database on the local Postgres, bun test infra/ci"
+  },
+  {
+   "kind": "ci",
+   "commit": "338d5488095d232fb906796a1dae6bbefb6264bf",
+   "result": "pass",
+   "detail": "After the adversarial review fixes (forwards and root volumes mark the create sent, only Postgres-client failures are retryable, tracking before auth, claim errors are not none, the browser row delete is counted): apps/api tsc clean; createCommit, apiOnError, crossRegionProxy, regionalCreate, browsers.regioncreate, forkRefusalRetry, warmPool, sandboxPool, browsers.int and the create drop-retry integration files pass one by one; both SDK suites pass; infra/ci 141 pass",
+   "source": "bun test per file (apps/api, DATABASE_URL a throwaway migrated database), bun test infra/ci, bun test (packages/sdk-ts), pytest (packages/sdk-py)"
   }
  ],
  "not_measured": [
