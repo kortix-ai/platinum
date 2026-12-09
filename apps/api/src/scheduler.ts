@@ -793,13 +793,16 @@ function volGate(v: VolRequirement, md: SQL = sql`${hosts.metadata}`) {
  * scan, which would put every read back on the stored value. Every key a gate or the
  * ranking reads is in `md`: `-` removes only the top-level templatePresence.
  *
- * AFTER A LOCK WAIT (allocationStatement's FOR UPDATE OF hosts): the re-check of the
- * waited-for row reads its new columns but this copy of `u`, so the metadata gates
- * (cordon, health, CPU features, runner kinds, S3) are as of the statement's snapshot,
- * as they are for every row the statement did not wait on. A reservation that waited
- * behind a write of that metadata (a cordon, a heartbeat) places as one that ran just
- * before it, an order the same race allowed without a wait. The capacity columns, the
- * pool and the counters are re-checked on the new row as before.
+ * A ROW UPDATED SINCE THE SNAPSHOT (allocationStatement's FOR UPDATE OF hosts, whether
+ * it waited for the lock or not): its re-check reads the row's new columns but this
+ * copy of `u`, so the metadata gates (cordon, health, CPU features, runner kinds, S3)
+ * are as of the statement's snapshot. A placement can therefore land up to one
+ * statement's duration (tens of ms) after a cordon commits. Nothing relies on a cordon
+ * being absolute from its commit: a cordon's drain moves `state`, which is re-checked
+ * on the new row, and a sandbox reserved just before a cordon already arrives ~231 ms
+ * after it (reservation to spawn transaction). Re-checking the metadata in the UPDATE
+ * instead would turn "the next host" into "no host". The capacity columns, the pool and
+ * the counters are re-checked on the new row as before.
  */
 function placementMetadata(preferTemplateDir: string | null): SQL {
   return sql`CROSS JOIN LATERAL (SELECT ${hosts.metadata} - 'templatePresence' AS md, ${preferTemplateDir
