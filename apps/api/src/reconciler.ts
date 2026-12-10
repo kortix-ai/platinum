@@ -49,7 +49,7 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
-import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { expiredRecentReservations, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
@@ -3056,10 +3056,10 @@ async function cycle(): Promise<void> {
        GROUP BY host_id
     )
     UPDATE hosts h
-       SET cpu_allocated      = COALESCE(l.cpu, 0),
-           ram_allocated_mb   = COALESCE(l.ram_mb, 0),
-           disk_allocated_gb  = COALESCE(l.disk_gb, 0),
-           gpu_allocated      = COALESCE(l.gpus, 0)
+       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
+           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
+           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
+           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
       FROM live l
      WHERE h.id = l.host_id
        AND ${regionScope(sql`h.region`)}
@@ -3067,7 +3067,10 @@ async function cycle(): Promise<void> {
   // Hosts with zero live sandboxes need to be zeroed too.
   await db.execute(sql`
     UPDATE hosts h
-       SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
      WHERE NOT EXISTS (
        SELECT 1 FROM ${sandboxes} s
         WHERE s.host_id = h.id
@@ -3077,6 +3080,8 @@ async function cycle(): Promise<void> {
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
        AND ${regionScope(sql`h.region`)}
   `);
+  // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
+  await db.execute(expiredRecentReservations());
 }
 
 // How many stopped sandboxes to evacuate per draining host per cycle. Rate-

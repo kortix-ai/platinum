@@ -4,7 +4,8 @@
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
 import { inOrder, pipelinedTransaction } from './db/pipeline';
-import { hostCommands, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
+import { hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
@@ -116,6 +117,52 @@ export const newCapacityReconcileDeferral = (): CapacityReconcileDeferral => ({ 
 // transaction has committed or rolled back. Never call it from inside a
 // transaction that holds a request-pool connection — see
 // CapacityReconcileDeferral above.
+/**
+ * How long a placement's reservation counts in the capacity recomputes before its
+ * create must have committed its sandbox (or given the reservation back).
+ *
+ * A placement reserves (adds to *_allocated) before its create commits the
+ * sandbox row; with placement.reserve_before_spawn_tx that is a separate, earlier
+ * transaction. The recomputes (reconcileHostCapacity on a create that found no
+ * room, the reconciler every 10 s) set *_allocated from the live sandboxes, so a
+ * recompute in between used to drop every reservation still in flight, and the
+ * next creates saw room that was not there. Measured with the real reserveHost on
+ * PG16, 100 early-reserve creates into 3 hosts of 25 slots: 100 placed (33-37 a
+ * host) once reservations stopped waiting on the hosts row, 3 over on main;
+ * scheduler.reserveBeforeTx.int.test.ts: 22 into 8.
+ *
+ * So every placement reservation also writes a host_recent_reservations row, in
+ * the same statement, and a recompute sets each counter to
+ *   GREATEST(live, LEAST(counter, live + reserved in the last RESERVATION_GRACE_S))
+ * Everything still in flight was reserved within the grace, so it is kept (a
+ * committed one is then counted twice, but never past the counter itself); what
+ * is above that is a leak, reclaimed at once, as before. With nothing reserved
+ * within the grace this is the live sum, exactly today's recompute. 15 s covers a
+ * create from reservation to commit (single-digit seconds,
+ * spawnInflightGate.ts ADMISSION_TTL_S). Named-host reservations (scheduleOnHost,
+ * capacityReservationSQL) write no row, as before this change.
+ */
+export const RESERVATION_GRACE_S = 15;
+
+const ALLOC_COLUMNS = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_allocated_gb: 'disk_gb', gpu_allocated: 'gpus' } as const;
+type AllocColumn = keyof typeof ALLOC_COLUMNS;
+
+/** The recent reservations of host `h`, one column (cpu, ram_mb, disk_gb, gpus): 0 when none. */
+function recentReserved(column: AllocColumn): SQL {
+  return sql`COALESCE((SELECT sum(r.${sql.raw(ALLOC_COLUMNS[column])}) FROM ${hostRecentReservations} r
+                        WHERE r.host_id = h.id AND r.at > now() - make_interval(secs => ${RESERVATION_GRACE_S})), 0)`;
+}
+
+/** The recomputed value of one *_allocated column of hosts `h` from its live sum (see RESERVATION_GRACE_S). */
+export function recomputedAllocation(column: AllocColumn, live: SQL): SQL {
+  return sql`GREATEST(${live}, LEAST(h.${sql.raw(column)}, ${live} + ${recentReserved(column)}))`;
+}
+
+/** The recent reservations older than the grace: nothing reads them any more. */
+export function expiredRecentReservations(): SQL {
+  return sql`DELETE FROM ${hostRecentReservations} WHERE at <= now() - make_interval(secs => ${RESERVATION_GRACE_S})`;
+}
+
 export async function reconcileHostCapacity(excludeSandboxId: string | null = null): Promise<void> {
   // Exclusion list mirrors reconciler.ts cycle's capacity step + hosts.ts's
   // releaseCapacity trigger states. Stopped/deleted/archived sandboxes do
@@ -139,16 +186,19 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
        GROUP BY host_id
     )
     UPDATE hosts h
-       SET cpu_allocated     = COALESCE(l.cpu, 0),
-           ram_allocated_mb  = COALESCE(l.ram_mb, 0),
-           disk_allocated_gb = COALESCE(l.disk_gb, 0),
-           gpu_allocated     = COALESCE(l.gpus, 0)
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
       FROM live l
      WHERE h.id = l.host_id
   `);
   await db.execute(sql`
     UPDATE hosts h
-       SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
      WHERE NOT EXISTS (
        SELECT 1 FROM ${sandboxes} s
         WHERE s.host_id = h.id AND s.deleted_at IS NULL
@@ -1068,6 +1118,7 @@ function allocationStatement(
            set_config('synchronous_commit', 'off', true) AS async_commit` : sql``}
   `;
   const apply = sql`
+    WITH upd AS (
     UPDATE ${hosts}
        SET cpu_allocated     = cpu_allocated     + ${req.cpu},
            ram_allocated_mb  = ram_allocated_mb  + ${req.ramMb},
@@ -1089,6 +1140,12 @@ function allocationStatement(
        -- here rather than landing an unpooled box on a just-dedicated host.
        AND ${hosts.pool} = ${pool}
      RETURNING id${rememberHost ? sql`, set_config('pt.spawn_host', id, true)` : sql``}${req.returnHostFacts ? HOST_FACTS_RETURNING : sql``}
+    ), rec AS (
+      -- What the capacity recomputes add to the live sum for RESERVATION_GRACE_S.
+      INSERT INTO ${hostRecentReservations} (host_id, cpu, ram_mb, disk_gb, gpus)
+      SELECT id, ${req.cpu}, ${req.ramMb}, ${req.diskGb}, ${gpus} FROM upd
+    )
+    SELECT * FROM upd
   `;
   return { pick, apply, statements: [pick, apply] };
 }
@@ -1484,6 +1541,12 @@ function allocationFor(req: ScheduleRequest, a: PlacementArgs, pool: string, adm
 async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefined> {
   if (tx === undefined || tx === db) {
     const [, rows] = await pipelinedTransaction(db, (t) => t.send(r.statements, { commit: true })) as [unknown, any[]];
+    return rows[0];
+  }
+  // Another database (a pool, not a transaction): the two statements must still
+  // share one transaction, or `apply` would never see `pick`'s choice.
+  if (!(tx instanceof PostgresJsTransaction) && typeof (tx as any).transaction === 'function') {
+    const [, rows] = await pipelinedTransaction(tx, (t) => t.send(r.statements, { commit: true })) as [unknown, any[]];
     return rows[0];
   }
   if (typeof (tx as any).session?.client?.unsafe === 'function' && (tx as any).dialect) {

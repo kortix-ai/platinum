@@ -1702,6 +1702,13 @@
       "when": 1796855852351,
       "tag": "0252_browser_unlocked",
       "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "7",
+      "when": 1796933456744,
+      "tag": "0253_host_recent_reservations",
+      "breakpoints": true
     }
   ]
 }
