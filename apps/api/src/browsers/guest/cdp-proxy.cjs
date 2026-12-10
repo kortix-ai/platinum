@@ -239,7 +239,9 @@
 //    page it attaches to, which would have undone it, and its disconnect would then have cleared it.
 //    What a page can see: matchMedia('(prefers-reduced-motion: reduce)') and the CSS media query are
 //    true, as for every person who turned animations off (Windows' "Animation effects", macOS's
-//    "Reduce motion"); a client cannot set it back for its pages. A console_events browser is
+//    "Reduce motion"). A client on flat sessions (Playwright's, Puppeteer's) cannot set it back; one
+//    that wraps commands in Target.sendMessageToTarget (a non-flat attach) passes by the relay's
+//    reading, as it does part 4's. A console_events browser is
 //    relayed byte for byte (part 4), so a client there sets its own; a browser created without a
 //    fingerprint has no injector session on its pages, so none of it.
 //
@@ -1670,9 +1672,10 @@ function hide(c, u, first, guarded) {
   const speed = actionSpeed(), camo4 = camoWave4(), rm = reducedMotion();
   const sessions = new Map(), mine = new Map(), worlds = new Map();
   let next = FIRST_ID, gen = 0;
-  // The close frame goes out before the socket does: it is handed over at once, even mid-read (corked: batched).
+  // What the read queued (corked: batched), and a too-big message's close frame, go out before the sockets do.
   const close = (e) => {
-    if (e && e.tooBig && !c.destroyed) { c.write(TOO_BIG); while (c.writableCorked) c.uncork(); }
+    if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG);
+    for (const s of [c, u]) while (s.writableCorked) s.uncork();
     c.destroy(); u.destroy();
   };
   const key = (sessionId, id) => `${sessionId || ''} ${id}`;

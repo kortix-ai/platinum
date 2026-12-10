@@ -21,6 +21,8 @@ from checks_browsers_action_speed import _operator_key, _patch
 
 SETTLE_S = 60  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
 ENV = "PT_BROWSER_REDUCED_MOTION=1"
+# A live image's proxy keeps its builder's env and reads the create's setting from the release's live-opts.
+LIVE_OPTS = "/run/pt-browser/live-opts"
 GRANT = "browserReducedMotion"
 # An endless animation only where the page may move (as Wikipedia's dot is written).
 PAGE = "data:text/html," + urllib.parse.quote(
@@ -101,10 +103,11 @@ def _browser(ctx, want=None):
         pids = ctx.exec(b["sandbox_id"], _PROXY_PID, check_rc=False)[0].split()
         if not pids:
             raise Fail("no CDP proxy process in the guest")
-        env = ctx.exec(b["sandbox_id"], f"tr '\\0' '\\n' </proc/{pids[0]}/environ | grep -x '{ENV}'; true", check_rc=False)[0].strip()
+        env = ctx.exec(b["sandbox_id"], f"{{ tr '\\0' '\\n' </proc/{pids[0]}/environ; cat {LIVE_OPTS} 2>/dev/null; }} | grep -x -m1 '{ENV}'; true",
+                       check_rc=False)[0].strip()
         on = env == ENV
         if want is not None and on != want:
-            raise Fail(f"the CDP proxy's environment {'lacks' if want else 'has'} {ENV}")
+            raise Fail(f"the CDP proxy's environment and live-opts {'lack' if want else 'have'} {ENV}")
         first, again = reads(b["cdp_url"])
         bad = verdict(on, first, again)
         if bad:

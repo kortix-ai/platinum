@@ -54,13 +54,25 @@ const fake = Bun.serve({
 
 const dir = mkdtempSync(join(tmpdir(), 'pt-relay-'));
 const WRITES = join(dir, 'writes.json');
-const PORT = 21000 + Math.floor(Math.random() * 8000);
-const proxy = Bun.spawn(['node', '--require', join(import.meta.dir, 'fixtures', 'count-writes.cjs'), join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent',
+const spawnProxy = (port: number) => Bun.spawn(['node', '--require', join(import.meta.dir, 'fixtures', 'count-writes.cjs'), join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent',
     PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '', PT_BROWSER_ACTION_SPEED: '1', PT_TEST_WRITES_FILE: WRITES },
   stdout: 'ignore', stderr: 'inherit',
 });
-afterAll(() => { proxy.kill(9); fake.stop(true); rmSync(dir, { recursive: true, force: true }); });
+// A port something else on the machine listens on ends the proxy at once (EADDRINUSE): another, below Linux's
+// ephemeral range (#3934).
+let PORT = 0, proxy: ReturnType<typeof spawnProxy> | null = null;
+for (let tries = 0; tries < 5 && !proxy; tries++) {
+  PORT = 21000 + Math.floor(Math.random() * 8000);
+  const p = spawnProxy(PORT);
+  for (const end = Date.now() + 10_000; p.exitCode === null && Date.now() < end; await Bun.sleep(50)) {
+    const up = await new Promise<boolean>((r) => { const s = connect(PORT, '127.0.0.1'); s.once('connect', () => { s.destroy(); r(true); }); s.once('error', () => r(false)); });
+    // Ours, not another process on that port: still running once something answered there.
+    if (up) { await Bun.sleep(200); if (p.exitCode === null) proxy = p; break; }
+  }
+  if (!proxy) p.kill(9);
+}
+afterAll(() => { proxy?.kill(9); fake.stop(true); rmSync(dir, { recursive: true, force: true }); });
 beforeEach(() => { seen = []; });
 
 const settle = () => Bun.sleep(150);
