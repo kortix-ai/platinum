@@ -846,6 +846,8 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 					m.ioErr("fua", r.Off, r.Len, err)
 					return -int32(syscall.EIO)
 				}
+			} else if !m.freezing.Load() {
+				m.signalGuestFlush()
 			}
 		}
 		return int32(r.Len)
