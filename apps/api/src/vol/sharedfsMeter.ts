@@ -24,14 +24,17 @@
 // stored-bytes budget still has room for. The org's room is read once per
 // pass, so several volumes of one org filling at once can take it past its
 // budget by what they write within a pass (about a minute), as block volume
-// mount commits can (assertStoredBudget never refuses those).
+// mount commits can (assertStoredBudget never refuses those). An org far from
+// its budget keeps the room an earlier pass read, for up to ROOM_REUSE_MS
+// (orgRoom below): there the line is out of reach in that time.
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volLimits } from '../config';
 import { PT_REGION } from '../cpRegion';
+import { retentionDb } from '../retentionDb';
 import { volumeSizeCap } from './limits';
-import { orgStoredBytes } from './service';
+import { orgStoredBytes, orgStoredUpperBound } from './service';
 import { sfsMeterBatch, sharedfsFilesConfigured, type SfsMeter } from './sharedfsFiles';
 
 type Tx = any;
@@ -84,17 +87,76 @@ export function billedBytes(m: SfsMeter): number {
   return Math.max(0, Math.trunc(m.stored_exact ? Number(m.stored) : Number(m.bytes)));
 }
 
+/**
+ * AN ORG'S ROOM, WITHOUT AN EXACT READ ON EVERY PASS.
+ *
+ * The exact read (orgStoredBytes) sums every counted volume's uploads since its
+ * sweep. Prod 2026-12-10, an org with ~31k counted volumes whose block sweep had
+ * not landed in 9 days: 14-26 s of IO/DataFileRead each, every pass (once a
+ * minute), and on the background lane the 5 s hedge sent it a second time
+ * beside the first: about half of every minute with one of them running. Its
+ * growth snapshot never stood in for it: the snapshot's own read hit the 30 s
+ * statement timeout, and this meter's bills move the org's swept bytes every
+ * pass, which retires a snapshot anyway (vol/service.ts orgStoredBound).
+ *
+ * So the bound is tried first, as before, and without one the room an earlier
+ * pass read is kept while it is younger than ROOM_REUSE_MS and at least
+ * ROOM_REUSE_MIN_FRACTION of the budget. Each pass takes off what its own bills
+ * added to the org's stored bytes, so the room never counts the shared volumes'
+ * growth as free. What is left out until the next exact read is the block
+ * volumes' uploads in that time, against a room of a tenth of the budget or more.
+ * Nearer the line, or older, the pass reads exactly, as it always did, on the
+ * background client (retentionDb.ts: one connection, never hedged), as the
+ * budget alerts do (storedBudgetAlerts.ts).
+ */
+export const ROOM_REUSE_MS = 10 * 60_000;
+export const ROOM_REUSE_MIN_FRACTION = 0.1;
+type Room = { room: number; at: number };
+const rooms = new Map<string, Room>();
+/** Tests only: forget every org's room. */
+export function resetMeterRoomsForTests(): void { rooms.clear(); }
+
+/** Whether a room read earlier can stand in for an exact read now: young, and far from the line. */
+export function roomReusable(r: Room | undefined, cap: number, now: number): r is Room {
+  return !!r && now - r.at >= 0 && now - r.at < ROOM_REUSE_MS && r.room >= cap * ROOM_REUSE_MIN_FRACTION;
+}
+
+export type RoomReads = { bound: (orgId: string) => Promise<number | null>; exact: (orgId: string) => Promise<number> };
+const ROOM_READS: RoomReads = {
+  bound: (orgId) => orgStoredUpperBound(orgId),
+  exact: (orgId) => orgStoredBytes(orgId, retentionDb()),
+};
+
+/** What the org's stored-bytes budget `cap` has left, for this pass. */
+export async function orgRoom(orgId: string, cap: number, now: number, reads: RoomReads = ROOM_READS): Promise<number> {
+  const bound = await reads.bound(orgId);
+  if (bound !== null) { rooms.set(orgId, { room: cap - bound, at: now }); return cap - bound; }
+  // A kept room keeps its age: it is read exactly again ROOM_REUSE_MS after it was.
+  const kept = rooms.get(orgId);
+  if (roomReusable(kept, cap, now)) return kept.room;
+  const room = cap - await reads.exact(orgId);
+  rooms.set(orgId, { room, at: now });
+  return room;
+}
+
+/** The org's stored bytes grew by `bytes` since its room was read (this pass's own bills): never a room above what is left. */
+function roomTaken(orgId: string, bytes: number): void {
+  const r = rooms.get(orgId);
+  if (r && bytes > 0) r.room -= bytes;
+}
+
 export type MeterPass = { volumes: number; measured: number; billed: number; busy: number; errors: number };
 
 /**
  * One pass over this region's live shared volumes: set their quotas, record
  * their counters, and bill their stored bytes (see the top of this file).
  */
-export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMeterBatch } = {}): Promise<MeterPass> {
+export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMeterBatch; reads?: RoomReads } = {}): Promise<MeterPass> {
   const out: MeterPass = { volumes: 0, measured: 0, billed: 0, busy: 0, errors: 0 };
   const batch = opts.batch ?? sfsMeterBatch;
   if (!opts.batch && !sharedfsFilesConfigured()) return out;
   const now = opts.now ?? Date.now();
+  for (const [orgId, r] of rooms) if (!(now - r.at < ROOM_REUSE_MS)) rooms.delete(orgId);
   const room = new Map<string, number | null>();
   let after = '';
   for (;;) {
@@ -105,7 +167,7 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
     for (const r of rows) {
       if (room.has(r.org_id)) continue;
       const gib = volLimits(r.org_id).volMaxStoredGiB;
-      room.set(r.org_id, gib === null ? null : gib * GIB - await orgStoredBytes(r.org_id, db, { bounded: true }));
+      room.set(r.org_id, gib === null ? null : await orgRoom(r.org_id, gib * GIB, now, opts.reads));
     }
     const items = rows.map((r) => ({
       id: r.id, org: r.org_id,
@@ -128,8 +190,11 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
       .filter((b) => b.moves);
     if (bills.length) {
       const r = await recordSharedfsBill(bills);
-      out.billed += r.billed;
+      out.billed += r.written.length;
       out.busy += r.busy;
+      const rowOf = new Map(rows.map((x) => [x.id, x]));
+      const billOf = new Map(bills.map((b) => [b.id, b.bytes]));
+      for (const id of r.written) roomTaken(rowOf.get(id)!.org_id, billOf.get(id)! - Number(rowOf.get(id)!.unique_bytes));
     }
     if (rows.length < PAGE) break;
   }
@@ -141,13 +206,13 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
  * in id order SKIP LOCKED, and a volume whose open billing interval the meter
  * (sampleVolumeBilling) holds is left for the next pass, never waited on.
  */
-async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): Promise<{ billed: number; busy: number }> {
+async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): Promise<{ written: string[]; busy: number }> {
   return db.transaction(async (tx: Tx) => {
     await tx.execute(sql`SELECT set_config('platinum.billing_at', date_trunc('milliseconds', clock_timestamp())::text, true)`);
     const ids = bills.map((b) => b.id).sort();
     const inIds = sql.join(ids.map((id) => sql`${id}`), sql`, `);
     const got = (await tx.execute(sql`SELECT id FROM volumes WHERE id IN (${inIds}) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED`) as Array<{ id: string }>).map((r) => r.id);
-    if (!got.length) return { billed: 0, busy: ids.length };
+    if (!got.length) return { written: [], busy: ids.length };
     const inGot = sql.join(got.map((id) => sql`${id}`), sql`, `);
     const open = (await tx.execute(sql`SELECT DISTINCT resource_id AS id FROM volume_billing_intervals
       WHERE source_kind = 'volumes' AND resource_id IN (${inGot}) AND ended_at IS NULL`) as Array<{ id: string }>).map((r) => r.id);
@@ -162,7 +227,7 @@ async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): 
           FROM jsonb_to_recordset(${JSON.stringify(write)}::jsonb) AS x(id text, bytes bigint)
          WHERE v.id = x.id AND v.fs_type = 'sharedfs' AND v.deleted_at IS NULL`);
     }
-    return { billed: write.length, busy: ids.length - write.length };
+    return { written: write.map((b) => b.id), busy: ids.length - write.length };
   });
 }
 

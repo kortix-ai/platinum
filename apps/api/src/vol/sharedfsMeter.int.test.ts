@@ -14,8 +14,8 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 import { K, cfgJson, loadConfig, setConfig, __resetPolicyForTest } from '../config';
-import { meterSharedfs } from './sharedfsMeter';
-import { recordSweep } from './service';
+import { meterSharedfs, resetMeterRoomsForTests, ROOM_REUSE_MS } from './sharedfsMeter';
+import { orgStoredBytes, recordSweep } from './service';
 
 const ACTOR = 'sharedfsMeter.int';
 const GIB = 1024 ** 3;
@@ -100,4 +100,57 @@ dbTest('a shared volume gets its counters, its bill and its quota; the block swe
   await recordSweep([{ id: a, bytes: 0 }], new Date());
   const [after] = await pg!`SELECT unique_bytes FROM volumes WHERE id = ${a}` as any[];
   expect(Number(after.unique_bytes)).toBe(120 * MIB);
+});
+
+// Prod 2026-12-10: the room's exact read took 14-26 s for an org of ~31k volumes, every pass, with no
+// snapshot to stand in (its read timed out, and these bills retire one anyway). An org far from its budget
+// keeps the room an earlier pass read; what this meter bills comes off it, so the room it keeps is what is left.
+dbTest('without a bound, the room is read exactly once per ROOM_REUSE_MS, and the meter\'s own bills come off it', async () => {
+  resetMeterRoomsForTests();
+  await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${ORG}`;
+  await pg!`DELETE FROM volumes WHERE org_id = ${ORG}`;
+  await pg!`DELETE FROM volume_org_usage WHERE org_id = ${ORG}`;
+  const c = await volume('c', 'sharedfs', 100);
+  let exact = 0;
+  const reads = { bound: async () => null, exact: async (orgId: string) => { exact++; return orgStoredBytes(orgId); } };
+  let stored = 100 * MIB;
+  const asked: number[] = [];
+  const batch = async (items: Array<{ id: string; max_bytes?: number }>) => {
+    for (const i of items) if (i.id === c) asked.push(i.max_bytes!);
+    return { volumes: { [c]: { files: 1, bytes: stored, stored, stored_exact: true, exists: true } }, errors: {} } as any;
+  };
+  const t0 = Date.now();
+  await meterSharedfs({ batch, reads, now: t0 });
+  expect(exact).toBe(1);
+  expect(asked.at(-1)).toBe(1 * GIB); // nothing stored yet: logical 0 + the whole 1 GiB
+  // the pass billed c's 100 MiB: the kept room is 1 GiB less that, read exactly or not
+  stored = 300 * MIB;
+  await meterSharedfs({ batch, reads, now: t0 + 60_000 });
+  expect(exact).toBe(1);
+  expect(asked.at(-1)).toBe(100 * MIB + (1 * GIB - 100 * MIB));
+  expect(await orgStoredBytes(ORG)).toBe(300 * MIB); // and that pass billed 200 MiB more
+  await meterSharedfs({ batch, reads, now: t0 + 120_000 });
+  expect(exact).toBe(1);
+  expect(asked.at(-1)).toBe(300 * MIB + (1 * GIB - 300 * MIB));
+  // ROOM_REUSE_MS after the exact read: read exactly again, and it agrees
+  await meterSharedfs({ batch, reads, now: t0 + ROOM_REUSE_MS });
+  expect(exact).toBe(2);
+  expect(asked.at(-1)).toBe(300 * MIB + (1 * GIB - 300 * MIB));
+});
+
+dbTest('an org under a tenth of its budget left is read exactly on every pass', async () => {
+  resetMeterRoomsForTests();
+  await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${ORG}`;
+  await pg!`DELETE FROM volumes WHERE org_id = ${ORG}`;
+  await pg!`DELETE FROM volume_org_usage WHERE org_id = ${ORG}`;
+  const d = await volume('d', 'sharedfs', 100);
+  let exact = 0;
+  const reads = { bound: async () => null, exact: async (orgId: string) => { exact++; return orgStoredBytes(orgId); } };
+  const stored = 950 * MIB;
+  const batch = async () => ({ volumes: { [d]: { files: 1, bytes: stored, stored, stored_exact: true, exists: true } }, errors: {} }) as any;
+  const t0 = Date.now();
+  await meterSharedfs({ batch, reads, now: t0 });
+  await meterSharedfs({ batch, reads, now: t0 + 60_000 });
+  await meterSharedfs({ batch, reads, now: t0 + 120_000 });
+  expect(exact).toBe(3);
 });
