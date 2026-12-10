@@ -270,6 +270,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // that recovery put a blocked host on the datacenter address (blockRecoveryDirectAllowed): off unless granted.
 // browserBlockLadder lets that recovery take up to three checked exits for one site within a time budget, and
 // remember per org and host which exits passed and failed (blockRecoveryLadderEnabled): off unless granted.
+// browserBlockCloudflare lets that recovery switch the exit of a first page Cloudflare's edge refused outright (a bare
+// 403 with no challenge in it, blockRecoveryCloudflareEnabled): off unless granted.
 // Per-org booleans; each field's resolver (execWaitComingUpEnabled, templateDensifyEnabled,
 // restoreFastNetEnabled, execLongStreamEnabled,
 // schedBurstSpreadEnabled, spawnFewerRoundTripsEnabled, ...) says what it turns on.
@@ -281,7 +283,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // directRouting: one org's previews and browser CDP connections may reach the sandbox's host directly (directRoutingEnabled).
 // browserFastClaim: one org's warm-pool claims take fewer database round trips (browserFastClaimEnabled).
 // inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'browserBackForwardCache']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -336,8 +338,6 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialTargeting',
   // Browser action speed for one org's new browsers: flags.browser_action_speed, browserActionSpeedEnabled().
   'browserActionSpeed',
-  // The back/forward cache for one org's new browsers: flags.browser_bfcache, browserBackForwardCacheEnabled() (image.ts BFCACHE_ENV).
-  'browserBackForwardCache',
   // Instant release for one org's browsers: flags.browser_instant_release, browserInstantReleaseEnabled().
   'browserInstantRelease',
   // A person's window for one org's browsers: flags.browser_fit_window, browserFitWindowEnabled().
@@ -346,6 +346,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserFastClaim',
   // Direct routing to the sandbox's host for one org: flags.direct_routing, directRoutingEnabled().
   'directRouting',
+  // The back/forward cache for one org's new browsers: flags.browser_bfcache, browserBackForwardCacheEnabled() (image.ts BFCACHE_ENV).
+  'browserBackForwardCache',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
   // /exec waits for a sandbox on its way to running: execWaitComingUpEnabled().
@@ -415,6 +417,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserBlockRecovery', 'browserBlockDirect',
   // Browsers: recovery's exit ladder and its per-host exit memory for one org (blockRecoveryLadderEnabled).
   'browserBlockLadder',
+  // Browsers: recovery's switch for a first page Cloudflare's edge refused outright, for one org (blockRecoveryCloudflareEnabled).
+  'browserBlockCloudflare',
   // Browsers: the managed exit's quality filter for one org (exitHostingFilterEnabled).
   'browserExitFilter',
   // Browsers: a warm pool of ready browsers for one org (browserWarmPoolEnabled, browsers/warmPool.ts),
@@ -1400,6 +1404,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'flags.browser_exit_race': { type: 'boolean', default: false, category: 'flags', description: 'Exit race for managed-proxy browsers (browsers/exitRace.ts), and a bounded exit check. On: a POST /v1/browsers with proxy {type: "managed"} and no profile_id asks the residential provider for fresh sessions from the control plane at the start of the create: two at once, two more after 1.5 s if neither answered. Through each it opens CONNECT + TLS to www.cloudflare.com:443 and GETs /cdn-cgi/trace (the exit\'s IP and country). The first answer from the asked country is the browser\'s exit (one from another country only when none from it answered); the others are closed and never used. Its answer is the exit check: exit_ip is always recorded and no lookup runs in the guest. No exit within 4 s fails the create with 502 proxy_exit_unreachable naming the country and what each try saw. It runs beside the restore; the host\'s first grant waits for the winner at most 4.5 s from the create\'s start. A browser from a saved profile keeps the profile\'s exit: its guest runs the lookup and the check side by side, each within 6 s, instead of one after the other with 15 s each. Measured on Dev 2026-12-05 (managed US, emulated with two browsers per race): keeping the faster of two exits cut the first navigation\'s commit p50 1717 -> 1165 ms headless, p90 9085 -> 2153 ms headful. Off (the default): every create keeps its own session and today\'s check. Per-org: limits.org_overrides[orgId].browserExitRace = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.browser_bfcache': { type: 'boolean', default: false, category: 'flags', description: 'The back/forward cache for new browsers (browsers/image.ts BFCACHE_ENV): the create puts PT_BROWSER_BFCACHE=1 in the guest env and the supervisor starts Chromium without --disable-back-forward-cache, as stock Chrome runs, so a back or forward to a page that allows it is restored from memory instead of loaded again. Measured on Dev (2 vCPU, the third-party throughput benchmark\'s 50-action session, 30 pairs): every back a restore, the wait after it 402 -> 218 ms, actions/s 2.931 -> 3.014 (paired 1.025, 95% CI 0.995-1.058), p95 session 21.3 -> 19.4 s, each screenshot 311 -> 344 ms; no action failed. Off (the default): every browser starts Chromium with the switches it had before. A browser keeps what it was created with; a warm pool keeps the org\'s browsers with it apart (warmPool.ts poolClass). Per-org: limits.org_overrides[orgId].browserBackForwardCache = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.browser_proxy_saver': { type: 'boolean', default: false, category: 'flags', description: 'Residential bytes saver for browsers on a managed proxy (browsers/proxy.ts SAVER_SWITCHES): Chromium starts with its own background fetches (the component updater and GCM, its push channel) pointed at a closed port in the guest, so they never cross the residential exit. Pages see the same browser: no Blink setting and no --disable-features (the template\'s own list stays the one Chromium keeps). Read at each create (the switches ride on the create\'s env), so it applies to browsers created after a change. OFF = every org, unless limits.org_overrides[orgId].proxySaver = true; ON = every org, unless that override is false.' },
   'flags.browser_proxy_saver_ads': { type: 'boolean', default: false, category: 'flags', description: 'Sub-flag of the residential bytes saver (flags.browser_proxy_saver): a browser that has the saver also never sends requests to a built-in list of ad, ad-measurement and analytics-beacon hostnames (browsers/adHosts.ts). They resolve to an address inside the guest (its /etc/hosts), so the request fails at once and nothing crosses the residential exit. A page can tell those requests failed, as for any person\'s ad blocker, which is why it is a flag of its own. No effect without the saver. Read at each create. OFF = every org, unless limits.org_overrides[orgId].proxySaverAds = true; ON = every org, unless that override is false.' },
   'browsers.solve_captchas_per_hour': { type: 'number', default: 20, min: 0, max: 10000, category: 'limits', description: 'Browsers: how many browsers with solve_captchas one organization may create in any hour in a region (browsers/service.ts), deleted ones included; browsers live in their region\'s database, so each region counts its own. Past it a create answers 429 solve_captchas_rate_limited with Retry-After. Each such browser clicks at most 10 CAPTCHA checkboxes an hour (guest/captcha-solver.cjs), so this bounds an organization\'s clicks as well. 0 = no solve_captchas creates.' },
@@ -1411,7 +1416,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.browser_human_like': { type: 'boolean', default: false, category: 'flags', description: 'Browsers that read like a person\'s (#4094): a create passes PT_BROWSER_HUMAN=1 and the guest\'s CDP proxy gives the page Chromium starts with the keyboard focus (Page.bringToFront once per Chromium; a page loaded in the start tab read document.hasFocus() false), gives a client\'s Input.dispatchMouseEvent with no force a mouse\'s 0.5 (pointerdown read pressure 0), and a headful Chromium starts with no fork on its display wait. Off: the guest runs as before. Per-org: limits.org_overrides[orgId].browserHumanLike = true enables one org while this is off, false disables one org while it is on. Read at create.' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'flags.browser_action_speed': { type: 'boolean', default: false, category: 'flags', description: 'Browser action speed for new browsers (browsers/guest/cdp-proxy.cjs part 9, cdp-filter.cjs answerPassesAsIs; the create puts PT_BROWSER_ACTION_SPEED in the guest env). On: a client\'s Page.captureScreenshot that asks for PNG (or names no format) and names no optimizeForSpeed gets optimizeForSpeed, so Chromium encodes it with its fast zlib setting: the same pixels in a larger file, captured in about 40% less time (Dev 2026-12-05, Chromium alone in the guest: a Wikipedia viewport 251 -> 150 ms, a full page 1380 -> 857 ms). A restricted browser\'s filter passes a data-only answer (a screenshot\'s base64) on without parsing it; every other message is read as before. And a new document\'s named worlds (a client\'s utility world, Playwright\'s or Puppeteer\'s) are told to the client (Runtime.executionContextCreated, which the proxy reports itself) as soon as Chromium names them, before the main world, whose three reads wait behind a loading page\'s work: the third-party throughput benchmark\'s own test, its three waits for the heading 1409 -> 1256 ms and actions/s 3.22 -> 3.43 (Dev 2026-12-07, fresh browsers, 39 pairs on the same articles). Nothing a page can see changes. Off (the default): every browser as before. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].browserActionSpeed = true turns one org on while this is off, false turns one org off while it is on.' },
-  'flags.browser_bfcache': { type: 'boolean', default: false, category: 'flags', description: 'The back/forward cache for new browsers (browsers/image.ts BFCACHE_ENV): the create puts PT_BROWSER_BFCACHE=1 in the guest env and the supervisor starts Chromium without --disable-back-forward-cache, as stock Chrome runs, so a back or forward to a page that allows it is restored from memory instead of loaded again. Measured on Dev (2 vCPU, the third-party throughput benchmark\'s 50-action session, 30 pairs): every back a restore, the wait after it 402 -> 218 ms, actions/s 2.931 -> 3.014 (paired 1.025, 95% CI 0.995-1.058), p95 session 21.3 -> 19.4 s, each screenshot 311 -> 344 ms; no action failed. Off (the default): every browser starts Chromium with the switches it had before. A browser keeps what it was created with; a warm pool keeps the org\'s browsers with it apart (warmPool.ts poolClass). Per-org: limits.org_overrides[orgId].browserBackForwardCache = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.browser_instant_release': { type: 'boolean', default: false, category: 'flags', description: 'Instant release (browsers/service.ts deleteBrowser): DELETE /v1/browsers/:id marks the browser deleted and answers 200 {status: "deleting"} at once, and its sandbox is deleted right after, in the background, through DELETE /v1/sandboxes/:id as before (so its billing ends when it did before: the sandbox delete starts at the same point). A read shows "deleting" until the sandbox is gone, then "deleted"; browser.deleted is recorded once it is. A teardown that did not land (the process stopped, the sandbox delete refused) is retried by the region leader\'s 5-minute browser sweep (retryLostReleases). A persist, recorded or failed browser, a repeated DELETE, and the expiry sweep keep the synchronous delete. Off (the default): every DELETE waits for the sandbox delete and answers "deleted", as before. Per-org: limits.org_overrides[orgId].browserInstantRelease = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.direct_routing_certs': { type: 'boolean', default: false, category: 'flags', description: 'Direct routing certificates (apps/api/src/directCert.ts, apps/edge/src/directCert.ts): this control plane answers a host edge\'s POST /internal/hosts/self/direct-cert, a CSR for exactly `*.<host label>.<PT_DIRECT_SUFFIX>` made with a key that never leaves the host, by ordering that wildcard from ACME (PT_ACME_DIRECTORY, default Let\'s Encrypt) with DNS-01 on Cloudflare (PT_CLOUDFLARE_DNS_TOKEN, Zone:DNS:Edit on the direct domain\'s own zone only, CP only), after pointing a DNS-only A record of that name at the host. Every DNS write is fenced to names under PT_DIRECT_SUFFIX, a registrable domain of its own (directSuffix.ts refuses one inside the dashboard\'s, the API\'s or the previews\' domain, and nothing is ordered). The region leader reconciles the zone every 10 min: a record of a host that is gone is deleted, one that points at an old address is moved. At most 3 orders per host a day. Off (the default): every request is refused (direct-certs-off) and nothing is ordered; certificates already issued stay on their hosts until they expire.' },
   'flags.direct_routing': { type: 'boolean', default: false, category: 'flags', description: 'Direct routing (apps/edge/src/directRouting.ts, directListener.ts; apps/api/src/directRouting.ts): a preview or a browser\'s CDP connection may go straight to the host that runs the sandbox, on the host edge\'s TLS listener (`<port>-<sandbox>.<host>.<PT_DIRECT_SUFFIX>`, a registrable domain of its own: one inside the dashboard\'s, the API\'s or the previews\' domain is refused, directSuffix.ts), instead of through the region\'s control plane, saving the CP hop on every round trip. The host edge admits only a preview token it can verify, then asks this control plane once per connection (POST /internal/hosts/self/direct-admit: this grant, the sandbox placed on that host, the port\'s exposure and generation, the revocation list, an active handoff, a restricted browser not yet current, a session that ends on idle), meters what it serves and holds every open socket to its grant (POST /internal/hosts/self/direct-sync every 2 s; a socket unconfirmed for 30 s closes); a handoff closes the browser\'s direct sockets before the person\'s input opens. Off (the default): every direct admission is refused (direct-not-granted) and open direct sockets close at the next sync; the control-plane URLs are unchanged either way. Per-org: limits.org_overrides[orgId].directRouting = true turns one org on while this is off, false turns one org off while it is on.' },
@@ -1992,7 +1996,6 @@ export const K = {
   RUNNERS_API_FREE_MINUTES:          'runners.api_free_minutes',
   RUNNERS_CACHES:                    'runners.caches',
   BROWSER_ACTION_SPEED: 'flags.browser_action_speed',
-  BROWSER_BFCACHE: 'flags.browser_bfcache',
   BROWSER_INSTANT_RELEASE: 'flags.browser_instant_release',
   BROWSER_FIT_WINDOW: 'flags.browser_fit_window',
   BROWSER_FAST_CLAIM: 'flags.browser_fast_claim',
@@ -2002,6 +2005,7 @@ export const K = {
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSER_EXIT_RACE: 'flags.browser_exit_race',
+  BROWSER_BFCACHE: 'flags.browser_bfcache',
   BROWSER_PROXY_SAVER: 'flags.browser_proxy_saver',
   BROWSER_PROXY_SAVER_ADS: 'flags.browser_proxy_saver_ads',
   CAPTCHA_SOLVING_ENABLED: 'flags.captcha_solving_enabled',
@@ -3101,6 +3105,19 @@ export function blockRecoveryLadderEnabled(orgId: string): boolean {
   } catch { return false; }
 }
 
+/**
+ * Browsers: whether first-page block recovery switches the exit of a page Cloudflare's edge refused outright
+ * (browserBlockCloudflare: true), for an org that has recovery: a bare 403 from Cloudflare with no challenge in it
+ * (guest/captcha-agent.cjs classifyBlock cloudflare_block), which no wait, click or solve can pass. Off unless
+ * granted: each switch takes a new residential exit (billed per byte) and counts as one of the browser's exit moves.
+ */
+export function blockRecoveryCloudflareEnabled(orgId: string): boolean {
+  try {
+    const map = cfgJson<Record<string, { browserBlockRecovery?: unknown; browserBlockCloudflare?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserBlockRecovery === true && map?.[orgId]?.browserBlockCloudflare === true;
+  } catch { return false; }
+}
+
 /** One org's own daily CAPTCHA caps (limits.org_overrides[org].captchaMaxSolvesPerDay, …), else the defaults. */
 export function orgCaptchaCaps(orgId: string): { solvesPerDay: number; spendMicrosPerDay: number } {
   let o: Record<string, unknown> | undefined;
@@ -3383,6 +3400,20 @@ export function browserExitRaceEnabled(orgId: string): boolean {
 }
 
 /**
+ * The back/forward cache (flags.browser_bfcache, default off) for one org's new browsers: the org's explicit
+ * browserBackForwardCache override, else the flag. Never throws: a broken map reads as the flag, a broken flag as off.
+ */
+export function browserBackForwardCacheEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserBackForwardCache?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserBackForwardCache; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.BROWSER_BFCACHE); } catch { return false; }
+}
+ORG_BOOL_FIELDS.add('browserBackForwardCache');
+
+/**
  * The residential bytes saver for an org's browsers on a managed proxy (browsers/proxy.ts
  * SAVER_SWITCHES): its explicit `proxySaver` override, else flags.browser_proxy_saver (default
  * off). `true` turns it on for one org while the flag is off; `false` keeps one org off while it
@@ -3449,19 +3480,6 @@ export function browserActionSpeedEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.BROWSER_ACTION_SPEED); } catch { return false; }
-}
-
-/**
- * The back/forward cache (flags.browser_bfcache, default off) for one org's new browsers: the org's explicit
- * browserBackForwardCache override, else the flag. Never throws: a broken map reads as the flag, a broken flag as off.
- */
-export function browserBackForwardCacheEnabled(orgId: string): boolean {
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { browserBackForwardCache?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserBackForwardCache; }
-  catch { override = undefined; }
-  if (override === true) return true;
-  if (override === false) return false;
-  try { return cfgBool(K.BROWSER_BFCACHE); } catch { return false; }
 }
 
 /**

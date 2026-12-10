@@ -1,8 +1,8 @@
-// Who gets Chromium's back/forward cache (image.ts BFCACHE_ENV, BFCACHE_STEP): flags.browser_bfcache, off by default,
+// Who gets Chromium's back/forward cache (image.ts BFCACHE_ENV, its list step): flags.browser_bfcache, off by default,
 // and limits.org_overrides[org].browserBackForwardCache, true or false for one org either way. The operator writes the
 // override through PATCH /internal/admin/org-overrides/:orgId, which only takes fields in ORG_OVERRIDE_PATCH_FIELDS and
 // validates booleans. The create carries it to the guest as BFCACHE_ENV and keeps such a browser off a live image (whose
-// Chromium was started from the regular list), and the warm pool's key holds it, so a pooled browser filled without it
+// Chromium was started from the shipped list: image.ts LIST_STEP_ENVS), and the warm pool's key holds it, so a pooled browser filled without it
 // is never handed to a create that has it (nor the other way round).
 //
 // Run: cd apps/api && bun test src/browsers/bfcacheFlag.test.ts
@@ -10,7 +10,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { __setConfigValueForTest, browserBackForwardCacheEnabled, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
-import { BFCACHE_ENV } from './image';
+import { BFCACHE_ENV, LIST_STEP_ENVS } from './image';
 import { poolClass, type PoolBucket } from './warmPool';
 
 afterEach(() => {
@@ -40,9 +40,10 @@ test('the override is patchable per org and must be a boolean', () => {
 test('the create puts the env name the supervisor reads, only for an org that has it, and never takes a live image with it', () => {
   expect(BFCACHE_ENV).toBe('PT_BROWSER_BFCACHE');
   const service = readFileSync(join(import.meta.dir, 'service.ts'), 'utf8');
-  expect(service).toContain('const bfcache = browserBackForwardCacheEnabled(auth.orgId);');
-  expect(service).toContain('...(bfcache ? { [BFCACHE_ENV]: \'1\' } : {}),');
-  expect(service).toMatch(/guestSteps: [^\n]*\|\| bfcache,/);
+  expect(service).toContain('...(browserBackForwardCacheEnabled(auth.orgId) ? { [BFCACHE_ENV]: \'1\' } : {}),');
+  // A list step's env keeps a create off a live image (image.ts LIST_STEP_ENVS), and this env is one.
+  expect(LIST_STEP_ENVS.has(BFCACHE_ENV)).toBe(true);
+  expect(service).toMatch(/guestSteps: [^\n]*\|\| \[\.\.\.LIST_STEP_ENVS\]\.some\(\(k\) => baseEnv\[k\] === '1'\),/);
 });
 
 test('the warm pool key changes with the grant, and stays what it was without it', () => {

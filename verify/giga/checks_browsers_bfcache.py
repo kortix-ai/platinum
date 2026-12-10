@@ -1,5 +1,5 @@
 """Chromium's back/forward cache (flags.browser_bfcache, org override `browserBackForwardCache`; image.ts BFCACHE_ENV,
-BFCACHE_STEP): a browser of a granted org starts Chromium without --disable-back-forward-cache, and a back to a page
+its list step): a browser of a granted org starts Chromium without --disable-back-forward-cache, and a back to a page
 restores that page from memory, through the guest's CDP proxy; without the grant, Chromium keeps the switch and a back
 loads the page again.
 

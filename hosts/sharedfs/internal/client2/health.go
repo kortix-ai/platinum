@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -59,7 +60,7 @@ func (k *conn) health(stop chan struct{}) {
 		case <-t.C:
 		}
 		k.wmu.Lock()
-		up, gen, since := k.up, k.gen, k.upSince
+		up, gen, since, idx := k.up, k.gen, k.upSince, k.curIdx
 		k.wmu.Unlock()
 		if !up {
 			continue
@@ -72,7 +73,12 @@ func (k *conn) health(stop chan struct{}) {
 		pingAfter, deadAfter := k.silence()
 		if idle >= deadAfter {
 			k.c.stats.deadConns.Add(1)
-			k.broken(gen, errors.New("metad silent for "+idle.Round(time.Millisecond).String()+" (no reply to pings)"))
+			why := errors.New("metad silent for " + idle.Round(time.Millisecond).String() + " (no reply to pings)")
+			// hung or cut off, not refusing: its chunk HTTP is too (same
+			// process); the chunk requests in flight to it move on now
+			// instead of waiting out their deadlines
+			k.c.st.lost(idx, len(wire.Addrs(k.c.cfg.Metad)), why)
+			k.broken(gen, why)
 			continue
 		}
 		if idle >= pingAfter && pinging.CompareAndSwap(false, true) {

@@ -25,6 +25,7 @@ const NOT_IN_KEY: Record<string, string> = {
   checkCaptchaCreate: 'CAPTCHA settings only, which are never pooled',
   blockRecoveryEnabled: 'read where the CAPTCHA agent goes in, which for a pooled browser is at its claim (claimFromPool reads it again there): nothing of it is in a pooled browser before then',
   blockRecoveryLadderEnabled: 'read with blockRecoveryEnabled where the CAPTCHA agent goes in, which for a pooled browser is at its claim (its config is written there): nothing of it is in a pooled browser before then',
+  blockRecoveryCloudflareEnabled: 'read with blockRecoveryEnabled where the CAPTCHA agent goes in, which for a pooled browser is at its claim (its config is written there): nothing of it is in a pooled browser before then',
   captchaClickEnabled: 'CAPTCHA settings only (the click rung), which are never pooled',
   captchaSlideEnabled: 'CAPTCHA settings only (the slide rung), which are never pooled',
   captchaCarryEnabled: 'CAPTCHA settings only (the agent\'s carry), which are never pooled',

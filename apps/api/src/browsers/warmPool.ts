@@ -27,10 +27,11 @@ import { db } from '../db/client';
 import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
-  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserBackForwardCacheEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
+  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
   browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
+import { browserBackForwardCacheEnabled } from '../config';
 import { creditGateBlockReason, creditGateRefusal } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialOverride, residentialPaidRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';

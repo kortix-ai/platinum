@@ -108,6 +108,17 @@ const server = Bun.serve({
       return site.posted ? content() : html('Prove your humanity', `<form method="POST" action="/prove?captcha=1"><div class="g-recaptcha" data-sitekey="6LrecoverRECOVERrecoverRECOVER000000000" data-callback="go"></div></form>
         <script>function go() { document.forms[0].submit(); }</script>`);
     }
+    // Glassdoor's home through an exit Cloudflare's edge refuses (Dev, 2026-12-09): a bare 9-byte "Forbidden", server
+    // cloudflare, no cf-mitigated. Through the switched exit: Cloudflare's challenge page (cf-mitigated: challenge, its
+    // inline config and platform script), which clears by itself 2 s in to the page.
+    if (u.pathname === '/cfedge') {
+      if (u.searchParams.has('cleared')) return content();
+      if (!cp.switched) return new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain', server: 'cloudflare', 'cf-ray': 'a6779ae1-IAD' } });
+      return html('Just a moment...', `<div id="challenge-stage">Performing security verification</div>
+        <script>window._cf_chl_opt = { cType: 'managed', cRay: 'a6779ae1' }; setTimeout(() => location.replace('/cfedge?cleared=1'), 2000);</script>
+        <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=a6779ae1"></script>`, 403, { server: 'cloudflare', 'cf-mitigated': 'challenge' });
+    }
+    if (u.pathname.startsWith('/cdn-cgi/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
     if (u.pathname === '/none') return content();
     return new Response('no', { status: 404 });
   },
@@ -291,6 +302,28 @@ suite('first-page block recovery in a real Chromium, with zero client calls', ()
     reset();
     const c = await launch();
     await visit(c, at('/search?q=x'), OK, 8_000);
+    expect(cp.recovers).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('Cloudflare\'s edge refusing the exit (a bare 403, no challenge) with browserBlockCloudflare: one switch, the challenge on the new exit is the ladder\'s, the route reported passing once it cleared', async () => {
+    reset();
+    const c = await launch({ recover_cf: true });
+    const r = await visit(c, at('/cfedge'), OK, 30_000);
+    expect(r.value).toBe('the results');
+    expect(cp.recovers).toEqual([{ url: at('/cfedge'), signal: 'cloudflare_block', status: 403, whole: true }]);
+    await Bun.sleep(3000);
+    // Not "refused" for the challenge page in between: one result, the pass.
+    expect(cp.results).toEqual([{ url: at('/cfedge?cleared=1'), ok: true }]);
+    expect(cp.solves).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('without browserBlockCloudflare the bare Cloudflare 403 asks nothing and stays, as before', async () => {
+    reset();
+    const c = await launch();
+    const r = await visit(c, at('/cfedge'), OK, 8_000);
+    expect(r.value).toBeNull();
     expect(cp.recovers).toHaveLength(0);
     c.close();
   }, 90_000);

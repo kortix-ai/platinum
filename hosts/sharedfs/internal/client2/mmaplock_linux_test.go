@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +57,11 @@ func TestFUSEMmapLockHelper(t *testing.T) {
 		}
 		fds[i], maps[i] = f, b
 	}
-	const rounds = 50
+	rounds := 50
+	if n, err := strconv.Atoi(os.Getenv("SFS_MMAP_ROUNDS")); err == nil {
+		rounds = n
+	}
+	inflight := os.Getenv("SFS_MMAP_INFLIGHT") != ""
 	for r := 0; r < rounds; r++ {
 		for i := range ms {
 			lk := unix.Flock_t{Type: unix.F_WRLCK}
@@ -68,6 +73,13 @@ func TestFUSEMmapLockHelper(t *testing.T) {
 				t.Fatalf("round %d mount %d: read %d under the lock, want %d: the other mount's mapped write was lost", r, i, n, want)
 			}
 			binary.LittleEndian.PutUint32(maps[i], n+1)
+			if inflight {
+				// the kernel's writeback takes the page now (as its flusher
+				// may at any time): its WRITE is still on the way at the unlock
+				if err := unix.SyncFileRange(int(fds[i].Fd()), 0, 4096, unix.SYNC_FILE_RANGE_WRITE); err != nil {
+					t.Fatal(err)
+				}
+			}
 			lk.Type = unix.F_UNLCK
 			if err := unix.FcntlFlock(fds[i].Fd(), unix.F_SETLK, &lk); err != nil {
 				t.Fatal(err)
