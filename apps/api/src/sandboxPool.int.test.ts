@@ -223,36 +223,56 @@ dbTest('a fill that comes up counts at once: the next create claims it before th
   } finally { claim.mockRestore(); }
 });
 
-dbTest("a claim's own writes do not hold the org's admission lock: an admission settles while a claim waits on its writes", async () => {
-  // Prod 2026-12-10, 30 creates at once with 4 pooled: the claims took the org's admission lock first and held it
-  // across their writes (347-503 ms each), so no admission of the burst settled before ~450 ms. Here a claim is
-  // stalled on its sandbox's billing watermark row (another session holds it), and an admission of the same org
-  // must still settle at once.
+/** A claim stalled on its sandbox's billing watermark row (another session holds it, let go after `releaseMs`), and
+ *  how long an admission of the same org then takes. Waits until the claim is really blocked behind that session. */
+async function admissionBesideStalledClaim(name: string | null, releaseMs: number) {
   const id = await pooled();
   const { admitInflight, releaseInflight } = await import('./spawnInflightGate');
   const hold = intPg(1);
   await hold.unsafe('BEGIN');
+  const [{ pid: holdPid }] = await hold`SELECT pg_backend_pid() AS pid`;
   await hold`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${id} FOR UPDATE`;
-  const release = setTimeout(() => { void hold.unsafe('COMMIT'); }, 3_000);
+  const release = setTimeout(() => { hold.unsafe('COMMIT').catch(() => {}); }, releaseMs);
   const caps = { maxTotalCpu: 100_000, maxTotalRamMb: 100_000_000, maxTotalDiskGb: 1_000_000 };
   const claiming = poolModule.claimPooledSandbox(org, bucketKey(bucket()), {
-    name: null, metadata: {}, createdBy: null, autoStopMinutes: null, autoArchiveDays: null, autoDeleteDays: null,
+    name, metadata: {}, createdBy: null, autoStopMinutes: null, autoArchiveDays: null, autoDeleteDays: null,
     autoResume: true, expiresAt: null, caps,
   });
+  let admissionId: string | null = null;
   try {
-    await new Promise((r) => setTimeout(r, 300));   // the claim has its sandbox and waits on the watermark row
+    // The claim is blocked behind the held row (its writes started), not merely sent.
+    for (let i = 0; i < 100; i++) {
+      const [{ n }] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE ${holdPid} = ANY(pg_blocking_pids(pid))`;
+      if (n > 0) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
     const t0 = performance.now();
     const adm = await admitInflight(org, 1000, { cpu: 1, ramMb: 512, diskGb: 2, ...caps });
     const ms = performance.now() - t0;
-    expect(adm.admitted).toBe(true);
-    expect(ms).toBeLessThan(1_000);                  // the old order: until the watermark row was let go (3 s)
-    if (adm.admitted) await releaseInflight(adm.id);
+    if (adm.admitted) admissionId = adm.id;
+    return { ms, admitted: adm.admitted, claimed: (await claiming)?.id ?? null, id };
   } finally {
     clearTimeout(release);
     await hold.unsafe('COMMIT').catch(() => {});
     await hold.end();
+    if (admissionId) await releaseInflight(admissionId);
   }
-  expect((await claiming)?.id).toBe(id);            // the claim still goes through once its writes can
+}
+
+dbTest("an unnamed claim's own writes do not hold the org's admission lock: an admission settles while it waits on its writes", async () => {
+  // Prod 2026-12-10, 30 creates at once with 4 pooled: the claims took the org's admission lock first and held it
+  // across their writes (347-503 ms each), so no admission of the burst settled before ~450 ms.
+  const r = await admissionBesideStalledClaim(null, 2_000);
+  expect(r.admitted).toBe(true);
+  expect(r.ms).toBeLessThan(1_000);   // the lock-first order: ~2 s, until the watermark row is let go
+  expect(r.claimed).toBe(r.id);       // the claim still goes through once its writes can
+}, 20_000);
+
+dbTest('a named claim still takes the lock first (its name in the unique index must not wait on a terminal create holding it)', async () => {
+  const r = await admissionBesideStalledClaim(`named-${process.pid}`, 1_500);
+  expect(r.admitted).toBe(true);
+  expect(r.ms).toBeGreaterThan(1_000);   // waited for the claim, which held the lock until its writes could finish
+  expect(r.claimed).toBe(r.id);
 }, 20_000);
 
 dbTest('a claimed name another live sandbox holds: no claim, and the pooled sandbox stays pooled', async () => {

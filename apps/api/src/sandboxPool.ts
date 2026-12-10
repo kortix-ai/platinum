@@ -10,10 +10,10 @@
 // cold, exactly as the create it stands in for would. Until a create claims it, it is platform inventory:
 // metadata.pool = 'true', which lists, the org's admission (sandbox_spawn_check_pool), the usage sampler
 // and the created webhook already read so, and metadata.pool_key = its bucket. A claim (claimPooledSandbox)
-// is one transaction: the org's admission lock, the oldest ready sandbox of the bucket (SKIP LOCKED)
-// becomes the caller's (its name, metadata, timers, creator; the pool marks off), its billing watermark
-// moves to the claim, and the org's resource pool must still have room with it in, as a create's
-// admission requires; else nothing is claimed. A claimed sandbox never goes back.
+// is one transaction: the oldest ready sandbox of the bucket (SKIP LOCKED) becomes the caller's (its name,
+// metadata, timers, creator; the pool marks off), its billing watermark moves to the claim, and, under the
+// org's admission lock, the org's resource pool must still have room with it in, as a create's admission
+// requires; else nothing is claimed. A claimed sandbox never goes back.
 //
 // Buckets are learned, not configured: each plain create of a granted org notes its bucket here
 // (noteDemand, region_state DEMAND_KEY, per region). The leader keeps every bucket noted within
@@ -375,6 +375,7 @@ export type ClaimedRoute = {
  */
 export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFields): Promise<Claimed | null> {
   const now = new Date().toISOString();
+  const lock = sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`;
   // The caller's metadata over the fill's own (its reserved keys stay), the pool marks off. A name another
   // live sandbox of the org holds fails the claim (the partial unique index): the regular path answers 409.
   const claim = sql`
@@ -419,18 +420,25 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
   const room = sql`SELECT ${refuseWhen(sql`r.admitted IS NOT TRUE`, sql`'no_room ' || coalesce(r.admitted::text, 'none')`)} AS refused
     FROM (SELECT (SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
       ${f.caps.maxTotalCpu}::bigint, ${f.caps.maxTotalRamMb}::bigint, ${f.caps.maxTotalDiskGb}::bigint) LIMIT 1) AS admitted) r`;
-  // THE ORG'S ADMISSION LOCK IS TAKEN BY THE ROOM CHECK, AFTER THE CLAIM: held for the check and the COMMIT,
-  // never across the claim's own writes (a sandboxes row and its billing watermark). It was taken first, so
-  // every admission of the org (sandbox_spawn_admit*) waited out each claim's writes. Prod 2026-12-10, 30
-  // creates at once of a bench org with 4 pooled: the 4 claims took 347-503 ms and no admission of the burst
-  // settled before ~450 ms ([create-timing] admit~ 450-851), against 22 ms alone. Without the lock first, two
-  // claims still never take the same sandbox (FOR UPDATE SKIP LOCKED), and the room check still counts, under
-  // the lock, every admission and claim committed before it plus this claim's own (its own transaction). No
-  // cycle: what holds the lock (an admission, a terminal create, another claim's check) locks no pooled row.
+  // THE ORG'S ADMISSION LOCK IS TAKEN BY THE ROOM CHECK, AFTER THE CLAIM, for an unnamed claim: held for the
+  // check and the COMMIT, never across the claim's own writes (a sandboxes row and its billing watermark). It
+  // was taken first, so every admission of the org (sandbox_spawn_admit*) waited out each claim's writes. Prod
+  // 2026-12-10, 30 creates at once of a bench org with 4 pooled: the 4 claims took 347-503 ms and no admission of
+  // the burst settled before ~450 ms ([create-timing] admit~ 450-851), against 22 ms alone. Without the lock
+  // first, two claims still never take the same sandbox (FOR UPDATE SKIP LOCKED), and the room check still
+  // counts, under the lock, every admission and claim committed before it plus this claim's own (its count
+  // takes its snapshot once the lock is held).
+  //
+  // A NAMED claim still takes the lock first. Its name goes into sandboxes_org_name_uniq with its UPDATE, and a
+  // terminal create of the same name holds the lock (sandbox_spawn_terminal_check) while its INSERT waits on that
+  // entry: lock after the claim would close a cycle there (Postgres breaks it after deadlock_timeout, 1 s, and
+  // logs it). An unnamed claim writes NULL, which the name index leaves out; nothing else that holds the lock
+  // waits on a claim's rows.
+  const checks: SQL[] = f.name ? [lock] : [];
   try {
     return await pipelinedTransaction(db, async (tx) => {
-      const answers = await tx.send([claim, room], { commit: true });
-      const [row] = answers[0] as Array<{ id: string; host_id: string | null; region: string | null; placed_pool: string | null; pool: string | null; pool_fallback: string | null; billed: number; route?: ClaimedRoute | null }>;
+      const answers = await tx.send([...checks, claim, room], { commit: true });
+      const [row] = answers[checks.length] as Array<{ id: string; host_id: string | null; region: string | null; placed_pool: string | null; pool: string | null; pool_fallback: string | null; billed: number; route?: ClaimedRoute | null }>;
       return row?.id ? {
         id: row.id, hostId: row.host_id, region: row.region, placedPool: row.placed_pool, pool: row.pool ?? null, poolFallback: row.pool_fallback ?? null,
         ...(f.withRoute ? { route: row.route ?? null } : {}),
