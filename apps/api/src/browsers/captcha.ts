@@ -848,7 +848,7 @@ const AGENT_READY_WAIT_S = 20;
 
 /** The agent's config (guest/captcha-agent.cjs): where it asks, its token, how it solves; `nonce`, a
  *  warm-pool claim's, which the agent names in its start line (startPreinstalledCaptchaAgent). */
-function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; ladder?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
+function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; ladder?: boolean; cf?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
   let wait: Record<string, unknown> = {};
   try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
   // A clicking browser's Turnstile wait is its click window (guest/captcha-agent.cjs waitFor), written out whole: an agent
@@ -868,11 +868,15 @@ function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState |
   // `recover_switches`, `recover_budget_ms`: recovery's exit ladder (browserBlockLadder, blockRecovery.ts); absent,
   // the agent takes one exit per site, as before.
   const ladder = recover && !!opts.ladder;
+  // `recover_cf`: recovery also switches the exit of a page Cloudflare's edge refused outright (browserBlockCloudflare,
+  // classifyBlock cloudflare_block); absent, such a page is left as it is, as before.
+  const cf = recover && !!opts.cf;
   return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
     ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(s?.slide && s.solve === 'auto' ? { slide: true } : {}),
     ...(s?.carry && s.solve === 'auto' ? { carry: true } : {}),
     ...(egress ? { egress, reset_sockets: true } : {}),
     ...(recover ? { recover: true } : {}), ...(ladder ? { recover_switches: RECOVER_LADDER.switches, recover_budget_ms: RECOVER_LADDER.budgetMs } : {}),
+    ...(cf ? { recover_cf: true } : {}),
     ...(opts.nonce ? { nonce: opts.nonce } : {}),
     // `platform_auto`: the platform rung (browsers/platformAuto.ts), for a browser created with it.
     ...(s?.platform_auto && opts.platformAuto ? { platform_auto: opts.platformAuto } : {}) });
@@ -910,11 +914,11 @@ export async function preinstallCaptchaAgent(sandboxId: string): Promise<boolean
  * agent that does not start is the regular install's failure: browser_captcha_failed.
  */
 export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId: string, token: string, s: CaptchaSettings,
-  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
+  opts: { recover?: boolean; ladder?: boolean; cf?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
   const nonce = browserId.slice(-12) + Date.now().toString(36);
   let code = -1;
   try {
-    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, ladder: opts.ladder, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, ladder: opts.ladder, cf: opts.cf, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
     const r = await execInvm(sandboxId, captchaAgentClaimCmd(nonce, AGENT_CLAIM_WAIT_MS), AGENT_CLAIM_WAIT_MS + 15_000);
     code = r?.exit_code ?? -1;
   } catch { /* reported below */ }
@@ -929,8 +933,8 @@ export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId
  * The agent goes first, so the supervisor's loop never starts the config without it.
  */
 export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null,
-  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
-  const config = agentConfig(token, s, auto, { recover: opts.recover, ladder: opts.ladder, platformAuto: opts.platformAuto });
+  opts: { recover?: boolean; ladder?: boolean; cf?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
+  const config = agentConfig(token, s, auto, { recover: opts.recover, ladder: opts.ladder, cf: opts.cf, platformAuto: opts.platformAuto });
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);

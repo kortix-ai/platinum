@@ -252,6 +252,10 @@ func (t *fdbTx) SnapGet(key []byte) Future {
 	return fdbFut{t.rt.Snapshot().Get(fdb.Key(key))}
 }
 
+// txnLifeVersions: a transaction's read version trails its commit by at
+// most 5 s of versions (FDB's write transaction lifetime); twice that.
+func (k *fdbKV) txnLifeVersions() int64 { return 10_000_000 }
+
 // VersionClock: FDB versions advance ≈ 1e6 per second of wall time.
 func (k *fdbKV) VersionClock() bool { return true }
 

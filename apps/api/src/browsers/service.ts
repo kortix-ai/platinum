@@ -40,14 +40,15 @@ import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
+import { LIST_STEP_ENVS } from './image';
+import { blockRecoveryCloudflareEnabled, blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   browserSpec, DEFAULT_BROWSER_VCPU, type BrowserVcpu,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  ACTION_SPEED_ENV, UNLOCKED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
@@ -62,13 +63,14 @@ import {
 } from './proxy';
 import { EXIT_RACE_BUDGET_MS, refusedOutright, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
-import { browserUnlockedFor, unlockInputOf } from './unlocked';
 import { installExtensions } from './extensionsGuest';
 import { freshResidentialExit, profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { describeTarget, hasTargeting, targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
 import { platformAutoConfig, type PlatformAutoConfig } from './platformAuto';
+import { UNLOCKED_ENV } from './image';
+import { browserUnlockedFor, unlockInputOf } from './unlocked';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
@@ -1164,7 +1166,7 @@ export async function createBrowser(
   let machine = input.fingerprint === false || !current
     ? null : machineFor(input, id, browserDefaultPlatform());
   // The unlocked browser (unlocked.ts), decided once here: the row records it (unlocked_at, which load-profile refuses),
-  // and the same answer is the guest's env and the live-image exclusion in initializeSteps.
+  // and the same answer is the guest's env (and so the live-image exclusion, LIST_STEP_ENVS) in initializeSteps.
   const unlocked = browserUnlockedFor(auth.orgId, unlockInputOf(input));
   const insert = (q: Pick<typeof db, 'insert'>) => q.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
@@ -1703,11 +1705,11 @@ async function initializeSteps(
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
       ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),
-      // The unlocked browser (browsers/unlocked.ts), as createBrowser decided and recorded it (browsers.unlocked_at).
-      ...(unlocked ? { [UNLOCKED_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
+      // The unlocked browser (browsers/unlocked.ts), as createBrowser decided and recorded it (browsers.unlocked_at).
+      ...(unlocked ? { [UNLOCKED_ENV]: '1' } : {}),
       // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
       // the guest focuses the start page, presses like a mouse and starts headful Chromium sooner.
       ...(human ? { [HUMAN_ENV]: '1' } : {}),
@@ -1724,9 +1726,8 @@ async function initializeSteps(
       fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      // The unlocked switch list is the regular template's supervisor's (image.ts UNLOCKED_ENV), never a live image's:
-      // the same decision as the env above, so a granted org's create that stays locked keeps its live image.
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat || unlocked,
+      // A list step's env (image.ts LIST_STEP_ENVS) changes the regular template's switches, never a live image's.
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat || [...LIST_STEP_ENVS].some((k) => baseEnv[k] === '1'),
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     // A warm-pool fill whose bucket has fewer than its floor off the org's preferred hosts keeps that floor
@@ -1917,7 +1918,9 @@ async function initializeSteps(
         : null;
       // Its exit ladder (browserBlockLadder): up to three checked exits for the browser's first site.
       const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder, platformAuto }); }
+      // A first page Cloudflare's edge refused outright switches its exit too (browserBlockCloudflare).
+      const cf = recover && blockRecoveryCloudflareEnabled(auth.orgId);
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder, cf, platformAuto }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -2185,12 +2188,13 @@ async function claimFromPool(
       // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
       const recover = blockRecoveryEnabled(auth.orgId);
       const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
+      const cf = recover && blockRecoveryCloudflareEnabled(auth.orgId);
       // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
       // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
       const t1 = Date.now();
       const platformAuto = input.captcha.platform_auto ? await claimPlatformAuto(auth, id, input).catch(() => null) : null;
-      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder, platformAuto });
-      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder, platformAuto });
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder, cf, platformAuto });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder, cf, platformAuto });
       console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);

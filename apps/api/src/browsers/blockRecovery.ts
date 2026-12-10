@@ -13,7 +13,15 @@
 //     /v1/browser-captcha/recover), drops the old exit's bot-management cookies and loads the page again;
 //   - a 429 right after a solve: Retry-After on the same exit, then the page again, once, and no
 //     second solve there (the guest alone: nothing is asked here);
-//   - Cloudflare's challenge page: the CAPTCHA ladder's, untouched.
+//   - Cloudflare's challenge page: the CAPTCHA ladder's, untouched;
+//   - Cloudflare's edge refusing the exit outright (only for an org with browserBlockCloudflare): a bare 403 from
+//     Cloudflare with no challenge in it (cf-mitigated absent; the page a short line such as "Forbidden", or
+//     Cloudflare's own "you have been blocked" page), which no wait, click or solve can pass. Measured on Dev,
+//     2026-12-09 (Glassdoor's home, managed US IPRoyal exits, captcha auto with the click, 24 fresh browsers): 18
+//     first pages were the challenge (403, cf-mitigated: challenge) and the click passed every one, 2 loaded at once,
+//     and 4 were a 9-byte "Forbidden" with no cf-mitigated, from exits that edge refuses (AS22773, answered from IAD),
+//     left so for 120 s. It is a switch like the vendors' refusals above, and the page after it may be the challenge:
+//     that is not a refusal of the new exit, and the switch's result waits for the challenge's own end.
 //
 // A switch here is one of two routes:
 //   - residential: a new exit in the browser's country with the page's UTC offset (its fingerprint and
@@ -63,7 +71,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
-import { blockRecoveryDirectAllowed, blockRecoveryEnabled, blockRecoveryLadderEnabled, cfgNumber, exitHostingFilterEnabled, K } from '../config';
+import { blockRecoveryCloudflareEnabled, blockRecoveryDirectAllowed, blockRecoveryEnabled, blockRecoveryLadderEnabled, cfgNumber, exitHostingFilterEnabled, K } from '../config';
 import { browserResidential, normalizeDomain, platformApiHost, storedPolicy, type NetworkPolicy } from '../api/network';
 import { EXIT_SESSION_STATE_PREFIX, browserProfileOf, exitRaceCandidates } from '../residentialGrants';
 import { exitRaceSessionKey } from '../residentialProxy';
@@ -77,7 +85,7 @@ import type { ProxyView } from './proxy';
 // ── what the agent sends ────────────────────────────────────────────────────
 
 /** The classes a switch is asked for (guest/captcha-agent.cjs classifyBlock). */
-export const RECOVER_SIGNALS = ['datadome_banned', 'datadome_challenge', 'datadome_interstitial', 'akamai_edge', 'perimeterx_block'] as const;
+export const RECOVER_SIGNALS = ['datadome_banned', 'datadome_challenge', 'datadome_interstitial', 'akamai_edge', 'perimeterx_block', 'cloudflare_block'] as const;
 /** Classes only an org with the exit ladder switches for. */
 const LADDER_SIGNALS: ReadonlySet<RecoverSignal> = new Set<RecoverSignal>(['perimeterx_block']);
 export type RecoverSignal = (typeof RECOVER_SIGNALS)[number];
@@ -416,6 +424,9 @@ export async function recoverFromBlock(b: RecoverBrowser, body: z.infer<typeof R
   if (sbx.profile) return none('exit_move_profile', 'a browser from a saved profile keeps its exit');
   const ladder = blockRecoveryLadderEnabled(b.orgId);
   if (!ladder && LADDER_SIGNALS.has(body.signal)) return none('ladder_off', `${body.signal} is switched for only with the exit ladder (browserBlockLadder)`);
+  if (body.signal === 'cloudflare_block' && !blockRecoveryCloudflareEnabled(b.orgId)) {
+    return none('cloudflare_block_off', 'cloudflare_block is switched for only with browserBlockCloudflare');
+  }
   // Asked again for a host this browser already switched for (the switch's push ended the connection the
   // first answer was on: the agent asks once more): the switch that was made, and no other. With the ladder,
   // only for the same rung while its result is still open; a later rung is a switch of its own.

@@ -32,6 +32,7 @@ func Mount(cfg Config) error {
 	if err := c.Start(); err != nil {
 		return err
 	}
+	c.prefetchRoot()
 	cfg = c.cfg
 
 	// a previous client killed -9 leaves a dead mount (ENOTCONN)

@@ -8,7 +8,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { __setConfigValueForTest, browserUnlockedEnabled, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
-import { UNLOCKED_ENV } from './image';
+import { LIST_STEP_ENVS, UNLOCKED_ENV } from './image';
 import { browserUnlockedFor, unlockInputOf, unlockRefusal } from './unlocked';
 
 afterEach(() => {
@@ -66,13 +66,15 @@ test('the create asks with its own restricted, sealed, credentials, profile, CAP
   expect(ask({ solve_captchas: true })).toBe('CAPTCHA solving');
   expect(ask({ auto: { captcha: true } })).toBe('CAPTCHA solving');
   expect(ask({ pool: { kind: 'headless' } })).toBe('a warm pool fill');
-  // service.ts decides once (createBrowser) and hands that answer on: the guest's env and liveEligible's guestSteps
-  // read the one boolean, so a granted org's create that stays locked (a profile, credentials, CAPTCHA) keeps its
+  // service.ts decides once (createBrowser) and hands that answer on: the guest's env, which liveEligible's guestSteps
+  // reads, so a granted org's create that stays locked (a profile, credentials, CAPTCHA) keeps its
   // live image. Before, guestSteps asked again with only restricted and pool.
   const service = readFileSync(join(import.meta.dir, 'service.ts'), 'utf8');
   expect(service.match(/browserUnlockedFor\(/g)?.length).toBe(1);
   expect(service).toContain('const unlocked = browserUnlockedFor(auth.orgId, unlockInputOf(input));');
   expect(service).toContain('...(unlocked ? { [UNLOCKED_ENV]: \'1\' } : {}),');
-  expect(service).toMatch(/guestSteps: [^\n]*\|\| unlocked,/);
+  // The env is a list step's (image.ts LIST_STEP_ENVS), which keeps the create off a live image: the same decision.
+  expect(LIST_STEP_ENVS.has(UNLOCKED_ENV)).toBe(true);
+  expect(service).toMatch(/guestSteps: [^\n]*\|\| \[\.\.\.LIST_STEP_ENVS\]\.some\(\(k\) => baseEnv\[k\] === '1'\),/);
   expect(service).toContain('...(unlocked ? { unlockedAt: new Date() } : {}),');
 });
