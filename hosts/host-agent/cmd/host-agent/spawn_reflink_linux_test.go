@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -86,6 +87,8 @@ func TestSpawnCloneDeclinesSymlinksAndOtherCallers(t *testing.T) {
 		{"spawn box", true, []string{"cp", "--reflink=always", src, dst}},
 		{"spawn box", false, []string{"cp", "--reflink=auto", src, dst}},
 		{"spawn box", false, []string{"cp", "--reflink=always", "--sparse=always", src, dst}},
+		{"fork box", true, []string{"cp", "--reflink=always", src, dst}},
+		{"warm-capture box", false, []string{"cp", "--reflink=always", src, dst}},
 	} {
 		if trySpawnReflink(tc.what, tc.bg, tc.args) {
 			t.Fatalf("unexpected dispatch: %+v", tc)
@@ -138,5 +141,76 @@ func TestSpawnCloneUnsupportedFilesystemKeepsCPFallback(t *testing.T) {
 	data, _ := os.ReadFile(dst)
 	if string(data) != "fallback works" {
 		t.Fatalf("fallback data %q", data)
+	}
+}
+
+// stubSpawnFileClone replaces the FICLONE ioctl for one test.
+func stubSpawnFileClone(t *testing.T, clone func(dst, src *os.File) error) {
+	t.Helper()
+	prev := spawnFileClone
+	spawnFileClone = clone
+	t.Cleanup(func() { spawnFileClone = prev })
+}
+
+// A warm fork's rootfs clone (cloneForkRootfs, "fork " label) takes the
+// in-process FICLONE inside its gate slot instead of spawning cp. On main it
+// spawned `cp --reflink=always` on every restore.
+func TestForkRootfsCloneTakesTheDirectReflink(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "tpl", "rootfs-template.ext4")
+	dst := filepath.Join(dir, "vms", "sbx_fork", "rootfs.ext4")
+	for _, d := range []string{filepath.Dir(src), filepath.Dir(dst)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(src, []byte("template disk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	stubSpawnFileClone(t, func(d, s *os.File) error { calls++; _, err := io.Copy(d, s); return err })
+	if _, err := cloneForkRootfs(src, dst); err != nil {
+		t.Fatalf("fork clone: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("fork clone ran the in-process clone %d times, want 1 (it spawned cp instead)", calls)
+	}
+	if data, _ := os.ReadFile(dst); string(data) != "template disk" {
+		t.Fatalf("clone holds %q", data)
+	}
+}
+
+// When the ioctl fails the fork clone still falls back to cp --reflink=always,
+// which is strict: on a filesystem without reflink the restore fails loudly
+// with cp's own diagnosis, never a byte copy, and no partial file is left.
+func TestForkRootfsCloneFallsBackToCPWhenTheIoctlFails(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "rootfs-template.ext4"), filepath.Join(dir, "rootfs.ext4")
+	if err := os.WriteFile(src, []byte("template disk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	stubSpawnFileClone(t, func(d, s *os.File) error {
+		calls++
+		_, _ = d.Write([]byte("partial"))
+		return unix.EOPNOTSUPP
+	})
+	_, err := cloneForkRootfs(src, dst)
+	if calls != 1 {
+		t.Fatalf("in-process clone tried %d times, want 1", calls)
+	}
+	if err == nil {
+		// The data root reflinks: cp did the clone after the ioctl declined.
+		if data, _ := os.ReadFile(dst); string(data) != "template disk" {
+			t.Fatalf("cp fallback left %q", data)
+		}
+		return
+	}
+	// No reflink here (ext4, tmpfs): the refusal carries cp's output, so cp ran.
+	if !strings.Contains(err.Error(), "reflink unavailable") || !strings.Contains(err.Error(), "cp:") {
+		t.Fatalf("fallback error does not come from cp: %v", err)
+	}
+	if b, rerr := os.ReadFile(dst); rerr == nil && string(b) == "partial" {
+		t.Fatal("the failed ioctl's partial output was left for the restore")
 	}
 }
