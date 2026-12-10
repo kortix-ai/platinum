@@ -30,7 +30,8 @@ import { prefetchSandboxStartOpening } from './sandboxStartOpening';
 import { prefetchSandboxListOpening } from './sandboxListOpening';
 import { prefetchSandboxGetOpening } from './sandboxGetOpening';
 import { prefetchSandboxCreateOpening } from './sandboxCreateOpening';
-import { cached, cachedPositive, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
+import { cached, cachedPositive, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED, AUTH_CACHE_ENABLED, evictionGeneration, primeJoined } from './authCache';
+import { apiKeyAuthOneReadEnabled } from './config';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
@@ -384,6 +385,51 @@ async function authenticateInner(token: string, lane: AuthLane, write = false, r
   return null;
 }
 
+/** The org of each key prefix this process has read: apiKeyAuthOneReadEnabled's per-org
+ *  override needs the org before the read that returns it. A key never changes org. */
+const keyOrgs = new Map<string, string>();
+function rememberKeyOrg(prefix: string, orgId: string): void {
+  if (!keyOrgs.has(prefix) && keyOrgs.size >= 10_000) keyOrgs.clear();   // unbounded-growth backstop
+  keyOrgs.set(prefix, orgId);
+}
+
+/**
+ * ONE READ FOR A KEY (flags.api_key_auth_one_read; off by default). A key whose
+ * cache entry expired took three reads in a row, each waiting for the last:
+ * api_keys by prefix, then the creator's bauth_member row, then their
+ * bauth_user ban state (~14 ms each on prod, on every key once per 30 s per
+ * control plane). Here they are one statement, and the member and user rows go
+ * into the same cache entries, with the same TTLs, that the two later reads in
+ * apiKeyAuth fill, so those reads find them there. What each one holds is what
+ * its own read returns: the whole member row or null, and for a member, the ban
+ * columns or { banned: false } when the user row is gone. The user row is
+ * stored only beside a member row, as only a member's ban is read. Every
+ * verdict (revoked, expired, removed, banned) is still made by apiKeyAuth from
+ * these rows. A row read while any eviction ran is not stored (primeJoined).
+ */
+async function apiKeyReadJoined(prefix: string): Promise<typeof apiKeys.$inferSelect | null> {
+  const sinceGen = evictionGeneration();
+  const [row] = await db.select({
+    key: apiKeys,
+    member: bauthMember,
+    userRow: bauthUser.id, banned: bauthUser.banned, banExpires: bauthUser.banExpires,
+  }).from(apiKeys)
+    .leftJoin(bauthMember, and(eq(bauthMember.organizationId, apiKeys.orgId), eq(bauthMember.userId, apiKeys.userId)))
+    .leftJoin(bauthUser, eq(bauthUser.id, apiKeys.userId))
+    .where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
+  if (!row) return null;
+  const key = row.key;
+  rememberKeyOrg(prefix, key.orgId);
+  if (key.userId) {
+    primeJoined(authCacheKey.member(key.orgId, key.userId), row.member ?? null, sinceGen);
+    if (row.member) {
+      primeJoined(authCacheKey.user(key.userId),
+        row.userRow ? { banned: row.banned, banExpires: row.banExpires } : { banned: false, banExpires: null }, sinceGen);
+    }
+  }
+  return key;
+}
+
 /**
  * An org API key, found by its public prefix and authenticated by `proven`
  * (a bearer: the token's hash is the row's; the volume S3 API: a signature
@@ -397,8 +443,10 @@ async function apiKeyAuth(prefix: string, lane: AuthLane, write: boolean, req: R
   // authCache.ts note 1. Revocation evicts this key directly, so the TTL only
   // ever covers a change made by a DIFFERENT process.
   const key = await cached(authCacheKey.apiKey(prefix), underSlot(lane, async () => {
+    if (AUTH_CACHE_ENABLED && apiKeyAuthOneReadEnabled(keyOrgs.get(prefix))) return apiKeyReadJoined(prefix);
     const [row] = await db.select().from(apiKeys)
       .where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
+    if (row) rememberKeyOrg(prefix, row.orgId);
     return row ?? null;
   }));
   if (!key) return null;
