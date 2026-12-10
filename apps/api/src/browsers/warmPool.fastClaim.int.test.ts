@@ -402,3 +402,41 @@ describe('a fast viewport claim\'s hand-out', () => {
     expect(seen[1].ready).toBe(false);
   }, 30_000);
 });
+
+// THE ORG'S ADMISSION LOCK IS TAKEN BY THE ROOM CHECK, AFTER THE CLAIM (warmPool.ts claimPooled): a claim's own
+// writes do not hold it. Prod 2026-12-10: claims that took it first held every admission of a burst past ~450 ms
+// (sandboxPool.ts, the same order); last night's c50 browser creates were 1.3-1.6 s against 0.38 s at c1. Here a
+// claim is stalled on its sandbox's billing watermark row (another session holds it), and an admission of the
+// same org must still settle at once, on both claim paths.
+describe("a claim's own writes do not hold the org's admission lock", () => {
+  for (const fast of [true, false]) {
+    dbTest(`${fast ? 'fast' : 'transactional'} claim stalled on its writes: an admission of the org settles at once`, async () => {
+      const t = await newTenant();
+      const caps = { maxTotalCpu: 100_000, maxTotalRamMb: 100_000_000, maxTotalDiskGb: 1_000_000 };
+      setFast(t, fast, caps);
+      const key = (await poolKeyFor(t.org, PLAIN))!;
+      const p = await pooled(t);
+      const { admitInflight, releaseInflight } = await import('../spawnInflightGate');
+      const hold = intPg(1);
+      await hold.unsafe('BEGIN');
+      await hold`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${p.sandboxId} FOR UPDATE`;
+      const release = setTimeout(() => { void hold.unsafe('COMMIT'); }, 3_000);
+      const claiming = claimPooled(t.org, key, { name: null, metadata: null, idleTimeoutMinutes: 0, idempotencyKey: null, actorKey: null,
+        createdBy: null, sandboxMetadata: {}, createdAt: new Date(), creditGate: false, fast });
+      try {
+        await new Promise((r) => setTimeout(r, 300));   // the claim has its browser and waits on the watermark row
+        const t0 = performance.now();
+        const adm = await admitInflight(t.org, 1000, { cpu: 1, ramMb: 512, diskGb: 2, ...caps });
+        const ms = performance.now() - t0;
+        expect(adm.admitted).toBe(true);
+        expect(ms).toBeLessThan(1_000);                  // the old order: until the watermark row was let go (3 s)
+        if (adm.admitted) await releaseInflight(adm.id);
+      } finally {
+        clearTimeout(release);
+        await hold.unsafe('COMMIT').catch(() => {});
+        await hold.end();
+      }
+      expect((await claiming)?.id).toBe(p.id);           // the claim still goes through once its writes can
+    }, 20_000);
+  }
+});

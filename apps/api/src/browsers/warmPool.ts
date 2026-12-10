@@ -363,16 +363,21 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
             FROM (SELECT (SELECT admitted FROM ${roomCheck} LIMIT 1) AS admitted) r`
     : sql`
       SELECT admitted FROM ${roomCheck}`;
-  // The org's admission lock, the one a cold create's admission takes (sandbox_spawn_check_pool):
-  // claims and creates of one org go one at a time, so the room checked is the room there is.
-  const lock = sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`;
-  if (f.fast) return claimInOneTrip(orgId, f, lock, claim, room);
+  // THE ORG'S ADMISSION LOCK (the one a cold create's admission takes) IS TAKEN BY THE ROOM CHECK, after the
+  // claim: sandbox_spawn_check_pool takes it, so it is held for the check and the COMMIT, never across the
+  // claim's writes (the browser, its sandbox, its watermark, its events). Taken first, it made every admission
+  // and claim of the org wait out each claim's writes, one claim after another (sandboxPool.ts claimPooledSandbox:
+  // 4 claims at 347-503 ms held every admission of a 30-create burst past ~450 ms, prod 2026-12-10). The room
+  // checked is still the room there is: the check counts, under the lock, every admission and claim committed
+  // before it plus this claim's own. Two claims never take the same browser (FOR UPDATE OF p SKIP LOCKED), and
+  // nothing that holds the lock locks a pooled browser's rows, so there is no cycle.
+  if (f.fast) return claimInOneTrip(orgId, f, claim, room);
   return db.transaction(async (tx) => {
-    // The three go in one round trip, in this order on the wire (db/pipeline.ts inOrder); the credit gate,
+    // The two go in one round trip, in this order on the wire (db/pipeline.ts inOrder); the credit gate,
     // a read the claim does not change, beside them.
-    const [lockP, claimP, roomP] = inOrder(tx, [lock, claim, room]);
-    const [, [row], [checked], refused] = await Promise.all([
-      lockP, claimP as Promise<ClaimRow[]>,
+    const [claimP, roomP] = inOrder(tx, [claim, room]);
+    const [[row], [checked], refused] = await Promise.all([
+      claimP as Promise<ClaimRow[]>,
       roomP as Promise<Array<{ admitted: boolean }>>,
       f.creditGate ? creditGateBlockReason(orgId, tx as never) : null]);
     if (refused) throw new PoolClaimRace();
@@ -397,19 +402,19 @@ type ClaimRow = { id: string; sandbox_id: string; moved: number; events: RawBrow
 export type ClaimResult = { id: string; sandboxId: string; captchaToken?: string; events: RawBrowserEvent[]; readBack?: unknown[] };
 
 /**
- * claimPooled with flags.browser_fast_claim: everything in one round trip. The admission lock, the credit
- * gate and the residential pay check (each a statement that fails when it refuses), the claim, the room
- * check (failing when there is none), the caller's reads, and the COMMIT, sent together in this order
+ * claimPooled with flags.browser_fast_claim: everything in one round trip. The credit gate and the
+ * residential pay check (each a statement that fails when it refuses), the claim, the room check (failing
+ * when there is none; it takes the org's admission lock), the caller's reads, and the COMMIT, sent together in this order
  * (db/pipeline.ts pipelinedTransaction: BEGIN rides with the first, COMMIT with the last). Any refusal fails
  * its statement, so the transaction aborts, its COMMIT rolls back, nothing is claimed and the answer is
  * null, as when claimPooled throws PoolClaimRace. A unique-key conflict (an Idempotency-Key another create
  * took) and any other failure are thrown, as there. A claim with CAPTCHA solving writes the agent's token
  * hash once it knows the browser: a second round trip, which carries the COMMIT.
  */
-async function claimInOneTrip(orgId: string, f: ClaimFields, lock: SQL, claim: SQL, room: SQL): Promise<ClaimResult | null> {
+async function claimInOneTrip(orgId: string, f: ClaimFields, claim: SQL, room: SQL): Promise<ClaimResult | null> {
   const gate = f.creditGate ? creditGateRefusal(orgId) : null;
   const pay = f.residentialCheck ? residentialPaidRefusal(orgId) : null;
-  const checks: SQL[] = [lock, ...(gate ? [gate] : []), ...(pay ? [pay] : [])];
+  const checks: SQL[] = [...(gate ? [gate] : []), ...(pay ? [pay] : [])];
   try {
     return await pipelinedTransaction(db, async (tx) => {
       const reads = f.captcha ? [] : (f.readBack?.(tx) ?? []);
