@@ -224,6 +224,24 @@ jobs:
             echo "already=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # A plain `npm publish` points `latest` at what it publishes, so a fix on an
+      # older line (sdk 0.10.2 after 0.12.0) would become what `npm i` installs.
+      # A version below the registry's latest goes on its line's tag (latest-0.10)
+      # and leaves latest alone; anything else is published as before (latest).
+      # Runs on dry runs too, so a dispatch with dry_run shows the tag it would use.
+      # PyPI needs nothing alike: its latest is the highest version, not the last upload.
+      - name: Pick the dist-tag (an older line never moves latest)
+        id: disttag
+        env:
+          NPM_NAME: ${{ needs.resolve.outputs.npm_name }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag=$(node "$GITHUB_WORKSPACE/infra/ci/npm-dist-tag.mjs" "$NPM_NAME" "$VERSION")
+          [[ "$tag" =~ ^latest(-[0-9]+\.[0-9]+)?$ ]] || { echo "::error::unexpected dist-tag '$tag'"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "→ $NPM_NAME@$VERSION publishes under dist-tag '$tag'"
+
       - name: Publish to npm
         if: needs.resolve.outputs.publish == 'true' && steps.pub.outputs.already == 'false'
         working-directory: ${{ needs.resolve.outputs.dir }}
@@ -232,11 +250,14 @@ jobs:
           # Provenance attestation only works on PUBLIC repos (npm rejects it for
           # private sources). Enable it automatically if this repo is ever public.
           PROVENANCE: ${{ github.event.repository.visibility == 'public' && '--provenance' || '' }}
-        run: npm publish $PROVENANCE --access public
+          DIST_TAG: ${{ steps.disttag.outputs.tag }}
+        run: npm publish $PROVENANCE --access public --tag "$DIST_TAG"
 
       - name: Dry-run summary
         if: needs.resolve.outputs.publish != 'true'
-        run: echo "DRY RUN — built + validated, did not publish."
+        env:
+          DIST_TAG: ${{ steps.disttag.outputs.tag }}
+        run: echo "DRY RUN — built + validated, did not publish (would publish under dist-tag '$DIST_TAG')."
 
   pypi:
     needs: resolve

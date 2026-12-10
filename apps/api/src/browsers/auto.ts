@@ -334,8 +334,10 @@ type Stored = { network: unknown; exitKey: unknown; provider: unknown };
  * the way an exit move is pushed (its own slots, policyApplyGate.ts withExitMoveSlot). A push the host
  * does not confirm is undone: the previous stored policy goes back and is pushed in turn, so the row,
  * the stored policy and the host agree on the egress that was in force. True when the host applied it.
+ * Also first-page block recovery's (blockRecovery.ts): a new exit key with the policy as it is, or one
+ * host added to the residential bypass.
  */
-async function setBrowserEgress(sandboxId: string, next: (stored: NetworkPolicy | null) => NetworkPolicy | null, exit: CheckedExit | null): Promise<boolean> {
+export async function setBrowserEgress(sandboxId: string, next: (stored: NetworkPolicy | null) => NetworkPolicy | null, exit: CheckedExit | null): Promise<boolean> {
   const before = await db.transaction(async (tx) => {
     await lockSandboxPolicy(tx, sandboxId);
     const [row] = await tx.select({ metadata: sandboxes.metadata, state: sandboxes.state, deletedAt: sandboxes.deletedAt })

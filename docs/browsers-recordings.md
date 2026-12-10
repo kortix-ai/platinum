@@ -86,7 +86,7 @@ A recording starts when the browser starts running, and ends when:
 - it reaches 240 minutes or 1 GiB. The next one starts at once.
 - the browser is deleted. Its recordings are kept until they expire.
 
-If the recording cannot be paused for a `block: "all"` handoff, the handoff is refused with `502 browser_recording_hold_failed`, so nothing the person types is recorded.
+If the recording cannot be paused for a `block: "all"` handoff, the handoff is refused with `500 browser_recording_hold_failed`, so nothing the person types is recorded.
 
 ## Delete a recording
 
@@ -133,8 +133,8 @@ Recordings work with proxies and saved profiles.
 | --- | --- | --- |
 | `bad_request` | 400 | `record` is not a boolean, or `before` in `list` is not a time. |
 | `not_found` | 404 | No such browser, or no such recording of it. |
-| `browser_recording_failed` | 502 | `record: true`, and the recorder did not start in the new browser. No browser is left behind. |
-| `browser_recording_hold_failed` | 502 | A handoff with `block: "all"` on a recorded browser, and the recording could not be paused. The handoff was not started. |
+| `browser_recording_failed` | 500 | `record: true`, and the recorder did not start in the new browser. No browser is left behind. |
+| `browser_recording_hold_failed` | 500 | A handoff with `block: "all"` on a recorded browser, and the recording could not be paused. The handoff was not started. |
 | `browser_recording_unavailable` | 503 | `record: true`, and the region cannot reach the object storage that recordings are kept in. |
 
 ## Billing

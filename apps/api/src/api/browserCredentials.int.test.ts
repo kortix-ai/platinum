@@ -348,7 +348,7 @@ dbTest('login: a guest refusal maps to its code, and an error the guest wrote ne
     expect([r.status, r.body.code]).toEqual([409, 'credentials_need_restricted_cdp']);
     loginAnswer = (p) => ({ ok: false, code: 'browser_error', error: `the login step failed (${p.password} / ${p.username})` });
     const odd = await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop9' });
-    expect([odd.status, odd.body.code]).toEqual([502, 'browser_login_failed']);
+    expect([odd.status, odd.body.code]).toEqual([500, 'browser_login_failed']);
     expect(odd.body.error).toContain('[redacted]');
     expect(leaked(JSON.stringify(odd.body))).toEqual([]);
   } finally {

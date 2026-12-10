@@ -62,6 +62,7 @@ func (c *Client) recoverStream(head string) {
 		if err == nil {
 			c.k.stamp.Store(head)
 			c.setApplied(head)
+			c.setDone(head)
 			c.setCaught(head)
 			c.resyncing.Store(false)
 			c.stats.catchups.Add(1)
@@ -143,6 +144,9 @@ func (c *Client) catchUp(from, head string, capBytes int64) (int, error) {
 				c.fillMu.Lock()
 				c.applyEvent(e)
 				c.setApplied(e.Stamp)
+				if lastOfStamp(mine, i) {
+					c.setDone(e.Stamp)
+				}
 				c.fillMu.Unlock()
 				n++
 			}

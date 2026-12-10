@@ -47,6 +47,10 @@ Pass `"fingerprint": false` if your client applies a fingerprint of its own. The
 
 Keep the default, `linux`, unless a site refuses it. Some sites refuse or challenge a Linux desktop on the first request. For those sites only, create the browser as `windows`, the most common desktop.
 
+Never use `windows` or `mac` for a site behind DataDome (its block page is answered by `server: DataDome`, with a frame from `captcha-delivery.com`). DataDome's device check, the script it runs before it decides, tells a `windows` or `mac` browser from a real one, and bans it: no CAPTCHA, nothing to solve. On Dev (2026-12-07, Yelp, managed US exits) it banned 18 of 19 `windows` browsers, every one that ran its device check, whether the GPU was reported as Direct3D or as the browser's own and whether the fonts were Windows' or Linux's, and 2 of 2 `mac` browsers. A `linux` browser on the same exits got DataDome's slider instead, 12 of 15 times (two of the other three were banned at the first request, before any script ran: the exit's own standing), and [CAPTCHA solving](browsers-captcha.md) passes that slider.
+
+Where Platinum turns it on for an organization, a browser with `captcha` set switches its platform by itself for a site that refuses the one it presents, and loads the page again: to `linux` when DataDome's device check bans a `windows` or `mac` browser, and to `windows` when a site refuses a Linux desktop's user agent ("your browser looks like an automated program"). The user agent and its client hints, `navigator.platform`, the WebGL GPU and the speech voices change; the window, screen and fonts the browser started with stay, and your client keeps its connection and its tabs. It switches once per site and at most twice per browser, never while a person has the browser, and never for a browser from a [saved profile](browsers-profiles.md) or one given saved logins. Your organization's later browsers start each site on the platform that passed there, for 24 hours.
+
 ```ts
 // POST /v1/browsers with this field in the body (see the curl tab).
 ```
@@ -390,8 +394,8 @@ A failed create leaves no browser behind.
 | `browser_init_failed` | 500 | The CAPTCHA solver could not be set up in the browser. Create it again. |
 | `proxy_unreachable` | 500 | Your proxy could not be reached, or refused the connection. |
 | `proxy_exit_unreachable` | 500 | The managed proxy's exit answers no request, reaches neither DNS over HTTPS resolver, or was not confirmed within 10 seconds. Create the browser again. Browsers from one saved profile share its exit until the provider replaces it: create one again later, or without `profile_id`. |
-| `proxy_exit_country_mismatch` | 502 | The managed proxy found no exit in the requested `country` after three exits. Create the browser again, or ask for another country. |
+| `proxy_exit_country_mismatch` | 500 | The managed proxy found no exit in the requested `country` after three exits. Create the browser again, or ask for another country. |
 | `proxy_exit_unverified` | 503 | The lookups could not place the managed proxy's exit, asked twice. Retry after the `Retry-After` seconds. |
 | `residential_targeting_unsupported` | 400 | Targeting is off for your organization, or no residential provider of the deployment serves the combination. The message says which. |
-| `proxy_exit_asn_mismatch` | 502 | The managed proxy found no exit in the network of the `asn` you asked for after three exits. Create the browser again. |
-| `proxy_exit_outside_target` | 502 | With `strict_target`, no exit inside the `state` or `city` was found after three exits. Create the browser again, or leave `strict_target` off. |
+| `proxy_exit_asn_mismatch` | 500 | The managed proxy found no exit in the network of the `asn` you asked for after three exits. Create the browser again. |
+| `proxy_exit_outside_target` | 500 | With `strict_target`, no exit inside the `state` or `city` was found after three exits. Create the browser again, or leave `strict_target` off. |

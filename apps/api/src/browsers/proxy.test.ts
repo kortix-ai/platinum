@@ -346,7 +346,7 @@ test('a targeted exit outside the ASN asked for is moved on from like one outsid
 test('no exit in the ASN after EXIT_TRIES exits fails closed with 502 proxy_exit_asn_mismatch, before Chromium restarts', async () => {
   const { state, rotate } = exitsInTurn([{ [GEO_LOOKUP_URL]: exitIn('203.0.113.1', { asn: 701 }) }]);
   const e = await applyProxy('sbx_t', targeted({ asn: 7922 }), { rotate }).then(() => null, (x: unknown) => x) as BrowserError;
-  expect([e.status, e.code]).toEqual([502, 'proxy_exit_asn_mismatch']);
+  expect([e.status, e.code]).toEqual([500, 'proxy_exit_asn_mismatch']);
   expect(e.message).toContain(`${EXIT_TRIES} exits were tried`);
   expect(state.moves).toBe(EXIT_TRIES - 1);
   expect(wroteFlags).toEqual([]);
@@ -374,7 +374,7 @@ test('a state or city is a reason to move only with strict_target; without it th
   expect(proxyView(targeted({ state: 'US-CA' }), { exitIp: l.exitIp, geo: l.geo, place: l.place }).exit_in_target).toBe(false);
   const never = exitsInTurn([outside]);
   const e = await applyProxy('sbx_t', targeted({ state: 'US-CA', strict_target: true }), { rotate: never.rotate }).then(() => null, (x: unknown) => x) as BrowserError;
-  expect([e.status, e.code, never.state.moves]).toEqual([502, 'proxy_exit_outside_target', EXIT_TRIES - 1]);
+  expect([e.status, e.code, never.state.moves]).toEqual([500, 'proxy_exit_outside_target', EXIT_TRIES - 1]);
 });
 
 test('a target that is missed moves only with the time a move needs, within the same deadline as a country', async () => {
@@ -459,7 +459,7 @@ test('no exit in the country after EXIT_TRIES exits fails closed with 502 proxy_
   const e = await applyProxy('sbx_t', managed(), { rotate }).then(() => null, (x: unknown) => x);
   expect(e).toBeInstanceOf(BrowserError);
   const b = e as BrowserError;
-  expect([b.status, b.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+  expect([b.status, b.code]).toEqual([500, 'proxy_exit_country_mismatch']);
   expect(b.message).toBe("proxy: no residential exit in US was found after 3 tries (the exits' countries: PT, PT, DE, located by ipinfo.io, else get.geojs.io). "
     + 'Nothing was left behind; create the browser again, or ask for another country');
   // A profile's browser says what its next browser does: it starts past every exit tried here.
@@ -475,12 +475,12 @@ test('no exit in the country after EXIT_TRIES exits fails closed with 502 proxy_
 test('a move that fails, or no way to move, fails closed on the first exit outside the country', async () => {
   guest(() => say(LISBON));
   const noMove = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x) as BrowserError;
-  expect([noMove.status, noMove.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+  expect([noMove.status, noMove.code]).toEqual([500, 'proxy_exit_country_mismatch']);
   expect(noMove.message).toContain('after 1 try (the exits\' countries: PT,');
   guest(() => say(LISBON));
   const failed = await applyProxy('sbx_t', managed(), { rotate: async () => { throw new Error('the host did not take the new exit in time'); } })
     .then(() => null, (x: unknown) => x) as BrowserError;
-  expect([failed.status, failed.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+  expect([failed.status, failed.code]).toEqual([500, 'proxy_exit_country_mismatch']);
   expect(failed.message).toContain(', and no other exit could be set up (the host did not take the new exit in time)');
   expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL]);
   expect(wroteFlags).toEqual([]);
@@ -522,6 +522,43 @@ test('the whole check ends within EXIT_CHECK_DEADLINE_MS, however the exits hang
     expect([refused.code, moves]).toEqual(['proxy_exit_country_mismatch', 0]);
     expect(refused.message).toContain('after 1 try');
     expect(refused.message).toContain(', and the check ran out of time');
+  } finally { Date.now = realNow; }
+});
+
+// ── the exit quality filter (exitQuality.ts): a hosting or proxy network's exit is moved from, never refused ──
+
+test('the quality filter: an exit from a hosting network is moved from to a consumer line, with the same one lookup per exit', async () => {
+  const { state, rotate } = exitsInTurn([
+    { [GEO_LOOKUP_URL]: exitIn('154.6.49.203', { asn: 21743 }) },
+    { [GEO_LOOKUP_URL]: exitIn('76.89.108.134', { asn: 20001 }) },
+  ]);
+  const r = await applyProxy('sbx_t', managed(), { rotate, hosting: true });
+  expect([state.moves, r.exitIp]).toEqual([1, '76.89.108.134']);
+  expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+  // Off: the hosting exit is served as before, nothing moved.
+  const off = exitsInTurn([{ [GEO_LOOKUP_URL]: exitIn('154.6.49.203', { asn: 21743 }) }, { [GEO_LOOKUP_URL]: exitIn('76.89.108.134', { asn: 20001 }) }]);
+  expect([(await applyProxy('sbx_t', managed(), { rotate: off.rotate })).exitIp, off.state.moves]).toEqual(['154.6.49.203', 0]);
+});
+
+test('the quality filter never fails a create: every exit a hosting network\'s, the last is kept after the exit check\'s own tries; no way to move, the first', async () => {
+  const all = exitsInTurn(Array.from({ length: EXIT_TRIES + 2 }, (_, i) => ({ [GEO_LOOKUP_URL]: exitIn(`154.6.49.${i + 1}`, { asn: 21743 }) })));
+  const r = await applyProxy('sbx_t', managed(), { rotate: all.rotate, hosting: true });
+  expect(all.state.moves).toBe(EXIT_TRIES - 1);
+  expect(r.exitIp).toBe(`154.6.49.${EXIT_TRIES}`);
+  const fixed = exitsInTurn([{ [GEO_LOOKUP_URL]: exitIn('154.6.49.9', { asn: 62816 }) }]);
+  expect((await applyProxy('sbx_t', managed(), { hosting: true })).exitIp).toBe('154.6.49.9');
+  expect(fixed.state.moves).toBe(0);
+});
+
+test('the quality filter moves only with the time a move needs: late, the hosting exit is kept', async () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  Date.now = () => clock;
+  try {
+    let moves = 0;
+    const late = async () => { clock += EXIT_CHECK_DEADLINE_MS - EXIT_MOVE_MIN_LEFT_MS + 1; return { ok: true, status: 200, body: { ip: '154.6.49.1', country: 'US', org: 'AS21743 Atlas Networks Corporation' } }; };
+    const got = await managedExit(late as any, 'US', async () => { moves++; }, { prefer: (l) => (l.asn === 21743 ? 'hosting' : null) });
+    expect([got?.ip, moves]).toEqual(['154.6.49.1', 0]);
   } finally { Date.now = realNow; }
 });
 

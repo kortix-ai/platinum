@@ -89,6 +89,15 @@ export const AD_HOSTS: readonly string[] = [
   'script.crazyegg.com', 'cdn.pdst.fm', 'pixel.byspotify.com', 'tag.clrt.ai',
   'collector.githubapp.com', 'ping.chartbeat.net', 'static.chartbeat.com',
   'cdn.permutive.com', 'api.permutive.com', 'cdn.parsely.com', 'p1.parsely.com',
+  // Ad and identity-sync hosts seen on 30 popular pages through the managed US exit (Dev, 2026-12-06,
+  // block_ads measurement) that the lines above did not cover.
+  'aax-eu.amazon-adsystem.com', 'web.ads.aps.amazon-adsystem.com', 'web-banner.ads.aps.amazon-adsystem.com',
+  'usersync.gumgum.com', 'rtb-csync.smartadserver.com', 'csync.smartadserver.com', 'warp.media.net',
+  'jsconfig.adsafeprotected.com', 'connectid.analytics.yahoo.com', 'gum.us.criteo.com', 'kds-pixel.kargo.com',
+  'crb.kargo.com', 'krk2.kargo.com', 'display.bidder.taboola.com', 'c2.taboola.com', 'match.360yield.com',
+  'csync.loopme.me', 'sync-amazon.ads.yieldmo.com', 'spl.zeotap.com', 'vat-bid.adsrvr.org', 'azad.adsrvr.org',
+  'd.agkn.com', 'aa.agkn.com', 'fid.agkn.com', 'cdn.indexww.com', 'sync-tm.everesttech.net', 'secure-us.imrworldwide.com',
+  'eqt-gc.rendering.sharethrough.com', 'id.rlcdn.com',
 ];
 
 /** What /etc/hosts gets for one blocked hostname: an IPv4 and an IPv6 address that never leave the guest. */

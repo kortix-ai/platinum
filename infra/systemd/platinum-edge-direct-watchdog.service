@@ -1,0 +1,16 @@
+# The direct listener's watchdog (infra/scripts/edge-watchdog.sh, as platinum-edge-watchdog is the
+# proxy's): probes its close socket's /health every 20 s and restarts it after 3 samples with no
+# answer, at most 3 times in 30 min, with an alert; and revives it when it is enabled but has
+# failed for good (restarts exhausted). Does nothing on a host that does not run it.
+[Unit]
+Description=Platinum edge direct listener watchdog (restart a hung or failed direct listener)
+After=platinum-edge-direct.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/platinum/host.env
+EnvironmentFile=-/etc/platinum/edge-proxy.env
+# Its own unit, state and probe on the command line, after the env files (they override Environment=).
+ExecStart=/usr/bin/env PT_EDGE_WATCHDOG_UNIT=platinum-edge-direct PT_EDGE_WATCHDOG_STATE=/run/platinum-edge-direct-watchdog PT_EDGE_WATCHDOG_PROBE=unix PT_EDGE_WATCHDOG_REVIVE_FAILED=1 /bin/bash /opt/platinum/infra/scripts/edge-watchdog.sh
+TimeoutStartSec=90
+LogLevelMax=notice

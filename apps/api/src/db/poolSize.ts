@@ -57,6 +57,16 @@ export const BILLING_READ_DB_MAX = 2;
 export const USAGE_READ_DB_MAX = 2;
 
 /**
+ * Connections of the spend guard's read client (spendGuardReadDb.ts): the
+ * month-to-date local sums behind spend caps (spendLocalCache.ts) read there,
+ * one at a time, never on a pool a request or another loop queues on. One:
+ * nobody waits on a guard read past its budget, and the billing loops' client
+ * carries the settlement scan the fresh record depends on. Counted in the
+ * server budget like the others.
+ */
+export const SPEND_GUARD_DB_MAX = 1;
+
+/**
  * Connections of the admin panel's analytics client (adminReadDb.ts): the
  * cached aggregates behind capacity.json, capacity-plan.json, top-orgs.json
  * and billing.json are read there, never on the request pool. One: they
@@ -119,6 +129,15 @@ export const CATALOG_DB_MAX = (() => {
 export const VOL_LOOP_DB_MAX = 2;
 
 /** Called once by db/client.ts with the CLAMPED size. */
+/**
+ * The default background lane's pool (db/lane.ts setBackgroundLane, db/client.ts
+ * syncBackgroundPool): what timers, sweepers and leader loops send from outside
+ * any request, when db.background_pool is on. Small on purpose: background work
+ * queues behind itself here instead of in front of users on the request pool.
+ * Created only when the flag is on; counted in the server budget like the others.
+ */
+export const BACKGROUND_DB_MAX = 4;
+
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;
 }

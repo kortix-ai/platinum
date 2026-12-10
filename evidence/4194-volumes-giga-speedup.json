@@ -566,13 +566,6 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/checks_sharedfs.py::volume.shared.throughput",
-      "kind": "giga",
-      "command": "python3 verify/giga/giga.py --only volume.shared.throughput",
-      "result": "pass",
-      "fails_without_change": false
-    },
-    {
       "id": "hosts/sharedfs/internal/metad/s3tput_test.go: TestS3DurablePutThroughput",
       "kind": "integration",
       "command": "cd hosts/sharedfs && SFS_TPUT=1 SFS_WIDTH=128 SFS_S3_LAT=100ms go test ./internal/metad -run TestS3DurablePutThroughput -v",
@@ -913,6 +906,10 @@
     {
       "what": "#4137: burst on a prod host",
       "why": "the knob reaches hosts only through host.env and a host roll, which need Allen's go"
+    },
+    {
+      "what": "volume.shared.throughput as a release-gate dynamic test",
+      "why": "it is a perf check (kind=\"perf\"); the pre-prod gate runs correctness checks only, so it never runs there and read as not run, failing Features on 71617c390 (2026-12-07). small_fsyncs_read_back, direct_io_parallel_reads_back and sqlite_two_hosts stay this feature's dynamic tests."
     }
   ],
   "links": [

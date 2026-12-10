@@ -53,6 +53,8 @@ export interface SfsFiles {
   /** Make path a link to target (a link already there is replaced). */
   symlink(vol: string, path: string, target: string, mtimeMs?: number, o?: CallOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
   move(vol: string, src: string, dst: string, overwrite: boolean): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  /** chmod and/or set the mtime (unix ms) of an existing entry; its bytes and fp stay. */
+  setattr(vol: string, path: string, attrs: { mode?: number; mtimeMs?: number }): Promise<{ entry: SfsEntry; stamp: string | null }>;
   remove(vol: string, path: string, recursive: boolean, o?: CallOpts): Promise<{ stamp: string | null }>;
 }
 
@@ -327,6 +329,9 @@ export const sfsFiles: SfsFiles = {
     return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }, { signal: o.signal }));
   },
   move(vol, src, dst, overwrite) { return json(call('POST', vol, 'move', { src, dst, overwrite })); },
+  setattr(vol, path, a) {
+    return json(call('POST', vol, 'attr', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }));
+  },
   remove(vol, path, recursive, o = {}) { return json(call('DELETE', vol, 'file', { path, recursive }, { signal: o.signal })); },
 };
 
@@ -374,11 +379,17 @@ export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: numbe
   return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
 }
 
-/** The public listing shape (vol/listEntry.ts) of a shared-volume entry. */
+/**
+ * The public listing shape (vol/listEntry.ts) of a shared-volume entry, with
+ * its version (the read ETag, the If-Match a write names): equal versions are
+ * the same bytes, so a mount (clients/ptfs) keeps a file's cached bytes while
+ * the version stays.
+ */
 export function sfsEntryOut(e: SfsEntry) {
   return {
     path: e.path, type: e.type, size: Number(e.size ?? 0), mtime: Number(e.mtime ?? 0), mode: Number(e.mode ?? 0), uid: 0, gid: 0,
     ...(e.symlink_target ? { symlink_target: e.symlink_target } : {}),
+    ...(e.fp ? { version: e.fp } : {}),
   };
 }
 

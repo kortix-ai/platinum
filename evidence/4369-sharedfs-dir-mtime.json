@@ -1,0 +1,126 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-dir-mtime",
+  "pr": 4369,
+  "commit": "d04bab7bd74eaa9813e5b7ea1332a9e7d525bdf1",
+  "claim": "On the mount that ran tar, 0 of 3157 extracted directories show a wrong mtime instead of 3157 of 3157, with untar, create and fsync times within run-to-run spread.",
+  "metrics": [
+    {
+      "name": "writing mount: dirs whose mtime is not the tarball's after tar xf of a 25963-file, 3157-dir tree",
+      "unit": "dirs",
+      "before": 3157,
+      "after": 0,
+      "n": 3,
+      "where": "bench",
+      "source": "jang: own metad on 127.0.0.1:7790 (FDB + S3 prefix sfsdirmt), FUSE mount with leases, tar xf nm.tar (every entry at 2020-01-02 03:04:05), then find -type d -newermt 2020-01-03 on the same mount right after and 5 s later: 3157 on each of 3 base runs, 0 on each of 3 new runs; a fresh mount of the same volume shows 0 on both builds. base = 70302db7f, new = d04bab7bd"
+    },
+    {
+      "name": "lease mode: tar xf of a 4998-file / 1821-dir tree, wall",
+      "unit": "ms",
+      "before": 716.6,
+      "after": 739.4,
+      "n": 3,
+      "where": "bench",
+      "source": "jang /srv/sfsdirmt/bench (copy of the sfsperf small-file bench on ports 7795-7798, prefixes starting sfsdirmt): RID=l ./run.sh \"base new\" 3 lease 2000 5000, python3 sum.py base,new lease 3: work:untar [717,712,775] vs [739,741,723]; metad setattr ops during the untar 0 in every run (dir times are local under the lease)"
+    },
+    {
+      "name": "shared mode: tar xf of the same tree, wall",
+      "unit": "ms",
+      "before": 27883.5,
+      "after": 27901.0,
+      "n": 3,
+      "where": "bench",
+      "source": "Same bench, RID=s ./run.sh \"base new\" 3 shared 2000 5000 (-no-leases): work:untar [27898,27868,27884] vs [27863,27966,27901]; metad setattr ops during the untar 1821 of 20464 in every run of both builds (one per dir)"
+    },
+    {
+      "name": "shared mode: 4 KiB pwrite + fsync, p50 of 300",
+      "unit": "ms",
+      "before": 2.32,
+      "after": 2.30,
+      "n": 3,
+      "where": "bench",
+      "source": "Same shared runs, fsync_4k phase p50 [2.297,2.318,2.321] vs [2.294,2.302,2.321]; lease mode [1.615,1.634,1.627] vs [1.604,1.607,1.625]"
+    },
+    {
+      "name": "shared mode: 2000 x open(O_CREAT|O_EXCL) + 4 KiB write + close, wall",
+      "unit": "ms",
+      "before": 7933.9,
+      "after": 7931.4,
+      "n": 3,
+      "where": "bench",
+      "source": "Same shared runs, work:create_write_4k [7934,7944,7923] vs [7918,7945,7931]; create_empty_big 10609 vs 10604 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/posix_test.go::TestDirMtimeSetAfterItsEntriesSticks",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -count=1 -run TestDirMtimeSetAfterItsEntriesSticks ./internal/client2/ on d04bab7bd: PASS (shared and leased)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With ops.go and dirver.go at 70302db7f: FAIL in both modes, posix_test.go:228: leased=false: mtime 1796843491397274000 after the set, want 1577934245000000006"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2 FUSE tests",
+      "kind": "integration",
+      "command": "jang, as root: SFS_FUSE_TEST=1 client2.test -test.run FUSE built from d04bab7bd: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "jang same-mount dir mtime check (mini.sh)",
+      "kind": "e2e",
+      "command": "jang, FUSE mount on the private metad: mkdir + touch -d 2020-01-02 (empty dir, dir with a child, nested dirs), then stat on the same mount, and a create after the set",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "base 70302db7f: a dir with a child shows 2026-12-09 19:09:32 instead of 2020-01-02, also 2 s later and for nested dirs; an empty dir was right on both builds; new: 2020-01-02 in every case, and a create after the set shows the create's time"
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "Mac, DB=postgres://127.0.0.1:5432/pt_evidence_sfs_dirmt (scratch, migrated) clients/ptfs/e2e/start.sh on this tree, which builds metad from it, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "d04bab7bd74eaa9813e5b7ea1332a9e7d525bdf1",
+      "detail": "volume.mount_ops PASS (run 20261209T191821-7c8ef1) on the local ptfs e2e stack, metad built from this tree",
+      "source": "clients/ptfs/e2e/start.sh then python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "d04bab7bd74eaa9813e5b7ea1332a9e7d525bdf1",
+      "detail": "jang alternating base/new, 3 rounds each in shared and lease mode: untar, create, fsync, stat, readdir, cold walk and mount time within run-to-run spread; writing-mount dir mtimes wrong 3157 -> 0",
+      "source": "jang /srv/sfsdirmt/bench/run.sh and sum.py; /home/ubuntu/sfsdirmt/run.sh",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test that fails without the change",
+      "why": "volume.mount_ops goes through the files API and metad, not the FUSE client this change touches, so it passes either way. TestDirMtimeSetAfterItsEntriesSticks and the jang same-mount check are the discriminating tests"
+    },
+    {
+      "what": "full client2 suite on Linux",
+      "why": "The whole-package run on jang was OOM-killed at 17 GB RSS (the box has 30 GB); the FUSE subset passed there. On the Mac the package passes except TestFsyncAcrossMetadRestartNoEIO, which fails the same way on 70302db7f (ENOSPC: the Mac is under metad's 20 GiB free-space floor)"
+    },
+    {
+      "what": "shared-mode cost of dir utimes",
+      "why": "One synchronous metad setattr per dir (1821 of 20464 ops in the shared untar) on both builds; not changed here"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run for this PR; the numbers come from the jang bench above"
+    }
+  ],
+  "rollback": "Revert the PR: a dir's served mtime is again raised to its last entry change seen on this mount. No key, format or schema change.",
+  "links": [
+    "hosts/sharedfs/internal/client2/dirver.go",
+    "hosts/sharedfs/internal/client2/ops.go",
+    "hosts/sharedfs/internal/client2/posix_test.go"
+  ]
+}

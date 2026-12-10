@@ -81,6 +81,20 @@ import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { secretBindPaceWait, secretBindPacedResponse, spendSecretBindPace } from '../secretBindPace';
 
+/**
+ * Drop this control plane's cached row and env for a sandbox whose env a committed transaction here just changed
+ * (syncPlaceholderEnv adds or removes a placeholder-mode binding's variable). /exec reads env_version and
+ * metadata.envUnset from loadSbxCached's row (sandboxes.ts, 1 s), so a command sent right after a detach still saw the
+ * removed variable, and right after an attach did not see the new one: the release gate on 1fa9ae80b (2026-12-07)
+ * failed secrets.placeholder_env_substituted_on_egress on exactly that ("GIGA_PM_KEY is still in new commands' env
+ * after detach"). Every other env write in sandboxes.ts calls invalidateSbx; these did not. Imported at call time:
+ * sandboxes.ts imports this module.
+ */
+async function forgetCachedSandbox(id: string): Promise<void> {
+  const { invalidateSbx } = await import('./sandboxes');
+  invalidateSbx(id);
+}
+
 // ---------------------------------------------------------------------------
 // The attach spec — ONE parser, shared with POST /v1/sandboxes
 // ---------------------------------------------------------------------------
@@ -749,6 +763,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
     });
 
+    if (out.kind === 'ok') await forgetCachedSandbox(out.id);
     if (out.kind === 'ok' && out.insertedBindingIds.length) spendSecretBindPace(auth);
     if (out.kind === 'no_sandbox') return noSandbox(c);
     if (out.kind === 'host_unsupported') {
@@ -862,6 +877,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           restored = false;
           console.error(`[secrets] rolling back the set-replace on ${id} FAILED: ${e?.message ?? e}`);
         }
+        await forgetCachedSandbox(id);
         if (restored) restored = await confirmRestoredPolicy(id);
 
         await audit(c, 'sandbox.secrets.replace', {
@@ -924,6 +940,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (out.kind === 'not_found') {
       return c.json({ error: `no live secret is attached to this sandbox as ${JSON.stringify(alias)}`, code: 'not_found' }, 404);
     }
+    await forgetCachedSandbox(out.id);
 
     // Re-push so the placeholder LEAVES the applied policy. The epoch bump is
     // what strips the credential; the dead rule is not merely untidy, because the

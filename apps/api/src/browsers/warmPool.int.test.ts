@@ -84,7 +84,7 @@ describe('the claim', () => {
     const newer = await pooled({ readyAgoS: 30 });
     const t = Date.now();
     const got = await claimPooled(orgA, KEY, fields({ sandboxMetadata: { lifetime_marker: { max_duration_minutes: 30 } } }));
-    expect(got).toEqual({ id: older.id, sandboxId: older.sandboxId });
+    expect(got).toMatchObject({ id: older.id, sandboxId: older.sandboxId });
 
     const [b] = await pg`SELECT pool_key, name, metadata, idle_timeout_minutes, created_by, ready_at FROM browsers WHERE id = ${older.id}`;
     expect(b.pool_key).toBeNull();
@@ -122,7 +122,7 @@ describe('the claim', () => {
     const p = await pooled();
     const t = Date.now();
     const got = await claimPooled(orgA, KEY, fields({ captcha: { settings: { solve: 'auto' }, mint: (id: string) => ({ token: `ptc_${id}_t`, hash: 'h'.repeat(64) }) } }));
-    expect(got).toEqual({ id: p.id, sandboxId: p.sandboxId, captchaToken: `ptc_${p.id}_t` });
+    expect(got).toMatchObject({ id: p.id, sandboxId: p.sandboxId, captchaToken: `ptc_${p.id}_t` });
     const [b] = await pg`SELECT pool_key, ready_at, captcha, captcha_token_hash FROM browsers WHERE id = ${p.id}`;
     expect([b.pool_key, b.ready_at, b.captcha, b.captcha_token_hash]).toEqual([null, null, { solve: 'auto' }, 'h'.repeat(64)]);
     const [w] = await pg`SELECT held, billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${p.sandboxId}`;

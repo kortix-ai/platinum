@@ -51,3 +51,18 @@ test('the stored map and the admin PATCH type the fields', async () => {
     await expect(patchOrgOverride('org_x', { set }, 'test')).rejects.toThrow(`set.${Object.keys(set)[0]} must be`);
   }
 });
+
+test('the S3 object write bucket reads its own fields, under the same rules and maxima', async () => {
+  __setConfigValueForTest('limits.org_overrides', { s3: { s3MutRatePerS: 500, s3MutBurst: 2000 }, mut: { mutRatePerS: 500, mutBurst: 2000 }, huge: { s3MutRatePerS: 1e9, s3MutBurst: 1e9 } });
+  expect(orgMutLimits('s3', 200, 400, 's3Mut')).toEqual({ ratePerS: 500, burst: 2000 });
+  expect(orgMutLimits('s3', 20, 60)).toEqual({ ratePerS: 20, burst: 60 });
+  expect(orgMutLimits('mut', 200, 400, 's3Mut')).toEqual({ ratePerS: 200, burst: 400 });
+  expect(orgMutLimits('huge', 200, 400, 's3Mut')).toEqual({ ratePerS: ORG_MUT_RATE_MAX, burst: ORG_MUT_BURST_MAX });
+  expect(orgMutLimits('s3', 0, 400, 's3Mut')).toEqual({ ratePerS: 0, burst: 400 });
+  __setConfigValueForTest('limits.org_overrides', {});
+  expect(validateOrgOverrides({ o: { s3MutRatePerS: 0.5, s3MutBurst: 100 } })).toBeNull();
+  expect(validateOrgOverrides({ o: { s3MutBurst: 2.5 } })).toContain('s3MutBurst');
+  for (const set of [{ s3MutBurst: 0 }, { s3MutBurst: ORG_MUT_BURST_MAX + 1 }, { s3MutRatePerS: ORG_MUT_RATE_MAX + 1 }]) {
+    await expect(patchOrgOverride('org_x', { set }, 'test')).rejects.toThrow(`set.${Object.keys(set)[0]} must be`);
+  }
+});

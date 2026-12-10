@@ -2,7 +2,63 @@
 
 ## Unreleased
 
+## 0.13.1
+
+Learned creates (#4371): a US caller's `browsers.create()` or `sandboxes.create()` that names no region goes straight
+to the region such creates land in, once the client has seen one land, instead of through `https://api.platinum.dev`,
+which forwards it. Also the volume S3 credentials and bucket configuration (#4322), resumable and verifiable volume
+source syncs (#4325), and the API types of the releases since 0.13.0. The 0.10 line gets learned creates as 0.10.3.
+
 ### Added
+- Learned creates: with the default URL, a `browsers.create()` or `sandboxes.create()` that names no region goes to
+  `https://api.platinum.dev` until one such create has answered where they land; later ones (same token, any client in
+  the process) go straight to that region's host with the region named, which is where the default host would have
+  forwarded them, so the answer is the same. A browser lands in its organization's default browser region, a sandbox
+  in its template's (learned per template); sandbox creates with an image, volumes, a pool, a runner, GPUs, a parent
+  or an `Idempotency-Key` always go as written. Learned for 10 minutes (1 minute for a token that is not a `pt_live_`
+  key). A regional refusal of the region or a connection that never opened sends the create, as written, to the
+  default host once; so does a refusal made before anything was created (a 503 `capacity`, `spawn_busy`,
+  `creation_disabled`, `overloaded`…, or a 5xx marked retryable), unless `retries: 0`. Any other 5xx stands with no
+  retry anywhere, since the create may have been made. Measured on Prod from a us-east caller: a region-less
+  `sandboxes.create()` from a us-east template 265.0 → 42.4 ms p50 (n=10); a browser create whose default region is
+  us-east costs 443.2 ms p50 through the default host and 80.6 ms sent to us-east as a learned create sends it (n=12
+  each). `PLATINUM_REGIONAL_CREATES=0` turns it off.
+- `volumes.s3Credentials({ volume?, prefix?, access?, ttlSeconds?, maxObjectBytes?, contentTypes? })`: credentials for
+  the volume S3 API (volumes are buckets, file paths are keys): this API key's own credential for every volume it may
+  reach, or, with `volume`, a scoped one for that bucket and `prefix`, `read` or `read-write`, expiring after
+  `ttlSeconds` (default 3600, at most 604800). `volumes.s3Config(nameOrId)` / `volumes.setS3Config(nameOrId, config |
+  null)` read and replace a volume's bucket configuration: CORS rules, lifecycle rules, upload limits
+  (`VolumeS3Config`). (#4322)
+- Volume sources (#4325): `vol.syncSource('verify')` compares the volume with its bucket (count, size, MD5 or SHA-256)
+  and writes neither; `vol.syncSource('import', { resume: true })` continues the last failed or cancelled import where
+  it stopped; `vol.cancelSourceSync()` stops the running sync. A source's credentials take a `sessionToken` (temporary
+  credentials), and a `custom` endpoint may carry the path its S3 API is served under. `VolumeSourceRun` gains
+  `scanned` / `scanned_bytes`, `resumable` and a verify run's `summary`; its `state` can be `canceled`, a source's
+  `verifying`.
+
+### Changed
+- API types (`src/generated/schema.d.ts`): `cdp_url_direct` on a browser's CDP URL and `url_direct` on a sandbox's
+  exposures, for an organization with direct routing (#4313); the ptfs symlink and chmod/mtime routes and versions in
+  shared-volume file listings (#4318); request and response schemas for the public endpoints that lacked them (#4359).
+
+## 0.13.0
+
+Regional routing (#4266): a call about a us-east sandbox or browser goes straight to `https://us-east.api.platinum.dev`
+instead of through `https://api.platinum.dev`, which forwards it. Measured on Prod from a us-east caller, p50 with a
+client made per call (0.12.0 → 0.13.0): `sandboxes.get(id)` 356 → 20 ms, `sandboxes.delete(id)` 299 → 88 ms,
+`sandboxes.create({ region: 'us-east' })` 800 → 566 ms, `browsers.delete(id)` 230 → 18 ms. It reads each region's host
+from `GET /v1/regions` (`api_url`, served from the release that carries #4266) and starts from `KNOWN_REGIONAL_HOSTS`.
+The 0.10 line gets the same change as 0.10.2. Also in this release: CI runners, the OIDC key exchange, hard lifetimes,
+volume retention and redaction, sandboxes from snapshots, and the two fixes below.
+
+### Added
+- Regional routing: with the default URL (`https://api.platinum.dev`), a create that names a region with its own API
+  host goes to that host (`us-east` → `https://us-east.api.platinum.dev`), and every later call about that sandbox or
+  browser, by handle or by bare id, from any client in the process, goes to the host of the region it lives in
+  instead of through the default host, which forwards it. A call that host cannot serve goes to the default host once.
+  Off for any other `apiUrl`; `regionalRouting: false` or `PLATINUM_REGIONAL_ROUTING=0` turns it off,
+  `regionalRouting: true` turns it on for another URL. `RegionInfo.api_url` (from `GET /v1/regions`) names each
+  region's host; `KNOWN_REGIONAL_HOSTS` is the map the client starts from.
 - `runners.create({ size, image?, caches?, ttl_seconds? })` creates a CI runner VM and returns its id, deadline, cache
   forks and a sandbox handle to run commands with; `{ idempotencyKey }` makes a retried create return the first runner
   (`replayed: true`). `runners.finish(id, { success })` keeps or drops its cache writes, deletes it and returns each

@@ -454,7 +454,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).',
     properties: {
       id: { type: 'string', description: 'cap_<ulid>' },
-      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] },
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest', 'datadome'], description: 'datadome: DataDome\'s "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).' },
       host: { type: ['string', 'null'], description: 'The page\'s host (never its path).' },
       mode: { type: 'string', enum: ['auto', 'manual'] },
       status: { type: 'string', enum: ['pending', 'passed', 'solved', 'failed'] },
@@ -486,7 +486,7 @@ export const COMPONENTS: Record<string, JSON> = {
       strict_target: { type: 'boolean', enum: [true], description: 'Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.' },
       exit_region: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the region (state) the lookup placed the exit in.' },
       exit_asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number of the exit\'s network, as the lookup named it; null when it did not say.' },
-      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target).' },
+      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (500 proxy_exit_asn_mismatch); a state or city outside only with strict_target (500 proxy_exit_outside_target).' },
     },
     required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
   },
@@ -512,7 +512,7 @@ export const COMPONENTS: Record<string, JSON> = {
           city: { type: 'string', maxLength: 200, description: 'City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.' },
           asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".' },
           network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool: residential (the default) or mobile (exits on mobile carriers).' },
-          strict_target: { type: 'boolean', description: 'true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.' },
+          strict_target: { type: 'boolean', description: 'true: fail the create (500 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.' },
         },
         required: ['type'],
       },
@@ -523,16 +523,17 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. '
       + 'A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, '
-      + 'up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
+      + 'up to three exits, then the create fails with 500 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
       + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. '
       + 'A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, '
-      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; '
-      + 'city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.',
+      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 500 proxy_exit_asn_mismatch when none matches; '
+      + 'city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 500 proxy_exit_outside_target.',
   },
   BrowserCdpUrl: {
     type: 'object',
     properties: {
       cdp_url: { type: 'string', description: 'wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.' },
+      cdp_url_direct: { type: 'string', description: 'Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works.' },
       expires_at: { type: 'string' },
     },
     required: ['cdp_url', 'expires_at'],
@@ -542,8 +543,10 @@ export const COMPONENTS: Record<string, JSON> = {
       type: 'object',
       properties: {
         cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
+        cdp_url_direct: { type: 'string', description: 'Only with direct routing: cdp_url on the browser\'s own host (see BrowserCdpUrl).' },
         cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
         console_events: { type: 'boolean', description: 'On the create\'s answer: whether CDP clients get the page\'s console calls and uncaught errors, as created. It never changes.' },
+        block_ads: { type: 'boolean', description: 'On the create\'s answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes.' },
       },
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
@@ -569,7 +572,8 @@ export const COMPONENTS: Record<string, JSON> = {
       exportable: {
         type: 'boolean',
         description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
-          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. Its state goes only into a browser '
+          + 'with cdp_access "restricted": a create from it is restricted when cdp_access is left out (400 sealed_profile_requires_restricted_cdp for "full").',
       },
       metadata: OwnerMetadata(' `{}` when none was given.'),
       external_id: {
@@ -1153,6 +1157,7 @@ export const COMPONENTS: Record<string, JSON> = {
       direct: { type: 'boolean', description: 'tcp only: the port is also open on the host that runs the sandbox.' },
       direct_host: { type: 'string', description: 'tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.' },
       direct_url: { type: 'string', description: 'tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.' },
+      url_direct: { type: 'string', description: 'http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works.' },
     },
     required: ['port', 'url', 'public'],
   },
@@ -1298,7 +1303,7 @@ export const COMPONENTS: Record<string, JSON> = {
       diskGb: { type: 'integer' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
-      pool: { type: ['string', 'null'], description: 'Host pool the create asked for (`pool`); null = none, the general fleet only.' },
+      pool: { type: ['string', 'null'], description: 'Host pool the create was placed by: the one it asked for (`pool`), or its organization\'s default pool when it named none and one is set; null = none, the general fleet only.' },
       poolFallback: { type: ['string', 'null'], description: "The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox." },
       placedPool: { type: ['string', 'null'], description: "Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed." },
       vsockCid: { type: ['integer', 'null'] },
@@ -1405,6 +1410,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       region: { type: 'string' }, label: { type: 'string' },
       gpuAvailable: { type: 'boolean' },
+      api_url: { type: 'string', description: 'The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.' },
     },
     required: ['region'],
   },
@@ -1469,13 +1475,17 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'One sync run of a connected bucket: what it copied, kept and refused.',
     properties: {
       id: { type: 'string', description: 'vsr_<ulid>' },
-      direction: { type: 'string', enum: ['import', 'export'] },
-      state: { type: 'string', enum: ['queued', 'running', 'done', 'failed'] },
+      direction: { type: 'string', enum: ['import', 'export', 'verify'] },
+      state: { type: 'string', enum: ['queued', 'running', 'done', 'failed', 'canceled'] },
       created_at: { type: 'string' }, started_at: { type: ['string', 'null'] }, finished_at: { type: ['string', 'null'] },
       copied: { type: 'integer' }, copied_bytes: { type: 'integer' }, unchanged: { type: 'integer' },
       skipped: { type: 'integer', description: 'Keys that cannot be files, and paths only on one side (deletes are never copied).' },
       conflicts: { type: 'integer', description: 'Changed in both the bucket and the volume since the last sync; neither side was written.' },
-      failed: { type: 'integer' },
+      failed: { type: 'integer', description: 'Copies that failed; for a verify run, objects missing from the volume or different in size or content.' },
+      scanned: { type: 'integer', description: 'Objects of the bucket listing an import or verify has gone through.' },
+      scanned_bytes: { type: 'integer', description: 'The listed sizes of those objects.' },
+      resumable: { type: 'boolean', description: 'A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped.' },
+      summary: { type: 'object', additionalProperties: { type: 'number' }, description: 'A verify run\'s counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed.' },
       problems: { type: 'array', maxItems: 100, items: { type: 'object', properties: { path: { type: 'string' }, reason: { type: 'string' } }, required: ['path', 'reason'] } },
       error: { type: ['object', 'null'], properties: { code: { type: 'string' }, message: { type: 'string' } } },
     },
@@ -1489,7 +1499,7 @@ export const COMPONENTS: Record<string, JSON> = {
       provider: { type: 'string', enum: ['aws', 'r2', 'gcs', 'tigris', 'custom'] },
       endpoint: { type: 'string' }, region: { type: 'string' }, bucket: { type: 'string' },
       prefix: { type: 'string', description: 'Keys under it are the volume files; empty for the whole bucket.' },
-      state: { type: 'string', enum: ['importing', 'exporting', 'ready', 'error'] },
+      state: { type: 'string', enum: ['importing', 'exporting', 'verifying', 'ready', 'error'] },
       error: { type: ['object', 'null'], properties: { code: { type: 'string' }, message: { type: 'string' } } },
       last_import_at: { type: ['string', 'null'] }, last_export_at: { type: ['string', 'null'] }, created_at: { type: 'string' },
       last_run: { oneOf: [ref('VolumeSourceRun'), { type: 'null' }] },
@@ -1503,8 +1513,9 @@ export const COMPONENTS: Record<string, JSON> = {
       provider: { type: 'string', enum: ['aws', 'r2', 'gcs', 'tigris', 'custom'] },
       bucket: { type: 'string' }, prefix: { type: 'string' },
       region: { type: 'string', description: 'Default us-east-1 for aws, auto otherwise.' },
-      endpoint: { type: 'string', description: 'https origin; r2 and custom only.' },
+      endpoint: { type: 'string', description: 'r2: the https account origin. custom: an https origin, optionally with the path the S3 API is served under (https://host/storage/v1/s3).' },
       access_key_id: { type: 'string', writeOnly: true }, secret_access_key: { type: 'string', writeOnly: true },
+      session_token: { type: 'string', writeOnly: true, description: 'Temporary credentials\' session token; sealed with the keys.' },
     },
     required: ['provider', 'bucket', 'access_key_id', 'secret_access_key'],
   },
@@ -1553,6 +1564,7 @@ export const COMPONENTS: Record<string, JSON> = {
       type: { type: 'string', enum: ['file', 'dir', 'symlink', 'other'] },
       size: { type: 'integer' },
       mtime: { type: 'integer', description: 'Unix milliseconds.' },
+      version: { type: 'string', description: 'Shared volumes: the file\'s version, its read ETag and the If-Match a write names. Equal versions are the same bytes.' },
     },
     required: ['path', 'type', 'size', 'mtime'],
   },
@@ -1654,9 +1666,9 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   SharedfsFileWrite: {
     type: 'object',
-    description: 'A shared volume\'s answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume\'s version that holds it.',
+    description: 'A shared volume\'s answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume\'s version that holds it.',
     properties: {
-      outcome: { type: 'string', enum: ['created', 'moved', 'removed'] },
+      outcome: { type: 'string', enum: ['created', 'moved', 'removed', 'updated'] },
       commit_id: { type: 'string', description: 'The same value as stamp.' },
       stamp: { type: 'string' },
       path: { type: 'string', description: 'The folder created, the path moved to, or the path removed.' },
@@ -2112,7 +2124,7 @@ const NetworkSpec: JSON = {
     },
     residential_proxy: {
       description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. '
-        + 'A targeted exit is looked up through the sandbox\'s own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.',
+        + 'A targeted exit is looked up through the sandbox\'s own session before anything is made or applied: an exit in another network than the asn is refused with 500 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 500 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.',
       oneOf: [
         { type: 'boolean' },
         {
@@ -2149,7 +2161,7 @@ const CreateRequest: JSON = {
     network: { ...NetworkSpec, description: 'Outbound network policy, applied before the sandbox first boots.' },
     allow_internet_access: allowInternetAccess,
     region: { type: 'string' },
-    pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
+    pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
     cpu: { type: 'integer', minimum: 1, maximum: 16 },
     ram_mb: { type: 'integer', minimum: 128, maximum: 65536, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume).' },
@@ -2243,7 +2255,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         type: 'array', maxItems: 5, items: { type: 'string' },
         description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
           + 'An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page\'s own world ("world": "MAIN"); an extension\'s restricted_blockers say why not: 400 extension_not_allowed. '
-          + '502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
+          + '500 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
       },
       exclusive: {
         type: 'boolean',
@@ -2255,6 +2267,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
           + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
           + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
+          + 'With a sealed profile (exportable: false) it is "restricted" when left out, and "full" is refused with 400 sealed_profile_requires_restricted_cdp. '
           + '500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
       },
       console_events: {
@@ -2266,6 +2279,15 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. '
           + 'true: clients get the page\'s console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when '
           + 'it cannot be turned on. Fixed at create; kept across pause and resume.',
+      },
+      block_ads: {
+        type: 'boolean', default: false,
+        description: 'true: the browser never sends a request to a built-in list of ad-serving, ad-measurement and analytics-beacon hosts, '
+          + 'with or without a proxy: each fails inside the browser\'s machine before any DNS lookup or connection, so pages load with fewer '
+          + 'connections and fewer bytes (and fewer billed residential bytes on the managed proxy). Bot and fraud checks, CAPTCHAs, sign-in, '
+          + 'consent and tag managers are never on the list. A page can tell those requests failed, as it can for a person\'s ad blocker, '
+          + 'which is why it is off by default. A warm browser is still handed out at once. 500 browser_block_ads_failed when it cannot be '
+          + 'set up. Fixed at create; kept across pause and resume.',
       },
       fingerprint: {
         description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
@@ -2321,7 +2343,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         type: 'boolean', default: false,
         description: 'Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser\'s own recorder outside every page, '
           + 'so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. '
-          + 'Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.',
+          + 'Works with headful, proxy, profile_id and cdp_access "restricted". 500 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.',
       },
       viewport: {
         type: 'object', additionalProperties: false,
@@ -2423,7 +2445,8 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/browsers/{id}/save-profile': {
     type: 'object',
     properties: {
-      profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced.' },
+      profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced. '
+        + 'Into a sealed profile only from a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed).' },
       format: { type: 'string', enum: ['state', 'full'], description: 'The profile\'s own format when left out. full closes and restarts the browser\'s Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.' },
       service_worker_cache: { type: 'boolean', default: false, description: 'Full only: keep the Cache API storage of service workers, which is left out by default.' },
       require_origins: {
@@ -2444,6 +2467,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     description: 'Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile\'s directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). '
       + 'Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. '
+      + 'A sealed profile loads only into a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed). '
       + '409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.',
     properties: { profile_id: { type: 'string', description: 'The profile to load (bpf_…).' } },
     required: ['profile_id'],
@@ -2572,7 +2596,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),
   'POST /v1/volumes/sources/test': { type: 'object', properties: { source: ref('VolumeSourceInput') }, required: ['source'] },
-  'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: { direction: { type: 'string', enum: ['import', 'export'], default: 'import' } } },
+  'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: {
+    direction: { type: 'string', enum: ['import', 'export', 'verify'], default: 'import', description: 'verify compares the bucket with the volume (count, size, MD5 or SHA-256) and writes neither.' },
+    resume: { type: 'boolean', description: 'import only: continue the last failed or cancelled import from where it stopped.' },
+  } },
   'PATCH /v1/volumes/{v}': {
     type: 'object',
     description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.',
@@ -2645,6 +2672,23 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/files/move': {
     type: 'object', description: SMALL_BODY,
     properties: { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' }, on_behalf_of: onBehalfOfField, message: messageField }, required: ['src', 'dst'],
+  },
+  'POST /v1/volumes/{v}/files/symlink': {
+    type: 'object', description: `Shared volumes only (a block volume answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. ${SMALL_BODY}`,
+    properties: {
+      path: { type: 'string', description: 'The link.' }, target: { type: 'string', description: 'What the link points to, 1 to 4095 bytes, kept as given.' },
+      mtime_ms: { type: 'integer', description: 'The link\'s modification time, unix ms.' },
+    },
+    required: ['path', 'target'],
+  },
+  'PATCH /v1/volumes/{v}/files': {
+    type: 'object', description: `Shared volumes only (a block volume answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). ${SMALL_BODY}`,
+    properties: {
+      path: { type: 'string' },
+      mode: { type: 'integer', description: 'Permission bits (an integer, or an octal string such as "755").' },
+      mtime_ms: { type: 'integer', description: 'Modification time, unix ms.' },
+    },
+    required: ['path'],
   },
   'POST /v1/volumes/{v}/files/folder': {
     type: 'object', description: SMALL_BODY,
@@ -2801,6 +2845,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/sandboxes/{id}/expose': {
     type: 'object',
+    description: 'A browser\'s sandbox exposes no port through the sandbox API, for any key: 403 browser_sandbox_expose_refused. Reach a browser through its CDP URL (POST /v1/browsers/{id}/cdp-url) or a live link.',
     properties: {
       port: { type: 'integer', minimum: 1, maximum: 65535 },
       public: { type: 'boolean', default: false, description: 'http: serve without a preview token. tcp: always true; false is refused.' },
@@ -2903,6 +2948,208 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       anyOf: [base('secret_id'), base('secret')],
     };
   })(),
+  'POST /v1/webhooks': {
+    type: 'object',
+    properties: {
+      url: { type: 'string', format: 'uri', description: 'HTTPS destination URL for signed webhook deliveries.' },
+      secret: { type: 'string', minLength: 16, description: 'HMAC-SHA256 signing secret (at least 16 chars; auto-generated if omitted).' },
+      events: { type: 'array', items: { type: 'string' }, default: ['*'], description: 'Event types to subscribe to (default ["*"] for all events).' },
+    },
+    required: ['url'],
+  },
+  'PATCH /v1/webhooks/{id}': {
+    type: 'object',
+    properties: {
+      enabled: { type: 'boolean' },
+      url: { type: 'string', format: 'uri' },
+      events: { type: 'array', items: { type: 'string' } },
+    },
+  },
+  'PUT /v1/billing/limits': {
+    type: 'object',
+    description: 'Set or clear the organization monthly spend cap and soft alert threshold. Omit a field to leave it unchanged; pass null to clear it.',
+    properties: {
+      usage_limit_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Hard monthly spend cap in USD (null clears).' },
+      usage_alert_usd: { type: ['number', 'null'], minimum: 0, description: 'Soft alert threshold in USD; must sit below usage_limit_usd when both are set (null clears).' },
+    },
+  },
+  'PUT /v1/billing/user-limits/{userId}': {
+    type: 'object',
+    properties: {
+      limit_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Per-member monthly spend cap in USD (null clears).' },
+    },
+    required: ['limit_usd'],
+  },
+  'POST /v1/billing/auto-topup': {
+    type: 'object',
+    properties: {
+      enabled: { type: 'boolean' },
+      threshold_usd: { type: ['number', 'null'], minimum: 0, description: 'Trigger an automatic top-up when balance drops below this USD amount.' },
+      target_usd: { type: ['number', 'null'], minimum: 0, description: 'Target USD balance to bring the account back up to.' },
+      amount_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Legacy top-up delta in USD (prefer target_usd).' },
+    },
+    required: ['enabled'],
+  },
+  'POST /v1/templates/from-image': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      image: { type: 'string', description: 'OCI container image reference.' },
+      version: { type: 'string', default: '1.0.0' },
+      entrypoint: { type: 'array', items: { type: 'string' } },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      region: { type: 'string' },
+    },
+    required: ['name', 'image'],
+  },
+  'POST /v1/templates/from-spec': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      base_image: { type: 'string', description: 'Base OCI image reference.' },
+      version: { type: 'string', default: '1.0.0' },
+      steps: { type: 'array', items: { type: 'object' }, description: 'Declarative build steps (run, copy, env, workdir, etc.).' },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      region: { type: 'string' },
+    },
+    required: ['name', 'base_image'],
+  },
+  'POST /v1/templates/from-build/presign': {
+    type: 'object',
+    properties: {
+      region: { type: 'string', description: 'Target build region (optional; defaults to home region).' },
+    },
+  },
+  'POST /v1/templates/from-build': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      context_s3_key: { type: 'string', description: 'Build context key returned by POST /v1/templates/from-build/presign.' },
+      dockerfile: { type: 'string', default: 'Dockerfile' },
+      version: { type: 'string', default: '1.0.0' },
+      region: { type: 'string' },
+    },
+    required: ['name', 'context_s3_key'],
+  },
+  'POST /v1/templates/from-patch': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      source_template_name: { type: 'string', description: 'Ready CAS-chunked source template to patch.' },
+      files: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 32,
+        items: {
+          type: 'object',
+          properties: {
+            s3_key: { type: 'string', description: 'Key uploaded via /from-build/presign.' },
+            guest_path: { type: 'string', description: 'Clean absolute path inside the guest rootfs.' },
+            mode: { type: 'integer', minimum: 0, maximum: 65535 },
+          },
+          required: ['s3_key', 'guest_path'],
+        },
+      },
+    },
+    required: ['name', 'source_template_name', 'files'],
+  },
+  'POST /v1/templates/{id}/derive': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 128 },
+      capture_condition: { type: 'object' },
+      capture_env: { type: 'object', additionalProperties: { type: 'string' } },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+    },
+    required: ['name'],
+  },
+  'PATCH /v1/templates/{id}': {
+    type: 'object',
+    properties: {
+      version: { type: 'string', minLength: 1, maxLength: 64 },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      ready_cmd: { type: ['string', 'null'] },
+      entrypoint: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'null' }] },
+    },
+  },
+  'POST /v1/sandboxes/{id}/files/replace': {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Directory or file path inside the sandbox.' },
+      find: { type: 'string', minLength: 1, description: 'Extended regular expression to match (sed -E).' },
+      replace: { type: 'string', description: 'Replacement text.' },
+      glob: { type: 'string', default: '*', description: 'Filename glob filter (find -name).' },
+    },
+    required: ['path', 'find', 'replace'],
+  },
+  'POST /v1/sandboxes/{id}/ssh-keys': {
+    type: 'object',
+    properties: {
+      keys: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'SSH public keys to write to /root/.ssh/authorized_keys.' },
+    },
+    required: ['keys'],
+  },
+  'POST /v1/sandboxes/{id}/resize': {
+    type: 'object',
+    description: 'Provide at least one of cpu, ram_mb, disk_gb, or disk_autogrow_max_gb.',
+    properties: {
+      cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      disk_gb: { type: 'integer', minimum: 1 },
+      disk_autogrow_max_gb: { type: 'integer', minimum: 0 },
+    },
+  },
+  'POST /v1/sandboxes/{id}/restore': {
+    type: 'object',
+    properties: {
+      snapshot_id: { type: 'string', description: 'Snapshot ID to restore (defaults to latest snapshot).' },
+    },
+  },
+  'POST /v1/sandboxes/from-snapshot': {
+    type: 'object',
+    properties: {
+      snapshot_id: { type: 'string', minLength: 1, maxLength: 64, description: 'User snapshot ID to boot a new sandbox from.' },
+    },
+    required: ['snapshot_id'],
+  },
+  'POST /v1/volumes/s3-credentials': {
+    type: 'object',
+    description: 'Omit volume to mint org-wide S3 credentials for the calling API key, or pass volume to scope the credential to a single volume.',
+    properties: {
+      volume: { type: 'string', description: 'Optional volume name or ID to scope the credential to.' },
+      prefix: { type: 'string', maxLength: 1024, description: 'Optional key prefix (no leading "/"); requires volume.' },
+      access: { type: 'string', enum: ['read', 'write', 'readwrite'], description: 'Access level for a volume-scoped credential.' },
+      ttl_seconds: { type: 'integer', minimum: 60, description: 'Credential lifetime in seconds; requires volume.' },
+      max_object_bytes: { type: 'integer', minimum: 1, description: 'Maximum uploaded object size in bytes; requires volume.' },
+      content_types: { type: 'array', items: { type: 'string' }, description: 'Allowed Content-Type prefixes; requires volume.' },
+    },
+  },
+  'PUT /v1/volumes/{v}/s3-config': {
+    type: 'object',
+    description: 'Replaces the volume\'s S3 CORS, lifecycle, and upload settings.',
+    properties: {
+      cors: { type: 'array', items: { type: 'object' } },
+      lifecycle: { type: 'array', items: { type: 'object' } },
+      upload: { type: 'object' },
+    },
+  },
+  'PATCH /v1/volumes/{v}/s3-config': {
+    type: 'object',
+    description: 'Updates one or more S3 config sections (cors, lifecycle, upload); pass null for a section to clear it.',
+    properties: {
+      cors: { oneOf: [{ type: 'array', items: { type: 'object' } }, { type: 'null' }] },
+      lifecycle: { oneOf: [{ type: 'array', items: { type: 'object' } }, { type: 'null' }] },
+      upload: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+    },
+  },
 };
 // web_bot_auth on a browser create also takes one of the organization's own keys (browsers/signingKeys.ts).
 (REQUEST_BODIES['POST /v1/browsers'].properties as Record<string, JSON>).web_bot_auth = {
@@ -3523,6 +3770,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{v}/source/test': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, objects_found: { type: 'integer' }, more: { type: 'boolean' } }, required: ['ok'] }, '403': ref('ApiError'), '404': ref('ApiError') },
   'POST /v1/volumes/sources/test': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, objects_found: { type: 'integer' }, more: { type: 'boolean' } }, required: ['ok'] }, '400': ref('ApiError'), '403': ref('ApiError'), '429': ref('ApiError') },
   'POST /v1/volumes/{v}/source/sync': { '202': ref('VolumeSourceRun'), '404': ref('ApiError'), '409': ref('ApiError') },
+  'POST /v1/volumes/{v}/source/cancel': { '200': ref('VolumeSourceRun'), '404': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes/{v}/source/runs': { '200': { type: 'object', properties: { runs: { type: 'array', items: ref('VolumeSourceRun') } }, required: ['runs'] } },
   'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
@@ -3679,6 +3927,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       ],
     },
   },
+  'POST /v1/volumes/{v}/files/symlink': { '201': ref('SharedfsFileWrite') },
+  'PATCH /v1/volumes/{v}/files': { '200': { allOf: [ref('SharedfsFileWrite'), { type: 'object', properties: { type: { type: 'string' }, size: { type: 'integer' }, mtime: { type: 'integer' }, mode: { type: 'integer' }, version: { type: 'string' } } }], description: 'outcome updated, with the entry as it now is.' } },
   'DELETE /v1/volumes/{v}/files': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome removed).' } },
   'GET /v1/sandboxes/{id}/volumes': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },
@@ -3707,6 +3957,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
   'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
+  'GET /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '404': ref('ApiError') },
+  'PUT /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'PATCH /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'POST /v1/volumes/s3-credentials': { '200': { type: 'object', properties: { access_key_id: { type: 'string' }, secret_access_key: { type: 'string' }, endpoint: { type: 'string' }, region: { type: 'string' } }, required: ['access_key_id', 'secret_access_key', 'endpoint', 'region'] }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'DELETE /v1/webhooks/{id}': { '200': { type: 'object', properties: { ok: { type: 'boolean' } } }, '403': ref('ApiError'), '404': ref('ApiError') },
   'GET /v1/me': { '200': ref('Identity') },
   'GET /health': { '200': ref('Health') },
 };

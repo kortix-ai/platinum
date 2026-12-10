@@ -1,0 +1,85 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "db-background-lane",
+  "pr": 4292,
+  "commit": "270f32eb0466a5120737d424c1b4bd9673679e4b",
+  "claim": "With db.background_pool on, statements sent from outside any request run on a 4-connection background pool instead of the request pool; off by default.",
+  "metrics": [
+    {
+      "name": "background_statements_routed_to_background_pool",
+      "unit": "statement kinds",
+      "before": 0,
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/db/backgroundLane.int.test.ts 'switched on': raw, drizzle, transaction and unawaited statements sent outside a request read application_name platinum-cp-bg-PID (PID = the test process). Before (routing disabled in laneRouted): all 4 on the request pool."
+    },
+    {
+      "name": "prod_background_statements_on_request_pool",
+      "unit": "per 10 min",
+      "before": 36433,
+      "after": null,
+      "n": 3,
+      "where": "prod",
+      "source": "Prod CP journal 2026-12-07 ~17:50 UTC, three consecutive [db.background] summaries: 35,660 / 36,433 / 40,017 statements outside requests on the request pool, 91 / 75 / 149 of them >= 1000 ms. After: the summary once the flag is on (not_measured)."
+    },
+    {
+      "name": "prod_create_reserve_max_ms",
+      "unit": "ms",
+      "before": 5025,
+      "after": null,
+      "n": 20,
+      "where": "prod",
+      "source": "Prod CP [create-timing], bench-lab, 2026-12-07 17:48 (20 creates, c10): reserve max 5,025 ms, at a moment five background statements on the request pool each took ~1 s ([db.background.slow] 17:48:40). After: measured with the flag on (not_measured)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/db/backgroundLane.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<fresh local PG16, db:migrate + hand migrations> /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/db/backgroundLane.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the two routing lines in db/lane.ts laneRouted disabled: 1 pass, 1 fail ('switched on: statements from outside any request go to the background pool, a request's stay')."
+    },
+    {
+      "id": "apps/api/src/db/lane.background.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/db/lane.background.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the routing lines disabled: 0 pass, 1 fail (a tagged query outside a request reached the base client)."
+    },
+    {
+      "id": "verify/giga/checks_db_background_lane.py::db.background_lane_switch",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check db.background_lane_switch (light, serial; the pre-prod gate)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Not run against a live API yet: on gh/main PUT /internal/admin/config/db.background_pool is refused (no such key), so the check fails at its first step. Registered (giga.py list); test_serial_pool.py 24 pass."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "270f32eb0466a5120737d424c1b4bd9673679e4b",
+      "result": "pass",
+      "detail": "Local CI-equivalent run on this commit: backgroundLane.int 2 pass, lane.background 1 pass, lane.int 2 pass, backgroundStatements.int 6 pass, db-client-guards 11 pass, config suites 39 pass, tsc --noEmit -p apps/api exit 0.",
+      "source": "cd apps/api && bun test src/db/backgroundLane.int.test.ts src/db/lane.background.test.ts src/db/lane.int.test.ts src/db/backgroundStatements.int.test.ts src/db-client-guards.test.ts && bunx tsc --noEmit -p ."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod effect with the flag on",
+      "why": "Off by default; the flag is switched on after release. Then read the [db.background] summaries (expected near 0 on the request pool) and [create-timing] reserve tails."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the change reaches Dev on merge, and the gate runs db.background_lane_switch on the release candidate."
+    }
+  ],
+  "rollback": "PUT /internal/admin/config/db.background_pool {\"value\": false} (takes effect within one config refresh), or revert the PR.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4292"
+  ]
+}

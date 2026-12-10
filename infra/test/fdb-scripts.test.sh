@@ -58,10 +58,16 @@ awk '/^\[/{s=$0} s=="[backup_agent]"' "$C" | grep -q '^tls-ca-file = /etc/ssl/ce
 grep -q '^locality-zoneid = ' "$C" && pass "each box is its own zone (double keeps copies on two boxes)" || fail "zoneid"
 [ "$(cat "$R/etc/foundationdb/fdb.cluster")" = "$line" ] && pass "the cluster file is installed as given" || fail "cluster file"
 N="$R/etc/platinum/fdb-firewall.nft"
-grep -q 'tcp dport { 4500-4509, 7600-7602 } ip saddr { 10.0.0.0/22,172.16.0.0/16 } accept' "$N" && grep -q 'tcp dport { 4500-4509, 7600-7602 } drop' "$N" \
+grep -q 'tcp dport 4500-4509 ip saddr { 10.0.0.1,10.0.0.2,10.0.0.3 } accept' "$N" && grep -q 'tcp dport 7600-7602 ip saddr { 10.0.0.0/22,172.16.0.0/16 } accept' "$N" \
+  && ! grep -q 'tcp dport { 4500-4509, 7600-7602 } ip saddr' "$N" && grep -q 'tcp dport { 4500-4509, 7600-7602 } drop' "$N" \
   && grep -q 'tcp dport 22 ip saddr != { 203.0.113.0/24, 10.0.0.0/22,172.16.0.0/16 } drop' "$N" && grep -q '^delete table inet platinum_fdb' "$N" \
-  && pass "firewall: FDB and metad ports from the private CIDRs only, SSH from --ssh-from, own table, reloadable" || fail "nft: $(cat "$N")"
+  && pass "firewall: FDB ports from the cluster's boxes only, metad ports from the private CIDRs, SSH from --ssh-from, own table, reloadable" || fail "nft: $(cat "$N")"
 if command -v nft >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then nft -c -f "$N" && pass "the firewall parses (nft -c)" || fail "nft -c"; fi
+R4="$T/render4"; bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --fdb-client 10.0.8.2 --render "$R4" >/dev/null 2>&1 \
+  && grep -q 'tcp dport 4500-4509 ip saddr { 10.0.0.1,10.0.0.2,10.0.0.3,10.0.8.2 } accept' "$R4/etc/platinum/fdb-firewall.nft" \
+  && pass "--fdb-client adds a metad off the FDB boxes to the FDB ports" || fail "--fdb-client: $(cat "$R4/etc/platinum/fdb-firewall.nft" 2>/dev/null)"
+bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --fdb-client 10.0.0.0/22 --render "$T/render5" >/dev/null 2>&1 \
+  && fail "--fdb-client accepted a CIDR" || pass "--fdb-client takes one address, not a network"
 B="$R/etc/platinum/base-firewall.nft"
 grep -q 'type filter hook input priority filter; policy drop;' "$B" && grep -q '^    tcp dport 22 ip saddr { 203.0.113.0/24 } accept$' "$B" \
   && grep -q '^    ip saddr { 10.0.0.0/22,172.16.0.0/16 } tcp dport { 4500-4509, 7600-7602 } accept$' "$B" && grep -q '^    ct state established,related accept$' "$B" \

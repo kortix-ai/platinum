@@ -184,6 +184,8 @@ pt vol log data                              # history, newest first
 | `pt vol du <NAME:/folder>` | Shows the size of a folder |
 | `pt vol cp <src> <dst> [-r] [--overwrite] [--at ref]` | Uploads, downloads, or copies inside a volume. `-` is stdin or stdout |
 | `pt vol mv <NAME:/a> <NAME:/b> [--overwrite]` / `pt vol rm <NAME:/path> [-r]` | Moves / removes a path |
+| `pt vol mount <name> <dir> [--read-only] [--at ref]` | Mounts a volume as a folder on this machine. See [Mount a volume on your machine](volumes-mount.md) |
+| `pt vol unmount <dir>` | Saves pending writes, then unmounts |
 | `pt vol log <name> [--limit n] [--before cursor]` | Shows the commit history (default 20) |
 | `pt vol diff <name> [from] [to] [--path p]` | Shows the files changed between two commits |
 | `pt vol tag <name> [tag] [ref] [-d]` | Tags a commit. Without a tag, it lists the tags |

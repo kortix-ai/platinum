@@ -268,6 +268,73 @@ describe('a pass by the browser\'s own click is free', () => {
   });
 });
 
+describe('a pass by the browser\'s own slide is free (DataDome\'s slider)', () => {
+  dbTest('the slide rung\'s pass: one passed datadome row at $0, no solver, no billing event, the webhook says rung slide', async () => {
+    const fx = await fixture();
+    const before = await balanceOf(fx.orgId);
+    expect((await api(fx)('POST', '/events', { event: 'captcha.detected', type: 'datadome', url: 'https://www.example.com/search?q=1' })).status).toBe(200);
+    const res = await api(fx)('POST', '/events', { event: 'captcha.solved', type: 'datadome', url: 'https://www.example.com/search?q=1', method: 'waited', rung: 'slide', ms: 6_900 });
+    expect(res.status).toBe(200);
+    expect(mock.creates).toBe(0);
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+    expect(await balanceOf(fx.orgId)).toBe(before);
+    const [row] = await rows(fx.browserId);
+    expect(row).toMatchObject({ type: 'datadome', status: 'passed', host: 'www.example.com' });
+    expect(Number(row.price_micros)).toBe(0);
+    expect(events.map((e) => [e.event, e.payload.type, e.payload.method, e.payload.price_usd, e.payload.rung])).toEqual([
+      ['browser.captcha_detected', 'datadome', undefined, undefined, undefined],
+      ['browser.captcha_solved', 'datadome', 'waited', 0, 'slide'],
+    ]);
+    const rep = await captchaReport({ id: fx.browserId, captcha: { solve: 'auto' } });
+    expect(rep.totals).toMatchObject({ passed: 1, solved: 0, spend_usd: 0 });
+    // A slide the site rejected: an event, free; the click and wait rungs' passes still say no rung.
+    events.length = 0;
+    await api(fx)('POST', '/events', { event: 'captcha.failed', type: 'datadome', url: 'https://www.example.com/', code: 'slide_rejected', reason: 'DataDome did not take the slide' });
+    expect(events.map((e) => [e.event, e.payload.type, e.payload.code])).toEqual([['browser.captcha_failed', 'datadome', 'slide_rejected']]);
+    events.length = 0;
+    await api(fx)('POST', '/events', { event: 'captcha.solved', type: 'turnstile', url: 'https://www.example.com/', method: 'waited', clicks: 1, rung: 'click' });
+    expect(events[0].payload.rung).toBeUndefined();
+  });
+  dbTest('datadome is never a solver type: a solve asked for it is refused before the solver', async () => {
+    const fx = await fixture();
+    const res = await api(fx)('POST', '/solves', { challenge: { type: 'datadome', url: 'https://www.example.com/' } });
+    expect(res.status).toBe(400);
+    expect(mock.creates).toBe(0);
+  });
+});
+
+describe('the platform rung\'s reports (platformAuto.ts)', () => {
+  dbTest('a pass is remembered for the org and host, read back for its next browsers; a refusal of it forgets it; another org sees nothing', async () => {
+    const { rememberedHosts } = await import('./platformAuto');
+    const fx = await fixture({ captcha: { solve: 'auto', platform_auto: true } });
+    const other = await fixture({ captcha: { solve: 'auto', platform_auto: true } });
+    expect(await rememberedHosts(fx.orgId)).toEqual({});
+    let r = await api(fx)('POST', '/platform', { url: 'https://www.yelp.com/search?q=1', platform: 'linux', ok: true, signal: 'datadome_device_ban' });
+    expect(r.status).toBe(200);
+    r = await api(fx)('POST', '/platform', { url: 'https://www.edinarealty.com/', platform: 'windows', ok: true, signal: 'cloudflare_ua_block' });
+    expect(r.status).toBe(200);
+    expect(await rememberedHosts(fx.orgId)).toEqual({ 'www.yelp.com': 'linux', 'www.edinarealty.com': 'windows' });
+    expect(await rememberedHosts(other.orgId)).toEqual({});
+    // A refusal of the remembered platform forgets it; a refusal of another leaves it.
+    await api(fx)('POST', '/platform', { url: 'https://www.yelp.com/', platform: 'windows', ok: false });
+    expect((await rememberedHosts(fx.orgId))['www.yelp.com']).toBe('linux');
+    await api(fx)('POST', '/platform', { url: 'https://www.yelp.com/', platform: 'linux', ok: false, signal: 'remembered' });
+    expect(await rememberedHosts(fx.orgId)).toEqual({ 'www.edinarealty.com': 'windows' });
+    // The row names no org and lives under the exit records' prefix (pruned with them).
+    const keys = (await pg`SELECT key FROM region_state WHERE key LIKE 'residential.exit.platform.%' AND value->>'orgId' = ${fx.orgId}`).map((x: any) => x.key);
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).not.toContain(fx.orgId);
+  });
+  dbTest('a browser created without the rung is refused (409); a body out of shape is 400', async () => {
+    const fx = await fixture({ captcha: { solve: 'auto' } });
+    const r = await api(fx)('POST', '/platform', { url: 'https://www.yelp.com/', platform: 'linux', ok: true });
+    expect([r.status, ((await r.json()) as any).code]).toEqual([409, 'platform_auto_off']);
+    const on = await fixture({ captcha: { solve: 'auto', platform_auto: true } });
+    expect((await api(on)('POST', '/platform', { url: 'https://www.yelp.com/', platform: 'beos', ok: true })).status).toBe(400);
+    expect((await api(on)('POST', '/platform', { url: 'javascript:1', platform: 'linux', ok: true })).status).toBe(400);
+  });
+});
+
 describe('who is debited', () => {
   dbTest('a Kortix-internal org: the event at list price, no debit', async () => {
     const fx = await fixture({ internal: true });
@@ -396,6 +463,39 @@ describe('the tenant reads the charge', () => {
     expect(await sbxOf(fx.browserId)).toBe(fx.sandboxId);
   });
 
+  dbTest('a solve the agent dropped (its page went away) says so on its row and in the report; still billed once; another browser\'s solve is not touched', async () => {
+    const fx = await fixture();
+    const other = await fixture();
+    const kept = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    const dropped = await (await api(fx)('POST', '/solves', { challenge: { ...TURNSTILE, url: 'https://shop.example.com/signup' } })).json() as any;
+    const theirs = await (await api(other)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    const ev = { event: 'captcha.failed', type: 'turnstile', url: 'https://shop.example.com/signup', code: 'page_navigated', reason: 'the token was not used' };
+    expect((await api(fx)('POST', '/events', { ...ev, solve_id: dropped.id })).status).toBe(200);
+    // A browser names only its own solves.
+    expect((await api(fx)('POST', '/events', { ...ev, solve_id: theirs.id })).status).toBe(200);
+    const rep = await captchaReport({ id: fx.browserId, captcha: { solve: 'auto' } });
+    expect(rep.totals).toMatchObject({ solved: 2, spend_usd: 0.0024 });
+    expect(rep.solves.find((s) => s.id === dropped.id)).toMatchObject({ status: 'solved', code: 'page_navigated', price_usd: 0.0012 });
+    expect(rep.solves.find((s) => s.id === kept.id)).toMatchObject({ status: 'solved', code: null });
+    expect((await rows(other.browserId))[0]).toMatchObject({ status: 'solved', error_code: null });
+    expect(await billed(fx.sandboxId)).toHaveLength(2);
+    expect(events.filter((e) => e.event === 'browser.captcha_failed').map((e) => e.payload.code)).toEqual(['page_navigated', 'page_navigated']);
+  });
+
+  dbTest('a solve carried to a widget that passed by itself meanwhile says so on its row (passed_meanwhile), still billed once, with no captcha_failed event', async () => {
+    const fx = await fixture();
+    const solved = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    events.length = 0;
+    const res = await api(fx)('POST', '/events', { event: 'captcha.failed', type: 'turnstile', url: 'https://shop.example.com/login', code: 'passed_meanwhile',
+      solve_id: solved.id, reason: 'the widget passed by itself while the solve was carried to it' });
+    expect(res.status).toBe(200);
+    const rep = await captchaReport({ id: fx.browserId, captcha: { solve: 'auto' } });
+    expect(rep.solves.find((x) => x.id === solved.id)).toMatchObject({ status: 'solved', code: 'passed_meanwhile', price_usd: 0.0012 });
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+    // The widget did pass: no browser.captcha_failed for it.
+    expect(events.filter((e) => e.event === 'browser.captcha_failed')).toEqual([]);
+  });
+
   dbTest('in the dual write mode (rows and accumulators) the event and the accumulator both carry it; the report is unchanged', async () => {
     await setConfig(K.BILLING_WRITE_MODE, 'dual', ACTOR); await loadConfig();
     const fx = await fixture();
@@ -405,6 +505,78 @@ describe('the tenant reads the charge', () => {
     expect(org).toHaveLength(1);
     expect((await captchaReport({ id: fx.browserId, captcha: { solve: 'auto' } })).totals.spend_usd).toBe(0.0012);
   });
+});
+
+describe('asking the solver: it holds an ask until the task is ready', () => {
+  const realTime = async (holds: number[], readyAt: number, fn: (sent: number[]) => Promise<void>) => {
+    let t0 = 0;
+    const sent: number[] = [];
+    mock.createReply = () => { t0 = Date.now(); return { errorId: 0, taskId: `held${++seqTask}` }; };
+    __setCaptchaSleepForTests(null);
+    __setCaptchaHoldForTests(4_000);
+    __setSolverFetchForTests((async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/getTaskResult')) return fakeFetch(url, init);
+      sent.push(Date.now() - t0);
+      await Bun.sleep(holds[sent.length - 1] ?? 0);
+      const ready = sent.length >= readyAt;
+      return new Response(JSON.stringify(ready ? { errorId: 0, status: 'ready', solution: { token: 'TOKEN-HELD' } } : { errorId: 0, status: 'processing' }));
+    }) as any);
+    try { await fn(sent); } finally {
+      __setSolverFetchForTests(fakeFetch as any);
+      __setCaptchaSleepForTests((ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))));
+      __setCaptchaHoldForTests(150);
+    }
+  };
+
+  dbTest('a new task is asked about at once, and again the moment a held answer comes back', async () => {
+    const fx = await fixture();
+    // The solver holds the first ask 1.2 s and answers processing, the second 0.3 s and answers ready.
+    await realTime([1200, 300], 2, async (sent) => {
+      const t = Date.now();
+      const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+      expect(body).toMatchObject({ status: 'solved', solution: { token: 'TOKEN-HELD' } });
+      // Main asked after a 1 s sleep, and again 1 s after each answer: 1.0 + 1.2 + 1.0 + 0.3 = 3.5 s.
+      expect(sent[0]).toBeLessThan(900);
+      expect(sent[1] - sent[0]).toBeLessThan(2000);
+      expect(Date.now() - t).toBeLessThan(3000);
+    });
+  }, 15_000);
+
+  dbTest('a solver that answers at once: asks start 0.5 s apart while the task is young, never closer (120 asks per task)', async () => {
+    const fx = await fixture();
+    // Ready at the 4th ask, as the release lane's stub is (ready 1.5 s after the task is made, never holding an ask).
+    await realTime([0, 0, 0, 0], 4, async (sent) => {
+      const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+      expect(body).toMatchObject({ status: 'solved' });
+      expect(sent).toHaveLength(4);
+      for (let i = 1; i < 4; i++) {
+        expect(sent[i] - sent[i - 1]).toBeGreaterThanOrEqual(480);
+        expect(sent[i] - sent[i - 1]).toBeLessThan(900);
+      }
+      // Main: the first ask after 1 s, then one every second: the 4th at about 4 s.
+      expect(sent[3]).toBeLessThan(3000);
+    });
+  }, 15_000);
+
+  dbTest('the agent asking again (after a call answered pending): the first ask of that call still waits one delay', async () => {
+    const fx = await fixture();
+    // Never held, ready at the 4th ask; the first call holds the agent 0.3 s and answers pending.
+    await realTime([0, 0, 0, 0], 4, async (sent) => {
+      __setCaptchaHoldForTests(300);
+      const first = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+      expect(first.status).toBe('pending');
+      const asked = sent.length;
+      const t = Date.now();
+      __setCaptchaHoldForTests(4_000);
+      const again = await (await api(fx)('GET', `/solves/${first.id}`)).json() as any;
+      expect(again).toMatchObject({ status: 'solved' });
+      // The continuation's first ask starts a delay (0.5 s at this age) after the last ask of the call before, never
+      // at once: across the agent's calls the asks keep their pace, so a task stays within the solver's 120.
+      expect(sent.length).toBeGreaterThan(asked);
+      expect(sent[asked] - sent[asked - 1]).toBeGreaterThanOrEqual(480);
+      expect(Date.now() - t).toBeLessThan(3000);
+    });
+  }, 15_000);
 });
 
 describe('the solver balance', () => {

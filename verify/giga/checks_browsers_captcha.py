@@ -12,7 +12,7 @@ from checks_browsers import browsers_on, failure_metric
 from core import Fail, Skip, check
 
 
-@check("browsers.captcha_contract", "browsers", kind="correctness", cost="light")
+@check("browsers.captcha_contract", "browsers", kind="correctness", cost="light", serial=True)
 def browsers_captcha_contract(ctx):
     """captcha is refused unless granted; granted, it reads, reports and solves nothing on a page with no CAPTCHA."""
     with browsers_on(ctx), failure_metric(ctx):
