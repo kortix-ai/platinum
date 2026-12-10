@@ -182,7 +182,10 @@ func (c *txc) dent(f Future) (uint64, string, bool) {
 	return ino, typ, true
 }
 
-func (c *txc) putInode(in *wire2.Inode) { c.vset(kI, encInode(in), in.Ino) }
+func (c *txc) putInode(in *wire2.Inode) {
+	c.claimRefs(in)
+	c.vset(kI, encInode(in), in.Ino)
+}
 
 // logEvent appends the txn's single log entry and moves head; both get the
 // txn versionstamp.

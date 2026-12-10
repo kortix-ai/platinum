@@ -1,0 +1,139 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-recover-cloudflare",
+  "pr": 4392,
+  "commit": "dcb6c572b1d4e83d777a3a7fe55d15b2af2764a2",
+  "claim": "A first page Cloudflare's edge refuses outright gets a new exit (browserBlockCloudflare): Glassdoor home on Dev passed 20/24 before, 48/48 after.",
+  "metrics": [
+    {
+      "name": "Glassdoor home (https://www.glassdoor.com/) passed within 120 s, client only navigates and reads the DOM every 1.5 s",
+      "unit": "%",
+      "before": 83.3,
+      "after": 100.0,
+      "n_before": 24,
+      "n_after": 48,
+      "where": "dev",
+      "source": "probe.mts on Dev, our org (browserBlockRecovery, captchaClick, captchaExitMove, camoWave3/4, iproyal, 2 vCPU); create {viewport 1920x1080, proxy managed US, captcha auto}; pass = a[href*=\"/Reviews/index.htm\"] or title 'Relevant Job Matches' with no challenge or block signal, DOM read every 1.5 s. Before (main's agent): 18 challenge pages passed by the click, 2 loaded at once, 4 a bare 9-byte 'Forbidden' 403 (server cloudflare, no cf-mitigated; AS22773 exits, ray IAD) left so for 120 s. After (this commit's agent in each guest): 46 challenge pages passed, 2 bare 403s switched once and served"
+    },
+    {
+      "name": "time from goto to the passed page, all passes",
+      "unit": "ms",
+      "before": 18331.0,
+      "after": 19166.0,
+      "n_before": 20,
+      "n_after": 48,
+      "where": "dev",
+      "source": "median timeToPassMs of the passes in the runs above (before p90 22394, after p90 24459); the challenge pages are untouched by this change (their median 18852 before, n 18; 19364 after, n 46; the after batches ran beside other Dev probes)"
+    },
+    {
+      "name": "time from goto to the passed page for a first page refused by Cloudflare's edge",
+      "unit": "ms",
+      "before": 120000.0,
+      "after": 10475.0,
+      "n_before": 4,
+      "n_after": 2,
+      "where": "dev",
+      "source": "before: the 4 refused pages in the runs above never passed (the client's 120 s deadline). After: the 2 refused pages, switched once each by recovery (95.135.204.91 to 142.173.195.194; 178.94.226.6 to a new exit), passed at 10089 and 10860 ms (mean 10475)"
+    },
+    {
+      "name": "the giga check's refusing page (403 server cloudflare Forbidden once, then 200) served within 60 s",
+      "unit": "%",
+      "before": 0.0,
+      "after": 100.0,
+      "n_before": 2,
+      "n_after": 3,
+      "where": "dev",
+      "source": "giga_flow_dev.py (the check's own _SITE, _served_ms and _loads with a minimal ctx, managed US exit, captcha auto, our Dev org with browserBlockRecovery). Before (main's agent): 0 of 2, 1 load, exit_moves 0, exit unchanged. After (this commit's agent written into each guest): 3 of 3 served at 8158 to 8241 ms, 2 loads, exit_moves 1, the exit address moved each time"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent.recover.e2e.test.ts (14 tests, real Chromium and agent, mock control plane; 2 new: the bare Cloudflare 403 is switched once and served, the challenge in between not a refusal; none without recover_cf)",
+      "kind": "e2e",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/guest/captcha-agent.recover.e2e.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's captcha-agent.cjs (-t Cloudflare): 1 pass, 1 fail: the refused page stayed (expected 'the results', received null), nothing asked"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent.blocks.test.ts (16 tests; 3 new: Glassdoor's recorded 403 and Cloudflare's block page are cloudflare_block only with opts.cf; challenge pages, titled 403s, other servers, 200s and an unseen response are not)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.blocks.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's captcha-agent.cjs: 15 pass, 1 fail (classifyBlock returns null for Glassdoor's bare 403 with opts.cf)"
+    },
+    {
+      "id": "apps/api/src/browsers/blockRecovery.test.ts (36 tests; 4 new: the grant needs recovery and is a patchable boolean, cloudflare_block refused with cloudflare_block_off without it, switched to a checked residential exit and remembered on its result with it, first site only)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/blockRecovery.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's config.ts and blockRecovery.ts the file does not load (blockRecoveryCloudflareEnabled is not exported by config.ts)"
+    },
+    {
+      "id": "apps/api/src/browsers/captchaAgentStart.test.ts (10 tests; 1 new: recover_cf reaches the agent's config only with recovery and the grant, never beside mode auto's egress ladder)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/captchaAgentStart.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's captcha.ts the cf option is dropped and the config has no recover_cf"
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.guard.test.ts (names the new per-org read as one a pooled browser does not carry)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/warmPool.guard.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_recover_cloudflare.py::browsers.recover_cloudflare_switch",
+      "kind": "giga",
+      "command": "Release gate (load lane): serial, operator key, no sandbox: sets the org's browserBlockCloudflare true and reads it back, requires a non-boolean refused with 400, restores the org's value. The lane has no residential provider, so the managed-proxy run (browsers.recover_cloudflare) skips there",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Its managed-proxy sibling browsers.recover_cloudflare's page and flow on Dev: main's agent 0 of 2 served, this commit's 3 of 3"
+    },
+    {
+      "id": "verify/giga/test_browsers_recover_cloudflare.py (the check's page served by node on loopback: one document load refused as Cloudflare's edge refused Glassdoor's, every later one served, subresources not counted)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_recover_cloudflare",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "dcb6c572b1d4e83d777a3a7fe55d15b2af2764a2",
+      "detail": "This commit's guest agent (sha256 fdb2e6912d88) written into fresh Dev browsers of our org with recovery on, two Dev-only edits because Dev's control plane runs main until this merges: the switch is asked as datadome_banned (main's control plane refuses the new signal name; both take a new residential exit first) and recover_cf is forced on (main does not write it). Glassdoor home 48 of 48 passed, the 2 edge refusals among them switched and served; the giga check's page served 3 of 3",
+      "source": "scratchpad cf-glassdoor/after-all.jsonl, b0-iproyal.jsonl and giga-flow-dev.jsonl (probe.mts, giga_flow_dev.py)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.recover_cloudflare (a managed-proxy browser switched off a refused first page) on the load lane",
+      "why": "the lane has no residential provider (create answers 400 residential_proxy_unavailable), so it skips there; the lane gate names browsers.recover_cloudflare_switch, and the check's page and flow ran on Dev with the agent written in by hand (3 of 3 after, 0 of 2 before)"
+    },
+    {
+      "what": "the control-plane half on Dev (the grant, the cloudflare_block signal, cloudflare_block_off)",
+      "why": "Dev runs main until this merges; blockRecovery.test.ts covers it with the real module and stubbed race and push. After merge: grant browserBlockRecovery + browserBlockCloudflare to our Dev org and rerun the 24 Glassdoor visits without writing the agent in"
+    },
+    {
+      "what": "the same runs on Prod us-east",
+      "why": "Production config writes were out of scope for this change; Prod's 12-09 22:49 visit with exit 178.94.226.178 (AS22773) left no CAPTCHA row and timed out at https://www.glassdoor.com/ after 120 s, the same refusal as on Dev"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "the lane gates Prod after merge, with the release"
+    }
+  ],
+  "rollback": "Turn it off per org: limits.org_overrides[org].browserBlockCloudflare = false (or unset); new browsers' agents never classify the page and recovery answers cloudflare_block_off. Revert the PR to drop the class. No migration, no API change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4392",
+    "apps/api/src/browsers/blockRecovery.ts",
+    "apps/api/src/browsers/guest/captcha-agent.cjs",
+    "verify/giga/checks_browsers_recover_cloudflare.py"
+  ]
+}

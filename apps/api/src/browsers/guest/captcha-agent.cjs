@@ -87,6 +87,10 @@
 // recover_budget_ms (each ask names its rung and what is left of that time, and the page's result is reported
 // before the next ask); a rung that found no exit is followed by the next at once. A PerimeterX block on the
 // first request (its press-and-hold frame, on a 403 or on walmart.com's /blocked) is then a switch too.
+// With config.recover_cf (the org's browserBlockCloudflare grant), Cloudflare's edge refusing the exit outright (its 403
+// with no challenge in it: no cf-mitigated, a bare line such as Glassdoor's 9-byte "Forbidden", or its own "you have been
+// blocked" page) is a switch too (cloudflare_block). The page after a switch may then be Cloudflare's challenge: that is
+// the CAPTCHA ladder's, not a refusal of the new exit, and the switch's result waits until the challenge is over.
 'use strict';
 
 const fs = require('fs');
@@ -288,6 +292,9 @@ function retryAfterMs(v, now = Date.now()) {
  *   429: rate limited; Retry-After as ms ('retry').
  *   PerimeterX, only with `opts.px` (the exit ladder): its block page (facts.px) on a 403, or on /blocked whatever
  *     the status (walmart.com redirects the refused request there and answers 200) ('switch').
+ *   Cloudflare's edge refusing the exit, only with `opts.cf` (browserBlockCloudflare): a 403 from Cloudflare (server
+ *     cloudflare) with no cf-mitigated (every challenge page carries it), whose page is a bare line (no title, at most
+ *     CF_BARE_TEXT characters: Glassdoor's is "Forbidden", 9 bytes) or Cloudflare's own block page ('switch').
  * Returns { signal, action, t?, retryAfterMs? }.
  */
 function classifyBlock(doc, facts, opts) {
@@ -311,10 +318,20 @@ function classifyBlock(doc, facts, opts) {
     let path = ''; try { path = new URL(f.url || '').pathname; } catch (e) { path = ''; }
     if (status === 403 || /^\/blocked\/?$/.test(path)) return { signal: 'perimeterx_block', action: 'switch' };
   }
+  if (opts && opts.cf && status === 403 && /^cloudflare\b/.test(server) && !h['cf-mitigated']) {
+    const title = String(f.title || '').trim(), text = String(f.text || '').trim();
+    const bare = !title && text.length <= CF_BARE_TEXT;
+    const page = /^attention required! \| cloudflare$/i.test(title) && /you have been blocked/i.test(text);
+    if (bare || page) return { signal: 'cloudflare_block', action: 'switch' };
+  }
   if (String(h['cf-mitigated'] || '').toLowerCase() === 'challenge') return { signal: 'cloudflare_challenge', action: 'solver' };
   if (status === 429) return { signal: 'rate_limited', action: 'retry', retryAfterMs: retryAfterMs(h['retry-after']) };
   return null;
 }
+
+/** Cloudflare's bare refusal, at most this long (its text): "Forbidden", "Access denied", "error code: 1020". A site's own
+ *  403 page behind Cloudflare (a sign-in wall) has a title or more to say. */
+const CF_BARE_TEXT = 64;
 
 /** The response headers a class reads, lower-cased (HTTP/1.1 names come in any case). */
 const BLOCK_HEADERS = new Set(['server', 'x-datadome', 'cf-mitigated', 'retry-after']);
@@ -1165,7 +1182,7 @@ function ddCheckFrame(url, pageUrl) {
  */
 class Agent {
   constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
-    recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS,
+    recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS, recoverCf = false,
     click = false, slide = false, carry = false, platformAuto = null, applyPlatform = null, reportPlatform = null, readFp = null, platformStateFile = null,
     display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
@@ -1178,6 +1195,8 @@ class Agent {
     this.firstSite = null; // the site of the browser's first web page: the only one a whole-browser switch is for
     // The exit ladder: at most recoverSwitches exits a site, while the switches' own time stays inside recoverBudgetMs.
     this.recoverSwitches = Math.max(1, Math.min(10, Number(recoverSwitches) || 1));
+    // Cloudflare's edge refusing the exit outright is a switch too (the org's browserBlockCloudflare).
+    this.recoverCf = recoverCf === true;
     this.recoverBudgetMs = Math.max(0, Number(recoverBudgetMs) || 0);
     this.switched = new Map(); // site → { n: exits asked for, spent: ms the switches took }
     this.retried = new Set(); // sites loaded again after a 429 (once per site)
@@ -1481,7 +1500,7 @@ class Agent {
     if (!this.firstSite) this.firstSite = site;
     // The response the agent saw for this very document (a later navigation's may have come in).
     const doc = t.doc && t.doc.loaderId === t.loaderId ? t.doc : null;
-    const px = { px: this.recoverSwitches > 1 };
+    const px = { px: this.recoverSwitches > 1, cf: this.recoverCf };
     let c = classifyBlock(doc, facts, px);
     if (c && c.signal.startsWith('datadome_')) {
       const fr = await dataDomeFrame(this.c, t.targetId);
@@ -1503,6 +1522,9 @@ class Agent {
     // A device-check ban of a non-Linux browser goes to the platform rung first, where it is on (its switch, then the
     // page again); a ban after that, or one at the first request (the exit's), is recovery's.
     if (c.signal === 'datadome_banned' && this.platformFirst(host, t)) return false;
+    // Cloudflare's challenge on the page after a switch: the CAPTCHA ladder's, and no refusal of the new exit. The
+    // result waits for the page after it (passed: reported ok; refused: reported as such).
+    if (was && c.signal === 'cloudflare_challenge' && this.recoverCf) { t.recovered = nav; return false; }
     t.recovered = nav;
     if (was && c.action !== 'retry') {
       // Blocked again after the switch: the route did not pass, and is reported so before any next rung (the
@@ -2704,6 +2726,8 @@ async function main(argv) {
     // The exit ladder where the control plane turned it on (the org's browserBlockLadder): absent, one exit a site.
     recoverSwitches: Number.isInteger(cfg.recover_switches) ? cfg.recover_switches : 1,
     recoverBudgetMs: Number.isInteger(cfg.recover_budget_ms) ? cfg.recover_budget_ms : RECOVER_BUDGET_MS,
+    // Cloudflare's edge refusing the exit outright, where the control plane turned it on (browserBlockCloudflare).
+    recoverCf: cfg.recover_cf === true,
     // The click rung where the control plane turned it on; a headful browser's display, when its socket is there.
     click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null,
     // The slide rung on DataDome's "slide right" CAPTCHA where the control plane turned it on.
@@ -2729,7 +2753,7 @@ async function main(argv) {
   process.exit(0);
 }
 
-module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, MOVE_AFTER, injectRecaptcha, injectTurnstile,
+module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, CF_BARE_TEXT, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, MOVE_AFTER, injectRecaptcha, injectTurnstile,
   CARRY_TYPES, CARRY_MS, READY_WAIT_MS, SOLVE_CALL_MS, carryKey, frameNow,
   CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses,
   SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath,

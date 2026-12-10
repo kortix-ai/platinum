@@ -27,7 +27,7 @@ import { db } from '../db/client';
 import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
-  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserLeanLaunchEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
+  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
   browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
@@ -35,6 +35,7 @@ import { creditGateBlockReason, creditGateRefusal } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialOverride, residentialPaidRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
+import { browserLeanLaunchEnabled } from '../config';
 import { ulid } from 'ulid';
 import { spawnFewerRoundTripsEnabled } from '../config';
 import { creditGateCached } from '../creditGateCache';
@@ -155,8 +156,6 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
   const cls = {
     b: bucketName(b), t: templateId, r: region ?? '',
     camo: browserCamoWave(orgId), human: browserHumanLikeEnabled(orgId), act: browserActionSpeedEnabled(orgId),
-    // The lean launch picks Chromium's switch list at each start, from the env the fill was made with.
-    ...(browserLeanLaunchEnabled(orgId) ? { lean: 1 } : {}),
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
     // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
     vcpu: browserVcpuFor(orgId),
@@ -166,6 +165,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
+    // The lean launch picks Chromium's switch list at each start, from the env the fill was made with.
+    ...(browserLeanLaunchEnabled(orgId) ? { lean: 1 } : {}),
     // The place its fingerprints are drawn for, with no proxy (poolPlace.ts): another place, another browser.
     ...(b.place ? { place: [b.place.country ?? '', b.place.locale ?? '', b.place.timezone ?? ''] } : {}),
     // The release: what the create path applies at a create (the fingerprint's drawing, the launch

@@ -1,0 +1,137 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-mount-root-list",
+  "pr": 4394,
+  "commit": "7adf0dd4abcd5e13689bb3039bc30332e80f0536",
+  "claim": "A new shared-volume mount reaches its first 1 MiB file read in 8.81 ms instead of 10.47 ms warm and 30.84 instead of 35.51 ms cold (jang, two FDB metads, medians).",
+  "metrics": [
+    {
+      "name": "warm: exec of pt-sharedfs mount to FUSE mounted",
+      "unit": "ms",
+      "before": 6.026,
+      "after": 5.189,
+      "n": 12,
+      "where": "bench",
+      "source": "jang ~/sfsmnt: 2 metads (fdb build of 526f631ee) on 127.0.0.6:7840/127.0.0.7:7841, -kv fdb -durability s3, no -peer; client CGO_ENABLED=0 -s -w from 526f631ee (base) and 7adf0dd4a (new), -metad a,b, no -http; mnttime execs the mount, polls statfs, then readdir root, reads 1 byte of big.bin (1 MiB); root has 23 entries. Warm: run.sh bin/cli-base|bin/cli-new list|open 4 0, 3 rounds alternating base/new (res/ab2-warm-*.jsonl), stats.py medians: mounted p50 (p90 6.462 vs 5.445)"
+    },
+    {
+      "name": "warm: exec to readdir of the root returned",
+      "unit": "ms",
+      "before": 7.472,
+      "after": 5.379,
+      "n": 12,
+      "where": "bench",
+      "source": "jang ~/sfsmnt: 2 metads (fdb build of 526f631ee) on 127.0.0.6:7840/127.0.0.7:7841, -kv fdb -durability s3, no -peer; client CGO_ENABLED=0 -s -w from 526f631ee (base) and 7adf0dd4a (new), -metad a,b, no -http; mnttime execs the mount, polls statfs, then readdir root, reads 1 byte of big.bin (1 MiB); root has 23 entries. Warm: run.sh bin/cli-base|bin/cli-new list|open 4 0, 3 rounds alternating base/new (res/ab2-warm-*.jsonl), stats.py medians: readdir p50; the readdir op alone 1.234 vs 0.394"
+    },
+    {
+      "name": "warm: exec to first byte of a 1 MiB file, after ls of the root",
+      "unit": "ms",
+      "before": 10.472,
+      "after": 8.811,
+      "n": 12,
+      "where": "bench",
+      "source": "jang ~/sfsmnt: 2 metads (fdb build of 526f631ee) on 127.0.0.6:7840/127.0.0.7:7841, -kv fdb -durability s3, no -peer; client CGO_ENABLED=0 -s -w from 526f631ee (base) and 7adf0dd4a (new), -metad a,b, no -http; mnttime execs the mount, polls statfs, then readdir root, reads 1 byte of big.bin (1 MiB); root has 23 entries. Warm: run.sh bin/cli-base|bin/cli-new list|open 4 0, 3 rounds alternating base/new (res/ab2-warm-*.jsonl), stats.py medians: big p50, mode list (p90 10.859 vs 9.536)"
+    },
+    {
+      "name": "warm: exec to first byte of a 1 MiB file, path walk without ls",
+      "unit": "ms",
+      "before": 9.95,
+      "after": 8.118,
+      "n": 12,
+      "where": "bench",
+      "source": "jang ~/sfsmnt: 2 metads (fdb build of 526f631ee) on 127.0.0.6:7840/127.0.0.7:7841, -kv fdb -durability s3, no -peer; client CGO_ENABLED=0 -s -w from 526f631ee (base) and 7adf0dd4a (new), -metad a,b, no -http; mnttime execs the mount, polls statfs, then readdir root, reads 1 byte of big.bin (1 MiB); root has 23 entries. Warm: run.sh bin/cli-base|bin/cli-new list|open 4 0, 3 rounds alternating base/new (res/ab2-warm-*.jsonl), stats.py medians: big p50, mode open (p90 10.736 vs 9.141); first open of a root file 1.089 vs 0.673 ms"
+    },
+    {
+      "name": "cold: exec to FUSE mounted",
+      "unit": "ms",
+      "before": 25.769,
+      "after": 21.624,
+      "n": 10,
+      "where": "bench",
+      "source": "jang ~/sfsmnt: 2 metads (fdb build of 526f631ee) on 127.0.0.6:7840/127.0.0.7:7841, -kv fdb -durability s3, no -peer; client CGO_ENABLED=0 -s -w from 526f631ee (base) and 7adf0dd4a (new), -metad a,b, no -http; mnttime execs the mount, polls statfs, then readdir root, reads 1 byte of big.bin (1 MiB); root has 23 entries. Cold: metads restarted, chunk caches wiped, page cache dropped per run; 10 rounds alternating base/new (res/ab-cold-*.jsonl), stats.py medians: mounted p50"
+    },
+    {
+      "name": "cold: exec to first byte of a 1 MiB file, after ls of the root",
+      "unit": "ms",
+      "before": 35.51,
+      "after": 30.841,
+      "n": 10,
+      "where": "bench",
+      "source": "jang ~/sfsmnt: 2 metads (fdb build of 526f631ee) on 127.0.0.6:7840/127.0.0.7:7841, -kv fdb -durability s3, no -peer; client CGO_ENABLED=0 -s -w from 526f631ee (base) and 7adf0dd4a (new), -metad a,b, no -http; mnttime execs the mount, polls statfs, then readdir root, reads 1 byte of big.bin (1 MiB); root has 23 entries. Cold: metads restarted, chunk caches wiped, page cache dropped per run; 10 rounds alternating base/new (res/ab-cold-*.jsonl), stats.py medians: big p50, mode list (open mode 35.636 vs 30.417)"
+    },
+    {
+      "name": "Go package init of pt-sharedfs (sum of GODEBUG=inittrace clocks)",
+      "unit": "ms",
+      "before": 1.187,
+      "after": 0.602,
+      "n": 3,
+      "where": "bench",
+      "source": "jang: GODEBUG=inittrace=1 bin/cli-base|cli-new version, sum of clock column, median of 3; metad package init 0.55 ms (1 MiB alloc for the zero chunk hash) gone"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/rootlist_linux_test.go::TestFUSERootListedAtMount",
+      "kind": "integration",
+      "command": "jang: go test -c ./internal/client2 on 7adf0dd4a, sudo SFS_FUSE_TEST=1 ./client2.test -test.run 'TestFUSERootListedAtMount|TestRootListPagesCap' -test.count=3: PASS x3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Same tree with the c.prefetchRoot() call in mount.go commented out: FAIL, rootlist_linux_test.go:47: 1 lookups in the root went to metad for want of its listing"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2 FUSE + related subsets",
+      "kind": "integration",
+      "command": "jang: sudo SFS_FUSE_TEST=1 ./client2.test -test.run 'TestFUSE|TestOpenFindsARemoteCreate' -test.count=1: PASS; Mac: go test ./internal/client2/ -run 'Readdir|Lookup|List|Root|Hello|Dial|Reconnect|Cto|CTO|Store|Cred|Catchup|Resync' -count=1: ok 62.7s; go test ./internal/metad/ -run TestZeroChunk: ok",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "Mac, DB=postgres://127.0.0.1:5432/pt_evidence_sfsmnt (scratch, both migration lanes, dropped after) clients/ptfs/e2e/start.sh on 7adf0dd4a, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS (run 20261210T012800-139d54)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7adf0dd4abcd5e13689bb3039bc30332e80f0536",
+      "detail": "volume.mount_ops PASS on the local ptfs e2e stack (metad built from this head)",
+      "source": "clients/ptfs/e2e/start.sh then python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "7adf0dd4abcd5e13689bb3039bc30332e80f0536",
+      "detail": "jang alternating base/new: warm first 1 MiB read -1.66 ms (list) / -1.83 ms (path walk), cold -4.67 ms; mounted -0.84 ms warm",
+      "source": "jang ~/sfsmnt/run.sh, stats.py (res/ab2-warm-*, res/ab-cold-*)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run for this PR. The lane's giga suite does not time a shared-volume FUSE mount; the numbers come from the jang bench above"
+    },
+    {
+      "what": "dynamic test: a giga check that fails without the change",
+      "why": "The change only moves round trips of a FUSE mount's first operations; no API response differs, so volume.mount_ops passes either way. TestFUSERootListedAtMount is the discriminating test"
+    },
+    {
+      "what": "cross-host round trips and a multi-machine FDB",
+      "why": "Client and metads ran on one box over loopback (about 0.5 ms per metad op). The saved readdir and lookup round trips scale with the host-to-metad RTT in prod; not measured"
+    },
+    {
+      "what": "roots larger than one 1000-entry page",
+      "why": "Not read ahead by design (TestRootListPagesCap); their mount time is unchanged and was not benchmarked"
+    }
+  ],
+  "rollback": "Revert the PR: the mount no longer reads the root ahead, the hello is written after the buffers are made, and the zero chunk name is hashed at init again. No wire, key, format or schema change.",
+  "links": [
+    "hosts/sharedfs/internal/client2/client.go",
+    "hosts/sharedfs/internal/client2/conn.go",
+    "hosts/sharedfs/internal/client2/mount.go",
+    "hosts/sharedfs/internal/metad/fmt2.go"
+  ]
+}

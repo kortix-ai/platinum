@@ -270,6 +270,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // that recovery put a blocked host on the datacenter address (blockRecoveryDirectAllowed): off unless granted.
 // browserBlockLadder lets that recovery take up to three checked exits for one site within a time budget, and
 // remember per org and host which exits passed and failed (blockRecoveryLadderEnabled): off unless granted.
+// browserBlockCloudflare lets that recovery switch the exit of a first page Cloudflare's edge refused outright (a bare
+// 403 with no challenge in it, blockRecoveryCloudflareEnabled): off unless granted.
 // Per-org booleans; each field's resolver (execWaitComingUpEnabled, templateDensifyEnabled,
 // restoreFastNetEnabled, execLongStreamEnabled,
 // schedBurstSpreadEnabled, spawnFewerRoundTripsEnabled, ...) says what it turns on.
@@ -281,7 +283,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // directRouting: one org's previews and browser CDP connections may reach the sandbox's host directly (directRoutingEnabled).
 // browserFastClaim: one org's warm-pool claims take fewer database round trips (browserFastClaimEnabled).
 // inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'browserLeanLaunch']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -415,6 +417,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserBlockRecovery', 'browserBlockDirect',
   // Browsers: recovery's exit ladder and its per-host exit memory for one org (blockRecoveryLadderEnabled).
   'browserBlockLadder',
+  // Browsers: recovery's switch for a first page Cloudflare's edge refused outright, for one org (blockRecoveryCloudflareEnabled).
+  'browserBlockCloudflare',
   // Browsers: the managed exit's quality filter for one org (exitHostingFilterEnabled).
   'browserExitFilter',
   // Browsers: a warm pool of ready browsers for one org (browserWarmPoolEnabled, browsers/warmPool.ts),
@@ -3101,6 +3105,19 @@ export function blockRecoveryLadderEnabled(orgId: string): boolean {
   } catch { return false; }
 }
 
+/**
+ * Browsers: whether first-page block recovery switches the exit of a page Cloudflare's edge refused outright
+ * (browserBlockCloudflare: true), for an org that has recovery: a bare 403 from Cloudflare with no challenge in it
+ * (guest/captcha-agent.cjs classifyBlock cloudflare_block), which no wait, click or solve can pass. Off unless
+ * granted: each switch takes a new residential exit (billed per byte) and counts as one of the browser's exit moves.
+ */
+export function blockRecoveryCloudflareEnabled(orgId: string): boolean {
+  try {
+    const map = cfgJson<Record<string, { browserBlockRecovery?: unknown; browserBlockCloudflare?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserBlockRecovery === true && map?.[orgId]?.browserBlockCloudflare === true;
+  } catch { return false; }
+}
+
 /** One org's own daily CAPTCHA caps (limits.org_overrides[org].captchaMaxSolvesPerDay, …), else the defaults. */
 export function orgCaptchaCaps(orgId: string): { solvesPerDay: number; spendMicrosPerDay: number } {
   let o: Record<string, unknown> | undefined;
@@ -3465,6 +3482,7 @@ export function browserLeanLaunchEnabled(orgId: string): boolean {
   if (override === false) return false;
   try { return cfgBool(K.BROWSER_LEAN_LAUNCH); } catch { return false; }
 }
+ORG_BOOL_FIELDS.add('browserLeanLaunch');
 
 /**
  * Instant release (flags.browser_instant_release, default off) for one org's browsers: the org's
