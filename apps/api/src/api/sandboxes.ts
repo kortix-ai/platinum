@@ -5715,6 +5715,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (raw.template) {
         return c.json({ error: 'pass either `template` or `image`, not both' }, 400);
       }
+      const inlineSpec = { ...raw.image, region: raw.region };
+      // spawnFewerRoundTrips: the inline template's read goes out now, beside
+      // the credit gate's answer, from THE INLINE LOOKUP CACHE (api/templates.ts)
+      // when it holds the row. Only the read is early: the gate below still
+      // refuses first, and the build or any write waits for it.
+      const inlineEarly = fewerRoundTrips ? import('./templates').then((m) => m.readInlineTemplate(inlineSpec, auth, 'cached')) : undefined;
+      inlineEarly?.catch(() => {}); // a refusal by the gate never reads it
       // Credit gate BEFORE the inline-image build. resolveImageSpecToTemplate
       // runs podman on the shared build fleet, and this handler's own credit
       // gate (creditGateBlockReason, further down pre-tx) fires only AFTER the
@@ -5741,8 +5748,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // for the build, and stop waiting before the held timeout does.
       const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
       try {
-        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth,
-          { waitTimeoutMs: INLINE_BUILD_WAIT_MS });
+        let { templateId, cached } = await resolveImageSpecToTemplate(inlineSpec, auth,
+          { waitTimeoutMs: INLINE_BUILD_WAIT_MS, read: inlineEarly });
+        // A kept answer is re-checked by the by-id lookup the template is judged
+        // with below (p_template, which then finds it in that lookup's cache):
+        // a template gone, not ready or redirected since is read again, uncached.
+        // A lookup that fails leaves the kept answer to p_template, whose own
+        // lookup (a failure is never cached) then fails as it always did.
+        if (cached) {
+          const live = await lookupTpl(templateId).then((row) => ({ row }), () => null);
+          if (live && (!live.row || live.row.id !== templateId || live.row.state !== 'ready')) {
+            const { readInlineTemplate } = await import('./templates');
+            ({ templateId } = await resolveImageSpecToTemplate(inlineSpec, auth,
+              { waitTimeoutMs: INLINE_BUILD_WAIT_MS, read: readInlineTemplate(inlineSpec, auth, 'fresh') }));
+          }
+        }
         raw.template = templateId;
         platformTemplate = true;
       } catch (e) {

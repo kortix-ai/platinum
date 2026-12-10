@@ -10,13 +10,14 @@ import { roundTrips } from '../test/roundTrips';
 import { db } from '../db/client';
 import { regionSupply, resetRegionSupplyCache } from '../orgPool';
 import { lookupTemplate } from '../templateLookup';
-import { hashImageSpec } from './templates';
+import { hashImageSpec, readInlineTemplate, forgetInlineTemplate } from './templates';
 import { inlineTemplateName } from '../inlineTemplateName';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { publicRegionForDatacenter } from '../regions';
 import { defaultImageSpec } from '../defaultTemplate';
 import { K, setConfig } from '../config';
 import { flushAudit } from '../audit';
+import { forgetCreditGate, CREDIT_GATE_CACHE_MS } from '../creditGateCache';
 import { sandboxesRoute } from './sandboxes';
 
 const pg = intPg();
@@ -198,3 +199,100 @@ dbTest('default create (no pt-base registered): one round trip fewer, the same t
     await pg`UPDATE hosts SET last_heartbeat = now() WHERE id = ${host}`;
   }
 });
+
+// ── 4. the inline template read (org setting spawnFewerRoundTrips) ───────────
+const isInlineRead = (q: string) => /from "templates" where \("templates"\."name" = \$1 and "templates"\."org_id" = \$2\)/i.test(q);
+const templateOf = async (id: string) => (await pg`SELECT template_id FROM sandboxes WHERE id = ${id}`)[0]?.template_id as string | undefined;
+/** An image of its own, and its inline template ready for this org (so a create needs no build host). */
+async function inlineImage(build = true) {
+  const image = { base_image: 'python:3.12-slim', entrypoint: `sleep infinity # ctc-${process.pid}-${++seq}` };
+  const spec = { ...image, steps: [] };
+  const name = inlineTemplateName(hashImageSpec(spec), publicRegionForDatacenter(PT_REGION), PT_HOME_REGION);
+  return { image, spec, name, tpl: build ? await template(name) : null };
+}
+/** Date.now() moved forward by `advance` ms per call, the host heartbeating at that time. */
+function travel() {
+  const real = Date.now.bind(Date);
+  let offset = 0;
+  const clock = spyOn(Date, 'now').mockImplementation(() => real() + offset);
+  return {
+    advance: async (ms: number) => { offset += ms; await pg`UPDATE hosts SET last_heartbeat = ${new Date(Date.now())} WHERE id = ${host}`; },
+    restore: async () => { clock.mockRestore(); await pg`UPDATE hosts SET last_heartbeat = now() WHERE id = ${host}`; },
+  };
+}
+
+dbTest('inline template: kept 5 s for an org with spawnFewerRoundTrips, read on every create without it', async () => {
+  const { image, tpl } = await inlineImage();
+  try {
+    for (const on of [false, true]) {
+      await setting(on);
+      const counted = await countStatements(async () => [await create({ image }), await create({ image }), await create({ image })]);
+      for (const r of counted.out) {
+        expect(r.status, JSON.stringify(r.body)).toBe(201);
+        expect(await templateOf(r.body.id)).toBe(tpl!.id);
+      }
+      // On: the first create reads it, the next two find it kept (3 reads before the change).
+      expect(counted.all.filter(isInlineRead)).toHaveLength(on ? 1 : 3);
+    }
+  } finally { await setting(false); }
+});
+
+dbTest('inline template: the round trips of a create with an image, every cache cold and with the row kept', async () => {
+  const { image } = await inlineImage();
+  const t = travel();
+  try {
+    await setting(true);
+    await create({ image });
+    await t.advance(10_000);                 // every per-org cache of the route cold,
+    forgetCreditGate(org);                   // the credit gate's kept admit (aged on its own clock) too
+    const cold = await countStatements(() => roundTrips(() => create({ image })));
+    const warm = await countStatements(() => roundTrips(() => create({ image })));
+    for (const r of [cold, warm]) expect(r.out.result.status, JSON.stringify(r.out.result.body)).toBe(201);
+    console.log(`[ctc] inline create rt: cold=${cold.out.rt} (inline reads ${cold.all.filter(isInlineRead).length}) kept=${warm.out.rt} (inline reads ${warm.all.filter(isInlineRead).length})`);
+    expect(warm.all.filter(isInlineRead)).toHaveLength(0);
+  } finally { await t.restore(); await setting(false); }
+});
+
+dbTest('inline template: a kept row deprecated since (on another control plane) is read again, as without the cache', async () => {
+  const { image, spec, tpl } = await inlineImage();
+  const auth = { role: 'org', orgId: org, apiKeyId: 'key_ctc' } as any;
+  try {
+    await setting(true);
+    // Kept by an earlier read on this control plane; its by-id lookup is not cached here.
+    expect((await readInlineTemplate(spec, auth, 'cached')).row?.id).toBe(tpl!.id);
+    expect((await readInlineTemplate(spec, auth, 'cached')).hit?.id).toBe(tpl!.id);
+    // Deleted elsewhere (DELETE /v1/templates/:id renames it), and the image built again under its name.
+    await pg`UPDATE templates SET state = 'deprecated', name = name || '__deleted_ctc' WHERE id = ${tpl!.id}`;
+    const rebuilt = await template(tpl!.name);
+    const r = await create({ image });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect(await templateOf(r.body.id)).toBe(rebuilt.id);
+    // A delete in this process drops the kept row at once.
+    expect((await readInlineTemplate(spec, auth, 'cached')).hit?.id).toBe(rebuilt.id);
+    forgetInlineTemplate(rebuilt.id);
+    const again = await countStatements(() => readInlineTemplate(spec, auth, 'cached'));
+    expect(again.out.hit).toBeUndefined();
+    expect(again.all.filter(isInlineRead)).toHaveLength(1);
+  } finally { await setting(false); }
+});
+
+dbTest('inline template: the credit gate still refuses first; nothing is built or written before it', async () => {
+  const { image } = await inlineImage(false);   // no template yet: a create past the gate would build it
+  try {
+    await setting(true);
+    await pg`UPDATE credit_accounts SET balance_micros = -1 WHERE org_id = ${org}`;
+    // The gate's kept admit (creditGateCache.ts, at most 2 s from when its read was sent, a background
+    // refresh in flight included) is not this test's subject: let every one sent before the update age out.
+    await Bun.sleep(CREDIT_GATE_CACHE_MS + 100);
+    forgetCreditGate(org);
+    const counted = await countStatements(() => create({ image }));
+    expect(counted.out.status, JSON.stringify(counted.out.body)).toBe(402);
+    expect(counted.out.body.code).toBe('insufficient_credits');
+    expect(counted.writes.filter((q) => /"?templates"?|host_commands/i.test(q))).toHaveLength(0);
+    expect(counted.all.filter(isInlineRead).length).toBeLessThanOrEqual(1);
+  } finally {
+    await pg`UPDATE credit_accounts SET balance_micros = ${1_000_000_000_000} WHERE org_id = ${org}`;
+    forgetCreditGate(org);
+    await setting(false);
+  }
+}, 15_000);
