@@ -384,6 +384,15 @@ func (c *Client) renameEntryIf(p1 uint64, n1 string, p2 uint64, n2 string, flags
 
 // setattrEntry applies attr changes (not size: data.go) leased or shared.
 func (c *Client) setattrEntry(req wire2.Req) (*wire2.Inode, syscall.Errno) {
+	at := WallNow()
+	in, errno := c.sendSetattr(req)
+	if errno == 0 && in != nil && in.Type == "d" && req.Set&wire2.SetMtime != 0 {
+		c.dvers.setTime(req.Ino, at) // the set mtime is served, not the last entry change (dirver.go)
+	}
+	return in, errno
+}
+
+func (c *Client) sendSetattr(req wire2.Req) (*wire2.Inode, syscall.Errno) {
 	if !c.multiLinked(req.Ino) {
 		if in, handled, errno := c.leasedSetattr(req); handled {
 			return in, errno

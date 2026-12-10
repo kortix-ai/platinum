@@ -88,6 +88,7 @@ import { S3ConfigError, parseS3Config, type S3Config } from '../vol/s3Config';
 import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential } from '../vol/s3Credentials';
 import { forgetVolumeObjects } from '../vol/s3Objects';
 import { scopeAllows } from '../scopes';
+import { internalVolume } from '../internalRequest';
 import { publicApiUrl } from '../publicUrl';
 
 
@@ -224,6 +225,10 @@ export async function volumeSpendGate(c: any): Promise<Response | null> {
 
 async function loadVolume(c: any) {
   const auth = c.get('auth') as AuthCtx;
+  // The volume S3 API sends the record it just read with its request
+  // (internalRequest.ts): a copy, as a block write refreshes its record in place.
+  const given = internalVolume(c.req.raw, auth.orgId, c.req.param('v'));
+  if (given) return { ...given };
   const vol = await resolveVolume(auth.orgId, c.req.param('v'));
   if (!vol) {
     await throwIfElsewhere(auth.orgId, c.req.param('v'));

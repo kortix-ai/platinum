@@ -5744,13 +5744,8 @@ func handle(ctx context.Context, c hostCommand) {
 			beatEarlyForCell(sid)
 		}
 	}
-	var cerr error
-	for attempt, backoff := 0, 500*time.Millisecond; attempt < 4; attempt, backoff = attempt+1, backoff*2 {
-		if cerr = post(); cerr == nil {
-			break
-		}
-		time.Sleep(backoff)
-	}
+	// complete_retry.go: the first retry after 100 ms, the window as long as before.
+	cerr := postCompleteWithRetry(post, time.Sleep)
 	// The guest's caps go out after the completion, never in front of it
 	// (volBootCapsAfterComplete).
 	if status == "done" {

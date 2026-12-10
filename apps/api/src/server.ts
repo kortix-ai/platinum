@@ -38,7 +38,7 @@ import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
 import { orgMutationCounters } from './orgMutationLimit';
-import { orgWriteDecision, orgProcIoCounters, orgExposeDenied } from './writeLimit';
+import { orgWriteDecision, orgProcIoCounters, orgExposeDenied, orgS3WriteCounters } from './writeLimit';
 import { dashboardCors } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -3161,6 +3161,13 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_org_mut_burst gauge`,
     `platinum_org_mut_burst ${orgMutationCounters().burst}`,
     `platinum_ratelimit_denied_total{reason="org_mutation"} ${orgMutationCounters().denied}`,
+    `# HELP platinum_org_s3_write_rate_per_s Per-org sustained S3 object write rate (volume S3 API) this process is enforcing right now, before per-org overrides (0 = disabled).`,
+    `# TYPE platinum_org_s3_write_rate_per_s gauge`,
+    `platinum_org_s3_write_rate_per_s ${orgS3WriteCounters().ratePerS}`,
+    `# HELP platinum_org_s3_write_burst Per-org S3 object write burst this process is enforcing right now, before per-org overrides.`,
+    `# TYPE platinum_org_s3_write_burst gauge`,
+    `platinum_org_s3_write_burst ${orgS3WriteCounters().burst}`,
+    `platinum_ratelimit_denied_total{reason="org_s3_write"} ${orgS3WriteCounters().denied}`,
     `# HELP platinum_org_proc_io_rate_per_s Per-org sustained process I/O rate (stdin/resize/signal) this process is enforcing right now (0 = disabled).`,
     `# TYPE platinum_org_proc_io_rate_per_s gauge`,
     `platinum_org_proc_io_rate_per_s ${orgProcIoCounters().ratePerS}`,
