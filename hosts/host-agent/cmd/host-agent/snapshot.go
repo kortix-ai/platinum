@@ -1502,6 +1502,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)
 	}
+	tAttached := time.Now()
 
 	// HARD gate: confirm the guest actually owns newIP on the bridge before this
 	// spare can be claimed. reconfigure_net is fire-and-forget (replies before
@@ -1514,6 +1515,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		return "", fmt.Errorf("restoreClone IP verify: %w", err)
 	}
 	waitGuestNetSettled(sandboxID)
+	tSettled := time.Now()
 
 	// Land the sandbox's env in the GUEST's /etc/pt-env before this clone is
 	// reported running. The snapshot's file carries only the BUILDER env and
@@ -1526,6 +1528,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	if err := writeGuestEnv(sandboxID, envVars); err != nil {
 		log.Printf("[host-agent] %s restoreClone env write: %v (CP post-push will cover)", sandboxID, err)
 	}
+	tEnv := time.Now()
 	if caInstall != nil {
 		if err := <-caInstall; err != nil {
 			stopVM(sandboxID)
@@ -1533,6 +1536,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		}
 		markGuestCAReady(sandboxID, guestCA)
 	}
+	tCA := time.Now()
 	// The identity half of the clone hygiene, started right after the reseed.
 	tIdentity := time.Now()
 	finishHygiene()
@@ -1557,7 +1561,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
@@ -1568,6 +1572,15 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		tHygiene.Sub(tReady).Milliseconds(),
 		tReconf.Sub(tHygiene).Milliseconds(),
 		msIdentityWait,
+		// What follows reconf, untimed until 2026-12-10, when it was ~250 ms at p50
+		// and up to ~1 s under a c100 burst: the TAP's policy and bridge join, then
+		// net = the IP verify (ARP) and the link settle together (the settle must
+		// follow the verify directly, TestEveryRestoreVerifyIsFollowedByTheSettleWait;
+		// it logs its own wait), the env write and the egress CA.
+		tAttached.Sub(tReconf).Milliseconds(),
+		tSettled.Sub(tAttached).Milliseconds(),
+		tEnv.Sub(tSettled).Milliseconds(),
+		tCA.Sub(tEnv).Milliseconds(),
 		img.bakedIP, newIP, tapName,
 	)
 	return newIP, nil
