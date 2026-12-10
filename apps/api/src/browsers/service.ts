@@ -40,14 +40,14 @@ import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
+import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserBackForwardCacheEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   browserSpec, DEFAULT_BROWSER_VCPU, type BrowserVcpu,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  ACTION_SPEED_ENV, BFCACHE_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
@@ -1595,6 +1595,8 @@ async function initializeSteps(
     const camo = browserCamoWave(auth.orgId);
     // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like).
     const human = browserHumanLikeEnabled(auth.orgId);
+    // The back/forward cache (image.ts BFCACHE_ENV): on for the org (its grant, else flags.browser_bfcache).
+    const bfcache = browserBackForwardCacheEnabled(auth.orgId);
     // Headful: the screen is the virtual display's and the window is maximized in its work area
     // (drawFingerprint); headless with a viewport: the page's viewport the create asked for.
     const poolVp = poolScreenViewport(input, kind, machine);
@@ -1696,6 +1698,8 @@ async function initializeSteps(
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
       ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),
+      // The back/forward cache (flags.browser_bfcache, the org's browserBackForwardCache): read at the create.
+      ...(bfcache ? { [BFCACHE_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
@@ -1715,7 +1719,8 @@ async function initializeSteps(
       fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
+      // The back/forward cache is the regular template's supervisor's (image.ts BFCACHE_STEP), never a live image's.
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat || bfcache,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     // A warm-pool fill whose bucket has fewer than its floor off the org's preferred hosts keeps that floor

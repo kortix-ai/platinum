@@ -18,6 +18,7 @@ import {
   RESTART_CHROMIUM_CMD, RESTART_NOW_FILE, RESTRICTED_POLICY_FILE, SCREEN_BRIDGE, SCREEN_POLICY_FILE, SCREEN_SOCKET, cdpProbeCmd, cdpProbeOk, guestFiles,
   kindOfTemplate, proxyListeningCmd, restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, HUMAN_ENV, WM_READY, ZOOM_RESET,
   CAMO_ENV, CHROMIUM_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3, strictStealth,
+  BFCACHE_ENV, BFCACHE_OFF_SWITCH, BFCACHE_STEP,
   DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, CAPTCHA_AGENT_READY, captchaAgentInstallCmd,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
@@ -1100,6 +1101,40 @@ test('the supervisor starts Chromium with the wave-3 switches only when the crea
   }
   expect(BROWSER_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
   expect(HEADFUL_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
+});
+
+test('back/forward cache: the supervisor starts Chromium from its list less --disable-back-forward-cache only when the create asked for it', () => {
+  expect(BFCACHE_OFF_SWITCH).toBe('--disable-back-forward-cache');
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const files = guestFiles(sup);
+    const lines = sup.split('\n');
+    const at = lines.findIndex((l) => l.includes('cf=chromium.flags'));
+    expect(lines[at + 1]).toBe(`  ${BFCACHE_STEP}`);
+    const pick = `${lines[at]}\n${lines[at + 1]}`;
+    for (const [camo, bf, want] of [['', '', 'chromium.flags'], ['', '1', 'bf-chromium.flags'], ['3', '1', 'bf-chromium-camo3.flags'],
+      ['4', '1', 'bf-chromium-camo3.flags'], ['3', '', 'chromium-camo3.flags'], ['', '0', 'chromium.flags'], ['', 'yes', 'chromium.flags']] as const) {
+      const R = mkdtempSync(join(tmpdir(), 'bf-'));
+      try {
+        for (const f of ['chromium.flags', 'chromium-camo3.flags']) writeFileSync(join(R, f), files[f]);
+        const env = { PATH: process.env.PATH!, R, ...(camo ? { [CAMO_ENV]: camo } : {}), ...(bf ? { [BFCACHE_ENV]: bf } : {}) };
+        const r = Bun.spawnSync(['sh', '-c', `${pick}\nprintf %s "$cf"`], { env });
+        expect([camo, bf, r.stdout.toString()]).toEqual([camo, bf, want]);
+        // What Chromium is started with: the chosen list, and with the cache on, that list less the one switch.
+        const base = files[want.replace(/^bf-/, '')].split(' ');
+        const got = readFileSync(join(R, want), 'utf8').split(' ');
+        expect(base).toContain(BFCACHE_OFF_SWITCH);
+        expect(got).toEqual(want.startsWith('bf-') ? base.filter((f) => f !== BFCACHE_OFF_SWITCH) : base);
+      } finally { rmSync(R, { recursive: true, force: true }); }
+    }
+    // The switch sits between two others in every shipped list, where the step's pattern (one space each side) finds it.
+    for (const f of ['chromium.flags', 'chromium-camo3.flags']) {
+      const list = files[f].split(' ');
+      expect(list.indexOf(BFCACHE_OFF_SWITCH)).toBeGreaterThan(0);
+      expect(list.indexOf(BFCACHE_OFF_SWITCH)).toBeLessThan(list.length - 1);
+    }
+  }
+  // The shipped lists themselves are main's (the wave-3 test above pins them), and the capture builder's warm-up keeps the regular list.
+  expect(BROWSER_EXPANDED).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile');
 });
 
 test('the shipped init script: wave 3 strict, the script every other browser gets as it shipped before', () => {

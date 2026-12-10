@@ -134,6 +134,26 @@ export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
  *  from the template's image exports it before the proxy starts, CAPTURE_HOLD), or for a live image,
  *  whose proxy keeps the builder's env, from the live-opts the release writes (LIVE_SH). */
 export const ACTION_SPEED_ENV = 'PT_BROWSER_ACTION_SPEED';
+/**
+ * The back/forward cache (config.ts browserBackForwardCacheEnabled: flags.browser_bfcache, off by default, or an
+ * org's browserBackForwardCache): '1' in a create's env starts Chromium without BFCACHE_OFF_SWITCH, which every list
+ * carries from the image wrapper's defaults (Playwright's own launch has it too). Stock Chrome keeps the cache on, so a
+ * back or forward to a page that allows it restores that page from memory (pageshow persisted, its navigation entry
+ * still the first load's) instead of loading it again. The supervisor writes the chosen list without that one switch
+ * beside it (BFCACHE_STEP) and starts Chromium from that copy; the shipped lists stay as they are, byte for byte.
+ * Measured on Dev (2026-12-10; 2 vCPU browsers on a Xeon E5-2640 v3 host; the third-party throughput benchmark's
+ * own 50-action session, which pins a 1920x1080 viewport; 30 pairs on the same articles; the switch dropped on a
+ * running browser and Chromium restarted): every back was a restore, the waitForSelector after it 402 -> 218 ms (p50),
+ * actions/s 2.931 -> 3.014 (paired ratio 1.025, 95% CI 0.995-1.058) and the session's p95 21.3 -> 19.4 s; each
+ * screenshot 311 -> 344 ms (p50; the cause is not isolated: Chromium ran the same 3 renderers either way). No action
+ * failed (1500): Playwright over connectOverCDP followed every restore through the CDP proxy (whose contexts it reads
+ * again at each document commit, a restore's included), and the camouflage reads of a restored page were a fresh
+ * load's. A limited live link judges a restored document at its commit already (guest/origin-guard.cjs).
+ */
+export const BFCACHE_ENV = 'PT_BROWSER_BFCACHE';
+export const BFCACHE_OFF_SWITCH = '--disable-back-forward-cache';
+/** The supervisor's step after it picks a list ($cf): with BFCACHE_ENV=1, that list less BFCACHE_OFF_SWITCH, as bf-$cf. */
+export const BFCACHE_STEP = `[ "$${BFCACHE_ENV}" = 1 ] && sed 's/ ${BFCACHE_OFF_SWITCH} / /' $R/$cf >$R/bf-$cf && cf=bf-$cf`;
 /** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
  *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
  *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
@@ -1465,6 +1485,7 @@ while :; do
   e=; [ -f $L/env ] && e=$(cat $L/env)
   u=; case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e" u="--system-font-family=${SYSTEM_FONT}";; esac
   cf=chromium.flags; case "$${CAMO_ENV}" in 3|4) cf=chromium-camo3.flags;; esac
+  ${BFCACHE_STEP}
 ${display ? `${BEFORE_HEADFUL_START}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &

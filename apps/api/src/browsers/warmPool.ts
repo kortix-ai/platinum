@@ -27,7 +27,7 @@ import { db } from '../db/client';
 import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
-  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
+  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserBackForwardCacheEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
   browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
@@ -158,6 +158,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
     // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
     vcpu: browserVcpuFor(orgId),
+    // Chromium's back/forward cache (image.ts BFCACHE_ENV): a pooled browser started with it or without it.
+    ...(browserBackForwardCacheEnabled(orgId) ? { bf: 1 } : {}),
     // A managed bucket's exit was checked at the fill with the org's exit quality filter as it was then
     // (exitQuality.ts): turning it on retires the pooled browsers whose exits it never judged.
     ...(b.country !== null && exitHostingFilterEnabled(orgId) ? { exitq: 1 } : {}),
