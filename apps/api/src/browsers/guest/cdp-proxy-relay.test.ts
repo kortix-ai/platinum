@@ -66,7 +66,7 @@ beforeEach(() => { seen = []; });
 const settle = () => Bun.sleep(150);
 const until = async (f: () => boolean, ms = 3000) => { for (const end = Date.now() + ms; !f() && Date.now() < end;) await Bun.sleep(10); return f(); };
 /** The writes the proxy's sockets with this remote port have handed the kernel so far (the preload's file, 20 ms old at most). */
-const writes = async (port: number) => { await Bun.sleep(60); try { return JSON.parse(readFileSync(WRITES, 'utf8'))[String(port)] ?? 0; } catch { return 0; } };
+const writes = async (port: number | undefined) => { await Bun.sleep(60); try { return JSON.parse(readFileSync(WRITES, 'utf8'))[String(port)] ?? 0; } catch { return 0; } };
 
 /** A client of its own making: the handshake, masked frames it builds (so it picks the keys), and the
  *  text messages it is sent, read off the stream. */
