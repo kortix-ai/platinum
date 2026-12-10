@@ -53,6 +53,16 @@ def verdict(on, first, again):
     return None
 
 
+def _read(cdp, ses):
+    """The page's READ, once its document answers (a tab just made may not have one yet)."""
+    for _ in range(20):
+        v = ((cdp.call("Runtime.evaluate", {"expression": READ, "returnByValue": True}, session=ses) or {}).get("result") or {}).get("value")
+        if isinstance(v, dict):
+            return v
+        time.sleep(0.25)
+    return None
+
+
 def reads(cdp_url):
     """PAGE in a new tab: its reads on a connection that sent Playwright's emulateMedia first, then on a second
     connection after the first is gone."""
@@ -65,14 +75,14 @@ def reads(cdp_url):
             raise Fail("could not open and attach a tab")
         cdp.call("Emulation.setEmulatedMedia", PLAYWRIGHT_MEDIA, session=ses)
         time.sleep(0.5)
-        first = ((cdp.call("Runtime.evaluate", {"expression": READ, "returnByValue": True}, session=ses) or {}).get("result") or {}).get("value")
+        first = _read(cdp, ses)
     finally:
         cdp.close()
     time.sleep(1)
     cdp = _Cdp(cdp_url, timeout=60)
     try:
         ses = (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
-        again = ses and ((cdp.call("Runtime.evaluate", {"expression": READ, "returnByValue": True}, session=ses) or {}).get("result") or {}).get("value")
+        again = ses and _read(cdp, ses)
         cdp.call("Target.closeTarget", {"targetId": tid}, timeout=10)
         return first, again
     finally:
