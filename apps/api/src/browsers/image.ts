@@ -134,6 +134,10 @@ export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
  *  from the template's image exports it before the proxy starts, CAPTURE_HOLD), or for a live image,
  *  whose proxy keeps the builder's env, from the live-opts the release writes (LIVE_SH). */
 export const ACTION_SPEED_ENV = 'PT_BROWSER_ACTION_SPEED';
+/** Reduced motion (config.ts browserReducedMotionEnabled): '1' in a create's env turns on the CDP proxy's part 11
+ *  (guest/cdp-proxy.cjs): every page and frame it prepares reads prefers-reduced-motion: reduce. Read where
+ *  ACTION_SPEED_ENV is: the proxy's env, or for a live image the live-opts the release writes (LIVE_SH). */
+export const REDUCED_MOTION_ENV = 'PT_BROWSER_REDUCED_MOTION';
 /** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
  *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
  *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
@@ -1329,7 +1333,7 @@ if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart
 else m=live; ${KILL_RESEEDED}
 fi
 printf '%s\\n' "$PT_BROWSER_FP" >$L/fp.new && mv -f $L/fp.new $L/fp
-grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV}|${ACTION_SPEED_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
+grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV}|${ACTION_SPEED_ENV}|${REDUCED_MOTION_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
 echo $m >$R/live-mode
 ${AS_BROWSER} touch ${LIVE_MARK}
 : >$R/released
