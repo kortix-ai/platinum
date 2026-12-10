@@ -257,6 +257,18 @@ the org while they wait.
   (`type/subtype`, `type/*`, `*/*`; `AccessDenied` otherwise) on PutObject,
   presigned PUT, CopyObject, CreateMultipartUpload (type), UploadPart and
   CompleteMultipartUpload (size). A scoped credential's limits apply too.
+- `public_read: true`: an unsigned GET or HEAD of an object answers, at
+  `/<volume id>/<key>` (by id: a name is unique only within its org, and an
+  unsigned request names none). Read through the files API as the org with
+  `volumes:read` only, so its gates (volumes switched off, the org's file
+  rate) and ingress's per-IP gate hold. Range, ETag, Last-Modified and
+  conditional GET as a signed read; the query is ignored (no `response-*`
+  overrides); `Cache-Control: public, max-age=300` unless the object was
+  written with its own. Nothing else is answered unsigned (no listing, write,
+  delete, multipart or bucket call). A missing, private or by-name volume is
+  one `403 AccessDenied`; a missing key of a public volume is `404 NoSuchKey`;
+  refusals carry `Cache-Control: no-store`. Unset takes effect on the next
+  request (a CDN may still hold a copy for its max-age).
 
 ## Limits
 

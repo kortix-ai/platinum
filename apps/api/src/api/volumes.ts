@@ -809,7 +809,7 @@ export const volumesRoute = new Hono<Env>()
   }))
 
   // ── the volume as an S3 bucket (vol/s3Config.ts) ─────────────────────────
-  // Its CORS rules, lifecycle rules and upload limits. PUT replaces the whole
+  // Its CORS rules, lifecycle rules, upload limits and public_read. PUT replaces the whole
   // configuration ({} or null clears it); PATCH replaces only the sections it
   // names (null removes one), which is what the S3 ?cors and ?lifecycle calls
   // send.
@@ -835,7 +835,7 @@ export const volumesRoute = new Hono<Env>()
     // beside PutBucketLifecycleConfiguration) keeps its own.
     const set: Record<string, unknown> = {};
     const drop: string[] = [];
-    for (const k of ['cors', 'lifecycle', 'upload'] as const) {
+    for (const k of ['cors', 'lifecycle', 'upload', 'public_read'] as const) {
       if (!(k in body)) continue;
       if (parsed?.[k] !== undefined) set[k] = parsed[k]; else drop.push(k);
     }
