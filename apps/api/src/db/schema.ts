@@ -1686,12 +1686,13 @@ export const volumes = pgTable('volumes', {
   // (vol/policy.ts historyPolicy), every volume before 0241.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The volume's S3 bucket configuration (vol/s3Config.ts parseS3Config): CORS
-  // rules, lifecycle rules, and upload limits, set by PUT /v1/volumes/:v/s3-config
+  // rules, lifecycle rules, upload limits and public_read, set by PUT /v1/volumes/:v/s3-config
   // or the S3 ?cors / ?lifecycle calls. NULL: none (every volume before 0250).
   s3Config: jsonb('s3_config').$type<{
     cors?: Array<{ id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number }>;
     lifecycle?: Array<{ id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number }>;
     upload?: { max_object_bytes?: number; content_types?: string[] };
+    public_read?: true;
   }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from

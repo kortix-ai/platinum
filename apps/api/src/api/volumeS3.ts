@@ -36,6 +36,7 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { creditGateBlockReason } from '../billingGate';
 import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
+import { VOLUME_ID_RE } from '../vol/paths';
 import { SINGLE_PUT_MAX_BYTES, volumeSizeCap } from '../vol/limits';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
@@ -351,6 +352,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     try { return await preflight(req, t, rid); } catch (e) { return fail(e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error')); }
   }
   try {
+    if (unsigned(req)) return await anonymousRead(req, t, dispatch, rid, (h) => { cors = h; });
     const sig = parseSigV4(req, { presign: true, streaming: true });
     if (!sig) throw new S3Err(403, 'AccessDenied', 'the request is not signed with AWS Signature Version 4, or its signature has expired');
     const write = req.method !== 'GET' && req.method !== 'HEAD';
@@ -434,6 +436,64 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
 }
 
 const configOf = (v: Pick<VolumeRecord, 's3Config'>): S3Config => (v.s3Config ?? {}) as S3Config;
+
+// ── public-read volumes ─────────────────────────────────────────────────────
+
+/** A request that carries no credential at all: no Authorization header, no presigned query. */
+const unsigned = (req: Request) => !req.headers.has('authorization') && !new URL(req.url).searchParams.has('X-Amz-Credential') && !new URL(req.url).searchParams.has('X-Amz-Signature');
+
+/** How long a CDN or browser may keep an anonymous read, unless the object was written with its own Cache-Control. */
+export const PUBLIC_READ_CACHE_CONTROL = 'public, max-age=300';
+
+/**
+ * The live volume `id` names, when its S3 configuration says public_read;
+ * else null. By id only: a name is unique within its org alone, and an
+ * unsigned request names no org.
+ */
+async function publicVolume(id: string): Promise<VolumeRecord | null> {
+  if (!VOLUME_ID_RE.test(id)) return null;
+  const [row] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, id)).limit(1);
+  const vol = row ? await resolveVolume(row.orgId, id) : null;
+  return vol && configOf(vol).public_read === true ? vol : null;
+}
+
+/**
+ * An unsigned GET or HEAD of one object in a public-read volume, at
+ * /<volume id>/<key>. Read through the files API as the volume's org with
+ * volumes:read only, so its gates (volumes switched off, the org's file rate)
+ * hold. Nothing else is answered unsigned: no listing, no write, no bucket
+ * call. A volume that is missing, private, or not named by id is refused
+ * with one answer, the same for each; a missing key of a public volume is
+ * NoSuchKey. The query is ignored (a cache-buster is not an error), so a
+ * response-* override cannot change what a public object is served as.
+ */
+async function anonymousRead(req: Request, t: Target, dispatch: Dispatch, rid: string, setCors: (h: Record<string, string>) => void): Promise<Response> {
+  const noStore = { 'cache-control': 'no-store' };
+  const refused = new S3Err(403, 'AccessDenied', 'Access Denied', noStore);
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || !t.key) throw refused;
+  const vol = await publicVolume(t.bucket);
+  if (!vol) throw refused;
+  const origin = req.headers.get('origin');
+  const rule = origin ? corsRuleFor(configOf(vol).cors, origin, req.method) : null;
+  if (rule) setCors(corsHeaders(rule, origin!));
+  const auth: AuthCtx = { orgId: vol.orgId, apiKeyId: null, role: 'org', scopes: ['volumes:read'] };
+  const fwd = new Headers();
+  for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
+  const ctx: Ctx = {
+    req, q: new URLSearchParams(), auth, dispatch, sig: { presigned: false } as SigV4Request, signingKey: Buffer.alloc(0),
+    bucket: vol.id, key: t.key, rid, fwd, grant: null, volume: async () => vol, volumeRead: () => vol,
+  };
+  let res: Response;
+  try {
+    res = await getObject(ctx, req.method === 'HEAD');
+  } catch (e) {
+    if (e instanceof S3Err && e.code === 'NoSuchBucket') throw refused;
+    if (e instanceof S3Err) Object.assign(e.headers, noStore);
+    throw e;
+  }
+  if (!res.headers.has('cache-control')) res.headers.set('cache-control', PUBLIC_READ_CACHE_CONTROL);
+  return res;
+}
 
 /**
  * The bucket a credential names, without its signature (a preflight carries

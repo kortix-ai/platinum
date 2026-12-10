@@ -282,3 +282,65 @@ def s3_object_store(ctx):
             vols.cleanup()
     if bad:
         raise Fail("; ".join(bad))
+
+
+@check("volume.s3.public_read", "volume", kind="correctness", needs=("fleet",))
+def s3_public_read(ctx):
+    """A volume marked public_read (PATCH /v1/volumes/:v/s3-config) answers an unsigned GET and HEAD
+    of an object at /v1/s3/<volume id>/<key>: the bytes, a Range, a 304 on its ETag, and
+    Cache-Control public. Unsigned listing, writes, and the volume by name stay 403; a private
+    volume's object is the same 403 as a missing volume's; unmarked, the object is 403 again.
+    Before: every unsigned request was 403 AccessDenied."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+
+    def anon(method, path, headers=None, data=None):
+        return rq(ctx, method, f"{ctx.t.api}/v1/s3{path}", data=data, headers=headers, absolute=True)
+
+    bad = []
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("s3pub", type=None)
+            vid = made.get("id")
+            if not vid:
+                raise Fail(f"the created volume has no id: {str(made)[:160]}")
+            data = os.urandom(2_000)
+            if s3("PUT", f"/{v}/img/a.png", data, {"content-type": "image/png"})[0] != 200:
+                raise Fail("PutObject failed")
+            private = anon("GET", f"/{vid}/img/a.png")
+            missing = anon("GET", "/vol_00000000000000000000000000/img/a.png")
+            if (private[0], _code(private[1])) != (403, "AccessDenied") or (missing[0], _code(missing[1])) != (403, "AccessDenied"):
+                bad.append(f"private {private[0]} {_code(private[1])}, missing volume {missing[0]} {_code(missing[1])}: want both 403 AccessDenied")
+            code, body, _ = ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"public_read": True})
+            if code != 200 or not isinstance(body, dict) or body.get("public_read") is not True:
+                raise Fail(f"PATCH s3-config public_read -> {code}: {str(body)[:160]}")
+            code, body, h = anon("GET", f"/{vid}/img/a.png?v=1")
+            if code != 200 or body != data or h.get("content-type") != "image/png" or "public" not in (h.get("cache-control") or ""):
+                bad.append(f"unsigned GET -> {code} {len(body)} bytes type={h.get('content-type')} cache={h.get('cache-control')}")
+            code, body, h2 = anon("GET", f"/{vid}/img/a.png", {"Range": "bytes=100-199"})
+            if code != 206 or body != data[100:200]:
+                bad.append(f"unsigned ranged GET -> {code} {len(body)} bytes {h2.get('content-range')}")
+            code, _, h3 = anon("HEAD", f"/{vid}/img/a.png")
+            if code != 200 or h3.get("content-length") != str(len(data)):
+                bad.append(f"unsigned HEAD -> {code} length={h3.get('content-length')}")
+            if h.get("etag") and anon("GET", f"/{vid}/img/a.png", {"If-None-Match": h["etag"]})[0] != 304:
+                bad.append("unsigned GET with If-None-Match on its ETag did not answer 304")
+            for m, p, d in (("GET", f"/{vid}?list-type=2", None), ("PUT", f"/{vid}/img/b.png", b"x"),
+                            ("DELETE", f"/{vid}/img/a.png", None), ("GET", f"/{v}/img/a.png", None)):
+                code = anon(m, p, data=d)[0]
+                if code != 403:
+                    bad.append(f"unsigned {m} {p.replace(vid, '<id>')} -> {code}, want 403")
+            ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"public_read": False})
+            if anon("GET", f"/{vid}/img/a.png")[0] != 403:
+                bad.append("the object still answers unsigned after public_read was unset")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))

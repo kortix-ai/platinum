@@ -29,7 +29,7 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'How big can a sandbox be, and how many can I run?',
-    a: 'Up to 16 vCPU, 32 GB RAM, and 100 GB disk per sandbox. Limits rise automatically as your org verifies and pays: a new org runs 4 vCPU in total, $25 paid with a saved card lifts that to 128 vCPU, and the top tier runs 512. Stopped sandboxes do not count. Larger shapes and pools by arrangement.',
+    a: 'Up to 16 vCPU, 32 GB RAM, and 100 GB disk per sandbox. Limits rise automatically as your org verifies and pays: a new org runs 4 vCPU in total, $25 paid lifts that to 64 vCPU, $100 to 128, and the top tier runs 512. Stopped sandboxes do not count. Larger shapes and pools by arrangement.',
     links: [{ href: '/docs/billing#sandbox-limits', label: 'Limits by tier →' }],
   },
   {

@@ -875,6 +875,7 @@ export function isFreshTapOp(op: string): boolean {
 }
 
 import { ulid } from 'ulid';
+import { noteBootCommand } from './bootOrgHint';
 import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import type { CapacityReservation } from './scheduler';
@@ -1359,7 +1360,9 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
     const vol = await mounts.volMountsForCommand(db, args.sandboxId!, args.hostId, args.op, true,
       undefined, ctx, plan => { heldStart = plan; });
     const replay = await withEgressReplay(db, buildArgs);
-    return { id: `cmd_${ulid()}`, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
+    const id = `cmd_${ulid()}`;
+    noteBootCommand(args.sandboxId, args.op, id); // bootOrgHint.ts, as commandRow
+    return { id, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
       payload: withDiskLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId),
       visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
       status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
@@ -1498,6 +1501,8 @@ async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
 async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null>;
 async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
+  // A boot a route noted for the one-trip completion (bootOrgHint.ts): its command id. A no-op otherwise.
+  noteBootCommand(args.sandboxId, args.op, id);
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
   const sizeNeeded = args.visibilityTimeoutS === undefined && !!args.sandboxId

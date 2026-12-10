@@ -147,6 +147,44 @@ dbTest('a presigned PUT made with the SDK\'s defaults takes a body: the preset e
   expect((await call(s3, 'HEAD', `/${b}/up/hdr`)).status).toBe(404);
 }, 60_000);
 
+dbTest('a presigned PUT is bound to the content-length and content-type it signed: other bytes or another type are refused; an unbound one is unchanged', async () => {
+  if (!hasGo) return;
+  const { s3, cred } = await orgWithKey();
+  const b = await bucket(s3, `s3cmp-bound-${process.pid}`);
+  const client = sdk(cred, S3);
+  // The SDK signs content-length when given ContentLength; content-type when asked to.
+  const url = await getSignedUrl(client, new PutObjectCommand({ Bucket: b, Key: 'up/avatar.png', ContentLength: 10, ContentType: 'image/png' }), { expiresIn: 300, signableHeaders: new Set(['content-type']) });
+  expect(new URL(url).searchParams.get('X-Amz-SignedHeaders')).toBe('content-length;content-type;host');
+  const put = (headers: Record<string, string>, body: string) => app.fetch(new Request(url, { method: 'PUT', headers, body }));
+  const png = (n: number) => ({ 'content-type': 'image/png', 'content-length': String(n) });
+
+  for (const [headers, body, want] of [
+    [{ ...png(10), 'content-type': 'text/html' }, 'x'.repeat(10), 'SignatureDoesNotMatch'],   // another type
+    [png(11), 'x'.repeat(11), 'SignatureDoesNotMatch'],                                       // another length
+    [{ 'content-length': '10' }, 'x'.repeat(10), 'AccessDenied'],                             // a signed header missing
+  ] as const) {
+    const r = await put(headers, body);
+    expect([r.status, await code(r)]).toEqual([403, want]);
+  }
+  // The signed length, with other bytes behind it: counted as they stream, not taken from the header.
+  const longer = await put(png(10), 'x'.repeat(5000));
+  expect([longer.status, await code(longer)]).toEqual([400, 'InvalidRequest']);
+  const shorter = await put(png(10), 'x'.repeat(3));
+  expect([shorter.status, await code(shorter)]).toEqual([400, 'IncompleteBody']);
+  expect((await call(s3, 'HEAD', `/${b}/up/avatar.png`)).status).toBe(404);
+
+  const ok = await put(png(10), '0123456789');
+  expect(ok.status, await ok.clone().text()).toBe(200);
+  const got = await call(s3, 'GET', `/${b}/up/avatar.png`);
+  expect([got.status, got.headers.get('content-type'), await got.text()]).toEqual([200, 'image/png', '0123456789']);
+
+  // A URL that signs neither takes any length and type, as before.
+  const open = await getSignedUrl(client, new PutObjectCommand({ Bucket: b, Key: 'up/any' }), { expiresIn: 300 });
+  expect(new URL(open).searchParams.get('X-Amz-SignedHeaders')).toBe('host');
+  const any = await app.fetch(new Request(open, { method: 'PUT', body: 'x'.repeat(5000), headers: { 'content-type': 'text/plain', 'content-length': '5000' } }));
+  expect(any.status, await any.clone().text()).toBe(200);
+}, 60_000);
+
 dbTest('Object Lock: a bucket has no configuration (404 as S3 answers it), and a PUT asking for a lock is refused, not written unlocked', async () => {
   if (!hasGo) return;
   const { s3, cred } = await orgWithKey();
