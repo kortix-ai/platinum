@@ -111,6 +111,8 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
 export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // the fleet
   'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
+  // capacity just reserved on this region's hosts, read with their counters (scheduler.ts RESERVATION_GRACE_S)
+  'host_recent_reservations',
   'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
   'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'sandbox_process_idempotency_keys', 'snapshots',
