@@ -114,6 +114,18 @@ export async function forgetObjects(volumeId: string, paths: string[]): Promise<
 }
 
 /**
+ * Drop the records of keys deleted at the times given, in one statement. A
+ * record written after its key's delete (an S3 write of the key since) is
+ * kept: it describes the new file.
+ */
+export async function forgetDeleted(volumeId: string, deleted: Array<{ path: string; deletedAt: Date }>): Promise<void> {
+  if (!deleted.length) return;
+  const rows = sql.join(deleted.map((d) => sql`(${d.path}::text, ${d.deletedAt.toISOString()}::timestamptz)`), sql`, `);
+  await db.execute(sql`DELETE FROM volume_s3_objects o USING (VALUES ${rows}) AS d(path, deleted_at)
+    WHERE o.volume_id = ${volumeId} AND o.path = d.path AND o.updated_at <= d.deleted_at`);
+}
+
+/**
  * The S3 objects of a volume under `pathPrefix` (a path, "/tmp/") last written
  * by the S3 API (never an import's record) before `cutoff`, in path order after `afterPath`: what a lifecycle
  * rule may expire. A row whose file changed since is still listed; the sweep

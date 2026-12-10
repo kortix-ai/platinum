@@ -551,3 +551,76 @@ dbTest('a scoped credential reaches its bucket and prefix, read or read-write, u
   expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: b, ttl_seconds: 10 })).status).toBe(400);
   expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: 'no-such-volume' })).status).toBe(404);
 }, 90_000);
+
+dbTest('Postgres per S3 write: the files API takes the volume the S3 call read; DeleteObjects drops its keys\' records in one statement', async () => {
+  if (!hasGo) return;
+  const { countStatements } = await import('../test/statementCounter');
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3stmts-${process.pid}`);
+  expect((await call(o.s3, 'PUT', `/${b}/warm`, { body: 'warm' })).status).toBe(200);
+  // The calls' own statements: not a new pool connection's type lookup, not the buffered audit batch.
+  const KINDS: Array<[string, RegExp]> = [
+    ['volume', /^select "id", "org_id", "name", .* from "volumes"/], ['gate', /^SELECT EXISTS \(SELECT 1 FROM org_tombstones/],
+    ['record', /^insert into "volume_s3_objects"/], ['read record', /^select .* from "volume_s3_objects"/],
+    ['forget', /^delete from "volume_s3_objects"/], ['forget many', /^DELETE FROM volume_s3_objects o USING \(VALUES/],
+  ];
+  const own = (c: { all: string[] }) => c.all.filter((q) => !/pg_catalog|"audit_events"/.test(q))
+    .map((q) => KINDS.find(([, re]) => re.test(q))?.[0] ?? q.slice(0, 60));
+  const [VOL, GATE, RECORD] = ['volume', 'gate', 'record'];
+  // Each write: the S3 front's one read of the volume (the files API takes it),
+  // the files API's spend gate, and the S3 object record lifecycle needs (vol/s3Objects.ts).
+  const put = await countStatements(() => call(o.s3, 'PUT', `/${b}/plain`, { body: 'plain bytes' }));
+  expect(put.out.status).toBe(200);
+  expect(own(put)).toEqual([VOL, GATE, RECORD]);
+  const copy = await countStatements(async () => {
+    const r = await call(o.s3, 'PUT', `/${b}/copied`, { headers: { 'x-amz-copy-source': `/${b}/plain` } });
+    return [r.status, await r.text()] as const;
+  });
+  expect(copy.out[0], copy.out[1]).toBe(200);
+  expect(own(copy)).toEqual([VOL, 'read record', GATE, RECORD]);
+  const del = await countStatements(() => call(o.s3, 'DELETE', `/${b}/copied`));
+  expect(del.out.status).toBe(204);
+  expect(own(del)).toEqual([VOL, 'forget']);
+  const keys = Array.from({ length: 30 }, (_, i) => `many/${i}`);
+  for (const k of keys) expect((await call(o.s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  const [vol] = await pg`SELECT id FROM volumes WHERE org_id = ${o.org} AND name = ${b}`;
+  expect((await pg`SELECT count(*)::int AS n FROM volume_s3_objects WHERE volume_id = ${vol!.id} AND path LIKE '/many/%'`)[0]!.n).toBe(30);
+  const many = await countStatements(async () => {
+    const r = await call(o.s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
+    return [r.status, await r.text()] as const;
+  });
+  expect(many.out[0]).toBe(200);
+  expect(many.out[1]).not.toContain('<Error>');
+  // 30 keys: one read of the volume, one statement for every record.
+  expect(own(many)).toEqual([VOL, 'forget many']);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_s3_objects WHERE volume_id = ${vol!.id} AND path LIKE '/many/%'`)[0]!.n).toBe(0);
+  const init = await call(o.s3, 'POST', `/${b}/mp?uploads`);
+  const id = /<UploadId>([^<]+)</.exec(await init.text())![1]!;
+  const part = await countStatements(() => call(o.s3, 'PUT', `/${b}/mp?partNumber=1&uploadId=${id}`, { body: 'one small last part' }));
+  expect(part.out.status).toBe(200);
+  expect(own(part)).toEqual([VOL]);
+  const etag = part.out.headers.get('etag')!;
+  const done = await countStatements(async () => {
+    const r = await call(o.s3, 'POST', `/${b}/mp?uploadId=${id}`, { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag}</ETag></Part></CompleteMultipartUpload>` });
+    return [r.status, await r.text()] as const;
+  });
+  expect(done.out[0]).toBe(200);
+  expect(own(done)).toEqual([VOL, GATE, RECORD]);
+  console.log(`[stmts] PutObject ${put.all.length}, CopyObject ${copy.all.length}, DeleteObject ${del.all.length}, DeleteObjects(30) ${own(many).length}, UploadPart ${part.all.length}, CompleteMultipartUpload ${done.all.length}`);
+  // Before: PutObject 5 (the files-API PUT and its stat each read the volume
+  // again), CopyObject 9, DeleteObject 3, DeleteObjects 2 a key, Complete 5.
+}, 60_000);
+
+dbTest('a DeleteObjects keeps the record of a key written again after its delete', async () => {
+  if (!hasGo) return;
+  const { forgetDeleted } = await import('../vol/s3Objects');
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3forget-${process.pid}`);
+  for (const k of ['gone', 'again']) expect((await call(o.s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  const [vol] = await pg`SELECT id FROM volumes WHERE org_id = ${o.org} AND name = ${b}`;
+  const deletedAt = new Date();
+  // `again` is written once more after the delete: its record is the new file's.
+  await pg`UPDATE volume_s3_objects SET updated_at = ${new Date(deletedAt.getTime() + 5)} WHERE volume_id = ${vol!.id} AND path = '/again'`;
+  await forgetDeleted(vol!.id, [{ path: '/gone', deletedAt }, { path: '/again', deletedAt }]);
+  expect((await pg`SELECT path FROM volume_s3_objects WHERE volume_id = ${vol!.id} ORDER BY path`).map((r) => r.path)).toEqual(['/again']);
+}, 60_000);

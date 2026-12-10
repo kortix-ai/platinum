@@ -7,13 +7,14 @@
 //
 // Run:
 //   DATABASE_URL=... bun test src/sandboxPool.int.test.ts
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { K, loadConfig, __setConfigValueForTest } from './config';
 import { sandboxesRoute } from './api/sandboxes';
-import { bucketKey, flushDemand, keepSandboxPoolsOnce, retirePooled, DEMAND_KEY, __resetSandboxPoolForTests, type Bucket } from './sandboxPool';
+import { bucketKey, flushDemand, keepSandboxPoolsOnce, retirePooled, pooledSandboxes, publishReady, DEMAND_KEY, __resetSandboxPoolForTests, type Bucket } from './sandboxPool';
+import * as poolModule from './sandboxPool';
 
 const pg = intPg(4);
 let org = '', other = '', tpl = '', host = '';
@@ -162,6 +163,66 @@ dbTest('two creates at once with one ready: one claims it, the other takes the r
   expect(claims[0]!.body.id).toBe(id);
 });
 
+dbTest('with the keeper\'s count of 1 ready, 8 creates at once send 1 claim, not 8: the other 7 skip the org lock', async () => {
+  // Room for 16 regular creates that stay provisioning (no host here completes them).
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 2, inflight: 1000, spawnBurst: 1000, spawnRatePerS: 1000, spawnIpBurst: 1000, spawnIpRatePerS: 1000 } });
+  const id = await pooled();
+  const claim = spyOn(poolModule, 'claimPooledSandbox');
+  try {
+    // No count (before any keeper pass): claims bounded by the pool's size (2), and the one ready is taken.
+    const before = await Promise.all(Array.from({ length: 8 }, () => post({ template: tpl })));
+    expect(before.filter((r) => r.body?.via === 'pool').map((r) => r.body.id)).toEqual([id]);
+    // The keeper's pass: 1 ready. Only 1 of 8 tries; it takes it.
+    const again = await pooled();
+    publishReady(await pooledSandboxes([org]));
+    claim.mockClear();
+    const after = await Promise.all(Array.from({ length: 8 }, () => post({ template: tpl })));
+    expect(after.map((r) => r.status), JSON.stringify(after.map((r) => r.body?.code ?? r.body?.error ?? r.body?.via))).toEqual(Array(8).fill(201));
+    expect(after.filter((r) => r.body?.via === 'pool').map((r) => r.body.id)).toEqual([again]);
+    expect(claim.mock.calls.length).toBe(1);
+  } finally { claim.mockRestore(); }
+});
+
+dbTest('the keeper\'s own pass publishes the count: a retiring pooled sandbox and one of another pool are not counted', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 3, inflight: 1000, spawnBurst: 1000, spawnRatePerS: 1000, spawnIpBurst: 1000, spawnIpRatePerS: 1000 } });
+  await post({ template: tpl });   // notes the bucket, so the keeper wants it
+  await flushDemand();
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+  const ready = await pooled();
+  const retiring = await pooled();
+  await pg`UPDATE sandboxes SET metadata = metadata || '{"pool_retiring": true}'::jsonb WHERE id = ${retiring}`;
+  const elsewhere = await pooled();
+  await pg`UPDATE sandboxes SET pool = 'another-pool' WHERE id = ${elsewhere}`;
+  // Fills fail here (none comes up), so only what the pass read is counted; retires are left to the claim's own rules.
+  await keepSandboxPoolsOnce({ fill: async () => { throw new Error('no fills in this test'); }, retire: async () => false, room: async () => ({ allocatable: 1000, free: 1000 }) });
+  const claim = spyOn(poolModule, 'claimPooledSandbox');
+  try {
+    const rs = await Promise.all(Array.from({ length: 6 }, () => post({ template: tpl })));
+    expect(rs.every((r) => r.status === 201)).toBe(true);
+    expect(rs.filter((r) => r.body?.via === 'pool').map((r) => r.body.id)).toEqual([ready]);
+    expect(claim.mock.calls.length).toBe(1);
+  } finally { claim.mockRestore(); }
+});
+
+dbTest('a fill that comes up counts at once: the next create claims it before the keeper\'s next pass', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { sandboxWarmPool: 1, inflight: 1000, spawnBurst: 1000, spawnRatePerS: 1000, spawnIpBurst: 1000, spawnIpRatePerS: 1000 } });
+  await post({ template: tpl });   // notes the bucket, so the keeper wants it
+  await flushDemand();
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
+  // The pass finds none ready (count 0) and fills one; the fill comes up as a real pooled sandbox.
+  let filled = '';
+  const r = await keepSandboxPoolsOnce({ fill: async () => (filled = await pooled()), retire: async () => false, room: async () => ({ allocatable: 1000, free: 1000 }) });
+  expect(r.started).toBe(1);
+  for (let i = 0; i < 50 && !filled; i++) await new Promise((res) => setTimeout(res, 10));
+  await new Promise((res) => setTimeout(res, 20)); // the fill's .then settles
+  const claim = spyOn(poolModule, 'claimPooledSandbox');
+  try {
+    const rs = await Promise.all(Array.from({ length: 3 }, () => post({ template: tpl })));
+    expect(rs.filter((x) => x.body?.via === 'pool').map((x) => x.body.id)).toEqual([filled]);
+    expect(claim.mock.calls.length).toBe(1);
+  } finally { claim.mockRestore(); }
+});
+
 dbTest('a claimed name another live sandbox holds: no claim, and the pooled sandbox stays pooled', async () => {
   const id = await pooled();
   const taken = await makeSandbox(pg, { orgId: org, templateId: tpl }, { state: 'running' });
@@ -302,6 +363,8 @@ dbTest('a burst of 100 plain creates at once: from the pool each answers within 
   const regular = await burst();
   await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${org} AND deleted_at IS NULL`;
   for (let i = 0; i < 100; i++) await pooled();
+  // The keeper's pass sees the 100 (claimSlot lets as many claims fly as it counted).
+  publishReady(await pooledSandboxes([org]));
   const pool = await burst();
   const ok = (rs: typeof pool) => rs.filter((r) => r.status === 201).map((r) => r.ms);
   console.log(`[sandbox-pool] 100 at once, local Postgres: regular path ${ok(regular).length} created, p50 ${pct(ok(regular), 0.5)} ms p95 ${pct(ok(regular), 0.95)} ms; `
