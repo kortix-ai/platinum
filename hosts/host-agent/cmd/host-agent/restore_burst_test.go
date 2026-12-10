@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -111,5 +113,53 @@ func TestRestoreCloneReadyDialRetriesAtTheReadyPause(t *testing.T) {
 	}
 	if guestReadyDialPause != 5*time.Millisecond || guestReadyDialPause >= vsockRetryPause {
 		t.Fatalf("guestReadyDialPause = %v, want 5ms (below vsockRetryPause %v)", guestReadyDialPause, vsockRetryPause)
+	}
+}
+
+// chownTreeForCH hands the CH user only what it does not own yet. Every warm
+// fork walks its template directory through it; on main every path was
+// lchowned on every restore, already owned or not.
+func TestChownTreeForCHSkipsWhatTheCHUserAlreadyOwns(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs-template.ext4", "hot/list"} {
+		p := filepath.Join(dir, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "memory-ranges"), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	var all []string
+	_ = filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
+		if err == nil {
+			all = append(all, p)
+		}
+		return nil
+	})
+
+	t.Setenv(chUIDEnv, "platinum-vmm")
+	t.Setenv(chUIDPerVMEnv, "")
+	prevLookup, prevLchown := chUIDLookup, chLchown
+	t.Cleanup(func() { chUIDLookup, chLchown = prevLookup, prevLchown })
+	var calls []string
+	chLchown = func(p string, uid, gid int) error { calls = append(calls, p); return nil }
+
+	// The CH user is whoever owns the files: nothing to hand over.
+	me, myGID := os.Getuid(), os.Getgid()
+	chUIDLookup = func(string) (int, int, bool) { return me, myGID, true }
+	chownTreeForCH(dir)
+	if len(calls) != 0 {
+		t.Fatalf("lchowned %d paths the CH user already owns: %v", len(calls), calls)
+	}
+
+	// Same uid, another gid: every path, the symlink itself included, is handed over.
+	chUIDLookup = func(string) (int, int, bool) { return me, myGID + 1, true }
+	chownTreeForCH(dir)
+	if len(calls) != len(all) {
+		t.Fatalf("lchowned %d of %d paths owned by another gid: %v", len(calls), len(all), calls)
 	}
 }
