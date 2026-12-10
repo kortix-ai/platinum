@@ -1114,10 +1114,17 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
     // A free org is one that never deposited: a verified email alone is not a
     // tier, or every promo claimer (verified by rule) sits on 10 vCPU instead of
     // 4. $5 is the smallest deposit there is (billing.custom_amount.min_usd).
-    { tier: 't1',   rank: 1, requires: { emailVerified: true, cashPaidCents: 500, window: 'cumulative' } },
-    { tier: 't2',   rank: 2, requires: { emailVerified: true, savedCard: true, cashPaidCents: 2500,   window: 'cumulative' } },
-    { tier: 't3',   rank: 3, requires: { cashPaidCents: 50000,  window: 'cumulative' } },
-    { tier: 't4',   rank: 4, requires: { cashPaidCents: 200000, window: 'rolling30d' } },
+    // Every paid rung needs a verified email and real cash, nothing else. A saved
+    // card was a t2 condition until 2026-12-10 and is gone: billing is prepaid, so
+    // a card on file protects nothing (we never charge it off-session except for an
+    // auto top-up the customer turned on), and a one-off Checkout purchase does not
+    // save the card, so paying customers sat on t1 without knowing why. The paid
+    // $25 already proves a working card. Each rung doubles the pool (limits.tiers).
+    { tier: 't1',   rank: 1, requires: { emailVerified: true, cashPaidCents: 500,    window: 'cumulative' } },
+    { tier: 't2',   rank: 2, requires: { emailVerified: true, cashPaidCents: 2500,   window: 'cumulative' } },
+    { tier: 't3',   rank: 3, requires: { emailVerified: true, cashPaidCents: 10000,  window: 'cumulative' } },
+    { tier: 't4',   rank: 4, requires: { emailVerified: true, cashPaidCents: 50000,  window: 'cumulative' } },
+    { tier: 't5',   rank: 5, requires: { emailVerified: true, cashPaidCents: 200000, window: 'rolling30d' } },
   ],
   'billing.grant_email_verified_usd': 0,
   'billing.grant_card_linked_usd': 0,
@@ -1758,9 +1765,9 @@ export const REGISTRY: Record<string, CfgDef> = {
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
   // an org can also carry explicit per-field numbers that override its tier.
-  // The ladder tiers free < t1 < t2 < t3 < t4 are the rungs the automatic
+  // The ladder tiers free < t1 < t2 < t3 < t4 < t5 are the rungs the automatic
   // tier-upgrade engine (tierUpgrade.ts, gated by flags.tier_auto_upgrade) climbs
-  // on email-verify / card-on-file / real cash paid — see billing.tier_ladder for
+  // on email-verify / real cash paid — see billing.tier_ladder for
   // the qualification rules. Each rung is >= the free floor on every dimension, so
   // an upgrade never reduces an org (upgrades-only). `pro`/`enterprise` are kept
   // for existing manual assignments and are NOT part of the auto-ladder — the
@@ -1768,9 +1775,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.tiers':             { type: 'json',   default: {
     free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 },
     t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480 },
-    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
-    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 },
-    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 },
+    // From t2 up each rung doubles the pool. t3..t5 hold what t2..t4 held before
+    // 2026-12-10, so an org that moved up one rung with the new thresholds kept
+    // its pool; t2 is the new 64 vCPU step between t1 and that.
+    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 64, maxTotalRamMb: 131072, maxTotalDiskGb: 1000 },
+    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
+    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 },
+    t5: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 },
     pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
     // Every tier has a FINITE aggregate pool. An org that needs more gets a
     // larger custom tier or explicit numbers, sized against the fleet on the
@@ -4087,7 +4098,7 @@ type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute
  * its ceiling; its stored budget is what the tier derived before that, with
  * the default factor of 4, so what an org may store is unchanged:
  *   t1:                     10 volumes x  50 GiB x 4 =  2000 GiB
- *   t2, t3, t4, pro, enterprise: 25 x 100 GiB x 4 = 10000 GiB
+ *   t2, t3, t4, t5, pro, enterprise: 25 x 100 GiB x 4 = 10000 GiB
  *   ultra: 51200 GiB, as it was.
  * Count is metadata (a row and a few objects while idle), so it is uncapped;
  * what an org can actually consume is bounded by stored bytes and mounts.
@@ -4098,7 +4109,8 @@ const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
   t2:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
   t3:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
   t4:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
-  pro:        { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
+  t5:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
+  pro:       { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
   enterprise: { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
   ultra:      { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 51200 },
 };

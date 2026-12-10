@@ -195,7 +195,7 @@ dbTest('flag OFF: evaluateOrgDetailed reports skipped/feature disabled, no write
   const orgId = await org();
   await makeOwner(orgId, { emailVerified: true });
   await addCard(orgId);
-  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 999_900 }); // $9,999 — would reach t4
+  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 999_900 }); // $9,999 — would reach t5
 
   const result = await evaluateOrgDetailed(orgId);
   expect(result.status).toBe('skipped');
@@ -207,14 +207,15 @@ dbTest('flag OFF: evaluateOrgDetailed reports skipped/feature disabled, no write
 
 // ── 2. enforce: a real upgrade to t2, cash counted only after the cutoff ─────
 
-dbTest('enforce, cash-only: email + card + $25 cumulative cash (past cutoff) -> org_auto_tier=t2, one enforce grant row', async () => {
+dbTest('enforce, cash-only: email + $25 cumulative cash and NO saved card (past cutoff) -> org_auto_tier=t2, one enforce grant row', async () => {
   await setCfg(K.TIER_AUTO_UPGRADE, true);
   await setCfg(K.TIER_UPGRADE_MODE, 'enforce');
   await setCfg(K.TIER_ELIGIBILITY_STARTED_AT, PAST_CUTOFF);
 
   const orgId = await org();
   await makeOwner(orgId, { emailVerified: true });
-  await addCard(orgId);
+  // Deliberately no addCard: a one-off Checkout purchase never saves the card,
+  // and t2 no longer asks for one. Before 2026-12-10 this org stayed on t1.
   await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 2500 });
 
   const result = await evaluateOrgDetailed(orgId);
@@ -277,21 +278,41 @@ dbTest('CUTOFF: cash created BEFORE billing.tier_eligibility_started_at is ignor
   const cutoff = new Date();
   await setCfg(K.TIER_ELIGIBILITY_STARTED_AT, cutoff.toISOString());
 
-  const orgId = await org(); // no email/card — t3 requires only cumulative cash
+  const orgId = await org();
+  await makeOwner(orgId, { emailVerified: true }); // every paid rung needs a verified email; no card
 
   const before = new Date(cutoff.getTime() - 60_000); // 1 minute before the cutoff
-  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 50_000, createdAt: before }); // $500, pre-cutoff
+  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 10_000, createdAt: before }); // $100, pre-cutoff
 
   expect(await evaluateOrg(orgId)).toBe(false); // pre-cutoff cash ignored entirely
   expect(await autoTier(orgId)).toBeNull(); // stays at the free floor, no row written
 
   const after = new Date(cutoff.getTime() + 60_000); // 1 minute after the cutoff
-  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 50_000, createdAt: after }); // $500, post-cutoff
+  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 10_000, createdAt: after }); // $100, post-cutoff
 
-  expect(await evaluateOrg(orgId)).toBe(true); // now $500 counts -> t3
+  expect(await evaluateOrg(orgId)).toBe(true); // now $100 counts -> t3
   const tier = await autoTier(orgId);
   expect(tier?.tier).toBe('t3');
   expect(tier?.rank).toBe(3);
+});
+
+dbTest('every paid rung needs a verified email: $500 with an unverified owner stays free, verifying lands on t4', async () => {
+  await setCfg(K.TIER_AUTO_UPGRADE, true);
+  await setCfg(K.TIER_UPGRADE_MODE, 'enforce');
+  await setCfg(K.TIER_ELIGIBILITY_STARTED_AT, PAST_CUTOFF);
+
+  const orgId = await org();
+  const owner = await makeOwner(orgId, { emailVerified: false });
+  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 50_000 }); // $500 cumulative
+
+  expect(await evaluateOrg(orgId)).toBe(false); // cash alone climbs no rung any more
+  expect(await autoTier(orgId)).toBeNull();
+
+  await pg!`UPDATE bauth_user SET email_verified = true WHERE id = ${owner}`;
+  expect(await evaluateOrg(orgId)).toBe(true);
+  const tier = await autoTier(orgId);
+  expect(tier?.tier).toBe('t4'); // $500 cumulative is t4; t5 needs $2,000 in 30 days
+  expect(tier?.rank).toBe(4);
 });
 
 // ── 5. reclaim ───────────────────────────────────────────────────────────────

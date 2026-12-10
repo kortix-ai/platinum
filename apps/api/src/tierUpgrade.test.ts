@@ -1,6 +1,6 @@
 // Pure-function tests for the automatic tier-upgrade engine — no DB. Covers
 // pickTier's qualification/ranking rules against the shipped default ladder
-// (free < t1 < t2 < t3 < t4) plus deliberately adversarial custom ladders, and
+// (free < t1 < t2 < t3 < t4 < t5) plus deliberately adversarial custom ladders, and
 // readLadder's defensive parsing of a malformed billing.tier_ladder value.
 //
 // billing.tier_ladder is a code constant (config.ts BILLING_POLICY), not a row:
@@ -56,8 +56,9 @@ const sig = (overrides: Partial<Signals> = {}): Signals => ({
 });
 
 // ── pickTier: matrix over the SHIPPED DEFAULT ladder ────────────────────────
-// free(rank0, requires:{}) < t1(rank1, email) < t2(rank2, email+card+$25
-// cumulative) < t3(rank3, $500 cumulative) < t4(rank4, $2000 rolling30d).
+// free(rank0, requires:{}) < t1(rank1, email+$5) < t2(rank2, email+$25)
+// < t3(rank3, email+$100) < t4(rank4, email+$500) — all cumulative — <
+// t5(rank5, email+$2000 rolling30d). No rung asks for a saved card.
 // Sourced live via readLadder() (cache empty ⇒ the REGISTRY default) rather
 // than re-typed by hand, so this matrix fails loudly if the shipped default
 // ever drifts out from under it.
@@ -65,9 +66,13 @@ const sig = (overrides: Partial<Signals> = {}): Signals => ({
 describe('pickTier: the default ladder', () => {
   const LADDER = readLadder();
 
-  test('sanity: the default ladder really is the 5 rungs this matrix assumes', () => {
-    expect(LADDER.map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
-    expect(LADDER.map((r) => r.rank)).toEqual([0, 1, 2, 3, 4]);
+  test('sanity: the default ladder really is the 6 rungs this matrix assumes', () => {
+    expect(LADDER.map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4', 't5']);
+    expect(LADDER.map((r) => r.rank)).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  test('no rung of the default ladder asks for a saved card', () => {
+    expect(LADDER.filter((r) => r.requires.savedCard)).toEqual([]);
   });
 
   test('no signals at all → free', () => {
@@ -87,36 +92,49 @@ describe('pickTier: the default ladder', () => {
     expect(pickTier(LADDER, sig({ emailVerified: true, cashCumCents: 499 }))?.tier).toBe('free');
   });
 
-  test('email + card + $25 cumulative → t2', () => {
-    expect(pickTier(LADDER, sig({ emailVerified: true, hasCard: true, cashCumCents: 2500 }))?.tier).toBe('t2');
+  test('email + $25 cumulative and NO saved card → t2 (a one-off purchase never saves the card)', () => {
+    expect(pickTier(LADDER, sig({ emailVerified: true, hasCard: false, cashCumCents: 2500 }))?.tier).toBe('t2');
   });
 
   test('t2 boundary: $24.99 stays t1, exactly $25.00 reaches t2', () => {
-    const base = { emailVerified: true, hasCard: true };
+    const base = { emailVerified: true };
     expect(pickTier(LADDER, sig({ ...base, cashCumCents: 2499 }))?.tier).toBe('t1');
     expect(pickTier(LADDER, sig({ ...base, cashCumCents: 2500 }))?.tier).toBe('t2');
   });
 
-  test('$500 cumulative alone (no email, no card) → t3 — t3 carries no email/card requirement', () => {
-    expect(pickTier(LADDER, sig({ cashCumCents: 50_000 }))?.tier).toBe('t3');
+  test('t3 boundary: $99.99 stays t2, exactly $100.00 reaches t3', () => {
+    const base = { emailVerified: true };
+    expect(pickTier(LADDER, sig({ ...base, cashCumCents: 9_999 }))?.tier).toBe('t2');
+    expect(pickTier(LADDER, sig({ ...base, cashCumCents: 10_000 }))?.tier).toBe('t3');
   });
 
-  test('$2000 cumulative but NOT within the rolling 30d window → stays t3 (t4 needs rolling)', () => {
-    expect(pickTier(LADDER, sig({ cashCumCents: 200_000, cashRolling30dCents: 0 }))?.tier).toBe('t3');
+  test('t4 boundary: $499.99 stays t3, exactly $500.00 reaches t4', () => {
+    const base = { emailVerified: true };
+    expect(pickTier(LADDER, sig({ ...base, cashCumCents: 49_999 }))?.tier).toBe('t3');
+    expect(pickTier(LADDER, sig({ ...base, cashCumCents: 50_000 }))?.tier).toBe('t4');
   });
 
-  test('t4 boundary: $1999.99 rolling stays t3, exactly $2000.00 rolling reaches t4', () => {
-    expect(pickTier(LADDER, sig({ cashCumCents: 200_000, cashRolling30dCents: 199_999 }))?.tier).toBe('t3');
-    expect(pickTier(LADDER, sig({ cashCumCents: 200_000, cashRolling30dCents: 200_000 }))?.tier).toBe('t4');
+  test('cash without a verified email climbs no rung: $2000 rolling, unverified → free', () => {
+    expect(pickTier(LADDER, sig({ cashCumCents: 200_000, cashRolling30dCents: 200_000 }))?.tier).toBe('free');
   });
 
-  test('always the HIGHEST qualifying rung: an org meeting every rung still lands on t4, any array order', () => {
+  test('$2000 cumulative but NOT within the rolling 30d window → stays t4 (t5 needs rolling)', () => {
+    expect(pickTier(LADDER, sig({ emailVerified: true, cashCumCents: 200_000, cashRolling30dCents: 0 }))?.tier).toBe('t4');
+  });
+
+  test('t5 boundary: $1999.99 rolling stays t4, exactly $2000.00 rolling reaches t5', () => {
+    const base = { emailVerified: true, cashCumCents: 200_000 };
+    expect(pickTier(LADDER, sig({ ...base, cashRolling30dCents: 199_999 }))?.tier).toBe('t4');
+    expect(pickTier(LADDER, sig({ ...base, cashRolling30dCents: 200_000 }))?.tier).toBe('t5');
+  });
+
+  test('always the HIGHEST qualifying rung: an org meeting every rung still lands on t5, any array order', () => {
     const maxedOut = sig({ emailVerified: true, hasCard: true, cashCumCents: 1_000_000, cashRolling30dCents: 1_000_000 });
-    expect(pickTier(LADDER, maxedOut)?.tier).toBe('t4');
+    expect(pickTier(LADDER, maxedOut)?.tier).toBe('t5');
     // Order must not matter — pickTier tracks the max rank seen, not the
     // first or last match in iteration order.
-    expect(pickTier([...LADDER].reverse(), maxedOut)?.tier).toBe('t4');
-    expect(pickTier([LADDER[2], LADDER[0], LADDER[4], LADDER[1], LADDER[3]], maxedOut)?.tier).toBe('t4');
+    expect(pickTier([...LADDER].reverse(), maxedOut)?.tier).toBe('t5');
+    expect(pickTier([LADDER[2], LADDER[0], LADDER[5], LADDER[4], LADDER[1], LADDER[3]], maxedOut)?.tier).toBe('t5');
   });
 
   test('empty ladder → null (never invents a tier)', () => {
@@ -173,10 +191,10 @@ describe('pickTier: custom ladders', () => {
 describe('readLadder', () => {
   afterEach(() => { __resetPolicyForTest(); });
 
-  test('cache empty (no config row) → the REGISTRY default: 5 rungs, strictly sorted by rank', async () => {
+  test('cache empty (no config row) → the REGISTRY default: 6 rungs, strictly sorted by rank', async () => {
     await seed([]);
     const ladder = readLadder();
-    expect(ladder.map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
+    expect(ladder.map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4', 't5']);
     for (let i = 1; i < ladder.length; i++) expect(ladder[i].rank).toBeGreaterThan(ladder[i - 1].rank);
   });
 
@@ -188,7 +206,7 @@ describe('readLadder', () => {
 
   test('a non-array JSON row (an operator typo: {} instead of []) is ignored — readLadder() returns the default ladder', async () => {
     await seed([{ key: K.TIER_LADDER, value: {} }]);
-    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
+    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4', 't5']);
   });
 
   test('an explicit empty array → [] (a trivially valid ladder — zero rungs, zero violations)', async () => {
@@ -224,14 +242,14 @@ describe('readLadder', () => {
     // the code default stands.
     await seed([]);
     await seed([{ key: K.TIER_LADDER, value: TAINTED }]);
-    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
+    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4', 't5']);
   });
 
   test('a malformed row does not revert a ladder that was already in force', async () => {
     // WHAT CHANGED, and why. loadConfig used to drop a rejected row and apply
     // the SHIPPED DEFAULT. For this key that is the wrong direction: an operator
     // who deliberately shortened the ladder — to stop auto-granting tiers — had
-    // a later bad edit silently restore the full five-rung default and resume
+    // a later bad edit silently restore the full shipped default and resume
     // granting. A refused row must change nothing, so the ladder already in
     // force stays in force.
     //
@@ -257,7 +275,7 @@ describe('readLadder', () => {
     // policy has its own case above.)
     await seed([]);
     await seed([{ key: K.TIER_LADDER, value: [{ tier: 'x', get rank() { throw new Error('boom'); } }] }]);
-    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
+    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4', 't5']);
   });
 });
 
