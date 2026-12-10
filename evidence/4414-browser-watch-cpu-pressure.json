@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "browser-watch-cpu-pressure",
  "pr": 4414,
- "commit": "aa8ec56c52456238d70c1925cf21b52c427e6d34",
+ "commit": "7b503e82ab48a039f5dcc4eac4cf349d20872308",
  "claim": "23 browsers at once on one Dev host: the guest watch restarted a late CDP proxy 7 times and failed 16 of 207 benchmark loops; with this change 0 restarts, 0 of 207.",
  "metrics": [
   {
@@ -55,7 +55,7 @@
   {
    "id": "apps/api/src/browsers/image.test.ts::the watch under CPU starvation > cpu pressure: a proxy that takes connections and does not answer is held for six asks and more, and says why once",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/browsers/image.test.ts (bun 1.4.2, in a Dev sandbox): 55 pass, 0 fail",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts (bun 1.4.2, in a Dev sandbox): 56 pass, 0 fail",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "with gh/main's image.ts: Expected 0, Received 2 (the old watch called curl and pkill: its restart)"
@@ -78,15 +78,22 @@
   {
    "id": "verify/giga/checks_browsers_watch_starved.py::browsers.watch_holds_late_proxy",
    "kind": "giga",
-   "command": "watch_on_dev.py (scratch, in a Dev sandbox): the check's steps (four busy loops in the guest, the proxy stopped 45 s, then let go) and verdict() against a Dev browser running this commit's watch: PASS (proxy pid 727 kept, held line logged, Chrome/155.0.8059.84 through the CDP URL). Lane: giga.py run --check browsers.watch_holds_late_proxy",
+   "command": "watch_on_dev.py (scratch, in a Dev sandbox): this commit's check steps (two busy loops per vCPU until cpu some >= 50, the proxy stopped 45 s, then let go) and verdict() against a Dev browser running this commit's watch: PASS (cpu some 52%, proxy pid 727 kept, held line logged, Chrome/155.0.8059.84 through the CDP URL). Lane: giga.py run --check browsers.watch_holds_late_proxy",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "against a Dev browser running the image's watch: FAIL the watch restarted the late proxy under CPU starvation (pid 7495 -> 14416)"
+   "without_change": "against a Dev browser running the image's watch: FAIL the watch restarted the late proxy under CPU starvation (pid 14416 -> 31389)"
   },
   {
    "id": "verify/giga/test_browsers_watch_starved.py",
    "kind": "unit",
-   "command": "cd verify/giga && python3 -m unittest test_browsers_watch_starved test_serial_pool: Ran 28 tests, OK",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_watch_starved test_serial_pool: Ran 29 tests, OK",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/image.test.ts::the watch under CPU starvation > a memory stall after a held miss: no hang window runs under it, nothing is started (the memory guard's)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts: pass",
    "result": "pass",
    "fails_without_change": false
   }
@@ -94,9 +101,9 @@
  "eval": [
   {
    "kind": "live-dev",
-   "commit": "aa8ec56c52456238d70c1925cf21b52c427e6d34",
+   "commit": "7b503e82ab48a039f5dcc4eac4cf349d20872308",
    "result": "pass",
-   "detail": "this commit's watch.sh (rendered from image.ts) swapped into 23 Dev browsers of the author's own org on one host, alternating with the image's own: 0 restarts and 0 failed loops in 207 against 7 and 16; an idle stopped proxy restarted after 33 s by both; the new check's steps PASS against this watch and FAIL against the image's",
+   "detail": "the watch.sh rendered from image.ts swapped into 23 Dev browsers of the author's own org on one host (aa8ec56c5's for the A/B; its hold logic is this commit's, which adds the review's edge cases), alternating with the image's own: 0 restarts and 0 failed loops in 207 against 7 and 16; this commit's check steps PASS against its watch and FAIL against the image's",
    "source": "c25w.sh c25w.jsonl 70 main var main var main var (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's watch (wswap.sh: the image's watch.sh or this commit's, the running watch restarted beside the same Chromium), then all 23 run the benchmark's 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge"
   }
  ],
