@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.13.2
+
+A create the API saved and then answered 503 is no longer sent again (#4377): such a create made a second sandbox or
+browser, up to `retries` times. A create's 503 is now re-sent only on an explicit retry signal or a code the API
+answers before anything is made. Needs the API release that carries #4377: its server half marks a database failure
+before a sandbox or browser create's COMMIT retryable, so those creates are still re-sent. (A learned create's 5xx
+that may have made something already stood in 0.13.1.) The 0.10 line gets the same change as 0.10.4.
+
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`
+  times, each making another one: `sandboxes.create({ expose })` answered `tcp_ports_exhausted` (created without its
+  exposures), any create answered `unavailable` after a lost database commit acknowledgement, a browser create
+  answered `browser_not_ready`. A create POST (sandboxes, browsers, volumes, templates, forks, clones, snapshots,
+  backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
+  sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
+  anything (`REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…). The API now marks
+  a database failure that came before a sandbox or browser create's COMMIT as retryable (`retryable: true`,
+  `Should-Retry: true`), so those creates are still sent again and succeed; an unmarked `unavailable` on them (a
+  COMMIT whose acknowledgement was lost) is not. Other create routes keep re-sending `unavailable` until the API marks
+  theirs. Every other request keeps the old rule.
+
 ## 0.13.1
 
 Learned creates (#4371): a US caller's `browsers.create()` or `sandboxes.create()` that names no region goes straight

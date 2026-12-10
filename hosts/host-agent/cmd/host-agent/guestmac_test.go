@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -322,6 +324,86 @@ func TestGuestLinkSettleLoopNeedsNoTools(t *testing.T) {
 			t.Errorf("want the bound (60 steps, here with no sleep), got %s in %v", out, took)
 		}
 	})
+}
+
+// A link that the kernel's link-watch has deferred settles the moment the loop
+// reads eth0's carrier file: the guest kernel's sysfs carrier read processes the
+// device's pending link event on the spot (linkwatch_sync_dev). The fake carrier
+// is a FIFO, and reading it is the only thing that brings operstate up and adds
+// the link-local address, as on a guest whose deferred event is still up to 1 s
+// away. On main the loop never read it and waited out its 1.5 s bound: prod
+// 2026-12-10, 34-40 steps in 55-95% of the restores of some images on every host.
+func TestGuestLinkSettleLoopSyncsTheDeferredLinkEvent(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	root := t.TempDir()
+	put := func(rel, s string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The state a restamped clone is in while link-watch holds the up event back.
+	put("sys/class/net/eth0/operstate", "down\n")
+	put("proc/sys/net/ipv6/conf/eth0/disable_ipv6", "0\n")
+	put("proc/net/if_inet6", "00000000000000000000000000000001 01 80 10 80       lo\n")
+	carrier := filepath.Join(root, "sys/class/net/eth0/carrier")
+	if err := syscall.Mkfifo(carrier, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	// The kernel's half: the first read of the carrier processes the pending event
+	// (operstate up, the link-local address added) before it answers. Each file is
+	// replaced whole (a rename), so the loop never reads one half-written.
+	swap := func(rel, s string) {
+		p := filepath.Join(root, rel)
+		if err := os.WriteFile(p+".new", []byte(s), 0o644); err == nil {
+			_ = os.Rename(p+".new", p)
+		}
+	}
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		synced := false
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// Opens only while a reader is opening the carrier file.
+			f, err := os.OpenFile(carrier, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				time.Sleep(time.Millisecond)
+				continue
+			}
+			if !synced {
+				swap("sys/class/net/eth0/operstate", "up\n")
+				swap("proc/net/if_inet6", "00000000000000000000000000000001 01 80 10 80       lo\n"+
+					"fe8000000000000000420afffe000105 02 40 20 80     eth0\n")
+				synced = true
+			}
+			_, _ = f.WriteString("1\n")
+			_ = f.Close()
+		}
+	}()
+	// Bounded: a shell left blocked opening the FIFO is killed, not left to the package timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, sh, "-c", "R="+root+"; "+guestLinkSettleLoop+`; echo "$i"`)
+	t0 := time.Now()
+	b, err := cmd.CombinedOutput()
+	took := time.Since(t0)
+	if err != nil {
+		t.Fatalf("loop: %v after %v\n%s", err, took, b)
+	}
+	if out := strings.TrimSpace(string(b)); out != "0" {
+		t.Errorf("waited %s steps (%v) for a link the carrier read would have settled at once", out, took)
+	}
 }
 
 // Every restore path hands a sandbox out only after its link has settled: the

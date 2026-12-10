@@ -1859,6 +1859,57 @@ export async function orgStoredBytes(orgId: string, ex: Tx = db, opts: { bounded
 }
 
 /**
+ * An exact read a caller may keep for a while (vol/sharedfsMeter.ts orgRoom):
+ * the org's counted volumes' growth since their sweeps from uploads at or
+ * before `cutoff` (GROWTH_SLACK_S before the read, by the database's clock).
+ */
+export type OrgStoredMark = { cutoff: string; growth: number };
+
+/**
+ * orgStoredBytes, exactly, and the mark of the read: one statement, the same
+ * per-volume probes, each summing its uploads twice (all of them, and those at
+ * or before the cutoff).
+ */
+export async function orgStoredExactMarked(orgId: string, ex: Tx = db): Promise<{ bytes: number; mark: OrgStoredMark }> {
+  const [o] = await ex.execute(sql`
+    WITH c AS (SELECT now() - make_interval(secs => ${GROWTH_SLACK_S}) AS cutoff)
+    SELECT (SELECT cutoff FROM c)::text AS cutoff, ${orgSwept(orgId)} AS b, g.u AS g, g.uc AS gc,
+           ${pendingReserved(sql`org_id = ${orgId}`)} AS p
+      FROM (SELECT COALESCE(sum(x.u), 0)::bigint AS u, COALESCE(sum(x.uc), 0)::bigint AS uc FROM volumes v
+             CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u,
+                                        COALESCE(sum(cu.uploaded_bytes) FILTER (WHERE cu.created_at <= (SELECT cutoff FROM c)), 0) AS uc
+                                   FROM volume_commit_uploads cu
+                                  WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)) x
+            WHERE ${orgCounted(orgId)}) g
+  `) as any[];
+  return { bytes: Number(o?.b ?? 0) + Number(o?.g ?? 0) + Number(o?.p ?? 0), mark: { cutoff: String(o.cutoff), growth: Number(o?.gc ?? 0) } };
+}
+
+/**
+ * The org's stored bytes from a kept read: the swept bytes as they are now,
+ * the mark's growth, the uploads after its cutoff (uploadsAfterCutoff), and the
+ * open reservations as they are now. Null when the cutoff is older than
+ * uploadsAfterCutoff's window.
+ *
+ * Never below the exact number, for the reasons orgStoredBound's is not (see
+ * GROWTH_SLACK_S above): no upload at or before the cutoff commits after the
+ * read; swept_at only moves forward, so a volume swept since counts its new
+ * unique_bytes plus a growth the mark still holds; a volume deleted or made a
+ * root disk since leaves the swept bytes and its growth stays in the mark; a
+ * volume made since has every upload after the cutoff. Unlike a snapshot it
+ * does not need the swept bytes unchanged: it reads them now.
+ */
+export async function orgStoredFromMark(orgId: string, mark: OrgStoredMark, ex: Tx = db): Promise<number | null> {
+  const [o] = await ex.execute(sql`
+    SELECT ${orgSwept(orgId)} AS swept, ${mark.cutoff}::timestamptz > now() - ${GROWTH_WINDOW} AS fresh,
+           ${uploadsAfterCutoff(orgId, mark.cutoff, null)} AS since,
+           ${pendingReserved(sql`org_id = ${orgId}`)} AS p
+  `) as any[];
+  if (o?.fresh !== true) return null;
+  return Number(o?.swept ?? 0) + mark.growth + Number(o?.since ?? 0) + Number(o?.p ?? 0);
+}
+
+/**
  * Check the budget and reserve `adding` bytes in one step: the check and the
  * intent that holds the reservation commit together under a per-org lock, so
  * concurrent writes and plans cannot each pass a check that only one of them

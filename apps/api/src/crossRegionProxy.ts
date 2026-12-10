@@ -40,6 +40,7 @@
 // that field ships first.
 
 import type { Context, Next } from 'hono';
+import { markCreateSent } from './createCommit';
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { sandboxes, hosts, browsers } from './db/schema';
@@ -437,6 +438,10 @@ export async function forwardCreateToRegion(c: Context, origin: string, region?:
       code: 'cross_region_in_process', ...(region ? { region } : {}),
     }, 409);
   }
+  // From here the create is the other region's to make: a failure on the way back (a reset
+  // fetch, a timeout) says nothing of whether it did, so it is never answered retryable
+  // (createCommit.ts).
+  markCreateSent(c);
   const url = new URL(c.req.raw.url);
   const headers = new Headers();
   c.req.raw.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) headers.set(k, v); });

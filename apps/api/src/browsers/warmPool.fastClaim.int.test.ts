@@ -402,3 +402,69 @@ describe('a fast viewport claim\'s hand-out', () => {
     expect(seen[1].ready).toBe(false);
   }, 30_000);
 });
+
+// THE ORG'S ADMISSION LOCK IS TAKEN BY THE ROOM CHECK, AFTER THE CLAIM (warmPool.ts claimPooled): a claim's own
+// writes do not hold it. Prod 2026-12-10: claims that took it first held every admission of a burst past ~450 ms
+// (sandboxPool.ts, the same order); last night's c50 browser creates were 1.3-1.6 s against 0.38 s at c1. Here a
+// claim is stalled on its sandbox's billing watermark row (another session holds it), and an admission of the
+// same org must still settle at once, on both claim paths.
+/** A claim stalled on its sandbox's billing watermark row (another session holds it, let go after `releaseMs`), and how
+ *  long an admission of the same org then takes. Waits until the claim is really blocked behind that session.
+ *  Prod 2026-12-10: claims that took the org's admission lock first held every admission of a burst past ~450 ms
+ *  (sandboxPool.ts, the same order); the night before, c50 browser creates were 1.3-1.6 s against 0.38 s at c1. */
+async function admissionBesideStalledClaim(fast: boolean, idempotencyKey: string | null, releaseMs: number) {
+  const t = await newTenant();
+  const caps = { maxTotalCpu: 100_000, maxTotalRamMb: 100_000_000, maxTotalDiskGb: 1_000_000 };
+  setFast(t, fast, caps);
+  const key = (await poolKeyFor(t.org, PLAIN))!;
+  const p = await pooled(t);
+  const { admitInflight, releaseInflight } = await import('../spawnInflightGate');
+  const hold = intPg(1);
+  await hold.unsafe('BEGIN');
+  const [{ pid: holdPid }] = await hold`SELECT pg_backend_pid() AS pid`;
+  await hold`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${p.sandboxId} FOR UPDATE`;
+  let release: ReturnType<typeof setTimeout> | undefined;
+  const claiming = claimPooled(t.org, key, { name: null, metadata: null, idleTimeoutMinutes: 0, idempotencyKey, actorKey: idempotencyKey ? 'actor-test' : null,
+    createdBy: null, sandboxMetadata: {}, createdAt: new Date(), creditGate: false, fast });
+  let admissionId: string | null = null;
+  try {
+    // The claim is blocked behind the held row (its writes started), not merely sent; the row is let go
+    // `releaseMs` from then, so a slow machine cannot shorten what the admission is measured against.
+    let blocked = false;
+    for (let i = 0; i < 250 && !blocked; i++) {
+      const [{ n }] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE ${holdPid} = ANY(pg_blocking_pids(pid))`;
+      blocked = n > 0;
+      if (!blocked) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(blocked).toBe(true);
+    release = setTimeout(() => { hold.unsafe('COMMIT').catch(() => {}); }, releaseMs);
+    const t0 = performance.now();
+    const adm = await admitInflight(t.org, 1000, { cpu: 1, ramMb: 512, diskGb: 2, ...caps });
+    const ms = performance.now() - t0;
+    if (adm.admitted) admissionId = adm.id;
+    return { ms, admitted: adm.admitted, claimed: (await claiming)?.id ?? null, id: p.id };
+  } finally {
+    clearTimeout(release);
+    await hold.unsafe('COMMIT').catch(() => {});
+    await hold.end();
+    if (admissionId) await releaseInflight(admissionId);
+  }
+}
+
+// warmPool.ts claimPooled: an unkeyed claim takes the org's admission lock only in its room check; a keyed one first.
+describe("a claim's own writes do not hold the org's admission lock", () => {
+  for (const fast of [true, false]) {
+    dbTest(`${fast ? 'fast' : 'transactional'} unkeyed claim stalled on its writes: an admission of the org settles at once`, async () => {
+      const r = await admissionBesideStalledClaim(fast, null, 2_000);
+      expect(r.admitted).toBe(true);
+      expect(r.ms).toBeLessThan(1_000);   // the lock-first order: ~2 s, until the watermark row is let go
+      expect(r.claimed).toBe(r.id);
+    }, 20_000);
+    dbTest(`${fast ? 'fast' : 'transactional'} keyed claim still takes the lock first (its key in the unique index must not wait on a create holding it)`, async () => {
+      const r = await admissionBesideStalledClaim(fast, `key-${process.pid}-${fast}`, 1_500);
+      expect(r.admitted).toBe(true);
+      expect(r.ms).toBeGreaterThan(1_000);
+      expect(r.claimed).toBe(r.id);
+    }, 20_000);
+  }
+});

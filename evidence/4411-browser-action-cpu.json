@@ -1,0 +1,235 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-action-cpu",
+ "pr": 4411,
+ "commit": "5ef74579bc5e521b14c8e4400b500d149ef0fc85",
+ "claim": "23 browsers at once on one Dev host: loop p50 17.2 -> 14.4 s and screenshot p50 1470 -> 1177 ms with reduced motion granted; the CDP relay's own CPU per loop 300 -> 242 ms for every browser.",
+ "metrics": [
+  {
+   "name": "23 browsers at once on one host, the 10-action loop's task time p50",
+   "unit": "ms",
+   "before": 17190,
+   "after": 14427,
+   "n": 198,
+   "where": "dev",
+   "source": "c25phases.sh c25b.jsonl 60 ctl varRM ctl varRM ctl varRM (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's proxy, each browser sits 30 s on its article with no client (the idle window), then all 23 run the 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge; before = ctl phases (198 loops), after = varRM phases (193 loops); every varRM phase's p50 was below both neighbouring ctl phases' (14394, 14402, 14507 against 17258, 16903, 16853)"
+  },
+  {
+   "name": "23 browsers at once, the loop's task time p95",
+   "unit": "ms",
+   "before": 28959,
+   "after": 25289,
+   "n": 198,
+   "where": "dev",
+   "source": "c25phases.sh c25b.jsonl 60 ctl varRM ctl varRM ctl varRM (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's proxy, each browser sits 30 s on its article with no client (the idle window), then all 23 run the 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge"
+  },
+  {
+   "name": "23 browsers at once, page.screenshot() p50",
+   "unit": "ms",
+   "before": 1470,
+   "after": 1177,
+   "n": 396,
+   "where": "dev",
+   "source": "c25phases.sh c25b.jsonl 60 ctl varRM ctl varRM ctl varRM (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's proxy, each browser sits 30 s on its article with no client (the idle window), then all 23 run the 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge; two screenshots a loop"
+  },
+  {
+   "name": "23 browsers at once, page.screenshot() p95",
+   "unit": "ms",
+   "before": 4436,
+   "after": 3838,
+   "n": 396,
+   "where": "dev",
+   "source": "c25phases.sh c25b.jsonl 60 ctl varRM ctl varRM ctl varRM (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's proxy, each browser sits 30 s on its article with no client (the idle window), then all 23 run the 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge"
+  },
+  {
+   "name": "23 browsers at once, guest CPU busy per loop (mean, /proc/stat of the 2 online vCPUs)",
+   "unit": "ms",
+   "before": 9543,
+   "after": 8404,
+   "n": 198,
+   "where": "dev",
+   "source": "c25phases.sh c25b.jsonl 60 ctl varRM ctl varRM ctl varRM (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's proxy, each browser sits 30 s on its article with no client (the idle window), then all 23 run the 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge"
+  },
+  {
+   "name": "23 browsers at once, guest steal per loop (mean)",
+   "unit": "ms",
+   "before": 23579,
+   "after": 18488,
+   "n": 198,
+   "where": "dev",
+   "source": "c25phases.sh c25b.jsonl 60 ctl varRM ctl varRM ctl varRM (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's proxy, each browser sits 30 s on its article with no client (the idle window), then all 23 run the 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge"
+  },
+  {
+   "name": "idle browser's Chromium CPU with 23 on the host (no client, one article open, 30 s windows)",
+   "unit": "% of a vCPU",
+   "before": 14.06,
+   "after": 2.71,
+   "n": 69,
+   "where": "dev",
+   "source": "c25phases.sh c25b.jsonl 60 ctl varRM ctl varRM ctl varRM (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's proxy, each browser sits 30 s on its article with no client (the idle window), then all 23 run the 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge; Chromium = renderer + GPU process + browser + network + other Chromium processes"
+  },
+  {
+   "name": "idle browser's Chromium CPU, one browser on the host (no client, one article open, 20 s windows)",
+   "unit": "% of a vCPU",
+   "before": 14.5,
+   "after": 2.65,
+   "n": 2,
+   "where": "dev",
+   "source": "node idlecpu.js 20 in the guest after rmcheck.js opened https://en.wikipedia.org/wiki/Mihai_Antonescu through the proxy and disconnected; arms ctl and var with reduced motion alternating twice; Xeon E5-2640 v3, 2 online vCPUs (14.6/14.3 against 2.7/2.6)"
+  },
+  {
+   "name": "the CDP relay's own CPU per loop, one browser (mean)",
+   "unit": "ms",
+   "before": 300,
+   "after": 242,
+   "n_before": 63,
+   "n_after": 66,
+   "where": "dev",
+   "source": "LOOPS=3 node abrun.js brw_01M9G6MW5Q3AWQNGWYCCH1N7RZ sbx_01M9G6MW6HQMM2GWFHB5SBFHN4 22 20 arms3.json (scratch): the benchmark's 10-action loop from a Dev runner in eu-west on one Dev browser (managed US proxy, 2 online vCPUs, Xeon E3-1231 v3); arms ctl (gh/main 4e779c5be's proxy), var (this commit's), varRM (with reduced motion) swapped in before each arm, order rotating, HTTP cache cleared; guest CPU from an in-guest /proc sampler over each loop; paired by round and loop: median -47 ms, lower in 57 of 63 pairs"
+  },
+  {
+   "name": "guest CPU busy per loop, one browser, relay change only (paired median delta)",
+   "unit": "ms",
+   "before": 0,
+   "after": -74,
+   "n": 63,
+   "where": "dev",
+   "source": "LOOPS=3 node abrun.js brw_01M9G6MW5Q3AWQNGWYCCH1N7RZ sbx_01M9G6MW6HQMM2GWFHB5SBFHN4 22 20 arms3.json (scratch): the benchmark's 10-action loop from a Dev runner in eu-west on one Dev browser (managed US proxy, 2 online vCPUs, Xeon E3-1231 v3); arms ctl (gh/main 4e779c5be's proxy), var (this commit's), varRM (with reduced motion) swapped in before each arm, order rotating, HTTP cache cleared; guest CPU from an in-guest /proc sampler over each loop; var against ctl, lower in 39 of 63 pairs; loop task time paired ratio 0.997 (no change)"
+  },
+  {
+   "name": "the relay's socket writes per loop, to Chromium",
+   "unit": "writes",
+   "before": 703,
+   "after": 177,
+   "n": 6,
+   "where": "dev",
+   "source": "bash wcount.sh ctl|var 0 3 in one Dev guest (the proxy preloaded with fixtures/count-writes.cjs counting net.Socket _writeGeneric by remote port; in-guest loop.js, 3 loops per run, arms ctl and var twice each)"
+  },
+  {
+   "name": "the relay's socket writes per loop, to clients",
+   "unit": "writes",
+   "before": 839,
+   "after": 324,
+   "n": 6,
+   "where": "dev",
+   "source": "bash wcount.sh as above (ctl 904 and 839, var 328 and 324)"
+  },
+  {
+   "name": "remote page.screenshot(), one browser, a client ~18 ms RTT from the Dev edge (median of 3 rounds x 10)",
+   "unit": "ms",
+   "before": 263.5,
+   "after": 214.7,
+   "n": 30,
+   "where": "dev",
+   "source": "remoteprof.sh brw_01M9G7QY81NA2K2F0T71N797VB sbx_01M9G7QYAMBKNEH3CYAC28KMNW 3 (prof1.js with RAW=0 from the PTXP box through the edge; arms ctl and varRM swapped into one Dev browser each round); per call on main: 3 utility-world evaluates 20.6 ms each, Page.getLayoutMetrics 19.6, Page.captureScreenshot 178.3; with reduced motion 17.8, 16.9, 151.6"
+  },
+  {
+   "name": "in-guest Page.captureScreenshot with Playwright's params and the fast PNG (median of 4 rotated reps x 12)",
+   "unit": "ms",
+   "before": 149.5,
+   "after": 129.4,
+   "n": 48,
+   "where": "dev",
+   "source": "node shotsplit.js proxy 12 in the guest (a client offering no permessage-deflate on 127.0.0.1:3000), arms ctl and var with reduced motion; direct to Chromium 146.8 ms; the relay's hold of the 616 KB answer: 3-4.5 ms first to last byte against 2.5 ms direct"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy-relay.test.ts::what one read from Chromium brings reaches the client in one write, every message in order",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-relay.test.ts (bun 1.4.2, in a Dev sandbox): 4 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's cdp-proxy.cjs and origin-guard.cjs: 2 pass, 2 fail; this test: the 41 messages of one read reached the client in 41 writes (at most 2 allowed)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy-relay.test.ts::a client command reaches Chromium in one write: its frame's header with its payload",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-relay.test.ts: pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's proxy: 10 commands took 20 writes (header, then payload), want 10"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy-relay.test.ts::a command's method is read from its first keys, spaced or not; one whose method comes later is read in full, as before",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-relay.test.ts: pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy-reduced-motion.test.ts::with reduced motion (its env), every page and frame the injector prepares reads reduce, a held one before it is let go",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-reduced-motion.test.ts: 4 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's proxy: 1 pass, 3 fail; the injector sent no Emulation.setEmulatedMedia within 8 s (env and live-opts cases), and Playwright's prefers-reduced-motion no-preference reached Chromium"
+  },
+  {
+   "id": "apps/api/src/browsers/reducedMotionFlag.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/reducedMotionFlag.test.ts: 5 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's config.ts: SyntaxError: Export named 'browserReducedMotionEnabled' not found in module config.ts"
+  },
+  {
+   "id": "verify/giga/checks_browsers_reduced_motion.py::browsers.reduced_motion",
+   "kind": "giga",
+   "command": "giga_on_dev.py (scratch, in a Dev sandbox): the check's reads() and verdict() against a Dev browser with this commit's proxy swapped in and PT_BROWSER_REDUCED_MOTION=1: PASS twice (first {reduce: true, running: 0}, again {reduce: true, running: 0}); off against gh/main's proxy: PASS. Lane: giga.py run --check browsers.reduced_motion",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against gh/main's proxy, expecting reduced motion on: FAIL with reduced motion, after Playwright's own emulateMedia the page read {'reduce': False, 'running': 1}, want reduce and no animation"
+  },
+  {
+   "id": "verify/giga/test_browsers_reduced_motion.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_reduced_motion test_serial_pool test_browsers_action_speed: Ran 39 tests, OK",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts: 22 pass (and every other non-e2e src/browsers/guest test file, one at a time: pass, but cdp-filter.test.ts's CPU-bound deep-nesting case over bun's 5 s on the loaded sandbox, cdp-filter.cjs unchanged)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_camouflage.py::browsers.camouflage_page",
+   "kind": "giga",
+   "command": "camo.py (scratch): the check's probe()/problems() and probe4()/problems4() against a Linux-default and a Windows Dev browser with gh/main's proxy, this commit's, and this commit's with reduced motion: no problems in 9 of 9, identical reads (lies 0, scrollbar 15, popup blocked, cores 4, gzip OS byte 10, no UtilityScript or pptr: in the stack)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "5ef74579bc5e521b14c8e4400b500d149ef0fc85",
+   "result": "pass",
+   "detail": "this commit's cdp-proxy.cjs and origin-guard.cjs (as 7358739f0's) swapped into Dev browsers of the author's own org: a 22-round one-browser A/B of the benchmark loop, 23 browsers at once on one host (ABABAB), the camouflage probes and the new check's functions; every loop completed but those whose connection the guest watch dropped under CPU starvation (9 of 207 on main's proxy, 14 of 207 on this one)",
+   "source": "c25phases.sh c25b.jsonl 60 ctl varRM ctl varRM ctl varRM (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's proxy, each browser sits 30 s on its article with no client (the idle window), then all 23 run the 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate and browsers.reduced_motion on this PR head's lane",
+   "why": "Not run by hand: the bench lane runs the head with the release's verify/giga, which includes the new check, before merge."
+  },
+  {
+   "what": "an EPYC 7452 (Zen 2) host, Prod's regular class, and 25 browsers at once",
+   "why": "Dev has no EPYC 7452: the runs used Xeon E5-2640 v3 and E3-1231 v3 hosts. The org's 160 GB RAM pool, with other sandboxes of the org running, held 23 browsers of 4 GB (its browsers are 4 vCPU; two were taken offline in each guest)."
+  },
+  {
+   "what": "Prod, with an org granted reduced motion",
+   "why": "No deploy: Dev runs main, so each arm swapped its proxy file into Dev browsers; Prod is measured after a release reaches it and an org is granted reduced motion."
+  }
+ ],
+ "rollback": "Reduced motion: unset limits.org_overrides[org].browserReducedMotion (PATCH /internal/admin/org-overrides/:org {\"unset\":[\"browserReducedMotion\"]}) or keep flags.browser_reduced_motion off (the default). The relay change: revert the PR; no migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4411",
+  "apps/api/src/browsers/guest/cdp-proxy.cjs",
+  "verify/giga/checks_browsers_reduced_motion.py"
+ ]
+}

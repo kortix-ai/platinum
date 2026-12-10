@@ -40,7 +40,7 @@ BROWSER_ONLY_KEYS = frozenset({
 })
 # Org override fields a browsers-chain check may set: each is read only for a browser's create or its residential exit.
 BROWSER_ONLY_OVERRIDES = frozenset({
-    "captchaSolving", "captchaClick", "browserActionSpeed", "proxySaver", "proxySaverAds", "browserExitRace",
+    "captchaSolving", "captchaClick", "browserActionSpeed", "browserReducedMotion", "proxySaver", "proxySaverAds", "browserExitRace",
     "browserWarmPool", "browserWarmPoolSize", "residentialTargeting", "residentialProvider",
 })
 # The storage chain's only switch, read only by POST /v1/sandboxes/:id/fork {"memory": true}.

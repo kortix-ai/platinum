@@ -243,6 +243,7 @@ var (
 	nlIPv4Prefixes    = ipv4Prefixes
 	nlAddrFlush       = addrFlush
 	nlIfUp            = ifUp
+	nlLinkSync        = linkSync
 	nlLinkSettle      = waitLinkSettled
 	nlAddrAdd         = addrAdd
 	nlRouteDefault    = routeReplaceDefault
@@ -397,10 +398,57 @@ func hasLinkLocal6(index int) bool {
 	return false
 }
 
+// SIOCETHTOOL with ETHTOOL_GLINK (linux/sockios.h, linux/ethtool.h).
+const (
+	siocEthtool  = 0x8946
+	ethtoolGLink = 0x0000000a
+)
+
+// ifreqData is struct ifreq with ifr_data set: the pointer stays an
+// unsafe.Pointer so the runtime keeps it valid if the stack moves.
+type ifreqData struct {
+	name [16]byte
+	data unsafe.Pointer
+	_    [16]byte
+}
+
+// linkSync asks the kernel for iface's link state the way `ethtool` does
+// (ETHTOOL_GLINK). Answering it, the kernel processes the device's pending
+// link-watch event on the spot (ethtool_op_get_link -> linkwatch_sync_dev).
+//
+// Why a MAC restamp needs it: the guest's virtio-net drops the carrier when the
+// link goes down and raises it when it comes up. When the down's event has
+// already been processed (operstate down), the up's is not urgent any more (the
+// qdisc is already active), and link-watch defers it to 1 s after the previous
+// one: until then the interface is not RUNNING and the kernel has not added its
+// IPv6 link-local address, so waitLinkSettled waited about 1 s. Measured on the
+// fleet's guest kernel (6.8.0-88, Dev 2026-12-10, a bounce by SIOCSIFFLAGS as
+// ifSetMAC/ifUp make it): 1019-1025 ms to operstate up in 4 of 6 bounces, 1 ms
+// in 3 of 3 with ETHTOOL_GLINK after the up. On Prod the host's wait for the same
+// thing was 34-40 x 25 ms in 55-95% of the restores of some images.
+// Best effort: a driver without get_link answers EOPNOTSUPP and nothing changes.
+func linkSync(name string) error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	ev := [2]uint32{ethtoolGLink, 0} // struct ethtool_value {cmd, data}
+	var ifr ifreqData
+	copy(ifr.name[:], name)
+	ifr.data = unsafe.Pointer(&ev)
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), siocEthtool, uintptr(unsafe.Pointer(&ifr))); e != 0 {
+		return e
+	}
+	return nil
+}
+
 // waitLinkSettled polls linkSettled until it holds or linkSettleTimeout passes.
+// Before each look it asks for the link state (linkSync), which settles a link the
+// kernel's link-watch has deferred at once instead of about 1 s later.
 func waitLinkSettled(iface string) bool {
 	deadline := time.Now().Add(linkSettleTimeout)
-	for !linkSettled(iface) {
+	for nlLinkSync(iface); !linkSettled(iface); nlLinkSync(iface) {
 		if time.Now().After(deadline) {
 			log.Printf("[netconf] %s not settled after %v (operstate up and an IPv6 link-local address): going on", iface, linkSettleTimeout)
 			return false
