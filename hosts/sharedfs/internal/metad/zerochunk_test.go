@@ -77,3 +77,9 @@ func TestZeroChunkClaimedOncePerMerge(t *testing.T) {
 		t.Fatalf("%d zero chunk claims for one merge of %d zero chunks, want one a plan", z, n)
 	}
 }
+
+func TestZeroChunkName(t *testing.T) {
+	if got := shaHex(make([]byte, 1<<20)); got != zeroChunk {
+		t.Fatalf("zeroChunk = %s, the 1 MiB zero chunk is %s", zeroChunk, got)
+	}
+}

@@ -99,19 +99,19 @@ func (k *conn) dial() error {
 		k.ai.Add(1)
 		return err
 	}
-	bw := bufio.NewWriterSize(nc, 1<<20)
-	br := bufio.NewReaderSize(nc, 1<<20)
 	from := k.stamp.Load().(string)
 	h := wire2.Hello{Volume: cfg.Vol, Org: cfg.Org, ClientID: cfg.ID, Epoch: k.c.epoch, Create: true, Subscribe: true, FromStamp: from, Store: k.storeID}
 	h.Interest, h.InterestDirs = k.c.interestSnapshot()
 	h.Cred = k.c.cred()
-	if err := wire.WriteFrame(bw, wire2.FHello, h); err == nil {
-		err = bw.Flush()
-	}
-	if err != nil {
+	// the hello goes out in one write before the connection's buffers are
+	// made: making them (2 MiB) takes a new process most of a millisecond,
+	// spent now while metad answers
+	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()
 		return err
 	}
+	bw := bufio.NewWriterSize(nc, 1<<20)
+	br := bufio.NewReaderSize(nc, 1<<20)
 	nc.SetReadDeadline(time.Now().Add(10 * time.Second))
 	typ, js, _, err := wire.ReadFrame(br)
 	nc.SetReadDeadline(time.Time{})
