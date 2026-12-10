@@ -142,6 +142,7 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
+import { trackCreateCommit } from '../createCommit';
 import type { ServiceMetadata } from '../compat/core/dispatch';
 import { browserPreferHostIds } from '../browsers/preferHosts';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
@@ -3072,6 +3073,10 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
         mounts: paths,
       }, res.status);
     }
+    // The fork exists whatever the create answered (the reaper removes it): sent again, this copy
+    // would fork the root disk again, so a refusal the SDKs would otherwise re-send says not to
+    // (a 503 `capacity`, or the create's own `retryable: true` for a database failure before its COMMIT).
+    if (res.status === 429 || res.status >= 500) return c.json({ ...out, retryable: false }, res.status);
     return c.json(out, res.status);
   }
   await audit(auth, via === 'clone' ? 'sandbox.clone' : 'sandbox.fork', String(out.id ?? ''), c);
@@ -5082,6 +5087,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // A `runner` body is the wrapper's (runners/apiRunner.ts): it becomes an ordinary create body, and the create below is unchanged.
   .post('/', (c) => withRunnerCreate(c, async () => {
     const auth = c.get('auth');
+    // Where this create's point of no return is (createCommit.ts): a database
+    // failure before it answers 503 `retryable: true`, one after it does not.
+    // The sandbox row is written only in the spawn transaction below, or taken
+    // by a warm-pool claim: `sent` once either may have reached the database.
+    const createCommit = trackCreateCommit(c as any);
+    let poolClaimSent = false;
+    let rootVolumeMade = false;
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // One [create-timing] line per cold create; see createPhaseClock.ts.
     const timing = createPhaseClock();
@@ -6232,14 +6244,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Only as many claims at once as the keeper last found ready (sandboxPool.ts claimSlot): the rest go on at once.
       const slot = claimMayFind(auth.orgId, bucket, Date.now()) ? claimSlot(auth.orgId, bucket) : null;
       let claimed: Awaited<ReturnType<typeof claimPooledSandbox>> = null;
+      // A claim that fails may still have taken a pooled sandbox for this org (its answer lost): from the
+      // moment it is sent this create may exist (createCommit). One that answers "none" took nothing.
+      let claimFailed = false;
       // Given back on every way out, a throw while the claim's own inputs are read included.
-      if (slot) try { claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
-        name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
-        autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
-        autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
-        caps: effectiveOrgPool(auth.orgId, await regionSupply()),
-        withRoute: execRoutePrimeEnabled(auth.orgId),
-      }).catch((e) => { console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
+      if (slot) try {
+        const caps = effectiveOrgPool(auth.orgId, await regionSupply());
+        poolClaimSent = true; createCommit.sent = true;
+        claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
+          name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
+          autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
+          autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
+          caps,
+          withRoute: execRoutePrimeEnabled(auth.orgId),
+        }).catch((e) => { claimFailed = true; console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
+        if (!claimed && !claimFailed) { poolClaimSent = false; createCommit.sent = rootVolumeMade; }
       } finally { slot.done(!!claimed); }
       if (claimed) {
         timing.mark('pool_claim');
@@ -6403,6 +6422,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (opt !== true && opt.volume !== c.get('rootVolumeGrant') && !mountScopeAllowed(auth, [{ readOnly: false }])) {
           return c.json({ error: 'booting an existing volume as the root disk needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
         }
+        // `root_volume: true` makes and commits a volume here, before the spawn transaction: from now on a
+        // re-send would make another one (createCommit.ts).
+        if (opt === true) { rootVolumeMade = true; createCommit.sent = true; }
         preparedMounts = [await (earlyRoot ?? prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, rootAuthor)), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
@@ -6737,11 +6759,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
       spawnBodyDone = false;
       spawnCommitDispatched = false;
+      // A re-run follows only a proven rollback (alsoRetry below): nothing of the last attempt stands,
+      // but a pool claim or a root volume made before this transaction does.
+      createCommit.sent = poolClaimSent || rootVolumeMade;
       committedAudit = undefined;
       committedMountsRead = undefined;
       committedSecretsRead = undefined;
       const r = await fn(...a);
       spawnBodyDone = true;
+      createCommit.sent = true;   // COMMIT follows: a drop from here may have kept the sandbox
       return r;
     };
     const spawnBurst = orgSpawnBurstQueue(auth.orgId);
@@ -7597,6 +7623,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Keep the ordinary entry point for its existing failure/retry hooks.
       const dispatchingCommit = () => {
         spawnCommitDispatched = true;
+        createCommit.sent = true;
         const tail = createAuditTail(c, sbxId);
         // The live response SELECT follows COMMIT, not a precommit snapshot.
         // Waiting creates still read after their wait and host mount reports.

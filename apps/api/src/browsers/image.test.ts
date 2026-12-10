@@ -167,7 +167,9 @@ test('the supervisor runs the watch with bash beside each Chromium, and the log 
   const w = watchSh();
   expect(Bun.spawnSync(['bash', '-n', '-c', w]).exitCode).toBe(0);
   expect(w).toContain(`websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/`);
-  expect(w).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout 5 websocat`);
+  expect(w).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout $a websocat`);
+  // 5 s an ask, 15 s while the guest is starved for CPU.
+  expect(w).toContain('a=5; [ -n "$starved" ] && a=15');
   // Once Chromium's own port still answers, only the proxy goes, once; else both.
   expect(w).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; soft= n=0");
   expect(w).toContain(`pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; kill -9 "$c" 2>/dev/null; exit`);
@@ -175,25 +177,44 @@ test('the supervisor runs the watch with bash beside each Chromium, and the log 
   expect(w).not.toMatch(/\b(sleep|date|awk)\b/);
 });
 
-// The watch, run for real with its probe and pressure file replaced: under memory pressure it
-// starts no probe and acts on nothing; without it, it asks every second until an answer and acts
-// on a browser that never answers once armed.
-async function runWatch(psiFull: string, probeAnswers: boolean, seconds: number, boot = 90) {
+// The watch, run for real with its probe, its pressure files and /proc/stat replaced: under memory pressure it
+// starts no probe and acts on nothing; without it, it asks every second until an answer and acts on a browser that
+// never answers once armed. `fast`: one ask a second once armed (5 s in the guest) and a hang window of
+// `hangS`; `cpuSome`: cpu "some" pressure; `stealPct`: the share of CPU time /proc/stat shows the host taking;
+// `port`: where the proxy's port is (a listener of the test's, or one nothing listens on).
+type WatchOpts = { cpuSome?: string; stealPct?: number; port?: number; fast?: boolean; hangS?: number; memAfterS?: number };
+async function runWatch(psiFull: string, probeAnswers: boolean, seconds: number, boot = 90, o: WatchOpts = {}) {
   const d = mkdtempSync(join(tmpdir(), 'browser-watch-'));
   writeFileSync(join(d, 'psi'), `some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=${psiFull} avg60=0.50 avg300=0.00 total=1\n`);
+  writeFileSync(join(d, 'cpu'), `some avg10=${o.cpuSome ?? '0.00'} avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n`);
+  // /proc/stat's cpu line, its counters moving as a guest's do: 100 ticks each tick, `stealPct` of them stolen.
+  let ticks = 0;
+  const stat = () => {
+    const sl = Math.round(ticks * (o.stealPct ?? 0) / 100), rest = ticks - sl;
+    writeFileSync(join(d, 'stat.tmp'), `cpu  ${Math.round(rest / 2)} 0 ${Math.round(rest / 4)} ${rest - Math.round(rest / 2) - Math.round(rest / 4)} 0 0 0 ${sl} 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\n`);
+    Bun.spawnSync(['mv', '-f', join(d, 'stat.tmp'), join(d, 'stat')]);
+  };
+  stat();
+  const clock = setInterval(() => { ticks += 100; stat(); }, 100);
   Bun.spawnSync(['mkfifo', join(d, 'tick')]);
   // The probe counts its runs and answers (or not) as Chromium would.
   writeFileSync(join(d, 'websocat'), `#!/bin/sh\necho x >> ${d}/asked\n${probeAnswers ? `echo '{"id":1,"result":{"product":"Chrome/155"}}'` : 'exit 1'}\n`, { mode: 0o755 });
   for (const t of ['curl', 'pkill']) writeFileSync(join(d, t), `#!/bin/sh\necho ${t} >> ${d}/acted\nexit 1\n`, { mode: 0o755 });
-  const script = watchSh().replaceAll('/proc/pressure/memory', join(d, 'psi')).replaceAll('/run/pt-browser/tick', join(d, 'tick'))
-    .replace(/-ge 90 \]/, `-ge ${boot} ]`);
+  let script = watchSh().replaceAll('/proc/pressure/memory', join(d, 'psi')).replaceAll('/proc/pressure/cpu', join(d, 'cpu'))
+    .replaceAll('/proc/stat', join(d, 'stat')).replaceAll('/run/pt-browser/tick', join(d, 'tick')).replace(/-ge 90 \]/, `-ge ${boot} ]`);
+  if (o.port) script = script.replaceAll(`127.0.0.1:${BROWSER_PORT}/`, `127.0.0.1:${o.port}/`).replaceAll(`127.0.0.1/${BROWSER_PORT}`, `127.0.0.1/${o.port}`);
+  if (o.fast) script = script.replace('left=$((5 -', 'left=$((1 -').replace(/-ge 180 \]/, `-ge ${o.hangS ?? 180} ]`);
   writeFileSync(join(d, 'watch.sh'), script);
   const victim = Bun.spawn(['sleep', '60']);
   const w = Bun.spawn(['bash', join(d, 'watch.sh'), String(victim.pid)], { env: { ...process.env, PATH: `${d}:${process.env.PATH}` }, stdout: 'pipe' });
-  await Bun.sleep(seconds * 1000);
-  w.kill(); victim.kill();
+  try {
+    // A memory stall from memAfterS on (memory "full" pressure 55%).
+    if (o.memAfterS !== undefined) { await Bun.sleep(o.memAfterS * 1000); writeFileSync(join(d, 'psi'), 'some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=55.00 avg60=0.50 avg300=0.00 total=1\n'); }
+    await Bun.sleep((seconds - (o.memAfterS ?? 0)) * 1000);
+  } finally { w.kill(); victim.kill(); clearInterval(clock); }
   const count = (f: string) => { try { return readFileSync(join(d, f), 'utf8').trim().split('\n').filter(Boolean).length; } catch { return 0; } };
-  return { asked: count('asked'), acted: count('acted') };
+  const log = await new Response(w.stdout).text();
+  return { asked: count('asked'), acted: count('acted'), log };
 }
 
 test('under memory pressure the watch starts no probe and acts on nothing', async () => {
@@ -209,6 +230,71 @@ test('without pressure the watch asks every second until the first answer', asyn
   const silent = await runWatch('0.00', false, 3.5);
   expect(silent.asked).toBeGreaterThanOrEqual(3);
 }, 10_000);
+
+// CPU starvation (WATCH_HOLD_CPU_SOME, WATCH_HOLD_STEAL): 23 browsers at once on one Dev host left a slow but live proxy
+// unanswered for six asks in a row, and the watch's restart dropped its client. A proxy that still takes connections
+// while the guest is starved is held, not restarted, until WATCH_HANG_S passes with no answer at all.
+describe('the watch under CPU starvation', () => {
+  /** A listener where the proxy's port is: it takes connections and never answers, as a proxy late under starvation. */
+  async function lateProxy() {
+    const port = await claimPorts(1);
+    const srv = net.createServer(() => {}).listen(port, '127.0.0.1');
+    await new Promise((r) => srv.once('listening', r));
+    return { port, close: () => srv.close() };
+  }
+
+  test('cpu pressure: a proxy that takes connections and does not answer is held for six asks and more, and says why once', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 9, 0, { cpuSome: '93.10', port: p.port, fast: true });
+      expect(r.asked).toBeGreaterThanOrEqual(6);
+      expect(r.acted).toBe(0);
+      expect(r.log.match(/is late under CPU starvation \(cpu some 93%, steal \d+%\); not counted as a miss/g)?.length).toBe(1);
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('steal the guest\'s own pressure does not see: the same proxy is held too', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 9, 0, { stealPct: 70, port: p.port, fast: true });
+      expect(r.asked).toBeGreaterThanOrEqual(6);
+      expect(r.acted).toBe(0);
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('an idle guest: six asks with no answer restart, as before', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 9, 0, { stealPct: 1, port: p.port, fast: true });
+      expect(r.acted).toBeGreaterThanOrEqual(1);
+      expect(r.log).toContain('has not answered for 6 checks in a row (0 while starved)');
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('a memory stall after a held miss: no hang window runs under it, nothing is started (the memory guard\'s)', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 8, 0, { cpuSome: '93.10', port: p.port, fast: true, hangS: 2, memAfterS: 1 });
+      expect(r.acted).toBe(0);
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('a starved guest whose proxy takes no connection: every ask is a miss', async () => {
+    const port = await claimPorts(1);
+    const r = await runWatch('0.00', false, 9, 0, { cpuSome: '93.10', port, fast: true });
+    expect(r.acted).toBeGreaterThanOrEqual(1);
+    expect(r.log).toContain('has not answered for 6 checks in a row (0 while starved)');
+  }, 15_000);
+
+  test('no answer for the whole hang window restarts, starved or not', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 7, 0, { cpuSome: '93.10', port: p.port, fast: true, hangS: 3 });
+      expect(r.acted).toBeGreaterThanOrEqual(1);
+      expect(r.log).toMatch(/has not answered for \d+ checks in a row \([1-9]\d* while starved\)/);
+    } finally { p.close(); }
+  }, 15_000);
+});
 
 test('root never writes through a path the browser user could have redirected', () => {
   expect(BROWSER_SUPERVISOR).toContain('rm -rf $R; [ -L /var/lib/platinum-browser/profile ] && rm -f /var/lib/platinum-browser/profile');
