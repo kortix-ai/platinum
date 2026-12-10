@@ -1,5 +1,19 @@
 # @platinum-dev/sdk changelog
 
+## 0.10.4
+
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser is no longer sent again (the
+  same change as #4377 on main, in 0.13.2): `sandboxes.create({ expose })` answered `tcp_ports_exhausted` (created
+  without its exposures), a create answered `unavailable` after a lost database commit acknowledgement, a browser
+  create answered `browser_not_ready`, each re-sent up to `retries` times, made another one. A create POST (sandboxes,
+  browsers, volumes, templates, forks, clones, snapshots, backups, keys, webhooks, secrets, browser profiles, signing
+  keys, extensions, credentials, worker versions) now sends a 503 again only when the server marked it retryable or
+  its code is one the API answers before a create makes anything (`REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`,
+  `creation_disabled`, `overloaded`…). The API marks a database failure before a sandbox or browser create's COMMIT
+  retryable, so those are still re-sent; needs the API release that carries #4377. Other create routes keep re-sending
+  `unavailable`.
+
 ## 0.10.3
 
 ### Changed

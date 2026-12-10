@@ -10,10 +10,10 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Platinum } from '../src/index';
 import {
   __resetRegionalRoutes, callerTag, createShape, learnedCreateFallback, regionalRuntime,
-  DOWN_MS, LANDED_SESSION_TTL_MS, LANDED_TTL_MS, MAX_LANDINGS, REFUSED_BEFORE_CREATE, RegionalRoutes, landedTtlFor,
+  DOWN_MS, LANDED_SESSION_TTL_MS, LANDED_TTL_MS, MAX_LANDINGS, RegionalRoutes, landedTtlFor,
 } from '../src/regional';
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from '../src/errors';
-import { retryRuntime } from '../src/retry';
+import { REFUSED_BEFORE_CREATE, retryRuntime } from '../src/retry';
 
 const HOME = 'https://api.platinum.dev';
 const US = 'https://us-east.api.platinum.dev';
