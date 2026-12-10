@@ -1,114 +1,125 @@
 {
-  "schema": "platinum.feature-evidence/v1",
-  "feature": "metad-pair-solo",
-  "pr": 4324,
-  "commit": "2532f725ea6c934bb3e1b5c384336caf8bab8c8f",
-  "claim": "A paired metad writes alone (acks after S3) while its peer is down: writes no longer stall, longest gap with no ack 15.0 s -> 0.16 s, and 0 instead of 4 failed writes in a 70 s outage.",
-  "metrics": [
-    {
-      "name": "longest time with no chunk write acked while one metad of the pair is down for 15 s, -durability s3 (median of 3)",
-      "unit": "s",
-      "before": 15.008,
-      "after": 0.161,
-      "n": 3,
-      "where": "local",
-      "source": "SFS_PAIR_PROC=1 SFS_PAIR_BIN=<sharedfs built at 7df21e161 | 2532f725e> metad.test -test.run 'TestPairProc' (hosts/sharedfs/internal/metad/peerdown_proc_test.go): 2 metad processes -kv mem -peer each other, in-process fake S3, 4 clients of 64 KiB chunks, kill -9 of one metad; runs 15.007/15.026/15.008 vs 0.161/0.348/0.063"
-    },
-    {
-      "name": "longest time with no chunk write acked while one metad of the pair is down for 15 s, -durability peer (median of 3)",
-      "unit": "s",
-      "before": 15.007,
-      "after": 0.169,
-      "n": 3,
-      "where": "local",
-      "source": "same runs, subtest TestPairProcPeerDown/peer; 15.007/15.009/15.007 vs 0.131/0.514/0.169"
-    },
-    {
-      "name": "client chunk writes failed (60 s client give-up) while one metad of the pair is down for 70 s",
-      "unit": "writes",
-      "before": 4,
-      "after": 0,
-      "n": 1,
-      "where": "local",
-      "source": "SFS_PAIR_PROC=1 SFS_PAIR_DOWN=70s metad.test -test.run 'TestPairProcPeerDown/s3' against each build; before 4 of 8 writes started in the outage failed, after 0 of 4762"
-    },
-    {
-      "name": "longest time with no chunk write acked while one metad of the pair is down for 70 s",
-      "unit": "s",
-      "before": 70.007,
-      "after": 0.299,
-      "n": 1,
-      "where": "local",
-      "source": "same 70 s runs"
-    },
-    {
-      "name": "time from the peer's restart to the pair writing paired again",
-      "unit": "s",
-      "after": 2.016,
-      "n": 6,
-      "where": "local",
-      "source": "TestPairProcPeerDown on 2532f725e, /stats chunks.pair_solo polled every 50 ms; range 1.044 to 2.041 s"
-    }
-  ],
-  "tests": [
-    {
-      "id": "hosts/sharedfs/internal/metad/peerdown_test.go::TestPairSoloWhilePeerDown, TestPairSoloBlackholedPeer, TestPairSoloTakesOverDeferred, TestPairSoloSharedByOrgStores, TestPairSoloFlapBacksOff",
-      "kind": "integration",
-      "command": "cd hosts/sharedfs && go test -race -run 'TestPairSolo' ./internal/metad/",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the switch disabled in putReplicatedM (run on 2532f725e) all five fail: PUT with the peer down answered 503 (peer put: connect: connection refused; peer copy: no answer in time)"
-    },
-    {
-      "id": "hosts/sharedfs/internal/metad/peerdown_proc_test.go::TestPairProcPeerDown",
-      "kind": "integration",
-      "command": "cd hosts/sharedfs/internal/metad && SFS_PAIR_PROC=1 go test -run TestPairProc .",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "against the base build 7df21e161: writes stalled 15.006 s with the peer down (3 of 3 runs), and with a 70 s outage 4 client writes failed"
-    },
-    {
-      "id": "hosts/sharedfs/internal/metad/peerdown_proc_test.go::TestPairProcCrashDuringSwitch",
-      "kind": "integration",
-      "command": "cd hosts/sharedfs/internal/metad && SFS_PAIR_PROC=1 go test -run TestPairProcCrashDuringSwitch .",
-      "result": "pass",
-      "fails_without_change": false
-    },
-    {
-      "id": "hosts/sharedfs/internal/metad/peerdown_test.go::TestPairSoloNotForRefusingPeer, TestPairNoS3WaitsAsBefore, TestPeerLinkAlive; pair_test.go::TestPair*",
-      "kind": "unit",
-      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/metad/",
-      "result": "pass",
-      "fails_without_change": false
-    }
-  ],
-  "eval": [
-    {
-      "kind": "bench",
-      "commit": "2532f725ea6c934bb3e1b5c384336caf8bab8c8f",
-      "result": "pass",
-      "detail": "local process drill on the dev box (not the rig): 3 runs of each process test per build plus one 70 s outage; this build passed every run with 0 failed writes and every acked chunk read back from S3 alone by a fresh metad; crash during the switch (node 0 killed as /stats showed the switch, 66 to 78 chunks taken over, 80 to 112 pending upload) read back 532, 576 and 650 of 532, 576 and 650 acked chunks",
-      "source": ".agentwork/mpd/runs.sh (metad.test -test.run TestPairProc, SFS_PAIR_BIN per build), logs .agentwork/mpd/runs/{base,this}-{1,2,3,70s}.log"
-    }
-  ],
-  "not_measured": [
-    {
-      "what": "dynamic test (giga) of a metad going down under a live volume",
-      "why": "the lane's metads are not paired and giga has no way to stop a metad; the process test drives real metads with kill -9 instead"
-    },
-    {
-      "what": "the process tests against MinIO",
-      "why": "no Docker access for this user on the dev box, and running the image's minio binary directly was refused; they ran against the in-process fake S3 (SFS_PAIR_S3 takes a real one)"
-    },
-    {
-      "what": "the pre-prod gate on the PR head",
-      "why": "not run from this session; pairing is off on the lane, so the gate does not reach this path"
-    },
-    {
-      "what": "base -durability peer read-back after the outage",
-      "why": "on the base build the pair did not finish its uploads within the test's 90 s settle window (PUTs answered 503 leave deferred local copies for pairHold, 2 min), so its read-back did not run"
-    }
-  ],
-  "rollback": "Revert the squash commit: a pair answers chunk PUTs 503 again while its peer is down. No format, key or migration change; engages only for metads with -peer and S3.",
-  "links": ["https://github.com/kortix-ai/platinum/pull/4218", "https://github.com/kortix-ai/platinum/pull/4228"]
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "metad-pair-solo",
+ "pr": 4324,
+ "commit": "2532f725ea6c934bb3e1b5c384336caf8bab8c8f",
+ "claim": "A paired metad writes alone (acks after S3) while its peer is down: writes no longer stall, longest gap with no ack 15.0 s -> 0.16 s, and 0 instead of 4 failed writes in a 70 s outage.",
+ "metrics": [
+  {
+   "name": "longest time with no chunk write acked while one metad of the pair is down for 15 s, -durability s3 (median of 3)",
+   "unit": "s",
+   "before": 15.008,
+   "after": 0.161,
+   "n": 3,
+   "where": "local",
+   "source": "SFS_PAIR_PROC=1 SFS_PAIR_BIN=<sharedfs built at 7df21e161 | 2532f725e> metad.test -test.run 'TestPairProc' (hosts/sharedfs/internal/metad/peerdown_proc_test.go): 2 metad processes -kv mem -peer each other, in-process fake S3, 4 clients of 64 KiB chunks, kill -9 of one metad; runs 15.007/15.026/15.008 vs 0.161/0.348/0.063"
+  },
+  {
+   "name": "longest time with no chunk write acked while one metad of the pair is down for 15 s, -durability peer (median of 3)",
+   "unit": "s",
+   "before": 15.007,
+   "after": 0.169,
+   "n": 3,
+   "where": "local",
+   "source": "same runs, subtest TestPairProcPeerDown/peer; 15.007/15.009/15.007 vs 0.131/0.514/0.169"
+  },
+  {
+   "name": "client chunk writes failed (60 s client give-up) while one metad of the pair is down for 70 s",
+   "unit": "writes",
+   "before": 4,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "SFS_PAIR_PROC=1 SFS_PAIR_DOWN=70s metad.test -test.run 'TestPairProcPeerDown/s3' against each build; before 4 of 8 writes started in the outage failed, after 0 of 4762"
+  },
+  {
+   "name": "longest time with no chunk write acked while one metad of the pair is down for 70 s",
+   "unit": "s",
+   "before": 70.007,
+   "after": 0.299,
+   "n": 1,
+   "where": "local",
+   "source": "same 70 s runs"
+  },
+  {
+   "name": "time from the peer's restart to the pair writing paired again",
+   "unit": "s",
+   "after": 2.016,
+   "n": 6,
+   "where": "local",
+   "source": "TestPairProcPeerDown on 2532f725e, /stats chunks.pair_solo polled every 50 ms; range 1.044 to 2.041 s"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/sharedfs/internal/metad/peerdown_test.go::TestPairSoloWhilePeerDown, TestPairSoloBlackholedPeer, TestPairSoloTakesOverDeferred, TestPairSoloSharedByOrgStores, TestPairSoloFlapBacksOff",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs && go test -race -run 'TestPairSolo' ./internal/metad/",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the switch disabled in putReplicatedM (run on 2532f725e) all five fail: PUT with the peer down answered 503 (peer put: connect: connection refused; peer copy: no answer in time)"
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/peerdown_proc_test.go::TestPairProcPeerDown",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs/internal/metad && SFS_PAIR_PROC=1 go test -run TestPairProc .",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against the base build 7df21e161: writes stalled 15.006 s with the peer down (3 of 3 runs), and with a 70 s outage 4 client writes failed"
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/peerdown_proc_test.go::TestPairProcCrashDuringSwitch",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs/internal/metad && SFS_PAIR_PROC=1 go test -run TestPairProcCrashDuringSwitch .",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/peerdown_test.go::TestPairSoloNotForRefusingPeer, TestPairNoS3WaitsAsBefore, TestPeerLinkAlive; pair_test.go::TestPair*",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/metad/",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_sharedfs.py::volume.shared.chunked_files_round_trip",
+   "kind": "giga",
+   "command": "Mac, a7fc493cc: CP volume routes (ptfs e2e stack, scratch DB) over two metads paired with -peer, -durability s3, local S3 (moto); the check run with the peer up, then with the peer killed: PASS both (runs 20261210T022350-4d0fbb, 20261210T022351-83b284); /stats pair_solo 1, pair_solo_puts 10",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "same stack on the base build ffffdf0c8 (#4218 tip, no solo mode), peer killed: FAIL after 90 s, PUT /d/multi.bin -> 503, peer_fails 138 (run 20261210T022359-38564e)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "2532f725ea6c934bb3e1b5c384336caf8bab8c8f",
+   "result": "pass",
+   "detail": "local process drill on the dev box (not the rig): 3 runs of each process test per build plus one 70 s outage; this build passed every run with 0 failed writes and every acked chunk read back from S3 alone by a fresh metad; crash during the switch (node 0 killed as /stats showed the switch, 66 to 78 chunks taken over, 80 to 112 pending upload) read back 532, 576 and 650 of 532, 576 and 650 acked chunks",
+   "source": ".agentwork/mpd/runs.sh (metad.test -test.run TestPairProc, SFS_PAIR_BIN per build), logs .agentwork/mpd/runs/{base,this}-{1,2,3,70s}.log"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test on the lane with a metad stopped",
+   "why": "the lane's metads are not paired and giga has no way to stop a metad; the giga check above ran against a local pair with the peer killed by hand, and the process tests drive real metads with kill -9"
+  },
+  {
+   "what": "the process tests against MinIO",
+   "why": "no Docker access for this user on the dev box, and running the image's minio binary directly was refused; they ran against the in-process fake S3 (SFS_PAIR_S3 takes a real one)"
+  },
+  {
+   "what": "the pre-prod gate on the PR head",
+   "why": "not run from this session; pairing is off on the lane, so the gate does not reach this path"
+  },
+  {
+   "what": "base -durability peer read-back after the outage",
+   "why": "on the base build the pair did not finish its uploads within the test's 90 s settle window (PUTs answered 503 leave deferred local copies for pairHold, 2 min), so its read-back did not run"
+  }
+ ],
+ "rollback": "Revert the squash commit: a pair answers chunk PUTs 503 again while its peer is down. No format, key or migration change; engages only for metads with -peer and S3.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4218",
+  "https://github.com/kortix-ai/platinum/pull/4228"
+ ]
 }
