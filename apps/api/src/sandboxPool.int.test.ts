@@ -223,6 +223,38 @@ dbTest('a fill that comes up counts at once: the next create claims it before th
   } finally { claim.mockRestore(); }
 });
 
+dbTest("a claim's own writes do not hold the org's admission lock: an admission settles while a claim waits on its writes", async () => {
+  // Prod 2026-12-10, 30 creates at once with 4 pooled: the claims took the org's admission lock first and held it
+  // across their writes (347-503 ms each), so no admission of the burst settled before ~450 ms. Here a claim is
+  // stalled on its sandbox's billing watermark row (another session holds it), and an admission of the same org
+  // must still settle at once.
+  const id = await pooled();
+  const { admitInflight, releaseInflight } = await import('./spawnInflightGate');
+  const hold = intPg(1);
+  await hold.unsafe('BEGIN');
+  await hold`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${id} FOR UPDATE`;
+  const release = setTimeout(() => { void hold.unsafe('COMMIT'); }, 3_000);
+  const caps = { maxTotalCpu: 100_000, maxTotalRamMb: 100_000_000, maxTotalDiskGb: 1_000_000 };
+  const claiming = poolModule.claimPooledSandbox(org, bucketKey(bucket()), {
+    name: null, metadata: {}, createdBy: null, autoStopMinutes: null, autoArchiveDays: null, autoDeleteDays: null,
+    autoResume: true, expiresAt: null, caps,
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 300));   // the claim has its sandbox and waits on the watermark row
+    const t0 = performance.now();
+    const adm = await admitInflight(org, 1000, { cpu: 1, ramMb: 512, diskGb: 2, ...caps });
+    const ms = performance.now() - t0;
+    expect(adm.admitted).toBe(true);
+    expect(ms).toBeLessThan(1_000);                  // the old order: until the watermark row was let go (3 s)
+    if (adm.admitted) await releaseInflight(adm.id);
+  } finally {
+    clearTimeout(release);
+    await hold.unsafe('COMMIT').catch(() => {});
+    await hold.end();
+  }
+  expect((await claiming)?.id).toBe(id);            // the claim still goes through once its writes can
+}, 20_000);
+
 dbTest('a claimed name another live sandbox holds: no claim, and the pooled sandbox stays pooled', async () => {
   const id = await pooled();
   const taken = await makeSandbox(pg, { orgId: org, templateId: tpl }, { state: 'running' });

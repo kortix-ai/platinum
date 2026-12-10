@@ -366,8 +366,7 @@ export type ClaimedRoute = {
 
 /**
  * Takes the oldest ready pooled sandbox of the org's bucket `key` for a create, in one round trip (BEGIN,
- * the org's admission lock, the credit gate, the claim, the room check and COMMIT sent together,
- * db/pipeline.ts): it becomes the caller's sandbox (the claim's fields on it, the pool marks off), its
+ * the claim, the room check under the org's admission lock and COMMIT sent together, db/pipeline.ts): it becomes the caller's sandbox (the claim's fields on it, the pool marks off), its
  * billing watermark moves to now (the sampler never billed it while pooled), and the org must still have
  * room with it counted, as a create's admission requires. Any refusal (none ready, no room, the gate, a
  * name another sandbox of the org holds) fails its statement, so nothing is claimed: null, and the create
@@ -376,7 +375,6 @@ export type ClaimedRoute = {
  */
 export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFields): Promise<Claimed | null> {
   const now = new Date().toISOString();
-  const lock = sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`;
   // The caller's metadata over the fill's own (its reserved keys stay), the pool marks off. A name another
   // live sandbox of the org holds fails the claim (the partial unique index): the regular path answers 409.
   const claim = sql`
@@ -421,11 +419,18 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
   const room = sql`SELECT ${refuseWhen(sql`r.admitted IS NOT TRUE`, sql`'no_room ' || coalesce(r.admitted::text, 'none')`)} AS refused
     FROM (SELECT (SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
       ${f.caps.maxTotalCpu}::bigint, ${f.caps.maxTotalRamMb}::bigint, ${f.caps.maxTotalDiskGb}::bigint) LIMIT 1) AS admitted) r`;
-  const checks: SQL[] = [lock];
+  // THE ORG'S ADMISSION LOCK IS TAKEN BY THE ROOM CHECK, AFTER THE CLAIM: held for the check and the COMMIT,
+  // never across the claim's own writes (a sandboxes row and its billing watermark). It was taken first, so
+  // every admission of the org (sandbox_spawn_admit*) waited out each claim's writes. Prod 2026-12-10, 30
+  // creates at once of a bench org with 4 pooled: the 4 claims took 347-503 ms and no admission of the burst
+  // settled before ~450 ms ([create-timing] admit~ 450-851), against 22 ms alone. Without the lock first, two
+  // claims still never take the same sandbox (FOR UPDATE SKIP LOCKED), and the room check still counts, under
+  // the lock, every admission and claim committed before it plus this claim's own (its own transaction). No
+  // cycle: what holds the lock (an admission, a terminal create, another claim's check) locks no pooled row.
   try {
     return await pipelinedTransaction(db, async (tx) => {
-      const answers = await tx.send([...checks, claim, room], { commit: true });
-      const [row] = answers[checks.length] as Array<{ id: string; host_id: string | null; region: string | null; placed_pool: string | null; pool: string | null; pool_fallback: string | null; billed: number; route?: ClaimedRoute | null }>;
+      const answers = await tx.send([claim, room], { commit: true });
+      const [row] = answers[0] as Array<{ id: string; host_id: string | null; region: string | null; placed_pool: string | null; pool: string | null; pool_fallback: string | null; billed: number; route?: ClaimedRoute | null }>;
       return row?.id ? {
         id: row.id, hostId: row.host_id, region: row.region, placedPool: row.placed_pool, pool: row.pool ?? null, poolFallback: row.pool_fallback ?? null,
         ...(f.withRoute ? { route: row.route ?? null } : {}),
