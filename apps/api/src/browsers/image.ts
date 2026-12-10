@@ -311,6 +311,37 @@ export const CHROMIUM_FLAGS_CAMO3 = camo3(CHROMIUM_FLAGS);
 export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
 
 /**
+ * The lean launch (flags.browser_lean_launch, off by default; an org's browserLeanLaunch, config.ts
+ * browserLeanLaunchEnabled): Chromium switches that cut its own work at each start and that no page can
+ * read. A browser whose create has it gets LEAN_ENV=1 in its env, and its list step (listStep 'lean') writes
+ * the switch list the supervisor picked with these features off beside it, for Chromium to start from.
+ * Without it Chromium gets the switches it had before, byte for byte.
+ *
+ * LEAN_DISABLED_FEATURES: the omnibox's popups as WebUI pages (the classic one and the AI Mode one). Each
+ * Chromium start loads both into a renderer of their own, chrome://omnibox-popup.top-chrome/ and its
+ * omnibox_popup_aim.html, for an address bar no client of a headless browser ever types into; with them
+ * off, no top-chrome WebUI renderer runs at all (Chrome for Testing 155 on Dev, 2026-12-09: /json/list
+ * shows only the page, and no process has --top-chrome-webui). A person typing in a headful browser's
+ * address bar (a live link) gets Chromium's own native popup instead. A page sees nothing of either: it
+ * is browser UI, outside every page, and the fingerprint (switches a page reads, the init script) is
+ * untouched. Measured on Dev (2026-12-09, restores of this template's capture, 2 vCPU, Xeon E5/E3 v3 hosts,
+ * alternated): Chromium's own CPU in the first 10 s of a start 2260 -> 1720 ms p50 (n 10 and 9), 11 -> 10
+ * processes; the WebUI renderer it drops held 63 MB PSS (140 MB RSS) of the browser's 2 GB.
+ */
+export const LEAN_ENV = 'PT_BROWSER_LEAN';
+export const LEAN_DISABLED_FEATURES = ['WebUIOmniboxPopup', 'WebUIOmniboxAimPopup'] as const;
+const lean = (flags: readonly string[]) => {
+  if (!flags.some((f) => f.startsWith('--disable-features='))) throw new Error('lean: no --disable-features= switch to add to');
+  return flags.map((f) => (f.startsWith('--disable-features=') ? `${f},${LEAN_DISABLED_FEATURES.join(',')}` : f));
+};
+export const CHROMIUM_FLAGS_LEAN = lean(CHROMIUM_FLAGS);
+export const CHROMIUM_FLAGS_CAMO3_LEAN = lean(CHROMIUM_FLAGS_CAMO3);
+export const HEADFUL_FLAGS_LEAN = lean(HEADFUL_FLAGS);
+export const HEADFUL_FLAGS_CAMO3_LEAN = lean(HEADFUL_FLAGS_CAMO3);
+for (const f of [...CHROMIUM_FLAGS_LEAN, ...HEADFUL_FLAGS_CAMO3_LEAN]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+listStep('lean', LEAN_ENV, `[ "$${LEAN_ENV}" = 1 ]`, `s/--disable-features=[^ ]*/&,${LEAN_DISABLED_FEATURES.join(',')}/`);
+
+/**
  * The page every Chromium start opens, headless or headful, full or restricted CDP. Without one,
  * Chromium opens its New Tab page, which the image's managed policy sends to
  * https://start.duckduckgo.com/ (NewTabPageLocation): a network load at every start, through the

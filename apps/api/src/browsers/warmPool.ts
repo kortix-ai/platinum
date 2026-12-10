@@ -36,6 +36,7 @@ import { creditGateBlockReason, creditGateRefusal } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialOverride, residentialPaidRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
+import { browserLeanLaunchEnabled } from '../config';
 import { ulid } from 'ulid';
 import { spawnFewerRoundTripsEnabled } from '../config';
 import { creditGateCached } from '../creditGateCache';
@@ -170,6 +171,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
+    // The lean launch picks Chromium's switch list at each start, from the env the fill was made with.
+    ...(browserLeanLaunchEnabled(orgId) ? { lean: 1 } : {}),
     // The place its fingerprints are drawn for, with no proxy (poolPlace.ts): another place, another browser.
     ...(b.place ? { place: [b.place.country ?? '', b.place.locale ?? '', b.place.timezone ?? ''] } : {}),
     // The release: what the create path applies at a create (the fingerprint's drawing, the launch

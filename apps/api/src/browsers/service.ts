@@ -76,6 +76,8 @@ import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGat
 import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
 import { solverConfigured } from './captchaSolver';
+import { LEAN_ENV } from './image';
+import { browserLeanLaunchEnabled } from '../config';
 import { inFlightOnce } from './inflight';
 import { waitForCdp } from './cdpWait';
 import { finishRecording, reassertHandoffHold, recorderSettings, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
@@ -1717,6 +1719,9 @@ async function initializeSteps(
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
       ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),
+      // The lean launch (flags.browser_lean_launch, the org's browserLeanLaunch): the supervisor starts Chromium
+      // from the lean switch list (image.ts LEAN_ENV) at every start of the box.
+      ...(browserLeanLaunchEnabled(auth.orgId) ? { [LEAN_ENV]: '1' } : {}),
       // Reduced motion (flags.browser_reduced_motion, the org's browserReducedMotion): read at the create.
       ...(browserReducedMotionEnabled(auth.orgId) ? { [REDUCED_MOTION_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
