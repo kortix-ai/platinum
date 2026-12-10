@@ -3316,14 +3316,24 @@ async function billFromHandOut(id: string, sandboxId: string | null, at: Date): 
 }
 
 /**
+ * startHeldBilling's read: the handed-out browsers whose watermark is still held and open. It reads
+ * the held, open watermarks along sandbox_billing_watermark_held_open_idx
+ * (migrations/2026-12-10-billing-watermark-held-open-index.sql), a few rows, so keep its predicate
+ * (held IS TRUE AND finalized_at IS NULL) in step. Before that index it walked every open watermark
+ * (78k on prod EU 2026-12-10, each a heap row of a 248 MB table, for the held flag) and usually found
+ * none: 12-19 s of IO/DataFileRead every minute, plus the background lane's hedged copy.
+ */
+export const heldBillingSql = () => sql`
+    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id
+     WHERE b.ready_at IS NOT NULL AND w.held IS TRUE AND w.finalized_at IS NULL
+     LIMIT 100`;
+
+/**
  * The browsers handed out whose sandbox is still held (a start that failed in billFromHandOut, or a
  * control plane that stopped between the ready mark and it): billing started from their ready mark.
  */
 export async function startHeldBilling(): Promise<string[]> {
-  const rows = await db.execute(sql`
-    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id
-     WHERE b.ready_at IS NOT NULL AND w.held IS TRUE AND w.finalized_at IS NULL
-     LIMIT 100`) as unknown as { id: string; sandbox_id: string; ready_at: Date | string }[];
+  const rows = await db.execute(heldBillingSql()) as unknown as { id: string; sandbox_id: string; ready_at: Date | string }[];
   const started: string[] = [];
   for (const r of rows) {
     if (await startBilling(r.sandbox_id, new Date(r.ready_at)).catch(() => false)) started.push(r.id);
