@@ -15,7 +15,7 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 import { K, cfgJson, loadConfig, setConfig, __resetPolicyForTest } from '../config';
 import { meterSharedfs, resetMeterRoomsForTests, ROOM_REUSE_MS } from './sharedfsMeter';
-import { orgStoredBytes, recordSweep } from './service';
+import { orgStoredBytes, orgStoredExactMarked, orgStoredFromMark, recordSweep, resetOrgGrowthForTests, settleOrgGrowthForTests } from './service';
 
 const ACTOR = 'sharedfsMeter.int';
 const GIB = 1024 ** 3;
@@ -105,14 +105,14 @@ dbTest('a shared volume gets its counters, its bill and its quota; the block swe
 // Prod 2026-12-10: the room's exact read took 14-26 s for an org of ~31k volumes, every pass, with no
 // snapshot to stand in (its read timed out, and these bills retire one anyway). An org far from its budget
 // keeps the room an earlier pass read; what this meter bills comes off it, so the room it keeps is what is left.
-dbTest('without a bound, the room is read exactly once per ROOM_REUSE_MS, and the meter\'s own bills come off it', async () => {
+dbTest('without a bound, the room is read exactly once per ROOM_REUSE_MS, and the meter\'s own bills count against it', async () => {
   resetMeterRoomsForTests();
   await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${ORG}`;
   await pg!`DELETE FROM volumes WHERE org_id = ${ORG}`;
   await pg!`DELETE FROM volume_org_usage WHERE org_id = ${ORG}`;
   const c = await volume('c', 'sharedfs', 100);
   let exact = 0;
-  const reads = { bound: async () => null, exact: async (orgId: string) => { exact++; return orgStoredBytes(orgId); } };
+  const reads = { bound: async () => null, exact: async (orgId: string) => { exact++; return orgStoredExactMarked(orgId); }, fromMark: orgStoredFromMark };
   let stored = 100 * MIB;
   const asked: number[] = [];
   const batch = async (items: Array<{ id: string; max_bytes?: number }>) => {
@@ -145,7 +145,7 @@ dbTest('an org under a tenth of its budget left is read exactly on every pass', 
   await pg!`DELETE FROM volume_org_usage WHERE org_id = ${ORG}`;
   const d = await volume('d', 'sharedfs', 100);
   let exact = 0;
-  const reads = { bound: async () => null, exact: async (orgId: string) => { exact++; return orgStoredBytes(orgId); } };
+  const reads = { bound: async () => null, exact: async (orgId: string) => { exact++; return orgStoredExactMarked(orgId); }, fromMark: orgStoredFromMark };
   const stored = 950 * MIB;
   const batch = async () => ({ volumes: { [d]: { files: 1, bytes: stored, stored, stored_exact: true, exists: true } }, errors: {} }) as any;
   const t0 = Date.now();
@@ -153,4 +153,96 @@ dbTest('an org under a tenth of its budget left is read exactly on every pass', 
   await meterSharedfs({ batch, reads, now: t0 + 60_000 });
   await meterSharedfs({ batch, reads, now: t0 + 120_000 });
   expect(exact).toBe(3);
+});
+
+// THE KEPT READ IS THE USED BYTES, BROUGHT UP TO DATE, NOT A ROOM. These run the meter's own reads (no stand-ins), with
+// no growth snapshot to answer first (cleared before each pass), as the org of ~31k volumes had none.
+async function setBudget(gib: number): Promise<void> {
+  const overrides = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  await setConfig(K.ORG_OVERRIDES, { ...overrides, [ORG]: { volMaxStoredGiB: gib } }, ACTOR);
+  await loadConfig();
+}
+async function passWithoutBound(batch: (items: any[]) => Promise<any>, now: number): Promise<void> {
+  await settleOrgGrowthForTests();
+  resetOrgGrowthForTests();
+  await meterSharedfs({ batch, now });
+}
+async function freshOrg(): Promise<void> {
+  resetMeterRoomsForTests();
+  await pg!`DELETE FROM volume_commit_intents WHERE org_id = ${ORG}`;
+  await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${ORG}`;
+  await pg!`DELETE FROM volumes WHERE org_id = ${ORG}`;
+  await pg!`DELETE FROM volume_org_usage WHERE org_id = ${ORG}`;
+}
+
+dbTest('a budget lowered while a read is kept applies at once: the quota is the new budget\'s room', async () => {
+  await freshOrg();
+  try {
+    await setBudget(10_000);
+    const big = await volume('big', 'sharedfs', 2_000);
+    const stored = 40 * GIB;
+    const asked: number[] = [];
+    const batch = async (items: Array<{ id: string; max_bytes?: number }>) => {
+      for (const i of items) if (i.id === big) asked.push(i.max_bytes!);
+      return { volumes: { [big]: { files: 1, bytes: stored, stored, stored_exact: true, exists: true } }, errors: {} } as any;
+    };
+    const t0 = Date.now();
+    await passWithoutBound(batch, t0);
+    expect(asked.at(-1)).toBe(2_000 * GIB); // its size: the 10,000 GiB budget is far
+    await setBudget(100);
+    await passWithoutBound(batch, t0 + 60_000);
+    // 40 GiB stored of 100: 60 GiB of room, so the volume holds its 40 and 60 more. Not the old budget's 9,960.
+    expect(asked.at(-1)).toBe(40 * GIB + 60 * GIB);
+  } finally {
+    await setBudget(1);
+  }
+});
+
+/** An org with a 100 GiB budget, a shared volume storing 1 GiB and a block volume; one pass made (an exact read kept). */
+async function keptWithBlockVolume(): Promise<{ b: string; asked: number[]; batch: (items: any[]) => Promise<any>; t0: number }> {
+  await freshOrg();
+  await setBudget(100);
+  const s = await volume('s', 'sharedfs', 100);
+  const b = await volume('b', 'block', 100);
+  const asked: number[] = [];
+  const stored = 1 * GIB;
+  const batch = async (items: Array<{ id: string; max_bytes?: number }>) => {
+    for (const i of items) if (i.id === s) asked.push(i.max_bytes!);
+    return { volumes: { [s]: { files: 1, bytes: stored, stored, stored_exact: true, exists: true } }, errors: {} } as any;
+  };
+  const t0 = Date.now();
+  await passWithoutBound(batch, t0);
+  expect(asked.at(-1)).toBe(100 * GIB);
+  return { b, asked, batch, t0 };
+}
+
+dbTest('uploads made while a read is kept take the room they use', async () => {
+  try {
+    const { b, asked, batch, t0 } = await keptWithBlockVolume();
+    // a block volume's commit uploads 20 GiB after the kept read
+    const c = `vc_sm_${RUN}_up`;
+    await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written, stats, created_at)
+              VALUES (${c}, ${b}, ${ORG}, NULL, false, 'side', 'sandbox', ${'vm_sm_' + RUN}, ${'img_' + c}, ${'idx_' + c}, ${20 * GIB}, true,
+                      ${pg!.json({ uploadedBytes: 20 * GIB })}, now())`;
+    await passWithoutBound(batch, t0 + 60_000);
+    expect(asked.at(-1)).toBe(1 * GIB + (100 - 1 - 20) * GIB);
+    expect(await orgStoredBytes(ORG)).toBe(21 * GIB); // the exact read agrees: 1 GiB billed, 20 uploaded
+  } finally {
+    await setBudget(1);
+  }
+});
+
+dbTest('reservations made while a read is kept take the room they hold', async () => {
+  try {
+    const { b, asked, batch, t0 } = await keptWithBlockVolume();
+    // a write on the block volume reserves 10 GiB after the kept read
+    await pg!`INSERT INTO volume_commit_intents (id, volume_id, org_id, host_id, commit_id, state, lease_expires_at, pending_bytes)
+              VALUES (${`vci_sm_${RUN}`}, ${b}, ${ORG}, 'host_sm', ${`vc_sm_${RUN}_next`}, 'active', now() + interval '1 hour', ${10 * GIB})`;
+    await passWithoutBound(batch, t0 + 60_000);
+    expect(asked.at(-1)).toBe(1 * GIB + (100 - 1 - 10) * GIB);
+    expect(await orgStoredBytes(ORG)).toBe(11 * GIB); // the exact read agrees: 1 GiB billed, 10 reserved
+  } finally {
+    await pg!`DELETE FROM volume_commit_intents WHERE org_id = ${ORG}`;
+    await setBudget(1);
+  }
 });

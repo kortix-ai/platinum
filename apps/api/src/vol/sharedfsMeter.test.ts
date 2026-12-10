@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { billedBytes, billMoves, orgRoom, quotaItem, registerSharedfsOrg, resetMeterRoomsForTests, ROOM_REUSE_MS, roomReusable, sharedfsQuota } from './sharedfsMeter';
+import { billedBytes, billMoves, orgRoom, quotaItem, registerSharedfsOrg, resetMeterRoomsForTests, ROOM_REUSE_MS, sharedfsQuota } from './sharedfsMeter';
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -51,43 +51,53 @@ describe('sharedfs meter', () => {
   });
 
   // Prod 2026-12-10: the exact read took 14-26 s for an org of ~31k volumes, once a minute (plus a hedged copy).
-  test('without a bound, an org far from its budget keeps its room for ROOM_REUSE_MS; near it, or later, it reads exactly', async () => {
+  test('without a bound, an exact read is kept for ROOM_REUSE_MS and brought up to date each pass; near the line, or later, it is read again', async () => {
     resetMeterRoomsForTests();
     const cap = 100 * GIB;
-    let stored = 40 * GIB;
+    let stored = 40 * GIB;   // what the database holds now, as the kept read brings it up to date
     let bound: number | null = null;
-    let exact = 0;
-    const reads = { bound: async () => bound, exact: async () => { exact++; return stored; } };
+    let exact = 0, marks = 0;
+    const mark = { cutoff: '2026-12-10T14:40:00Z', growth: 0 };
+    const reads = {
+      bound: async () => bound,
+      exact: async () => { exact++; return { bytes: stored, mark }; },
+      fromMark: async (_o: string, m: typeof mark) => { expect(m).toBe(mark); marks++; return stored; },
+    };
     const t0 = 1_000_000;
     expect(await orgRoom('org_far', cap, t0, reads)).toBe(60 * GIB);
     expect(exact).toBe(1);
-    stored = 45 * GIB; // block uploads since: not seen until the next exact read
-    expect(await orgRoom('org_far', cap, t0 + 60_000, reads)).toBe(60 * GIB);
-    expect(await orgRoom('org_far', cap, t0 + ROOM_REUSE_MS - 1, reads)).toBe(60 * GIB);
-    expect(exact).toBe(1);
-    expect(await orgRoom('org_far', cap, t0 + ROOM_REUSE_MS, reads)).toBe(55 * GIB);
+    stored = 45 * GIB; // uploads, reservations, bills since: the kept read sees them
+    expect(await orgRoom('org_far', cap, t0 + 60_000, reads)).toBe(55 * GIB);
+    expect(await orgRoom('org_far', cap, t0 + ROOM_REUSE_MS - 1, reads)).toBe(55 * GIB);
+    expect([exact, marks]).toEqual([1, 2]);
+    // the budget as it is now: lowered to 48 GiB, 3 GiB left, under a tenth: read exactly
+    expect(await orgRoom('org_far', 48 * GIB, t0 + 120_000, reads)).toBe(3 * GIB);
     expect(exact).toBe(2);
-    // a bound, when there is one, is used as before and costs no exact read
+    // ROOM_REUSE_MS after the last exact read: read again
+    expect(await orgRoom('org_far', cap, t0 + 120_000 + ROOM_REUSE_MS, reads)).toBe(55 * GIB);
+    expect(exact).toBe(3);
+    // a bound, when there is one, is used as before and costs neither read
     bound = 50 * GIB;
-    expect(await orgRoom('org_far', cap, t0 + ROOM_REUSE_MS + 1, reads)).toBe(50 * GIB);
-    expect(exact).toBe(2);
-
-    // near the line (under a tenth of the budget left): every pass reads exactly, as before
-    bound = null;
-    stored = 95 * GIB;
-    expect(await orgRoom('org_near', cap, t0, reads)).toBe(5 * GIB);
-    expect(await orgRoom('org_near', cap, t0 + 60_000, reads)).toBe(5 * GIB);
-    expect(exact).toBe(4);
+    expect(await orgRoom('org_far', cap, t0 + 120_000 + ROOM_REUSE_MS + 1, reads)).toBe(50 * GIB);
+    expect([exact, marks]).toEqual([3, 3]); // the 48 GiB pass brought the kept read up to date before it read again
   });
 
-  test('a room is reused only while it is young and at least a tenth of the budget', () => {
-    const cap = 10 * GIB;
-    expect(roomReusable(undefined, cap, 0)).toBe(false);
-    expect(roomReusable({ room: GIB, at: 0 }, cap, ROOM_REUSE_MS - 1)).toBe(true);
-    expect(roomReusable({ room: GIB, at: 0 }, cap, ROOM_REUSE_MS)).toBe(false);
-    expect(roomReusable({ room: GIB - 1, at: 0 }, cap, 1)).toBe(false);
-    expect(roomReusable({ room: -GIB, at: 0 }, cap, 1)).toBe(false);
-    // a clock that went back: read again
-    expect(roomReusable({ room: GIB, at: 10 }, cap, 5)).toBe(false);
+  test('a kept read whose cutoff left the uploads window, or a clock that went back, is read exactly', async () => {
+    resetMeterRoomsForTests();
+    let exact = 0;
+    let fresh = true;
+    const reads = {
+      bound: async () => null,
+      exact: async () => { exact++; return { bytes: 10 * GIB, mark: { cutoff: 'x', growth: 0 } }; },
+      fromMark: async () => (fresh ? 10 * GIB : null),
+    };
+    await orgRoom('org_x', 100 * GIB, 1_000_000, reads);
+    await orgRoom('org_x', 100 * GIB, 1_060_000, reads);
+    expect(exact).toBe(1);
+    fresh = false;
+    await orgRoom('org_x', 100 * GIB, 1_120_000, reads);
+    expect(exact).toBe(2);
+    await orgRoom('org_x', 100 * GIB, 1_000_000, reads); // before the kept read's time
+    expect(exact).toBe(3);
   });
 });

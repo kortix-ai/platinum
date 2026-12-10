@@ -24,17 +24,16 @@
 // stored-bytes budget still has room for. The org's room is read once per
 // pass, so several volumes of one org filling at once can take it past its
 // budget by what they write within a pass (about a minute), as block volume
-// mount commits can (assertStoredBudget never refuses those). An org far from
-// its budget keeps the room an earlier pass read, for up to ROOM_REUSE_MS
-// (orgRoom below): there the line is out of reach in that time.
+// mount commits can (assertStoredBudget never refuses those). Without a
+// growth snapshot, an org's exact read is kept for up to ROOM_REUSE_MS and
+// brought up to date by a cheap read on each pass (orgRoom below).
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volLimits } from '../config';
 import { PT_REGION } from '../cpRegion';
-import { retentionDb } from '../retentionDb';
 import { volumeSizeCap } from './limits';
-import { orgStoredBytes, orgStoredUpperBound } from './service';
+import { orgStoredBytes, orgStoredExactMarked, orgStoredFromMark, orgStoredUpperBound, type OrgStoredMark } from './service';
 import { sfsMeterBatch, sharedfsFilesConfigured, type SfsMeter } from './sharedfsFiles';
 
 type Tx = any;
@@ -90,59 +89,63 @@ export function billedBytes(m: SfsMeter): number {
 /**
  * AN ORG'S ROOM, WITHOUT AN EXACT READ ON EVERY PASS.
  *
- * The exact read (orgStoredBytes) sums every counted volume's uploads since its
- * sweep. Prod 2026-12-10, an org with ~31k counted volumes whose block sweep had
- * not landed in 9 days: 14-26 s of IO/DataFileRead each, every pass (once a
- * minute), and on the background lane the 5 s hedge sent it a second time
- * beside the first: about half of every minute with one of them running. Its
- * growth snapshot never stood in for it: the snapshot's own read hit the 30 s
- * statement timeout, and this meter's bills move the org's swept bytes every
- * pass, which retires a snapshot anyway (vol/service.ts orgStoredBound).
+ * The exact read (orgStoredBytes' measure) sums every counted volume's uploads
+ * since its sweep. Prod 2026-12-10, an org with ~31k counted volumes whose
+ * block sweep had not landed in 9 days: 14-26 s of IO/DataFileRead each, every
+ * pass (once a minute), and on the background lane the 5 s hedge sent it a
+ * second time beside the first: about half of every minute with one of them
+ * running. Its growth snapshot never stood in for it: the snapshot's own read
+ * hit the 30 s statement timeout, and this meter's bills move the org's swept
+ * bytes every pass, which retires a snapshot anyway (vol/service.ts
+ * orgStoredBound).
  *
- * So the bound is tried first, as before, and without one the room an earlier
- * pass read is kept while it is younger than ROOM_REUSE_MS and at least
- * ROOM_REUSE_MIN_FRACTION of the budget. Each pass takes off what its own bills
- * added to the org's stored bytes, so the room never counts the shared volumes'
- * growth as free. What is left out until the next exact read is the block
- * volumes' uploads in that time, against a room of a tenth of the budget or more.
- * Nearer the line, or older, the pass reads exactly, as it always did, on the
- * background client (retentionDb.ts: one connection, never hedged), as the
- * budget alerts do (storedBudgetAlerts.ts).
+ * So the bound is tried first, as before. Without one, the org's last exact
+ * read is kept for ROOM_REUSE_MS as a mark (vol/service.ts OrgStoredMark): its
+ * growth up to a cutoff. Each pass adds what the database says now: the swept
+ * bytes (this meter's own bills included), the uploads after the cutoff, and
+ * the open reservations, the cheap reads orgStoredBound makes. That is never
+ * below the exact number (orgStoredFromMark), so a kept read never overstates
+ * the room, and it is the used bytes that are kept, not a room: a budget
+ * changed since is applied as it is now. A room under ROOM_REUSE_MIN_FRACTION
+ * of the budget, or a mark too old, is read exactly, as every pass did.
+ *
+ * The exact read runs in a READ ONLY transaction: it holds one connection of
+ * the pool that serves it (the background lane, outside a request) for its
+ * seconds, nothing is queued behind it there, and a statement in a transaction
+ * is never hedged (db/readOnlyRetry.ts). Not on retentionDb: that client's one
+ * connection also runs the growth snapshot reads, which for this org time out
+ * at 30 s, and the pass would wait behind them.
  */
 export const ROOM_REUSE_MS = 10 * 60_000;
 export const ROOM_REUSE_MIN_FRACTION = 0.1;
-type Room = { room: number; at: number };
-const rooms = new Map<string, Room>();
-/** Tests only: forget every org's room. */
-export function resetMeterRoomsForTests(): void { rooms.clear(); }
+type Kept = { mark: OrgStoredMark; at: number };
+const kept = new Map<string, Kept>();
+/** Tests only: forget every org's kept read. */
+export function resetMeterRoomsForTests(): void { kept.clear(); }
 
-/** Whether a room read earlier can stand in for an exact read now: young, and far from the line. */
-export function roomReusable(r: Room | undefined, cap: number, now: number): r is Room {
-  return !!r && now - r.at >= 0 && now - r.at < ROOM_REUSE_MS && r.room >= cap * ROOM_REUSE_MIN_FRACTION;
-}
-
-export type RoomReads = { bound: (orgId: string) => Promise<number | null>; exact: (orgId: string) => Promise<number> };
+export type RoomReads = {
+  bound: (orgId: string) => Promise<number | null>;
+  exact: (orgId: string) => Promise<{ bytes: number; mark: OrgStoredMark }>;
+  fromMark: (orgId: string, mark: OrgStoredMark) => Promise<number | null>;
+};
 const ROOM_READS: RoomReads = {
   bound: (orgId) => orgStoredUpperBound(orgId),
-  exact: (orgId) => orgStoredBytes(orgId, retentionDb()),
+  exact: (orgId) => db.transaction((tx: Tx) => orgStoredExactMarked(orgId, tx), { accessMode: 'read only' }),
+  fromMark: (orgId, mark) => orgStoredFromMark(orgId, mark),
 };
 
-/** What the org's stored-bytes budget `cap` has left, for this pass. */
+/** What the org's stored-bytes budget `cap` (as it is now) has left, for this pass. */
 export async function orgRoom(orgId: string, cap: number, now: number, reads: RoomReads = ROOM_READS): Promise<number> {
   const bound = await reads.bound(orgId);
-  if (bound !== null) { rooms.set(orgId, { room: cap - bound, at: now }); return cap - bound; }
-  // A kept room keeps its age: it is read exactly again ROOM_REUSE_MS after it was.
-  const kept = rooms.get(orgId);
-  if (roomReusable(kept, cap, now)) return kept.room;
-  const room = cap - await reads.exact(orgId);
-  rooms.set(orgId, { room, at: now });
-  return room;
-}
-
-/** The org's stored bytes grew by `bytes` since its room was read (this pass's own bills): never a room above what is left. */
-function roomTaken(orgId: string, bytes: number): void {
-  const r = rooms.get(orgId);
-  if (r && bytes > 0) r.room -= bytes;
+  if (bound !== null) return cap - bound;
+  const k = kept.get(orgId);
+  if (k && now - k.at >= 0 && now - k.at < ROOM_REUSE_MS) {
+    const used = await reads.fromMark(orgId, k.mark);
+    if (used !== null && cap - used >= cap * ROOM_REUSE_MIN_FRACTION) return cap - used;
+  }
+  const exact = await reads.exact(orgId);
+  kept.set(orgId, { mark: exact.mark, at: now });
+  return cap - exact.bytes;
 }
 
 export type MeterPass = { volumes: number; measured: number; billed: number; busy: number; errors: number };
@@ -156,7 +159,7 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
   const batch = opts.batch ?? sfsMeterBatch;
   if (!opts.batch && !sharedfsFilesConfigured()) return out;
   const now = opts.now ?? Date.now();
-  for (const [orgId, r] of rooms) if (!(now - r.at < ROOM_REUSE_MS)) rooms.delete(orgId);
+  for (const [orgId, k] of kept) if (!(now - k.at < ROOM_REUSE_MS)) kept.delete(orgId);
   const room = new Map<string, number | null>();
   let after = '';
   for (;;) {
@@ -190,11 +193,8 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
       .filter((b) => b.moves);
     if (bills.length) {
       const r = await recordSharedfsBill(bills);
-      out.billed += r.written.length;
+      out.billed += r.billed;
       out.busy += r.busy;
-      const rowOf = new Map(rows.map((x) => [x.id, x]));
-      const billOf = new Map(bills.map((b) => [b.id, b.bytes]));
-      for (const id of r.written) roomTaken(rowOf.get(id)!.org_id, billOf.get(id)! - Number(rowOf.get(id)!.unique_bytes));
     }
     if (rows.length < PAGE) break;
   }
@@ -206,13 +206,13 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
  * in id order SKIP LOCKED, and a volume whose open billing interval the meter
  * (sampleVolumeBilling) holds is left for the next pass, never waited on.
  */
-async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): Promise<{ written: string[]; busy: number }> {
+async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): Promise<{ billed: number; busy: number }> {
   return db.transaction(async (tx: Tx) => {
     await tx.execute(sql`SELECT set_config('platinum.billing_at', date_trunc('milliseconds', clock_timestamp())::text, true)`);
     const ids = bills.map((b) => b.id).sort();
     const inIds = sql.join(ids.map((id) => sql`${id}`), sql`, `);
     const got = (await tx.execute(sql`SELECT id FROM volumes WHERE id IN (${inIds}) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED`) as Array<{ id: string }>).map((r) => r.id);
-    if (!got.length) return { written: [], busy: ids.length };
+    if (!got.length) return { billed: 0, busy: ids.length };
     const inGot = sql.join(got.map((id) => sql`${id}`), sql`, `);
     const open = (await tx.execute(sql`SELECT DISTINCT resource_id AS id FROM volume_billing_intervals
       WHERE source_kind = 'volumes' AND resource_id IN (${inGot}) AND ended_at IS NULL`) as Array<{ id: string }>).map((r) => r.id);
@@ -227,7 +227,7 @@ async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): 
           FROM jsonb_to_recordset(${JSON.stringify(write)}::jsonb) AS x(id text, bytes bigint)
          WHERE v.id = x.id AND v.fs_type = 'sharedfs' AND v.deleted_at IS NULL`);
     }
-    return { written: write.map((b) => b.id), busy: ids.length - write.length };
+    return { billed: write.length, busy: ids.length - write.length };
   });
 }
 
