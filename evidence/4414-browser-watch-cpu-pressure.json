@@ -1,0 +1,123 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-watch-cpu-pressure",
+ "pr": 4414,
+ "commit": "aa8ec56c52456238d70c1925cf21b52c427e6d34",
+ "claim": "23 browsers at once on one Dev host: the guest watch restarted a late CDP proxy 7 times and failed 16 of 207 benchmark loops; with this change 0 restarts, 0 of 207.",
+ "metrics": [
+  {
+   "name": "23 browsers at once, benchmark loops that failed (the client's connection dropped by a proxy restart)",
+   "unit": "loops",
+   "before": 16,
+   "after": 0,
+   "n": 207,
+   "where": "dev",
+   "source": "c25w.sh c25w.jsonl 70 main var main var main var (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's watch (wswap.sh: the image's watch.sh or this commit's, the running watch restarted beside the same Chromium), then all 23 run the benchmark's 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge; failed = page or connection closed under the loop"
+  },
+  {
+   "name": "23 browsers at once, CDP proxy restarts by the guest watch",
+   "unit": "restarts",
+   "before": 7,
+   "after": 0,
+   "n": 69,
+   "where": "dev",
+   "source": "c25w.sh c25w.jsonl 70 main var main var main var (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's watch (wswap.sh: the image's watch.sh or this commit's, the running watch restarted beside the same Chromium), then all 23 run the benchmark's 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge; grep -c 'has not answered' /var/log/pt-app.log in each guest before and after each phase (3+4+0 on main's watch)"
+  },
+  {
+   "name": "a stopped CDP proxy (SIGSTOP) on an idle guest, seconds until the watch restarts it",
+   "unit": "s",
+   "before": 33,
+   "after": 33,
+   "n": 1,
+   "where": "dev",
+   "source": "bash /opt/pw/hang.sh var|main in one Dev guest (cpu some avg10 2%): SIGSTOP the proxy, poll pgrep each second until its pid changes; both log 'has not answered for 6 checks in a row'"
+  },
+  {
+   "name": "the watch's own CPU on an idle guest, its probes included",
+   "unit": "ms per 120 s",
+   "before": 1213.0,
+   "after": 1323.0,
+   "n": 3,
+   "where": "dev",
+   "source": "bash /opt/pw/wcost.sh main|var 120 in one idle Dev guest, alternating main var var main var main (utime+stime+cutime+cstime of the running watch over 120 s): main 1070, 1310, 1260; this one 1240, 1400, 1330 (ranges overlap; the reads it adds cost 0.135 ms an ask, below)"
+  },
+  {
+   "name": "what the watch adds to each ask on an idle guest: its /proc/stat and /proc/pressure/cpu reads (bash builtins)",
+   "unit": "ms",
+   "before": 0,
+   "after": 0.135,
+   "n": 1000,
+   "where": "dev",
+   "source": "bash -c 'time (for i in $(seq 1 1000); do read -r x u ni sy id io ir so sl _ </proc/stat; done)' and the same loop over /proc/pressure/cpu, in one Dev guest: 68 + 67 ms for 1000 each; the /dev/tcp connect runs only after an ask with no answer (1.1 ms)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/image.test.ts::the watch under CPU starvation > cpu pressure: a proxy that takes connections and does not answer is held for six asks and more, and says why once",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts (bun 1.4.2, in a Dev sandbox): 55 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's image.ts: Expected 0, Received 2 (the old watch called curl and pkill: its restart)"
+  },
+  {
+   "id": "apps/api/src/browsers/image.test.ts::the watch under CPU starvation > steal the guest's own pressure does not see: the same proxy is held too",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts: pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's image.ts: Expected 0, Received 2"
+  },
+  {
+   "id": "apps/api/src/browsers/image.test.ts::the watch under CPU starvation > an idle guest: six asks with no answer restart, as before",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts: pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_watch_starved.py::browsers.watch_holds_late_proxy",
+   "kind": "giga",
+   "command": "watch_on_dev.py (scratch, in a Dev sandbox): the check's steps (four busy loops in the guest, the proxy stopped 45 s, then let go) and verdict() against a Dev browser running this commit's watch: PASS (proxy pid 727 kept, held line logged, Chrome/155.0.8059.84 through the CDP URL). Lane: giga.py run --check browsers.watch_holds_late_proxy",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against a Dev browser running the image's watch: FAIL the watch restarted the late proxy under CPU starvation (pid 7495 -> 14416)"
+  },
+  {
+   "id": "verify/giga/test_browsers_watch_starved.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_watch_starved test_serial_pool: Ran 28 tests, OK",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "aa8ec56c52456238d70c1925cf21b52c427e6d34",
+   "result": "pass",
+   "detail": "this commit's watch.sh (rendered from image.ts) swapped into 23 Dev browsers of the author's own org on one host, alternating with the image's own: 0 restarts and 0 failed loops in 207 against 7 and 16; an idle stopped proxy restarted after 33 s by both; the new check's steps PASS against this watch and FAIL against the image's",
+   "source": "c25w.sh c25w.jsonl 70 main var main var main var (scratch c25run.js): 23 Dev browsers on one host (Xeon E5-2640 v3, 32 threads), 2 online vCPUs each, managed US proxy; per phase every guest runs the arm's watch (wswap.sh: the image's watch.sh or this commit's, the running watch restarted beside the same Chromium), then all 23 run the benchmark's 10-action loop 3 times at once; client Playwright 1.60, ~18 ms RTT from the Dev edge"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate and browsers.watch_holds_late_proxy on this PR head's lane",
+   "why": "Not run by hand: the bench lane runs the head with the release's verify/giga, which includes the new check, before merge."
+  },
+  {
+   "what": "25 browsers at once, and an EPYC 7452 host",
+   "why": "The org's 160 GB RAM pool held 23 of its 4 GB browsers (2 vCPUs taken offline in each guest), and Dev has no EPYC 7452."
+  },
+  {
+   "what": "Prod, on a CPU-saturated host",
+   "why": "No deploy: Dev runs main, so each arm swapped its watch.sh into Dev browsers; the watch reaches Prod with the next browser template after a release."
+  }
+ ],
+ "rollback": "Revert the PR: the next browser template build ships the previous watch. No migration, no API change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4414",
+  "apps/api/src/browsers/image.ts",
+  "verify/giga/checks_browsers_watch_starved.py"
+ ]
+}
