@@ -8,6 +8,7 @@
 // CDP URL, and a status read off the sandbox's state.
 
 import { createHash } from 'node:crypto';
+import type { CreateCommit } from '../createCommit';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, asc, count, desc, eq, inArray, isNotNull, isNull, like, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
@@ -41,14 +42,14 @@ import { getAdminOrgId, type AuthCtx } from '../auth';
 import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
 import { auditRaw } from '../audit';
 import { LIST_STEP_ENVS } from './image';
-import { blockRecoveryCloudflareEnabled, blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
+import { blockRecoveryCloudflareEnabled, blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserReducedMotionEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   browserSpec, DEFAULT_BROWSER_VCPU, type BrowserVcpu,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  ACTION_SPEED_ENV, REDUCED_MOTION_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
@@ -1040,6 +1041,9 @@ async function withAuto(auth: AuthCtx, input: CreateInput): Promise<CreateInput>
  *  handed out stops and deletes what it made (abandon). */
 export async function createBrowser(
   auth: AuthCtx, input: CreateInput, idemKey: string | null, clientSignal?: AbortSignal,
+  // The route's point of no return (createCommit.ts): set once a warm-pool claim or this browser's row
+  // may have reached the database. Before it, a database failure answers 503 retryable.
+  commit?: CreateCommit,
 ): Promise<{ status: 200 | 201; body: any }> {
   const t0 = Date.now();
   // Cost guardrails (limits.ts): a policy needs its duration, and a create that names no idle
@@ -1149,7 +1153,10 @@ export async function createBrowser(
   // A claim meets the admission a cold create's sandbox create would (warmPool.ts poolAdmits): refused,
   // the create takes the regular path, which answers with its own code (402, 403, 429...).
   if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin', true, fast)) {
-    const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal, fast ? { managed: !!bucket.country } : undefined);
+    if (commit) commit.sent = true;   // a claim whose answer is lost may have taken a pooled browser
+    const claim: ClaimOutcome = {};
+    const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal, fast ? { managed: !!bucket.country } : undefined, claim);
+    if (!claimed && commit && claim.noneTaken) commit.sent = false;   // only an explicit "none" clears it
     if (claimed) return claimed;
   }
   // A fill that cannot carry its pool's key (the current template is not ready) makes nothing: an
@@ -1189,6 +1196,7 @@ export async function createBrowser(
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
   }).onConflictDoNothing().returning({ id: browsers.id });
   // A solve_captchas browser counts against the org's hourly cap, checked and taken in one go.
+  if (commit) commit.sent = true;   // this browser's row may exist from here
   const inserted = input.solve_captchas
     ? await db.transaction(async (tx) => { await solveCaptchasCap(tx, auth.orgId); return insert(tx); })
     : await insert(db);
@@ -1705,6 +1713,8 @@ async function initializeSteps(
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
       ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),
+      // Reduced motion (flags.browser_reduced_motion, the org's browserReducedMotion): read at the create.
+      ...(browserReducedMotionEnabled(auth.orgId) ? { [REDUCED_MOTION_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
@@ -1786,8 +1796,13 @@ async function initializeSteps(
       // the same key should try again rather than replay the refusal.
       // The lease first: a row deleted before its lease is released would name a holder no region has.
       await releaseProfile({ id, orgId: auth.orgId, persist: !!input.persist }, auth.role === 'admin');
-      await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt)));
-      throw passthrough(res);
+      const gone = await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt))).returning({ id: browsers.id });
+      // The sandbox layer said nothing of its create was saved (a database failure before its COMMIT:
+      // retryable, apiOnError.ts) and this browser's row is gone: so is this create, and it says so.
+      // A row this delete did not remove (marked failed meanwhile) still stands: not retryable then.
+      const refused = passthrough(res);
+      if (res.body?.retryable === true && gone.length === 1) refused.extra = { ...refused.extra, retryable: true };
+      throw refused;
     }
     if (sandboxId) {
       // Not over a failed row either (the deadline passed, or the stale-start sweep marked it):
@@ -2084,11 +2099,16 @@ async function claimPlatformAuto(auth: AuthCtx, id: string, input: CreateInput):
   return platformAutoConfig(auth.orgId, m.platform, (p) => drawFingerprint(m.seed ?? id, kind, { ...fin, platform: p }, browserCamoWave(auth.orgId) >= 3));
 }
 
+/** What a warm-pool claim said when it took nothing (createBrowser's point of no return, createCommit.ts). */
+type ClaimOutcome = { noneTaken?: boolean };
+
 async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
   /** flags.browser_fast_claim for this create (createBrowser): `managed`, a managed-proxy bucket's claim. */
   fastClaim?: { managed: boolean },
+  /** Set `noneTaken` when the claim answered that no pooled browser was there: nothing was taken. */
+  outcome?: ClaimOutcome,
 ): Promise<{ status: 200 | 201; body: any } | null> {
   const fast = !!fastClaim;
   // Handed out by the claim with nothing to apply before its answer (no viewport, CAPTCHA agent or ad hosts).
@@ -2144,7 +2164,7 @@ async function claimFromPool(
     console.warn(`[browsers] warm pool claim failed (the regular path): ${e?.message ?? e}`);
     return null;
   }
-  if (!got) return null;
+  if (!got) { if (outcome) outcome.noneTaken = true; return null; }
   kickWarmPool();
   const { id, sandboxId } = got;
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
@@ -3310,14 +3330,24 @@ async function billFromHandOut(id: string, sandboxId: string | null, at: Date): 
 }
 
 /**
+ * startHeldBilling's read: the handed-out browsers whose watermark is still held and open. It reads
+ * the held, open watermarks along sandbox_billing_watermark_held_open_idx
+ * (migrations/2026-12-10-billing-watermark-held-open-index.sql), a few rows, so keep its predicate
+ * (held IS TRUE AND finalized_at IS NULL) in step. Before that index it walked every open watermark
+ * (78k on prod EU 2026-12-10, each a heap row of a 248 MB table, for the held flag) and usually found
+ * none: 12-19 s of IO/DataFileRead every minute, plus the background lane's hedged copy.
+ */
+export const heldBillingSql = () => sql`
+    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id
+     WHERE b.ready_at IS NOT NULL AND w.held IS TRUE AND w.finalized_at IS NULL
+     LIMIT 100`;
+
+/**
  * The browsers handed out whose sandbox is still held (a start that failed in billFromHandOut, or a
  * control plane that stopped between the ready mark and it): billing started from their ready mark.
  */
 export async function startHeldBilling(): Promise<string[]> {
-  const rows = await db.execute(sql`
-    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id
-     WHERE b.ready_at IS NOT NULL AND w.held IS TRUE AND w.finalized_at IS NULL
-     LIMIT 100`) as unknown as { id: string; sandbox_id: string; ready_at: Date | string }[];
+  const rows = await db.execute(heldBillingSql()) as unknown as { id: string; sandbox_id: string; ready_at: Date | string }[];
   const started: string[] = [];
   for (const r of rows) {
     if (await startBilling(r.sandbox_id, new Date(r.ready_at)).catch(() => false)) started.push(r.id);

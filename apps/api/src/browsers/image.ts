@@ -152,6 +152,10 @@ export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
  *  from the template's image exports it before the proxy starts, CAPTURE_HOLD), or for a live image,
  *  whose proxy keeps the builder's env, from the live-opts the release writes (LIVE_SH). */
 export const ACTION_SPEED_ENV = 'PT_BROWSER_ACTION_SPEED';
+/** Reduced motion (config.ts browserReducedMotionEnabled): '1' in a create's env turns on the CDP proxy's part 11
+ *  (guest/cdp-proxy.cjs): every page and frame it prepares reads prefers-reduced-motion: reduce. Read where
+ *  ACTION_SPEED_ENV is: the proxy's env, or for a live image the live-opts the release writes (LIVE_SH). */
+export const REDUCED_MOTION_ENV = 'PT_BROWSER_REDUCED_MOTION';
 /** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
  *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
  *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
@@ -566,6 +570,18 @@ const WATCH_BOOT_S = 90;
 /** Memory "full" pressure (avg10, %) at or over which the watch neither asks nor counts: a browser
  *  stalled for memory is the memory guard's (pt-guard), which takes its heaviest tab. */
 const WATCH_HOLD_MEM_FULL = 10;
+/** CPU starvation, at which a check that gets no answer is not a miss (the proxy is slow, not hung):
+ *  CPU "some" pressure (avg10, %) at or over WATCH_HOLD_CPU_SOME (the guest's own runnable threads
+ *  waiting), or the host taking WATCH_HOLD_STEAL % or more of the guest's CPU time over the ask
+ *  (steal, which the guest's pressure does not see). 23 browsers at once on one Dev host (2026-12-10,
+ *  2 vCPU each, steal about 70% of the guests' time) left the proxy late for six asks in a row 4 to 7
+ *  times in 207 benchmark loops, and each restart dropped its client's session. While starved the ask
+ *  waits WATCH_ANSWER_STARVED_S. */
+const WATCH_HOLD_CPU_SOME = 50;
+const WATCH_HOLD_STEAL = 20;
+const WATCH_ANSWER_STARVED_S = 15;
+/** A proxy with no answer for this long is hung, starved or not: the misses a starved guest held. */
+const WATCH_HANG_S = 180;
 const LOG_CAP_BYTES = 16 * 1024 * 1024;
 /** A simple command, never a shell function, so `$!` of a backgrounded Chromium is Chromium's own pid. */
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
@@ -592,9 +608,36 @@ const KC = 'kc';
  * started still pages itself in: the guard picked the probe ("slowed websocat"), saw it exit on its
  * timeout, and from then on wanted a pick growing 64 MiB/s, which a stalled tab never is, so no
  * tab was taken for minutes (release gate, 2026-11-23).
+ *
+ * An ask with no answer while the guest is starved for CPU (WATCH_HOLD_CPU_SOME, WATCH_HOLD_STEAL) is
+ * no miss as long as the proxy's port still takes a connection: the proxy is late, not hung, and
+ * restarting it drops every client's session (23 browsers at once on one Dev host, 2026-12-10: 4 to
+ * 7 such restarts in 207 benchmark loops). Such an ask waits WATCH_ANSWER_STARVED_S, and the watch
+ * says once per streak that it held. A proxy that takes no connection still misses, starved or not,
+ * and WATCH_HANG_S with no answer at all (counted on /proc/uptime, outside memory pressure, which
+ * starts it again) is a hang either way. Between asks it reads only with builtins (/proc/pressure/cpu,
+ * /proc/stat, /proc/uptime): still no process; the 3 s connect check runs only after an ask with no answer.
  */
 const WATCH_SH = `exec 3<>${RUN_DIR}/tick
 pressure() { p=0; local k a; while read -r k a _; do [ "$k" = full ] && { p=\${a#avg10=}; p=\${p%.*}; }; done </proc/pressure/memory; } 2>/dev/null
+# CPU starvation: cpu "some" pressure (q) and the share of CPU time the host took (st, from /proc/stat's
+# steal) over the last window of a second of CPU time or more (an ask that fails at once keeps the share
+# of the window before it); starved=1 at either threshold.
+cpu() {
+  q=0 starved=; local k a x u ni sy id io ir so sl t
+  while read -r k a _; do [ "$k" = some ] && { q=\${a#avg10=}; q=\${q%.*}; }; done </proc/pressure/cpu
+  read -r x u ni sy id io ir so sl _ </proc/stat; t=$((u + ni + sy + id + io + ir + so + sl))
+  if [ -z "$pt" ]; then pt=$t ps=$sl
+  elif [ "$t" -lt "$pt" ]; then pt=$t ps=$sl st=0
+  elif [ $((t - pt)) -ge 100 ]; then st=$((100 * (sl - ps) / (t - pt))) pt=$t ps=$sl
+  fi
+  [ "\${q:-0}" -ge ${WATCH_HOLD_CPU_SOME} -o "$st" -ge ${WATCH_HOLD_STEAL} ] && starved=1
+} 2>/dev/null
+# Whether the proxy's port takes a connection within 3 s (bash's /dev/tcp; a full accept queue drops loopback SYNs,
+# which would hold the connect for minutes). Only after an ask with no answer, outside memory pressure.
+accepts() { timeout 3 bash -c 'exec 4<>/dev/tcp/127.0.0.1/${BROWSER_PORT}'; } 2>/dev/null
+# Seconds since boot, which no clock step moves (the hang window).
+now() { read -r ut _ </proc/uptime; ut=\${ut%.*}; }
 if [ "$1" = logs ]; then
   # The app log, copied aside and truncated past LOG_CAP_BYTES; not looked at under pressure.
   while :; do
@@ -603,21 +646,32 @@ if [ "$1" = logs ]; then
     [ "$(wc -c <${APP_LOG})" -gt ${LOG_CAP_BYTES} ] && cp ${APP_LOG} ${APP_LOG}.1 && : >${APP_LOG}
   done
 fi
-c=$1 up= n=0 soft=1 start=$SECONDS
+c=$1 up= n=0 h=0 since= soft=1 start=$SECONDS st=0
+cpu
 while kill -0 "$c" 2>/dev/null; do
   t0=$SECONDS
   on=$up; [ $((SECONDS - start)) -ge ${WATCH_BOOT_S} ] && on=1
-  pressure
-  if [ "\${p:-0}" -ge ${WATCH_HOLD_MEM_FULL} ]; then :
-  elif echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then up=1 n=0 soft=1
-  elif [ -n "$on" ]; then n=$((n + 1))
+  pressure; cpu; a=${WATCH_ANSWER_S}; [ -n "$starved" ] && a=${WATCH_ANSWER_STARVED_S}
+  if [ "\${p:-0}" -ge ${WATCH_HOLD_MEM_FULL} ]; then since=
+  elif echo '{"id":1,"method":"Browser.getVersion"}' | timeout $a websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then up=1 n=0 h=0 since= soft=1
+  elif [ -n "$on" ]; then
+    # A miss, unless the guest was starved for CPU over the ask and the proxy still takes connections:
+    # then it is held (slow, not hung), and only WATCH_HANG_S with no answer restarts it.
+    [ -n "$since" ] || { now; since=$ut; }
+    cpu
+    if [ -n "$starved" ] && accepts; then
+      [ "$h" -eq 0 ] && echo "[pt-browser] CDP on port ${BROWSER_PORT} is late under CPU starvation (cpu some \${q:-0}%, steal $st%); not counted as a miss"
+      h=$((h + 1))
+    else n=$((n + 1))
+    fi
   fi
-  if [ "$n" -ge ${WATCH_MISSES} ]; then
+  [ -n "$since" ] && now
+  if [ "$n" -ge ${WATCH_MISSES} ] || { [ -n "$since" ] && [ $((ut - since)) -ge ${WATCH_HANG_S} ]; }; then
     if [ -n "$soft" ] && curl -sf -m ${WATCH_ANSWER_S} http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1; then
-      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row and Chromium does; restarting the CDP proxy"
-      ${KILL_PROXY}; soft= n=0
+      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $((n + h)) checks in a row ($h while starved) and Chromium does; restarting the CDP proxy"
+      ${KILL_PROXY}; soft= n=0 h=0 since=
     else
-      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row; restarting the browser"
+      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $((n + h)) checks in a row ($h while starved); restarting the browser"
       ${KILL_PROXY}; kill -9 "$c" 2>/dev/null; exit
     fi
   fi
@@ -1398,7 +1452,7 @@ if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart
 else m=live; ${KILL_RESEEDED}
 fi
 printf '%s\\n' "$PT_BROWSER_FP" >$L/fp.new && mv -f $L/fp.new $L/fp
-grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV}|${ACTION_SPEED_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
+grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV}|${ACTION_SPEED_ENV}|${REDUCED_MOTION_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
 echo $m >$R/live-mode
 ${AS_BROWSER} touch ${LIVE_MARK}
 : >$R/released

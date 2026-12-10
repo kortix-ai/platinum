@@ -128,6 +128,19 @@
 //    script (part 2): its first document may run before it. As in every browser, a document with no
 //    request of its own (a data: URL, one a service worker answers) is not held either.
 //
+//    The relay's own cost. Every message of a client's connection passes through this one node
+//    process, beside Chromium on the same two vCPUs: one run of the third-party throughput
+//    benchmark's 10-action loop (Dev, 2026-12-10, 2 vCPU) brought 348 reads from Chromium and 144
+//    from the client (1.6 and 2.1 MB: two screenshots, and Playwright's own script for each new
+//    document), and the relay wrote them on in 745 and 449 writes, a system call each (the client's
+//    socket a packet each, setNoDelay). So what one read of either socket brings goes on in one
+//    write: the destination is corked while the read is handled and a frame's header and payload go
+//    together (write). The method of a client's command is read from its first keys (headMethod:
+//    every client library puts it there), so the scans for the commands the relay reads or changes
+//    run over a command's whole text only when it is one of them; a command whose method is not
+//    there is read in full, as before. A client's payload is unmasked a 32-bit word at a time
+//    (unmask). The bytes either side receives are the same.
+//
 // 5. A page, always. A browser with no page has nothing to show or drive: a client that closed the
 //    last tab, or a Chromium that started with none, left the dashboard's live view on "no open
 //    page". The proxy watches the targets (one discovery session of its own, which attaches to
@@ -210,6 +223,27 @@
 //    requests come in. A page whose viewport does not follow its window (a client's
 //    Emulation.setDeviceMetricsOverride) gets its window back and the fit is refused. Requests run one at a
 //    time, in the order they are read.
+// 11. Reduced motion, for a browser created with it (flags.browser_reduced_motion, its org's
+//    browserReducedMotion: image.ts REDUCED_MOTION_ENV in the env, or a live image's live-opts). Every
+//    page and frame the injector prepares (part 2) reads prefers-reduced-motion: reduce
+//    (Emulation.setEmulatedMedia on the injector's own session, before its first document), as a
+//    person's does whose system has animations turned off. A page whose CSS honours it stops its
+//    endless animations: Wikipedia's "pulsating dot" (an infinite transform and opacity animation)
+//    made a new frame about 55 times a second in the renderer's compositor and the GPU process's
+//    software renderer: an idle browser with one article open and no client kept Chromium at 14.5% of
+//    a vCPU (Dev, 2026-12-10, 2 vCPU, Xeon E5-2640 v3: renderer 8.4%, GPU process 5.5%), and 2.65%
+//    with it (1.4%, 0.8%); on a Xeon E3-1231 v3, 29.7% and 5.3%. Chromium keeps one value of
+//    the feature per page, the last any session set, and a session that goes clears its own: so a
+//    client's own value of it never reaches Chromium (its Emulation.setEmulatedMedia goes on without
+//    that feature, the rest as sent). Playwright sends prefers-reduced-motion: no-preference to every
+//    page it attaches to, which would have undone it, and its disconnect would then have cleared it.
+//    What a page can see: matchMedia('(prefers-reduced-motion: reduce)') and the CSS media query are
+//    true, as for every person who turned animations off (Windows' "Animation effects", macOS's
+//    "Reduce motion"). A client on flat sessions (Playwright's, Puppeteer's) cannot set it back; one
+//    that wraps commands in Target.sendMessageToTarget (a non-flat attach) passes by the relay's
+//    reading, as it does part 4's. A console_events browser is
+//    relayed byte for byte (part 4), so a client there sets its own; a browser created without a
+//    fingerprint has no injector session on its pages, so none of it.
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -1298,6 +1332,8 @@ function startInjector() {
         // This target's own children: its out-of-process frames and its workers.
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
+      // Reduced motion (part 11): this session's value is the page's, as no client's reaches Chromium.
+      if (reducedMotion()) all.push(q('Emulation.setEmulatedMedia', { features: [REDUCED_MOTION] }));
       // The start page: there before this session (not held for it), the first page of a new Chromium.
       if (HUMAN && t.type === 'page' && !waitingForDebugger && focusedOn !== browser) { focusedOn = browser; all.push(q('Page.bringToFront')); }
     } else if (t.type === 'worker' || t.type === 'shared_worker' || t.type === 'service_worker') {
@@ -1457,9 +1493,10 @@ const CLIENT_NAMES = /UtilityScript|pptr:|__puppeteer_evaluation_script__|__play
 const RUNS_CODE = /"method"\s*:\s*"(?:Runtime\.(?:evaluate|callFunctionOn|compileScript)|Page\.addScriptToEvaluateOnNewDocument)"/;
 const CLASS_NAME = 'U' + require('crypto').randomBytes(5).toString('hex');
 const camoWave4 = () => process.env.PT_BROWSER_CAMO === '4';
-/** The message with the client's names out (CLIENT_NAMES), or null when it has none. */
-function clientNames(text) {
-  if (!CLIENT_NAMES.test(text) || !RUNS_CODE.test(text)) return null;
+/** The message with the client's names out (CLIENT_NAMES), or null when it has none. `method`: the command's,
+ *  when headMethod found it (a command that runs no code is then not read), or null. */
+function clientNames(text, method = null) {
+  if (method !== null ? !CODE_METHODS.has(method) || !CLIENT_NAMES.test(text) : !CLIENT_NAMES.test(text) || !RUNS_CODE.test(text)) return null;
   return text.replace(/\bUtilityScript\b/g, CLASS_NAME)
     .replace(/\/\/[#@] sourceURL=(?:pptr:[^"\\\s]*|__puppeteer_evaluation_script__|__playwright_evaluation_script__)/g, '');
 }
@@ -1484,6 +1521,23 @@ function fastShot(m) {
   if (q.optimizeForSpeed !== undefined || (q.format !== undefined && q.format !== 'png')) return null;
   return { ...m, params: { ...q, optimizeForSpeed: true } };
 }
+/** Part 11, read at each client and each target prepared: the create's env, or a live image's live-opts. */
+const reducedMotion = () => process.env.PT_BROWSER_REDUCED_MOTION === '1' || (LIVE && liveOpts().PT_BROWSER_REDUCED_MOTION === '1');
+const REDUCED_MOTION = { name: 'prefers-reduced-motion', value: 'reduce' };
+/** The client commands the relay reads (JSON.parse) whatever their text, by method: it answers or changes them. */
+const READ_METHODS = new Set(['Runtime.enable', 'Runtime.disable', 'Runtime.addBinding', 'Runtime.removeBinding',
+  'Page.createIsolatedWorld', 'Page.addScriptToEvaluateOnNewDocument', 'Target.createTarget']);
+/** The commands that run a client's code (RUNS_CODE): camouflage wave 4 renames in those, and Playwright's
+ *  setContent tag (SET_CONTENT) comes in those it names. */
+const CODE_METHODS = new Set(['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.compileScript', 'Page.addScriptToEvaluateOnNewDocument']);
+/** The method of a client's command when the command starts with it ({"method":..} or {"id":N,"method":..}:
+ *  Playwright, Puppeteer and the CDP libraries all send it there), or null, and the command is then read in
+ *  full as before. JSON keeps a string's quotes escaped, so what this finds is the command's own key. */
+const HEAD_METHOD = /^\{\s*(?:"id"\s*:\s*-?\d+\s*,\s*)?"method"\s*:\s*"([A-Za-z]+\.[A-Za-z]+)"\s*[,}]/;
+function headMethod(text) {
+  const m = HEAD_METHOD.exec(text.length > 128 ? text.slice(0, 128) : text);
+  return m ? m[1] : null;
+}
 const MAX_MESSAGE_DOWN = Number(process.env.PT_PROXY_MAX_MESSAGE_DOWN) || 128 * 1024 * 1024;
 const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
 /** The force a mouse button press carries (part 6): what Chromium gives a mouse that reports none. */
@@ -1501,6 +1555,24 @@ function frameHead(op, n, masked) {
   h[1] = (masked ? 128 : 0) | (n < 126 ? n : n < 65536 ? 126 : 127);
   if (n > 65535) h.writeBigUInt64BE(BigInt(n), 2); else if (n > 125) h.writeUInt16BE(n, 2);
   return h;
+}
+
+/** A client's payload p unmasked in place with the 4-byte key at k[at..at+3] (RFC 6455 5.3): the bytes up
+ *  to a 4-byte boundary of p's memory one at a time, then whole 32-bit words (the key turned to start
+ *  where they do, in memory order, so the platform's byte order does not matter), then the rest. */
+const KEY = new Uint8Array(4), KEY32 = new Uint32Array(KEY.buffer);
+function unmask(p, k, at) {
+  const n = p.length;
+  let i = 0;
+  for (const lead = Math.min(n, (4 - (p.byteOffset & 3)) & 3); i < lead; i++) p[i] ^= k[at + (i & 3)];
+  const words = (n - i) >>> 2;
+  if (words) {
+    for (let j = 0; j < 4; j++) KEY[j] = k[at + ((i + j) & 3)];
+    const w = new Uint32Array(p.buffer, p.byteOffset + i, words), key = KEY32[0];
+    for (let j = 0; j < words; j++) w[j] ^= key;
+    i += words * 4;
+  }
+  for (; i < n; i++) p[i] ^= k[at + (i & 3)];
 }
 
 /** Reads WebSocket frames off a byte stream: each whole message goes to on(payload, raw, op),
@@ -1523,7 +1595,7 @@ function frames(masked, on, max) {
       const raw = b.subarray(0, need), p = raw.subarray(o), op = b[0] & 15;
       q = have > need ? [b.subarray(need)] : []; have -= need; need = 2;
       if (op > 7) { on(null, raw); continue; }
-      if (masked) for (let i = 0; i < n; i++) p[i] ^= raw[o - 4 + (i & 3)];
+      if (masked) unmask(p, raw, o - 4);
       if (op) first = op;
       parts.push(p); size += n;
       if (b[0] & 128) {
@@ -1596,20 +1668,34 @@ const NEEDS_FRONT = /"method"\s*:\s*"(Input\.(dispatch(Mouse|Key|Touch|Drag)Even
  *  request written) and answers the client's Runtime.enable on pages, frames and workers itself
  *  (part 4). Chromium's handshake answer goes on as it is; any error closes both. */
 function hide(c, u, first, guarded) {
-  const speed = actionSpeed();
+  // Read once a client: each is a read of the environment (a call into node's C++ each time).
+  const speed = actionSpeed(), camo4 = camoWave4(), rm = reducedMotion();
   const sessions = new Map(), mine = new Map(), worlds = new Map();
   let next = FIRST_ID, gen = 0;
-  const close = (e) => { if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG); c.destroy(); u.destroy(); };
+  // What the read queued (corked: batched), and a too-big message's close frame, go out before the sockets do.
+  const close = (e) => {
+    if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG);
+    for (const s of [c, u]) while (s.writableCorked) s.uncork();
+    c.destroy(); u.destroy();
+  };
   const key = (sessionId, id) => `${sessionId || ''} ${id}`;
   // What a binding's stand-in (stubFor) answers with its queue: no page knows it.
   // From the kernel, never node's own generator: in a live image this process was started in the
   // builder, so its generator's state is every clone's (image.ts LIVE_SH).
   const secret = urandom(16).toString('hex');
-  // Backpressure: a destination that buffers pauses its source until it drains.
+  // Backpressure: a destination that buffers pauses its source until it drains. A frame's header and
+  // payload go in one write (corked: node then hands them to the kernel together).
   const write = (to, from, ...bufs) => {
     let ok = true;
+    if (bufs.length > 1) to.cork();
     for (const b of bufs) ok = to.write(b) && ok;
+    if (bufs.length > 1) to.uncork();
     if (!ok && !from.isPaused()) { from.pause(); to.once('drain', () => from.resume()); }
+  };
+  /** f run with both sockets corked: what it writes to either goes on in one write once it is done. */
+  const batched = (f) => {
+    c.cork(); u.cork();
+    try { f(); } finally { c.uncork(); u.uncork(); }
   };
   const toClient = (o) => { const b = Buffer.from(JSON.stringify(o)); write(c, u, frameHead(1, b.length), b); };
   // A page created with a URL navigates as Chromium makes it, before any session holds it (part 2):
@@ -1727,8 +1813,9 @@ function hide(c, u, first, guarded) {
 
   const fromClient = frames(true, (p, raw, op) => {
     if (!p) return up(raw);
-    const text = p.toString();
-    if (originGuard && originGuard.command(text, guarded, sessions, toClient, awaitAnswer)) return;
+    const text = p.toString(), method = headMethod(text);
+    // The guard reads a limited link's every command, and another connection's navigations (its NAV).
+    if (originGuard && (guarded || method === null || guardReads(method)) && originGuard.command(text, guarded, sessions, toClient, awaitAnswer)) return;
     if (AGENT_COMPAT) {
       front(text);
       if (text.includes('"DOM.setFileInputFiles"')) {
@@ -1742,13 +1829,23 @@ function hide(c, u, first, guarded) {
       }
     }
     let m = null;
-    if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument)|Target\.createTarget)"/.test(text)
-      || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"')) || (speed && text.includes('"Page.captureScreenshot"'))) {
+    if (method !== null
+      ? READ_METHODS.has(method) || (HUMAN && method === 'Input.dispatchMouseEvent') || (speed && method === 'Page.captureScreenshot')
+        || (rm && method === 'Emulation.setEmulatedMedia') || (CODE_METHODS.has(method) && text.includes('--playwright--set--content--'))
+      : /"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument)|Target\.createTarget)"/.test(text)
+        || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"')) || (speed && text.includes('"Page.captureScreenshot"'))
+        || (rm && text.includes('"Emulation.setEmulatedMedia"'))) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
     }
     // A mouse's pressure (part 6): a press with no force of the client's own goes on with a mouse's.
     if (HUMAN && m && m.method === 'Input.dispatchMouseEvent' && m.params && m.params.force === undefined && (m.params.pointerType ?? 'mouse') === 'mouse') {
       m.params.force = MOUSE_FORCE;
+      p = Buffer.from(JSON.stringify(m));
+    }
+    // Reduced motion (part 11): the client's own value of the feature stays out of Chromium, the rest goes on.
+    if (rm && m && m.method === 'Emulation.setEmulatedMedia' && m.params && Array.isArray(m.params.features)
+      && m.params.features.some((f) => f && f.name === REDUCED_MOTION.name)) {
+      m.params.features = m.params.features.filter((f) => !(f && f.name === REDUCED_MOTION.name));
       p = Buffer.from(JSON.stringify(m));
     }
     const shot = speed && fastShot(m);
@@ -1788,7 +1885,7 @@ function hide(c, u, first, guarded) {
       if (m.method === 'Page.addScriptToEvaluateOnNewDocument' && q.worldName) s.worlds.add(q.worldName);
       if (m.method === 'Page.createIsolatedWorld') worlds.set(m.id, { sessionId: m.sessionId, frameId: q.frameId, name: q.worldName || '' });
     }
-    if (op === 1 && camoWave4()) { const renamed = clientNames(text); if (renamed !== null) p = Buffer.from(renamed); }
+    if (op === 1 && camo4) { const renamed = clientNames(text, method); if (renamed !== null) p = Buffer.from(renamed); }
     up(frameHead(op, p.length, true), p);
   }, MAX_MESSAGE);
 
@@ -1839,7 +1936,7 @@ function hide(c, u, first, guarded) {
   }, MAX_MESSAGE_DOWN);
 
   let answer = Buffer.alloc(0);
-  u.on('data', (d) => {
+  u.on('data', (d) => batched(() => {
     try {
       if (answer) {
         answer = Buffer.concat([answer, d]);
@@ -1856,9 +1953,9 @@ function hide(c, u, first, guarded) {
       }
       if (d.length) fromChromium(d);
     } catch (e) { close(e); }
-  });
-  c.on('data', (d) => { try { fromClient(d); } catch (e) { close(e); } });
-  if (first && first.length) { try { fromClient(first); } catch (e) { close(e); } }
+  }));
+  c.on('data', (d) => batched(() => { try { fromClient(d); } catch (e) { close(e); } }));
+  if (first && first.length) batched(() => { try { fromClient(first); } catch (e) { close(e); } });
 }
 
 // ── clients ─────────────────────────────────────────────────────────────────
@@ -1886,6 +1983,9 @@ try {
   guardJs = require(path.join(path.dirname(process.argv[1]), 'origin-guard.cjs'));
   originGuard = guardJs.createGuard({ browserPath, port: CHROMIUM_PORT, log, privateContext });
 } catch (e) { log('origin guard: not loaded, limited live links are refused:', e.message); }
+/** Whether the guard reads a command of this method from a connection it does not limit: a navigation, which
+ *  leaves a ticket (origin-guard.cjs NAV_METHODS). A guard that does not name them is given every command. */
+const guardReads = (method) => !(guardJs && guardJs.NAV_METHODS instanceof Set) || guardJs.NAV_METHODS.has(method);
 /** Clients connected now (part 6: the downloads behavior is set again only once none is left). */
 let clients = 0;
 /** A refusal that names why: the code as a header and as the body. */

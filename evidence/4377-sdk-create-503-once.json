@@ -1,0 +1,234 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sdk-create-503-once",
+ "pr": 4377,
+ "commit": "cd10f6ed514a29a56a2569e6336d0c3c44023139",
+ "claim": "A create the API saved and answered 503 is sent once (one sandbox, not 4); a database drop before its COMMIT is marked retryable, so it is still re-sent and succeeds.",
+ "metrics": [
+  {
+   "name": "Prod: sandboxes one Python sandboxes.create made, answered 503 tcp_ports_exhausted after its save",
+   "unit": "count",
+   "before": 4,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "prod",
+   "source": "cd verify/giga && GIGA_TARGETS=<scratch targets: api.platinum.dev, bench-lab key file, us-east template tpl_01M973FCFVM5YNW5EFMK7A43G0, shape 1/512/30> python3 giga.py run --target prod-bench-lab-us --match sdk.create_503_once: the API made each sandbox; the check's transport swapped the 201 for the API's 503 tcp_ports_exhausted and counted the creates that reached the API. Before = gh/main's SDK sources (run 20261209T210412-719ae4), after = this branch (run 20261209T210404-13e538); every sandbox deleted"
+  },
+  {
+   "name": "Prod: sandboxes one TS sandboxes.create made, answered 503 tcp_ports_exhausted after its save",
+   "unit": "count",
+   "before": 4,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "prod",
+   "source": "cd verify/giga && GIGA_TARGETS=<scratch targets: api.platinum.dev, bench-lab key file, us-east template tpl_01M973FCFVM5YNW5EFMK7A43G0, shape 1/512/30> python3 giga.py run --target prod-bench-lab-us --match sdk.create_503_once: the API made each sandbox; the check's transport swapped the 201 for the API's 503 tcp_ports_exhausted and counted the creates that reached the API. Before = gh/main's SDK sources (run 20261209T210412-719ae4), after = this branch (run 20261209T210404-13e538); every sandbox deleted"
+  },
+  {
+   "name": "TS: POSTs one sandboxes.create with expose, answered 503 tcp_ports_exhausted",
+   "unit": "count",
+   "before": 4,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "local",
+   "where_after": "local",
+   "source": "bun count.ts packages/sdk-ts/src/index.ts at gh/main (before) and b0c96dbdd986 (after): a fake fetch/transport answering every request with that 503, default retries, sleeps skipped; counts the POSTs one call sends"
+  },
+  {
+   "name": "TS: POSTs one sandboxes.create answered 503 unavailable (lost COMMIT ack)",
+   "unit": "count",
+   "before": 4,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "local",
+   "where_after": "local",
+   "source": "bun count.ts packages/sdk-ts/src/index.ts at gh/main (before) and b0c96dbdd986 (after): a fake fetch/transport answering every request with that 503, default retries, sleeps skipped; counts the POSTs one call sends"
+  },
+  {
+   "name": "TS: POSTs one browsers.create answered 503 browser_not_ready",
+   "unit": "count",
+   "before": 4,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "local",
+   "where_after": "local",
+   "source": "bun count.ts packages/sdk-ts/src/index.ts at gh/main (before) and b0c96dbdd986 (after): a fake fetch/transport answering every request with that 503, default retries, sleeps skipped; counts the POSTs one call sends"
+  },
+  {
+   "name": "TS: POSTs one sandboxes.create answered 503 capacity (nothing made: still retried)",
+   "unit": "count",
+   "before": 4,
+   "after": 4,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "local",
+   "where_after": "local",
+   "source": "bun count.ts packages/sdk-ts/src/index.ts at gh/main (before) and b0c96dbdd986 (after): a fake fetch/transport answering every request with that 503, default retries, sleeps skipped; counts the POSTs one call sends"
+  },
+  {
+   "name": "Python: POSTs one sandboxes.create with expose, answered 503 tcp_ports_exhausted",
+   "unit": "count",
+   "before": 4,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "local",
+   "where_after": "local",
+   "source": "python -I count.py (platinum installed from packages/sdk-py) at gh/main (before) and b0c96dbdd986 (after): a fake fetch/transport answering every request with that 503, default retries, sleeps skipped; counts the POSTs one call sends"
+  },
+  {
+   "name": "Python: POSTs one sandboxes.create answered 503 unavailable (lost COMMIT ack)",
+   "unit": "count",
+   "before": 4,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "local",
+   "where_after": "local",
+   "source": "python -I count.py (platinum installed from packages/sdk-py) at gh/main (before) and b0c96dbdd986 (after): a fake fetch/transport answering every request with that 503, default retries, sleeps skipped; counts the POSTs one call sends"
+  },
+  {
+   "name": "Python: POSTs one browsers.create answered 503 browser_not_ready",
+   "unit": "count",
+   "before": 4,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "local",
+   "where_after": "local",
+   "source": "python -I count.py (platinum installed from packages/sdk-py) at gh/main (before) and b0c96dbdd986 (after): a fake fetch/transport answering every request with that 503, default retries, sleeps skipped; counts the POSTs one call sends"
+  },
+  {
+   "name": "Python: POSTs one sandboxes.create answered 503 capacity (nothing made: still retried)",
+   "unit": "count",
+   "before": 4,
+   "after": 4,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "local",
+   "where_after": "local",
+   "source": "python -I count.py (platinum installed from packages/sdk-py) at gh/main (before) and b0c96dbdd986 (after): a fake fetch/transport answering every request with that 503, default retries, sleeps skipped; counts the POSTs one call sends"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_sdk_create_retry.py::sdk.create_503_once",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 giga.py run --target prod-bench-lab-us --match sdk.create_503_once (bench-lab, us-east template): PASS run 20261209T210404-13e538, one sandbox per call, the caller got 503 tcp_ports_exhausted",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's packages/sdk-py and packages/sdk-ts sources: FAIL run 20261209T210412-719ae4, one create call made 4 sandboxes in each SDK (all deleted after)"
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.create-drop-retry.int.test.ts: SDK against the create handler and apiOnError",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://…@127.0.0.1:54322/pt_test_c503b (a throwaway database, bun run db:migrate) bun test src/api/sandboxes.create-drop-retry.int.test.ts (bun 1.3.14): 12 pass, the TS SDK driving the real handler",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "gh/main's apiOnError.ts: the before-COMMIT case fails (unmarked 503, the strict SDK stops); gh/main's sdk-ts src: both after-COMMIT cases fail (the create is sent again); without the root_volume mark, a drop once its volume exists made 4 volumes for one call (1 with it)"
+  },
+  {
+   "id": "apps/api/src/createCommit.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/createCommit.test.ts (13 pass): a Postgres-client drop before a tracked create's point of no return is retryable; after it, untracked, a bare ECONNRESET/EPIPE/Socket is closed, after a forward (a reset fetch included): unmarked; an auth-middleware drop on the tracked POSTs: retryable",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/runners/apiRunner.int.test.ts: a database drop once the cache copies exist",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/runners/apiRunner.int.test.ts -t 'database drop once the cache copies' (migrated throwaway database): the TS SDK's runners.create, the lease makes its copies then drops: 503 unmarked, 1 POST, 1 set",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the beforeLease mark the 503 is retryable (Received: true) and the SDK sends the runner create again, forking another set of copies"
+  },
+  {
+   "id": "packages/sdk-ts/test/retry.test.ts: create POSTs and 503",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/retry.test.ts (bun 1.3.14, fake fetch)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's src: all 5 'sent once' cases fail (tcp_ports_exhausted, unavailable, browser_not_ready, a volume create's unavailable, an unlisted code): each create was sent 4 times"
+  },
+  {
+   "id": "packages/sdk-py/tests/test_retry.py: a create 503",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest tests/test_retry.py (py3.12 venv, .[test])",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's platinum/_retry.py, __init__.py and aio.py: the 5 'sent once' cases fail, 4 POSTs each"
+  },
+  {
+   "id": "packages/sdk-ts/test/retry.test.ts: the Python SDK keeps the same REFUSED_BEFORE_CREATE",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/retry.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "b0c96dbdd9867ee00cabf6ed44b2302c2424cd3d",
+   "result": "pass",
+   "detail": "Both SDK suites at this commit: packages/sdk-ts bun test and tsc, packages/sdk-py pytest; the counts in the metrics come from the same commit's sources",
+   "source": "bun test (packages/sdk-ts), python -m pytest (packages/sdk-py), count.ts / count.py"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "b0c96dbdd9867ee00cabf6ed44b2302c2424cd3d",
+   "result": "pass",
+   "detail": "sdk.create_503_once and sdk.create_503_once_ts against Prod bench-lab: each SDK at this commit made one sandbox for one create call the API saved and answered 503 tcp_ports_exhausted; gh/main's made 4",
+   "source": "giga runs 20261209T210404-13e538 (after) and 20261209T210412-719ae4 (before)"
+  },
+  {
+   "kind": "ci",
+   "commit": "789ce5a5e5f1099e0dc7cb3e2ef11887810f9dea",
+   "result": "pass",
+   "detail": "The server half at this commit: the create drop-retry integration file (11 pass, a migrated Postgres 17), the createCommit unit tests, apiOnError's tests, the browser and sandbox create test files, infra/ci guards; apps/api tsc clean",
+   "source": "bun test (apps/api) against a throwaway database on the local Postgres, bun test infra/ci"
+  },
+  {
+   "kind": "ci",
+   "commit": "338d5488095d232fb906796a1dae6bbefb6264bf",
+   "result": "pass",
+   "detail": "After the adversarial review fixes (forwards and root volumes mark the create sent, only Postgres-client failures are retryable, tracking before auth, claim errors are not none, the browser row delete is counted): apps/api tsc clean; createCommit, apiOnError, crossRegionProxy, regionalCreate, browsers.regioncreate, forkRefusalRetry, warmPool, sandboxPool, browsers.int and the create drop-retry integration files pass one by one; both SDK suites pass; infra/ci 141 pass",
+   "source": "bun test per file (apps/api, DATABASE_URL a throwaway migrated database), bun test infra/ci, bun test (packages/sdk-ts), pytest (packages/sdk-py)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "sdk.create_503_once_ts, the TypeScript-SDK giga check, on the release gate's lane",
+   "why": "the gate stages verify/giga and packages/sdk-py, not packages/sdk-ts, so it skips there (sdk.create_503_once, the Python one, runs); on Prod bench-lab it PASSED, 1 sandbox (run 20261209T210404-13e538), and made 4 with main's SDK (run 20261209T210412-719ae4)"
+  },
+  {
+   "what": "the giga checks on Dev",
+   "why": "Dev answered every create 503 capacity at 21:03 UTC (no sandbox made, retried as a refusal before creation), so the check ran on Prod bench-lab instead"
+  },
+  {
+   "what": "how often these 503s reached customers",
+   "why": "the API logs answers, not the SDK's re-sends; a duplicate shows as a second create from the same key a second later, which no current report isolates"
+  },
+  {
+   "what": "the share of Prod create 503s that came before COMMIT",
+   "why": "the API did not record which side of COMMIT a dropped connection fell on before this change; from its release the retryable answers are countable by their error text"
+  },
+  {
+   "what": "a pre-prod gate run and a live-dev eval of the server half",
+   "why": "apps/api/src changes reach Dev on merge and the lane through the release gate, which runs sdk.create_503_once and sdk.create_503_once_ts with the rest of the release; a development agent does not dispatch either"
+  }
+ ],
+ "rollback": "git revert of the merge commit; no flag, no server or schema change",
+ "links": [
+  "packages/sdk-ts/src/retry.ts",
+  "packages/sdk-py/platinum/_retry.py",
+  "apps/api/src/api/sandboxes.ts",
+  "apps/api/src/apiOnError.ts",
+  "apps/api/src/browsers/service.ts",
+  "apps/api/src/createCommit.ts"
+ ]
+}
