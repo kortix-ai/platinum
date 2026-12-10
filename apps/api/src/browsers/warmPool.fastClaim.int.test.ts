@@ -409,7 +409,9 @@ describe('a fast viewport claim\'s hand-out', () => {
 // claim is stalled on its sandbox's billing watermark row (another session holds it), and an admission of the
 // same org must still settle at once, on both claim paths.
 /** A claim stalled on its sandbox's billing watermark row (another session holds it, let go after `releaseMs`), and how
- *  long an admission of the same org then takes. Waits until the claim is really blocked behind that session. */
+ *  long an admission of the same org then takes. Waits until the claim is really blocked behind that session.
+ *  Prod 2026-12-10: claims that took the org's admission lock first held every admission of a burst past ~450 ms
+ *  (sandboxPool.ts, the same order); the night before, c50 browser creates were 1.3-1.6 s against 0.38 s at c1. */
 async function admissionBesideStalledClaim(fast: boolean, idempotencyKey: string | null, releaseMs: number) {
   const t = await newTenant();
   const caps = { maxTotalCpu: 100_000, maxTotalRamMb: 100_000_000, maxTotalDiskGb: 1_000_000 };
@@ -449,9 +451,7 @@ async function admissionBesideStalledClaim(fast: boolean, idempotencyKey: string
   }
 }
 
-// THE ORG'S ADMISSION LOCK IS TAKEN BY THE ROOM CHECK, AFTER AN UNKEYED CLAIM (warmPool.ts claimPooled): its own
-// writes do not hold it. Prod 2026-12-10: claims that took it first held every admission of a burst past ~450 ms
-// (sandboxPool.ts, the same order); last night's c50 browser creates were 1.3-1.6 s against 0.38 s at c1.
+// warmPool.ts claimPooled: an unkeyed claim takes the org's admission lock only in its room check; a keyed one first.
 describe("a claim's own writes do not hold the org's admission lock", () => {
   for (const fast of [true, false]) {
     dbTest(`${fast ? 'fast' : 'transactional'} unkeyed claim stalled on its writes: an admission of the org settles at once`, async () => {
