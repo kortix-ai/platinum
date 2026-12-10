@@ -151,9 +151,14 @@ test('the headless template is the pinned image with the headful image\'s fonts 
   expect(step.op).toBe('run');
   expect(step.cmd).not.toContain('\n');
   expect(Bun.spawnSync(['sh', '-n', '-c', step.cmd]).exitCode).toBe(0);
-  // From one dated Ubuntu snapshot and no other source, failing on any fetch that fails.
+  // From one dated Ubuntu snapshot, plus Ubuntu's archive for jammy's frozen release pocket only (same files, so
+  // apt takes each from whichever answers: the snapshot 503'd most font fetches on Prod 2026-12-10), failing on any
+  // fetch that still fails after ten tries backing off up to 60 s.
   expect(step.cmd).toMatch(/^export DEBIAN_FRONTEND=noninteractive S=https:\/\/snapshot\.ubuntu\.com\/ubuntu\/\d{8}T\d{6}Z && /);
-  expect(step.cmd).toContain("A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=5'");
+  expect(step.cmd).toContain("printf 'deb %s jammy main universe\\ndeb %s jammy-updates main universe\\ndeb %s jammy-security main universe\\ndeb http://archive.ubuntu.com/ubuntu jammy main universe\\n' $S $S $S >/tmp/pt-fonts/fonts.list");
+  // The archive serves no moving pocket: -updates and -security come from the pin alone.
+  expect(step.cmd).not.toMatch(/archive\.ubuntu\.com\/ubuntu jammy-(updates|security)/);
+  expect(step.cmd).toContain("A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60'");
   expect(step.cmd).toContain(`apt-get $A update --error-on=any && apt-get $A install -y --no-install-recommends ${DESKTOP_FONT_PACKAGES.join(' ')} && `);
   // The sources list, the fetched packages and the lists go (the image's apt keeps every package it fetches), then fc-cache.
   expect(step.cmd).toEndWith(' && rm -r /tmp/pt-fonts && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f');

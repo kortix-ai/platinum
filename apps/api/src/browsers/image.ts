@@ -39,11 +39,17 @@ export const DESKTOP_FONT_PACKAGES = [
  *  image has (all 135 font and fontconfig packages dpkg lists, 2026-12-03), and they never drift:
  *  a different archive is a different recipe, so a different template name. */
 const UBUNTU_SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu/20261117T193803Z';
+/** Ubuntu's archive, for jammy's release pocket only: frozen since jammy's release (2022), so every package there
+ *  is the very file the snapshot's jammy pocket serves (same version, same hash in the signed indexes), and apt
+ *  fetches it from whichever answers. The snapshot answered 503 to most font fetches for 40+ min on Prod
+ *  2026-12-10 (22:53-23:35 UTC) and the headless template's build could not finish. -updates and -security stay
+ *  on the snapshot alone: those pockets move, so only the pin keeps their versions the headful image's. */
+const UBUNTU_RELEASE_POCKET = 'http://archive.ubuntu.com/ubuntu';
 
 /** The headless template's one build step: those fonts, then fc-cache as the headful image runs it.
- *  apt reads only the snapshot (a sources list of its own; the image's lists, an Envoy repository
- *  among them, are not read), fails on any fetch that fails and retries each five times, as the
- *  runner images do (runners/images/recipe.ts). The image keeps every package apt fetches (its apt
+ *  apt reads only the snapshot and, for jammy's frozen release pocket, Ubuntu's archive (a sources list of
+ *  its own; the image's lists, an Envoy repository among them, are not read), fails on any fetch that fails
+ *  and retries each ten times, backing off up to 60 s (the snapshot's 503s come in runs). The image keeps every package apt fetches (its apt
  *  config), so they, the lists and the sources list are removed: the template grows by the fonts
  *  alone (163 MB unpacked). The snapshot serves about 0.9 MB/s here, so the build takes about 7
  *  minutes more (a dev box). With it, the pinned headless image's fonts (files and families, as
@@ -53,8 +59,8 @@ const UBUNTU_SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu/20261117T193803Z';
 const DESKTOP_FONTS_STEP = {
   op: 'run',
   cmd: `export DEBIAN_FRONTEND=noninteractive S=${UBUNTU_SNAPSHOT} && mkdir -p /tmp/pt-fonts && printf 'deb %s jammy main universe\\n`
-    + `deb %s jammy-updates main universe\\ndeb %s jammy-security main universe\\n' $S $S $S >/tmp/pt-fonts/fonts.list && `
-    + `A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=5' && `
+    + `deb %s jammy-updates main universe\\ndeb %s jammy-security main universe\\ndeb ${UBUNTU_RELEASE_POCKET} jammy main universe\\n' $S $S $S >/tmp/pt-fonts/fonts.list && `
+    + `A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60' && `
     + `apt-get $A update --error-on=any && apt-get $A install -y --no-install-recommends ${DESKTOP_FONT_PACKAGES.join(' ')} && `
     + 'rm -r /tmp/pt-fonts && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f',
 } as const;
