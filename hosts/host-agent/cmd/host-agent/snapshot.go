@@ -2126,7 +2126,25 @@ func setGuestMAC(sandboxID, mac string) {
 // cat or grep is not held to the bound for a missing tool; a missing sleep makes
 // it end sooner, never later. $R is a root prefix (empty in a guest) for tests.
 // It leaves the number of 25 ms steps it waited in $i.
-const guestLinkSettleLoop = `i=0; while [ $i -lt 60 ]; do s=; read -r s 2>/dev/null <"$R/sys/class/net/eth0/operstate"; ` +
+//
+// Each step first reads eth0's carrier file. That read is what makes the link
+// settle at once instead of about 1 s later: the kernel's sysfs carrier read
+// processes the device's pending link-watch event on the spot (carrier_show ->
+// linkwatch_sync_dev, net/core/net-sysfs.c). Without it, a MAC restamp's bounce
+// waits out link-watch's one-event-per-second limit: the guest's virtio-net drops
+// the carrier on down and raises it on up, and when the down's event has already
+// been processed (operstate down), the up's is not urgent any more (the qdisc is
+// already active) and is deferred to 1 s after the previous one. Until then
+// operstate reads down and the kernel has not added the link-local address.
+// Measured on the fleet's guest kernel (6.8.0-88, Dev 2026-12-10): 930-1065 ms
+// to operstate up after `ip link set eth0 up` in 11 of 11 bounces, 10-11 ms with
+// the read in 6 of 6. On Prod (2026-12-10) the wait was 34-40 steps in 55-95% of
+// the restores of the images captured more than about 1 s after their builder's
+// last link event, on every host that restored them: a restored guest resumes
+// the captured jiffies, so whether the limit's window is still open when the
+// clone restamps its MAC is fixed per image.
+const guestLinkSettleLoop = `i=0; while [ $i -lt 60 ]; do read -r _ 2>/dev/null <"$R/sys/class/net/eth0/carrier"; ` +
+	`s=; read -r s 2>/dev/null <"$R/sys/class/net/eth0/operstate"; ` +
 	`case "$s" in up|unknown) d=1; read -r d 2>/dev/null <"$R/proc/sys/net/ipv6/conf/eth0/disable_ipv6"; ` +
 	`[ "$d" = 1 ] && break; [ -r "$R/proc/net/if_inet6" ] || break; ll=; ` +
 	`while read -r a _ _ _ _ n; do case "$a/$n" in fe80*/eth0) ll=1;; esac; done <"$R/proc/net/if_inet6"; ` +
@@ -2140,7 +2158,9 @@ const guestLinkSettleLoop = `i=0; while [ $i -lt 60 ]; do s=; read -r s 2>/dev/n
 // restored Chromium then saw a new address after the create had answered and
 // failed navigations with net::ERR_NETWORK_CHANGED (prod 2026-12-09: 9 of 11
 // fresh browsers, the address 30-163 ms after the create; with restoreFastNet the
-// bounce is the in-VM agent's, which has no wait of its own). Best effort and
+// bounce is the in-VM agent's, which has no wait of its own). The loop's carrier
+// read settles a link that link-watch has deferred (guestLinkSettleLoop), so this
+// no longer adds about 1 s to a restore. Best effort and
 // bounded: a guest that cannot run it, or never settles, is handed out as before.
 func waitGuestNetSettled(sandboxID string) {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)

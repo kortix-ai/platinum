@@ -13,8 +13,10 @@ the create answers and at the same time:
     after the first sample nothing may change;
   - two navigations go out through CDP: neither may fail with ERR_NETWORK_CHANGED.
 """
+import re
 import threading
 
+import gutil as g
 from core import Fail, check
 from checks_browsers import _Cdp, _create_running, browsers_on, failure_metric
 
@@ -81,3 +83,36 @@ def browsers_fresh_network_settled(ctx):
     if late or changed:
         raise Fail("a fresh browser's network changed after the create answered: " + "; ".join(late + changed))
     return {"browsers": N, "late_changes": 0, "network_changed_navigations": 0}
+
+
+# The host-agent logs "<sbx> net settle: waited N x 25 ms for eth0's link" when its settle loop had to wait after
+# the restore's verify. A link the kernel's link-watch deferred after the MAC restamp's bounce was 34-40 steps (about
+# 1 s added to the create) in 55-95% of the restores of some images on every Prod host (2026-12-10); with the loop's
+# carrier read it settles at its first look. A few steps are left for a guest the restore keeps busy.
+SETTLE_STEPS_MAX = 4
+SETTLE_LINE = re.compile(r"net settle: waited (\d+) x 25 ms")
+
+
+@check("browsers.fresh_restore_no_link_wait", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_fresh_restore_no_link_wait(ctx):
+    """A fresh browser's restore does not wait out the guest kernel's 1 s link-watch limit after its MAC restamp.
+    Reads the host-agent journal of each browser's host (skipped on a target without host access)."""
+    slow, steps = [], []
+    with browsers_on(ctx), failure_metric(ctx):
+        for i in range(N):
+            bid, sid, _ = _create_running(ctx, {"console_events": True})
+            try:
+                out = g.host_ssh("sudo -n journalctl -u platinum-host-agent --since '-15min' --no-pager -o cat | "
+                                 f"grep -F '{sid} net settle:' | tail -1", timeout=60, ctx=ctx, sid=sid)
+                m = SETTLE_LINE.search(out or "")
+                n = int(m.group(1)) if m else 0
+                steps.append(n)
+                if n > SETTLE_STEPS_MAX:
+                    slow.append(f"browser {i} ({sid}): {n} x 25 ms")
+                ctx.note(f"browser {i}: the restore's settle loop waited {n} x 25 ms")
+            finally:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    if slow:
+        raise Fail(f"a fresh browser's restore waited for eth0's link after its verify (over {SETTLE_STEPS_MAX} x 25 ms): "
+                   + "; ".join(slow))
+    return {"browsers": N, "settle_steps_max": max(steps or [0])}
