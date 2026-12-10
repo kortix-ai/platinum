@@ -484,7 +484,9 @@ for (const verdict of ['replay', 'mismatch', 'corpse'] as const) dbTest(`termina
     const b = await r.json() as any;
     if (verdict === 'replay') expect(b.id).toBe(id);
     if (verdict === 'corpse') expect(b.id).not.toBe(id);
-    expect(attempts).toBe(2);
+    // 3: the optimistic terminal attempt, the authoritative one, and the latter's host
+    // reservation, which is its own one-round-trip transaction (scheduler.ts Reservation).
+    expect(attempts).toBe(3);
     expect(await counts()).toEqual({ boxes:before.boxes+Number(verdict==='corpse'), anchors:before.anchors+Number(verdict==='corpse'), commands:before.commands+Number(verdict==='corpse'), admissions:0 });
     expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(capacity.cpu_allocated+Number(verdict==='corpse'));
   } finally { wrapper.mockRestore(); }

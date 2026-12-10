@@ -1,7 +1,7 @@
 // placement.reserve_before_spawn_tx: WHERE the capacity reservation runs decides
 // how long the host row stays locked.
 //
-// schedule() reserves with one statement, SELECT .. FOR UPDATE + UPDATE hosts.
+// schedule() reserves with one transaction, SELECT .. FOR NO KEY UPDATE, then UPDATE hosts (scheduler.ts Reservation).
 // Inside the create transaction that row lock lasts until COMMIT, so every
 // create placed on the same host waits for the one ahead of it to finish its
 // writes and commit. Prod 2026-10-28 ([create-timing], 30 min): schedule p50
@@ -17,7 +17,7 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import type postgres from 'postgres';
 import { sql } from 'drizzle-orm';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeHost } from './test/factories';
+import { makeHost, makeHostCommand } from './test/factories';
 import { schedule, reserveHost, placeReserved, releaseCapacity } from './scheduler';
 import { db } from './db/client';
 
@@ -80,6 +80,111 @@ describe('where the create reserves host capacity', () => {
     // The six holds overlap; serialized they would take >= 1,000 ms.
     expect(ms).toBeLessThan((N / 2) * HOLD_MS);
     expect(await allocatedCpu()).toBe(N * BOX.cpu);
+  }, 20_000);
+
+  // A create's spawn transaction inserts its sandbox and host command, both foreign keys
+  // to hosts, so it holds FOR KEY SHARE on the placed host's row until it commits. The
+  // reservation used to lock that row FOR UPDATE, which conflicts with KEY SHARE: on a
+  // host with creates in flight every reservation waited for every open spawn
+  // transaction there (prod c100 burst 2026-12-10: reservation p95 693 ms), and each
+  // spawn INSERT waited for the reservation ahead of it.
+  const openCreate = async () => {
+    const c = await pg!.reserve();
+    await c`BEGIN`;
+    await makeHostCommand(c as any, { hostId: HOST });
+    return { end: async () => { await c`ROLLBACK`.catch(() => {}); c.release(); } };
+  };
+  const within = <T,>(p: Promise<T>, ms: number) =>
+    Promise.race([p.then((v) => ({ v }), (e) => ({ e })), new Promise<'blocked'>((res) => setTimeout(() => res('blocked'), ms))]);
+
+  dbTest('an open create holding a row that references the host does not hold up the next reservation', async () => {
+    await resetAlloc();
+    const open = await openCreate();
+    let r: Promise<unknown> | undefined;
+    try {
+      r = reserveHost(REQ);
+      const got = await within(r, 1_500);
+      expect(got).not.toBe('blocked');
+      expect((got as any).v?.id).toBe(HOST);
+    } finally {
+      await open.end();
+      await r?.catch(() => {});   // a reservation that did block finishes once the create ends
+    }
+    expect(await allocatedCpu()).toBe(BOX.cpu);
+  }, 20_000);
+
+  // The one-statement form with FOR NO KEY UPDATE (WITH cand AS (.. FOR NO KEY UPDATE)
+  // UPDATE .. WHERE id = (SELECT id FROM cand)) deadlocks here, every time: with the
+  // create open, the second reservation's UPDATE scans the version its snapshot saw,
+  // whose lock word still names the open create, and takes the tuple lock against the
+  // third, which is following the update chain. Two statements, each with its own
+  // snapshot, never do.
+  dbTest('with a create open on the host, three overlapping reservations all succeed (no deadlock)', async () => {
+    await resetAlloc();
+    const open = await openCreate();
+    let release!: () => void;
+    const held = new Promise<void>((res) => { release = res; });
+    let reserved!: () => void;
+    const first = new Promise<void>((res) => { reserved = res; });
+    // R1 reserves inside a transaction it keeps open (the in-transaction path).
+    const r1 = db.transaction(async (tx: any) => { const r = await reserveHost(REQ, tx); reserved(); await held; return r; });
+    const rest: Promise<unknown>[] = [];
+    try {
+      await first;
+      // R2 and R3: autocommit reservations (reserve_before_spawn_tx) arriving while R1 is open.
+      rest.push(reserveHost(REQ));
+      await new Promise((res) => setTimeout(res, 100));
+      rest.push(reserveHost(REQ));
+      await new Promise((res) => setTimeout(res, 100));
+      release();
+      // All three finish while the create is still open: nothing waits for it.
+      const got = await within(Promise.all([r1, ...rest]), 3_000);
+      expect(got).not.toBe('blocked');
+      expect((got as any).e).toBeUndefined();
+      expect(((got as any).v as any[]).map((x) => x?.id)).toEqual([HOST, HOST, HOST]);
+    } finally {
+      release();
+      await open.end();
+      await Promise.allSettled([r1, ...rest]);
+    }
+    expect(await allocatedCpu()).toBe(3 * BOX.cpu);
+  }, 20_000);
+
+  dbTest('a burst of creates on one host, each reserving then holding its host-command row open: none fails, every reservation counts', async () => {
+    await resetAlloc();
+    const n = 12;
+    const results = await Promise.allSettled(Array.from({ length: n }, async () => {
+      const r = await reserveHost(REQ);
+      if (!r) throw new Error('no capacity');
+      await db.transaction(async (tx: any) => {
+        await tx.execute(sql`INSERT INTO host_commands (id, host_id, op, payload, status, attempts, max_attempts)
+                             VALUES (${'cmd_rsv_' + Math.random().toString(36).slice(2)}, ${r.id}, 'template.build_from_image', '{}'::jsonb, 'done', 0, 1)`);
+        await hold(tx);
+      });
+      return r.id;
+    }));
+    const failed = results.filter((x) => x.status === 'rejected') as PromiseRejectedResult[];
+    expect(failed.map((f) => String(f.reason?.code ?? f.reason))).toEqual([]);
+    expect(await allocatedCpu()).toBe(n * BOX.cpu);
+    await pg!`DELETE FROM host_commands WHERE host_id = ${HOST} AND id LIKE 'cmd_rsv_%'`;
+  }, 30_000);
+
+  dbTest('the reservation still excludes a concurrent reservation of the same row', async () => {
+    await resetAlloc();
+    const held = await pg!.reserve();
+    let r: Promise<unknown> | undefined;
+    try {
+      await held`BEGIN`;
+      await held`SELECT id FROM hosts WHERE id = ${HOST} FOR NO KEY UPDATE`;
+      r = reserveHost(REQ);
+      expect(await within(r, 500)).toBe('blocked');
+    } finally {
+      await held`ROLLBACK`.catch(() => {});
+      held.release();
+    }
+    // It proceeds once the row is free, and counts once.
+    expect(((await r) as any)?.id).toBe(HOST);
+    expect(await allocatedCpu()).toBe(BOX.cpu);
   }, 20_000);
 
   dbTest('a reservation the create does not commit is returned exactly', async () => {

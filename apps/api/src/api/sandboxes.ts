@@ -6614,7 +6614,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Prod 2026-10-28 ([create-timing], 30 min): schedule p50 519 ms / p90 3.7 s
     // on the one-host fast pool, 74-114 ms p50 elsewhere; a whole CI burst lands
     // on that one row. Run first as its own statement, the reservation is the
-    // same SELECT .. FOR UPDATE + UPDATE (so a burst still spreads: the next
+    // same SELECT .. FOR NO KEY UPDATE + UPDATE (so a burst still spreads: the next
     // create sees this allocation committed) but its lock ends when it returns.
     //
     // Only the unpinned path: no worker (its host comes from workerFleetHost
@@ -6862,7 +6862,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // rollback the unchanged authoritative lookup resolves replay/mismatch
           // or deletes a corpse. Never speculate past a hit in this transaction.
           ...(idemKey ? [sqlExpr`SELECT sandbox_spawn_terminal_key_miss(${auth.orgId}, ${actorKey}, ${idemKey})`] : []),
-          attempts[0]!.statement, sqlExpr`SELECT sandbox_spawn_terminal_host()`]);
+          ...attempts[0]!.reservation.statements, sqlExpr`SELECT sandbox_spawn_terminal_host()`]);
         const first = Promise.all(queries);
         first.catch(() => {});
         terminalPending = Promise.allSettled(queries).then(() => first);

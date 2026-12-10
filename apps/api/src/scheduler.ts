@@ -3,6 +3,7 @@
 
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
+import { inOrder, pipelinedTransaction } from './db/pipeline';
 import { hostCommands, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
@@ -793,7 +794,7 @@ function volGate(v: VolRequirement, md: SQL = sql`${hosts.metadata}`) {
  * scan, which would put every read back on the stored value. Every key a gate or the
  * ranking reads is in `md`: `-` removes only the top-level templatePresence.
  *
- * A ROW UPDATED SINCE THE SNAPSHOT (allocationStatement's FOR UPDATE OF hosts, whether
+ * A ROW UPDATED SINCE THE SNAPSHOT (allocationStatement's FOR NO KEY UPDATE OF hosts, whether
  * it waited for the lock or not): its re-check reads the row's new columns but this
  * copy of `u`, so the metadata gates (cordon, health, CPU features, runner kinds, S3)
  * are as of the statement's snapshot. A placement can therefore land up to one
@@ -850,11 +851,19 @@ function allocationStatement(
   // atomic re-check below both scale the RAM line by it, the same value, so the
   // two never disagree. 1 = today's statement, byte for byte.
   ramOvercommit = 1,
-): SQL {
+  // The reservation is its own transaction (reserveHost without a caller's tx):
+  // its COMMIT need not wait for the WAL flush and replica (synchronous_commit
+  // off for it alone). Nothing is lost that is not recomputed: a reservation that
+  // dies with the server leaves *_allocated low until reconcileHostCapacity
+  // recomputes every host's allocation from its live sandboxes, and a later
+  // durable commit (the create's own) flushes the WAL up to and past it anyway.
+  // Never inside a caller's transaction: its COMMIT is the create's.
+  asyncCommit = false,
+): Reservation {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
   const prefer = preferHostIds && preferHostIds.length ? preferHostIds : null;
-  return sql`
+  const pick = sql`
     WITH cand AS (
       SELECT id FROM ${hosts} ${placementMetadata(preferTemplateDir)}
       WHERE ${candidateHostsWhere(req, gpus, datacenters, exclude, family, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, pool, guestKernel, memoryImageCpuFeatures, admitted, ramOvercommit, sql`u.md`)}${onlyHostId ? sql` AND id = ${onlyHostId}` : sql``}
@@ -1048,14 +1057,23 @@ function allocationStatement(
           * random()
         ) DESC
       LIMIT 1
-      FOR UPDATE OF ${hosts}
+      -- NO KEY UPDATE, in a statement of its own (see Reservation): every other
+      -- reservation of this host still waits for this one, but a create's open
+      -- transaction that has inserted a row referencing the host (sandboxes.host_id,
+      -- host_commands.host_id: FOR KEY SHARE until it commits) no longer holds it up,
+      -- and that create's INSERT no longer waits for this reservation.
+      FOR NO KEY UPDATE OF ${hosts}
     )
+    SELECT set_config('pt.reserve_pick', COALESCE((SELECT id FROM cand), ''), true) AS pick${asyncCommit ? sql`,
+           set_config('synchronous_commit', 'off', true) AS async_commit` : sql``}
+  `;
+  const apply = sql`
     UPDATE ${hosts}
        SET cpu_allocated     = cpu_allocated     + ${req.cpu},
            ram_allocated_mb  = ram_allocated_mb  + ${req.ramMb},
            disk_allocated_gb = disk_allocated_gb + ${req.diskGb},
            gpu_allocated     = gpu_allocated     + ${gpus}
-     WHERE id = (SELECT id FROM cand)
+     WHERE id = NULLIF(current_setting('pt.reserve_pick', true), '')
        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated)         >= ${req.cpu}
        -- Atomic re-check; must mirror the cand WHERE reserve exactly, otherwise
        -- two concurrent allocations could both slip past the ratio ceiling.
@@ -1072,7 +1090,36 @@ function allocationStatement(
        AND ${hosts.pool} = ${pool}
      RETURNING id${rememberHost ? sql`, set_config('pt.spawn_host', id, true)` : sql``}${req.returnHostFacts ? HOST_FACTS_RETURNING : sql``}
   `;
+  return { pick, apply, statements: [pick, apply] };
 }
+
+/**
+ * A host reservation: two statements, sent together in one transaction (one round
+ * trip, inOrder / pipelinedTransaction) and never one without the other.
+ *
+ *  - `pick` ranks the candidates and locks the chosen host's row FOR NO KEY UPDATE,
+ *    and leaves its id in the transaction-local setting pt.reserve_pick ('' = none);
+ *  - `apply` adds the request to that row's *_allocated counters with every
+ *    capacity re-check, and RETURNs it (no row = no room: nothing was reserved).
+ *
+ * WHY TWO, NOT ONE. It used to be one statement, WITH cand AS (SELECT .. FOR UPDATE)
+ * UPDATE .. WHERE id = (SELECT id FROM cand). FOR UPDATE also conflicts with the FOR
+ * KEY SHARE lock every row referencing the host holds on it until its transaction
+ * commits, and a create's spawn transaction inserts two (its sandbox and its host
+ * command), so in a burst each reservation waited for every open create on its host
+ * and each create's INSERT waited for the reservation ahead of it. Prod c100,
+ * 2026-12-10 ([create-timing], 100 creates on 3 hosts): the reservation settled at
+ * p50 215 / p95 693 ms, the spawn INSERT waited p50 44 / p95 511 ms.
+ * The same single statement with FOR NO KEY UPDATE deadlocks (40P01): its UPDATE
+ * scans the row version its statement snapshot sees, which, once another
+ * reservation has updated the row, is an older version whose lock word still names
+ * the open KEY SHARE holder, so it takes the tuple lock in the opposite order to a
+ * third reservation following the update chain (3 reservations and one open create
+ * are enough; scheduler.reserveBeforeTx.int.test.ts reproduces it). `apply` is its
+ * own statement with its own snapshot, so it updates the version `pick` locked, and
+ * never waits for anything: nobody else can update that row while it is locked.
+ */
+export type Reservation = { pick: SQL; apply: SQL; statements: [SQL, SQL] };
 
 /**
  * The placed host's facts a create reads in its spawn transaction (api/sandboxes.ts
@@ -1377,7 +1424,7 @@ type ScheduleRequest = {
  * Choose a host and reserve the request's capacity on it (the hosts row's
  * *_allocated counters); no vsock cid. schedule() is this plus the cid.
  *
- * The reservation is one statement -- SELECT .. FOR UPDATE + UPDATE hosts --
+ * The reservation is one transaction -- SELECT .. FOR NO KEY UPDATE, then UPDATE hosts (Reservation) --
  * so its row lock lasts as long as the transaction it runs in. Without `tx` it
  * is its own autocommit statement and the lock is released the moment it
  * returns; inside a transaction it is held until COMMIT, and every other create
@@ -1419,24 +1466,46 @@ function placementArgs(req: ScheduleRequest) {
 }
 
 /** allocationStatement for one pool tier of a normalized request. */
-function allocationFor(req: ScheduleRequest, a: PlacementArgs, pool: string, admitted?: SQL, rememberHost = false, onlyHostId: string | null = null): SQL {
+function allocationFor(req: ScheduleRequest, a: PlacementArgs, pool: string, admitted?: SQL, rememberHost = false, onlyHostId: string | null = null, asyncCommit = false): Reservation {
   return allocationStatement(
     req, a.gpus, a.datacenters, a.preferTpl, a.preferTplId, a.exclude, a.family, a.preferSnap,
     a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, a.preferHosts,
     a.pollingHostIds, pool, a.guestKernel, a.preferRamLine, a.memoryImageCpuFeatures, admitted, rememberHost, onlyHostId,
-    a.ramOvercommit,
+    a.ramOvercommit, asyncCommit,
   );
 }
 
+/**
+ * Run one reservation and answer the reserved host's row, or undefined when the
+ * host had no room. Inside the caller's transaction both statements go out
+ * pipelined on it (its COMMIT ends the lock); otherwise they are their own
+ * transaction, BEGIN through COMMIT in one round trip.
+ */
+async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefined> {
+  if (tx === undefined || tx === db) {
+    const [, rows] = await pipelinedTransaction(db, (t) => t.send(r.statements, { commit: true })) as [unknown, any[]];
+    return rows[0];
+  }
+  if (typeof (tx as any).session?.client?.unsafe === 'function' && (tx as any).dialect) {
+    const [, rows] = await Promise.all(inOrder(tx, r.statements)) as [unknown, any[]];
+    return rows[0];
+  }
+  // A caller's executor that is not a postgres-js transaction (test doubles that
+  // answer execute()): the two statements one after the other, on it.
+  await (tx as any).execute(r.pick);
+  const [row] = await (tx as any).execute(r.apply) as any[];
+  return row;
+}
+
 /** Shared placement normalization and SQL, including every ranking and recheck. */
-export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, rememberHost = false): Array<{ pool: string; statement: SQL }> {
+export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, rememberHost = false, asyncCommit = false): Array<{ pool: string; reservation: Reservation }> {
   const a = placementArgs(req);
 
   // The pools to try, in order. Each tier is a full placement attempt with
   // every other gate unchanged; the first tier with room wins. Locality and the
   // lottery rank WITHIN a tier, never across: a template-local general host
   // must not out-rank an empty fast host for a request that asked for fast.
-  return poolTiers(req).map(pool => ({ pool, statement: allocationFor(req, a, pool, admitted, rememberHost) }));
+  return poolTiers(req).map(pool => ({ pool, reservation: allocationFor(req, a, pool, admitted, rememberHost, null, asyncCommit) }));
 }
 
 // ── THE BURST-SPREAD PICK (org setting schedBurstSpread; off by default) ──────
@@ -1587,7 +1656,7 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
       const pick = pickSpread(left, uncommittedSpawns(sentAt))!;
       const note = noteSpawn(spread, pick.id);
       let r: any;
-      try { [r] = await dbOrTx.execute(allocationFor(req, a, pool, undefined, false, pick.id)) as any[]; }
+      try { r = await runReservation(allocationFor(req, a, pool, undefined, false, pick.id, !inTx), inTx ? dbOrTx : undefined); }
       catch (e) { forgetSpawn(spread, note); throw e; }
       if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
       // It filled up, or stopped being a candidate, since the read: nothing was placed there.
@@ -1603,8 +1672,8 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
   const dbOrTx = tx ?? db;
   const tryTiers = async (): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> => {
     if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);
-    for (const { pool, statement } of reserveHostStatements(req)) {
-      const [r] = await dbOrTx.execute(statement) as any[];
+    for (const { pool, reservation } of reserveHostStatements(req, undefined, false, tx === undefined)) {
+      const r = await runReservation(reservation, tx);
       if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
     }
     return undefined;

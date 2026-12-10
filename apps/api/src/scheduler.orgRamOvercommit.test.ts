@@ -10,6 +10,7 @@
 // burst-spread pick's ranking read. Nothing else changes: not the booking
 // (ram_allocated_mb + ramMb), not the lottery, not hostHealthGate.
 // scheduler.orgRamOvercommit.int.test.ts runs them against Postgres.
+import { sql } from 'drizzle-orm';
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -50,9 +51,12 @@ function seededRequests(seed: number, n: number): any[] {
 }
 
 /** Every statement the plain path builds for a request: each tier, plain and terminal form. */
+// A reservation is two statements (scheduler.ts Reservation): rendered together, so
+// the candidate WHERE (pick) and the atomic re-check (apply) are held side by side.
+const both = (s: { reservation: { pick: any; apply: any } }) => render(sql`${s.reservation.pick} ; ${s.reservation.apply}`);
 const statementsOf = (req: any): Q[] => [
-  ...reserveHostStatements(req).map((s) => render(s.statement)),
-  ...reserveHostStatements(req, undefined, true).map((s) => render(s.statement)),
+  ...reserveHostStatements(req).map(both),
+  ...reserveHostStatements(req, undefined, true).map(both),
 ];
 
 /**
@@ -129,10 +133,11 @@ describe('with a factor, only the RAM room line changes', () => {
     const r = await reserveHost({ cpu: 2, ramMb: 16384, diskGb: 20, burstSpread: spread, ramOvercommit: F } as any, fake);
     settleBurstSpread(spread, null);
     expect(r?.id).toBe('h1');
-    expect(seen.length).toBe(2);
+    expect(seen.length).toBe(3);
     expect(seen[0]!.sql).toContain(' AS k_snapshot,');
     expect(withoutFactor(seen[0]!, F).dropped).toBe(1);   // the read's WHERE
-    expect(withoutFactor(seen[1]!, F).dropped).toBe(2);   // the reservation's WHERE and re-check
+    expect(withoutFactor(seen[1]!, F).dropped).toBe(1);   // the reservation's pick: its candidate WHERE
+    expect(withoutFactor(seen[2]!, F).dropped).toBe(1);   // its apply: the atomic re-check
     // ...and without the factor the pick sends what it sends today.
     const plain: Q[] = [];
     const fake2 = { execute: async (q: any) => { plain.push(render(q)); return plain.length === 1 ? [{ id: 'h1', k_snapshot: 0, k_template: 0, k_prefer: 0, k_polling: 0, depth: 0, score: 1 }] : [{ id: 'h1' }]; } };
