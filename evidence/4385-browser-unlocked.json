@@ -137,7 +137,7 @@
       "why": "Not run by hand; the gate runs at release on the candidate."
     }
   ],
-  "rollback": "Unset limits.org_overrides[org].browserUnlocked (or leave flags.browser_unlocked off, the default); revert the PR to remove the unlocked lists.",
+  "rollback": "Unset limits.org_overrides[org].browserUnlocked (flags.browser_unlocked stays off, the default) and delete the browsers with unlocked_at set, then revert the PR: the refusal of a profile load lives only in this code, and an unlocked browser keeps its env.",
   "links": [
     "apps/api/src/browsers/unlocked.ts",
     "apps/api/src/browsers/image.ts"

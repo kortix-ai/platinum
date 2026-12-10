@@ -704,6 +704,13 @@ dbTest('load-profile refuses a browser that started unlocked (409 browser_unlock
   const plain = (await call(org, 'POST', '/v1/browsers', {})).body;
   expect(lastCreateEnv.PT_BROWSER_UNLOCKED).toBeUndefined();
   expect((await browserRow(plain.id)).unlocked_at).toBeNull();
+  // Review: its own org writes the env the guest reads into the sandbox (PATCH /v1/sandboxes/:id/env, applied at the
+  // next cold boot). No mark on the row, but the guest would start Chromium unlocked: the load is refused as well.
+  await pg`UPDATE sandboxes SET env_vars = coalesce(env_vars, '{}'::jsonb) || '{"PT_BROWSER_UNLOCKED": "1"}'::jsonb WHERE id = ${plain.sandbox_id}`;
+  const viaEnv = await call(org, 'POST', `/v1/browsers/${plain.id}/load-profile`, { profile_id: pid });
+  expect([viaEnv.status, viaEnv.body.code]).toEqual([409, 'browser_unlocked']);
+  await pg`UPDATE sandboxes SET env_vars = env_vars - 'PT_BROWSER_UNLOCKED' WHERE id = ${plain.sandbox_id}`;
+  expect((await call(org, 'POST', `/v1/browsers/${plain.id}/load-profile`, { profile_id: pid })).status).toBe(200);
   await call(org, 'DELETE', `/v1/browsers/${plain.id}`);
 });
 

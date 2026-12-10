@@ -34,6 +34,9 @@ const expanded = (sup: string, names: string[]) => {
   for (const n of names) expect(sup).toContain(`. $R/${n}\n`);
   return names.reduce((t, n) => t.replace(`. $R/${n}\n`, f[n]), sup);
 };
+/** A supervisor's own text, without the guest bundle's base64 (guestFiles reads that): its bytes are any letters, and
+ *  a bundle once spelled Xvfb by chance, so a check that a word is absent reads the script, not the payload. */
+const scriptOf = (sup: string) => sup.replace(/[A-Za-z0-9+/]{200,}={0,2}/g, '');
 const HEADFUL_EXPANDED = expanded(HEADFUL_SUPERVISOR, ['display.sh', 'hold.sh', 'workarea.sh']);
 const BROWSER_EXPANDED = expanded(BROWSER_SUPERVISOR, ['hold.sh']);
 
@@ -124,7 +127,8 @@ test('the guest starts Chromium as the unprivileged user and nothing of the imag
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/$cf) ');
   expect(guestFiles(BROWSER_SUPERVISOR)['chromium.flags']).toStartWith('--headless=new --remote-debugging-port=9222 ');
   expect(BROWSER_SUPERVISOR).not.toContain('--remote-allow-origins');
-  expect(BROWSER_SUPERVISOR).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
+  expect(scriptOf(BROWSER_SUPERVISOR)).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
+  expect(scriptOf(BROWSER_SUPERVISOR).length).toBeLessThan(BROWSER_SUPERVISOR.length / 2);
 });
 
 test('the headless template is the pinned image with the headful image\'s fonts installed by its build, not at boot', () => {
@@ -670,7 +674,7 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(HEADFUL_EXPANDED.slice(HEADFUL_EXPANDED.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  cat \/proc\/sys\/kernel\/random\/boot_id >\/dev\/null\n  : >\/run\/pt-browser\/warm\n/);
   expect(BROWSER_EXPANDED).not.toContain('kill -0 $c');
   // The headless supervisor has no display.
-  expect(BROWSER_EXPANDED).not.toContain('Xvfb');
+  expect(scriptOf(BROWSER_EXPANDED)).not.toContain('Xvfb');
   // Both still fit a global template's entrypoint cap (both templates are global), as a
   // from-image build takes it and as a from-spec build's Dockerfile line.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) {
