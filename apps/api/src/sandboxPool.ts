@@ -432,8 +432,9 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
   // A NAMED claim still takes the lock first. Its name goes into sandboxes_org_name_uniq with its UPDATE, and a
   // terminal create of the same name holds the lock (sandbox_spawn_terminal_check) while its INSERT waits on that
   // entry: lock after the claim would close a cycle there (Postgres breaks it after deadlock_timeout, 1 s, and
-  // logs it). An unnamed claim writes NULL, which the name index leaves out; nothing else that holds the lock
-  // waits on a claim's rows.
+  // logs it). An unnamed claim writes NULL, which the name index leaves out. The one other entry a claim
+  // rewrites under a unique index is its own (host_id, vsock_cid): a terminal create drawing that exact cid on
+  // that host (~1 in 10^6) waits on it, fails 40P01 after ~1 s and retries with a fresh cid, as it would anyway.
   const checks: SQL[] = f.name ? [lock] : [];
   try {
     return await pipelinedTransaction(db, async (tx) => {

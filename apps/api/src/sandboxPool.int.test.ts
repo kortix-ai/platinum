@@ -232,7 +232,7 @@ async function admissionBesideStalledClaim(name: string | null, releaseMs: numbe
   await hold.unsafe('BEGIN');
   const [{ pid: holdPid }] = await hold`SELECT pg_backend_pid() AS pid`;
   await hold`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${id} FOR UPDATE`;
-  const release = setTimeout(() => { hold.unsafe('COMMIT').catch(() => {}); }, releaseMs);
+  let release: ReturnType<typeof setTimeout> | undefined;
   const caps = { maxTotalCpu: 100_000, maxTotalRamMb: 100_000_000, maxTotalDiskGb: 1_000_000 };
   const claiming = poolModule.claimPooledSandbox(org, bucketKey(bucket()), {
     name, metadata: {}, createdBy: null, autoStopMinutes: null, autoArchiveDays: null, autoDeleteDays: null,
@@ -240,12 +240,16 @@ async function admissionBesideStalledClaim(name: string | null, releaseMs: numbe
   });
   let admissionId: string | null = null;
   try {
-    // The claim is blocked behind the held row (its writes started), not merely sent.
-    for (let i = 0; i < 100; i++) {
+    // The claim is blocked behind the held row (its writes started), not merely sent; the row is let go
+    // `releaseMs` from then, so a slow machine cannot shorten what the admission is measured against.
+    let blocked = false;
+    for (let i = 0; i < 250 && !blocked; i++) {
       const [{ n }] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE ${holdPid} = ANY(pg_blocking_pids(pid))`;
-      if (n > 0) break;
-      await new Promise((r) => setTimeout(r, 20));
+      blocked = n > 0;
+      if (!blocked) await new Promise((r) => setTimeout(r, 20));
     }
+    expect(blocked).toBe(true);
+    release = setTimeout(() => { hold.unsafe('COMMIT').catch(() => {}); }, releaseMs);
     const t0 = performance.now();
     const adm = await admitInflight(org, 1000, { cpu: 1, ramMb: 512, diskGb: 2, ...caps });
     const ms = performance.now() - t0;
