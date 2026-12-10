@@ -1119,7 +1119,8 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
     // a card on file protects nothing (we never charge it off-session except for an
     // auto top-up the customer turned on), and a one-off Checkout purchase does not
     // save the card, so paying customers sat on t1 without knowing why. The paid
-    // $25 already proves a working card. Each rung doubles the pool (limits.tiers).
+    // $25 already proves a working card. From t2 up each rung doubles the pool
+    // (limits.tiers).
     { tier: 't1',   rank: 1, requires: { emailVerified: true, cashPaidCents: 500,    window: 'cumulative' } },
     { tier: 't2',   rank: 2, requires: { emailVerified: true, cashPaidCents: 2500,   window: 'cumulative' } },
     { tier: 't3',   rank: 3, requires: { emailVerified: true, cashPaidCents: 10000,  window: 'cumulative' } },
@@ -4110,7 +4111,7 @@ const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
   t3:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
   t4:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
   t5:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
-  pro:       { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
+  pro:        { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
   enterprise: { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
   ultra:      { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 51200 },
 };

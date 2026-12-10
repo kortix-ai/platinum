@@ -342,6 +342,18 @@ describe('limitsForTier', () => {
     await seed([{ key: K.TIERS, value: { weird: 'oops' } }]);
     expect(limitsForTier('weird').maxCpu).toBe(2);
   });
+
+  test('registry pools from t2 up double per rung; t3..t5 carry what t2..t4 carried before 2026-12-10', async () => {
+    await seed([]);
+    const pool = (t: string) => { const l = limitsForTier(t); return [l.poolCpu, l.poolRamMb, l.poolDiskGb]; };
+    expect(pool('t2')).toEqual([64, 131072, 1000]);
+    expect(pool('t3')).toEqual([128, 262144, 2000]);
+    expect(pool('t4')).toEqual([256, 524288, 4000]);
+    expect(pool('t5')).toEqual([512, 1048576, 8000]);
+    // free and t1 were not part of the change.
+    expect(pool('free')).toEqual([32, 65536, 320]);
+    expect(pool('t1')).toEqual([48, 98304, 480]);
+  });
 });
 
 // ── getTierStatus: the untouched early-return shapes (flag-off / non-managed) ──

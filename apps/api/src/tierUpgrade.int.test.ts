@@ -383,7 +383,7 @@ dbTest('manual override: an org pinned via limits.org_overrides.tier is skipped 
   const orgId = await org();
   await makeOwner(orgId, { emailVerified: true });
   await addCard(orgId);
-  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 50_000 }); // would otherwise reach t3
+  await addLedgerRow(orgId, { type: 'purchase', cashDeltaCents: 50_000 }); // would otherwise reach t4
 
   await setOrgOverride(orgId, { tier: 'enterprise' });
   try {

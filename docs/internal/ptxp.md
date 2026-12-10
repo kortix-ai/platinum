@@ -388,8 +388,8 @@ metadata, name; never env vars or network policy. Memory-warm forks of
 root-volume boxes are not possible (and any mount, even the home, forces a
 cold boot even from a stateful template); deferred (4–6 weeks, high risk).
 
-**Scale limits** (per org, running boxes only; Production's stored
-`limits.tiers`): pool free 4 vCPU / 8 GiB, t1 10 / 10,
+**Scale limits** (per org, running boxes only; the plan in [billing](../billing.md#sandbox-limits)):
+pool free 4 vCPU / 8 GiB, t1 10 / 10,
 t2 64 / 128, t3 128 / 256, t4 256 / 512, t5 512 / 1 TiB; one box ≤ 2c/2g free,
 4c/4g t1, 8c/16g t2, 16c/32g t3+; creates in flight 10–100 by tier; spawn
 20/s burst 100 per org. 30 boxes of 4c/8g need t3+. `ptxp scale` runs a
