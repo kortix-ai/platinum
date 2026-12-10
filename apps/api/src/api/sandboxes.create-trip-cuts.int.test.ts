@@ -9,6 +9,12 @@ import { countStatements } from '../test/statementCounter';
 import { roundTrips } from '../test/roundTrips';
 import { db } from '../db/client';
 import { regionSupply, resetRegionSupplyCache } from '../orgPool';
+import { lookupTemplate } from '../templateLookup';
+import { hashImageSpec } from './templates';
+import { inlineTemplateName } from '../inlineTemplateName';
+import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
+import { publicRegionForDatacenter } from '../regions';
+import { defaultImageSpec } from '../defaultTemplate';
 import { K, setConfig } from '../config';
 import { flushAudit } from '../audit';
 import { sandboxesRoute } from './sandboxes';
@@ -135,6 +141,58 @@ dbTest('region supply: under steady traffic no create waits for its read (it is 
     // The background reads do not lengthen the creates that sent them.
     expect(t20.supplyReads).toBe(1);
     expect(t20.rt).toBe(t44.rt);
+  } finally {
+    clock.mockRestore();
+    await pg`UPDATE hosts SET last_heartbeat = now() WHERE id = ${host}`;
+  }
+});
+
+// ── 3. the deprecated-id lookup ──────────────────────────────────────────────
+/** The default image's inline template for this org, ready (so a default create needs no build host). */
+async function defaultInline(): Promise<string> {
+  const name = inlineTemplateName(hashImageSpec(defaultImageSpec()), publicRegionForDatacenter(PT_REGION), PT_HOME_REGION);
+  const [have] = await pg`SELECT id FROM templates WHERE org_id = ${org} AND name = ${name} AND state = 'ready'`;
+  if (have) return have.id;
+  return (await template(name)).id;
+}
+
+dbTest('template lookup: a name the read missed is not looked up again as an id; a deprecated tpl_ id still redirects', async () => {
+  const auth = { role: 'org', orgId: org, apiKeyId: 'key_ctc' } as any;
+  // `pt-base` registered nowhere (the default create's first lookup): one statement, nothing found.
+  const missed = await countStatements(() => lookupTemplate(`pt-base-${++seq}`, auth));
+  expect(missed.out ?? null).toBeNull();
+  expect(missed.all).toHaveLength(1);              // 2 before: the same key looked up again by id
+  // A pinned id whose template was rebuilt: deprecated, the name kept by its ready successor.
+  const old = await template(`ctc-rebuilt-${process.pid}-${++seq}`);
+  await pg`UPDATE templates SET state = 'deprecated' WHERE id = ${old.id}`;
+  const next = await template(old.name);
+  const redirected = await countStatements(() => lookupTemplate(old.id, auth));
+  expect(redirected.out?.id).toBe(next.id);
+  expect(redirected.all).toHaveLength(3);
+  // An id nobody has: still looked up by id, still nothing.
+  const unknown = await countStatements(() => lookupTemplate(`tpl_ctc_none_${++seq}`, auth));
+  expect(unknown.out ?? null).toBeNull();
+  expect(unknown.all).toHaveLength(2);
+});
+
+dbTest('default create (no pt-base registered): one round trip fewer, the same template', async () => {
+  const inline = await defaultInline();
+  const real = Date.now.bind(Date);
+  let offset = 0;
+  const clock = spyOn(Date, 'now').mockImplementation(() => real() + offset);
+  try {
+    await create({});
+    // 10 s later: the template cache (5 s) and the per-org caches are cold, as for an org's occasional create.
+    offset += 10_000;
+    await pg`UPDATE hosts SET last_heartbeat = ${new Date(Date.now())} WHERE id = ${host}`;
+    const { out: t, all } = await countStatements(() => roundTrips(() => create({})));
+    expect(t.result.status, JSON.stringify(t.result.body)).toBe(201);
+    const [row] = await pg`SELECT template_id FROM sandboxes WHERE id = ${t.result.body.id}`;
+    expect(row.template_id).toBe(inline);
+    // The lookup by id of the default's name (lookupTemplateRow's deprecated-id fallback).
+    const byId = all.filter((q) => /from "templates" where id = \$1 and/i.test(q));
+    console.log(`[ctc] default create rt=${t.rt} by-id fallbacks=${byId.length}`);
+    expect(byId).toHaveLength(0);
   } finally {
     clock.mockRestore();
     await pg`UPDATE hosts SET last_heartbeat = now() WHERE id = ${host}`;

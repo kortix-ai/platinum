@@ -134,7 +134,11 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean,
     .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
     .limit(1);
   let row = direct;
-  if (!row) {
+  // Only a template id can name a deprecated row: every id is `tpl_` + a ULID
+  // (api/templates.ts, since the first template). A name the direct read missed
+  // (`pt-base` where no such template is registered, the default create's
+  // fallback) used to pay a second round trip to look itself up as an id.
+  if (!row && k.startsWith('tpl_')) {
     // Fallback: maybe the caller pinned an id that's now deprecated. Pull
     // that row (respecting org scope), find a ready sibling under the same name.
     const [deprecated] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
