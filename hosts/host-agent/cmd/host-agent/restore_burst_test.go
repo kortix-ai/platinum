@@ -92,3 +92,24 @@ func TestVerifyStillReadsTheNeighbourTableWhenTheDialProvesNothing(t *testing.T)
 		}
 	}
 }
+
+// A warm fork's wait for its guest's agent retries its vsock connect as often
+// as waitForGuestReady does (guestReadyDialPause, 5 ms), not at the 20 ms
+// vsockRetryPause of callers whose guest already answered. On main it used
+// dialGuestForSandbox, i.e. 20 ms.
+func TestRestoreCloneReadyDialRetriesAtTheReadyPause(t *testing.T) {
+	fn := funcBody(t, readSource(t, "snapshot.go"), "func restoreCloneFrom(")
+	if !strings.Contains(fn, "dialGuestForSandboxWithPause(sandboxID, guestPort, postRestoreTimeout, guestReadyDialPause)") {
+		t.Fatal("restoreCloneFrom's post-restore agent wait does not retry at guestReadyDialPause")
+	}
+	if strings.Contains(fn, "dialGuestForSandbox(sandboxID, guestPort, postRestoreTimeout)") {
+		t.Fatal("restoreCloneFrom still waits for its agent at vsockRetryPause")
+	}
+	ready := funcBody(t, readSource(t, "vsockclient.go"), "func waitForGuestReady(")
+	if !strings.Contains(ready, "guestReadyDialPause") {
+		t.Fatal("waitForGuestReady and the restore wait no longer share one retry pause")
+	}
+	if guestReadyDialPause != 5*time.Millisecond || guestReadyDialPause >= vsockRetryPause {
+		t.Fatalf("guestReadyDialPause = %v, want 5ms (below vsockRetryPause %v)", guestReadyDialPause, vsockRetryPause)
+	}
+}

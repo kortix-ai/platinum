@@ -1434,7 +1434,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 			postRestoreTimeout = time.Duration(n) * time.Second
 		}
 	}
-	conn, err := dialGuestForSandbox(sandboxID, guestPort, postRestoreTimeout)
+	// Retried every guestReadyDialPause, as waitForGuestReady does, not every
+	// vsockRetryPause: this is a readiness wait on the restore's critical path.
+	conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, postRestoreTimeout, guestReadyDialPause)
 	if err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("guest unreachable post-restore: %w", err)
