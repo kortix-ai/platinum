@@ -7,8 +7,8 @@ session. The watch now holds an ask without an answer while cpu "some" pressure 
 and the proxy's port still takes a connection; 180 s with no answer at all is a hang either way, and a proxy on an
 idle guest is still restarted after six misses (browsers.recovers_when_stuck).
 
-browsers.watch_holds_late_proxy creates a browser, keeps its two vCPUs busy (four busy loops in the guest, for
-LOAD_S), and makes its proxy late: stopped (SIGSTOP) for LATE_S, longer than six asks, then let go (SIGCONT). It
+browsers.watch_holds_late_proxy creates a browser, keeps its vCPUs busy (two busy loops per vCPU, for LOAD_S) until
+its cpu "some" pressure reaches the watch's threshold, and makes its proxy late: stopped (SIGSTOP) for LATE_S, longer than six asks, then let go (SIGCONT). It
 asserts the proxy is the same process afterwards, that CDP answers through it, and that the guest log says the watch
 held. Before this change the watch restarted it after about 30 s.
 """
@@ -18,11 +18,15 @@ from core import Fail, Skip, check
 from checks_browsers import _PROXY_PID, _cdp_version, _create_watched, _resolves, browsers_on
 
 LATE_S = 45   # six asks with no answer take ~30 s: the old watch restarted the proxy inside this
-LOAD_S = 75   # the busy loops end by themselves; the check waits for the watch to see the proxy answer
+LOAD_S = 110  # the busy loops end by themselves: past the wait for pressure (up to 30 s), the late window and the answer after it
 HELD = "late under CPU starvation"
-# Four busy loops in their own session (an exec reaps its children), each ending after LOAD_S.
-BURN = f"for i in 1 2 3 4; do setsid -f timeout {LOAD_S} sh -c 'while :; do :; done' </dev/null >/dev/null 2>&1; done; echo burning"
+# Two busy loops per online vCPU, each in its own session (an exec reaps its children), each ending after LOAD_S.
+BURN = (f"n=$(( $(nproc) * 2 )); i=0; while [ $i -lt $n ]; do setsid -f timeout {LOAD_S} sh -c 'while :; do :; done' "
+        "</dev/null >/dev/null 2>&1; i=$((i + 1)); done; echo burning $n")
 CPU_SOME = "awk '/^some/ {sub(\"avg10=\", \"\", $2); print int($2)}' /proc/pressure/cpu"
+# The watch's threshold (image.ts WATCH_HOLD_CPU_SOME): the check proves the guest starved before it stops the proxy.
+STARVED_SOME = 50
+HELD_COUNT = f"cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep -c '{HELD}'; true"
 
 
 def verdict(before, after, held_lines, version):
@@ -51,18 +55,26 @@ def browsers_watch_holds_late_proxy(ctx):
             before = ctx.exec(sid, _PROXY_PID, check_rc=False)[0].split()
             if len(before) != 1:
                 raise Fail(f"want one CDP proxy process, found {before}")
+            held0 = int(ctx.exec(sid, HELD_COUNT, check_rc=False)[0].strip() or 0)
             ctx.exec(sid, BURN)
-            time.sleep(12)  # cpu "some" pressure is an average over 10 s
-            ctx.metric("cpu_some_avg10", ctx.exec(sid, CPU_SOME, check_rc=False)[0].strip())
+            some = 0
+            for _ in range(10):  # cpu "some" pressure is an average over 10 s
+                time.sleep(3)
+                some = int(ctx.exec(sid, CPU_SOME, check_rc=False)[0].strip() or 0)
+                if some >= STARVED_SOME:
+                    break
+            ctx.metric("cpu_some_avg10", some)
+            if some < STARVED_SOME:
+                raise Fail(f"the check did not starve the guest: cpu some {some}% after 30 s of busy loops, the watch holds at {STARVED_SOME}%")
             ctx.exec(sid, f"kill -STOP {before[0]}")
             time.sleep(LATE_S)
             ctx.exec(sid, f"kill -CONT {before[0]}")
             time.sleep(20)  # the watch's next ask answers
             after = ctx.exec(sid, _PROXY_PID, check_rc=False)[0].split()
-            held = ctx.exec(sid, f"grep -c '{HELD}' /var/log/pt-app.log; true", check_rc=False)[0].strip()
+            held = int(ctx.exec(sid, HELD_COUNT, check_rc=False)[0].strip() or 0) - held0
             version = _cdp_version(url) if url and _resolves(url) else None
-            why = verdict(before[0], after[0] if len(after) == 1 else None, int(held or 0), version)
-            ctx.metric("held_lines", int(held or 0))
+            why = verdict(before[0], after[0] if len(after) == 1 else None, held, version)
+            ctx.metric("held_lines", held)
             if why:
                 raise Fail(why)
         finally:

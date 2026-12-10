@@ -180,7 +180,7 @@ test('the supervisor runs the watch with bash beside each Chromium, and the log 
 // never answers once armed. `fast`: one ask a second once armed (5 s in the guest) and a hang window of
 // `hangS`; `cpuSome`: cpu "some" pressure; `stealPct`: the share of CPU time /proc/stat shows the host taking;
 // `port`: where the proxy's port is (a listener of the test's, or one nothing listens on).
-type WatchOpts = { cpuSome?: string; stealPct?: number; port?: number; fast?: boolean; hangS?: number };
+type WatchOpts = { cpuSome?: string; stealPct?: number; port?: number; fast?: boolean; hangS?: number; memAfterS?: number };
 async function runWatch(psiFull: string, probeAnswers: boolean, seconds: number, boot = 90, o: WatchOpts = {}) {
   const d = mkdtempSync(join(tmpdir(), 'browser-watch-'));
   writeFileSync(join(d, 'psi'), `some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=${psiFull} avg60=0.50 avg300=0.00 total=1\n`);
@@ -205,8 +205,11 @@ async function runWatch(psiFull: string, probeAnswers: boolean, seconds: number,
   writeFileSync(join(d, 'watch.sh'), script);
   const victim = Bun.spawn(['sleep', '60']);
   const w = Bun.spawn(['bash', join(d, 'watch.sh'), String(victim.pid)], { env: { ...process.env, PATH: `${d}:${process.env.PATH}` }, stdout: 'pipe' });
-  await Bun.sleep(seconds * 1000);
-  w.kill(); victim.kill(); clearInterval(clock);
+  try {
+    // A memory stall from memAfterS on (memory "full" pressure 55%).
+    if (o.memAfterS !== undefined) { await Bun.sleep(o.memAfterS * 1000); writeFileSync(join(d, 'psi'), 'some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=55.00 avg60=0.50 avg300=0.00 total=1\n'); }
+    await Bun.sleep((seconds - (o.memAfterS ?? 0)) * 1000);
+  } finally { w.kill(); victim.kill(); clearInterval(clock); }
   const count = (f: string) => { try { return readFileSync(join(d, f), 'utf8').trim().split('\n').filter(Boolean).length; } catch { return 0; } };
   const log = await new Response(w.stdout).text();
   return { asked: count('asked'), acted: count('acted'), log };
@@ -263,6 +266,14 @@ describe('the watch under CPU starvation', () => {
       const r = await runWatch('0.00', false, 9, 0, { stealPct: 1, port: p.port, fast: true });
       expect(r.acted).toBeGreaterThanOrEqual(1);
       expect(r.log).toContain('has not answered for 6 checks in a row (0 while starved)');
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('a memory stall after a held miss: no hang window runs under it, nothing is started (the memory guard\'s)', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 8, 0, { cpuSome: '93.10', port: p.port, fast: true, hangS: 2, memAfterS: 1 });
+      expect(r.acted).toBe(0);
     } finally { p.close(); }
   }, 15_000);
 

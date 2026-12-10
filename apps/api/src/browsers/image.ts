@@ -543,8 +543,9 @@ const KC = 'kc';
  * restarting it drops every client's session (23 browsers at once on one Dev host, 2026-12-10: 4 to
  * 7 such restarts in 207 benchmark loops). Such an ask waits WATCH_ANSWER_STARVED_S, and the watch
  * says once per streak that it held. A proxy that takes no connection still misses, starved or not,
- * and WATCH_HANG_S with no answer at all is a hang either way. All of it is read with builtins
- * (/proc/pressure/cpu, /proc/stat, bash's /dev/tcp): still no process between asks.
+ * and WATCH_HANG_S with no answer at all (counted on /proc/uptime, outside memory pressure, which
+ * starts it again) is a hang either way. Between asks it reads only with builtins (/proc/pressure/cpu,
+ * /proc/stat, /proc/uptime): still no process; the 3 s connect check runs only after an ask with no answer.
  */
 const WATCH_SH = `exec 3<>${RUN_DIR}/tick
 pressure() { p=0; local k a; while read -r k a _; do [ "$k" = full ] && { p=\${a#avg10=}; p=\${p%.*}; }; done </proc/pressure/memory; } 2>/dev/null
@@ -556,12 +557,16 @@ cpu() {
   while read -r k a _; do [ "$k" = some ] && { q=\${a#avg10=}; q=\${q%.*}; }; done </proc/pressure/cpu
   read -r x u ni sy id io ir so sl _ </proc/stat; t=$((u + ni + sy + id + io + ir + so + sl))
   if [ -z "$pt" ]; then pt=$t ps=$sl
+  elif [ "$t" -lt "$pt" ]; then pt=$t ps=$sl st=0
   elif [ $((t - pt)) -ge 100 ]; then st=$((100 * (sl - ps) / (t - pt))) pt=$t ps=$sl
   fi
   [ "\${q:-0}" -ge ${WATCH_HOLD_CPU_SOME} -o "$st" -ge ${WATCH_HOLD_STEAL} ] && starved=1
 } 2>/dev/null
-# Whether the proxy's port takes a connection (bash's own /dev/tcp: no process started).
-accepts() { exec 4<>/dev/tcp/127.0.0.1/${BROWSER_PORT} && exec 4>&- 4<&-; } 2>/dev/null
+# Whether the proxy's port takes a connection within 3 s (bash's /dev/tcp; a full accept queue drops loopback SYNs,
+# which would hold the connect for minutes). Only after an ask with no answer, outside memory pressure.
+accepts() { timeout 3 bash -c 'exec 4<>/dev/tcp/127.0.0.1/${BROWSER_PORT}'; } 2>/dev/null
+# Seconds since boot, which no clock step moves (the hang window).
+now() { read -r ut _ </proc/uptime; ut=\${ut%.*}; }
 if [ "$1" = logs ]; then
   # The app log, copied aside and truncated past LOG_CAP_BYTES; not looked at under pressure.
   while :; do
@@ -576,12 +581,12 @@ while kill -0 "$c" 2>/dev/null; do
   t0=$SECONDS
   on=$up; [ $((SECONDS - start)) -ge ${WATCH_BOOT_S} ] && on=1
   pressure; cpu; a=${WATCH_ANSWER_S}; [ -n "$starved" ] && a=${WATCH_ANSWER_STARVED_S}
-  if [ "\${p:-0}" -ge ${WATCH_HOLD_MEM_FULL} ]; then :
+  if [ "\${p:-0}" -ge ${WATCH_HOLD_MEM_FULL} ]; then since=
   elif echo '{"id":1,"method":"Browser.getVersion"}' | timeout $a websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then up=1 n=0 h=0 since= soft=1
   elif [ -n "$on" ]; then
     # A miss, unless the guest was starved for CPU over the ask and the proxy still takes connections:
     # then it is held (slow, not hung), and only WATCH_HANG_S with no answer restarts it.
-    [ -n "$since" ] || since=$t0
+    [ -n "$since" ] || { now; since=$ut; }
     cpu
     if [ -n "$starved" ] && accepts; then
       [ "$h" -eq 0 ] && echo "[pt-browser] CDP on port ${BROWSER_PORT} is late under CPU starvation (cpu some \${q:-0}%, steal $st%); not counted as a miss"
@@ -589,7 +594,8 @@ while kill -0 "$c" 2>/dev/null; do
     else n=$((n + 1))
     fi
   fi
-  if [ "$n" -ge ${WATCH_MISSES} ] || { [ -n "$since" ] && [ $((SECONDS - since)) -ge ${WATCH_HANG_S} ]; }; then
+  [ -n "$since" ] && now
+  if [ "$n" -ge ${WATCH_MISSES} ] || { [ -n "$since" ] && [ $((ut - since)) -ge ${WATCH_HANG_S} ]; }; then
     if [ -n "$soft" ] && curl -sf -m ${WATCH_ANSWER_S} http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1; then
       echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $((n + h)) checks in a row ($h while starved) and Chromium does; restarting the CDP proxy"
       ${KILL_PROXY}; soft= n=0 h=0 since=

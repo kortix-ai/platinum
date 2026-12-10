@@ -20,7 +20,10 @@ class WatchStarvedCheck(unittest.TestCase):
     def test_late_longer_than_six_asks(self):
         # Six 5 s asks with no answer (the old watch's restart) fit inside the late window, and the load outlasts it.
         self.assertGreater(c.LATE_S, 6 * 5)
-        self.assertGreater(c.LOAD_S, c.LATE_S + 12)
+        self.assertGreater(c.LOAD_S, c.LATE_S + 30)
+
+    def test_threshold_is_the_watch_s(self):
+        self.assertIn(f"const WATCH_HOLD_CPU_SOME = {c.STARVED_SOME};", open(IMAGE_TS).read())
 
     def test_verdict(self):
         self.assertIsNone(c.verdict("812", "812", 1, "Chrome/155.0"))
