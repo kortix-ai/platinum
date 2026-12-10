@@ -979,17 +979,24 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, refuseIP6 bool, deadline t
 	for round := 0; time.Now().Before(end); round++ {
 		// Force ARP resolution: any TCP SYN to newIP makes the host kernel ARP.
 		// A live guest answers (accept or RST — both fine); a phantom IP never
-		// replies, so the neighbor entry stays FAILED. The dial result itself
-		// is irrelevant — we only want the side-effect. The guest lands newIP
+		// replies, so the neighbor entry stays FAILED. The guest lands newIP
 		// ~10-50ms after reconfigure_net's reply, so the cadence is TIGHT
 		// (150ms dial / 50ms sleep): this loop is on the spawn critical path,
 		// and the previous 300/250ms rounds alone cost ~0.5-0.7s of every
 		// restore_clone's wall time.
-		if c, derr := net.DialTimeout("tcp", net.JoinHostPort(newIP, "8000"), 150*time.Millisecond); derr == nil {
+		c, derr := verifyDial(net.JoinHostPort(newIP, "8000"))
+		if derr == nil {
 			c.Close()
 		}
-		out, _ := exec.Command("ip", "neigh", "show", newIP, "dev", bridgeName).CombinedOutput()
-		last = strings.ToLower(strings.TrimSpace(string(out)))
+		// A dial that connected or was refused got an answer from newIP, which
+		// takes a resolved neighbour first: the same proof the lladdr check below
+		// reads, without its `ip neigh` process (one per restore, 2-30 ms on a
+		// busy host). Anything else (a timeout, an unreachable) asks the
+		// neighbour table, as before.
+		if verifyDialReachedGuest(derr) {
+			return nil
+		}
+		last = strings.ToLower(strings.TrimSpace(verifyNeigh(newIP)))
 		// Accept ANY resolved lladdr — NOT a specific MAC. A memory-restored guest
 		// keeps the MAC its kernel cached at original boot (the snapshot's MAC),
 		// not the freshly-allocated newMac CH presents on the device, so matching
@@ -1009,6 +1016,28 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, refuseIP6 bool, deadline t
 		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("guest never reachable at %s (mac %s) on %s after %s — last neigh: %q", newIP, newMac, bridgeName, deadline, last)
+}
+
+// verifyDial and verifyNeigh are verifyGuestOnIP's two probes: a TCP dial to
+// the guest's new address, and the bridge's neighbour entry for it. Vars for
+// tests.
+var (
+	verifyDial = func(addr string) (net.Conn, error) {
+		return net.DialTimeout("tcp", addr, 150*time.Millisecond)
+	}
+	verifyNeigh = func(ip string) string {
+		out, _ := exec.Command("ip", "neigh", "show", ip, "dev", bridgeName).CombinedOutput()
+		return string(out)
+	}
+)
+
+// verifyDialReachedGuest reports whether the dial's outcome came from the
+// guest at the dialled address: it accepted, or it answered with a reset
+// (ECONNREFUSED). Either needs the address resolved on the bridge and a
+// responder that holds it, and allocIP never hands out an address another VM
+// on this host holds. A timeout or an unreachable error proves nothing.
+func verifyDialReachedGuest(err error) bool {
+	return err == nil || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // cloneForkRootfs reflinks a snapshot template's rootfs into a warm fork's jail
