@@ -61,7 +61,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
-import { claimHostCommands } from '../hostCommandClaim';
+import { claimHostCommandsWithin, releaseLateClaim } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
 import { touchActivity } from '../sandboxProxy';
@@ -82,6 +82,35 @@ import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
 import { gitMirrorSource } from '../runners/caches';
+
+/** hosts.poll_claim_deadline_ms (hostCommandClaim.ts claimHostCommandsWithin), 0 when unset or unreadable. */
+function pollClaimDeadlineMs(): number {
+  try { const v = cfgNumber(K.POLL_CLAIM_DEADLINE_MS); return Number.isFinite(v) && v > 0 ? v : 0; } catch { return 0; }
+}
+let lateClaims = 0, lateClaimLogAt = 0;
+/** Hosts whose last first claim was late, and when: their next poll claims without a deadline. */
+const lateAt = new Map<string, number>();
+const LATE_REMEMBER_MS = 30_000;
+/** The deadline of a poll's first claim for this host: none right after a late one, so a slow database never starves it. */
+function firstClaimDeadlineMs(hostId: string): number {
+  const at = lateAt.get(hostId);
+  if (at !== undefined) {
+    lateAt.delete(hostId);
+    if (Date.now() - at < LATE_REMEMBER_MS) return 0;
+  }
+  return pollClaimDeadlineMs();
+}
+/** One line at most every 10 s, with the count since the last. */
+function noteLateClaim(hostId: string): void {
+  lateAt.set(hostId, Date.now());
+  if (lateAt.size > 10_000) lateAt.clear();
+  lateClaims++;
+  const now = Date.now();
+  if (now - lateClaimLogAt < 10_000) return;
+  console.warn(`[poll] first claim for ${hostId} had no answer in ${pollClaimDeadlineMs()}ms: answered empty at once; what it `
+    + `took is given back when it lands, and the host's next poll claims without a deadline (${lateClaims} late claim(s) since the last line)`);
+  lateClaimLogAt = now; lateClaims = 0;
+}
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
@@ -3039,9 +3068,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (hostCommandEnv.ts); one the read cannot fill is held for redelivery.
     // Each step timed: [poll-timing] (hostPollTiming.ts) prints them for every poll that hands out work.
     let phases: PollPhases = { claim: 0, archive: 0, env: 0 };
-    const claim = async () => {
+    // Only the first claim races the host's 3 s wait for an answer's headers, so only it has a deadline
+    // (hostCommandClaim.ts claimHostCommandsWithin); never twice in a row for one host, so a slow database
+    // still delivers on every other poll. The claim after a long-poll wait answers when it answers, as before.
+    let firstLate = false;
+    const claim = async (deadlineMs = 0) => {
       const t0 = performance.now();
-      const claimed = await claimHostCommands(id, max);
+      const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs, undefined,
+        (rows) => {
+          // Landed with rows: due again now, and the host told. Failed: what it may have taken is due 3 s after it
+          // was picked, so the host is told then.
+          if (rows) void releaseLateClaim(id, rows).then((n) => { if (n) wakeHost(id); }).catch(() => {});
+          else setTimeout(() => wakeHost(id), 3_100).unref?.();
+        });
+      if (late) { firstLate = true; noteLateClaim(id); }
       const t1 = performance.now();
       const refs = await attachArchiveRefs(claimed);
       const t2 = performance.now();
@@ -3060,8 +3100,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Listen before the first claim, so an enqueue that commits after the
     // claim's snapshot but before the wait below still wakes this poll.
     const armed = armWork(id);
-    const rows = await claim();
+    const rows = await claim(firstClaimDeadlineMs(id));
     if ((rows as any[]).length) { armed.cancel(); return c.body(answer(rows as any[], false), 200, { 'content-type': 'application/json' }); }
+    // A late first claim: answer now, so the host polls again at once (on another connection), not after a wait.
+    if (firstLate) { armed.cancel(); return c.json([]); }
 
     // LONG-POLL. Opt-in via ?wait_ms — an agent that doesn't send it behaves exactly as
     // before, so CP and host-agent can roll out in either order.

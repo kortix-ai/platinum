@@ -125,3 +125,40 @@ def learned_create_region(ctx):
         raise Fail(f"delete failed: {result['cleanup']}")
     ctx.note(f"region-less creates of {ctx.t.template} land in {landed}: first on {home}, second on {want}"
              + (f" naming {landed}" if want != home else " as written"))
+
+
+@check("sdk.learned_create_contract", "meta", cost="light")
+def learned_create_contract(ctx):
+    """What a learned create relies on, at the API: a create that names the region a region-less one landed
+    in, sent to that region's host, lands there too with the same api_url. Raw HTTP, no SDK: it runs
+    wherever verify/giga does (the release gate stages verify/giga and packages/sdk-py, not packages/sdk-ts,
+    so sdk.learned_create_region, which drives the TypeScript SDK, skips on the lane)."""
+    code, regions, _ = ctx.req("GET", "/v1/regions")
+    if code != 200 or not isinstance(regions, list) or not regions:
+        raise Fail(f"GET /v1/regions -> HTTP {code}: {str(regions)[:200]}")
+    home = ctx.t.api.rstrip("/")
+    hosts = {r["region"]: r["api_url"].rstrip("/") for r in regions
+             if isinstance(r, dict) and isinstance(r.get("region"), str) and isinstance(r.get("api_url"), str)}
+    cpu, ram, disk = ctx.t.shape
+    body = {"template": ctx.t.template, "cpu": cpu, "ram_mb": ram, "disk_gb": disk, "metadata": {"giga_run": ctx.run_id}}
+    ctx.reserve(2)
+    # 1. What the SDK sends first: the create as written, to the default host.
+    code, first, _ = ctx.req("POST", "/v1/sandboxes", body)
+    if code not in (200, 201) or not isinstance(first, dict) or not first.get("id"):
+        raise Fail(f"region-less create on {home} -> HTTP {code}: {str(first)[:200]}")
+    ctx.adopt(first["id"])
+    landed = first.get("region")
+    if not isinstance(landed, str) or not landed:
+        raise Fail(f"the region-less create's answer names no region (the SDK learns nothing from it): {str(first)[:200]}")
+    # 2. What a learned create sends next: the same body naming that region, to that region's host.
+    target = hosts.get(landed, home)
+    code, second, _ = ctx.req("POST", "/v1/sandboxes", {**body, "region": landed}, base_url=target,
+                              headers={"Authorization": f"Bearer {ctx.t.key}"})
+    if code not in (200, 201) or not isinstance(second, dict) or not second.get("id"):
+        raise Fail(f"the same create naming {landed}, sent to {target} -> HTTP {code}: {str(second)[:200]}")
+    ctx.adopt(second["id"])
+    if second.get("region") != landed:
+        raise Fail(f"named {landed} on {target}, it landed in {second.get('region')!r}: a learned create would move the caller's sandboxes")
+    if second.get("api_url") != first.get("api_url"):
+        raise Fail(f"api_url differs: region-less {first.get('api_url')!r}, learned {second.get('api_url')!r}")
+    ctx.note(f"region-less create on {home} landed in {landed}; the same body naming it on {target} landed there too, api_url {first.get('api_url')}")
