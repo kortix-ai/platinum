@@ -324,3 +324,28 @@ func TestS3AckBatchFill(t *testing.T) {
 		t.Fatalf("arriving = %d after every PUT returned", n)
 	}
 }
+
+// A batch's chunk PUT through another metad of the store (-durability s3,
+// no peer: the client's ops connection failed over, its chunks did not)
+// counts as stored here: it is in S3. Before, this metad answered "chunks
+// not yet stored" for as long as it held no copy, and the holder's lease
+// was recalled and broken with every op queued behind the batch.
+func TestS3NeedsStoredThroughOtherMetad(t *testing.T) {
+	_, url := newFakeS3(t)
+	a, qa := s3Store(t, t.TempDir(), url, "s3", 0)
+	defer close(qa)
+	b, qb := s3Store(t, t.TempDir(), url, "s3", 0)
+	defer close(qb)
+	c := randChunk(4000)
+	sha := shaHex(c)
+	if err := a.putReplicated(sha, c); err != nil {
+		t.Fatal(err)
+	}
+	a.noteAcked(sha)
+	if !b.needsStored([]string{sha}, 50*time.Millisecond) {
+		t.Fatal("a chunk stored in S3 through the other metad is not stored for this one")
+	}
+	if b.needsStored([]string{shaHex(randChunk(4000))}, 50*time.Millisecond) {
+		t.Fatal("a chunk stored nowhere counts as stored")
+	}
+}
