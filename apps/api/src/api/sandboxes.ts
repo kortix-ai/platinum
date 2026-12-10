@@ -37,7 +37,8 @@ import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal, inGlobalHalf, GLOBAL_DB_IS_SEPARATE } from '../db/global';
-import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
+import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys, browsers as browserRows } from '../db/schema';
+import { UNLOCKED_ENV } from '../browsers/image';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
@@ -8658,7 +8659,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const [current] = await tx.select({
         envVars: sandboxes.envVars, metadata: sandboxes.metadata,
         runtime: sandboxes.runtime, templateId: sandboxes.templateId,
-        state: sandboxes.state, deletedAt: sandboxes.deletedAt,
+        state: sandboxes.state, deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId,
       }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1).for('update');
       if (!current || current.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       const stored = current.envVars ?? {};
@@ -8742,6 +8743,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
           : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
       }).where(eq(sandboxes.id, id));
+      // The unlocked browser (browsers/unlocked.ts): a browser's guest starts Chromium with site isolation off from this
+      // key at its next cold boot, and keeps it until the boot after a removal. Setting it marks the browser for good,
+      // as a granted create does (browsers.unlocked_at, never cleared), so load-profile refuses it however the env moves
+      // later (review of #4385). The browser is found by its sandbox, or by the browser_id its sandbox carries from the
+      // create on (the row's sandbox_id is written only once the sandbox is up), in the sandbox's own org. Not a
+      // browser's sandbox: no row, nothing changes.
+      if (typeof added[UNLOCKED_ENV] === 'string') {
+        const browserId = (current.metadata as { browser_id?: unknown } | null)?.browser_id;
+        await tx.update(browserRows).set({ unlockedAt: new Date() }).where(and(
+          isNull(browserRows.unlockedAt), eq(browserRows.orgId, current.orgId),
+          typeof browserId === 'string' ? or(eq(browserRows.sandboxId, id), eq(browserRows.id, browserId)) : eq(browserRows.sandboxId, id),
+        ));
+      }
       return { envKeys: Object.keys(next).sort(), state: current.state, removedKeys };
     });
     if (updated instanceof Response) return updated;

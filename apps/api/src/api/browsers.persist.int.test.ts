@@ -704,14 +704,34 @@ dbTest('load-profile refuses a browser that started unlocked (409 browser_unlock
   const plain = (await call(org, 'POST', '/v1/browsers', {})).body;
   expect(lastCreateEnv.PT_BROWSER_UNLOCKED).toBeUndefined();
   expect((await browserRow(plain.id)).unlocked_at).toBeNull();
-  // Review: its own org writes the env the guest reads into the sandbox (PATCH /v1/sandboxes/:id/env, applied at the
-  // next cold boot). No mark on the row, but the guest would start Chromium unlocked: the load is refused as well.
+  // Review: an env that names the key is refused whatever the row says (the guest's list step reads only the env).
   await pg`UPDATE sandboxes SET env_vars = coalesce(env_vars, '{}'::jsonb) || '{"PT_BROWSER_UNLOCKED": "1"}'::jsonb WHERE id = ${plain.sandbox_id}`;
   const viaEnv = await call(org, 'POST', `/v1/browsers/${plain.id}/load-profile`, { profile_id: pid });
   expect([viaEnv.status, viaEnv.body.code]).toEqual([409, 'browser_unlocked']);
   await pg`UPDATE sandboxes SET env_vars = env_vars - 'PT_BROWSER_UNLOCKED' WHERE id = ${plain.sandbox_id}`;
   expect((await call(org, 'POST', `/v1/browsers/${plain.id}/load-profile`, { profile_id: pid })).status).toBe(200);
-  await call(org, 'DELETE', `/v1/browsers/${plain.id}`);
+  // Review: its own org sets the key through the sandbox API (applied at the next cold boot), boots, then removes it
+  // (the running Chromium keeps it until the boot after). The set marked the row for good, so the load stays refused.
+  const sandboxApp = new Hono<any>();
+  sandboxApp.use('*', async (c, next) => { c.set('auth', { orgId: org, apiKeyId: 'key_env', role: 'org', orgRole: 'owner', scopes: ['*'] }); await next(); });
+  sandboxApp.route('/v1/sandboxes', sandboxesRoute);
+  const patchEnv = async (sid: string, env: Record<string, string | null>) => (await sandboxApp.request(`/v1/sandboxes/${sid}/env`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ env }),
+  })).status;
+  expect(await patchEnv(plain.sandbox_id, { PT_BROWSER_UNLOCKED: '1' })).toBe(200);
+  expect((await browserRow(plain.id)).unlocked_at).not.toBeNull();
+  expect(await patchEnv(plain.sandbox_id, { PT_BROWSER_UNLOCKED: null })).toBe(200);
+  expect((await browserRow(plain.id)).unlocked_at).not.toBeNull();
+  const viaPatch = await call(org, 'POST', `/v1/browsers/${plain.id}/load-profile`, { profile_id: pid });
+  expect([viaPatch.status, viaPatch.body.code]).toEqual([409, 'browser_unlocked']);
+  // Review: during the create the row has no sandbox_id yet (it is written once the sandbox is up); the browser_id
+  // the sandbox carries from the create finds it, so a set in that window marks it too.
+  const early = (await call(org, 'POST', '/v1/browsers', {})).body;
+  await pg`UPDATE browsers SET sandbox_id = NULL WHERE id = ${early.id}`;
+  expect(await patchEnv(early.sandbox_id, { PT_BROWSER_UNLOCKED: '1' })).toBe(200);
+  expect((await browserRow(early.id)).unlocked_at).not.toBeNull();
+  await pg`UPDATE browsers SET sandbox_id = ${early.sandbox_id} WHERE id = ${early.id}`;
+  for (const id of [plain.id, early.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
 });
 
 // ── the review's cases ──────────────────────────────────────────────────────

@@ -666,9 +666,9 @@ export const PERSIST_PROFILE_MISMATCH = 'persist_profile_mismatch';
  * (it saves only into sealed profiles from then on). A persist browser loads only its own profile,
  * and keeps writing to it; a profile another live browser holds is refused (409 profile_in_use). A browser that
  * started unlocked (unlocked.ts, browsers.unlocked_at) loads none (409 browser_unlocked): its Chromium runs with site
- * isolation off, and a full profile's load restarts it under the same env, so it would stay off. Nor does one whose
- * sandbox env names UNLOCKED_ENV without that mark (PATCH /v1/sandboxes/:id/env, then a cold boot): the guest's list
- * step reads only the env, so the refusal follows what the guest reads, not only what the create decided.
+ * isolation off, and a full profile's load restarts it under the same env, so it would stay off. Setting UNLOCKED_ENV
+ * through PATCH /v1/sandboxes/:id/env marks the row the same way (sandboxes.ts), and a sandbox env that names it is
+ * refused too, whatever the row says: the guest's list step reads only the env.
  */
 export async function loadProfile(auth: AuthCtx, browserId: string, profileId: string): Promise<ProfileView & { chromium_restarted: boolean }> {
   const row = await load(auth, profileId);
