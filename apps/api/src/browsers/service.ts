@@ -87,6 +87,8 @@ import { notePlace, usualPlace } from './poolPlace';
 import { wantsFloorFill } from './preferHosts';
 import { CLAIMED_BROWSER, claimPooled, kickWarmPool, noteViewport, poolAdmits, poolBucketOf, poolClass, pooledMachines, usualViewport, type PoolBucket } from './warmPool';
 import { pipelinedTransaction } from '../db/pipeline';
+import { BFCACHE_ENV } from './image';
+import { browserBackForwardCacheEnabled } from '../config';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -1710,6 +1712,8 @@ async function initializeSteps(
     const baseEnv: Record<string, string> = {
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
+      // The back/forward cache (flags.browser_bfcache, the org's browserBackForwardCache): read at the create.
+      ...(browserBackForwardCacheEnabled(auth.orgId) ? { [BFCACHE_ENV]: '1' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
       ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),

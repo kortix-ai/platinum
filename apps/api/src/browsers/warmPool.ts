@@ -31,6 +31,7 @@ import {
   browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
+import { browserBackForwardCacheEnabled } from '../config';
 import { creditGateBlockReason, creditGateRefusal } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialOverride, residentialPaidRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
@@ -158,6 +159,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
     // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
     vcpu: browserVcpuFor(orgId),
+    // Chromium's back/forward cache (image.ts BFCACHE_ENV): a pooled browser started with it or without it.
+    ...(browserBackForwardCacheEnabled(orgId) ? { bf: 1 } : {}),
     // Reduced motion is in the guest's env (REDUCED_MOTION_ENV): a key of its own only where it is on, so the
     // keys of every other org stay as they were.
     ...(browserReducedMotionEnabled(orgId) ? { rm: 1 } : {}),

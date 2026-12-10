@@ -7,6 +7,7 @@
 
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { BFCACHE_ENV, BFCACHE_OFF_SWITCH } from './image';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1137,6 +1138,25 @@ const IMAGE_POLICY = `{
   }
 }
 `;
+
+test('back/forward cache: Chromium starts from its list less --disable-back-forward-cache only when the create asked for it', () => {
+  expect(BFCACHE_OFF_SWITCH).toBe('--disable-back-forward-cache');
+  expect(LIST_STEP_ENVS.has(BFCACHE_ENV)).toBe(true);
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const files = guestFiles(sup);
+    for (const [camo, bf, list, on] of [['', '', 'chromium.flags', false], ['', '1', 'chromium.flags', true], ['3', '1', 'chromium-camo3.flags', true],
+      ['4', '1', 'chromium-camo3.flags', true], ['3', '', 'chromium-camo3.flags', false], ['', '0', 'chromium.flags', false], ['', 'yes', 'chromium.flags', false]] as const) {
+      const base = files[list].split(' ');
+      // The switch sits between two others in every shipped list, where the step's pattern (a space each side) finds it.
+      expect(base.indexOf(BFCACHE_OFF_SWITCH)).toBeGreaterThan(0);
+      expect(base.indexOf(BFCACHE_OFF_SWITCH)).toBeLessThan(base.length - 1);
+      const got = listChosen(sup, { ...(camo ? { [CAMO_ENV]: camo } : {}), ...(bf ? { [BFCACHE_ENV]: bf } : {}) });
+      expect([camo, bf, got]).toEqual([camo, bf, on ? base.filter((f) => f !== BFCACHE_OFF_SWITCH) : base]);
+    }
+  }
+  // The capture builder's warm-up keeps the regular list.
+  expect(BROWSER_EXPANDED).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile');
+});
 
 test('the boot policy edit: permissions at their defaults, new tabs blank, no file dialog, valid JSON, idempotent', () => {
   const d = mkdtempSync(join(tmpdir(), 'browser-policy-'));
