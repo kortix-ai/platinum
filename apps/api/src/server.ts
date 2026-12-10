@@ -27,6 +27,7 @@ import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
+import { scopedVolumeIds, volumeOutOfScope } from './volumeScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installHostDbWake, startDbWake, stopDbWake } from './dbWake';
@@ -2256,6 +2257,14 @@ app.use('/v1/*', async (c: any, next: any) => {
           code: 'sandbox_out_of_scope',
         }, 403);
       }
+    }
+    // Object-level confinement for `volume:<id>` keys (volumeScope.ts): the
+    // same split, and the only check between such a key and another volume.
+    // S3 calls reach it too: they are /v1/volumes requests sent as the key.
+    const volIds = resource === 'volumes' ? scopedVolumeIds(auth.scopes) : [];
+    if (volIds.length) {
+      const why = await volumeOutOfScope(c.req.raw, auth.orgId, method, path, volIds);
+      if (why) return c.json({ error: why, code: 'volume_out_of_scope' }, 403);
     }
     return next();
   }

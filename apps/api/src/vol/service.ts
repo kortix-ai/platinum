@@ -1061,7 +1061,7 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
 
 // ── list / history / tags ─────────────────────────────────────────────────
 
-export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null }) {
+export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null; ids?: string[] }) {
   // The cursor is a volume id; anything else used to page past nothing and
   // answer an empty list as if the org had no volumes.
   if (opts.before && !VOLUME_ID_RE.test(opts.before)) throw new VolConflict(400, 'bad_request', 'before must be a volume id (the next_cursor of a previous page)');
@@ -1073,6 +1073,8 @@ export async function listVolumes(orgId: string, opts: { limit: number; before?:
     opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
     opts.before ? lt(volumes.id, opts.before) : sql`true`,
     q ? sql`(${volumes.name} ILIKE ${`%${like}%`} OR ${volumes.id} LIKE ${`${like}%`})` : sql`true`,
+    // A volume-scoped API key lists only the volumes it names (volumeScope.ts).
+    opts.ids ? (opts.ids.length ? inArray(volumes.id, opts.ids) : sql`false`) : sql`true`,
   )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
   const ids = page.map((r) => r.id);
