@@ -1,11 +1,14 @@
 // Round trips a create no longer sends, on the real create route against a real
 // Postgres: each test counts the statements (or the sequential round trips) of
 // the path it covers, and checks the answer is the one it was before.
-import { beforeAll, afterAll, expect } from 'bun:test';
+import { beforeAll, afterAll, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 import { countStatements } from '../test/statementCounter';
+import { roundTrips } from '../test/roundTrips';
+import { db } from '../db/client';
+import { regionSupply, resetRegionSupplyCache } from '../orgPool';
 import { K, setConfig } from '../config';
 import { flushAudit } from '../audit';
 import { sandboxesRoute } from './sandboxes';
@@ -98,4 +101,42 @@ dbTest('last_used_at: one bump per template per 2 minutes from this process, not
   const second = await countStatements(async () => { const r = await create({ template: other.name }); await settle(); return r; });
   expect(second.out.status).toBe(201);
   expect(second.all.filter(isUseBump)).toHaveLength(1);
+});
+
+// ── 2. the region supply read ────────────────────────────────────────────────
+const isSupplyRead = (q: string) => q.includes("COALESCE(pool, 'general') AS pool, cpu_total");
+
+dbTest('region supply: under steady traffic no create waits for its read (it is refreshed in the background)', async () => {
+  const tpl = await template();
+  const real = Date.now.bind(Date);
+  let offset = 0;
+  const clock = spyOn(Date, 'now').mockImplementation(() => real() + offset);
+  // Creates 12-20 s apart on this control plane: every other cache of the route (template 5 s, credit 2 s, ...)
+  // is in the same state at each of them, so only the supply read can make one longer than another.
+  const at = async (advanceMs: number) => {
+    offset += advanceMs;
+    await pg`UPDATE hosts SET last_heartbeat = ${new Date(Date.now())} WHERE id = ${host}`;
+    const t = await roundTrips(() => create({ template: tpl.name }));
+    expect(t.result.status, JSON.stringify(t.result.body)).toBe(201);
+    await settle();
+    return { rt: t.rt, supplyReads: t.stmts.filter((s) => isSupplyRead(s.sql)).length };
+  };
+  try {
+    await create({ template: tpl.name });
+    resetRegionSupplyCache();
+    await regionSupply(db);                 // read at t=0
+    const t20 = await at(20_000);           // 20 s old: answered as it is, read again behind the create
+    const t32 = await at(12_000);           // 12 s after that read (32 s after the first: expired before)
+    const t44 = await at(12_000);           // 24 s old: answered, read again behind the create
+    console.log(`[ctc] create rt: t20=${t20.rt} t32=${t32.rt} t44=${t44.rt}; supply reads t20=${t20.supplyReads} t32=${t32.supplyReads} t44=${t44.supplyReads}`);
+    // Before: t32 found its entry expired and read the supply in line, one round trip more than t44.
+    expect(t32.supplyReads).toBe(0);
+    expect(t32.rt).toBe(t44.rt);
+    // The background reads do not lengthen the creates that sent them.
+    expect(t20.supplyReads).toBe(1);
+    expect(t20.rt).toBe(t44.rt);
+  } finally {
+    clock.mockRestore();
+    await pg`UPDATE hosts SET last_heartbeat = now() WHERE id = ${host}`;
+  }
 });

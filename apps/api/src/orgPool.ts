@@ -36,7 +36,7 @@ let supplyCache: { at: number; value: Supply | null } | null = null;
 let supplyAhead: Promise<unknown> | null = null;
 
 /** Placeable supply of this region: ready, uncordoned, heartbeating hosts × the allocation ratios.
- *  `ahead` (a fast warm-pool claim, browsers/warmPool.ts): an entry at least half its TTL old is
+ *  `ahead` (a fast warm-pool claim, browsers/warmPool.ts; a create, api/sandboxes.ts createSupply): an entry at least half its TTL old is
  *  answered as it is and read again in the background, so steady callers never wait for the read; no
  *  entry is ever served past the TTL. */
 export async function regionSupply(ex: Exec = db, now = Date.now(), ahead = false): Promise<Supply | null> {

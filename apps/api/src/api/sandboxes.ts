@@ -2107,6 +2107,14 @@ function bumpActivity(sandboxId: string): void {
     .catch((e) => console.warn(`[bumpActivity] ${sandboxId} update failed:`, e?.message ?? e));
 }
 
+// The region's supply as a create reads it (the org pool's share ceiling,
+// orgPool.ts). An entry at least half its 30 s TTL old is answered as it is and
+// read again in the background (regionSupply `ahead`), so under steady traffic
+// no create waits for that read; before, one create per 30 s per control plane
+// paid it in line. The answer is the cached supply either way, never older than
+// the TTL.
+const createSupply = () => regionSupply(db, Date.now(), true);
+
 // A create's template last_used_at bump (seedBaker's use-driven resolution).
 // THROTTLED IN SQL: it only writes when the stamp is over 2 minutes old, so a
 // burst of spawns from one hot template collapses to a single row write instead
@@ -6269,7 +6277,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let claimFailed = false;
       // Given back on every way out, a throw while the claim's own inputs are read included.
       if (slot) try {
-        const caps = effectiveOrgPool(auth.orgId, await regionSupply());
+        const caps = effectiveOrgPool(auth.orgId, await createSupply());
         poolClaimSent = true; createCommit.sent = true;
         claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
           name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
@@ -6664,7 +6672,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Its placement is one statement inside the transaction, chosen in SQL:
       // the burst-spread pick chooses in this process, so it takes the ordinary path.
       && !burstSpread;
-    const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
+    const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await createSupply()) : null;
     let early: { id: string; pool: string; facts?: ReservedHostFacts } | null | undefined;
     let earlyKept = false;
     // Set once a spawn transaction has begun; see the finally.
@@ -6704,7 +6712,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const [admission, reservation] = await Promise.allSettled([
         (async () => {
           if (!skipSpawnLock) return null;
-          const pool = effectiveOrgPool(auth.orgId, await regionSupply());
+          const pool = effectiveOrgPool(auth.orgId, await createSupply());
           settledAt('supply')();
           return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
