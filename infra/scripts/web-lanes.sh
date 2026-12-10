@@ -16,6 +16,8 @@
 # push filter (infra/test/vercel-deploy-prebuilt.test.sh checks that), and
 # web-deploy-status.sh compares these paths between two commits.
 #   apps/web                  the app
+#   apps/api/src/api          control-plane routes reflected in /openapi.json -> /docs/api
+#   apps/api/src/openapi      OpenAPI generator + schema registry rendered at /docs/api
 #   docs                      apps/web/scripts/sync-docs.mjs copies it into the docs site
 #   skills/platinum/SKILL.md  the same script publishes it under /.well-known/agent-skills
 #   ptxp/install.sh           apps/web/app/ptxp/install.sh/route.ts serves it (force-static)
@@ -23,6 +25,8 @@
 # shellcheck disable=SC2034 # used by the scripts that source this file
 WEB_INPUTS=(
   apps/web
+  apps/api/src/api
+  apps/api/src/openapi
   docs
   skills/platinum/SKILL.md
   ptxp/install.sh

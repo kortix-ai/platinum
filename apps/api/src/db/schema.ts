@@ -1282,6 +1282,26 @@ export const sandboxIdempotencyKeys = pgTable('sandbox_idempotency_keys', {
   createdAtIdx:    index('sbx_idem_created_at_idx').on(t.createdAt),
 }));
 
+// The opt-in Idempotency-Key on POST /v1/sandboxes/:id/processes: one row per
+// (sandbox, caller, key), written BEFORE the process is started. `handle` is
+// NULL until the start is answered; a retry finds the row and is answered the
+// original handle (replayed: true), or, while handle is still NULL (a start in
+// flight, or one whose outcome was lost), 409 idempotency_in_progress: never a
+// second process. Swept after 24 h (reconciler.ts), like sandbox_idempotency_keys.
+export const sandboxProcessIdempotencyKeys = pgTable('sandbox_process_idempotency_keys', {
+  sandboxId:   text('sandbox_id').notNull(),
+  actorKey:    text('actor_key').notNull(),
+  key:         text('key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  handle:      text('handle'),
+  pid:         integer('pid'),
+  pty:         boolean('pty').notNull().default(false),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk:           primaryKey({ name: 'sandbox_process_idempotency_keys_pkey', columns: [t.sandboxId, t.actorKey, t.key] }),
+  createdAtIdx:    index('sbx_proc_idem_created_at_idx').on(t.createdAt),
+}));
+
 // In-flight admissions for POST /v1/sandboxes when the create skips the
 // per-org spawn lock (limits.spawn_skip_lock_unlimited_orgs). One row per
 // create that the in-flight cap admitted and whose sandbox row is not
@@ -1646,6 +1666,14 @@ export const volumes = pgTable('volumes', {
   // {"mode":"window","days":D,"keep_last":K}. NULL: the default policy
   // (vol/policy.ts historyPolicy), every volume before 0241.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
+  // The volume's S3 bucket configuration (vol/s3Config.ts parseS3Config): CORS
+  // rules, lifecycle rules, and upload limits, set by PUT /v1/volumes/:v/s3-config
+  // or the S3 ?cors / ?lifecycle calls. NULL: none (every volume before 0250).
+  s3Config: jsonb('s3_config').$type<{
+    cors?: Array<{ id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number }>;
+    lifecycle?: Array<{ id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number }>;
+    upload?: { max_object_bytes?: number; content_types?: string[] };
+  }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
   // auth.userId; a sandbox's own root volume carries the sandbox's creator.
@@ -1780,10 +1808,45 @@ export const volumeSourceObjects = pgTable('volume_source_objects', {
   // The file as it stood after the sync (null = treat as changed in the volume).
   fileSize: bigint('file_size', { mode: 'number' }),
   fileMtime: bigint('file_mtime', { mode: 'number' }),
+  // The file's fingerprint after the sync, where the volume keeps one (a
+  // shared volume: "<ino>.<ver>"); with it, "changed in the volume" is exact.
+  fileFp: text('file_fp'),
+  // The object's Content-Type and Content-Disposition as the import read
+  // them, for the volume's S3 object store to carry (vol/source/mover.ts ObjectMetaSink).
+  contentType: text('content_type'),
+  contentDisposition: text('content_disposition'),
   syncedCommitId: text('synced_commit_id'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ name: 'volume_source_objects_pkey', columns: [t.sourceId, t.key] }),
+}));
+
+// What the volume S3 API keeps about an object that the file does not: the
+// Content-Type and the other headers it was written with, its user metadata,
+// and the flexible checksum it was verified against (vol/s3Objects.ts). One
+// row per key written through S3 with any of them. It describes the file only
+// at `version` (a block file's version, a shared file's fingerprint): a file
+// changed any other way (a mount, the files API) no longer matches it, and the
+// row is then ignored and replaced on the next S3 write.
+export const volumeS3Objects = pgTable('volume_s3_objects', {
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  path: text('path').notNull(),
+  version: text('version').notNull(),
+  contentType: text('content_type'),
+  // content-disposition, cache-control, content-encoding, content-language,
+  // expires, and x-amz-meta-* as written.
+  headers: jsonb('headers').$type<Record<string, string>>(),
+  checksumAlgo: text('checksum_algo'),
+  checksum: text('checksum'),
+  // When S3 last wrote the object (its S3 creation time): what lifecycle ages it by.
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  // Who wrote the record: null, the S3 API; 'import', a connected bucket's
+  // import (vol/source), which lifecycle never expires.
+  origin: text('origin'),
+}, (t) => ({
+  pk: primaryKey({ name: 'volume_s3_objects_pkey', columns: [t.volumeId, t.path] }),
+  // The lifecycle sweep's question: a volume's S3 objects last written before a cutoff.
+  volumeWrittenIdx: index('volume_s3_objects_volume_updated_idx').on(t.volumeId, t.updatedAt),
 }));
 
 // One sync run. Postgres is the queue: a run is claimed with a lease and
@@ -1793,8 +1856,8 @@ export const volumeSourceRuns = pgTable('volume_source_runs', {
   sourceId: text('source_id').notNull().references(() => volumeSources.id, { onDelete: 'cascade' }),
   orgId: text('org_id').notNull(),
   volumeId: text('volume_id').notNull(),
-  direction: text('direction').notNull(), // import|export
-  state: text('state').notNull().default('queued'), // queued|running|done|failed
+  direction: text('direction').notNull(), // import|export|verify
+  state: text('state').notNull().default('queued'), // queued|running|done|failed|canceled
   leaseOwner: text('lease_owner'),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
   attempts: integer('attempts').notNull().default(0),
@@ -1806,6 +1869,13 @@ export const volumeSourceRuns = pgTable('volume_source_runs', {
   failed: integer('failed').notNull().default(0),
   // The first problem paths ({path, reason}), bounded by the runner.
   problems: jsonb('problems').notNull().default([]),
+  // Where a paged run (import, verify) is in the bucket's listing:
+  // {token, lastKey, scanned, scannedBytes}. A resumed run starts here.
+  checkpoint: jsonb('checkpoint'),
+  scanned: bigint('scanned', { mode: 'number' }).notNull().default(0),
+  scannedBytes: bigint('scanned_bytes', { mode: 'number' }).notNull().default(0),
+  // Counters beyond the copy tally (a verify run's findings).
+  summary: jsonb('summary').notNull().default({}),
   error: jsonb('error'),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -1951,9 +2021,11 @@ export const volumeRecipeWrites = pgTable('volume_recipe_writes', {
 }));
 
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
-// map segments, index and ino pages), held until the same bytes are in S3.
-// Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
-// rows are deleted once flushed. Bodies are raw (never the codec envelope)
+// map segments, index and ino pages), held until the same bytes are in S3
+// and then until the bucket has shown them back twice (vol/meta.ts
+// verifyHeldMeta): read and rehashed about 1 h and 24 h after the flush, and
+// dropped 48 h after it. Readers fall back to it on an S3 miss (GET
+// /internal/hosts/:id/vol/meta). Bodies are raw (never the codec envelope)
 // and sha256(body) = sha, checked on the way in.
 export const volumeCommitMeta = pgTable('volume_commit_meta', {
   commitId: text('commit_id').notNull().references(() => volumeCommits.id, { onDelete: 'cascade' }),
@@ -1963,9 +2035,21 @@ export const volumeCommitMeta = pgTable('volume_commit_meta', {
   sha: text('sha').notNull(),
   body: bytea('body').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  // When the commit's flush was confirmed. NULL: not in S3 yet (the only
+  // state before 0247, when rows were deleted at the flush).
+  flushedAt: timestamp('flushed_at', { withTimezone: true }),
+  // When verifyHeldMeta looks at the row next; NULL while unflushed.
+  checkAt: timestamp('check_at', { withTimezone: true }),
+  // Reads of the stored object that hashed right since the flush.
+  checks: integer('checks').notNull().default(0),
+  // The last time a check found the stored object missing or wrong (and
+  // wrote the held bytes back). NULL: never.
+  lostAt: timestamp('lost_at', { withTimezone: true }),
 }, (t) => ({
   pk: primaryKey({ columns: [t.commitId, t.kind, t.sha] }),
   orgKindShaIdx: index('volume_commit_meta_org_kind_sha_idx').on(t.orgId, t.kind, t.sha),
+  checkIdx: index('volume_commit_meta_check_idx').on(t.checkAt).where(sql`${t.checkAt} is not null`),
+  lostIdx: index('volume_commit_meta_lost_idx').on(t.lostAt).where(sql`${t.lostAt} is not null`),
   kindCk: check('volume_commit_meta_kind_ck', sql`${t.kind} in ('image','index','maps','idx')`),
 }));
 
@@ -5167,7 +5251,7 @@ export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecr
 
 // Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the table.
-export { browsers, browserProfiles, browserSigningKeys, browserRecordings, browserRecordingChunks, browserExtensions, browserCredentials, browserCaptchaSolves, browserSiteRoutes } from '../browsers/schema';
+export { browsers, browserProfiles, sealedProfileTombstones, browserSigningKeys, browserRecordings, browserRecordingChunks, browserExtensions, browserCredentials, browserCaptchaSolves, browserSiteRoutes } from '../browsers/schema';
 
 // Runners (GitHub Actions jobs on sandboxes). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the tables.

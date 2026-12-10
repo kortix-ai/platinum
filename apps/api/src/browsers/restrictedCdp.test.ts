@@ -112,8 +112,51 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // is not walked. So does the proof's own port fix: its TLS site waits for PROOF_PORT instead of
 // taking a port the rules refuse, and each proof logs its steps' times; a running browser was already
 // proven and need not get it.
-const PINNED = { generation: 4, filter: 'ab09f661ba5a00f74a8bb49ab116698d9681ffc5223382c6f05d3c5efaf6288a', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+// Generation 5 (#4281): the policy fills no saved password, address or card into a page
+// (PasswordManagerBlocklist '*', PasswordManagerEnabled, AutofillAddressEnabled and
+// AutofillCreditCardEnabled false) and grants no File System Access (DefaultFileSystem*GuardSetting 2),
+// which a running restricted browser must get. Raised rather than left to the policy check (exit 11):
+// a node at the same generation with the other policy would write its own back (a rolling deploy, a
+// revert), and each write restarts Chromium; a higher generation is left as it is by an older node
+// (the mixed-version test below).
+const PINNED = { generation: 5, filter: '22a120faa604cca2f2f3521030481cd4e16bf8e238fce65a992841e2cc4b598a', policy: 'eedb7f0e4bd5886d37838e525046cfc8212dc4eaeb07cf30e58bd7bb7348354e' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+
+/** restrictedStateCmd as `node` asks it, run for real on a guest's mark and policy file in `dir`
+ *  (the network rules' check stands in as passed): its exit. */
+function stateAs(dir: string, node?: { generation: number; policyJson: string }): number {
+  const argv = restrictedStateCmd(node);
+  argv[4] = join(dir, 'mark'); argv[6] = join(dir, 'policy.json'); argv[8] = 'true';
+  return Bun.spawnSync(argv).exitCode ?? -1;
+}
+
+test('mixed versions: a node never rewrites a policy of a newer generation, and a newer node upgrades an older guest', () => {
+  // The previous node: one generation lower, with the policy as it was before this generation.
+  const { PasswordManagerBlocklist: _1, PasswordManagerEnabled: _2, AutofillAddressEnabled: _3, AutofillCreditCardEnabled: _4,
+    DefaultFileSystemReadGuardSetting: _5, DefaultFileSystemWriteGuardSetting: _6, ...previous } = JSON.parse(RESTRICTED_POLICY_JSON);
+  const older = { generation: RESTRICTED_GENERATION - 1, policyJson: JSON.stringify(previous) };
+  expect(older.policyJson).not.toBe(RESTRICTED_POLICY_JSON);
+  const guest = (mark: string, policy: string) => {
+    const d = tmp();
+    writeFileSync(join(d, 'mark'), mark);
+    writeFileSync(join(d, 'policy.json'), policy);
+    return d;
+  };
+  // A guest this release brought up to date: current here; the older node leaves it as it is (no
+  // upgrade, so no rewrite and no restart), during a rolling deploy or after a revert.
+  const upgraded = guest(String(RESTRICTED_GENERATION), RESTRICTED_POLICY_JSON);
+  expect(stateAs(upgraded)).toBe(RESTRICTED_STATE.current);
+  expect(stateAs(upgraded, older)).toBe(RESTRICTED_STATE.current);
+  // An older template's cold boot wrote its own policy under this generation's mark: this node puts its
+  // policy back; the older node still leaves it.
+  const coldBooted = guest(String(RESTRICTED_GENERATION), older.policyJson);
+  expect(stateAs(coldBooted)).toBe(RESTRICTED_STATE.policyStale);
+  expect(stateAs(coldBooted, older)).toBe(RESTRICTED_STATE.current);
+  // A guest the older node set up: older here, so upgraded (filter, policy, generation together); current there.
+  const previousGuest = guest(String(RESTRICTED_GENERATION - 1), older.policyJson);
+  expect(stateAs(previousGuest)).toBe(RESTRICTED_STATE.older);
+  expect(stateAs(previousGuest, older)).toBe(RESTRICTED_STATE.current);
+});
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {
   const port = Number(CHROMIUM_FLAGS.find((f) => f.startsWith('--remote-debugging-port='))!.split('=')[1]);

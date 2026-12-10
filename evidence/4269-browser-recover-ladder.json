@@ -1,0 +1,117 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-recover-ladder",
+  "pr": 4269,
+  "commit": "90b082bd15fb718f8f4c152656b39d78a23d63f8",
+  "claim": "A first page an edge refuses gets up to 3 checked exits (pass and fail memory per org and host): a page refusing 2 exits served on Dev 0/3 before, 3/3 after.",
+  "metrics": [
+    {
+      "name": "a first page refused on its first two exits, served within 90 s (client only navigates)",
+      "unit": "%",
+      "before": 0.0,
+      "after": 100.0,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "dev",
+      "source": "~/.cache/browser-walls-fp/pr2/giga-flow-dev.ts RUNS=3 (verify/giga/checks_browsers_recover_ladder.py's page and flow on Dev: managed US, captcha auto, the org's browserBlockRecovery + browserBlockDirect). Before: gh/main's agent as Dev deploys it: 3 of 3 still refused at 30 s after 1 exit move, 2 page loads. After: this commit's captcha-agent.cjs (sha256 8971b06e1a61) and the ladder's config written into each guest: served at 14.3 s, 14.3 s and 16.3 s, 3 loads, 2-3 exit moves, the exit address moved each time"
+    },
+    {
+      "name": "switching time the ladder spent for one site (both answers of a cut call)",
+      "unit": "ms",
+      "after": 3595.0,
+      "n": 3,
+      "where": "dev",
+      "source": "the agent's log lines '[exit k of 3, N ms]' in the 3 after-runs above: 1251, 1132 and 3595 ms for the site (the last with a rung whose race found no exit, followed by the next at once); the budget is 8000"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent.recover.e2e.test.ts (12 tests, real Chromium, the real agent, a mock control plane; 5 new: two exits refused then served, a rung with no exit followed by the next, stops at 3, PerimeterX 307 to /blocked is a switch, none without the ladder)",
+      "kind": "e2e",
+      "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.recover.e2e.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's captcha-agent.cjs (with captcha-agent.blocks.test.ts): 20 pass, 5 fail: the 4 ladder e2e tests (one switch only, the page left refused; PerimeterX never asked for) and the PerimeterX classifier test"
+    },
+    {
+      "id": "apps/api/src/browsers/blockRecovery.test.ts (31 tests; 8 new for the ladder: grant, memory parse and merge, 3 rungs then switch_limit, a rung's repeat, refused addresses passed over at race time, passed exits raced first, budget, direct never twice, results)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/blockRecovery.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's blockRecovery.ts, captchaBody.ts and config.ts: 0 pass, the file fails to load (SyntaxError: Export named 'RECOVER_LADDER' not found)"
+    },
+    {
+      "id": "apps/api/src/browsers/blockRecovery.int.test.ts (7 tests, real Postgres; 1 new: rung by rung through the guest routes, the row's record, the refused addresses and the passing exit in region_state, the org's next browser races it first, another org never sees it)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/blockRecovery.int.test.ts (DATABASE_URL at a database migrated as tests.yml api-int does)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's blockRecovery.ts: the file fails to load (exitsStateKey is not exported)"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent.blocks.test.ts (2 new: PerimeterX's block on /blocked or a 403 is a switch only with the ladder)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.blocks.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's captcha-agent.cjs: classifyBlock returns null for walmart.com's /blocked page"
+    },
+    {
+      "id": "apps/api/src/browsers/captchaAgentStart.test.ts (1 new: recover_switches and recover_budget_ms reach the agent's config only with recovery and the ladder)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/captchaAgentStart.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's captcha.ts: the file fails to load (RECOVER_LADDER is not exported by captchaBody.ts)"
+    },
+    {
+      "id": "verify/giga/checks_browsers_recover_ladder.py::browsers.recover_ladder_switch",
+      "kind": "giga",
+      "command": "Release gate (load lane): serial, operator key, no sandbox: sets the org's browserBlockLadder true and reads it back, requires a non-boolean refused with 400, restores the org's value. The lane has no residential provider, so the managed-proxy ladder run (browsers.recover_ladder) cannot run there",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "With main's agent as Dev deploys it: still refused after 30 s, 1 exit move, 2 loads (3 of 3). With this commit's agent: served in 14-16 s after 2-3 exit moves, 3 loads (3 of 3)"
+    },
+    {
+      "id": "verify/giga/test_browsers_recover_ladder.py (the check's page served by node on loopback: two document loads refused as Akamai's edge, the third served, subresources not counted)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_recover_ladder",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "90b082bd15fb718f8f4c152656b39d78a23d63f8",
+      "detail": "This commit's guest agent written into fresh Dev browsers (our org, managed US exit, captcha auto, browserBlockRecovery) with recover_switches 3 and recover_budget_ms 8000: a page refusing its first two exits served 3 of 3; main's agent 0 of 3. Dev's control plane runs main, so the switches were main's (direct first, then a fresh residential exit)",
+      "source": "~/.cache/browser-walls-fp/pr2/giga-flow-dev.jsonl",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.recover_ladder (a managed-proxy browser climbs the exit ladder to a served page) on the load lane",
+      "why": "the lane has no residential provider (create answers 400 residential_proxy_unavailable: residential proxies are not available on this deployment), so it skips there on every gate; it runs where a provider exists (Dev, Prod), and the lane gate names browsers.recover_ladder_switch instead"
+    },
+    {
+      "what": "the control-plane half on Dev: the per-org, per-host pass and fail memory, switch_limit, switch_budget and never-direct-twice",
+      "why": "Dev runs main until this merges; those are proven by blockRecovery.test.ts and blockRecovery.int.test.ts (real Postgres). After merge: the org-override grant and the same runs without writing the agent in by hand"
+    },
+    {
+      "what": "dynamic test browsers.recover_ladder through its own grant step on the lane",
+      "why": "it grants browserBlockRecovery and browserBlockLadder with the target's operator credential; its page and flow ran on Dev through the same steps with the agent written in by hand, and the whole check runs on the lane from this PR's giga"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "the lane gates Prod after merge, with the release"
+    }
+  ],
+  "rollback": "Turn it off per org: limits.org_overrides[org].browserBlockLadder = false (or unset); new browsers take one exit per site again and the stored memory expires within the hour. Revert the PR to drop the ladder, the memory and the PerimeterX class. No migration.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4269",
+    "apps/api/src/browsers/blockRecovery.ts",
+    "verify/giga/checks_browsers_recover_ladder.py"
+  ]
+}

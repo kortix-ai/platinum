@@ -477,6 +477,46 @@ func TestSymlinkAndFolderAttrs(t *testing.T) {
 	}
 }
 
+// chmod and touch -m from a mount outside our hosts: the attributes change,
+// the file's bytes and fingerprint do not; a missing path is a 404, a link
+// takes no mode.
+func TestSetattr(t *testing.T) {
+	r := newRig(t)
+	put := r.put("va", "/a/run.sh", []byte("#!/bin/sh\n"), nil).json(t)
+	fp := put["entry"].(map[string]any)["fp"]
+	attr := func(path string, q url.Values) resp {
+		q.Set("path", path)
+		return r.do("POST", "va", "attr", q, nil)
+	}
+	x := attr("/a/run.sh", url.Values{"mode": {"755"}, "mtime_ms": {"1700000000456"}})
+	if x.status != 200 {
+		t.Fatalf("attr: %d %s", x.status, x.body)
+	}
+	e := x.json(t)["entry"].(map[string]any)
+	if int64(e["mode"].(float64))&0o7777 != 0o755 || int64(e["mtime"].(float64)) != 1700000000456 || e["fp"] != fp {
+		t.Fatalf("after attr: %v (fp before %v)", e, fp)
+	}
+	if b := r.do("GET", "va", "read", url.Values{"path": {"/a/run.sh"}}, nil); string(b.body) != "#!/bin/sh\n" {
+		t.Fatalf("the bytes changed: %q", b.body)
+	}
+	if x := attr("/a", url.Values{"mode": {"700"}}); x.status != 200 {
+		t.Fatalf("a folder: %d %s", x.status, x.body)
+	}
+	if x := attr("/a/missing", url.Values{"mode": {"600"}}); x.status != 404 {
+		t.Fatalf("a missing path: %d %s", x.status, x.body)
+	}
+	if x := attr("/a/run.sh", url.Values{}); x.status != 400 {
+		t.Fatalf("nothing to set: %d", x.status)
+	}
+	r.do("POST", "va", "symlink", url.Values{"path": {"/a/l"}, "target": {"run.sh"}}, nil)
+	if x := attr("/a/l", url.Values{"mode": {"600"}}); x.status != 400 {
+		t.Fatalf("a link's mode: %d", x.status)
+	}
+	if x := attr("/a/l", url.Values{"mtime_ms": {"1600000000000"}}); x.status != 200 {
+		t.Fatalf("a link's mtime: %d %s", x.status, x.body)
+	}
+}
+
 // What changed between two stamps, from the log: each entry once, however
 // often written; made-then-removed counts nothing.
 func TestChangesBetweenStamps(t *testing.T) {

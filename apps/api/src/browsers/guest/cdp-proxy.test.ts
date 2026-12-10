@@ -160,7 +160,13 @@ const humanProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
   env: { ...process.env, PT_PROXY_PORT: String(HUMAN_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_HUMAN: '1', PT_CDP_DOWNLOAD_DIR: '' },
   stdout: 'ignore', stderr: 'inherit',
 });
-afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); humanProxy.kill(9); camo4Proxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
+// And one of a browser created with action speed (PT_BROWSER_ACTION_SPEED, flags.browser_action_speed, part 9).
+const SPEED_PORT = PORT + 5;
+const speedProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(SPEED_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_ACTION_SPEED: '1', PT_CDP_DOWNLOAD_DIR: '' },
+  stdout: 'ignore', stderr: 'inherit',
+});
+afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); humanProxy.kill(9); camo4Proxy.kill(9); speedProxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
 
 beforeEach(() => { seen = []; worlds.clear(); worldFrame.clear(); main.clear(); delays = {}; stubHere = false; });
 
@@ -234,6 +240,67 @@ test("a navigation clears the session's contexts before it is told, then tells t
   expect(added).not.toContainEqual(['utilOnly', main.get('T')]);
   const lastAdd = seen.findLastIndex((m) => m.method === 'Runtime.addBinding');
   expect(lastAdd).toBeGreaterThan(-1);
+  c.close();
+});
+
+/** A page session with a named world (Playwright's utility world: addScriptToEvaluateOnNewDocument with a worldName)
+ *  and Runtime on, its first document's contexts told; then a new document whose main world's reads Chromium answers
+ *  `describeMs` late (a page still loading). Returns the contexts told for the new document, as they come. */
+async function newDocumentWithBusyPage(port: number, describeMs: number) {
+  const c = await client(port);
+  const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  await c.send('Page.addScriptToEvaluateOnNewDocument', { source: '', worldName: 'util' }, sessionId);
+  await c.send('Runtime.enable', {}, sessionId);
+  await settle();
+  const before = c.got.length;
+  newDocument('T'); newDocument('F1'); newDocument('F2');
+  delays = { 'DOM.describeNode': describeMs };
+  toClient({ method: 'Page.frameNavigated', params: { frame: { id: 'T', url: 'https://a.example/next', securityOrigin: 'https://a.example' }, type: 'Navigation' }, sessionId });
+  const told = () => c.got.slice(before).filter((m) => m.method === 'Runtime.executionContextCreated').map((m) => m.params.context);
+  return { c, sessionId, told };
+}
+
+test("action speed: a new document's named world is told once Chromium names it, while the main world's reads still wait on a busy page", async () => {
+  const { c, told } = await newDocumentWithBusyPage(SPEED_PORT, 400);
+  // The named world first, the main world once its reads are answered (held 400 ms), and nothing told twice.
+  expect(await until(() => told().length > 1, 1500)).toBe(true);
+  expect(told()).toEqual([
+    { id: worlds.get('T util'), origin: 'https://a.example', name: 'util', auxData: { isDefault: false, type: 'isolated', frameId: 'T' } },
+    { id: main.get('T'), origin: 'https://a.example', name: '', auxData: { isDefault: true, type: 'default', frameId: 'T' } },
+  ]);
+  await settle();
+  expect(told()).toHaveLength(2);
+  c.close();
+});
+
+test("without action speed a new document's worlds are all told after the main world's reads, the main world first", async () => {
+  const { c, told } = await newDocumentWithBusyPage(PORT, 400);
+  await Bun.sleep(250);
+  expect(told()).toEqual([]);
+  expect(await until(() => told().length > 1, 1500)).toBe(true);
+  expect(told().map((x) => x.name)).toEqual(['', 'util']);
+  c.close();
+});
+
+test("action speed: a named world is not told for a document already gone when Chromium names it", async () => {
+  const c = await client(SPEED_PORT);
+  const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  await c.send('Page.addScriptToEvaluateOnNewDocument', { source: '', worldName: 'util' }, sessionId);
+  await c.send('Runtime.enable', {}, sessionId);
+  await settle();
+  const before = c.got.length;
+  newDocument('T');
+  delays = { 'Page.createIsolatedWorld': 200 };
+  toClient({ method: 'Page.frameNavigated', params: { frame: { id: 'T', url: 'https://a.example/1', securityOrigin: 'https://a.example' }, type: 'Navigation' }, sessionId });
+  await Bun.sleep(50);
+  // A second document before Chromium answered for the first one's world: only the second's worlds are told.
+  newDocument('T');
+  delays = {};
+  toClient({ method: 'Page.frameNavigated', params: { frame: { id: 'T', url: 'https://a.example/2', securityOrigin: 'https://a.example' }, type: 'Navigation' }, sessionId });
+  await Bun.sleep(400);
+  const told = c.got.slice(before).filter((m) => m.method === 'Runtime.executionContextCreated').map((m) => m.params.context);
+  expect(told.filter((x) => x.name === 'util').map((x) => x.id)).toEqual([worlds.get('T util')]);
+  expect(told.filter((x) => x.auxData.isDefault).map((x) => x.id)).toEqual([main.get('T')]);
   c.close();
 });
 

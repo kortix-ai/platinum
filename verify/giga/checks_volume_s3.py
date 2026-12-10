@@ -202,3 +202,83 @@ def s3_block_rehash_past_one_put(ctx):
             vols.cleanup()
     if bad:
         raise Fail("; ".join(bad))
+
+
+@check("volume.s3.object_store", "volume", kind="correctness", needs=("fleet",))
+def s3_object_store(ctx):
+    """What an S3 app moving its object store onto a volume relies on: Content-Type and x-amz-meta-*
+    stored and answered on a key with no extension; If-None-Match: * publishes once (412 on the
+    repeat); HEAD with x-amz-checksum-mode: ENABLED returns the x-amz-checksum-sha256 the PUT was
+    verified against; a CORS rule set with PutBucketCors answers an OPTIONS preflight for its origin
+    before auth (and refuses another origin); a lifecycle rule reads back; the bucket's upload limits
+    refuse a wrong Content-Type; and a scoped credential (POST /v1/volumes/s3-credentials with a
+    volume) reaches its prefix and is refused outside it. Before: application/octet-stream and no
+    metadata on every read, no checksum, OPTIONS 403 always, ?cors and ?lifecycle 501, credentials
+    org-wide only."""
+    import base64
+
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    bad = []
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3os", type=None)
+            data = os.urandom(20_000)
+            sha = base64.b64encode(hashlib.sha256(data).digest()).decode()
+            code, body, h = s3("PUT", f"/{v}/att/9f8e7d", data, {"content-type": "application/json", "x-amz-meta-owner": "u-1",
+                                                                "x-amz-checksum-sha256": sha, "if-none-match": "*"})
+            if code != 200:
+                raise Fail(f"PutObject with metadata and a checksum -> {code} {_code(body)}")
+            code, _, h = s3("HEAD", f"/{v}/att/9f8e7d", headers={"x-amz-checksum-mode": "ENABLED"})
+            got = (h.get("content-type"), h.get("x-amz-meta-owner"), h.get("x-amz-checksum-sha256"))
+            if code != 200 or got != ("application/json", "u-1", sha):
+                bad.append(f"HeadObject -> {code} {got}, want application/json, u-1 and the PUT's sha256")
+            code, body, _ = s3("PUT", f"/{v}/att/9f8e7d", data, {"if-none-match": "*"})
+            if code != 412:
+                bad.append(f"a second If-None-Match: * PutObject -> {code} {_code(body)}, want 412")
+            cors = ("<CORSConfiguration><CORSRule><AllowedOrigin>https://giga.example</AllowedOrigin><AllowedMethod>PUT</AllowedMethod>"
+                    "<AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>").encode()
+            code, body, _ = s3("PUT", f"/{v}?cors", cors)
+            if code != 200:
+                bad.append(f"PutBucketCors -> {code} {_code(body)}")
+            day = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+            q = urllib.parse.urlencode({"X-Amz-Credential": f"{cred['access_key_id']}/{day}/auto/s3/aws4_request"})
+            pre = lambda origin: rq(ctx, "OPTIONS", f"{ctx.t.api}/v1/s3/{v}/up/x?{q}", absolute=True,
+                                     headers={"Origin": origin, "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "content-type"})
+            code, _, h = pre("https://giga.example")
+            if code != 200 or h.get("access-control-allow-origin") != "https://giga.example":
+                bad.append(f"preflight from the allowed origin -> {code} {h.get('access-control-allow-origin')}")
+            if pre("https://other.example")[0] != 403:
+                bad.append("a preflight from another origin was not refused")
+            lc = ("<LifecycleConfiguration><Rule><Filter><Prefix>tmp/</Prefix></Filter><Status>Enabled</Status>"
+                  "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>").encode()
+            code, body, _ = s3("PUT", f"/{v}?lifecycle", lc)
+            if code != 200 or b"<Days>30</Days>" not in s3("GET", f"/{v}?lifecycle")[1]:
+                bad.append(f"PutBucketLifecycleConfiguration -> {code} {_code(body)}, or it does not read back")
+            code, cfg, _ = ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"upload": {"content_types": ["image/*"]}})
+            if code != 200:
+                bad.append(f"PATCH s3-config -> {code} {str(cfg)[:120]}")
+            elif s3("PUT", f"/{v}/up/page", b"<p>", {"content-type": "text/html"})[0] != 403:
+                bad.append("a Content-Type outside the bucket's upload limits was not refused")
+            ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"upload": None})
+            code, sc, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {"volume": v, "prefix": "users/1/", "access": "read-write", "ttl_seconds": 600})
+            if code != 200 or not isinstance(sc, dict) or not str(sc.get("access_key_id", "")).startswith("PTV1"):
+                bad.append(f"a scoped s3-credentials -> {code} {str(sc)[:120]}")
+            else:
+                scoped = _signer(ctx, sc["access_key_id"], sc["secret_access_key"])
+                if scoped("PUT", f"/{v}/users/1/a", b"mine")[0] != 200:
+                    bad.append("a scoped credential could not write under its prefix")
+                code, body, _ = scoped("GET", f"/{v}/att/9f8e7d")
+                if code != 403 or _code(body) != "AccessDenied":
+                    bad.append(f"a scoped credential outside its prefix -> {code} {_code(body)}, want 403 AccessDenied")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))

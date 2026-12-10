@@ -943,36 +943,7 @@ func (c *txc) prefetchMany(opss [][]wire2.Req, leases []uint64) {
 	}
 	for _, ops := range opss {
 		for i := range ops {
-			o := &ops[i]
-			switch o.Op {
-			case wire2.OCreate, wire2.OMkdir, wire2.OSymlink:
-				ino(c.k.inode(o.Parent), o.Parent)
-				dent(o.Parent, o.Name)
-				ino(c.k.inode(o.NewIno), o.NewIno)
-				ino(c.k.parent(o.NewIno), o.NewIno) // known absent: the create's history upkeep skips it
-				walk(o.Parent)
-			case wire2.OLink:
-				ino(c.k.inode(o.Parent), o.Parent)
-				dent(o.Parent, o.Name)
-				ino(c.k.inode(o.Ino), o.Ino)
-				pa(o.Ino)
-				walk(o.Parent)
-			case wire2.OUnlink, wire2.ORmdir:
-				dent(o.Parent, o.Name)
-				walk(o.Parent)
-			case wire2.ORename:
-				dent(o.Parent, o.Name)
-				dent(o.Parent2, o.Name2)
-				ino(c.k.inode(o.Parent2), o.Parent2)
-				walk(o.Parent)
-				walk(o.Parent2)
-			case wire2.OSetattr, wire2.OPublish:
-				ino(c.k.inode(o.Ino), o.Ino)
-				pa(o.Ino)
-				if o.Op == wire2.OPublish {
-					ino(c.k.writer(o.Ino), o.Ino) // a record from before the writer moved into the inode (publish)
-				}
-			}
+			c.opKeys(&ops[i], ino, dent, pa, walk)
 		}
 	}
 	for _, l := range leases {
@@ -1012,6 +983,66 @@ func (c *txc) prefetchMany(opss [][]wire2.Req, leases []uint64) {
 		pas = nil
 	}
 	c.prefetchHist(ct, opss)
+}
+
+// opKeys names the keys op o reads first: inode rows (ino), dentries
+// (dent), parent pointers (pa), and the dirs whose fencing rows it walks.
+func (c *txc) opKeys(o *wire2.Req, ino func(k []byte, v uint64), dent func(p uint64, n string), pa, walk func(uint64)) {
+	switch o.Op {
+	case wire2.OCreate, wire2.OMkdir, wire2.OSymlink:
+		ino(c.k.inode(o.Parent), o.Parent)
+		dent(o.Parent, o.Name)
+		ino(c.k.inode(o.NewIno), o.NewIno)
+		ino(c.k.parent(o.NewIno), o.NewIno) // known absent: the create's history upkeep skips it
+		walk(o.Parent)
+	case wire2.OLink:
+		ino(c.k.inode(o.Parent), o.Parent)
+		dent(o.Parent, o.Name)
+		ino(c.k.inode(o.Ino), o.Ino)
+		pa(o.Ino)
+		walk(o.Parent)
+	case wire2.OUnlink, wire2.ORmdir:
+		dent(o.Parent, o.Name)
+		walk(o.Parent)
+	case wire2.ORename:
+		dent(o.Parent, o.Name)
+		dent(o.Parent2, o.Name2)
+		ino(c.k.inode(o.Parent2), o.Parent2)
+		walk(o.Parent)
+		walk(o.Parent2)
+	case wire2.OSetattr, wire2.OPublish:
+		ino(c.k.inode(o.Ino), o.Ino)
+		pa(o.Ino)
+		if o.Op == wire2.OPublish {
+			ino(c.k.writer(o.Ino), o.Ino) // a record from before the writer moved into the inode (publish)
+		}
+	}
+}
+
+// prefetchOne: for a shared op that runs alone in its transaction, its own
+// first keys (opKeys, the ones prefetchMany's first round reads for a group)
+// and the lease counter, read in one round alongside its idempotency record
+// (issued before). Otherwise each is a round trip after the other: record,
+// lease counter (leasesExist), the op's reads, and for a create the history
+// upkeep of its parent pointer. The fencing walk stays with the op: it runs
+// only when leases exist. Point reads with their usual conflict keys
+// (MultiGet), the lease counter a snapshot read as leasesExist makes it.
+func (c *txc) prefetchOne(o wire2.Req) {
+	ct, ok := c.tx.(*cacheTx)
+	if !ok {
+		return
+	}
+	var ks []mkey
+	ino := func(k []byte, v uint64) { ks = append(ks, mkey{k, len(k) - len(tupInt(nil, v))}) }
+	dent := func(p uint64, n string) {
+		k := c.k.dent(p, n)
+		ks = append(ks, mkey{k, len(k) - len(tupStr(nil, n))})
+	}
+	pa := func(x uint64) { ino(c.k.parent(x), x) }
+	nl := ct.SnapGet(c.k.nleases())
+	c.opKeys(&o, ino, dent, pa, func(uint64) {})
+	ct.MultiGet(ks)
+	must(nl)
 }
 
 // prefetchHist: the history-row existence checks the ops' uncollapse will

@@ -21,7 +21,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
@@ -38,7 +38,7 @@ import {
   LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
   type StartRestoreInfo,
 } from '../startRestore';
-import { rateAllow } from '../rateLimit';
+import { clientIp, rateAllow } from '../rateLimit';
 import { peerGroupsForHost, resetPeerGroupCache } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -61,7 +61,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
-import { claimHostCommands } from '../hostCommandClaim';
+import { claimHostCommandsWithin, releaseLateClaim } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
 import { touchActivity } from '../sandboxProxy';
@@ -71,7 +71,8 @@ import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNod
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
-import { cfgNumber, K } from '../config';
+import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled } from '../config';
+import type { ExecRoutePrime } from './sandboxes';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
@@ -82,10 +83,49 @@ import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
 import { gitMirrorSource } from '../runners/caches';
 
+/** hosts.poll_claim_deadline_ms (hostCommandClaim.ts claimHostCommandsWithin), 0 when unset or unreadable. */
+function pollClaimDeadlineMs(): number {
+  try { const v = cfgNumber(K.POLL_CLAIM_DEADLINE_MS); return Number.isFinite(v) && v > 0 ? v : 0; } catch { return 0; }
+}
+let lateClaims = 0, lateClaimLogAt = 0;
+/** Hosts whose last first claim was late, and when: their next poll claims without a deadline. */
+const lateAt = new Map<string, number>();
+const LATE_REMEMBER_MS = 30_000;
+/** The deadline of a poll's first claim for this host: none right after a late one, so a slow database never starves it. */
+function firstClaimDeadlineMs(hostId: string): number {
+  const at = lateAt.get(hostId);
+  if (at !== undefined) {
+    lateAt.delete(hostId);
+    if (Date.now() - at < LATE_REMEMBER_MS) return 0;
+  }
+  return pollClaimDeadlineMs();
+}
+/** One line at most every 10 s, with the count since the last. */
+function noteLateClaim(hostId: string): void {
+  lateAt.set(hostId, Date.now());
+  if (lateAt.size > 10_000) lateAt.clear();
+  lateClaims++;
+  const now = Date.now();
+  if (now - lateClaimLogAt < 10_000) return;
+  console.warn(`[poll] first claim for ${hostId} had no answer in ${pollClaimDeadlineMs()}ms: answered empty at once; what it `
+    + `took is given back when it lands, and the host's next poll claims without a deadline (${lateClaims} late claim(s) since the last line)`);
+  lateClaimLogAt = now; lateClaims = 0;
+}
+
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
 // completion across the fleet and never uses the environment.
 const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
+// flags.exec_route_prime: the running row's host address and region, for the
+// transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
+// columns vsockProxyURLFor and readHostRegion read, at the same commit.
+// The outer row is named in full: drizzle writes a column interpolated into an
+// UPDATE's RETURNING without its table, and inside `FROM hosts h` a bare
+// "region" would be the host's.
+const EXEC_ROUTE_OF_SANDBOX = sql<ExecRoutePrime['route']>`(SELECT json_build_object(
+  'public_ip', h.public_ip, 'internal_ip', h.internal_ip, 'region', h.region, 'proxy_via', h.proxy_via,
+  'host_alive', h.last_heartbeat > now() - interval '60 seconds',
+  'host_region', COALESCE(h.region, "sandboxes"."region")) FROM "hosts" h WHERE h.id = "sandboxes"."host_id")`;
 type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
@@ -1685,6 +1725,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
+    // A host with a direct-routing name that came back on a new address: its A record follows now,
+    // not at its next certificate check (directCert.ts followHostAddress). Background, never fatal;
+    // one region_state read when the host has no direct name.
+    if (body.publicIp) {
+      void import('../directCert').then(({ followHostAddress }) => followHostAddress(id))
+        .catch((e) => console.error(`[direct-cert] ${id}: address follow failed: ${(e as Error).message}`));
+    }
     // Surface a host that registered into a region we don't recognise. The
     // agent defaults REGION to "fr-par" when unset, so a mis-provisioned or
     // legacy host can claim a region it isn't in — which silently mis-places
@@ -1952,6 +1999,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
+    // The address this host's authenticated heartbeat arrives from: the only one the direct
+    // listeners exempt for it (directFleet.ts), never the address it reports about itself.
+    void import('../directFleet').then(({ noteHostAddress }) => noteHostAddress(id, clientIp(c.req.raw.headers))).catch(() => {});
     const body = parseHostHeartbeatBody(await c.req.json(), id);
     if (body.heldCommands) void failVolCommandsOfDeadAgent(id, body.heldCommands);
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
@@ -2981,6 +3031,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
+      serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED),
       // Sandbox ids whose scratch file this host should delete; absent when it
       // did not report or the reconcile failed (absent = no opinion).
       ...(scratchDrop === undefined ? {} : { scratchDrop }),
@@ -3017,9 +3068,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (hostCommandEnv.ts); one the read cannot fill is held for redelivery.
     // Each step timed: [poll-timing] (hostPollTiming.ts) prints them for every poll that hands out work.
     let phases: PollPhases = { claim: 0, archive: 0, env: 0 };
-    const claim = async () => {
+    // Only the first claim races the host's 3 s wait for an answer's headers, so only it has a deadline
+    // (hostCommandClaim.ts claimHostCommandsWithin); never twice in a row for one host, so a slow database
+    // still delivers on every other poll. The claim after a long-poll wait answers when it answers, as before.
+    let firstLate = false;
+    const claim = async (deadlineMs = 0) => {
       const t0 = performance.now();
-      const claimed = await claimHostCommands(id, max);
+      const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs, undefined,
+        (rows) => {
+          // Landed with rows: due again now, and the host told. Failed: what it may have taken is due 3 s after it
+          // was picked, so the host is told then.
+          if (rows) void releaseLateClaim(id, rows).then((n) => { if (n) wakeHost(id); }).catch(() => {});
+          else setTimeout(() => wakeHost(id), 3_100).unref?.();
+        });
+      if (late) { firstLate = true; noteLateClaim(id); }
       const t1 = performance.now();
       const refs = await attachArchiveRefs(claimed);
       const t2 = performance.now();
@@ -3038,8 +3100,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Listen before the first claim, so an enqueue that commits after the
     // claim's snapshot but before the wait below still wakes this poll.
     const armed = armWork(id);
-    const rows = await claim();
+    const rows = await claim(firstClaimDeadlineMs(id));
     if ((rows as any[]).length) { armed.cancel(); return c.body(answer(rows as any[], false), 200, { 'content-type': 'application/json' }); }
+    // A late first claim: answer now, so the host polls again at once (on another connection), not after a wait.
+    if (firstLate) { armed.cancel(); return c.json([]); }
 
     // LONG-POLL. Opt-in via ?wait_ms — an agent that doesn't send it behaves exactly as
     // before, so CP and host-agent can roll out in either order.
@@ -3972,6 +4036,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const landedIf = sql`EXISTS (SELECT 1 FROM ${hostCommands} WHERE ${and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId), eq(hostCommands.finishedAt, finishedAt))})`;
     const landed = finalizeOnly ? mountLandedStatements(db, origCmd, body, landedIf) : null;
     let landedAnswers: any[] | null = null;
+    // flags.exec_route_prime (api/sandboxes.ts armExecRoutePrime): armed before
+    // the transaction whose UPDATE may record this sandbox running, settled once
+    // it has committed with what that UPDATE returned, so a lifecycle write in
+    // between wins. Not armed at all while no org has the setting.
+    const primeId = !finalizeOnly && body.sandboxStateUpdate?.state === 'running' && execRoutePrimeAnyOrg()
+      ? body.sandboxStateUpdate.sandboxId : null;
+    const settlePrime = primeId ? (await import('./sandboxes')).armExecRoutePrime(primeId) : null;
+    let primed: ExecRoutePrime | undefined;
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
         const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
@@ -3993,6 +4065,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // duplicate completion locks the row for a moment and returns; the
       // transaction ends and releases it.
       snapshotInserted = false;   // a re-run transaction reports its own insert
+      primed = undefined;         // and its own prime
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -4571,8 +4644,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Mirrors the transition check in sandboxStateUpdateCausallyOwned.
         conds.push(inArray(sandboxes.state, hostReportFromStates(u.state) ?? []));
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
+        // The org's first exec needs this row and its host: returned by this
+        // statement, stored after COMMIT (flags.exec_route_prime).
+        const prime = !!settlePrime && u.state === 'running' && execRoutePrimeEnabled(lockedSandboxRow?.orgId);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
-          .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
+          .returning({ ...(prime ? { ...SANDBOX_NO_ENV, __route: EXEC_ROUTE_OF_SANDBOX } : {}),
+            id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
             // A policy stored while the box was stopped (POST /:id/network,
             // applied_at: null) is settled once it is running: below, after COMMIT.
             pendingPolicy: sql<boolean>`coalesce(jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null', false)`,
@@ -4586,6 +4663,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? { createMounts: sandboxMountsEventProjection(u.sandboxId) } : {}),
           });
         appliedStateRow = appliedState[0];
+        if (prime && appliedState[0]) {
+          // The waiters' event carries what it always did; the row goes to the prime.
+          const { __route, pendingPolicy, pooled, createMounts, ...row } = appliedState[0] as any;
+          primed = { row, route: __route ?? null };
+          appliedStateRow = { id: row.id, orgId: row.orgId, state: row.state, pendingPolicy, pooled,
+            ...(createMounts !== undefined ? { createMounts } : {}) } as typeof appliedStateRow;
+        }
         if (!appliedState.length) supersededTarball = null;
         // The command row is still finalized above, but every effect below
         // (capacity release, billing flush, attachment replay, webhooks) belongs
@@ -4599,7 +4683,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // budget of a warm exec, and the same row was just locked and written.
         webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
-    });
+    }).then(
+      // Committed: the prime may store. Rolled back: it stores nothing.
+      (v) => { settlePrime?.(primed); return v; },
+      (e) => { settlePrime?.(undefined); throw e; },
+    );
+    // A branch above that never ran the transaction settles with nothing.
+    settlePrime?.(undefined);
     if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });
     // (Assigned inside the transaction callback, which narrowing cannot see.)
     const superseded = supersededTarball as { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null;
@@ -4621,6 +4711,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
     notifyCommand(body.commandId, finalizedRow);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
+    // flags.exec_route_prime: a report that moved the sandbox off running drops
+    // what an earlier prime stored for it (its row, its host address).
+    if (changedSandboxId && appliedStateRow && appliedStateRow.state !== 'running'
+      && execRoutePrimeEnabled(lockedSandboxRow?.orgId)) {
+      (await import('./sandboxes')).dropExecRoute(changedSandboxId);
+    }
     if (changedSandboxId) {
       notifySandbox(changedSandboxId, appliedStateRow && {
         ...appliedStateRow,
@@ -4682,6 +4778,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId, sandboxId: restored.sandboxId, kind: 'start_ram_not_restored', severity: 'warn',
         message: `started by cold-booting the kept disk (restore=${restored.info.restore}): files are intact, processes and memory from before the stop are gone`,
         context: { commandId: body.commandId, restore: restored.info.restore },
+      });
+    }
+
+    // A serialized template eviction that waited for a CAS writer before it
+    // removed the dir (KRTX-4556). info: the fence working, never a page. The
+    // giga check template.delete_during_materialize reads it as its proof that
+    // the eviction met a writer.
+    const evictDeferral = origCmd && body.status === 'done' ? templateEvictDeferral(origCmd.op, body.result) : null;
+    if (origCmd && evictDeferral) {
+      const { recordHostEvent } = await import('../hostEvents');
+      recordHostEvent({
+        hostId, sandboxId: null, kind: 'template_evict_deferred', severity: 'info',
+        message: `template.evict ${evictDeferral.name || '(unnamed)'}: waited ${evictDeferral.deferredMs} ms for a materialization writing it, then removed it`,
+        context: { commandId: origCmd.id, op: origCmd.op, deferredMs: evictDeferral.deferredMs, name: evictDeferral.name },
       });
     }
 
@@ -6387,6 +6497,96 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       for (let i = 0; i < Math.min(n, 10_000); i++) bumpRequests(r.sbx_id, r.org_id, r.user_id ?? null, r.internal_org === true);
     }
     return c.json({ bindings: bindingsFromRows(rows) });
+  })
+  // DIRECT ROUTING (apps/edge/src/directRouting.ts, apps/api/src/directRouting.ts): the host's
+  // EDGE asks, with the host's own key, whether a direct request for one of its sandboxes is
+  // admitted (direct-admit), and reports its open direct sockets, the requests it served and the
+  // sandboxes it saw active (direct-sync), answered with the sockets to close. Only about
+  // sandboxes placed on the caller's host: the host id comes from the key (`self`) or is pinned to
+  // it, and every decision compares the sandbox's host_id with it.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/direct-admit', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // One ask per new direct connection, and per admission TTL for plain HTTP on one token.
+    if (!rateAllow(`direct-admit:${hostId}`, envFloat('PT_DIRECT_ADMIT_RATE_PER_S', 100), envInt('PT_DIRECT_ADMIT_BURST', 400))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ ok: false, reason: 'rate-limited', cache_ms: 0 }, 429);
+    }
+    // Loaded on first use: the host routes' own imports stay as they were (directRouting.ts reads browsers).
+    const { admitDirect } = await import('../directRouting');
+    const r = await admitDirect(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // DIRECT ROUTING CERTIFICATE (apps/api/src/directCert.ts): the host's EDGE sends a CSR for its own
+  // wildcard, made with a key that never leaves it; answered 202 while the CP orders it, then 200
+  // with the certificate. Pinned to the caller's own host like the routes beside it.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/direct-cert', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // The edge asks every 30 s while an order runs, every few hours otherwise.
+    if (!rateAllow(`direct-cert:${hostId}`, envFloat('PT_DIRECT_CERT_RATE_PER_S', 0.2), envInt('PT_DIRECT_CERT_BURST', 5))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(30)));
+      return c.json({ reason: 'rate-limited' }, 429);
+    }
+    const { requestDirectCert } = await import('../directCert');
+    const r = await requestDirectCert(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/direct-sync', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // Every 2 s from each host with direct traffic.
+    if (!rateAllow(`direct-sync:${hostId}`, envFloat('PT_DIRECT_SYNC_RATE_PER_S', 2), envInt('PT_DIRECT_SYNC_BURST', 8))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const { syncDirect } = await import('../directRouting');
+    const r = await syncDirect(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // The fleet's addresses (direct-listener-rules.sh direct_fleet4): every tenant on a host egresses
+  // through its one address, so the host's direct listener gives fleet addresses their own bucket
+  // instead of the per-address cap. Read by infra/scripts/ensure-direct-fleet-set.sh, as root, every
+  // 5 min. Only the addresses ready, draining or quarantined hosts' authenticated heartbeats came
+  // from in the last 15 min (directFleet.ts), never a row's self-reported public_ip.
+  .get('/:id/direct-fleet', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    if (!rateAllow(`direct-fleet:${hostId}`, envFloat('PT_DIRECT_FLEET_RATE_PER_S', 0.1), envInt('PT_DIRECT_FLEET_BURST', 3))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(10)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const { fleetAddresses } = await import('../directFleet');
+    const v4 = await fleetAddresses();
+    return c.json({ v4 });
   })
   // RUNNER CACHE BINDING (apps/runner-cache): the host's runner cache asks,
   // with the host's own key, which runner VM is at a guest address on this

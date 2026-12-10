@@ -9,8 +9,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft, ArrowRight, ArrowClockwise, ArrowsClockwise, ArrowsIn, ArrowsOut, Camera, CaretDown, Check, Clock, CopySimple as Copy,
-  CornersOut, Cpu, Crosshair, Cursor, DotsThree, Eye, FloppyDisk, Globe, Hand, Info, Link, Lock, LockSimple, Memory, Pause, Play, Plus,
-  Robot, ShareNetwork, SidebarSimple, Trash, User, Warning, X,
+  CornersOut, Cpu, Crosshair, Cursor, DotsThree, Eye, FloppyDisk, Globe, Hand, Info, Link, Lock, LockSimple, MagnifyingGlass, Memory, Pause, Play, Plus,
+  ShareNetwork, SidebarSimple, Trash, Warning, X,
 } from '@phosphor-icons/react';
 import { Button } from '@/components/ui/button';
 import { normalizeAddress } from './live-session';
@@ -33,7 +33,7 @@ const ICONS = {
   follow: Crosshair, pointer: Cursor, plus: Plus, x: X, arrow: ArrowRight, chev: CaretDown, pause: Pause, play: Play,
   trash: Trash, check: Check, save: FloppyDisk, back: ArrowLeft, fwd: ArrowRight, reload: ArrowClockwise,
   camera: Camera, share: ShareNetwork, link: Link, full: ArrowsOut, unfull: ArrowsIn, panel: SidebarSimple, warn: Warning,
-  agent: Robot, you: User, hand: Hand, more: DotsThree, eye: Eye, info: Info, padlock: LockSimple,
+  hand: Hand, more: DotsThree, eye: Eye, info: Info, padlock: LockSimple, search: MagnifyingGlass,
 };
 export function Svg({ n, s = 14 }) {
   return h(ICONS[n], { size: s, 'aria-hidden': true });

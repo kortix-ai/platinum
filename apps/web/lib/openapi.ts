@@ -9,9 +9,35 @@ import { normalizeMediaTypes } from '@/lib/openapi-media';
 
 const API = process.env.NEXT_PUBLIC_API_ORIGIN ?? 'https://api.platinum.dev';
 
-// Dashboard/operator surfaces don't belong in the public reference.
-// gpu/capacity/runtimes are fleet introspection; billing/auth ride the dashboard.
-const HIDDEN_TAGS = new Set(['internal', 'admin', 'auth', 'billing', 'gpu', 'capacity', 'runtimes']);
+// Dashboard/operator/internal-callback surfaces don't belong in the public API-key reference.
+// gpu/capacity/runtimes are fleet introspection; auth rides the dashboard;
+// browser-captcha/browser-recordings/web-bot-auth are per-browser/verifier callbacks;
+// public/referrals are website/session-only flows.
+const HIDDEN_TAGS = new Set([
+  'internal',
+  'admin',
+  'auth',
+  'gpu',
+  'capacity',
+  'runtimes',
+  'browser-captcha',
+  'browser-recordings',
+  'public',
+  'referrals',
+  'web-bot-auth',
+]);
+
+// Billing mixes dashboard checkout/Stripe endpoints with the public API-key
+// endpoints documented in docs/billing.md. Expose only the documented API surface.
+const PUBLIC_BILLING_PATHS = new Set([
+  '/v1/billing/usage',
+  '/v1/billing/events',
+  '/v1/billing/volume-usage',
+  '/v1/billing/limits',
+  '/v1/billing/user-limits',
+  '/v1/billing/user-limits/{userId}',
+  '/v1/billing/auto-topup',
+]);
 
 // Operator-only operations that live under an otherwise-public tag.
 // migrate is admin-gated server-side (tenants get 403) — showing it with a
@@ -23,9 +49,15 @@ const HIDDEN_PATHS = new Set(['/v1/sandboxes/{id}/migrate', '/v1/sandboxes/{id}/
 const TAG_TITLES: Record<string, string> = {
   sandboxes: 'Sandboxes',
   files: 'Files',
+  volumes: 'Volumes',
+  browsers: 'Browsers',
   templates: 'Templates',
-  webhooks: 'Webhooks',
+  runners: 'Runners',
   inference: 'Inference',
+  secrets: 'Secrets',
+  webhooks: 'Webhooks',
+  billing: 'Billing',
+  audit: 'Audit',
   ops: 'Platform',
   regions: 'Platform',
   me: 'Platform',
@@ -64,6 +96,10 @@ async function loadSpec() {
     for (const [method, op] of Object.entries<any>(ops)) {
       const tag = op?.tags?.[0];
       if (tag && HIDDEN_TAGS.has(tag)) {
+        delete ops[method];
+        continue;
+      }
+      if (tag === 'billing' && !PUBLIC_BILLING_PATHS.has(path)) {
         delete ops[method];
         continue;
       }

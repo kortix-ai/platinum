@@ -38,7 +38,7 @@ import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
-import { auditRetentionPass } from './auditRetention';
+import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
 import { retentionDb } from './retentionDb';
 import { sql, eq, and, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
@@ -1258,6 +1258,34 @@ export async function purgeSoftDeletedSandboxes(
   return { purged: reapedSbxs.length, held: heldN, more, restricted };
 }
 
+// audit_events retention — PER-ORG caps, on its own clock (startReconciler),
+// every AUDIT_RETENTION_EVERY_MS: as every 30th cycle it drained an org at most
+// 20,000 rows a ~5-min tick, slower than one org's S3 writes add them
+// (auditRetention.ts). Trim each org to its most-recent auditMaxRows AND drop
+// rows older than auditMaxAgeDays, both resolved via orgLimits() (default → tier
+// → org override); admin-editable, no deploy. ORG-SCOPED rows only (org_id NOT
+// NULL): platform forensics — admin.access.*, config.*, admin.impersonation_*,
+// admin.user_*, org-less rows — stay exempt (SECURITY.md leans on them).
+// auth.admin_token_used carries the admin org id so exclude it by action too.
+// Candidate orgs = those over the SMALLEST cap anywhere (default or any override)
+// so a lowered per-org cap is never missed; each is then trimmed to its exact
+// resolved limits, in bounded batches. The candidate scan runs hourly, and both
+// statements read audit_org_live_time_idx (auditRetention.ts).
+// audit_events is a global table (db/ownership.ts): retention runs in the home region only.
+async function auditRetentionTick(): Promise<void> {
+  if (!isHomeRegion()) return;
+  const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
+  const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
+  const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
+  const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
+  // On its own connection (retentionDb.ts): the hourly scan is 24-29 s and must not
+  // hold up request statements or be re-sent by the hedge.
+  const audit = await auditRetentionPass(retentionDb(), minRows, minAge, orgLimits);
+  if (audit.reaped > 100) {
+    console.log(`[reconciler] purged ${audit.reaped} audit_events across ${audit.orgs} org(s) (per-org rows/age caps)`);
+  }
+}
+
 export function startReconciler(): void {
   if (started) return;
   started = true;
@@ -1291,6 +1319,14 @@ export function startReconciler(): void {
       try { await reapNegativeBalances(); }
       catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e?.message ?? e}`); }
       await Bun.sleep(REAP_NEGATIVE_MS);
+    }
+  })();
+  // Per-org audit retention, on its own clock (auditRetentionTick).
+  (async () => {
+    while (true) {
+      try { await auditRetentionTick(); }
+      catch (e: any) { console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`); }
+      await Bun.sleep(AUDIT_RETENTION_EVERY_MS);
     }
   })();
   // Per-sandbox spend caps (max_cost_usd), on their own clock for the same reason: a running
@@ -2327,35 +2363,7 @@ async function cycle(): Promise<void> {
       console.log(`[reconciler] purged ${(reapedCmds as any[]).length} old host_commands (>7d)`);
     }
 
-    // audit_events retention — PER-ORG caps. Trim each org to its most-recent
-    // auditMaxRows AND drop rows older than auditMaxAgeDays, both resolved via
-    // orgLimits() (default → tier → org override); admin-editable, no deploy.
-    // ORG-SCOPED rows only (org_id NOT NULL): platform forensics — admin.access.*,
-    // config.*, admin.impersonation_*, admin.user_*, org-less rows — stay exempt
-    // (SECURITY.md leans on them). auth.admin_token_used carries the admin org id
-    // so exclude it by action too. Candidate orgs = those over the SMALLEST cap
-    // anywhere (default or any override) so a lowered per-org cap is never missed;
-    // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
-    // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
-    // the 30s statement_timeout. The candidate scan runs hourly, and both statements
-    // read audit_org_live_time_idx (auditRetention.ts).
-    // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
-    if (isHomeRegion()) try {
-      const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
-      const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
-      const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
-      const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
-      // On its own connection (retentionDb.ts): the hourly scan is 24-29 s and must not
-      // hold up request statements or be re-sent by the hedge.
-      const audit = await auditRetentionPass(retentionDb(), minRows, minAge, orgLimits);
-      if (audit.reaped > 100) {
-        console.log(`[reconciler] purged ${audit.reaped} audit_events across ${audit.orgs} org(s) (per-org rows/age caps)`);
-      }
-    } catch (e: any) {
-      console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`);
-    }
-
-    // Its own try, like the audit retention above. Until 2026-10-31 a purge
+    // Its own try. Until 2026-10-31 a purge
     // timeout escaped into the cycle and skipped every sweep below it, every
     // pass, without a single line saying they had stopped.
     try {
@@ -2464,6 +2472,19 @@ async function cycle(): Promise<void> {
         `);
         if ((reapedKeys as any[]).length > 0) {
           console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
+        }
+        // The process start keys (procIdempotency.ts): the same 24 h.
+        const reapedProc = await db.execute(sql`
+          DELETE FROM sandbox_process_idempotency_keys
+           WHERE ctid IN (
+             SELECT ctid FROM sandbox_process_idempotency_keys
+              WHERE created_at < NOW() - INTERVAL '24 hours'
+              LIMIT 5000
+           )
+           RETURNING key
+        `);
+        if ((reapedProc as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedProc as any[]).length} process idempotency keys (>24h)`);
         }
       } catch (e: any) {
         console.warn(`[reconciler] idempotency-key purge err: ${e?.message ?? e}`);

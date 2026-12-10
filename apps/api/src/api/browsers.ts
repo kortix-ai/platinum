@@ -13,10 +13,11 @@ import { EXTENSIONS_PER_BROWSER, extensionsForCreate } from '../browsers/extensi
 import { CredentialRefs, NOT_ENABLED, browserCredentialUseRoute, browserCredentialsRoute, credentialsOn } from './browserCredentials';
 import { credentialIdsFor } from '../browsers/credentials';
 import { getProfile, profileLoader } from '../browsers/profiles';
+import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from '../browsers/sealedSandbox';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browserEventsRoute } from './browserEvents';
-import { browsersEnabled } from '../config';
+import { browserRegionFor, browsersEnabled, orgMayUseRegion } from '../config';
 import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
 import { handoffField } from '../browsers/live';
@@ -33,6 +34,7 @@ import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
+import { upstreamRetryHint } from '../browsers/upstream';
 
 // The browser's fingerprint (browsers/fingerprint.ts): who the browser says it is, drawn from
 // the saved profile (or the browser) so a profile always comes back as the same machine. The
@@ -61,6 +63,10 @@ const CreateFields = z.object({
   // true: CDP clients get the page's console calls and uncaught errors, and pages can tell a
   // client is attached (browsers/guest/cdp-proxy.cjs part 4). Off by default.
   console_events: z.boolean().optional(),
+  // true: the browser never requests the built-in ad, ad-measurement and analytics-beacon hosts
+  // (browsers/adHosts.ts), on any egress: they fail in the guest (browsers/service.ts writeAdHosts).
+  // Off by default: a page can tell, as it can for a person's ad blocker.
+  block_ads: z.boolean().optional(),
   fingerprint: FingerprintBody.optional(),
   // Cost guardrail (browsers/limits.ts): paused, or deleted, once it has run this long in one go.
   max_duration_minutes: z.number().int().min(1).max(10080).optional(),
@@ -104,7 +110,8 @@ const CreateBody = CreateFields.extend({ web_bot_auth: WebBotAuthBody.optional()
 // `live`: the live template of that class (browsers/liveImage.ts), baked now when it has none,
 // whatever browsers.live_image says: the giga check browsers.live_image_randomness proves a host's
 // CPU vendor on it before the flag may take effect there.
-const TemplateBody = z.object({ headful: z.boolean().default(false), live: z.enum(['us-en-managed', 'us-en-bare']).optional() }).strict();
+// vcpu: a size's own template (browsers/image.ts browserSpec), 2 (the default) or 4.
+const TemplateBody = z.object({ headful: z.boolean().default(false), live: z.enum(['us-en-managed', 'us-en-bare']).optional(), vcpu: z.union([z.literal(2), z.literal(4)]).default(2) }).strict();
 
 const CdpBody = z.object({
   ttl_seconds: z.number().int().min(60).max(86400).default(DEFAULT_CDP_TTL_S),
@@ -117,6 +124,7 @@ const bad = (c: any, e: z.ZodError) =>
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
 function refusal(c: any, e: BrowserError) {
   if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
+  upstreamRetryHint(c, e);
   return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
 }
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
@@ -174,6 +182,15 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // credential, before anything is made here. The in-process sandbox create cannot forward it:
     // its request carries no Authorization and a dispatcher-local URL, so the hop reached the
     // other region as an unauthenticated POST / and every such create failed.
+    // An org's default browser region (limits.org_overrides[org].browserRegion): a create that names none
+    // lands there, as if it had named it. Every control plane reads the same override, so the hop below and
+    // the landing on the other side agree. A default the org may no longer use is no default. Not for an
+    // in-process create (the vendor compat layers, internalAuth): its body carries pt.compat.* metadata the
+    // other region refuses from outside, and the compat layer forwards a region it is asked for itself.
+    if (!parsed.data.region && !internalAuth(c.req.raw)) {
+      const preset = browserRegionFor(auth?.orgId);
+      if (preset && orgMayUseRegion(auth?.orgId, preset)) parsed.data.region = preset;
+    }
     if (parsed.data.region) {
       const regional = await regionalCreate(c, parsed.data.region);
       if (regional) return regional;
@@ -219,7 +236,14 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const loadProfile = profile_id ? () => profileLoader(auth, profile_id) : undefined;
       const loaded = loadProfile && !holds ? await loadProfile() : undefined;
       // An unknown profile is a 404 before anything else, held or not.
-      if (holds) await getProfile(auth, profile_id!);
+      const heldView = holds ? await getProfile(auth, profile_id!) : undefined;
+      // A sealed profile's browser has restricted CDP (browsers/sealedSandbox.ts SEALED_NEEDS_RESTRICTED):
+      // left out, cdp_access is "restricted"; "full" is refused before anything is made. A holding create
+      // reads the seal again at its lease (browsers/service.ts), and refuses a profile sealed in between.
+      if (loaded ? loaded.sealed : heldView ? !heldView.exportable : false) {
+        if (input.cdp_access === 'full') throw new BrowserError(400, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('create'));
+        input.cdp_access = 'restricted';
+      }
       // Extensions are the org's own, and none that could export cookies goes into a browser with
       // restricted CDP or a sealed profile: refused here, before anything is made. The seal is the
       // one the read above saw (the mark the browser gets); a holding create's is read at its lease,
@@ -305,7 +329,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!parsed.success) return bad(c, parsed.error);
     const out = parsed.data.live
       ? await (await import('../browsers/liveImage')).liveTemplateNow(parsed.data.live, auth)
-      : await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
+      : await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless', parsed.data.vcpu);
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })

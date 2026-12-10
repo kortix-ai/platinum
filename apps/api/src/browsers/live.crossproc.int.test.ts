@@ -23,6 +23,7 @@ import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from './image';
 import { forwardSandboxProxyMessage } from '../sandboxProxy';
 import { prepareGuestWebSocket } from '../../../edge/src/guestWebSocket';
 import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
+import { _test as fitExec } from './fitWindow';
 import { DB_TIME, expireHandoffs, HANDOFF_POLL_MS, handoffKey, insertHandoff, openHandoffInput, pollHandoffs, type HandoffRecord, type LiveClaims } from './live';
 
 function findChrome(): string | null {
@@ -351,24 +352,34 @@ test.skipIf(!hasDb)('a read counts on the database\'s clock: it must begin withi
   expect((await pollHandoffs(db, { after: null, gapMs: _test.ACK_GAP_MS })).counts).toBe(false);
 });
 
-test.skipIf(!hasDb)('expiry is one statement for any number of handoffs, and ends only the ones past their timeout', async () => {
+test.skipIf(!hasDb)('expiry is two statements for any number of handoffs (the fitted ones read, then one UPDATE), puts a fitted window back between them, and ends only the ones past their timeout', async () => {
   const at = Date.now();
+  // The first past its timeout had a person's window fitted (live.ts markHandoffFitted); so had the last, not past it.
   const recs = Array.from({ length: 4 }, (_, i) => ({
     id: `hnd_XPEXP${at}${i}`, browser_id: 'brw_XP', org_id: 'org_xp', sandbox_id: `sbx_01KXPEXP${at}${i}`, status: 'active', block: 'all',
     instructions: null, link_id: 'lvl_XP', started_at: new Date(at - 120_000).toISOString(), ended_at: null, note: null,
-    expires_at: new Date(i < 3 ? at - 1000 : at + 60_000).toISOString(),
+    expires_at: new Date(i < 3 ? at - 1000 : at + 60_000).toISOString(), ...(i === 0 || i === 3 ? { fitted: true } : {}),
   })) as HandoffRecord[];
   const statements: string[] = [];
   const counted = { execute: (q: any) => { statements.push('x'); return db.execute(q); } };
+  // The guest stood in for at its exec (fitWindow.ts): each restore it is asked for, in order with the statements.
+  fitExec.setExec(async (_sbx, cmd) => {
+    const [nonce, request] = cmd.slice(-2) as [string, string];
+    const r = JSON.parse(request);
+    statements.push(`${r.op} ${r.handoff}`);
+    return { exit_code: 0, stdout: `fit ${nonce}: restored 1 window(s) of ${r.handoff} (pt-window-fit/v1)\n` };
+  });
   try {
     for (const r of recs) await db.execute(sql`INSERT INTO region_state (key, value, updated_by) VALUES (${handoffKey(r.sandbox_id)}, ${JSON.stringify(r)}::jsonb, 'test')`);
     const ended = await expireHandoffs(recs.map((r) => r.sandbox_id), counted);
-    expect(statements.length).toBe(1);
+    // Read, the window back, then the UPDATE that lets the agent act; the fitted one not past its end untouched.
+    expect(statements).toEqual(['x', `restore ${recs[0]!.id}`, 'x']);
     expect(ended.map((r) => r.id).sort()).toEqual(recs.slice(0, 3).map((r) => r.id).sort());
     expect(ended.every((r) => r.status === 'timeout')).toBe(true);
     const rows = rowsOf(await db.execute(sql`SELECT value->>'status' AS status FROM region_state WHERE key = ${handoffKey(recs[3]!.sandbox_id)}`));
     expect(rows[0].status).toBe('active');
   } finally {
+    fitExec.setExec(null);
     for (const r of recs) await db.execute(sql`DELETE FROM region_state WHERE key = ${handoffKey(r.sandbox_id)}`);
   }
 });

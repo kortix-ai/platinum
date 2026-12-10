@@ -30,6 +30,7 @@ import { retryIdempotentWrite } from './db/retry';
 import { connectionAgeFields } from './dbErrors';
 import { clientIp } from './rateLimit';
 import type { AuthCtx } from './auth';
+import { isAuditedBySender } from './internalRequest';
 
 type AuditStatus = 'ok' | 'denied' | 'error';
 type ActorType = 'user' | 'api_key' | 'admin_token' | 'system';
@@ -351,9 +352,19 @@ type AuditOpts = {
 export async function audit(c: any, action: string, opts: AuditOpts = {}): Promise<void> {
   try {
     c.set('audited', true);
+    // An in-process request whose sender writes the row for it (internalRequest.ts).
+    if (c.req?.raw && isAuditedBySender(c.req.raw)) return;
     const auth = c.get('auth') as AuthCtx | undefined;
     if (!auth) return; // public-path callers have nothing to attribute
-    const headers: Headers = c.req.raw.headers;
+    await auditAs(auth, c.req.raw.headers, action, opts);
+  } catch (e: any) {
+    console.warn('[audit] write failed:', e?.message);
+  }
+}
+
+/** audit() for a caller with the identity and the client's headers but no request context. Never throws. */
+export async function auditAs(auth: AuthCtx, headers: Headers, action: string, opts: AuditOpts = {}): Promise<void> {
+  try {
     const metadata = { ...(opts.metadata ?? {}) };
     if (auth.impersonatedBy) metadata.impersonated_by = auth.impersonatedBy;
     await auditRaw({
@@ -408,6 +419,7 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
   try {
     if (!MUTATING.has(c.req.method)) return;
     if (c.get('audited')) return;
+    if (isAuditedBySender(c.req.raw)) return;
     const auth = c.get('auth') as AuthCtx | undefined;
     if (!auth) return;
     const status: number = c.res?.status ?? 0;

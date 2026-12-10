@@ -460,14 +460,15 @@ func TestChunkHTTPRequiresCredentialAndOrg(t *testing.T) {
 		if got := all(t, other, "?o=orgA", credA); got != ok {
 			t.Fatalf("org A's credential on its store: %v", got)
 		}
-		if got := all(t, other, "", credA); got != ok { // the base store every org store reads through
+		// the base store every org store reads through: read, never written
+		if got := all(t, other, "", credA); got != [4]int{403, 200, 200, 200} {
 			t.Fatalf("org A's credential, no org: %v", got)
 		}
 		if got := all(t, other, "?o=orgB", e.s.peerCred()); got != ok {
 			t.Fatalf("a peer metad's credential: %v", got)
 		}
-		if n := e.s.stats.access.chunkRefused.Load(); n != 16 {
-			t.Fatalf("chunk_refused=%d, want 16", n)
+		if n := e.s.stats.access.chunkRefused.Load(); n != 17 {
+			t.Fatalf("chunk_refused=%d, want 17", n)
 		}
 		// the file API and tools on metad's own host need none
 		if got := all(t, e.http, "?o=orgA", ""); got != ok {
@@ -516,6 +517,58 @@ func TestChunkHTTPRequiresCredentialAndOrg(t *testing.T) {
 			t.Fatalf("no key configured: %v", got)
 		}
 	})
+}
+
+// A chunk PUT writes only with a credential that writes: a read-only one is
+// refused (it reads as before). X-Sfs-Replica (stored with no admission and
+// no copy on to the peer) is honoured only with a peer metad's credential:
+// from anyone else it is refused, credentialed or not.
+func TestChunkPutReadOnlyAndReplica(t *testing.T) {
+	data := []byte("a chunk of org A, written")
+	sha := shaHex(data)
+	now := time.Now()
+	ro := testKeys.Sign(access.Claims{Host: "h1", Vol: "va", Mode: access.RO, Iat: now.Add(-time.Hour).Unix(), Exp: now.Add(time.Hour).Unix(), Nonce: "n2", Org: "orgA"})
+	credA := orgCred("orgA", now.Add(time.Hour))
+	replicaPut := func(t *testing.T, addr, tok string) int {
+		t.Helper()
+		req, _ := http.NewRequest("PUT", "http://"+addr+"/chunk/"+sha+"?o=orgA", bytes.NewReader(data))
+		req.Header.Set("X-Sfs-Replica", "1")
+		if tok != "" {
+			req.Header.Set(wire2.AccessHeader, tok)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, mode := range []string{"enforced", "rollout"} {
+		t.Run(mode, func(t *testing.T) {
+			allow := DefaultAllow
+			if mode == "enforced" {
+				allow = "cred,chunkcred," + DefaultAllow
+			}
+			e := newEnv(t, func(c *Config) { c.AccessSecret, c.Allow = testSecret, allow })
+			other := asOtherHost(t, e)
+			if st := chunkReq(t, other, "PUT", "/chunk/"+sha+"?o=orgA", ro, data); st != 403 {
+				t.Fatalf("read-only credential PUT: %d, want 403", st)
+			}
+			if st := replicaPut(t, other, credA); st != 403 {
+				t.Fatalf("replica PUT with a volume's credential: %d, want 403", st)
+			}
+			if st := replicaPut(t, other, ""); st != 403 && st != 401 {
+				t.Fatalf("replica PUT with no credential: %d, want refused", st)
+			}
+			if st := replicaPut(t, other, e.s.peerCred()); st != 200 {
+				t.Fatalf("replica PUT with the peer credential: %d", st)
+			}
+			if st := chunkReq(t, other, "GET", "/chunk/"+sha+"?o=orgA", ro, nil); st != 200 {
+				t.Fatalf("read-only credential GET: %d", st)
+			}
+		})
+	}
 }
 
 // /stats answers its counters to any allowed source (alerting reads them

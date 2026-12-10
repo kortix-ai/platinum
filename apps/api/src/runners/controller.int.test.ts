@@ -470,6 +470,21 @@ dbTest("an org's maxRunners limit replaces the default cap", async () => {
   expect((await vms()).length).toBe(5);
 }, 30_000);
 
+// One limit for both kinds of runner (P2-a): API runner VMs the org made with
+// POST /v1/sandboxes { runner } hold slots the controller must not fill again.
+dbTest('API runner VMs count against the org limit: GitHub demand past it starts only what is left', async () => {
+  await withRunnerConfig('', { maxRunners: 3 }, async () => {
+    for (let i = 0; i < 2; i++) {
+      const id = await makeSandbox(pg, { orgId: org, templateId }, { state: 'running' });
+      await pg`UPDATE sandboxes SET metadata = ${pg.json({ runner: 'api' })} WHERE id = ${id}`;
+    }
+    await queue(3);
+    await pass();
+    await pass();
+    expect((await vms()).length).toBe(1);
+  });
+}, 30_000);
+
 dbTest('every finished pass records passed_at in region_state, and a failed one its error, bounded', async () => {
   const beat = async () => (await pg`SELECT value FROM region_state WHERE key = ${HEARTBEAT_KEY}`)[0]?.value ?? null;
   await pg`DELETE FROM region_state WHERE key = ${HEARTBEAT_KEY}`;

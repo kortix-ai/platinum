@@ -45,6 +45,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',
+  // a deleted sealed profile's id (browsers/profiles.ts deleteProfile), so its browsers stay sealed once
+  // it is gone. Read and written through dbGlobal only (browsers/sealedSandbox.ts): no region reads a copy.
+  'sealed_profile_tombstones',
   // what an org's auto browsers learned per site: used by its browsers in every region.
   // Through dbGlobal (browsers/auto.ts).
   'browser_site_routes',
@@ -110,7 +113,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
   'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
-  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
+  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'sandbox_process_idempotency_keys', 'snapshots',
   // each running cell's celld /state, as this region's hosts report it (cellStates.ts)
   'cell_states',
   // in-flight create admissions: counted with this region's sandboxes rows
@@ -171,6 +174,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_pending_commits', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
   // A volume's connected bucket, its per-object sync records and its sync runs.
   'volume_sources', 'volume_source_objects', 'volume_source_runs',
+  // the volume S3 API's per-object headers and checksums (vol/s3Objects.ts)
+  'volume_s3_objects',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks', 'volume_chunk_refs', 'volume_chunk_copy',
   // metering, produced where the sandboxes run; settled into the global ledger

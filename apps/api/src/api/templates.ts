@@ -18,7 +18,7 @@ import {
 } from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
-import { cellRuntimeEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
+import { cellRuntimeEnabled, inlineStatefulEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { rateCheck, rateRefund } from '../rateLimit';
 import { cellTemplateAllowlist, cellTemplateRefusal } from '../cellStorage';
 import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
@@ -584,6 +584,17 @@ export function hashImageSpec(spec: ImageSpec): string {
  *   - POST /v1/sandboxes when body.image is present (inline build+boot)
  *   Could be used by future SDK calls that want fire-and-wait semantics.
  */
+/** An inline template's capture condition: its spec's ready_cmd when it has one (the warm image is taken once the
+ *  image's own service answers), else none (taken as soon as the guest answers). */
+export function inlineCaptureCondition(spec: ImageSpec): { cmd: string } | null {
+  return spec.ready_cmd ? { cmd: spec.ready_cmd } : null;
+}
+
+/** The seed baker's give-up (seedBaker.ts): after 3 unmet captures it sets capture back to none and says so in the
+ *  build log. Such a template is never made stateful again here, or a doomed capture would be retried forever. */
+export const BAKER_GAVE_UP = 'stateful capture unmet';
+
+
 export async function resolveImageSpecToTemplate(
   spec: ImageSpec,
   auth: AuthCtx,
@@ -605,7 +616,19 @@ export async function resolveImageSpecToTemplate(
   const [existing] = await db.select().from(templates).where(and(eq(templates.name, name), scope)).limit(1);
 
   const waitMs = opts?.waitTimeoutMs ?? 300_000;
-  if (existing?.state === 'ready') return { templateId: existing.id, built: false, hash };
+  if (existing?.state === 'ready') {
+    // A granted org's inline template built before its grant (capture none) is made stateful in place, off the
+    // create's path: the seed baker then captures its warm image, and later creates restore it.
+    if (existing.capture === 'none' && !(existing.buildLogs ?? '').includes(BAKER_GAVE_UP) && inlineStatefulEnabled(orgScope)) {
+      // The catalogue is global (db/ownership.ts): written through dbGlobal, as admission writes it. Never over the
+      // baker's give-up (BAKER_GAVE_UP), re-checked in the statement.
+      void dbGlobal.update(templates).set({ capture: 'stateful', captureCondition: inlineCaptureCondition(spec) as never })
+        .where(and(eq(templates.id, existing.id), eq(templates.capture, 'none'),
+          sqlExpr`position(${BAKER_GAVE_UP} in coalesce(${templates.buildLogs}, '')) = 0`))
+        .catch((e) => console.warn(`[templates] ${existing.id}: making the inline template stateful: ${(e as Error).message}`));
+    }
+    return { templateId: existing.id, built: false, hash };
+  }
 
   // A contract bump must not make a create wait a build (66 s p50, 146 s p90 for
   // a default-image build on prod, 2026-10). Serve the newest ready build of an
@@ -728,6 +751,8 @@ async function buildInlineTemplate(
     readyCmd: spec.ready_cmd ?? null,
     buildSpec: spec as unknown,
     buildLogs: '',
+    // A granted org's inline image captures a warm memory image (inlineStatefulEnabled); else none, as before.
+    ...(inlineStatefulEnabled(orgScope) ? { capture: 'stateful', captureCondition: inlineCaptureCondition(spec) } : {}),
   });
   if (admission.kind === 'existing') {
     const existing = admission.template;

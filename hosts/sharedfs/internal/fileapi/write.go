@@ -504,6 +504,51 @@ func (a *API) symlink(vol string, parts []string, target string, mtimeMs int64) 
 	return entryOf(path, in), nil
 }
 
+// setattr sets an existing entry's permission bits and/or modification
+// time (zero = leave it): chmod and touch -m from a mount outside our
+// hosts (clients/ptfs), which otherwise could only rewrite the whole file.
+// A file's content and fingerprint do not change.
+func (a *API) setattr(vol string, parts []string, mode uint32, mtimeMs int64) (Entry, error) {
+	if mode == 0 && mtimeMs <= 0 {
+		return Entry{}, aerr(400, "bad_request", "name mode and/or mtime_ms")
+	}
+	c, release, err := a.acquire(vol)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer release()
+	path := joinPath(parts)
+	var in *wire2.Inode
+	if len(parts) == 0 {
+		var e syscall.Errno
+		if in, e = c.LibGetattr(wire2.RootIno); e != 0 {
+			return Entry{}, errnoError(e, path)
+		}
+	} else {
+		parent, err := dirOf(c, parts[:len(parts)-1], false)
+		if err != nil {
+			return Entry{}, err
+		}
+		name := parts[len(parts)-1]
+		cur, e := c.LibServerLookup(parent, name)
+		if e != 0 || hidden(name) {
+			if e == 0 {
+				e = syscall.ENOENT
+			}
+			return Entry{}, errnoError(e, path)
+		}
+		in = cur
+	}
+	if in.Type == "l" && mode != 0 {
+		return Entry{}, aerr(400, "bad_request", path+" is a symbolic link; a link has no mode of its own")
+	}
+	out, err := setAttrs(c, in, mode, mtimeMs, path)
+	if err != nil {
+		return Entry{}, err
+	}
+	return entryOf(path, out), nil
+}
+
 // remove deletes a file, a link or (recursive, or empty) a folder.
 func (a *API) remove(vol string, parts []string, recursive bool) error {
 	if len(parts) == 0 {

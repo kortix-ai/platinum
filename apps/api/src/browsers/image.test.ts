@@ -1112,11 +1112,13 @@ test('the shipped init script: wave 3 strict, the script every other browser get
 describe('the CAPTCHA agent is seen running in every mode it starts in', () => {
   // Dev 2026-12-06: every mode "auto" create failed with 502 after 23 s, because the agent of an auto
   // browser logs "watching pages (egress …)" and the create waited only for the two other lines.
-  const agent = require('./guest/captcha-agent.cjs') as { startLine: (cfg: { mode: string }, egress: string | null) => string };
+  const agent = require('./guest/captcha-agent.cjs') as { startLine: (cfg: { mode: string; recover?: boolean }, egress: string | null) => string };
   const grepPattern = /grep -aqE '([^']+)'/.exec(captchaAgentInstallCmd(20)[2]!)![1]!;
-  const modes: Array<[string, { mode: string }, string | null]> = [
+  const modes: Array<[string, { mode: string; recover?: boolean }, string | null]> = [
     ['manual (solve: manual)', { mode: 'manual' }, null],
     ['CAPTCHAs only (solve: auto)', { mode: 'auto' }, null],
+    ['first-page block recovery, solve: auto', { mode: 'auto', recover: true }, null],
+    ['first-page block recovery, solve: manual', { mode: 'manual', recover: true }, null],
     ['mode "auto" with CAPTCHA solving', { mode: 'auto' }, 'direct'],
     ['mode "auto" on the exit, CAPTCHAs off', { mode: 'off' }, 'residential'],
   ];

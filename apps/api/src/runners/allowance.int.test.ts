@@ -15,6 +15,7 @@ import { flushAudit } from '../audit';
 import { finalizeInterval, quotedPrices, usageIdempotencyKey } from '../billingFinalize';
 import { recordSettlementRows, shipSettlement, type SettlementKind } from '../billingSettlementShip';
 import { periodStartMs } from '../billingAccumulator';
+import { sampleUptime } from '../billing';
 import {
   ALLOWANCE_REGION, MIN_CREDIT_MICROS, allowanceCapMicros, allowanceOrgs, allowancePass, apiRunnerDebitedMicros, creditAllowance, monthKey,
 } from './allowance';
@@ -186,6 +187,43 @@ describe('the free monthly allowance', () => {
     expect(charged).toBeGreaterThan(MIN_CREDIT_MICROS);
     expect(await creditAllowance(o)).toMatchObject({ debited: charged, granted: charged });
     expect((await allowanceRows(o)).map((r) => Number(r.amount_micros))).toEqual([charged]);
+  });
+
+  // The sampler charges an org one debit per cycle (key 'cycle:...') for all its
+  // sandboxes; a runner VM that runs across cycles is charged mostly there, and
+  // only its last interval by the flush at its delete. Its share of the cycle
+  // debit is on that debit (metadata.runnerMicros), and the allowance credits it.
+  dbTest('a runner VM charged by a sampler cycle beside an ordinary sandbox: its share and its flush are credited, once', async () => {
+    const o = await org();
+    const runner = await sandbox(o);
+    const plain = await sandbox(o, false);
+    const at = new Date(Date.now() - 600_000);
+    for (const id of [runner, plain]) {
+      await pg`UPDATE sandboxes SET started_at = now() - interval '1 day' WHERE id = ${id}`;
+      await pg`UPDATE sandbox_billing_watermark SET billed_through = ${at}, storage_billed_through = ${at} WHERE sandbox_id = ${id}`;
+    }
+    await sampleUptime({ enforced: true, allowlist: [o] }, { orgId: o });
+    const cycles = await pg<Array<{ amount_micros: string; metadata: any }>>`
+      SELECT amount_micros, metadata FROM credit_ledger WHERE org_id = ${o} AND idempotency_key LIKE 'cycle:%'`;
+    expect(cycles).toHaveLength(1);
+    const debit = -Number(cycles[0]!.amount_micros);
+    const share = cycles[0]!.metadata.runnerMicros?.[runner] as number;
+    expect(Object.keys(cycles[0]!.metadata.runnerMicros ?? {})).toEqual([runner]);   // the ordinary sandbox is not a runner's
+    expect(share).toBeGreaterThan(MIN_CREDIT_MICROS);
+    expect(share).toBeLessThan(debit);                                               // the ordinary sandbox paid the rest
+
+    // The runner is deleted: its last interval is settled by its flush.
+    const r = await finalizeInterval({
+      spec: { sandboxId: runner, orgId: o, userId: null, cpu: 2, ramMb: 8192, diskGb: 20 },
+      endAt: new Date(), computeUntil: true, terminal: true, flags: { enforced: true, allowlist: [o] },
+    });
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${runner}`;
+    const flushed = r.debitedMicros;
+
+    await allowancePass();
+    await allowancePass();
+    expect(await apiRunnerDebitedMicros(o)).toBe(share + flushed);
+    expect((await allowanceRows(o)).map((x) => Number(x.amount_micros))).toEqual([share + flushed]);
   });
 
   dbTest('only this month\'s uptime charges of runner VMs count', async () => {

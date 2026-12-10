@@ -176,6 +176,22 @@ func (s *Scratch) WriteAt(ctx context.Context, p []byte, off int64) error {
 	return nil
 }
 
+// drop forgets unit u: reads see the image below again. A replay unit that
+// holds what the image already has changes nothing, and is dropped so the
+// commit neither composes nor shields it.
+func (s *Scratch) drop(u int64) {
+	s.mu.Lock()
+	delete(s.units, u)
+	s.mu.Unlock()
+}
+
+// Reset forgets every unit: the scratch is empty again over its image.
+func (s *Scratch) Reset() {
+	s.mu.Lock()
+	s.units = map[int64]struct{}{}
+	s.mu.Unlock()
+}
+
 // Close releases the file; Remove deletes it too.
 func (s *Scratch) Close() {
 	if s != nil && s.f != nil {

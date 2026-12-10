@@ -11,7 +11,7 @@ import { __clearAuthCacheForTests } from './authCache';
 import { _resetOrgTombstoneCache } from './orgTombstone';
 import { sandboxesRoute } from './api/sandboxes';
 import { roundTrips } from './test/roundTrips';
-let pg: ReturnType<typeof intPg>, org = '', foreign = '', tpl = '', id = '', other = '';
+let pg: ReturnType<typeof intPg>, org = '', foreign = '', tpl = '', id = '', other = '', pooled = '';
 const pub = 'listopen' + crypto.randomUUID().replaceAll('-', '');
 const token = `pt_live_${pub}_${'x'.repeat(32)}`;
 const keyId = `key_${pub}`;
@@ -34,8 +34,8 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM api_keys WHERE id=${keyId}`;
-  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${id},${other})`;
-  await pg`DELETE FROM sandboxes WHERE id IN (${id},${other})`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${id},${other},${pooled || id})`;
+  await pg`DELETE FROM sandboxes WHERE id IN (${id},${other},${pooled || id})`;
   await pg`DELETE FROM templates WHERE id=${tpl}`;
   await cleanupOrg(pg,org); await cleanupOrg(pg,foreign); await pg.end();
 });
@@ -92,4 +92,20 @@ dbTest('route consumes an empty opening and still keeps ordinary rendering/total
   try {
     expect(await (await list()).json()).toMatchObject({ rows: [], total: 0 });
   } finally { await pg`UPDATE sandboxes SET deleted_at=NULL WHERE id=${id}`; }
+});
+dbTest('the speculative first page hides the org\'s warm-pool browsers, as every later page does', async () => {
+  pooled = await makeSandbox(pg, { orgId: org, templateId: tpl });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ pool: 'true' })} WHERE id = ${pooled}`;
+  try {
+    await list();   // the cached key, as the round-trip test does
+    const { result, stmts } = await roundTrips(() => list(), 30);
+    const body = await result.json() as any;
+    expect(body.rows.map((r: any) => r.id)).toEqual([id]);
+    expect(body.total).toBe(1);
+    expect(stmts.filter(s => s.sql.startsWith('select "id", "name", "org_id"')), JSON.stringify(stmts)).toHaveLength(1);
+    const offset = await list('?paginated=true&limit=50&offset=0&regions=local');
+    expect(await offset.json()).toMatchObject({ total: 1 });
+  } finally {
+    await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${pooled}`;
+  }
 });

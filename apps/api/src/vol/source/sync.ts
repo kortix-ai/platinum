@@ -50,10 +50,19 @@ export function pathToKey(path: string, prefix: string): string | null {
 
 /** The bucket side of one key now. */
 export type ObjectState = { etag: string; size: number; mtimeMs: number | null };
-/** The volume side of one path now (a regular file). */
-export type FileState = { size: number; mtime: number };
-/** Both sides as they were when they last agreed. A null file mark is "changed in the volume". */
-export type SyncRecord = { etag: string | null; size: number | null; fileSize: number | null; fileMtime: number | null };
+/**
+ * The volume side of one path now (a regular file). `fp`: its content
+ * fingerprint where the volume keeps one (a shared volume: "<ino>.<ver>",
+ * moved by every publish, truncate or replace).
+ */
+export type FileState = { size: number; mtime: number; fp?: string | null };
+/**
+ * Both sides as they were when they last agreed. A null file mark is
+ * "changed in the volume". `fileFp`: the file's fingerprint then, where the
+ * volume keeps one; with it, "changed in the volume" is exact (the
+ * fingerprint moved), not inferred from size, mtime and the commit diff.
+ */
+export type SyncRecord = { etag: string | null; size: number | null; fileSize: number | null; fileMtime: number | null; fileFp?: string | null };
 
 export type Facts = {
   rec: SyncRecord | null;
@@ -80,8 +89,11 @@ export type Outcome =
   | 'none';           // on neither side
 
 const bucketChanged = (f: Facts) => !!f.obj && (!f.rec || f.rec.etag !== f.obj.etag || f.rec.size !== f.obj.size);
-const volumeChanged = (f: Facts) => !!f.file && (!f.rec || f.touched || f.rec.fileSize === null
-  || f.rec.fileSize !== f.file.size || f.rec.fileMtime !== f.file.mtime);
+/** Both the record and the file carry a fingerprint: the comparison is exact. */
+const byFingerprint = (f: Facts) => !!f.rec?.fileFp && !!f.file?.fp;
+const volumeChanged = (f: Facts) => !!f.file && (!f.rec || (byFingerprint(f)
+  ? f.rec.fileFp !== f.file.fp
+  : f.touched || f.rec.fileSize === null || f.rec.fileSize !== f.file.size || f.rec.fileMtime !== f.file.mtime));
 
 /**
  * What an import does with one key. The volume already holding the object
@@ -100,7 +112,9 @@ export function decideImport(f: Facts): Outcome {
   if (!bc && !vc) return 'unchanged';
   // Not when the volume is known to have changed the path (the diff, or a
   // folded mark): equal size and mtime would not prove equal bytes there.
-  const known = !f.touched && (!f.rec || f.rec.fileSize !== null);
+  // With fingerprints the diff and the folded marks are not needed: our own
+  // copy of a batch whose records were lost has the object's size and mtime.
+  const known = byFingerprint(f) || (!f.touched && (!f.rec || f.rec.fileSize !== null));
   if (known && f.obj.mtimeMs !== null && f.file.size === f.obj.size && f.file.mtime === f.obj.mtimeMs) return 'adopt';
   if (bc && !vc) return 'copy';
   if (!bc && vc) return 'volume_newer';

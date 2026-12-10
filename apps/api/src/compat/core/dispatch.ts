@@ -39,7 +39,9 @@ type Vars = { auth: AuthCtx };
  *  (billingHold.ts). `pool`: a browser made ahead for its org's warm pool (browsers/warmPool.ts). Its sandbox carries
  *  metadata.pool = true, the mark billing and the reconciler already read as platform inventory, until
  *  the create that claims it takes the mark off. */
-export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; residentialSession?: number; residentialExitRaceUntil?: number; pool?: true; browserBillingHeld?: true };
+export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; residentialSession?: number; residentialExitRaceUntil?: number; pool?: true; browserBillingHeld?: true;
+  /** A warm-pool fill keeping its bucket's floor off the preferred hosts (browsers/preferHosts.ts wantsFloorFill). */
+  hostFloor?: true };
 /**
  * A delete the expiry sweep sends (sandboxTtl.ts): admitted only while the
  * sandbox's expires_at is still this value (ISO text, full precision) and past.

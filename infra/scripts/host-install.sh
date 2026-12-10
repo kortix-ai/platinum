@@ -221,6 +221,9 @@ for _q in /sys/block/nvme*/queue/scheduler; do
 done
 log "   scheduler now: $(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || echo 'no nvme0n1')"
 
+log "3c/7 CPU frequency governor boot unit (pin-cpu-performance.sh: PT_CPU_GOVERNOR in host.env, unset = kernel default)"
+sh "$REPO_DIR/infra/scripts/pin-cpu-performance.sh" || echo "  [!] could not pin the CPU frequency governor"
+
 log "4/7 build invm-agent + host-agent"
 mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum
 export HOME=/root GOPATH=/root/go GOMODCACHE=/root/go/pkg/mod GOCACHE=/root/.cache/go-build
@@ -368,7 +371,7 @@ fleet_default() {  # $1=key → the fleet's value, or nothing
   esac
 }
 HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
-  PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY)
+  PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY PT_CPU_GOVERNOR)
 # Every other PT_VM_* and PT_NET_* key the host or this installer's environment
 # has is carried too, by pattern: a per-sandbox limit added later must not need
 # a line here to survive a reinstall (test/host-install-vm-net-carry.test.sh).
@@ -541,6 +544,12 @@ chmod 0600 /etc/platinum/edge-proxy.env
 # CONTROL_PLANE_URL + ADMIN_TOKEN, from host.env — without them the edge cannot auto-resume a stopped sandbox.
 "$REPO_DIR/infra/scripts/render-edge-env.sh" /etc/platinum/host.env /etc/platinum/edge-proxy.env
 install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
+# The direct listener's own unit (apps/edge/src/directListener.ts), its OnFailure alert and its
+# watchdog: installed; the listener is enabled only by an operator turning direct routing on for
+# this host, and its watchdog idles until then.
+install -m 0644 infra/systemd/platinum-edge-direct.service infra/systemd/platinum-edge-direct-alert.service \
+  infra/systemd/platinum-edge-direct-watchdog.service infra/systemd/platinum-edge-direct-watchdog.timer \
+  infra/systemd/platinum-direct-fleet.service infra/systemd/platinum-direct-fleet.timer /etc/systemd/system/
 # OnFailure alert unit for the edge-proxy (oneshot). Referenced by
 # platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
 # alert silently does nothing. No-op unless PT_ONFAILURE_URL is in host.env.
@@ -556,6 +565,10 @@ if grep -qE ':80 ' <<<"$(ss -ltn 2>/dev/null)"; then
   log "edge-proxy active on :80 ✓"
   systemctl enable --now platinum-edge-watchdog.timer \
     || echo "[!] platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
+  systemctl enable --now platinum-edge-direct-watchdog.timer \
+    || echo "[!] platinum-edge-direct-watchdog.timer not enabled: a hung or failed direct listener will not be restarted"
+  # Linked under the direct listener (WantedBy=, BindsTo=): runs only where the listener runs.
+  systemctl enable platinum-direct-fleet.timer || echo "[!] platinum-direct-fleet.timer not linked under the direct listener"
 else
   echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."
   journalctl -u platinum-edge-proxy --no-pager -n 20 | tail -20

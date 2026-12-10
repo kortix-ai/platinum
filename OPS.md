@@ -347,6 +347,8 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_ORG_MUT_BURST` | 60 | per-org write burst |
 | `PT_ORG_PROC_IO_RATE` | 1000 | per-org process I/O req/s: `POST /v1/sandboxes/:id/processes/:handle/{stdin,resize,signal}`. Its own budget so keystrokes do not compete with creates for the 20 write tokens (99.3% of a week's prod refusals were stdin, 2026-10-17; org peak 79/s, so 200 was 2.5x headroom; raised to 1000 on 2026-10-18 after one org reached 213/s and the per-call audit row that made stdin expensive was folded per process). `0` disables. Admins exempt. 429 body `bucket: "org_proc_io"`. Gauges `platinum_org_proc_io_rate_per_s` / `_burst`. |
 | `PT_ORG_PROC_IO_BURST` | 2000 | per-org process I/O burst |
+| `PT_ORG_S3_WRITE_RATE` | 200 | per-org S3 object writes/s on the volume S3 API: each PutObject, CopyObject, DeleteObject and multipart call (a part's own bytes are free; UploadPartCopy is charged), and each 10 keys of a DeleteObjects or a lifecycle sweep. Its own budget, so an app storing small objects neither spends the `PT_ORG_MUT_RATE` tokens a sandbox create needs nor is held to 20 objects/s. Per org: `limits.org_overrides["<org>"].s3MutRatePerS` / `.s3MutBurst` (org admin patch fields; same maxima as `mutRatePerS` / `mutBurst`, 1000 and 10000; never from a tier). `0` disables. Refusal is S3 `503 SlowDown` with `Retry-After`. Gauges `platinum_org_s3_write_rate_per_s` / `_burst` (platform values); `/metrics` reason `org_s3_write`. |
+| `PT_ORG_S3_WRITE_BURST` | 400 | per-org S3 object write burst |
 | `PT_SBX_RPC_RATE` | 50 | per-sandbox guest-RPC req/s, shared by `/exec`, `/run-code`, `/logs` and every `/processes` route (one vsock channel; one bucket so alternating verbs cannot double the budget). `0` disables. Admins exempt. 429 body `bucket: "sandbox_rpc"`. The busiest prod sandbox peaked at 54 stdin writes in one second over a week, inside the burst. |
 | `PT_SBX_RPC_BURST` | 100 | per-sandbox guest-RPC burst |
 | `PT_AUTH_MAX_CONC` | 24 | max concurrent auth verifications in the `user` lane; `0` = unlimited (kill switch) |
@@ -923,6 +925,27 @@ CDP URL or a resume, which upgrades them first. An upgrade that fails answers 50
 URL again); three failures within an hour answer `409 browser_cdp_restrict_stale`, and the
 browser has to be recreated. An upgrade that waited too long for another one's lock, or whose exec
 never answered, is not counted.
+
+**Generation 5 (#4281, 2026-12-07).** The restricted policy stops filling saved passwords, addresses
+and cards into pages (`PasswordManagerBlocklist`), and blocks the File System Access API. Every
+restricted browser created before it moves to generation 5 once:
+
+- **Running:** at its next CDP URL, live link or resume, or at the sweep. Its Chromium restarts
+  once, so its open tabs close and its CDP connections drop. The client connects again with the new
+  URL.
+- **Paused:** it is never woken by a connection while stale. Its owner resumes it explicitly
+  (`POST /v1/browsers/{id}/resume`, which upgrades it), then asks for a CDP URL. A `cdp-url` for it
+  answers 409 `browser_not_running` until then.
+- **Active hand-offs:** roll it, and run the sweep, outside them. The restart takes the page the
+  person is on, and the hand-off's links stop working with the sweep.
+
+Then run the sweep above in each region (dry run first).
+
+**Sealed browsers with full CDP (#4282).** A browser that holds a sealed profile's state but whose
+CDP is not restricted gets no new CDP URL, live link or resume. `POST
+/internal/admin/browsers/sealed-full-cdp-revoke` (a dry run unless `?dry_run=false`) cuts off the
+URLs of the ones still live and restarts a running one's CDP proxy. Production had none on
+2026-12-07.
 
 ---
 

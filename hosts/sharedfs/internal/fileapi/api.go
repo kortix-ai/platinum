@@ -18,6 +18,7 @@
 //	POST   /v1/volumes/{vol}/symlink?path&target&mtime_ms   (replaces a link there)
 //	POST   /v1/volumes/{vol}/move?src&dst&overwrite
 //	DELETE /v1/volumes/{vol}/file?path&recursive
+//	POST   /v1/volumes/{vol}/attr?path&mode&mtime_ms   chmod / set the mtime of an entry
 //	GET    /v1/volumes/{vol}/usage, PUT …/quota, POST /v1/usage (usage.go)
 //	POST   /v1/volumes/{vol}/drop?wait                 delete its metadata (drop.go)
 //
@@ -43,6 +44,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -359,6 +361,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/symlink", a.auth(a.hSymlink, true))
 	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove, true))
+	mux.HandleFunc("POST /v1/volumes/{vol}/attr", a.auth(a.hSetattr, true))
 	mux.HandleFunc("GET /v1/volumes/{vol}/usage", a.auth(a.hUsage, false))
 	mux.HandleFunc("PUT /v1/volumes/{vol}/quota", a.auth(a.hQuota, true))
 	mux.HandleFunc("POST /v1/usage", a.authAny(a.hUsageBatch))
@@ -380,6 +383,29 @@ func (a *API) head(vol string) (string, error) {
 	}
 	s.close()
 	return s.head, nil
+}
+
+// headAfterWrite: the volume's head after a write just made through its
+// writer, taken from the writer (Client.Head: at least the write's own
+// commit) rather than from a new metad session per reply. Any writer open
+// now either made the write or opened after it was committed (its hello
+// head is past it). Without one, metad is asked.
+func (a *API) headAfterWrite(vol string) string {
+	a.w.mu.Lock()
+	var c *client2.Client
+	if w := a.w.vols[vol]; w != nil {
+		c = w.c
+	}
+	a.w.mu.Unlock()
+	if c != nil {
+		if gone, _ := c.Gone(); !gone {
+			if h := c.Head(); h != "" {
+				return h
+			}
+		}
+	}
+	h, _ := a.head(vol)
+	return h
 }
 
 // at opens a session as of the request's `at` (a stamp), or as of the head
@@ -615,7 +641,7 @@ func (a *API) hPut(w http.ResponseWriter, r *http.Request) {
 
 // answer replies with an entry and the volume's head after the change.
 func (a *API) answer(w http.ResponseWriter, r *http.Request, status int, e any) {
-	h, _ := a.head(r.PathValue("vol"))
+	h := a.headAfterWrite(r.PathValue("vol"))
 	out := map[string]any{"entry": e, "stamp": nil}
 	if h != "" {
 		out["stamp"] = h
@@ -669,6 +695,27 @@ func (a *API) hSymlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.answer(w, r, 201, e)
+}
+
+// hSetattr: POST /v1/volumes/{vol}/attr?path&mode&mtime_ms sets an
+// existing entry's permission bits and/or modification time.
+func (a *API) hSetattr(w http.ResponseWriter, r *http.Request) {
+	parts, err := split(r.URL.Query().Get("path"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	mtime, mode, err := attrQuery(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	e, err := a.setattr(r.PathValue("vol"), parts, mode, mtime)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	a.answer(w, r, 200, e)
 }
 
 // attrQuery reads the optional mtime_ms (unix ms) and mode (octal permission bits).

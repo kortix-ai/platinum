@@ -104,19 +104,23 @@ dbTest('a live link\'s own guest URL goes through the same gate: refused for a r
   const { liveUpgrade } = await import('./liveRelay');
   const { mintLiveToken } = await import('./live');
   const out: Record<string, string> = {};
-  for (const [label, restricted, version] of [['stale', true, null], ['current', true, RESTRICTED_GENERATION], ['full access', false, null]] as const) {
+  for (const [label, restricted, version, sealed] of [['stale', true, null, false], ['current', true, RESTRICTED_GENERATION, false], ['full access', false, null, false],
+    ['sealed, full access', false, null, true], ['sealed, restricted current', true, RESTRICTED_GENERATION, true]] as const) {
     // A running browser whose CDP port is exposed, as a live link finds it.
     const sbx = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST }, { id: `sbx_${ulid()}`, state: 'running' });
     await pg!`UPDATE sandboxes SET env_vars = ${pg!.json(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {})}, exposed_ports = '[3000]'::jsonb,
                metadata = ${pg!.json({ exposures: { 3000: { public: false, has_token: true, generation: 0 } } })} WHERE id = ${sbx}`;
     const brw = `brw_${ulid()}`;
-    await pg!`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, restricted_cdp_version) VALUES (${brw}, ${ORG}, ${sbx}, now(), ${version})`;
+    await pg!`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, restricted_cdp_version, cdp_access, sealed_at)
+              VALUES (${brw}, ${ORG}, ${sbx}, now(), ${version}, ${restricted ? 'restricted' : 'full'}, ${sealed ? new Date() : null})`;
     const u = new URL((await mintExposedPortUrl(sbx, 3000, 60))!.url);
     u.searchParams.set('t', mintLiveToken({ s: sbx, b: brw, o: ORG, m: 'view', k: `lvl_${ulid()}`, g: 0, x: Math.floor(Date.now() / 1000) + 60 }));
     const r = await liveUpgrade(new Request(u.toString(), { headers: { host: u.host, upgrade: 'websocket' } }));
     out[label] = r instanceof Response ? String(r.headers.get('x-pt-edge-verdict')) : 'through';
   }
-  expect(out).toEqual({ stale: 'live-restricted-stale', current: 'through', 'full access': 'through' });
+  // A full-CDP browser that holds a sealed profile's state gets no live connection; a restricted one does.
+  expect(out).toEqual({ stale: 'live-restricted-stale', current: 'through', 'full access': 'through',
+    'sealed, full access': 'live-sealed-full-cdp', 'sealed, restricted current': 'through' });
 });
 
 dbTest('the operator\'s revoke route: admin only, and a dry run unless told otherwise', async () => {

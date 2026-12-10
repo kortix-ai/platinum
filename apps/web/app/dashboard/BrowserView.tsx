@@ -9,7 +9,10 @@
 // Control: watching, a click on the page (or "Take control") takes it. Taking control starts a handoff
 // (#3924, POST /handoff, block "input"), so the agent's own CDP connection cannot send input or move the
 // page while a person drives; "Release", Esc, or leaving the view completes it. Someone else's active
-// handoff (a person on a shared live link) shows as theirs, and taking over asks first.
+// handoff (a person on a shared live link) shows as theirs, and taking over asks first. While you drive under
+// your own handoff, the browser's window takes the stage's size (browser-view.ts fitAsk, Platinum.fitWindow on
+// the drive link; flags.browser_fit_window), so the page is drawn 1:1; Release puts it back (the API's end of the
+// handoff). Watching never changes the browser's size.
 //
 // What the screen shows is browser-view.ts phaseOf; who drives is controllerOf; the frame's size, its
 // screencast resolution and the address bar's rules are there too, tested without React.
@@ -37,7 +40,7 @@ import { ScreenInput, ScreenView } from './screen-view';
 import { DISPLAY, showScreen } from './screen';
 import { hostOf, isEmptyTab, isNewTabPage, tabName } from './browser-tabs';
 import {
-  activeHandoff, addressTarget, canQueue, controllerOf, displayUrl, endOwnHandoff, expiryFact, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
+  activeHandoff, addressTarget, canQueue, controllerOf, displayUrl, endOwnHandoff, expiryFact, FIT_DEBOUNCE_MS, fitAsk, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
   phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, screenNote, slowHint, TAKING_MS, timeLeft, uaSummary, uptime,
   CAPTCHA_AFTER_MOVE_MS, CAPTCHA_CHIP_TEXT, CAPTCHA_PENDING_READ_MS, captchaChip, captchaReadable, newestSolve,
 } from './browser-view';
@@ -82,7 +85,7 @@ function ScreenLayer({ screen, live, drive, onPress, onEscape }) {
   return h(React.Fragment, null,
     h(ScreenView, { url: screen.url, onState: screen.onState, boxRef,
       // Until it is live the canvas under it takes the clicks (a press there takes control).
-      style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, pointerEvents: shown ? 'auto' : 'none', background: shown ? '#000' : 'transparent' } }),
+      style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, pointerEvents: shown ? 'auto' : 'none', background: 'transparent' } }),
     shown && (drive ? h(ScreenInput, { live, boxRef, onEscape })
       : h('div', { style: { position: 'absolute', inset: 0 }, onMouseDown: (e) => { if (e.button === 0) onPress(); } })));
 }
@@ -105,6 +108,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const [enteredAt, setEnteredAt] = useState(() => Date.now());
   const [tookAt, setTookAt] = useState(0);          // when this page last took control (its clock)
   const [cap, setCap] = useState(null);             // the newest CAPTCHA solve, and when this page first saw it so
+  const [fitOn, setFitOn] = useState(false);        // the link fits the browser's window to a person in control (getLiveInfo fit_window)
   const rootRef = useRef(null);
   const cvRef = useRef(null);
   const stageRef = useRef(null);
@@ -145,7 +149,10 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const live = useBrowserLive(api, b || { id, status: 'starting' }, {
     // The socket's own facts: the handoff as the relay knows it, and the agent string a page reads.
     onOpen: (call) => {
-      void call('Platinum.getLiveInfo').then((m) => { if (m?.result && 'handoff' in m.result) setHandoff((cur) => (m.result.handoff ? heard({ ...m.result.handoff, status: 'active' }) : cur?.status === 'active' ? null : cur)); });
+      void call('Platinum.getLiveInfo').then((m) => {
+        if (m?.result) setFitOn(m.result.fit_window === true);
+        if (m?.result && 'handoff' in m.result) setHandoff((cur) => (m.result.handoff ? heard({ ...m.result.handoff, status: 'active' }) : cur?.status === 'active' ? null : cur));
+      });
       void call('Browser.getVersion').then((m) => { if (m?.result?.userAgent) setUa(m.result.userAgent); });
     },
     onPlatinum: (method, p) => {
@@ -286,6 +293,15 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     return () => clearInterval(t);
   }, [live.last, live.sess]);
   const rect = screenLive ? fitRect(box.w, box.h, DISPLAY.w, DISPLAY.h) : fitRect(box.w, box.h, vp.w, vp.h);
+  // While you drive under your own handoff, the browser's window is the stage's size (the drawer, the window and
+  // the tab shown change it): the page is drawn 1:1. A refusal changes nothing: the page stays scaled to fit.
+  const fit = fitAsk({ on: fitOn && !screenLive, driving: controller === 'you' && !!mine && handoff?.id === mine, targetId: live.watched, box, handoff: mine });
+  const fitKey = fit ? JSON.stringify(fit) : '';
+  useEffect(() => {
+    if (!fit) return;
+    const t = setTimeout(() => { void liveRef.current?.call('Platinum.fitWindow', fit); }, FIT_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [fitKey]);
   const shotRef = useRef(null);
   useEffect(() => {
     if (!rect.width) return;
@@ -552,16 +568,16 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             h(Omnibox, { live, cur, enabled: canOpen, inputRef: addrRef, onDone: () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); },
               chip, chipTakes: canDrive && phase === 'live' && !hidden && controller !== 'other', onChip: () => { void take(); } }),
             h('button', { type: 'button', className: 'bv-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow, disabled: !canDrive,
-              title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), h('span', { className: 'bv-wide' }, 'Follow agent')),
-            h(ControlPill, { controller, handoff, enabled: canDrive && phase === 'live' && !hidden, now, onTake: take, onRelease: () => release(), onEndTheirs: endTheirs })),
-          (notice || slow || (live.note && canDrive && live.note !== live.navError)) && h('div', { className: 'bv-note', role: 'status' }, h(Svg, { n: 'info', s: 13 }), h('span', { className: 'brw-trunc' }, notice || slow || live.note))),
+              'aria-label': 'Follow agent', title: 'Follow agent: show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 18 })),
+            h(ControlChip, { controller, enabled: canDrive && phase === 'live' && !hidden, onTake: take, onRelease: () => release(), onEndTheirs: endTheirs })),
+          h(InfoBar, { controller, handoff, now, metaAsCtrl, phase, canTake: canDrive && phase === 'live' && !hidden, note: notice || slow || (live.note && canDrive && live.note !== live.navError ? live.note : '') })),
 
         // ── the page ──
         h('div', { ref: stageRef, className: 'bv-stage' },
           // The page's frame: only while there is a page to show (live, or its last frame while connecting).
           h('div', { className: 'bv-frame' + (you ? ' you' : '') + (phase === 'live' && note?.kind !== 'crashed' ? '' : ' dim')
             + (!hidden && !ntp && (phase === 'live' || ((phase === 'connecting' || phase === 'lost') && live.last.current)) ? '' : ' hidden'),
-            style: { width: rect.width, height: rect.height, left: rect.left, top: rect.top } },
+            style: { width: rect.width, height: rect.height, left: rect.left, top: 0 } },
             h(LiveCanvas, { live, innerRef: cvRef, tabIndex: phase === 'live' ? 0 : -1, className: 'bv-canvas',
               'aria-label': you ? 'The page. You are in control: Esc gives it back.' : 'The page. Click to take control.',
               style: { cursor: you ? 'default' : phase === 'live' && controller === 'agent' ? 'pointer' : 'default', ...(screenLive ? { visibility: 'hidden' } : {}) },
@@ -573,7 +589,8 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             screen && h(ScreenLayer, { screen, live, drive: you, onPress: () => { if (pressTakes({ type: 'mousePressed', controller, phase })) void take(); }, onEscape: () => { void release(); } }),
             phase === 'live' && controller === 'agent' && !blank && !hidden && h('div', { className: 'bv-takehint' }, h(Svg, { n: 'pointer', s: 13 }), 'Click the page to take control')),
           note && h(ScreenNotice, { note, live, canFront: controller !== 'other' }),
-          ntp ? h(NewTabSurface, { own: isNewTabPage(cur.url), onFocus: () => addrRef.current?.focus() })
+          ntp ? h(NewTabSurface, { key: cur.id, own: isNewTabPage(cur.url), live, enabled: canOpen, onFocus: () => addrRef.current?.focus(),
+              onDone: () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); } })
             : hidden ? h(HiddenCard, { hidden, live, onNew: newTab }) : h(StageCard, { phase, b, live, blank, now, enteredAt, retryAt, onResume: () => doAct('resume'), onDelete: () => doAct('delete'), onBack: onClose, onReconnect: () => { tries.current = 0; live.restart(); }, readErr })),
 
         // ── status bar ──
@@ -587,7 +604,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
           h('span', { className: 'bv-status-hint' },
             hidden ? 'This tab is not shown in the live view' : you ? (metaAsCtrl ? 'You are in control · ⌘ is sent as Ctrl · Esc gives control back · Shift+Esc sends Esc'
               : 'You are in control · Esc gives control back · Shift+Esc sends Esc to the page')
-              : controller === 'other' ? 'Someone else is driving' : ntp ? 'New Tab · type an address above to open a page'
+              : controller === 'other' ? 'Someone else is driving' : ntp ? 'New Tab · search or type a URL to open a page'
               : phase === 'live' ? 'Watching · click the page to take control' : ''))),
 
       // ── details and activity ──
@@ -653,7 +670,8 @@ function TabStrip({ live, enabled, canNew, onNew, onClose, isHidden }) {
       const name = tabName(t);
       const off = isHidden(t);
       return h('div', { key: t.id, role: 'tab', 'aria-selected': on, tabIndex: on ? 0 : -1,
-        title: name + (t.url ? '\n' + t.url : '') + (off ? '\nNot shown in the live view' : ''),
+        title: name + (t.url ? '\n' + t.url : '') + (off ? '\nNot shown in the live view' : '')
+          + (t.id === live.agent ? '\nThe agent is using this tab' : t.by === 'person' ? '\nYou opened this tab' : ''),
         className: 'bv-tab' + (on ? ' on' : '') + (off ? ' off' : '') + (on && !off && (live.loading || live.switching) ? ' loading' : ''),
         onClick: () => enabled && live.show(t.id),
         onAuxClick: (e) => { if (e.button === 1 && enabled) { e.preventDefault(); onClose(t.id); } },
@@ -668,11 +686,10 @@ function TabStrip({ live, enabled, canNew, onNew, onClose, isHidden }) {
             if (to) { live.show(to.id); setTimeout(() => strip?.querySelector('[aria-selected="true"]')?.focus(), 0); }
           }
         } },
-        t.id === live.agent && h('span', { className: 'bv-tab-agent', title: 'The agent is on this tab' }),
-        off ? h('span', { className: 'bv-tab-off', 'aria-label': 'not shown' }, h(Svg, { n: 'padlock', s: 12 })) : h(Fav, { url: t.url, tint: true }),
-        h('span', { className: 'bv-tab-name brw-trunc' }, name),
-        t.id === live.agent && h('span', { className: 'bv-tab-badge', title: 'The agent is on this tab', 'aria-label': 'agent' }, h(Svg, { n: 'agent', s: 11 })),
-        t.by === 'person' && t.id !== live.agent && h('span', { className: 'bv-tab-you', title: 'You opened this tab', 'aria-label': 'opened by you' }, h(Svg, { n: 'you', s: 11 })),
+        h('span', { className: 'bv-tab-ic' },
+          off ? h('span', { className: 'bv-tab-off', 'aria-label': 'not shown' }, h(Svg, { n: 'padlock', s: 12 })) : h(Fav, { url: t.url, tint: true }),
+          t.id === live.agent && h('span', { className: 'bv-tab-mark', 'aria-hidden': true })),
+        h('span', { className: 'bv-tab-name brw-trunc' }, name, t.id === live.agent && h('span', { className: 'bv-sr' }, ', the agent is using this tab')),
         h('button', { type: 'button', className: 'bv-tab-x', tabIndex: -1, disabled: !enabled, 'aria-label': 'Close ' + name,
           onClick: (e) => { e.stopPropagation(); onClose(t.id); } }, h(Svg, { n: 'x', s: 11 })));
     }),
@@ -748,35 +765,71 @@ function CaptchaChip({ kind, takes, onTake }) {
     h('span', { className: 'bv-chip-t' }, text));
 }
 
-function ControlPill({ controller, handoff, enabled, now, onTake, onRelease, onEndTheirs }) {
+// The toolbar's one text button (owner, 12-07: Chrome's icon buttons and at most one chip), its three labels in one grid
+// cell (globals.css .bv-take) so it is as wide in every state: the address bar never moves when control changes hands.
+// Its name is the visible label only (the others are hidden), so "Take control", "Release" and "End it" stay findable.
+const CHIP = { agent: 'Take control', you: 'Release', other: 'End it' };
+const CHIP_TITLE = {
+  agent: 'Use the mouse and keyboard here; the agent’s input is held until you release',
+  you: 'Give control back to the agent (Esc)',
+  other: 'End the other person’s control',
+};
+function ControlChip({ controller, enabled, onTake, onRelease, onEndTheirs }) {
+  const k = controller === 'you' || controller === 'other' ? controller : 'agent';
+  return h('button', { type: 'button', className: 'bv-take ' + k, disabled: k === 'agent' && !enabled, title: CHIP_TITLE[k],
+    onClick: k === 'you' ? onRelease : k === 'other' ? onEndTheirs : onTake },
+    ...Object.entries(CHIP).map(([key, text]) => h('span', { key, 'aria-hidden': key === k ? undefined : true }, text)));
+}
+
+// Who is in control, as Chrome says its own automation ("Chrome is being controlled by automated test software"): a bar
+// under the toolbar, one line, the same height in every state, so neither the address bar nor the page moves when
+// control changes hands. A note (a notice, a slow read, the socket's note) takes the line while it lasts.
+function InfoBar({ controller, handoff, now, note, metaAsCtrl, phase, canTake }) {
   const left = activeHandoff(handoff, now) ? timeLeft(handoff.expires_at, now) : '';
-  if (controller === 'you') {
-    return h('div', { className: 'bv-control you' },
-      h('span', { className: 'bv-control-who' }, h(Svg, { n: 'you', s: 13 }), h('span', null, 'You’re in control'), left && h('span', { className: 'bv-control-t tabular-nums' }, left)),
-      h(Button, { variant: 'secondary', size: 'sm', onClick: onRelease, title: 'Give control back to the agent (Esc)' }, 'Release'));
+  // One status element whatever it says, so a screen reader hears each change; the countdown sits outside it.
+  let cls = controller, icon = null, text, time = '', how = '';
+  if (note) { cls = 'bv-note'; icon = h(Svg, { n: 'info', s: 15 }); text = note; }
+  // Nobody controls a browser that is not up or not reached yet: its state, on the same line.
+  else if (controller === 'agent' && phase !== 'live' && phase !== 'empty') { cls = 'idle'; text = PHASE_TEXT[phase] || ''; }
+  else {
+    text = controller === 'you' ? 'You’re controlling this browser' : controller === 'other' ? 'Someone else is controlling this browser'
+      : 'An agent is controlling this browser';
+    time = left ? ' · ' + left + ' left' : '';
+    how = controller === 'you' ? (metaAsCtrl ? ' · Esc gives it back · ⌘ is sent as Ctrl' : ' · Esc gives it back')
+      : controller === 'agent' && canTake ? ' · Take control to use the mouse and keyboard' : '';
   }
-  if (controller === 'other') {
-    return h('div', { className: 'bv-control other' },
-      h('span', { className: 'bv-control-who' }, h(Svg, { n: 'hand', s: 13 }), h('span', null, 'Someone else is in control'), left && h('span', { className: 'bv-control-t tabular-nums' }, left + ' left')),
-      h(Button, { variant: 'ghost', size: 'sm', onClick: onEndTheirs }, 'End it'));
-  }
-  return h('div', { className: 'bv-control agent' },
-    enabled && h('span', { className: 'bv-control-who' }, h(Svg, { n: 'agent', s: 13 }), h('span', { className: 'bv-wide' }, 'Agent in control')),
-    h(Button, { variant: 'accent', size: 'sm', disabled: !enabled, onClick: onTake, title: 'Use the mouse and keyboard here; the agent’s input is held until you release' },
-      h(Svg, { n: 'hand', s: 13 }), 'Take control'));
+  return h('div', { className: 'bv-info ' + cls },
+    icon,
+    h('span', { className: 'bv-info-t' }, h('span', { className: 'bv-info-who', role: 'status' }, text),
+      time && h('span', { className: 'bv-info-time' }, time), how));
 }
 
 // An empty tab (browser-tabs.ts isEmptyTab), as Chrome's new tab is before you type: an untitled blank page,
 // or Chromium's New Tab page (never shown: a live link takes no command on Chromium's own pages). The address
 // bar is focused. What is typed there goes in the tab; from Chromium's New Tab page (`own`), it opens in a tab
 // of its own, and the New Tab stays for whoever opened it.
-function NewTabSurface({ own, onFocus }) {
-  return h('div', { className: 'bv-overlay bv-ntp', onMouseDown: (e) => { e.preventDefault(); onFocus(); } },
-    h('div', { className: 'bv-card bv-ntp-card', role: 'status' },
-      h('div', { className: 'bv-card-icon' }, h(Svg, { n: 'globe', s: 18 })),
-      h('div', { className: 'bv-card-title' }, 'New Tab'),
-      h('div', { className: 'bv-card-sub' }, own ? 'Search or type a URL in the address bar above. The page opens in a tab of its own.'
-        : 'Search or type a URL in the address bar above.')));
+function NewTabSurface({ own, live, enabled, onFocus, onDone }) {
+  // Chrome's New Tab, neutral (owner, 12-07): the window's colour and one search box, no logo, tiles or colour of ours.
+  // Enter opens what is typed as the address bar does (browser-view.ts addressTarget: a URL, else a web search), in
+  // this tab, or from Chromium's own New Tab page (`own`) in a tab of its own (live-session.ts navigate). A press
+  // anywhere in the box puts the caret in it; a press beside it, in the address bar (as Chrome's New Tab does).
+  const [text, setText] = useState('');
+  const busy = useRef(false);
+  const input = useRef(null);
+  const go = async (e) => {
+    e.preventDefault();
+    const to = addressTarget(text);
+    if (!to || busy.current) return;
+    busy.current = true;
+    try { if (await live.navigate(to.url)) { setText(''); onDone?.(); } } finally { busy.current = false; }
+  };
+  return h('div', { className: 'bv-overlay bv-ntp', onMouseDown: (e) => { if (e.target === e.currentTarget) { e.preventDefault(); onFocus(); } } },
+    h('form', { className: 'bv-ntp-box', role: 'search', onSubmit: go,
+      onMouseDown: (e) => { if (e.target !== input.current) { e.preventDefault(); input.current?.focus(); } } },
+      h(Svg, { n: 'search', s: 20 }),
+      h('input', { ref: input, className: 'bv-ntp-input', value: text, onChange: (e) => setText(e.target.value), disabled: !enabled, spellCheck: false, autoComplete: 'off',
+        autoCapitalize: 'off', 'aria-label': own ? 'Search or type a URL (opens in a new tab)' : 'Search or type a URL', placeholder: 'Search or type a URL',
+        onKeyDown: (e) => e.stopPropagation() })));
 }
 
 // What the live picture needs said (browser-view.ts screenNote): a crashed tab is a card with Reload over its
