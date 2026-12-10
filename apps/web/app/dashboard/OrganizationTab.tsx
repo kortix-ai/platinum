@@ -17,7 +17,7 @@ import { Check, CopySimple as Copy, PencilSimple, Trash } from '@phosphor-icons/
 import { DatePicker } from '@/components/date-picker';
 import { Avatar } from './Avatar';
 import { SettingsGroup, SettingsRow } from './AccountTab';
-import { PlanPanel, tierLabel } from './PlanPanel';
+import { NextLimitRow, PlanPanel, tierLabel, useTierStatus } from './PlanPanel';
 
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
 export type OrgApi = {
@@ -460,6 +460,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
 
   const [quota, setQuota] = useState<OrgQuota | null>(null);
   const [quotaErr, setQuotaErr] = useState(false);
+  // The plan (GET /v1/billing/tier), loaded once for the Usage group's next-limit row and the Plan panel.
+  // Members never fire it: the server 403s them.
+  const tier = useTierStatus(api, canViewPlan, authedAt);
 
   // Quota = current usage vs the org's tier caps (display-only). Track the error
   // separately from "still loading" so a failed/missing endpoint shows a real
@@ -752,6 +755,8 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
               used={gb(quota?.pool?.ramMb.used ?? 0)}
               cap={quota?.pool?.ramMb.cap != null ? gb(quota.pool.ramMb.cap) : null} />
             <MeterRow label="Storage" has={!!quota?.pool} unit="GB" used={quota?.pool?.diskGb.used ?? 0} cap={quota?.pool?.diskGb.cap ?? null} />
+            {/* Owners and admins: the next pool and what is still missing for it. Nothing for members. */}
+            {canViewPlan && <NextLimitRow status={tier.status} />}
             {quota && (
               <>
                 <SettingsRow title="Sandboxes">
@@ -767,7 +772,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       {/* Plan: owners and admins get the full panel (tier, ceilings, ladder). Members can't read
           /v1/billing/tier, so they get the tier and the per-sandbox size from the quota payload. */}
       {canViewPlan
-        ? <PlanPanel api={api} canManage={canViewPlan} authedAt={authedAt} />
+        ? <PlanPanel api={api} canManage={canViewPlan} authedAt={authedAt} tier={tier} />
         : quota && (quota.tier || perSandboxLine) && (
           <SettingsGroup id="plan" label="Plan">
             {quota.tier && <SettingsRow title="Tier"><span className="dx-srow-value">{tierLabel(quota.tier)}</span></SettingsRow>}
