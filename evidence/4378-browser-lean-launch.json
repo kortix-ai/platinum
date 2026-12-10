@@ -81,10 +81,10 @@
   {
    "id": "verify/giga/checks_browsers_lean_launch.py::browsers.lean_launch",
    "kind": "giga",
-   "command": "python3 verify/giga/giga.py run --target lane --check browsers.lean_launch (heavy, serial; runs in the pre-prod gate)",
-   "result": "not_run",
-   "fails_without_change": false,
-   "without_change": "Not run yet: the lane runs it on this head. Its guest probe on a Dev browser of main reads the off state (features absent, 1 WebUI process, 2 omnibox targets), which the check's on verdict refuses."
+   "command": "grantrun.py (scratch, in a Dev sandbox): the check's own _browser() (GUEST probe, parse, a page over CDP, verdict) on Dev browsers of our org running this commit's supervisor with PT_BROWSER_LEAN=1 in the create's env: PASS 3 of 3 (0 WebUI processes, 0 omnibox targets); without it PASS 3 of 3 (1 and 2). Lane: giga.py run --check browsers.lean_launch",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against a Dev browser of gh/main (its own supervisor), expecting the lean launch on: FAIL lean launch on: Chromium's --disable-features lacks WebUIOmniboxPopup, WebUIOmniboxAimPopup"
   }
  ],
  "eval": [
@@ -94,12 +94,19 @@
    "result": "pass",
    "detail": "This commit's browser template (recipe hash f897e382) built as a global Dev template and captured on two Dev hosts: 9 restores with PT_BROWSER_LEAN=1 ran Chromium with both features off and no top-chrome WebUI process; 10 without ran it as before.",
    "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcleanreal.ts; template tpl_01M9E9NG4MV6F2PTHABTB7DTR3"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "330e80b2e0bf52e922c154d3257dd6f45ea73a76",
+   "result": "pass",
+   "detail": "This commit's browser supervisor (BROWSER_SUPERVISOR rendered from its image.ts in a Dev sandbox) started in fresh Dev browsers of our org in place of the template's, with the create's env plus PT_BROWSER_LEAN=1 (on) or without it (off): the check's _browser() passed 3 of 3 on (no top-chrome WebUI, no omnibox target, the page loaded) and 3 of 3 off; against gh/main's own supervisor its on verdict fails.",
+   "source": "scratchpad grantrun.py + swap.sh (the branch's supervisor started in place of the template's), results dyn/lean.jsonl"
   }
  ],
  "not_measured": [
   {
-   "what": "dynamic test browsers.lean_launch on the lane",
-   "why": "Needs this head deployed; the bench lane runs it. Recorded here once it has."
+   "what": "the check's grant step on a control plane running this head",
+   "why": "Dev's control plane runs main until this merges, so the org override PATCH and the create env it writes were not driven end to end there; leanLaunchFlag.test.ts covers them and the pre-prod gate runs the whole check"
   },
   {
    "what": "pre-prod gate run on this head",
