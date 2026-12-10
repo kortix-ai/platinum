@@ -105,10 +105,10 @@
     {
       "id": "verify/giga/checks_browsers_unlocked.py::browsers.unlocked",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target lane --check browsers.unlocked (heavy, serial; runs in the pre-prod gate)",
-      "result": "not_run",
-      "fails_without_change": false,
-      "without_change": "Not run yet: the lane runs it on this head. Its guest probe on a Dev browser of main reads site isolation on, which its full-browser verdict refuses."
+      "command": "grantrun.py (scratch, in a Dev sandbox): the check's guest read, verdict() and camouflage probe()/problems() on Dev browsers of our org running this commit's supervisor with PT_BROWSER_UNLOCKED=1 in the create's env: full PASS 2 of 2 (site isolation off, camouflage clean), restricted with that env PASS 2 of 2 (locked), off PASS 2 of 2. Lane: giga.py run --check browsers.unlocked",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a Dev browser of gh/main (its own supervisor), expecting a full unlocked browser: FAIL full: Chromium runs without site isolation off (--disable-site-isolation-trials, IsolateOrigins, site-per-process)"
     }
   ],
   "eval": [
@@ -118,12 +118,19 @@
       "result": "pass",
       "detail": "This commit's browser template (recipe hash 9a1d3d1b) built as a global Dev template and captured on Dev hosts: 8 restores with PT_BROWSER_UNLOCKED=1 ran Chromium with site isolation off, 8 without ran it on, and 8 with PT_BROWSER_UNLOCKED=1 and PT_BROWSER_CDP_ACCESS=restricted ran it on (the guest's refusal).",
       "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcunlreal.ts; template tpl_01M9EEFRJRRJWHNC2YVAA27PEE"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "35d46597c2692a2de1e1a008e256b27cd2636745",
+      "result": "pass",
+      "detail": "This commit's browser supervisor (BROWSER_SUPERVISOR rendered from its image.ts in a Dev sandbox) started in fresh Dev browsers of our org in place of the template's, with the create's env plus PT_BROWSER_UNLOCKED=1: a full browser ran with site isolation off and read clean to the camouflage probe (2 of 2), a restricted one with the same env stayed locked (2 of 2), one without it stayed locked (2 of 2).",
+      "source": "scratchpad grantrun.py + swap.sh (the branch's supervisor started in place of the template's), results dyn/unlocked.jsonl"
     }
   ],
   "not_measured": [
     {
-      "what": "dynamic test browsers.unlocked on the lane",
-      "why": "Needs this head deployed; the bench lane runs it. Recorded here once it has."
+      "what": "the check's grant step and load-profile refusal on a control plane running this head",
+      "why": "Dev's control plane runs main until this merges, so the org override PATCH, unlocked_at and the 409 browser_unlocked were not driven end to end there; unlocked.test.ts and browsers.persist.int.test.ts cover them and the pre-prod gate runs the whole check"
     },
     {
       "what": "pre-prod gate run on this head",
