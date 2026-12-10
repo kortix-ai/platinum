@@ -120,6 +120,8 @@ type Server struct {
 
 	lbc lbCache // list blocks by name (chunklist.go)
 
+	claims bool // writes claim the chunk rows they name (blobgc.go): the store stamps in commit order
+
 	orgs  *orgStores // a chunk store per org, s.chunks the base one (orgstore.go)
 	drops dropRuns   // drops this metad is running (drop.go)
 
@@ -153,6 +155,7 @@ func New(cfg Config, kv KV) (*Server, error) {
 	if s.keys != nil {
 		cs.auth = s.peerCred // replica requests to the peer carry it (access.go)
 	}
+	_, s.claims = kv.(sweepStore)
 	s.trash.s, s.trash.kick = s, make(chan struct{}, 1)
 	s.stats.ops = map[string]*opStats{}
 	s.live.init()

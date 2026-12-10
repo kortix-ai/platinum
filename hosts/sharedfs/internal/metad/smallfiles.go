@@ -95,6 +95,7 @@ func (c *txc) smallChunk(data []byte) string {
 	sha := shaHex(data)
 	raw, _ := hex.DecodeString(sha)
 	c.tx.Set(c.v.srv.blobKeys(org, raw)[0], dedupe.EncodeFast(data))
+	c.claim(raw) // a sweep must not delete the row this version names (blobgc.go)
 	smallStored.Add(1)
 	return sha
 }
