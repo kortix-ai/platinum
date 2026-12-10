@@ -25,7 +25,8 @@ package metad
 // writes (putInode, land). The store stamps in commit order (memKV, FDB),
 // so a claim newer than a read version was committed after it.
 //
-// A pass (SweepChunkRows), run inside the scheduled GC pass (gcsched.go):
+// A pass (SweepChunkRows), run inside the scheduled GC pass (gcsched.go),
+// holding the sweep lease (one pass at a time, below):
 //
 //  1. rv0 = the store's read version.
 //  2. Candidates: every blob and list-block row (one shard of names at a
@@ -75,6 +76,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -95,6 +97,60 @@ func (kv *memKV) txnLifeVersions() int64 { return 0 }
 func claimPrefix(prefix string) []byte           { return pack(prefix + "-gcc") }
 func claimKey(prefix string, name []byte) []byte { return cat(claimPrefix(prefix), name) }
 func sweepStateKey(prefix string) []byte         { return pack(prefix + "-gccs") }
+func sweepLeaseKey(prefix string) []byte         { return pack(prefix + "-gccl") }
+
+// One pass at a time: a pass deletes the claims at or below its rv0, which
+// a pass that started earlier (lower rv0) still needs. A pass holds the
+// sweep lease (prefix-gccl) → {id, expiry}, renews it while it runs, and
+// every transaction that deletes (rows or claims) checks it with a
+// conflict, so a pass whose lease lapsed deletes nothing more.
+var sweepLeaseTTL = 2 * time.Minute
+
+type sweepLease struct {
+	ID  string `json:"id"`
+	Exp int64  `json:"exp_ns"`
+}
+
+var errSweepLease = errors.New("sweep lease lost")
+
+// takeLease takes (or renews) the lease for id; false: another pass holds it.
+func takeLease(kv KV, prefix, id string) (bool, error) {
+	r, _, _, err := kv.Update(func(tx Tx) (any, error) {
+		now := time.Now().UnixNano()
+		if b := must(tx.Get(sweepLeaseKey(prefix))); b != nil {
+			var l sweepLease
+			if json.Unmarshal(b, &l) == nil && l.ID != id && l.Exp > now {
+				return false, nil
+			}
+		}
+		b, _ := json.Marshal(sweepLease{ID: id, Exp: now + int64(sweepLeaseTTL)})
+		tx.Set(sweepLeaseKey(prefix), b)
+		return true, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return r.(bool), nil
+}
+
+// holdsLease (inside a deleting transaction, with a conflict): id still
+// holds an unexpired lease.
+func holdsLease(tx Tx, prefix, id string) error {
+	var l sweepLease
+	if b := must(tx.Get(sweepLeaseKey(prefix))); b == nil || json.Unmarshal(b, &l) != nil || l.ID != id || l.Exp <= time.Now().UnixNano() {
+		return errSweepLease
+	}
+	return nil
+}
+
+func dropLease(kv KV, prefix, id string) {
+	kv.Update(func(tx Tx) (any, error) {
+		if holdsLease(tx, prefix, id) == nil {
+			tx.Clear(sweepLeaseKey(prefix))
+		}
+		return nil, nil
+	})
+}
 
 // claim records that this transaction names chunk-row name (32 bytes).
 func (c *txc) claim(name []byte) {
@@ -170,6 +226,7 @@ type sweeper struct {
 	prefix string
 	rv0    int64
 	st     *SweepStats
+	lease  string // the sweep lease's id (deletes check it)
 
 	lo, hi int // the shard: names whose first byte is in [lo, hi)
 	cands  []sweepCand
@@ -203,6 +260,30 @@ func SweepChunkRows(kv KV, prefix string, o SweepOpts) (SweepStats, error) {
 	if capN <= 0 {
 		capN = sweepShardCap
 	}
+	id := newStoreID()
+	if ok, err := takeLease(kv, prefix, id); err != nil || !ok {
+		if err == nil {
+			st.Held = "another pass is running"
+		}
+		return st, err
+	}
+	defer dropLease(kv, prefix, id)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		t := time.NewTicker(sweepLeaseTTL / 4)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				if ok, err := takeLease(kv, prefix, id); err == nil && !ok {
+					return // lost: the deletes' check stops the pass
+				}
+			}
+		}
+	}()
 	rv0, err := kv.ReadVersion()
 	if err != nil {
 		return st, err
@@ -221,7 +302,7 @@ func SweepChunkRows(kv KV, prefix string, o SweepOpts) (SweepStats, error) {
 	case now.UnixNano()-state.Since < int64(o.Grace):
 		st.Held = fmt.Sprintf("claims on for %v of %v", time.Duration(now.UnixNano()-state.Since).Round(time.Second), o.Grace)
 	}
-	sw := &sweeper{kv: kv, prefix: prefix, rv0: rv0, st: &st}
+	sw := &sweeper{kv: kv, prefix: prefix, rv0: rv0, st: &st, lease: id}
 	if !first {
 		sw.checkFrom = state.RV
 	}
@@ -297,6 +378,9 @@ func SweepChunkRows(kv KV, prefix string, o SweepOpts) (SweepStats, error) {
 	}
 	if err := inParts(len(old), 256, func(a, b int) error {
 		r, _, _, err := kv.Update(func(tx Tx) (any, error) {
+			if err := holdsLease(tx, prefix, id); err != nil {
+				return nil, err
+			}
 			fs := make([]Future, b-a)
 			for i, h := range old[a:b] {
 				fs[i] = tx.Get(claimKey(prefix, h[:]))
@@ -318,7 +402,7 @@ func SweepChunkRows(kv KV, prefix string, o SweepOpts) (SweepStats, error) {
 		return st, err
 	}
 	state.RV = rv0
-	return st, writeSweepState(kv, prefix, state)
+	return st, writeSweepState(kv, prefix, id, state)
 }
 
 func readSweepState(kv KV, prefix string) (*sweepState, error) {
@@ -337,9 +421,12 @@ func readSweepState(kv KV, prefix string) (*sweepState, error) {
 	return &s, nil
 }
 
-func writeSweepState(kv KV, prefix string, s *sweepState) error {
+func writeSweepState(kv KV, prefix, id string, s *sweepState) error {
 	b, _ := json.Marshal(s)
 	_, _, _, err := kv.Update(func(tx Tx) (any, error) {
+		if err := holdsLease(tx, prefix, id); err != nil {
+			return nil, err
+		}
 		// a restart another pass recorded meanwhile stands
 		if cur := must(tx.Get(sweepStateKey(prefix))); cur != nil {
 			var c sweepState
@@ -701,6 +788,9 @@ func (sw *sweeper) deleteUnmarked() error {
 	type res struct{ deleted, claimed int64 }
 	return inParts(len(gs), 256, func(a, b int) error {
 		r, _, _, err := sw.kv.Update(func(tx Tx) (any, error) {
+			if err := holdsLease(tx, sw.prefix, sw.lease); err != nil {
+				return nil, err
+			}
 			fs := make([]Future, b-a)
 			for i, g := range gs[a:b] {
 				fs[i] = tx.Get(claimKey(sw.prefix, g.h[:])) // a conflict: a claim committed meanwhile retries this

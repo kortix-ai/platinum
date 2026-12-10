@@ -3,6 +3,8 @@ package metad
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -292,13 +294,13 @@ func TestSweepConcurrentWriters(t *testing.T) {
 		e.s.claims = false
 	}
 	const workers, files = 6, 8
-	small := make([]string, 12)
+	small := make([]string, 64)
 	for i := range small {
-		small[i] = fmt.Sprintf("%0*d", 100+i*37, i)
+		small[i] = fmt.Sprintf("%0*d", 100+i*7, i)
 	}
-	lists := make([][]string, 8)
+	lists := make([][]string, 24)
 	for i := range lists {
-		lists[i] = fakeChunks(fmt.Sprint("pool", i), 2+i*300) // up to ~2k entries: two leaves and a node
+		lists[i] = fakeChunks(fmt.Sprint("pool", i), 2+i*90) // up to ~2k entries: two leaves and a node
 	}
 	stop := make(chan struct{})
 	var ops, errs atomic.Int64
@@ -486,5 +488,33 @@ func TestSweepShards(t *testing.T) {
 		if in := c.look(root, fmt.Sprint("f", i)); in == nil || string(in.Inline) != fmt.Sprintf("%0200d", i*2+1) {
 			t.Fatalf("f%d lost its bytes", i)
 		}
+	}
+}
+
+// One pass at a time: a second pass while one holds the lease does
+// nothing, and a pass whose lease was taken over deletes nothing more.
+func TestSweepOnePassAtATime(t *testing.T) {
+	e := newEnv(t, nil)
+	c := e.dial("one", "A", false, "")
+	f := c.ok(create(root, "f")).Inode.Ino
+	pub(c, f, fmt.Sprintf("%0300d", 1))
+	pub(c, f, fmt.Sprintf("%0300d", 2))
+	gcAll(t, e, "one")
+	var inner SweepStats
+	st, err := SweepChunkRows(e.kv, e.prefix, SweepOpts{afterMark: func() {
+		inner, _ = SweepChunkRows(e.kv, e.prefix, SweepOpts{})
+		// another pass takes the lease over (as after a lapse)
+		e.kv.Update(func(tx Tx) (any, error) {
+			b, _ := json.Marshal(sweepLease{ID: "other", Exp: time.Now().Add(time.Hour).UnixNano()})
+			tx.Set(sweepLeaseKey(e.prefix), b)
+			return nil, nil
+		})
+	}})
+	t.Logf("outer %+v err=%v; inner %+v", st, err, inner)
+	if inner.Held != "another pass is running" || inner.Deleted != 0 {
+		t.Fatalf("a second pass ran: %+v", inner)
+	}
+	if !errors.Is(err, errSweepLease) || st.Deleted != 0 {
+		t.Fatalf("a pass without the lease deleted: %+v %v", st, err)
 	}
 }
