@@ -292,7 +292,7 @@ func (v *Volume) DoAt(cid, ep string, at []byte, req *wire2.Req) *wire2.Resp {
 	resp.ID = req.ID
 	v.srv.stats.record(req.Op, time.Since(t0), attempts, resp.Errno)
 	if t := v.tail.Load(); resp.Stamp != "" && t != nil {
-		t.kickNow()
+		t.kickWaiter()
 	}
 	return resp
 }

@@ -326,14 +326,54 @@ const AGENT_START_LINES = ['watching for CAPTCHAs', 'manual mode', 'watching pag
 const AGENT_READY_ERE = `\\[pt-captcha\\] (${AGENT_START_LINES.join('|')})`;
 export const CAPTCHA_AGENT_READY = new RegExp(AGENT_READY_ERE);
 /**
- * Puts the agent the create wrote beside its file in place (root's, 0644), then proves the
+ * Puts the config and the agent the create wrote beside their places in place (root's; the config 0600,
+ * moved in first and whole, so an agent already running never reads it half-written), then proves the
  * supervisor runs it from the log. Exit 3: not moved; 4: not running within `waitS` seconds.
  */
 export function captchaAgentInstallCmd(waitS: number): string[] {
   const tmp = `${CAPTCHA_AGENT_FILE}.new`;
-  return ['sh', '-c', `chown root:root ${tmp} ${CAPTCHA_CONFIG} && chmod 644 ${tmp} && chmod 600 ${CAPTCHA_CONFIG} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
+  const cfgTmp = `${CAPTCHA_CONFIG}.new`;
+  return ['sh', '-c', `chown root:root ${tmp} ${cfgTmp} && chmod 644 ${tmp} && chmod 600 ${cfgTmp} && mv -f ${cfgTmp} ${CAPTCHA_CONFIG} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
 i=0; until grep -aqE '${AGENT_READY_ERE}' ${APP_LOG}; do
   i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
+done`];
+}
+/** What the agent logs while it waits for a config (guest/captcha-agent.cjs IDLE_LINE): a warm pool's
+ *  browser, whose agent the fill put in place before the browser had an owner. */
+export const CAPTCHA_AGENT_IDLE = '[pt-captcha] idle: no config yet';
+/** Beside the config, written by the agent (guest/captcha-agent.cjs stateFiles): its pid while it idles,
+ *  and the nonce of the config it runs on. The fill and a claim check these, never the log's tail. */
+export const CAPTCHA_AGENT_IDLE_FILE = `${LAUNCH_DIR}/captcha-agent.idle`;
+export const CAPTCHA_AGENT_STARTED_FILE = `${LAUNCH_DIR}/captcha-agent.started`;
+/** An agent idles now: its state file names a live process. */
+const AGENT_IDLE_NOW = `[ -s ${CAPTCHA_AGENT_IDLE_FILE} ] && kill -0 "$(cat ${CAPTCHA_AGENT_IDLE_FILE})" 2>/dev/null`;
+/**
+ * A warm-pool fill's agent (browsers/captcha.ts preinstallCaptchaAgent): puts the agent the fill wrote
+ * beside its file in place (root's, 0644) with no config, and proves the supervisor runs it idle.
+ * Exit 3: not moved; 4: not idle within `waitS` seconds; 6: a config is already there (never a fill's).
+ */
+export function captchaAgentIdleCmd(waitS: number): string[] {
+  const tmp = `${CAPTCHA_AGENT_FILE}.new`;
+  return ['sh', '-c', `[ -e ${CAPTCHA_CONFIG} ] && exit 6
+chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
+i=0; until ${AGENT_IDLE_NOW}; do
+  i=$((i + 1)); [ $i -gt ${waitS * 20} ] && exit 4; sleep 0.05
+done`];
+}
+/**
+ * A claim's CAPTCHA solving on a warm pool's browser whose agent runs idle (captchaAgentIdleCmd): puts
+ * the config the claim wrote beside its place (root's, 0600) in place, which the agent reads at once,
+ * and waits for its start line naming `nonce`. Exit 5: no idle agent there (the caller installs it the
+ * regular way); 3: not moved; 4: not started within `waitMs`.
+ */
+export function captchaAgentClaimCmd(nonce: string, waitMs: number): string[] {
+  if (!/^[\w-]{1,64}$/.test(nonce)) throw new Error('captchaAgentClaimCmd: bad nonce');
+  const tmp = `${CAPTCHA_CONFIG}.new`;
+  return ['sh', '-c', `[ -f ${CAPTCHA_AGENT_FILE} ] && [ ! -e ${CAPTCHA_CONFIG} ] && ${AGENT_IDLE_NOW} || { rm -f ${tmp}; exit 5; }
+chown root:root ${tmp} && chmod 600 ${tmp} && mv -f ${tmp} ${CAPTCHA_CONFIG} || exit 3
+i=0; while :; do
+  [ "$(cat ${CAPTCHA_AGENT_STARTED_FILE} 2>/dev/null)" = '${nonce}' ] && exit 0
+  i=$((i + 1)); [ $i -gt ${Math.ceil(waitMs / 10)} ] && exit 4; sleep 0.01
 done`];
 }
 /** A warm-pool claim's viewport: the nonce the claim writes for the CDP proxy (guest/cdp-proxy.cjs REFIT_FILE). */
@@ -377,6 +417,36 @@ i=0; while :; do
   case $t in *"refit ${nonce}: window"*) exit 0;; *"refit ${nonce} failed"*) exit 7;; esac
   i=$((i + 1)); [ $i -gt ${Math.ceil(waitMs / 10)} ] && exit 8; sleep 0.01
 done`];
+}
+
+/** A person's window (browsers/fitWindow.ts): the requests the control plane writes for the CDP proxy, one
+ *  file per request named by its nonce (guest/cdp-proxy.cjs FIT_DIR). */
+export const FIT_DIR = `${LAUNCH_DIR}/fit`;
+/** A string the CDP proxy carries once it can fit a window (guest/cdp-proxy.cjs FIT_MARK): a proxy of an
+ *  older template has none, and is asked nothing. */
+export const FIT_MARK = 'pt-window-fit/v1';
+/**
+ * One request to the CDP proxy for a person's window, as root (browsers/fitWindow.ts): the request (JSON,
+ * a positional argument, never parsed by the shell) written under its nonce in FIT_DIR, then SIGUSR2 to
+ * the proxy, which answers with a log line naming the nonce (`fit <nonce>: ...`, or `fit <nonce> refused:
+ * <why>`), printed here. Exit 0 with the answer; 7 with the refusal; 8 when the proxy said nothing in
+ * `waitMs`; 9 when the proxy predates fitting (FIT_MARK: nothing is written or signalled); 4 with no
+ * proxy; 3 when the request could not be written. The request file goes either way.
+ */
+export function fitWindowCmd(nonce: string, request: string, waitMs: number): string[] {
+  if (!/^[0-9a-f]{8,64}$/.test(nonce) || !Number.isInteger(waitMs) || waitMs < 0) throw new Error('fitWindowCmd: bad nonce or wait');
+  return ['sh', '-c', `set -f
+d=${FIT_DIR}
+p=$(pgrep -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js' | head -n 1); [ -n "$p" ] || exit 4
+grep -qF '${FIT_MARK}' ${RUN_DIR}/cdp-proxy.js || exit 9
+mkdir -p $d && chmod 755 $d || exit 3
+printf '%s\\n' "$2" >$d/$1.new && chmod 644 $d/$1.new && mv -f $d/$1.new $d/$1 || exit 3
+kill -USR2 $p || { rm -f $d/$1; exit 4; }
+i=0; while :; do
+  l=$(tail -c 65536 ${APP_LOG} | grep -F "fit $1" | tail -n 1)
+  case $l in *"fit $1: "*) rm -f $d/$1; printf '%s\\n' "$l"; exit 0;; *"fit $1 refused: "*) rm -f $d/$1; printf '%s\\n' "$l"; exit 7;; esac
+  i=$((i + 1)); [ $i -gt ${Math.ceil(waitMs / 10)} ] && { rm -f $d/$1; exit 8; }; sleep 0.01
+done`, 'pt-fit-window', nonce, request];
 }
 
 /** One manual pass of the agent (POST /v1/browsers/:id/captcha/solve): its JSON line on stdout. */
@@ -550,6 +620,20 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
   // this it could click past a man in the middle, who then reads the browser's HTTPS traffic and
   // the cookies in it (Chrome for Testing 159, a self-signed site: 6 of 6 tries got past, 0 of 6 with it).
   SSLErrorOverrideAllowed: false,
+  // No saved password, address or card is filled into a page, where a client reads it: Chromium fills a
+  // full profile's saved password into its site's sign-in form once the page has a user gesture, which a
+  // client's click is (measured, Chrome for Testing 159 and on Dev 155: filled and read after a CDP
+  // click). PasswordManagerEnabled false (the image's own policy sets it too) stops only new saves;
+  // PasswordManagerBlocklist '*' stops the fill, the dropdown's included (measured on Dev, 155). The
+  // profile keeps its saved passwords; they are never filled here.
+  PasswordManagerEnabled: false,
+  PasswordManagerBlocklist: ['*'],
+  AutofillAddressEnabled: false,
+  AutofillCreditCardEnabled: false,
+  // No site reads or writes the guest's files through the File System Access API, a grant a profile
+  // stored included (the load also drops stored grants: profileArchiveGuest.ts SCRUB_PROFILE_JS).
+  DefaultFileSystemReadGuardSetting: 2,
+  DefaultFileSystemWriteGuardSetting: 2,
 });
 /**
  * Restricted CDP's network layer: what Chromium may open on the guest itself. The policy and the
@@ -658,7 +742,7 @@ export const screenPolicy = (devtoolsPort: number) => {
     URLBlocklist: [...r.URLBlocklist, 'view-source:*', 'javascript://*'], URLAllowlist: r.URLAllowlist, AllowFileSelectionDialogs: false,
     // The browser's UI holds no secret a viewer could open: no saved passwords (a "Save password?"
     // bubble showed the agent's password to a click, review of #4018), no extensions (the image ships none
-    // and loads none; the image's own policy allows any), no incognito, guest or added profile.
+    // and loads none; basePolicy blocks every install too), no incognito, guest or added profile.
     PasswordManagerEnabled: false,
     ExtensionInstallBlocklist: ['*'], ExtensionSettings: { '*': { installation_mode: 'blocked' } },
     IncognitoModeAvailability: 1, BrowserGuestModeEnabled: false, BrowserAddPersonEnabled: false,
@@ -667,6 +751,28 @@ export const screenPolicy = (devtoolsPort: number) => {
     PrintingEnabled: false,
   };
 };
+/**
+ * Every browser's managed policy, written by every supervisor at boot, before Chromium starts: no
+ * extension is installed but the ones a create attaches. BlockExternalExtensions stops what external
+ * providers would install (a user-data-dir's `External Extensions/<id>.json` with a .crx installed and
+ * ran an extension at Chromium's start, measured on Chrome for Testing 159), and the blocklist stops
+ * any other install (the Web Store, an extension a profile registers). A browser with attached
+ * extensions gets extensionsGuest.ts EXTENSION_POLICY_FILE, which sorts after this file and allows
+ * them (Chromium takes a policy set in two files from the one whose name sorts last); it leaves
+ * BlockExternalExtensions as this file sets it. The profile-side check is the load's own
+ * (profileArchiveGuest.ts SCRUB_PROFILE_JS): this is the layer under it.
+ */
+export const BASE_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-base.json';
+export const basePolicy = () => ({
+  BlockExternalExtensions: true,
+  ExtensionInstallBlocklist: ['*'],
+  ExtensionSettings: { '*': { installation_mode: 'blocked' } },
+  // No native messaging host a user-level directory names (only the system's, which the image ships none of),
+  // and no browser sign-in (no account's sync or tokens in a browser an API key drives).
+  NativeMessagingUserLevelHosts: false,
+  BrowserSignin: 0,
+});
+const WRITE_BASE_POLICY = `mkdir -p ${BASE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(basePolicy())}' >${BASE_POLICY_FILE}`;
 /** Chromium's own download folder, for every context, whatever a client asked: the downloads
  *  directory (guest/cdp-proxy.cjs DL, browsers/files.ts DOWNLOAD_DIR). A CDP client's download behavior
  *  wins while that client is connected; when it disconnects, Chromium puts the context back to its own
@@ -1160,6 +1266,7 @@ const LIVE_SH = `${KILL_CHROMIUM_FN}
 ${NO_DAD}
 ${ROOT_NO_BARRIER}
 mkdir -p ${LIVE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(LIVE_POLICY)}' >${LIVE_POLICY_FILE} || exit 1
+${WRITE_BASE_POLICY} || exit 1
 sed 's/--metrics-recording-only//' $R/chromium.flags >$R/live.flags || exit 1
 mkdir -m 700 $R/live && chown kernel:kernel $R/live || exit 1
 cls="$PT_BROWSER_UA|$PT_BROWSER_LANG|$PT_BROWSER_ACCEPT_LANG|$${LAUNCH_FLAGS_ENV}"
@@ -1324,15 +1431,17 @@ chmod 700 ${WBA_DIR}
 echo ${guestBundle(flags, camoFlags, guestScripts(display, capture))} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
 sh $R/policy.sh
 ${WRITE_DOWNLOADS_POLICY}
+${WRITE_BASE_POLICY} || exit 1
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
+mkdir -m 700 $R/fit-state && chown -h kernel:kernel $R/fit-state || exit 1
 bash $R/watch.sh logs &
 (while :; do
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
 (while :; do
-  [ -f $L/captcha.json ] && [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
+  [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
   sleep 1
 done) &
 ${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}(while :; do
@@ -1486,9 +1595,52 @@ export const BROWSER_KINDS = {
   headful: { template: HEADFUL_TEMPLATE, prefixes: HEADFUL_TEMPLATE_PREFIXES, build: HEADFUL_TEMPLATE_BUILD, route: '/from-spec', sandbox: HEADFUL_SANDBOX },
 } as const satisfies Record<BrowserKind, unknown>;
 
-/** The kind a browser is, read off its sandbox's template name. */
+// ── a browser's size ────────────────────────────────────────────────────────
+
+/** The sizes a browser comes in: its vCPUs, with 1 GiB of RAM per vCPU as the default's (2 vCPU,
+ *  2 GiB). 2 for every org; 4 for one granted it (config.ts browserVcpuFor). Measured locally: 4 vCPU
+ *  doubles a browser's actions per second (4.42 to 8.88) and cuts its page loads 588 to 131 ms. */
+export const BROWSER_VCPUS = [2, 4] as const;
+export type BrowserVcpu = typeof BROWSER_VCPUS[number];
+export const DEFAULT_BROWSER_VCPU: BrowserVcpu = 2;
+
+/** A sized template's name starts with this, then the kind's own prefix ("vcpu4-browser-",
+ *  "vcpu4-headful-browser-"). None of the default size's prefixes matches it (a LIKE 'browser-%' or
+ *  'headful-browser-%' never sees it), so a sized template never serves a default-size create as its
+ *  "previous" template, nor the other way round. */
+export const sizedPrefix = (vcpu: BrowserVcpu, kindPrefix: string) => `vcpu${vcpu}-${kindPrefix}`;
+
+type BrowserSpec = {
+  template: string; prefixes: readonly string[]; build: Record<string, unknown> & { name: string };
+  route: '/from-spec'; sandbox: { cpu: number; ram_mb: number; disk_gb: number };
+};
+/** A kind's template at another size: the same recipe with the size's defaults, so its stateful capture
+ *  (each host's memory image, which a create restores only at the exact size it was taken at) is that
+ *  size's. Its own name (the recipe hash) and its own prefix. */
+function sizedSpec(kind: BrowserKind, vcpu: BrowserVcpu): BrowserSpec {
+  const base = BROWSER_KINDS[kind];
+  const sandbox = { cpu: vcpu, ram_mb: (base.sandbox.ram_mb / base.sandbox.cpu) * vcpu, disk_gb: base.sandbox.disk_gb };
+  const recipe = { ...(kind === 'headful' ? HEADFUL_RECIPE : BROWSER_RECIPE), default_cpu: sandbox.cpu, default_ram_mb: sandbox.ram_mb };
+  const prefix = sizedPrefix(vcpu, base.prefixes[0]);
+  const image = kind === 'headful' ? HEADFUL_IMAGE : BROWSER_IMAGE;
+  const template = `${prefix}${image.split('@sha256:')[1].slice(0, 8)}-${createHash('sha256').update(JSON.stringify(recipe)).digest('hex').slice(0, 8)}`;
+  return { template, prefixes: [prefix], build: { global: true, name: template, ...recipe }, route: '/from-spec', sandbox };
+}
+const SIZED: Record<BrowserKind, Record<BrowserVcpu, BrowserSpec>> = {
+  headless: { 2: BROWSER_KINDS.headless, 4: sizedSpec('headless', 4) },
+  headful: { 2: BROWSER_KINDS.headful, 4: sizedSpec('headful', 4) },
+};
+/** Everything a create of one kind and size needs (BROWSER_KINDS at the default size). */
+export const browserSpec = (kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): BrowserSpec => SIZED[kind][vcpu] ?? BROWSER_KINDS[kind];
+/** Every global browser template's prefix, every size's: what marks a template as a browser's. */
+export const ALL_BROWSER_TEMPLATE_PREFIXES: readonly string[] = [
+  ...BROWSER_TEMPLATE_PREFIXES, ...HEADFUL_TEMPLATE_PREFIXES,
+  ...BROWSER_VCPUS.filter((v) => v !== DEFAULT_BROWSER_VCPU).flatMap((v) => [sizedPrefix(v, BROWSER_TEMPLATE_PREFIXES[0]), sizedPrefix(v, HEADFUL_TEMPLATE_PREFIXES[0])]),
+];
+
+/** The kind a browser is, read off its sandbox's template name, any size. */
 export const kindOfTemplate = (name: string | null | undefined): BrowserKind =>
-  name?.startsWith(HEADFUL_TEMPLATE_PREFIXES[0]) ? 'headful' : 'headless';
+  name && [HEADFUL_TEMPLATE_PREFIXES[0], ...BROWSER_VCPUS.map((v) => sizedPrefix(v, HEADFUL_TEMPLATE_PREFIXES[0]))].some((p) => name.startsWith(p)) ? 'headful' : 'headless';
 
 /** How long a read's probe (oneCdpProbe) keeps asking inside the guest. Counted from when the
  *  probe's node process has started, so the spawn itself never eats into it. */
@@ -1541,6 +1693,54 @@ export function cdpProbeCmd(waitS: number, attemptMs = 2_000): string[] {
     + "w.onopen=()=>w.send(JSON.stringify({id:1,method:'Browser.getVersion'}));"
     + 'w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(r&&r.id===1)fin(r.result&&JSON.stringify(r.result))};'
     + 'w.onerror=w.onclose=()=>fin()};f()"'];
+}
+
+/** What a warm-pool fill's browser must resolve before it is claimable (poolNameProbeCmd): a name every
+ *  browser's network reaches, the one the giga check's first navigation asks for. */
+export const POOL_NAME_PROBE_URL = 'https://example.com/';
+/** How long a fill gives its browser to resolve that name (a fresh restore's resolver: a few hundred ms). */
+export const POOL_NAME_PROBE_WAIT_MS = 8_000;
+/**
+ * A warm-pool fill's last proof (browsers/service.ts fillPoolBrowser): Chromium's own resolver answers a
+ * name. A browser claimed 1.2 s after its restore went out unable to resolve one (lane, 2026-12-07: its
+ * first navigation, net::ERR_NAME_NOT_RESOLVED). As root, on Chromium's own DevTools port (no client,
+ * the CDP proxy not involved), in a browser context of its own, disposed after (the browser keeps
+ * nothing of it): a new tab navigates to `url`; a name-resolution error is tried again every 250 ms until
+ * `waitMs`, and any other outcome means the name resolved (what the page then answered is not the
+ * question). Exit 0: resolved (its line says after how many tries); 7: never resolved; 2: no DevTools;
+ * 3: the probe failed otherwise.
+ */
+export function poolNameProbeCmd(url: string = POOL_NAME_PROBE_URL, waitMs: number = POOL_NAME_PROBE_WAIT_MS, port: number = CHROMIUM_CDP_PORT): string[] {
+  const script = [
+    "const [url, waitMs, port] = process.argv.slice(1); const end = Date.now() + Number(waitMs);",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "const NAME = /ERR_NAME_NOT_RESOLVED|ERR_NAME_RESOLUTION_FAILED/;",
+    "(async () => {",
+    "  let v = null;",
+    "  for (;;) { try { v = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json(); break; } catch { if (Date.now() > end) { console.log('no DevTools'); process.exit(2); } await sleep(100); } }",
+    "  const ws = new WebSocket(v.webSocketDebuggerUrl);",
+    "  await new Promise((r, j) => { ws.onopen = r; ws.onerror = () => j(new Error('DevTools socket')); });",
+    "  let id = 0; const pend = new Map();",
+    "  ws.onmessage = (m) => { const x = JSON.parse(m.data); if (x.id && pend.has(x.id)) { pend.get(x.id)(x); pend.delete(x.id); } };",
+    "  const call = (method, params = {}, sessionId) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) })); });",
+    "  const ctx = ((await call('Target.createBrowserContext', { disposeOnDetach: true })).result || {}).browserContextId;",
+    "  let code = 7, line = '', last = '';",
+    "  for (let n = 1; ; n++) {",
+    "    const t = ((await call('Target.createTarget', { url: 'about:blank', ...(ctx ? { browserContextId: ctx } : {}) })).result || {}).targetId;",
+    "    const s = ((await call('Target.attachToTarget', { targetId: t, flatten: true })).result || {}).sessionId;",
+    "    const r = await call('Page.navigate', { url }, s);",
+    "    const err = (r.result && r.result.errorText) || (r.error && r.error.message) || '';",
+    "    await call('Target.closeTarget', { targetId: t });",
+    "    if (!NAME.test(err)) { code = 0; line = `resolved after ${n} tries` + (err ? ` (then ${err})` : ''); break; }",
+    "    last = err;",
+    "    if (Date.now() > end) { line = `no name resolved in ${waitMs} ms: ${last} (${n} tries)`; break; }",
+    "    await sleep(250);",
+    "  }",
+    "  if (ctx) await call('Target.disposeBrowserContext', { browserContextId: ctx });",
+    "  console.log(line); process.exit(code);",
+    "})().catch((e) => { console.log('the probe failed: ' + e.message); process.exit(3); });",
+  ].join('\n');
+  return ['node', '-e', script, url, String(waitMs), String(port)];
 }
 
 /** The exit hold (browsers.answer_at_restore, service.ts): while this file exists the CDP proxy
@@ -1653,14 +1853,15 @@ const GUEST_GENERATION = 'g=$(cat "$1" 2>/dev/null); case "$g" in ""|*[!0-9]*) g
  *  with this policy file, or a higher generation (a newer control plane's, left as it is); 10 an
  *  older generation, or none; 11 this generation but another policy file (an older template's
  *  supervisor writes its own at a cold boot; a shell's $(cat) drops the newline its echo adds), or the
- *  network rules (restrictedNetScript) are not in this guest. */
-export function restrictedStateCmd(): string[] {
+ *  network rules (restrictedNetScript) are not in this guest. `node`: the control plane asking (its
+ *  generation and policy); a test asks as an older one, to show it leaves a newer guest as it is. */
+export function restrictedStateCmd(node: { generation: number; policyJson: string } = { generation: RESTRICTED_GENERATION, policyJson: RESTRICTED_POLICY_JSON }): string[] {
   return ['sh', '-c', `${GUEST_GENERATION}; echo "$g"
 [ "$g" -gt "$2" ] && exit 0
 [ "$g" -lt "$2" ] && exit 10
 [ "$(cat "$3" 2>/dev/null)" = "$4" ] || exit 11
 sh -c "$5" || exit 11
-exit 0`, 'restricted-state', RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, RESTRICTED_NET_CHECK];
+exit 0`, 'restricted-state', RESTRICTED_MARK, String(node.generation), RESTRICTED_POLICY_FILE, node.policyJson, RESTRICTED_NET_CHECK];
 }
 /** Records RESTRICTED_GENERATION as proven in this guest (a create, once its proof passed). */
 export function restrictedMarkCmd(): string[] {

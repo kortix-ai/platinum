@@ -49,9 +49,12 @@ import { BrowserError, cdpUrl, resumeBrowser } from './service';
 import { execInvm } from '../invmAgent';
 import { captchaHoldClearCmd, captchaHoldCmd, kindOfTemplate, SCREEN_PATH } from './image';
 import { holdRecorder, releaseRecorder } from './recordingCollect';
+import { restoreFittedWindows } from './fitWindow';
 import { HANDOFF_HOLD_MARGIN_MS } from './recordingGuest';
 import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
 import { originGuard, type OriginLimit } from './liveOrigins';
+import { LIVE_TOKEN_PREFIX } from '../../../edge/src/directRouting';
+import { closeDirectForHandoff } from '../directClose';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
 export const LIVE_TTL_MIN_S = 60;
@@ -80,7 +83,8 @@ export const HANDOFF_SETTLE_MS = HANDOFF_FENCE_AFTER_MS + HANDOFF_CLOCK_MARGIN_M
 export type LiveClaims = { s: string; b: string; o: string; m: LiveMode; k: string; g: number; x: number; h?: string; a?: string[] };
 /** A token past this is refused (and never minted: a link's origin rules ride in it). */
 export const LIVE_TOKEN_MAX = 4096;
-const PREFIX = 'lv1';
+// The host edge's direct listener refuses this shape outright (apps/edge/src/directRouting.ts).
+const PREFIX = LIVE_TOKEN_PREFIX;
 
 const b64u = (b: Buffer) => b.toString('base64url');
 function key(): Buffer | null {
@@ -227,18 +231,20 @@ export type HandoffRecord = {
   /** The handoff this one took the row from, as it ended (insertHandoff): a process that never read
    *  that end tells its pages from here (liveRelay.ts started). */
   previous?: { id: string; status: HandoffStatus; note: string | null; ended_at: string | null };
+  /** A person's window was fitted in this handoff (liveRelay.ts Platinum.fitWindow, markHandoffFitted):
+   *  whichever process ends it puts the window back first (endHandoff). */
+  fitted?: boolean;
 };
 /** What a read shows: no link id, no org. */
-export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id' | 'captcha_hold'>;
+export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id' | 'captcha_hold' | 'fitted'>;
 export const handoffView = (r: HandoffRecord): HandoffView => ({
   id: r.id, status: r.status, block: r.block, instructions: r.instructions,
   started_at: r.started_at, expires_at: r.expires_at, ended_at: r.ended_at, note: r.note,
   input_at: new Date(handoffInputAt(r)).toISOString(),
 });
 
-export const handoffKey = (sandboxId: string) => `browser.handoff.${sandboxId}`;
-
-export const HANDOFF_KEY_PREFIX = 'browser.handoff.';
+import { handoffKey, HANDOFF_KEY_PREFIX } from './handoffKey';
+export { handoffKey, HANDOFF_KEY_PREFIX };
 
 /** When a handoff's control links take input (epoch ms): its input_at, or, for a record written
  *  before there was one, HANDOFF_SETTLE_MS after its start. */
@@ -256,7 +262,8 @@ export function onHandoffChange(h: { started: typeof onStarted; ended: typeof on
 }
 
 /**
- * A solve_captchas browser's solver, and the CAPTCHA agent's click rung (captcha.click), make no try
+ * A solve_captchas browser's solver, and the CAPTCHA agent's click rung (captcha.click), slide rung
+ * (captcha.slide) and platform rung (captcha.platform_auto), make no try
  * while a person has the browser: its guest gets the handoff's end and id in image.ts
  * CAPTCHA_HOLD_FILE at the start (`untilMs`), and loses the file at
  * the end (`untilMs` null) if it still names that handoff, so a late clear of an earlier one leaves
@@ -297,6 +304,13 @@ export const keysIn = (keys: string[]) => sql`(SELECT jsonb_array_elements_text(
 export async function expireHandoffs(sandboxIds: string[], client: { execute(q: SQL): Promise<unknown> } = db): Promise<HandoffRecord[]> {
   if (!sandboxIds.length) return [];
   const now = new Date().toISOString();
+  // A person's window fitted in a handoff past its end goes back before the UPDATE below lets the agent act, as
+  // endHandoff does (the guest has put it back by itself already, FIT_EARLY_MS before; this is the second word).
+  const fitted = rowsOf(await client.execute(sql`/* live.expire-fitted */
+    SELECT value->>'sandbox_id' AS sandbox_id, value->>'id' AS id FROM region_state
+    WHERE key IN ${keysIn(sandboxIds.map(handoffKey))} AND value->>'status' = 'active' AND (value->>'expires_at') < ${now}
+      AND value->>'fitted' = 'true'`));
+  if (fitted.length) await Promise.all(fitted.map((x) => restoreFittedWindows(String(x.sandbox_id), String(x.id))));
   const r = rowsOf(await client.execute(sql`/* live.expire */
     UPDATE region_state SET value = value || jsonb_build_object('status', 'timeout', 'ended_at', value->>'expires_at'),
                             updated_at = now(), updated_by = 'browsers'
@@ -391,6 +405,29 @@ export async function openHandoffInput(sandboxId: string, handoffId: string): Pr
   return typeof r?.input_at === 'string' && typeof r.written_at === 'string' ? { input_at: r.input_at, written_at: r.written_at } : null;
 }
 
+/**
+ * A person's window is about to be fitted in this handoff (liveRelay.ts Platinum.fitWindow): written on its
+ * row before the window first moves, so whichever process ends the handoff knows to put it back first
+ * (endHandoff). False when the handoff is no longer active: no fit then.
+ */
+export async function markHandoffFitted(sandboxId: string, handoffId: string): Promise<boolean> {
+  const r = rowsOf(await db.execute(sql`
+    UPDATE region_state SET value = value || '{"fitted": true}'::jsonb, updated_at = now(), updated_by = 'browsers'
+     WHERE key = ${handoffKey(sandboxId)} AND value->>'id' = ${handoffId} AND value->>'status' = 'active'
+       AND (value->>'expires_at') > ${new Date().toISOString()}
+    RETURNING value->>'id' AS id`));
+  return r.length > 0;
+}
+
+/** The active handoff (or only `handoffId`) when a person's window was fitted in it; null otherwise. */
+async function fittedHandoff(sandboxId: string, handoffId: string | null): Promise<string | null> {
+  const r = rowsOf(await db.execute(sql`
+    SELECT value->>'id' AS id FROM region_state
+     WHERE key = ${handoffKey(sandboxId)} AND value->>'status' = 'active' AND value->>'fitted' = 'true'
+       AND (${handoffId}::text IS NULL OR value->>'id' = ${handoffId})`));
+  return typeof r[0]?.id === 'string' ? r[0].id : null;
+}
+
 export type HandoffInput = { instructions?: string; timeout_seconds: number; block: HandoffBlock };
 
 /** A person takes the browser: one active handoff per browser, 409 handoff_active otherwise. */
@@ -400,7 +437,7 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   await expireHandoff(sid);
   // A paused browser's guest cannot take the solver's hold, and the person's connection would wake it
   // with none: it is resumed first (waits until Chromium answers). Any other state is left as it is.
-  const holds = row.solveCaptchas || !!row.captcha?.click;
+  const holds = row.solveCaptchas || !!row.captcha?.click || !!row.captcha?.slide || !!row.captcha?.platform_auto;
   if (holds) {
     try { await resumeBrowser(auth, id); } catch (e) { if (!(e instanceof BrowserError && e.code === 'browser_not_paused')) throw e; }
   }
@@ -420,6 +457,16 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   if (!(await insertHandoff(rec))) {
     const cur = await readHandoff(sid, row.id);
     throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
+  }
+  // An agent's direct socket (directRouting.ts) is relayed by the host edge, which cannot hold its
+  // commands as a control plane does: it is closed before anything else, and so before the
+  // person's input can open (directClose.ts). From the row above on, no new one is admitted.
+  // A close the edge does not confirm fails the start: never a handoff over an open direct socket.
+  try { await closeDirectForHandoff(sid); }
+  catch (e) {
+    console.warn('[browsers] handoff: direct sockets not closed:', (e as Error).message);
+    await endHandoff(sid, hid, 'failed', 'the browser\'s direct connections could not be closed', { auth, via: 'api' }).catch(() => null);
+    throw new BrowserError(503, 'handoff_unavailable', 'the handoff could not start: the browser\'s direct connections could not be closed; try again', 5);
   }
   // Before the person's input opens (openHandoffInput, below): the solver holds off from here. A guest
   // that cannot take the hold fails the start (the handoff ends as failed, so its link opens nothing)
@@ -464,6 +511,11 @@ export async function endHandoff(
   sandboxId: string, handoffId: string | null, result: HandoffResult, note: string | undefined,
   actor: { orgId?: string; auth?: AuthCtx; via: 'api' | 'live_link' },
 ): Promise<HandoffRecord | null> {
+  // A person's window fitted in this handoff goes back to its own size before the end below lets the agent
+  // act (at most RESTORE_WAIT_MS; one that does not answer is logged, and the guest puts it back by itself
+  // before the handoff's own end). From here on the guest refuses this handoff's fits.
+  const fitted = await fittedHandoff(sandboxId, handoffId);
+  if (fitted) await restoreFittedWindows(sandboxId, fitted);
   const patch = { status: result, ended_at: new Date().toISOString(), note: note?.trim().slice(0, HANDOFF_NOTE_MAX) || null };
   const r = rowsOf(await db.execute(sql`
     UPDATE region_state SET value = value || ${JSON.stringify(patch)}::jsonb, updated_at = now(), updated_by = 'browsers'
@@ -472,6 +524,8 @@ export async function endHandoff(
     RETURNING value`));
   const ended = r[0] ? asRecord(r[0].value) : null;
   if (!ended) return null;
+  // Fitted after the read above (a fit and the end at once): back as soon as it can be.
+  if (ended.fitted && ended.id !== fitted) await restoreFittedWindows(sandboxId, ended.id);
   await auditRaw({
     orgId: ended.org_id, action: 'browser.handoff_complete', resourceType: 'browser', resourceId: ended.browser_id,
     apiKeyId: actor.auth?.apiKeyId ?? null, actorUserId: actor.auth?.userId ?? null,

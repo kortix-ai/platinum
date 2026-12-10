@@ -135,3 +135,43 @@ func TestLeaseBatchCreateReadRounds(t *testing.T) {
 		}
 	}
 }
+
+// TestSharedOpReadRounds: a shared-mode op that runs alone in its group
+// transaction (one client writing file after file) reads its own keys, the
+// lease counter and its idempotency record in one round, not one round
+// after another: on FoundationDB each round is a storage round trip
+// (~60-70 us on one box) inside every create, publish and setattr.
+func TestSharedOpReadRounds(t *testing.T) {
+	kv := &rttKV{KV: NewMemKV()}
+	cfg := DefaultConfig()
+	cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfstest", t.TempDir(), false
+	s, err := New(cfg, kv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ol, _ := net.Listen("tcp", "127.0.0.1:0")
+	hl, _ := net.Listen("tcp", "127.0.0.1:0")
+	s.Serve(ol, hl)
+	t.Cleanup(s.Close)
+	e := &tenv{t: t, s: s, kv: kv, prefix: cfg.Prefix, ops: ol.Addr().String(), http: hl.Addr().String()}
+	x := e.dial("v", "X", false, "")
+	d := x.ok(mkdir(root, "d")).Inode.Ino
+	first := x.ok(wire2.Req{Op: wire2.OAllocInos}).First
+	rounds := func(what string, r wire2.Req, want int64) {
+		t.Helper()
+		a := kv.rounds.Load()
+		x.ok(r)
+		if got := kv.rounds.Load() - a; got > want {
+			t.Fatalf("%s: %d dependent read rounds, want at most %d", what, got, want)
+		} else {
+			t.Logf("%s: %d read rounds", what, got)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		c := create(d, fmt.Sprintf("f%d", i))
+		c.NewIno = first + uint64(i)
+		rounds("create", c, 1)
+		rounds("publish", wire2.Req{Op: wire2.OPublish, Ino: c.NewIno, Size: 4096, Chunks: []string{fakeSha(i, "r")}}, 2)
+		rounds("setattr", wire2.Req{Op: wire2.OSetattr, Ino: c.NewIno, Set: wire2.SetMode, Mode: 0o600}, 2)
+	}
+}

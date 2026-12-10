@@ -9,6 +9,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../image';
+import { devtoolsOf, ownDevtoolsPort } from './testChromium';
 import { fingerprintEnv, fingerprintFor } from '../fingerprint';
 
 const { WATCH_KEYS, KEYED, UNWATCH_KEYS, FOCUS_ELSEWHERE, PRESS_FORCE } = require('./captcha-solver.cjs');
@@ -70,19 +71,14 @@ async function cdp(url: string): Promise<{ send: Send; events: any[]; close: () 
 
 /** A headless Chromium with the browser's own switches, and a CDP connection to it. */
 async function headless() {
-  // Below Linux's ephemeral range (32768-60999), as the other browser tests (#3934): an outgoing connection from a
-  // test running beside this one takes its local port from that range, and held a port picked there (EADDRINUSE).
-  const port = 31200 + Math.floor(Math.random() * 700);
   const profile = mkdtempSync(join(tmpdir(), 'pt-solver-input-')); dirs.push(profile);
   const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
   const env = { ...process.env, ...fingerprintEnv(fingerprintFor('solver-input-e2e', { country: 'US' }, version)) } as Record<string, string>;
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
-    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+  // DevTools on a port Chromium picks, read from this profile (testChromium.ts): only ever this test's Chromium.
+  const flags = ownDevtoolsPort(CHROMIUM_FLAGS.map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f)).map((f) => `'${f}'`).join(' ');
   const p = Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env, stdout: 'ignore', stderr: 'ignore' });
   procs.push(p);
-  let ver: any;
-  for (let i = 0; i < 100 && !ver; i++) { try { ver = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json(); } catch { await Bun.sleep(100); } }
-  return { c: await cdp(ver.webSocketDebuggerUrl), stop: () => p.kill(9) };
+  return { c: await cdp((await devtoolsOf(profile)).ws), stop: () => p.kill(9) };
 }
 
 /** Opens `path` in a new tab with its frames attached; the tab's session and each attached frame's session by URL path. */
@@ -173,15 +169,12 @@ test.skipIf(!x11)('an X11 mouse button presses with pressure 0.5, as the solver\
   const disp = `:${90 + Math.floor(Math.random() * 9)}`;
   const x = Bun.spawn(['Xvfb', disp, '-screen', '0', '1280x800x24', '-nolisten', 'tcp'], { stdout: 'ignore', stderr: 'ignore' }); procs.push(x);
   await Bun.sleep(800);
-  const port = 32000 + Math.floor(Math.random() * 700);
   const profile = mkdtempSync(join(tmpdir(), 'pt-solver-x11-')); dirs.push(profile);
   const ch = Bun.spawn([chrome!, '--no-first-run', '--no-default-browser-check', '--no-sandbox', '--ozone-platform=x11', '--kiosk', `--user-data-dir=${profile}`,
-    `--remote-debugging-port=${port}`, 'about:blank'], { env: { ...process.env, DISPLAY: disp }, stdout: 'ignore', stderr: 'ignore' });
+    '--remote-debugging-port=0', 'about:blank'], { env: { ...process.env, DISPLAY: disp }, stdout: 'ignore', stderr: 'ignore' });
   procs.push(ch);
   try {
-    let ver: any;
-    for (let i = 0; i < 100 && !ver; i++) { try { ver = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json(); } catch { await Bun.sleep(100); } }
-    const c = await cdp(ver.webSocketDebuggerUrl);
+    const c = await cdp((await devtoolsOf(profile)).ws);
     const page = (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.type === 'page');
     const { sessionId: s } = await c.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
     await c.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, s);

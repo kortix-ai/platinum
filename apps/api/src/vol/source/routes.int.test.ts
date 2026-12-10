@@ -207,7 +207,7 @@ const viaLoopback = () => svc.__setSourceTransportForTests((url, init) => {
 async function waitIdle(a: any): Promise<any> {
   for (let i = 0; i < 200; i++) {
     const s = await (await a.request(`/v1/volumes/${volId}/source`)).json() as any;
-    if (s.state !== 'importing' && s.state !== 'exporting') return s;
+    if (!['importing', 'exporting', 'verifying'].includes(s.state)) return s;
     await Bun.sleep(50);
   }
   throw new Error('the run did not finish');
@@ -376,6 +376,23 @@ bucketTest('a run whose control plane died is resumed by the next claim', async 
   const done = await waitIdle(a);
   expect(done.last_run.state).toBe('done');
   expect((await pg`SELECT state, lease_owner FROM volume_source_runs WHERE id LIKE 'vsr_crashed_%'`)[0]).toMatchObject({ state: 'done', lease_owner: null });
+
+  // Verify compares the bucket with the volume and writes neither: dir/b.txt
+  // holds the volume's side of the earlier conflict (same size, other bytes).
+  expect((await a.request(`/v1/volumes/${volId}/source/sync`, json({ direction: 'sideways' }))).status).toBe(400);
+  const nothing = await a.request(`/v1/volumes/${volId}/source/cancel`, json({}));
+  expect([nothing.status, (await nothing.json() as any).code]).toEqual([409, 'no_active_run']);
+  const nores = await a.request(`/v1/volumes/${volId}/source/sync`, json({ direction: 'import', resume: true }));
+  expect([nores.status, (await nores.json() as any).code]).toEqual([409, 'nothing_to_resume']);
+  const headBefore = await head();
+  const v = await a.request(`/v1/volumes/${volId}/source/sync`, json({ direction: 'verify' }));
+  expect(v.status).toBe(202);
+  const verified = await waitIdle(a);
+  expect(verified.last_run).toMatchObject({ direction: 'verify', state: 'done', failed: 1, copied: 0, scanned: 7 });
+  expect(verified.last_run.summary).toMatchObject({ objects: 6, md5_checked: 6, sha256_checked: 1, content_mismatch: 1 });
+  expect(verified.last_run.summary.missing).toBeUndefined();
+  expect(verified.last_run.problems).toEqual(expect.arrayContaining([{ path: '/dir/b.txt', reason: 'content differs between the bucket and the volume' }]));
+  expect(await head()).toBe(headBefore);
   await a.request(`/v1/volumes/${volId}/source`, { method: 'DELETE' });
 });
 

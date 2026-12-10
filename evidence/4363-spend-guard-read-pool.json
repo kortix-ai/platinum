@@ -1,0 +1,157 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "spend-guard-read-pool",
+  "pr": 4363,
+  "commit": "33a665940ba2a3e179780bbf7f812aba7605fd17",
+  "claim": "The spend guard's month-to-date read runs one at a time on its own unhedged connection, and a 4.8 s read is reused 28.8 min instead of 5 (2.08 reads/h, was 12).",
+  "metrics": [
+    {
+      "name": "prod_guard_read_slow_runs_outside_requests",
+      "unit": "runs over 1 s",
+      "before": 114,
+      "after": null,
+      "n": 114,
+      "where": "prod",
+      "window": "2026-12-08 ~15:30 to 2026-12-09 ~15:30 UTC",
+      "source": "On the prod CP (read-only): journalctl -u 'platinum-control-plane@*' --since -24h | grep -F 'SUM(quantity) AS units, -- storage rows' | grep -F '[db.background.slow]': 81 lines plus 33 '+N more since the last line' = 114 runs past 1 s on the request pool outside any request, p50 4,819 ms, max 12,150 ms. After: not deployed (not_measured)."
+    },
+    {
+      "name": "prod_guard_read_hedge_resends",
+      "unit": "re-sends",
+      "before": 44,
+      "after": null,
+      "n": 44,
+      "where": "prod",
+      "window": "2026-12-08 ~15:30 to 2026-12-09 ~15:30 UTC",
+      "source": "Same journal window, grep -F '[db.hedge]' on the same statement text: 44 re-sends, the re-sent copy answered at p50 7,963 ms, max 13,344 ms. spendGuardReadDb has one connection and is listed in BACKGROUND_READERS, so it is never hedged (db/client.ts hedgesFor). After: not deployed (not_measured)."
+    },
+    {
+      "name": "guard_reads_per_hour_at_prod_read_cost",
+      "unit": "reads per hour",
+      "before": 12,
+      "after": 2.08,
+      "n": 1,
+      "where": "local",
+      "source": "Before: LOCAL_FRESH_MS = 5 min on main (spendLocalCache.ts), whatever the read costs. After: cd apps/api && bun -e \"import { localFreshMs } from './src/spendLocalCache'; console.log(localFreshMs(4800))\" prints 1728000 (28.8 min) for prod's p50 read of 4,800 ms; 12,150 ms (prod max) gives 3600000 (60 min, 1 read/h); 207 ms (Dev warm) gives 300000 (5 min, unchanged)."
+    },
+    {
+      "name": "dev_guard_read_buffers_per_run",
+      "unit": "8 KiB buffers",
+      "before": 23482,
+      "after": 23482,
+      "n": 3,
+      "where": "dev",
+      "source": "Dev DB (read-only transaction): EXPLAIN (ANALYZE, BUFFERS) of getOrgPeriodUsage's exact statement, rendered from apps/api/src/billing.ts + usageSource.usagePeriod, for org_01M6MT9J9SK0FB6WCFEEBCMJ1W period 2026-12-01 (186,705 billing_events rows; billing_events 13.8M rows / 2.7 GB, shared_buffers 128 MB). Runs: hit=3014 read=20468; hit=21 read=23458; hit=4 read=23475. The statement is unchanged by this PR: what changes is how often it runs and on which client."
+    },
+    {
+      "name": "dev_guard_read_execution_ms",
+      "unit": "ms",
+      "before": 1954,
+      "after": 1954,
+      "n": 3,
+      "where": "dev",
+      "source": "Same EXPLAIN (ANALYZE, BUFFERS) runs on Dev, back to back: 1,954.2 ms (first, cold), 212.6 ms, 206.6 ms. Unchanged statement; prod's same read is p50 4,819 ms on an IO-saturated database (first metric)."
+    },
+    {
+      "name": "prod_heavy_limited_org_month_to_date_rows_estimate",
+      "unit": "rows (estimate)",
+      "before": 160771,
+      "n": 1,
+      "where": "prod",
+      "source": "Prod, BEGIN READ ONLY; EXPLAIN (no ANALYZE) of the same statement for the 3 orgs with a limit or alert (credit_accounts): org_01KVEAMYBS9HKQJVM3D39B68QT Bitmap Index Scan on bill_org_ts_idx rows=160771, segments rows=516, request receipts rows=43; the other two orgs 642 and 25 rows. Nothing executed."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_deep_account.py::billing.limits_roundtrip",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<dev target, key_file ~/.config/pt-climb/dev.key> python3 verify/giga/giga.py run --target dev --check billing.limits_roundtrip (dev run 20261209T151639-3bdb35: 1 pass, 10.1 s); a light correctness check, so every pre-prod gate runs it on the lane",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Same answers either way: GET/PUT /v1/billing/limits (the guard's route) read back what was stored. Dev runs main and billing.write_mode events, so this run did not reach the guard; the gate's lane run on the candidate does."
+    },
+    {
+      "id": "apps/api/src/spendLocalCache.test.ts::an expensive read is reused past five minutes instead of read again",
+      "kind": "unit",
+      "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/spendLocalCache.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main's spendLocalCache.ts: 'Expected: 1, Received: 2' (a 1 s read was read again 5.5 minutes later) and localFreshMs is not a function: 2 pass, 2 fail."
+    },
+    {
+      "id": "apps/api/src/spendLocalCache.test.ts::guard reads run one at a time in a process, whatever keys the sweep refreshes at once",
+      "kind": "unit",
+      "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/spendLocalCache.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On f6b10d3c9 (and main) three keys refreshed in one tick ran together: 'Expected: 1, Received: 3'."
+    },
+    {
+      "id": "apps/api/src/spendLocalCache.test.ts::a cheap read queued behind an expensive one keeps the five-minute window",
+      "kind": "unit",
+      "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/spendLocalCache.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On f6b10d3c9 the quick read's wait for the shared connection (1 s) counted as its cost and kept it 6 min: 'Expected: 2, Received: 1'."
+    },
+    {
+      "id": "apps/api/src/db/hedgeBackgroundReaders.test.ts::which pools hedge > the billing loops and the status page do not",
+      "kind": "unit",
+      "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/db/hedgeBackgroundReaders.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On f6b10d3c9 hedgesFor(2, 'platinum-cp-spendguard-PID') is true: 'Expected: false, Received: true'."
+    },
+    {
+      "id": "apps/api/src/spendGuardReadPool.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<fresh local PG17, db:migrate + apps/api/migrations/*.sql> /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/spendGuardReadPool.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the guard reads waiting on a held billing_events lock come from 'platinum-cp-294024' (the request pool), and on this PR's first head (f6b10d3c9) from 'platinum-cp-billing-392464'; expected 'platinum-cp-spendguard-*': 0 pass, 2 fail."
+    },
+    {
+      "id": "apps/api/src/api/billing.hardening.test.ts::GET /usage reads the other regions' share on the same client as the usage itself, not the request pool",
+      "kind": "unit",
+      "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/api/billing.hardening.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main's api/billing.ts otherRegionsUsageMicros receives no client (Received: undefined): 77 pass, 1 fail."
+    },
+    {
+      "id": "apps/api/src/spendLimits.failclosed.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/spendLimits.failclosed.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Unchanged guard semantics (the global row answers at once, the guard lands after, a failed read keeps the verdict): 5 pass either way."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "33a665940ba2a3e179780bbf7f812aba7605fd17",
+      "result": "pass",
+      "detail": "Local run on this commit, bun 1.4.2, one reused migrated PG: 27 files on the changed modules, billing read client and pool budget; 26 green (new: spendLocalCache 6, spendGuardReadPool.int 2, hedgeBackgroundReaders 3, billing.hardening 78). hotPathIndexes.int (sandboxes plans, untouched) alternates 19/0 and 18/1 on the reused DB; CI runs it pristine. tsc exit 0.",
+      "source": "cd apps/api && for f in src/spendLocalCache.test.ts src/spendGuardReadPool.int.test.ts src/api/billing.hardening.test.ts src/db/hedgeBackgroundReaders.test.ts src/db/poolSizing.test.ts src/spendLimits.failclosed.int.test.ts; do bun test $f; done && bunx tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no new giga check for which client runs the guard",
+      "why": "No API answer changes and the client behind a background read is not visible through the API; billing.limits_roundtrip covers the route, spendGuardReadPool.int.test.ts proves the client."
+    },
+    {
+      "what": "prod guard-read activity after deploy",
+      "why": "Not deployed. After release, the 24 h journal grep on the prod CP should show no [db.background.slow] or [db.hedge] line for this statement, and pg_stat_activity shows it under platinum-cp-spendguard-PID about twice an hour."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the change reaches Dev on merge, and the gate runs on the release candidate."
+    }
+  ],
+  "rollback": "Revert the PR: the guard goes back to a 5-minute refresh on the caller's pool, without its own connection, and the usage route's cross-region read to the request pool. No schema or config change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4363"
+  ]
+}

@@ -375,6 +375,70 @@ describe('metrics mode', () => {
   });
 });
 
+describe('create keys', () => {
+  test('a create whose answer was lost is sent again with its key on the next pass: one VM, recovered', async () => {
+    bk.builds = [job('j1', 1)];
+    pt.createLost = 1;
+    let t = 1_000_000;
+    const s = scaler(cfg(['--retry-cooldown', '60s'], acquireEnv), undefined, () => t);
+    expect(await s.tick()).toBe(1);
+    await s.settle();
+    expect(s.stats.createFailures).toBe(1);
+    t += 31_000;
+    expect(await s.tick()).toBe(1);
+    await s.settle();
+    expect(pt.createHeaders).toHaveLength(2);
+    expect(pt.createHeaders[0]).toMatch(/^bk-/);
+    expect(pt.createHeaders[1]).toBe(pt.createHeaders[0]);
+    expect(pt.sandboxes.size).toBe(1);
+    expect(pt.calledFinish()).toEqual([{ id: 'sbx_1', success: true }]);
+  });
+
+  test('a create refused for good gets a new key next time', async () => {
+    bk.builds = [job('j1', 1)];
+    pt.createFailures = [403];
+    let t = 1_000_000;
+    const s = scaler(cfg(['--retry-cooldown', '60s'], acquireEnv), undefined, () => t);
+    await s.tick(); await s.settle();
+    t += 31_000;
+    await s.tick(); await s.settle();
+    expect(pt.createHeaders).toHaveLength(2);
+    expect(pt.createHeaders[1]).not.toBe(pt.createHeaders[0]);
+  });
+
+  test('a create whose VM the API deleted again (deleted: true) gets a new key next time', async () => {
+    bk.builds = [job('j1', 1)];
+    pt.createDeletedAgain = 1;
+    let t = 1_000_000;
+    const s = scaler(cfg(['--retry-cooldown', '60s'], acquireEnv), undefined, () => t);
+    await s.tick(); await s.settle();
+    t += 31_000;
+    await s.tick(); await s.settle();
+    expect(pt.createHeaders).toHaveLength(2);
+    expect(pt.createHeaders[1]).not.toBe(pt.createHeaders[0]);
+  });
+
+  test('the key is in the state file before the create, so a restarted scaler recovers the VM', async () => {
+    const statePath = join(dir, 'state-attempt.json');
+    bk.builds = [job('j1', 1)];
+    pt.createLost = 1;
+    const c = cfg(['--state-file', statePath, '--retry-cooldown', '60s'], acquireEnv);
+    const first = scaler(c, new StateStore(statePath));
+    await first.tick(); await first.settle();
+    first.stop();
+    const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+    expect(saved.attempts).toEqual([expect.objectContaining({ key: 'j1', createKey: pt.createHeaders[0] })]);
+
+    const second = scaler(c, new StateStore(statePath));
+    await second.resume();
+    expect(await second.tick()).toBe(1);
+    await second.settle();
+    expect(pt.createHeaders[1]).toBe(pt.createHeaders[0]);
+    expect(pt.sandboxes.size).toBe(1);
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).attempts).toEqual([]);
+  });
+});
+
 describe('restart', () => {
   test('resumes VMs from the state file and finishes them', async () => {
     const statePath = join(dir, 'state-resume.json');

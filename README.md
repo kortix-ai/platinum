@@ -4,7 +4,9 @@
 
 <h1>Platinum</h1>
 
-**Micro-VM sandboxes for untrusted code, on machines you run.**
+**The sandbox cloud for AI agents, on machines you run.**
+
+Micro-VM sandboxes, browsers and CI runners, each in its own hardware-isolated VM.
 
 [![npm](https://img.shields.io/npm/v/@platinum-dev/sdk?label=npm&color=black)](https://www.npmjs.com/package/@platinum-dev/sdk)
 [![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
@@ -16,14 +18,25 @@
 
 ## What is Platinum?
 
-Platinum runs AI-generated and other untrusted code in sandboxes on hardware you control. Each sandbox is its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM on stock KVM, with its own kernel, so the isolation boundary is the hypervisor, not a kernel shared with other tenants. You drive it from the TypeScript or Python SDK, the `pt` CLI, the HTTP API, or an MCP server.
+Platinum is the compute layer for AI agents, on hardware you control. It runs agent code in sandboxes, gives agents real browsers, runs your CI jobs, and keeps their files in versioned volumes. Every one of these runs in its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM on stock KVM, with its own kernel, so the isolation boundary is the hypervisor, not a kernel shared with other tenants. You drive it from the TypeScript or Python SDK, the `pt` CLI, the HTTP API, an MCP server, or the dashboard.
 
-- **Sandboxes:** a full Linux machine per sandbox. Run commands, read and write files, run long-lived processes, open a terminal.
-- **State:** snapshot a sandbox's disk, fork it, or stop it and resume later, with its memory kept when the host can save it.
-- **Volumes:** named file stores that outlive any sandbox. Every change is a commit you can tag, fork or go back to, and many sandboxes can mount one volume at once.
+### Products
+
+| | |
+|---|---|
+| **[Sandboxes](docs/sandboxes.md)** | A full Linux machine per sandbox. Run commands, read and write files, run long-lived processes, open a terminal. Snapshot, fork, or stop and resume later with memory kept. |
+| **[Browsers](docs/browsers.md)** | Chromium in its own micro-VM, driven over a CDP URL from Playwright, Puppeteer or any agent framework. Headless or headful, saved profiles that stay signed in, a live view you can watch and take over in the dashboard. |
+| **[Runners](docs/runners.md)** | GitHub Actions jobs on Platinum. Change one `runs-on:` line and each job gets its own fresh sandbox, deleted when the job ends, with sticky disks for build caches. |
+| **[Volumes](docs/volumes.md)** | Named file systems that outlive any sandbox. Every change is a commit you can tag, fork or go back to, many sandboxes can mount one volume at once, and each volume is also an S3 bucket. |
+
+### Built in
+
 - **Templates:** build the starting image from a Linux container image (any image with `/bin/sh`) or a declarative spec.
 - **Networking:** signed preview URLs for ports a sandbox exposes, and per-sandbox egress rules.
 - **Secrets:** stored encrypted. The host adds them to outbound HTTPS requests for hosts you allow, so the sandbox never sees the value.
+- **Webhooks:** signed HTTP events for sandbox, snapshot and template changes.
+- **Inference:** an OpenAI-compatible endpoint in front of a model server you point it at.
+- **Teams:** organizations, scoped API keys and an audit log.
 - **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
 
 ## Run your first sandbox
@@ -74,6 +87,39 @@ npm i -g @platinum-dev/cli
 pt mcp init claude     # or cursor / windsurf
 ```
 
+## Give an agent a browser
+
+```ts
+import { Platinum } from '@platinum-dev/sdk';
+import { chromium } from 'playwright';
+
+const pt = new Platinum();
+const browser = await pt.browsers.create({ name: 'research' });
+const pw = await chromium.connectOverCDP(browser.cdp_url);
+const page = await (pw.contexts()[0] ?? await pw.newContext()).newPage();
+await page.goto('https://example.com');
+console.log(await page.title());
+await pw.close();
+await pt.browsers.delete(browser.id);
+```
+
+Save a profile to keep logins between runs, or open the live view in the dashboard to watch and hand control back and forth. See [Browsers](docs/browsers.md), [profiles](docs/browsers-profiles.md) and [identity](docs/browsers-identity.md).
+
+## Run CI on Platinum
+
+Connect GitHub once from the dashboard's **Runners** tab, then point a job at a Platinum label:
+
+```yaml
+jobs:
+  build:
+    runs-on: platinum-4vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+```
+
+Each job gets a fresh sandbox with a single-use runner. Jobs with other labels keep running where they run today. See [Runners](docs/runners.md).
+
 ## Concepts
 
 | | |
@@ -82,6 +128,8 @@ pt mcp init claude     # or cursor / windsurf
 | **Sandbox** | A running VM made from a template, with its own writable disk, network and kernel. |
 | **Snapshot** | A point-in-time copy of a sandbox's disk. Forks boot from one. |
 | **Volume** | A named, versioned file store that sandboxes mount and that outlives them. |
+| **Browser** | A Chromium running in its own sandbox, reached over a CDP URL, with an optional saved profile. |
+| **Runner** | A single-use GitHub Actions runner in a fresh sandbox, one per job. |
 | **Host** | A Linux machine with KVM that runs sandboxes. A control plane schedules across many. |
 
 ## Self-hosting
@@ -125,6 +173,16 @@ curl -s -X POST "https://api.example.com/v1/admin/hosts/bootstrap-tokens" \
 | Sandbox hosts | x86_64 Linux with hardware virtualization (`/dev/kvm`); bare metal is recommended. The installer is tested on Ubuntu 24.04 and sets up everything else. |
 | Postgres | Bundled with the Compose stack. |
 | Object storage | Optional. Any S3-compatible store, or the bundled one. Needed for volumes, archives, backups, moving sandboxes between hosts and sharing templates. |
+
+### Turning on browsers, runners and inference
+
+Sandboxes, volumes, templates, secrets and webhooks work out of the box. The rest are switched on in the admin config:
+
+| Feature | Default | To use it |
+|---|---|---|
+| Browsers | Off | Set `flags.browsers_enabled`. The first switch-on builds the browser template (about 1-2 minutes). |
+| Runners | On | Configure the runner GitHub App (`runners.github_app_*`); until then the runner routes answer 503. |
+| Inference | On | Set `PT_INFERENCE_UPSTREAM_URL` to an OpenAI-compatible model server. |
 
 ## How it works
 
@@ -188,6 +246,11 @@ Schema changes must be backward compatible and applied before the code that read
 | [Volumes](https://sandbox.platinum.dev/guides/volumes) | Mounts, sync modes, history, tags and forks. |
 | [Templates](https://sandbox.platinum.dev/guides/templates) | Building templates from images and specs. |
 | [Networking](https://sandbox.platinum.dev/guides/networking) | Preview URLs and egress rules. |
+| [Browsers](docs/browsers.md) | Headless and headful Chromium, CDP, profiles, live view and handoff. |
+| [Runners](docs/runners.md) | GitHub Actions on Platinum: labels, machine sizes, sticky disks. |
+| [Secrets](docs/secrets.md) | Encrypted secrets injected on the way out, never seen by the sandbox. |
+| [Webhooks](docs/webhooks.md) | Signed events and delivery retries. |
+| [Inference](docs/inference.md) | The OpenAI-compatible endpoint. |
 | [Architecture](https://sandbox.platinum.dev/architecture/) | Components, lifecycle, storage, networking and security. |
 | [Upgrades](https://sandbox.platinum.dev/deployment/upgrades) and [backups](https://sandbox.platinum.dev/deployment/backups) | Running it in production. |
 | [Limitations](docs/LIMITATIONS.md) | What is not supported yet, and measured numbers with their caveats. |

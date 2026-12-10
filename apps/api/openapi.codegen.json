@@ -1281,8 +1281,10 @@
               "turnstile",
               "cloudflare_challenge",
               "aws_waf",
-              "geetest"
-            ]
+              "geetest",
+              "datadome"
+            ],
+            "description": "datadome: DataDome's \"slide right\" CAPTCHA, which the browser drags itself (free; never asked of the solver)."
           },
           "host": {
             "type": [
@@ -1464,7 +1466,7 @@
               "boolean",
               "null"
             ],
-            "description": "Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target)."
+            "description": "Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (500 proxy_exit_asn_mismatch); a state or city outside only with strict_target (500 proxy_exit_outside_target)."
           }
         },
         "required": [
@@ -1565,7 +1567,7 @@
               },
               "strict_target": {
                 "type": "boolean",
-                "description": "true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city."
+                "description": "true: fail the create (500 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city."
               }
             },
             "required": [
@@ -1573,7 +1575,7 @@
             ]
           }
         ],
-        "description": "A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network \"mobile\" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target."
+        "description": "A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 500 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network \"mobile\" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 500 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 500 proxy_exit_outside_target."
       },
       "BrowserCdpUrl": {
         "type": "object",
@@ -1581,6 +1583,10 @@
           "cdp_url": {
             "type": "string",
             "description": "wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it."
+          },
+          "cdp_url_direct": {
+            "type": "string",
+            "description": "Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works."
           },
           "expires_at": {
             "type": "string"
@@ -1605,6 +1611,10 @@
               "cdp_url_expires_at": {
                 "type": "string"
               },
+              "cdp_url_direct": {
+                "type": "string",
+                "description": "Only with direct routing: cdp_url on the browser's own host (see BrowserCdpUrl)."
+              },
               "cdp_access": {
                 "type": "string",
                 "enum": [
@@ -1616,6 +1626,10 @@
               "console_events": {
                 "type": "boolean",
                 "description": "On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes."
+              },
+              "block_ads": {
+                "type": "boolean",
+                "description": "On the create's answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes."
               }
             },
             "required": [
@@ -1688,7 +1702,7 @@
           },
           "exportable": {
             "type": "boolean",
-            "description": "false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed."
+            "description": "false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. Its state goes only into a browser with cdp_access \"restricted\": a create from it is restricted when cdp_access is left out (400 sealed_profile_requires_restricted_cdp for \"full\")."
           },
           "metadata": {
             "type": "object",
@@ -3584,6 +3598,10 @@
           "direct_url": {
             "type": "string",
             "description": "tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path."
+          },
+          "url_direct": {
+            "type": "string",
+            "description": "http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works."
           }
         },
         "required": [
@@ -4511,6 +4529,10 @@
           },
           "gpuAvailable": {
             "type": "boolean"
+          },
+          "api_url": {
+            "type": "string",
+            "description": "The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it."
           }
         },
         "required": [
@@ -4822,7 +4844,8 @@
             "type": "string",
             "enum": [
               "import",
-              "export"
+              "export",
+              "verify"
             ]
           },
           "state": {
@@ -4831,7 +4854,8 @@
               "queued",
               "running",
               "done",
-              "failed"
+              "failed",
+              "canceled"
             ]
           },
           "created_at": {
@@ -4867,7 +4891,27 @@
             "description": "Changed in both the bucket and the volume since the last sync; neither side was written."
           },
           "failed": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Copies that failed; for a verify run, objects missing from the volume or different in size or content."
+          },
+          "scanned": {
+            "type": "integer",
+            "description": "Objects of the bucket listing an import or verify has gone through."
+          },
+          "scanned_bytes": {
+            "type": "integer",
+            "description": "The listed sizes of those objects."
+          },
+          "resumable": {
+            "type": "boolean",
+            "description": "A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped."
+          },
+          "summary": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "A verify run's counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed."
           },
           "problems": {
             "type": "array",
@@ -4948,6 +4992,7 @@
             "enum": [
               "importing",
               "exporting",
+              "verifying",
               "ready",
               "error"
             ]
@@ -5029,7 +5074,7 @@
           },
           "endpoint": {
             "type": "string",
-            "description": "https origin; r2 and custom only."
+            "description": "r2: the https account origin. custom: an https origin, optionally with the path the S3 API is served under (https://host/storage/v1/s3)."
           },
           "access_key_id": {
             "type": "string",
@@ -5038,6 +5083,11 @@
           "secret_access_key": {
             "type": "string",
             "writeOnly": true
+          },
+          "session_token": {
+            "type": "string",
+            "writeOnly": true,
+            "description": "Temporary credentials' session token; sealed with the keys."
           }
         },
         "required": [
@@ -5220,6 +5270,10 @@
           "mtime": {
             "type": "integer",
             "description": "Unix milliseconds."
+          },
+          "version": {
+            "type": "string",
+            "description": "Shared volumes: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes."
           }
         },
         "required": [
@@ -5717,14 +5771,15 @@
       },
       "SharedfsFileWrite": {
         "type": "object",
-        "description": "A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it.",
+        "description": "A shared volume's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume's version that holds it.",
         "properties": {
           "outcome": {
             "type": "string",
             "enum": [
               "created",
               "moved",
-              "removed"
+              "removed",
+              "updated"
             ]
           },
           "commit_id": {
@@ -9871,6 +9926,90 @@
             "description": "Unauthorized"
           }
         }
+      },
+      "patch": {
+        "operationId": "patchV1VolumesVFiles",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Shared volumes only (a block volume answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). The body is read up to 64 KiB (413 payload_too_large past it).",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "integer",
+                    "description": "Permission bits (an integer, or an octal string such as \"755\")."
+                  },
+                  "mtime_ms": {
+                    "type": "integer",
+                    "description": "Modification time, unix ms."
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SharedfsFileWrite"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string"
+                        },
+                        "size": {
+                          "type": "integer"
+                        },
+                        "mtime": {
+                          "type": "integer"
+                        },
+                        "mode": {
+                          "type": "integer"
+                        },
+                        "version": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ],
+                  "description": "outcome updated, with the entry as it now is."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
       }
     },
     "/v1/volumes/{v}/files/upload/{uploadId}": {
@@ -10232,6 +10371,116 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/webhooks/{id}": {
+      "delete": {
+        "operationId": "deleteV1WebhooksId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1WebhooksId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "events": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
@@ -10798,7 +11047,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access \"restricted\" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world (\"world\": \"MAIN\"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one."
+                    "description": "Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access \"restricted\" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world (\"world\": \"MAIN\"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 500 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one."
                   },
                   "exclusive": {
                     "type": "boolean",
@@ -10811,12 +11060,17 @@
                       "restricted"
                     ],
                     "default": "full",
-                    "description": "restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated."
+                    "description": "restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. With a sealed profile (exportable: false) it is \"restricted\" when left out, and \"full\" is refused with 400 sealed_profile_requires_restricted_cdp. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated."
                   },
                   "console_events": {
                     "type": "boolean",
                     "default": false,
                     "description": "false (the default): pages cannot tell a CDP client is attached. Playwright and Puppeteer turn on the Runtime domain, which makes Chromium serialize every console call for the client, and pages time that (sites show \"developer tools open\" or \"CDP detected\"); the browser answers that for them instead. What differs for the client: it gets none of the page's console calls or uncaught errors (page.on(\"pageerror\") never fires; page.on(\"console\") hears only Chrome's own log entries, such as a failed resource load); an exposed function is a JavaScript stand-in for the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. true: clients get the page's console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when it cannot be turned on. Fixed at create; kept across pause and resume."
+                  },
+                  "block_ads": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "true: the browser never sends a request to a built-in list of ad-serving, ad-measurement and analytics-beacon hosts, with or without a proxy: each fails inside the browser's machine before any DNS lookup or connection, so pages load with fewer connections and fewer bytes (and fewer billed residential bytes on the managed proxy). Bot and fraud checks, CAPTCHAs, sign-in, consent and tag managers are never on the list. A page can tell those requests failed, as it can for a person's ad blocker, which is why it is off by default. A warm browser is still handed out at once. 500 browser_block_ads_failed when it cannot be set up. Fixed at create; kept across pause and resume."
                   },
                   "fingerprint": {
                     "description": "The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.",
@@ -10955,7 +11209,7 @@
                   "record": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access \"restricted\". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage."
+                    "description": "Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access \"restricted\". 500 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage."
                   },
                   "viewport": {
                     "type": "object",
@@ -12663,7 +12917,7 @@
                         }
                       },
                       "residential_proxy": {
-                        "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.",
+                        "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 500 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 500 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.",
                         "oneOf": [
                           {
                             "type": "boolean"
@@ -15812,6 +16066,283 @@
         }
       }
     },
+    "/v1/volumes/{v}/s3-config": {
+      "get": {
+        "operationId": "getV1VolumesVS3config",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "lifecycle": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "upload": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1VolumesVS3config",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Updates one or more S3 config sections (cors, lifecycle, upload); pass null for a section to clear it.",
+                "properties": {
+                  "cors": {
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object"
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "lifecycle": {
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object"
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "upload": {
+                    "oneOf": [
+                      {
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "lifecycle": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "upload": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "putV1VolumesVS3config",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Replaces the volume's S3 CORS, lifecycle, and upload settings.",
+                "properties": {
+                  "cors": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "lifecycle": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "upload": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "lifecycle": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "upload": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/source/runs": {
       "get": {
         "operationId": "getV1VolumesVSourceRuns",
@@ -16161,6 +16692,84 @@
         }
       }
     },
+    "/v1/templates/{id}": {
+      "patch": {
+        "operationId": "patchV1TemplatesId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "default_cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "default_ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "default_disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "ready_cmd": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "entrypoint": {
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/auth/oidc/exchange": {
       "post": {
         "operationId": "postV1AuthOidcExchange",
@@ -16236,6 +16845,65 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/billing/auto-topup": {
+      "post": {
+        "operationId": "postV1BillingAutotopup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "threshold_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "description": "Trigger an automatic top-up when balance drops below this USD amount."
+                  },
+                  "target_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "description": "Target USD balance to bring the account back up to."
+                  },
+                  "amount_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "exclusiveMinimum": 0,
+                    "description": "Legacy top-up delta in USD (prefer target_usd)."
+                  }
+                },
+                "required": [
+                  "enabled"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
@@ -16852,7 +17520,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile's directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. 409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.",
+                "description": "Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile's directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. A sealed profile loads only into a browser with cdp_access \"restricted\" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed). 409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.",
                 "properties": {
                   "profile_id": {
                     "type": "string",
@@ -17034,7 +17702,7 @@
                 "properties": {
                   "profile_id": {
                     "type": "string",
-                    "description": "The profile to save this running browser into: a new version of a full profile, or its storage state replaced."
+                    "description": "The profile to save this running browser into: a new version of a full profile, or its storage state replaced. Into a sealed profile only from a browser with cdp_access \"restricted\" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed)."
                   },
                   "format": {
                     "type": "string",
@@ -17213,6 +17881,44 @@
         }
       }
     },
+    "/v1/sandboxes/from-snapshot": {
+      "post": {
+        "operationId": "postV1SandboxesFromsnapshot",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "snapshot_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "User snapshot ID to boot a new sandbox from."
+                  }
+                },
+                "required": [
+                  "snapshot_id"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/clone": {
       "post": {
         "operationId": "postV1SandboxesIdClone",
@@ -17350,6 +18056,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "A browser's sandbox exposes no port through the sandbox API, for any key: 403 browser_sandbox_expose_refused. Reach a browser through its CDP URL (POST /v1/browsers/{id}/cdp-url) or a live link.",
                 "properties": {
                   "port": {
                     "type": "integer",
@@ -17443,6 +18150,68 @@
             }
           }
         ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/files/replace": {
+      "post": {
+        "operationId": "postV1SandboxesIdFilesReplace",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "description": "Directory or file path inside the sandbox."
+                  },
+                  "find": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Extended regular expression to match (sed -E)."
+                  },
+                  "replace": {
+                    "type": "string",
+                    "description": "Replacement text."
+                  },
+                  "glob": {
+                    "type": "string",
+                    "default": "*",
+                    "description": "Filename glob filter (find -name)."
+                  }
+                },
+                "required": [
+                  "path",
+                  "find",
+                  "replace"
+                ]
+              }
+            }
+          }
+        },
         "security": [
           {
             "bearerAuth": []
@@ -17567,7 +18336,7 @@
                     }
                   },
                   "residential_proxy": {
-                    "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.",
+                    "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 500 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 500 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.",
                     "oneOf": [
                       {
                         "type": "boolean"
@@ -17905,6 +18674,107 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/resize": {
+      "post": {
+        "operationId": "postV1SandboxesIdResize",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Provide at least one of cpu, ram_mb, disk_gb, or disk_autogrow_max_gb.",
+                "properties": {
+                  "cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "disk_gb": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "disk_autogrow_max_gb": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/restore": {
+      "post": {
+        "operationId": "postV1SandboxesIdRestore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "snapshot_id": {
+                    "type": "string",
+                    "description": "Snapshot ID to restore (defaults to latest snapshot)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/resume": {
       "post": {
         "operationId": "postV1SandboxesIdResume",
@@ -18094,6 +18964,56 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/ssh-keys": {
+      "post": {
+        "operationId": "postV1SandboxesIdSshkeys",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "SSH public keys to write to /root/.ssh/authorized_keys."
+                  }
+                },
+                "required": [
+                  "keys"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
           }
         }
       }
@@ -18467,6 +19387,370 @@
         }
       }
     },
+    "/v1/templates/from-build": {
+      "post": {
+        "operationId": "postV1TemplatesFrombuild",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Lowercase template name ([a-z0-9][a-z0-9._-]*)."
+                  },
+                  "context_s3_key": {
+                    "type": "string",
+                    "description": "Build context key returned by POST /v1/templates/from-build/presign."
+                  },
+                  "dockerfile": {
+                    "type": "string",
+                    "default": "Dockerfile"
+                  },
+                  "version": {
+                    "type": "string",
+                    "default": "1.0.0"
+                  },
+                  "region": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "context_s3_key"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/from-build/presign": {
+      "post": {
+        "operationId": "postV1TemplatesFrombuildPresign",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "region": {
+                    "type": "string",
+                    "description": "Target build region (optional; defaults to home region)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/from-image": {
+      "post": {
+        "operationId": "postV1TemplatesFromimage",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Lowercase template name ([a-z0-9][a-z0-9._-]*)."
+                  },
+                  "image": {
+                    "type": "string",
+                    "description": "OCI container image reference."
+                  },
+                  "version": {
+                    "type": "string",
+                    "default": "1.0.0"
+                  },
+                  "entrypoint": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "default_cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "default_ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "default_disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "region": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "image"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/from-patch": {
+      "post": {
+        "operationId": "postV1TemplatesFrompatch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Lowercase template name ([a-z0-9][a-z0-9._-]*)."
+                  },
+                  "source_template_name": {
+                    "type": "string",
+                    "description": "Ready CAS-chunked source template to patch."
+                  },
+                  "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "s3_key": {
+                          "type": "string",
+                          "description": "Key uploaded via /from-build/presign."
+                        },
+                        "guest_path": {
+                          "type": "string",
+                          "description": "Clean absolute path inside the guest rootfs."
+                        },
+                        "mode": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 65535
+                        }
+                      },
+                      "required": [
+                        "s3_key",
+                        "guest_path"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "name",
+                  "source_template_name",
+                  "files"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/from-spec": {
+      "post": {
+        "operationId": "postV1TemplatesFromspec",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Lowercase template name ([a-z0-9][a-z0-9._-]*)."
+                  },
+                  "base_image": {
+                    "type": "string",
+                    "description": "Base OCI image reference."
+                  },
+                  "version": {
+                    "type": "string",
+                    "default": "1.0.0"
+                  },
+                  "steps": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    },
+                    "description": "Declarative build steps (run, copy, env, workdir, etc.)."
+                  },
+                  "default_cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "default_ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "default_disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "region": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "base_image"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/{id}/derive": {
+      "post": {
+        "operationId": "postV1TemplatesIdDerive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "capture_condition": {
+                    "type": "object"
+                  },
+                  "capture_env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "default_cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "default_ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "default_disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/templates/{id}/materialize": {
       "post": {
         "operationId": "postV1TemplatesIdMaterialize",
@@ -18656,6 +19940,118 @@
             }
           },
           "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/volumes/s3-credentials": {
+      "post": {
+        "operationId": "postV1VolumesS3credentials",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Omit volume to mint org-wide S3 credentials for the calling API key, or pass volume to scope the credential to a single volume.",
+                "properties": {
+                  "volume": {
+                    "type": "string",
+                    "description": "Optional volume name or ID to scope the credential to."
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "Optional key prefix (no leading \"/\"); requires volume."
+                  },
+                  "access": {
+                    "type": "string",
+                    "enum": [
+                      "read",
+                      "write",
+                      "readwrite"
+                    ],
+                    "description": "Access level for a volume-scoped credential."
+                  },
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "description": "Credential lifetime in seconds; requires volume."
+                  },
+                  "max_object_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum uploaded object size in bytes; requires volume."
+                  },
+                  "content_types": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Allowed Content-Type prefixes; requires volume."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "access_key_id": {
+                      "type": "string"
+                    },
+                    "secret_access_key": {
+                      "type": "string"
+                    },
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "region": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "access_key_id",
+                    "secret_access_key",
+                    "endpoint",
+                    "region"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
             "description": "OK",
             "content": {
               "application/json": {
@@ -19176,6 +20572,69 @@
         }
       }
     },
+    "/v1/volumes/{v}/files/symlink": {
+      "post": {
+        "operationId": "postV1VolumesVFilesSymlink",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Shared volumes only (a block volume answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. The body is read up to 64 KiB (413 payload_too_large past it).",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "description": "The link."
+                  },
+                  "target": {
+                    "type": "string",
+                    "description": "What the link points to, 1 to 4095 bytes, kept as given."
+                  },
+                  "mtime_ms": {
+                    "type": "integer",
+                    "description": "The link's modification time, unix ms."
+                  }
+                },
+                "required": [
+                  "path",
+                  "target"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedfsFileWrite"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/files/upload/{uploadId}/commit": {
       "post": {
         "operationId": "postV1VolumesVFilesUploadUploadIdCommit",
@@ -19641,6 +21100,61 @@
         }
       }
     },
+    "/v1/volumes/{v}/source/cancel": {
+      "post": {
+        "operationId": "postV1VolumesVSourceCancel",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeSourceRun"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/source/sync": {
       "post": {
         "operationId": "postV1VolumesVSourceSync",
@@ -19664,9 +21178,15 @@
                     "type": "string",
                     "enum": [
                       "import",
-                      "export"
+                      "export",
+                      "verify"
                     ],
-                    "default": "import"
+                    "default": "import",
+                    "description": "verify compares the bucket with the volume (count, size, MD5 or SHA-256) and writes neither."
+                  },
+                  "resume": {
+                    "type": "boolean",
+                    "description": "import only: continue the last failed or cancelled import from where it stopped."
                   }
                 }
               }
@@ -19780,6 +21300,58 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/webhooks": {
+      "post": {
+        "operationId": "postV1Webhooks",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "description": "HTTPS destination URL for signed webhook deliveries."
+                  },
+                  "secret": {
+                    "type": "string",
+                    "minLength": 16,
+                    "description": "HMAC-SHA256 signing secret (at least 16 chars; auto-generated if omitted)."
+                  },
+                  "events": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": [
+                      "*"
+                    ],
+                    "description": "Event types to subscribe to (default [\"*\"] for all events)."
+                  }
+                },
+                "required": [
+                  "url"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
           }
         }
       }
@@ -19942,6 +21514,102 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/billing/limits": {
+      "put": {
+        "operationId": "putV1BillingLimits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Set or clear the organization monthly spend cap and soft alert threshold. Omit a field to leave it unchanged; pass null to clear it.",
+                "properties": {
+                  "usage_limit_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "exclusiveMinimum": 0,
+                    "description": "Hard monthly spend cap in USD (null clears)."
+                  },
+                  "usage_alert_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "description": "Soft alert threshold in USD; must sit below usage_limit_usd when both are set (null clears)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/billing/user-limits/{userId}": {
+      "put": {
+        "operationId": "putV1BillingUserlimitsUserId",
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "limit_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "exclusiveMinimum": 0,
+                    "description": "Per-member monthly spend cap in USD (null clears)."
+                  }
+                },
+                "required": [
+                  "limit_usd"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"

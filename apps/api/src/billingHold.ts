@@ -15,7 +15,7 @@
 // (db/schema.ts sandboxBillingWatermark), so a biller that read the old one bills nothing; the
 // accumulators' open_ver is bumped for the same reason, as an undelete's reopen does
 // (api/sandboxes.ts restore).
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { billingSinks } from './config';
 
@@ -25,15 +25,20 @@ export const BILLING_HELD_KEY = 'browserBillingHeld';
 /** Moves a held, unfinalized watermark to `at` (now when absent), never backwards; `lift` also ends
  *  the hold. True when the sandbox was held. */
 async function moveHeld(sandboxId: string, at: Date | undefined, lift: boolean): Promise<boolean> {
+  const rows = await db.execute(moveHeldSql(sandboxId, at, lift)) as unknown as unknown[];
+  return rows.length > 0;
+}
+
+/** moveHeld's UPDATE, RETURNING the sandbox when it was held; `onlyIf` narrows it further. */
+function moveHeldSql(sandboxId: string, at: Date | undefined, lift: boolean, onlyIf?: SQL): SQL {
   const to = at ? sql`${at.toISOString()}::timestamptz` : sql`now()`;
-  const rows = await db.execute(sql`
+  return sql`
     UPDATE sandbox_billing_watermark
        SET billed_through = GREATEST(billed_through, ${to}),
            storage_billed_through = GREATEST(coalesce(storage_billed_through, billed_through), ${to}),
            updated_at = now()${lift ? sql`, held = NULL` : sql``}${billingSinks().accumulators ? sql`, open_ver = open_ver + 1` : sql``}
-     WHERE sandbox_id = ${sandboxId} AND held IS TRUE AND finalized_at IS NULL
-    RETURNING sandbox_id`) as unknown as unknown[];
-  return rows.length > 0;
+     WHERE sandbox_id = ${sandboxId} AND held IS TRUE AND finalized_at IS NULL${onlyIf ? sql` AND (${onlyIf})` : sql``}
+    RETURNING sandbox_id`;
 }
 
 /**
@@ -41,6 +46,10 @@ async function moveHeld(sandboxId: string, at: Date | undefined, lift: boolean):
  * when the sandbox was held (a second call, or a sandbox never held, changes nothing).
  */
 export const startBilling = (sandboxId: string, at?: Date): Promise<boolean> => moveHeld(sandboxId, at, true);
+
+/** startBilling as a statement, for a caller that starts billing in the same transaction as the hand-out
+ *  it bills from (browsers/service.ts claimFromPool's fast hand-out): only while `onlyIf` holds. */
+export const startBillingSql = (sandboxId: string, at: Date, onlyIf?: SQL): SQL => moveHeldSql(sandboxId, at, true, onlyIf);
 
 /**
  * The browser was never handed out and its sandbox is about to be deleted: nothing of its start is

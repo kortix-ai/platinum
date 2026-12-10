@@ -11,11 +11,14 @@
 // (what a block volume's upload plan names, so completing needs no second read
 // to hash).
 //
-// Bounded three ways: MAX_UPLOADS_PER_VOLUME open at once, MAX_PARTS parts
-// each no bigger than a request body, and UPLOAD_TTL_MS, after which the sweep
-// (vol/gc.ts startVolumeLoops) deletes an upload nobody completed or aborted.
+// Bounded four ways: MAX_UPLOADS_PER_VOLUME open at once, MAX_PARTS parts
+// each no bigger than a request body, UPLOAD_TTL_MS, after which the sweep
+// (vol/gc.ts startVolumeLoops) deletes an upload nobody completed or aborted,
+// and the volume's size: the bytes staged under all its open uploads together
+// (stagedBytes) never pass what the volume could hold.
 import { createHash, randomBytes } from 'node:crypto';
 import { makeClient, s3Cfg } from '../s3';
+import { checksummer, type ChecksumAlgo } from '../s3Checksum';
 
 export const UPLOAD_TTL_MS = 24 * 3600_000;
 export const MAX_UPLOADS_PER_VOLUME = 100;
@@ -48,8 +51,14 @@ const partName = (n: number) => `parts/${String(n).padStart(5, '0')}`;
  */
 const partBin = (n: number, rev?: string) => `${partName(n)}${rev ? `.${rev}` : ''}.bin`;
 
-export type UploadMeta = { key: string; created: number };
-export type PartInfo = { n: number; size: number; etag: string; blocks: string[]; at: number; rev?: string };
+/**
+ * An upload's key, and what the object it completes is written as: its
+ * Content-Type, headers and user metadata (vol/s3Objects.ts), and the flexible
+ * checksum algorithm its parts carry (x-amz-checksum-algorithm on create).
+ */
+export type UploadMeta = { key: string; created: number; contentType?: string | null; headers?: Record<string, string>; checksumAlgo?: ChecksumAlgo };
+/** A part's checksum (base64, the algorithm's digest) when the upload or the part named an algorithm. */
+export type PartInfo = { n: number; size: number; etag: string; blocks: string[]; at: number; rev?: string; checksum?: { algo: ChecksumAlgo; value: string } };
 
 async function listAll(s3: any, prefix: string, delimiter?: string): Promise<{ keys: string[]; prefixes: string[] }> {
   const keys: string[] = [], prefixes: string[] = [];
@@ -83,11 +92,11 @@ export async function openUploads(org: string, vol: string): Promise<Array<{ id:
 }
 
 /** A new upload of `key`, or null when the volume already has MAX_UPLOADS_PER_VOLUME open. */
-export async function createUpload(org: string, vol: string, key: string): Promise<string | null> {
+export async function createUpload(org: string, vol: string, key: string, object: Omit<UploadMeta, 'key' | 'created'> = {}): Promise<string | null> {
   if ((await openUploads(org, vol)).length >= MAX_UPLOADS_PER_VOLUME) return null;
   const { s3, root } = store();
   const id = Date.now().toString(36).padStart(9, '0') + randomBytes(16).toString('hex');
-  const meta: UploadMeta = { key, created: createdAt(id) };
+  const meta: UploadMeta = { key, created: createdAt(id), ...object };
   await s3.write(`${uploadDir(root, org, vol, id)}meta.json`, JSON.stringify(meta));
   return id;
 }
@@ -109,11 +118,14 @@ export async function uploadMeta(org: string, vol: string, id: string): Promise<
  * Store part `n` from `body`, hashing as it passes: the part's MD5 (its ETag)
  * and each 1 MiB block's SHA-256. The body must end where its signature says
  * (verifiedBody errors it otherwise), and at most `maxBytes` (PartTooLarge
- * past it); a part that fails is not recorded.
+ * past it); a part that fails is not recorded. With `algo`, the part's
+ * flexible checksum is computed too (a declared one is verifiedBody's to
+ * check; this is the value the composite is made of).
  */
-export async function putPart(org: string, vol: string, id: string, n: number, body: ReadableStream<Uint8Array>, maxBytes: number): Promise<PartInfo> {
+export async function putPart(org: string, vol: string, id: string, n: number, body: ReadableStream<Uint8Array>, maxBytes: number, algo?: ChecksumAlgo | null): Promise<PartInfo> {
   const { s3, root } = store();
   const md5 = createHash('md5');
+  const ck = algo ? checksummer(algo) : null;
   const blocks: string[] = [];
   let block = createHash('sha256'), inBlock = 0, size = 0, over = false;
   const hashed = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
@@ -121,6 +133,7 @@ export async function putPart(org: string, vol: string, id: string, n: number, b
       size += chunk.byteLength;
       if (size > maxBytes) { over = true; throw new PartTooLarge(maxBytes); }
       md5.update(chunk);
+      ck?.update(chunk);
       for (let o = 0; o < chunk.byteLength;) {
         const take = Math.min(BLOCK - inBlock, chunk.byteLength - o);
         block.update(chunk.subarray(o, o + take));
@@ -141,7 +154,7 @@ export async function putPart(org: string, vol: string, id: string, n: number, b
   // sidecar, written last, switches the part to them in one write.
   const rev = randomBytes(8).toString('hex');
   await s3.write(`${dir}${partBin(n, rev)}`, new Response(hashed)).catch((e: unknown) => { throw over ? new PartTooLarge(maxBytes) : failed(e); });
-  const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now(), rev };
+  const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now(), rev, ...(algo && ck ? { checksum: { algo, value: ck.digest() } } : {}) };
   const prev = await (s3.file(`${dir}${partName(n)}.json`).json() as Promise<PartInfo>).catch(() => null);
   await s3.write(`${dir}${partName(n)}.json`, JSON.stringify(info)).catch((e: unknown) => {
     void s3.delete(`${dir}${partBin(n, rev)}`).catch(() => {});
@@ -151,6 +164,7 @@ export async function putPart(org: string, vol: string, id: string, n: number, b
   // InvalidPart for a replaced part) rather than publish other bytes. One
   // that is not deleted here goes with the upload (dropUpload lists them all).
   if (prev && prev.rev !== rev) await s3.delete(`${dir}${partBin(n, prev.rev)}`).catch(() => {});
+  noteStaged(org, vol, id, n, size);
   return info;
 }
 
@@ -173,13 +187,102 @@ export function partStream(org: string, vol: string, id: string, p: PartInfo): R
   return s3.file(`${uploadDir(root, org, vol, id)}${partBin(p.n, p.rev)}`).stream();
 }
 
+/**
+ * The part bytes staged under a volume's open uploads, by upload and part
+ * number (every revision still held counts: it is stored until deleted).
+ */
+export type Staged = { total: number; parts: Map<string, Map<number, number>> };
+/** This upload's staged bytes, but for part `except` (the one being replaced). */
+export const uploadStaged = (s: Staged, id: string, except?: number) => {
+  let n = 0;
+  for (const [k, b] of s.parts.get(id) ?? []) if (k !== except) n += b;
+  return n;
+};
+/** The volume's staged bytes, but for part `except` of upload `id`. */
+export const volumeStagedExcept = (s: Staged, id: string, except: number) => s.total - (s.parts.get(id)?.get(except) ?? 0);
+
+// WHY: a part's check lists the volume's staging folder; a run of parts lists
+// it once per STAGED_TTL_MS on this server (parts that arrive together share
+// one listing), and this server's own parts are added as they land. Other
+// servers' parts in that window are the slack: at most their in-flight parts
+// (takePartSlot) each.
+const STAGED_TTL_MS = 5_000;
+const STAGED_CACHE_MAX = 10_000;
+const stagedCache = new Map<string, { at: number; s: Staged }>();
+const stagedListing = new Map<string, Promise<Staged>>();
+const PART_KEY_RE = /^([0-9a-z]{9}[0-9a-f]{32})\/parts\/(\d{5})(?:\.[0-9a-f]+)?\.bin$/;
+let stagedListings = 0;
+/** Staging-folder listings stagedBytes has made in this process. */
+export const __stagedListingsForTests = () => stagedListings;
+
+/** The volume's staged bytes (one listing of its staging folder, cached briefly). */
+export async function stagedBytes(org: string, vol: string): Promise<Staged> {
+  const ck = `${org}/${vol}`;
+  const hit = stagedCache.get(ck);
+  if (hit && Date.now() - hit.at < STAGED_TTL_MS) return hit.s;
+  const pending = stagedListing.get(ck);
+  if (pending) return pending;
+  const p = listStaged(org, vol).then((s) => {
+    // A drop while this listed may have been counted: cache only an unspoiled answer.
+    if (stagedListing.get(ck) === p) {
+      if (stagedCache.size >= STAGED_CACHE_MAX) stagedCache.delete(stagedCache.keys().next().value!);
+      stagedCache.set(ck, { at: Date.now(), s });
+    }
+    return s;
+  }).finally(() => { if (stagedListing.get(ck) === p) stagedListing.delete(ck); });
+  stagedListing.set(ck, p);
+  return p;
+}
+
+async function listStaged(org: string, vol: string): Promise<Staged> {
+  stagedListings++;
+  const { s3, root } = store();
+  const dir = volumeDir(root, org, vol);
+  const s: Staged = { total: 0, parts: new Map() };
+  let token: string | undefined;
+  for (let i = 0; i < 1000; i++) {
+    const r = await s3.list({ prefix: dir, ...(token ? { continuationToken: token } : {}), maxKeys: 1000 });
+    for (const c of r.contents ?? []) {
+      const m = PART_KEY_RE.exec(String(c.key).slice(dir.length));
+      if (!m || Date.now() - createdAt(m[1]!) > UPLOAD_TTL_MS) continue;
+      const size = Number(c.size ?? 0);
+      let up = s.parts.get(m[1]!);
+      if (!up) s.parts.set(m[1]!, (up = new Map()));
+      up.set(Number(m[2]), (up.get(Number(m[2])) ?? 0) + size);
+      s.total += size;
+    }
+    if (!r.isTruncated || !r.nextContinuationToken) break;
+    token = r.nextContinuationToken;
+  }
+  return s;
+}
+
+/** Forget the volume's staged figure (an upload's parts went), and any listing still running. */
+function forgetStaged(org: string, vol: string): void {
+  stagedCache.delete(`${org}/${vol}`);
+  stagedListing.delete(`${org}/${vol}`);
+}
+
+/** A part this server staged: counted in the cached figure until the next listing. */
+function noteStaged(org: string, vol: string, id: string, n: number, size: number): void {
+  const hit = stagedCache.get(`${org}/${vol}`);
+  if (!hit) return;
+  let up = hit.s.parts.get(id);
+  if (!up) hit.s.parts.set(id, (up = new Map()));
+  hit.s.total += size - (up.get(n) ?? 0);
+  up.set(n, size);
+}
+
 /** Delete an upload and every part it holds. */
 export async function dropUpload(org: string, vol: string, id: string): Promise<void> {
+  forgetStaged(org, vol);
   const { s3, root } = store();
   const dir = uploadDir(root, org, vol, id);
   const { keys } = await listAll(s3, dir);
   // meta.json last: while it is there the upload can still be found and aborted.
   await deleteAll(s3, keys.filter((k) => !k.endsWith('/meta.json')));
+  // Again once the parts are gone: a part's check between the two listed them.
+  forgetStaged(org, vol);
   await deleteAll(s3, keys.filter((k) => k.endsWith('/meta.json')));
 }
 

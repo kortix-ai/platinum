@@ -983,6 +983,9 @@ export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolea
     void unpublishVolume(vol.id);
     // its metadata, then its chunks: after the response (vol/sharedfsDrop.ts)
     if (fsTypeOf(vol) === 'sharedfs') void import('./sharedfsDrop').then((m) => m.kickSharedfsDrop(vol.id));
+    // A connected bucket's records, in batches after the response (a deleted
+    // volume's row is never hard-deleted, so nothing cascades them).
+    void import('./source/service').then((m) => m.purgeVolumeSourceRecords(vol.id)).catch(() => {});
   }
   return r;
 }
@@ -1045,7 +1048,8 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
       ...(fsTypeOf(locked) === 'sharedfs' ? { deletionStartedAt: now } : {}) }).where(eq(volumes.id, vol.id));
     // A connected bucket goes with it: its keys are forgotten now, not when
     // the row is purged, and a run still going stops at its next progress
-    // write. The rows themselves cascade with the volume's hard delete.
+    // write. Its records are deleted in batches after this commits
+    // (source/service.ts purgeVolumeSourceRecords; the leader's sweep if not).
     await tx.execute(sql`UPDATE volume_sources SET disconnected_at = now(), keys_enc = NULL, pending_batch = NULL
                           WHERE volume_id = ${vol.id} AND disconnected_at IS NULL`);
     await tx.execute(sql`UPDATE volume_source_runs SET state = 'failed', finished_at = now(),
@@ -1478,6 +1482,16 @@ async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Pro
   if (Number(o?.swept ?? 0) !== snap.swept || o?.fresh !== true) { if (!growthBackingOff(orgId)) void readGrowthSnap(orgId); return null; }
   const growth = snap.total - (except ? snap.byVolume.get(except) ?? 0 : 0) + Number(o?.since ?? 0);
   return snap.swept - Number(o?.own ?? 0) + growth + Number(o?.p ?? 0);
+}
+
+/**
+ * The org's stored bytes from its growth snapshot: never below the exact
+ * number, and null when no usable snapshot exists (nothing is read exactly
+ * here; a snapshot read may start in the background). For a caller that only
+ * needs to know the org is under some line (storedBudgetAlerts.ts).
+ */
+export function orgStoredUpperBound(orgId: string, ex: Tx = db): Promise<number | null> {
+  return orgStoredBound(orgId, null, ex);
 }
 
 /**

@@ -26,7 +26,7 @@
 // list never shows a later row before an earlier one. A browser's own list shows rows at once,
 // in seq order (see "reads" below), and a gap in seq says one is missing.
 
-import { and, asc, eq, gte, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, isNull, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { orgScope } from '../api/_helpers';
@@ -57,8 +57,49 @@ function item(r: Row): BrowserEvent {
   };
 }
 
+/** An event row as a statement returns it (json_agg of browser_events): warmPool.ts claimPooled records a
+ *  claim's events with the claim itself. */
+export type RawBrowserEvent = {
+  id: string; org_id: string; browser_id: string; seq: number; type: string; status: string;
+  sandbox_id: string | null; region: string | null; reason: string | null; occurred_at: string;
+};
+
+/** Events another statement recorded (committed), sent to the org's webhooks as recordBrowserEvent sends its own. */
+export function announceBrowserEvents(rows: RawBrowserEvent[]): BrowserEvent[] {
+  return rows.map((r) => {
+    const ev = item({
+      id: r.id, orgId: r.org_id, browserId: r.browser_id, seq: Number(r.seq), type: r.type, status: r.status,
+      sandboxId: r.sandbox_id, region: r.region, reason: r.reason, occurredAt: new Date(r.occurred_at),
+    } as Row);
+    fireWebhook(ev.org_id, ev.type, ev);
+    return ev;
+  });
+}
+
 /** How often a writer retries after losing the (browser_id, seq) key to a concurrent one. */
 const SEQ_ATTEMPTS = 5;
+
+/**
+ * The INSERT recordBrowserEvent sends: one event of the browser, its seq the browser's highest plus one,
+ * its org, sandbox and region read off the browser row; RETURNING the row (RawBrowserEvent). Nothing when
+ * the browser is pooled (or gone), or when `onlyIf` does not hold. For a caller that records the event in
+ * its own transaction (service.ts claimFromPool's fast hand-out) and then sends what committed with
+ * announceBrowserEvents.
+ */
+export function browserEventInsert(browserId: string, type: BrowserEventType, status: string, reason?: string, onlyIf?: SQL) {
+  const id = `bev_${ulid()}`;
+  return sql`
+        INSERT INTO browser_events (id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at)
+        SELECT ${id}, b.org_id, b.id,
+               COALESCE((SELECT max(e.seq) FROM browser_events e WHERE e.browser_id = b.id), 0) + 1,
+               ${type}, ${status}, b.sandbox_id, COALESCE(s.region, b.region), ${reason ?? null},
+               date_trunc('milliseconds', clock_timestamp())
+          FROM browsers b LEFT JOIN sandboxes s ON s.id = b.sandbox_id
+         -- A pooled browser (warmPool.ts) is no caller's yet: its org hears of it from its claim on.
+         WHERE b.id = ${browserId} AND b.pool_key IS NULL${onlyIf ? sql` AND (${onlyIf})` : sql``}
+        RETURNING id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at
+      `;
+}
 
 /**
  * Record one lifecycle event of a browser and send it to the org's webhooks. `status` is the
@@ -72,18 +113,7 @@ export async function recordBrowserEvent(
   maybePrune();
   for (let attempt = 1; ; attempt++) {
     try {
-      const id = `bev_${ulid()}`;
-      const rows = await db.execute(sql`
-        INSERT INTO browser_events (id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at)
-        SELECT ${id}, b.org_id, b.id,
-               COALESCE((SELECT max(e.seq) FROM browser_events e WHERE e.browser_id = b.id), 0) + 1,
-               ${type}, ${status}, b.sandbox_id, COALESCE(s.region, b.region), ${reason ?? null},
-               date_trunc('milliseconds', clock_timestamp())
-          FROM browsers b LEFT JOIN sandboxes s ON s.id = b.sandbox_id
-         -- A pooled browser (warmPool.ts) is no caller's yet: its org hears of it from its claim on.
-         WHERE b.id = ${browserId} AND b.pool_key IS NULL
-        RETURNING id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at
-      `) as unknown as Record<string, any>[];
+      const rows = await db.execute(browserEventInsert(browserId, type, status, reason)) as unknown as Record<string, any>[];
       const r = rows[0];
       if (!r) return null;
       const ev = item({

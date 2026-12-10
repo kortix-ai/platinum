@@ -3,11 +3,11 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX } from './poolSize';
-import { laneRouted, withStatementDeadline } from './lane';
+import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX } from './poolSize';
+import { laneRouted, setBackgroundLane, withStatementDeadline } from './lane';
 import { withAcquireDeadline } from './acquireDeadline';
 import { withReadOnlyRetry } from './readOnlyRetry';
-import { withBackgroundWatch } from './backgroundStatements';
+import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
 import { lostBackendOption } from './lostBackends';
 
@@ -156,7 +156,7 @@ const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
 // (browsers/liveRelay.ts pollDb)
 // without changing the configured capacity of other
 // control loops.
-const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + CATALOG_DB_MAX + USAGE_READ_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX + LIVE_POLL_DB_MAX;
+const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + CATALOG_DB_MAX + USAGE_READ_DB_MAX + SPEND_GUARD_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX + LIVE_POLL_DB_MAX + BACKGROUND_DB_MAX;
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -207,7 +207,7 @@ if (_limit) {
   });
   if (pooled) {
     console.log(
-      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm+${CATALOG_DB_MAX}catalog+${USAGE_READ_DB_MAX}usage+${RETENTION_DB_MAX}retention+${VOL_LOOP_DB_MAX}vol-loops+${LIVE_POLL_DB_MAX}live kept: connected via a TRANSACTION POOLER ` +
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm+${CATALOG_DB_MAX}catalog+${USAGE_READ_DB_MAX}usage+${SPEND_GUARD_DB_MAX}spendguard+${RETENTION_DB_MAX}retention+${VOL_LOOP_DB_MAX}vol-loops+${LIVE_POLL_DB_MAX}live kept: connected via a TRANSACTION POOLER ` +
       `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
       `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
       `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
@@ -224,7 +224,7 @@ if (_limit) {
       `(prod incident 2026-08-04)`);
     poolMax = budget;
   } else {
-    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm+${CATALOG_DB_MAX}catalog+${USAGE_READ_DB_MAX}usage+${RETENTION_DB_MAX}retention+${VOL_LOOP_DB_MAX}vol-loops+${LIVE_POLL_DB_MAX}live of ${_limit.usable} usable ` +
+    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm+${CATALOG_DB_MAX}catalog+${USAGE_READ_DB_MAX}usage+${SPEND_GUARD_DB_MAX}spendguard+${RETENTION_DB_MAX}retention+${VOL_LOOP_DB_MAX}vol-loops+${LIVE_POLL_DB_MAX}live of ${_limit.usable} usable ` +
       `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
   }
 }
@@ -349,6 +349,20 @@ export const sql = laneRouted(withReadOnlyRetry(withBackgroundWatch(withPrepared
 })), baseOpts.connect_timeout * 1000), dbPrepare))));
 export const db = drizzle(sql, { schema });
 
+// The default background lane (db/lane.ts): with db.background_pool on, what a
+// timer, sweeper or leader loop sends from outside any request goes to this
+// pool instead of the request pool. Created on the first switch-on, kept after
+// (a switch-off only stops routing to it). config.ts loadConfig calls this on
+// every refresh, so the flag takes effect within one refresh, no restart.
+let backgroundClient: object | null = null;
+export function syncBackgroundPool(on: boolean): void {
+  if (on && !backgroundClient) {
+    backgroundClient = makeClient(url, BACKGROUND_DB_MAX, `platinum-cp-bg-${process.pid}`).sql;
+    console.log(`[db] background lane ON: statements from outside any request go to platinum-cp-bg-${process.pid} (${BACKGROUND_DB_MAX})`);
+  }
+  setBackgroundLane(on ? backgroundClient : null, inRequestScope);
+}
+
 // POOL FLOOR. postgres.js opens connections lazily and closes them after
 // idle_timeout (30 s), so a quiet control plane meets every burst with cold
 // connections — and a cold connection to a remote Postgres costs TCP + TLS +
@@ -437,7 +451,8 @@ export function makeClient(dbUrl: string, max: number, applicationName: string, 
  * read a second time: a 15 s aggregate on the admin client costs 30.
  *
  * The background readers do not hedge either: the billing loops' client
- * (billingReadDb.ts) and the status page's (status.ts statusDb). Nobody waits on
+ * (billingReadDb.ts), the status page's (status.ts statusDb) and the spend
+ * guard's (spendGuardReadDb.ts, one connection today). Nobody waits on
  * their reads, and their slow ones are slow because they read a lot from disk,
  * so a second send only reads it all again beside the first. Prod 2026-11-10,
  * 6 h: 77 hedges, 39 of them the watermark close-out's candidate scan
@@ -445,7 +460,7 @@ export function makeClient(dbUrl: string, max: number, applicationName: string, 
  * 13 the status page's volume read and 6 a billing sentinel count; a snapshot of
  * the database showed both copies of the scan reading at once.
  */
-const BACKGROUND_READERS = /^platinum-cp-(billing|status)-/;
+const BACKGROUND_READERS = /^platinum-cp-(billing|status|spendguard)-/;
 export function hedgesFor(max: number, applicationName: string): boolean {
   return max > 1 && !BACKGROUND_READERS.test(applicationName);
 }
@@ -497,7 +512,7 @@ async function assertPoolFitsServer(): Promise<void> {
     if (ours > budget) {
       console.error(
         `[db] CRITICAL: pool oversubscribed. This CP may open ${ours} connections ` +
-        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1 + sweep=${SWEEP_DB_MAX} + status=${STATUS_DB_MAX} + billing-read=${BILLING_READ_DB_MAX} + admin-read=${ADMIN_READ_DB_MAX} + prewarm-read=${PREWARM_READ_DB_MAX} + catalog=${CATALOG_DB_MAX} + usage-read=${USAGE_READ_DB_MAX} + retention=${RETENTION_DB_MAX} + vol-loops=${VOL_LOOP_DB_MAX} + live-poll=${LIVE_POLL_DB_MAX}) but the server allows ` +
+        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1 + sweep=${SWEEP_DB_MAX} + status=${STATUS_DB_MAX} + billing-read=${BILLING_READ_DB_MAX} + admin-read=${ADMIN_READ_DB_MAX} + prewarm-read=${PREWARM_READ_DB_MAX} + catalog=${CATALOG_DB_MAX} + usage-read=${USAGE_READ_DB_MAX} + spend-guard=${SPEND_GUARD_DB_MAX} + retention=${RETENTION_DB_MAX} + vol-loops=${VOL_LOOP_DB_MAX} + live-poll=${LIVE_POLL_DB_MAX}) but the server allows ` +
         `${maxConn} total, ${usable} non-superuser. Exhausting them makes PgBouncer ` +
         `fail its auth refresh and serve the READ-ONLY REPLICA, which surfaces as ` +
         `"cannot execute INSERT in a read-only transaction" on every write — not as ` +

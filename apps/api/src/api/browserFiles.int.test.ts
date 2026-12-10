@@ -62,12 +62,22 @@ let writeMs = 0;
 const staged = new Map<string, Uint8Array>();
 /** An upload's parts as written, and the part count of each join. */
 const partFiles = new Map<string, Uint8Array>();
+/** The guest's free disk the parts step reports (KB); undefined = not reported. */
+let guestFreeKb: number | undefined;
+/** Part writes the guest has begun (each reads its whole range first, then takes `writeMs`). */
+let partWritesStarted = 0;
 const joins: number[] = [];
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const answer = (o: object) => ({ ok: true, exit_code: (o as any).ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
 const realInvm = await import('../invmAgent');
+// Taken before mock.module, which rebinds the module's exports (realInvm's included) to the mock's.
+const realMaxWrite = realInvm.maxWriteFilePayloadBytes;
+/** The transport's single write the guest steps see (null: the real one; the load lane runs 128 MiB). */
+let writeMax: number | null = null;
+const oneWrite = () => writeMax ?? realMaxWrite();
 mock.module('../invmAgent', () => ({
   ...realInvm,
+  maxWriteFilePayloadBytes: oneWrite,
   execInvm: async (sandboxId: string, cmd: string[]) => {
     if (cmd[0] === 'node' && cmd[2] === FILES_GUEST_SCRIPT) {
       guestSteps.push({ sandboxId, argv: cmd.slice(3) });
@@ -87,7 +97,7 @@ mock.module('../invmAgent', () => ({
       if (mode === 'remove') return answer(which.delete(rest[0]!) ? { ok: true } : { ok: false, code: 'not_found', error: 'no such file' });
     }
     // An upload over one transport write: the parts directory, then the join (files.ts writeInParts).
-    if (cmd[0] === 'sh' && cmd[3] === 'mkdir') return answer({ ok: true });
+    if (cmd[0] === 'sh' && cmd[3] === 'mkdir') return answer({ ok: true, ...(guestFreeKb === undefined ? {} : { free_kb: guestFreeKb }) });
     if (cmd[0] === 'sh' && cmd[3] === 'join') {
       const [dest, , ...names] = cmd.slice(4);
       const bufs = names.map((n) => partFiles.get(n));
@@ -108,11 +118,12 @@ mock.module('../invmAgent', () => ({
     return { size: b.length, mode: 0o644, body: new Blob([b]).stream(), stream: new Blob([b]).stream(), returned: b.length, eof: true };
   },
   writeFileStream: async (sid: string, path: string, body: ReadableStream<Uint8Array>, size: number) => {
+    if (path.startsWith('/var/lib/pt-browser-files/parts/')) partWritesStarted++;
     const b = new Uint8Array(await new Response(body).arrayBuffer());
     await Bun.sleep(writeMs);
     expect(b.length).toBe(size);
     // No single write is over what the host transport carries.
-    expect(size).toBeLessThanOrEqual(realInvm.maxWriteFilePayloadBytes());
+    expect(size).toBeLessThanOrEqual(oneWrite());
     if (path.startsWith('/var/lib/pt-browser-files/parts/')) { partFiles.set(path, b); return { ok: true, size }; }
     disk(sid).uploads.set(path.slice(path.lastIndexOf('/') + 1), b);
     return { ok: true, size };
@@ -344,6 +355,44 @@ dbTest('a browser started from a sealed profile: its downloads are served only w
   expect((await json(orgA, 'GET', `/v1/browsers/${c.id}/downloads`)).body.code).toBe('profile_sealed');
 });
 
+dbTest('the downloads refusal follows the browser\'s seal, not its profile\'s row: a mark from a load or a save, and a sealed profile deleted since', async () => {
+  const refused = async (id: string) => {
+    for (const path of [`/v1/browsers/${id}/downloads`, `/v1/browsers/${id}/downloads/Cookies`]) {
+      const r = await json(orgA, 'GET', path);
+      expect([path, r.status, r.body.code]).toEqual([path, 403, 'profile_sealed']);
+    }
+  };
+  // (a) Started from no profile, then marked: as load-profile of a sealed profile, or a save into one, marks it.
+  const plain = await newBrowser({ name: 'files-marked' });
+  disk(plain.sandbox_id).downloads.set('Cookies', PDF);
+  expect((await json(orgA, 'GET', `/v1/browsers/${plain.id}/downloads`)).status).toBe(200);
+  await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${plain.id}`;
+  await refused(plain.id);
+  // (b) Started from a profile sealed since (marked at the seal), then the profile is deleted.
+  const q = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-sealed-deleted' });
+  const c = await newBrowser({ name: 'files-sealed-deleted', profile_id: q.body.id });
+  disk(c.sandbox_id).downloads.set('Cookies', PDF);
+  expect((await json(orgA, 'PATCH', `/v1/browsers/profiles/${q.body.id}`, { exportable: false })).status).toBe(200);
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${q.body.id}`)).status).toBe(200);
+  await refused(c.id);
+  // (c) Its profile sealed in another region (no mark here), then deleted before this browser was asked.
+  const r = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-sealed-elsewhere' });
+  const d = await newBrowser({ name: 'files-sealed-elsewhere', profile_id: r.body.id });
+  disk(d.sandbox_id).downloads.set('Cookies', PDF);
+  await pg`UPDATE browser_profiles SET exportable = false WHERE id = ${r.body.id}`;
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${d.id}`)[0].sealed_at).toBeNull();
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${r.body.id}`)).status).toBe(200);
+  await refused(d.id);
+  // Never read from the guest.
+  for (const b of [plain, c, d]) expect(guestSteps.filter((g) => g.sandboxId === b.sandbox_id && g.argv.some((x) => x.includes('Cookies')))).toEqual([]);
+  // An exportable profile deleted leaves its browsers' downloads served.
+  const e = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'files-open-deleted' });
+  const f = await newBrowser({ name: 'files-open-deleted', profile_id: e.body.id });
+  disk(f.sandbox_id).downloads.set('x.pdf', PDF);
+  expect((await json(orgA, 'DELETE', `/v1/browsers/profiles/${e.body.id}`)).status).toBe(200);
+  expect((await json(orgA, 'GET', `/v1/browsers/${f.id}/downloads`)).status).toBe(200);
+});
+
 dbTest('two uploads at once cannot both pass the browser\'s total', async () => {
   const b = await newBrowser({ name: 'files-upload-race' });
   disk(b.sandbox_id).uploads.set('filler.bin', new Uint8Array(1));
@@ -378,6 +427,71 @@ dbTest('an upload over one transport write goes up in parts and lands whole, byt
   expect(l.body.max_file_bytes).toBe(100 * 2 ** 20);
 }, 60_000);
 
+/** A request body that sends `bytes` in 64 KiB chunks, holding everything from `holdAt` on until `release()` answers true (or 3 s). */
+const heldBody = (bytes: Uint8Array, holdAt: number, release: () => boolean, endAt = bytes.length) => new ReadableStream<Uint8Array>({
+  async start(controller) {
+    const send = (from: number, to: number) => { for (let i = from; i < to; i += 65536) controller.enqueue(bytes.slice(i, Math.min(to, i + 65536))); };
+    send(0, holdAt);
+    for (let t = 0; t < 60 && !release(); t++) await Bun.sleep(50);
+    send(holdAt, endAt);
+    controller.close();
+  },
+});
+
+dbTest('a raw upload over one transport write sends its first part to the guest while the rest of the body still arrives', async () => {
+  const b = await newBrowser({ name: 'files-overlap' });
+  const one = realInvm.maxWriteFilePayloadBytes();
+  const big = noise(one + 3 * 2 ** 20);
+  let firstPartWhileReceiving = false;
+  const body = heldBody(big, one, () => (firstPartWhileReceiving = partFiles.size > 0));
+  const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=ov.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
+  expect(res.status).toBe(201);
+  expect(await res.json()).toMatchObject({ name: 'ov.bin', size: big.length, sha256: sha(big) });
+  expect(sha(disk(b.sandbox_id).uploads.get('ov.bin')!)).toBe(sha(big));
+  expect(firstPartWhileReceiving).toBe(true);
+  expect(partFiles.size).toBe(0);
+}, 60_000);
+
+dbTest('with the transport\'s single write raised to 128 MiB (the load lane), a raw upload over 16 MiB still sends a 16 MiB part to the guest while the rest of the body arrives', async () => {
+  const b = await newBrowser({ name: 'files-overlap-wide' });
+  const part = 16 * 2 ** 20;
+  const big = noise(part + 4 * 2 ** 20);
+  let firstPartWhileReceiving = false;
+  const joinsBefore = joins.length;
+  writeMax = 128 * 2 ** 20 - 4096;
+  try {
+    const body = heldBody(big, part, () => (firstPartWhileReceiving = partFiles.size > 0));
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=wide.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ name: 'wide.bin', size: big.length, sha256: sha(big) });
+    expect(sha(disk(b.sandbox_id).uploads.get('wide.bin')!)).toBe(sha(big));
+    expect(firstPartWhileReceiving).toBe(true);
+    // This upload's own join, of its two 16 MiB-at-most parts.
+    expect(joins.length).toBe(joinsBefore + 1);
+    expect(joins.at(-1)).toBe(2);
+    expect(partFiles.size).toBe(0);
+  } finally { writeMax = null; }
+}, 60_000);
+
+dbTest('a raw upload over one transport write whose body ends short is a length mismatch, and no part is left behind, not even one still being written', async () => {
+  const b = await newBrowser({ name: 'files-overlap-short' });
+  const one = realInvm.maxWriteFilePayloadBytes();
+  const big = noise(one + 3 * 2 ** 20);
+  const started = partWritesStarted;
+  writeMs = 300;
+  try {
+    // The body ends short while the guest is still writing part 0.
+    const body = heldBody(big, one, () => partWritesStarted > started, one + 2 ** 20);
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=short.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
+    expect(res.status).toBe(400);
+    expect((await res.json() as { code: string }).code).toBe('content_length_mismatch');
+    expect(partWritesStarted).toBeGreaterThan(started);
+    await Bun.sleep(400);
+    expect(disk(b.sandbox_id).uploads.has('short.bin')).toBe(false);
+    expect(partFiles.size).toBe(0);
+  } finally { writeMs = 0; }
+}, 60_000);
+
 dbTest('a multipart upload of a file over a few hundred KB completes (its byte range stops before the body ends)', async () => {
   const b = await newBrowser({ name: 'files-multipart-2mb' });
   const pdf = noise(2 * 2 ** 20);
@@ -388,3 +502,19 @@ dbTest('a multipart upload of a file over a few hundred KB completes (its byte r
   expect(await res.json()).toMatchObject({ name: 'scan 2026.pdf', size: pdf.length, sha256: sha(pdf) });
   expect(sha(disk(b.sandbox_id).uploads.get('scan 2026.pdf')!)).toBe(sha(pdf));
 }, 30_000);
+
+dbTest('an upload the browser has no disk for is refused up front with the numbers (507), and nothing is written', async () => {
+  const b = await newBrowser({ name: 'files-disk-full' });
+  const big = noise(realInvm.maxWriteFilePayloadBytes() + 2 ** 20);
+  guestFreeKb = 10 * 1024; // 10 MB free
+  try {
+    const before = partFiles.size;
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=big2.bin`, { body: big, headers: { 'content-length': String(big.length) } });
+    expect(res.status).toBe(507);
+    const body = await res.json() as any;
+    expect(body.code).toBe('browser_disk_full');
+    expect(body.error).toMatch(/has 10 MB free/);
+    expect(partFiles.size).toBe(before);
+    expect(disk(b.sandbox_id).uploads.has('big2.bin')).toBe(false);
+  } finally { guestFreeKb = undefined; }
+}, 60_000);

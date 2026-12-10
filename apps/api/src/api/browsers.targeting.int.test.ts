@@ -249,7 +249,7 @@ dbTest('re-review 2: an exit in another AS is not handed out (502 proxy_exit_asn
     const [b0, s0] = [await liveBrowsers(), await liveSandboxes()];
     lookup = { ip: '198.51.100.40', country: 'US', timezone: 'America/New_York', org: 'AS701 Verizon Business' };
     const bad = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', asn: 7922 } });
-    expect([bad.status, bad.body.code]).toEqual([502, 'proxy_exit_asn_mismatch']);
+    expect([bad.status, bad.body.code]).toEqual([500, 'proxy_exit_asn_mismatch']);
     expect(bad.body.error).toContain('AS701, not AS7922');
     // The browser failed and its sandbox is gone, as for a dead exit.
     expect([await liveBrowsers(), await liveSandboxes()]).toEqual([b0, s0]);
@@ -269,7 +269,7 @@ dbTest('re-review 2: strict_target refuses an exit the lookup places outside the
   const [b0, s0] = [await liveBrowsers(), await liveSandboxes()];
   lookup = { ip: '198.51.100.42', country: 'US', timezone: 'America/Chicago', city: 'Dallas', region: 'Texas' };
   const strict = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', city: 'Austin', strict_target: true } });
-  expect([strict.status, strict.body.code]).toEqual([502, 'proxy_exit_outside_target']);
+  expect([strict.status, strict.body.code]).toEqual([500, 'proxy_exit_outside_target']);
   expect(strict.body.error).toContain('Dallas, Texas');
   expect(sandboxCreate()!.body.network).toEqual({ residential_proxy: { country: 'us', city: 'Austin', strict_target: true } });
   expect([await liveBrowsers(), await liveSandboxes()]).toEqual([b0, s0]);
@@ -354,7 +354,7 @@ dbTest('exit race on: a targeted race keeps the exit inside the target and recor
     answers = [{ ip: '198.51.100.72', asn: 701 }, { ip: '198.51.100.73', asn: 3356 }, { ip: '198.51.100.74', asn: 701 }, { ip: '198.51.100.75', asn: 701 }];
     const t0 = Date.now();
     const bad = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', asn: 7922 } });
-    expect([bad.status, bad.body.code]).toEqual([502, 'proxy_exit_asn_mismatch']);
+    expect([bad.status, bad.body.code]).toEqual([500, 'proxy_exit_asn_mismatch']);
     expect(bad.body.error).toContain('not AS7922');
     expect(bad.body.error).toContain('4 tried');
     expect(Date.now() - t0).toBeLessThan(10_000);

@@ -281,6 +281,7 @@ A volume bills for the data it stores, its history included, until you delete it
 ## See also
 
 - [Volume files and S3](volumes-files.md): read and write files without a sandbox, use any S3 client, sync a bucket
+- [Mount a volume on your machine](volumes-mount.md): a volume as a folder on Linux or macOS
 - [Volume history](volumes-history.md): browse versions, tag, restore and fork
 - [Snapshots](snapshots.md): point-in-time copies of a sandbox's own disk
 - [CLI](cli.md): every `pt vol` command

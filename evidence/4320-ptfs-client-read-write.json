@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "ptfs-client-read-write",
+  "pr": 4320,
+  "commit": "8d54dbe2fde9896b23d15c795a21fa89ff586e04",
+  "claim": "ptfs 0.2 mounts a shared volume read-write and keeps local changes across an older listing and a failed unlink: 2 of 2 write-back regression tests pass, 0 of 2 before the fixes.",
+  "rollback": "Revert this PR: clients/ptfs returns to the 0.1 read-only client; parts 1 and 2 are unaffected.",
+  "metrics": [
+    {
+      "name": "write-back regression tests passing (TestFolderRenameSurvivesAnOlderListing, TestFailedUnlinkKeepsPendingWrites)",
+      "unit": "count",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd clients/ptfs && go test -count=1 -run 'TestFolderRenameSurvivesAnOlderListing|TestFailedUnlinkKeepsPendingWrites' . on commit 8d54dbe2f (after: ok) and with main.go, tree.go and volume.go from c034b02b8^ (the client before #4132's review fixes; before: both fail)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "clients/ptfs/ptfs_test.go",
+      "kind": "unit",
+      "command": "cd clients/ptfs && go vet ./... && go test -race -count=1 ./... on commit 8d54dbe2f (ok, 24 tests, against the in-process files API fake in fake_test.go)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main.go, tree.go and volume.go from before the review fixes: TestFolderRenameSurvivesAnOlderListing fails (an older listing dropped a renamed folder's file) and TestFailedUnlinkKeepsPendingWrites fails (the write was dropped: volume has old)"
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "the e2e stack from part 4 (clients/ptfs/e2e/start.sh, a temporary untracked copy, scratch Postgres) on commit 8d54dbe2f, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8d54dbe2fde9896b23d15c795a21fa89ff586e04",
+      "detail": "volume.mount_ops PASS on the local e2e stack over a real sharedfs metad; it checks the files-API surface this client relies on",
+      "source": "python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "kernel mounts of this client (posix.sh, bench.sh)",
+      "why": "the e2e scripts arrive in part 4 and the machine used for the split has no fusermount and no macOS; part 4's evidence carries #4132's measured POSIX and benchmark numbers on the same client code"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "not run for this split; the giga check volume.mount_ops runs on the lane with the release"
+    },
+    {
+      "what": "live-dev eval",
+      "why": "Development does not serve part 1's routes until it merges, and this client reaches users through part 4"
+    }
+  ],
+  "links": ["clients/ptfs/ptfs_test.go", "clients/ptfs/fake_test.go"]
+}

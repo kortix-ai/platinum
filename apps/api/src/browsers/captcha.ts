@@ -44,14 +44,15 @@ import {
 } from '../config';
 import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
-import type { CaptchaMode, CaptchaSettings, ManualSolveBody } from './captchaBody';
+import { RECOVER_LADDER, type CaptchaMode, type CaptchaSettings, type ManualSolveBody } from './captchaBody';
+import type { PlatformAutoConfig } from './platformAuto';
 import {
   CAPTCHA_TYPES, IP_BOUND_TYPES, NEEDS_PROXY, SolverError, createTask, priceKey, solverBalance, solverConfigured, taskResult,
   type CaptchaType, type Challenge, type Solution, type SolverCode,
 } from './captchaSolver';
 import type { ProxyView, Upstream } from './proxy';
 import type { AutoState } from './auto';
-import { CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_JS, CAPTCHA_CONFIG, captchaAgentInstallCmd, captchaOnceCmd } from './image';
+import { CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_JS, CAPTCHA_CONFIG, captchaAgentClaimCmd, captchaAgentIdleCmd, captchaAgentInstallCmd, captchaOnceCmd } from './image';
 
 // ── settings ────────────────────────────────────────────────────────────────
 
@@ -405,11 +406,13 @@ let HOLD_MS = 25_000;
 /** Test-only: how long a call holds the agent open. */
 export function __setCaptchaHoldForTests(ms: number | null): void { HOLD_MS = ms ?? 25_000; }
 /**
- * How long to wait before asking the solver about a task again, by the task's age: every second while it is young
- * (most solves end within 30 s, and each second of polling lag is a second the page waits), then every 3 s. The
- * solver answers at most 120 asks per task and keeps a result 5 minutes: 30 asks, then 90 more over the rest.
+ * How far apart two asks about a task start, at least, by the task's age: half a second for its first 10 s (a Turnstile
+ * is ready in about 1.5 s), a second until 30 s (most solves end by then), then 3.5 s. The solver answers at most 120
+ * asks per task and keeps a result 5 minutes: 20 + 20 + 78 = 118 asks at most. The solver we use holds an ask until the
+ * task is ready, up to ~5.5 s (Dev, 2026-12-07: asks answered `ready` 1.1 to 4.4 s after they were sent), so an ask it
+ * held that long is followed by the next at once (follow); the cadence matters only for one that answers at once.
  */
-export const pollDelayMs = (ageMs: number): number => (ageMs < 30_000 ? 1000 : 3000);
+export const pollDelayMs = (ageMs: number): number => (ageMs < 10_000 ? 500 : ageMs < 30_000 ? 1000 : 3500);
 /** The solver keeps a result for 5 minutes: a pending row older than this has none to fetch. */
 const PENDING_MAX_MS = 6 * 60_000;
 
@@ -495,11 +498,21 @@ export async function settleSolved(id: string, solution: Solution, now: Date = n
   return true;
 }
 
-/** Asks the solver about a row's task until it ends or `untilMs`. */
-async function follow(row: SolveRow, untilMs: number): Promise<SolveOutcome> {
+/**
+ * Asks the solver about a row's task until it ends or `untilMs`. Asks are paced from the start of one to the start of
+ * the next (pollDelayMs), never from an answer: the solver holds an ask until the task is ready, so a held ask is
+ * followed by the next one at once and a ready task is seen the moment it is ready, not up to a delay later. `askNow`:
+ * a task just made is asked about at once (that ask too is held until the task is ready); a task an earlier call
+ * followed waits a delay first, as before, so the asks stay within the solver's 120 per task.
+ */
+async function follow(row: SolveRow, untilMs: number, askNow = false): Promise<SolveOutcome> {
   const type = row.type as CaptchaType;
+  const born = new Date(row.createdAt).getTime();
+  let next = askNow ? Date.now() : Date.now() + pollDelayMs(Date.now() - born);
   for (let i = 0; Date.now() < untilMs; i++) {
-    await sleep(pollDelayMs(Date.now() - new Date(row.createdAt).getTime()));
+    if (next > Date.now()) await sleep(next - Date.now());
+    const sent = Date.now();
+    next = sent + pollDelayMs(sent - born);
     let st;
     try { st = await taskResult(type, row.taskId!); }
     catch (e) {
@@ -572,7 +585,7 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
   await db.update(browserCaptchaSolves).set({ taskId: task.taskId || null, updatedAt: new Date() }).where(eq(browserCaptchaSolves.id, r.id));
   if (task.solution) { await settleSolved(r.id, task.solution); return outcomeOf(r.id); }
   const [row] = await db.select().from(browserCaptchaSolves).where(eq(browserCaptchaSolves.id, r.id)).limit(1);
-  return follow(row, Date.now() + HOLD_MS);
+  return follow(row, Date.now() + HOLD_MS, true);
 }
 
 /** The agent asks again about a pending solve. */
@@ -629,15 +642,23 @@ export function startCaptchaLoops(): void {
 
 // ── the agent's own reports ─────────────────────────────────────────────────
 
+/** What the agent passes in the browser itself and never asks the solver for: DataDome's "slide right"
+ *  CAPTCHA (the slide rung). Reported and kept as free rows, never a solver type (ChallengeBody). */
+export const AGENT_ONLY_TYPES = ['datadome'] as const;
+
 export const AgentEventBody = z.object({
   event: z.enum(['captcha.detected', 'captcha.solved', 'captcha.failed']),
-  type: z.enum(CAPTCHA_TYPES),
+  type: z.enum([...CAPTCHA_TYPES, ...AGENT_ONLY_TYPES]),
   url: S(4096),
   method: z.enum(['waited']).optional(),
   ms: z.number().int().min(0).max(3_600_000).optional(),
   // A free pass the click rung earned: how many clicks on the challenge page's checkbox it took.
   clicks: z.number().int().min(0).max(10).optional(),
-  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated']).optional(),
+  // The rung that earned a free pass (the agent's ladder): the slide's (DataDome's slider, dragged in the
+  // browser) is said in the webhook; the wait's and the click's are as before (`clicks` says the click's).
+  rung: z.enum(['wait', 'click', 'slide']).optional(),
+  // passed_meanwhile: a solve carried to a widget that passed by itself meanwhile (guest/captcha-agent.cjs land): not used.
+  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated', 'passed_meanwhile', 'slide_rejected']).optional(),
   solve_id: S(64).optional(),
   reason: S(300).optional(),
 });
@@ -654,7 +675,7 @@ function allowReport(id: string, now = Date.now()): boolean {
   return ++w.n <= REPORTS_PER_MINUTE;
 }
 
-/** A free pass (the wait rung, or the click rung: `clicks`) is kept as a row of its own, for the encounter counts;
+/** A free pass (the wait rung, the click rung: `clicks`, or the slide rung: `rung`) is kept as a row of its own, for the encounter counts;
  *  it is never billed. The rest are events only. */
 async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>): Promise<void> {
   const host = hostOf(ev.url);
@@ -663,11 +684,22 @@ async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>):
     const id = `cap_${ulid()}`;
     await db.insert(browserCaptchaSolves).values({ id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ev.type, host,
       mode: b.captcha.solve, status: 'passed', latencyMs: ev.ms ?? null, settledAt: new Date() });
-    emit(b, 'browser.captcha_solved', { solve_id: id, type: ev.type, host, mode: b.captcha.solve, method: 'waited', price_usd: 0, ...(ev.clicks ? { clicks: ev.clicks } : {}) });
+    emit(b, 'browser.captcha_solved', { solve_id: id, type: ev.type, host, mode: b.captcha.solve, method: 'waited', price_usd: 0, ...(ev.clicks ? { clicks: ev.clicks } : {}),
+      ...(ev.rung === 'slide' ? { rung: 'slide' } : {}) });
     return;
   }
   if (ev.event === 'captcha.failed' && ev.code) {
-    emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+    // A solve the agent dropped because its page went away (page_navigated), or carried to a widget that had passed by
+    // itself meanwhile (passed_meanwhile): its row says so. It stays solved and billed (the solver charged for it); the
+    // code is what tells a paid solve that was used from one that was not.
+    if ((ev.code === 'page_navigated' || ev.code === 'passed_meanwhile') && ev.solve_id) {
+      await db.update(browserCaptchaSolves).set({ errorCode: ev.code, updatedAt: new Date() })
+        .where(and(eq(browserCaptchaSolves.id, ev.solve_id), eq(browserCaptchaSolves.browserId, b.id), eq(browserCaptchaSolves.status, 'solved')));
+    }
+    // The widget did pass (free, browser.captcha_solved): no captcha_failed for it, only the solve's row says it was unused.
+    if (ev.code !== 'passed_meanwhile') {
+      emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+    }
   }
 }
 
@@ -728,6 +760,44 @@ export const captchaGuestRoute = new Hono()
     if (b) await agentReport(b, p.data);
     return c.json({ ok: true });
   })
+  // First-page block recovery (blockRecovery.ts): the site refused the browser's exit; the answer comes
+  // once one switch was made (a new checked exit, or the host direct where the org allows it), or why not.
+  .post(`${GUEST_PREFIX}/recover`, async (c) => {
+    const b = withCaptcha(c.get('captchaBrowser' as never) as GuestBrowser);
+    if (!b) return c.json({ error: 'this browser was created without captcha', code: 'captcha_off' }, 409);
+    const { RecoverBody, recoverFromBlock } = await import('./blockRecovery');
+    const p = RecoverBody.safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
+    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many reports for this browser', code: 'rate_limited' }, 429); }
+    return c.json(await recoverFromBlock(b, p.data));
+  })
+  // The page after a switch: passed or blocked again. The route is remembered for the org and host,
+  // only for the host this browser switched for (blockRecovery.ts recoveryResult).
+  .post(`${GUEST_PREFIX}/recover/result`, async (c) => {
+    const b = withCaptcha(c.get('captchaBrowser' as never) as GuestBrowser);
+    if (!b) return c.json({ error: 'this browser was created without captcha', code: 'captcha_off' }, 409);
+    const { RecoverResultBody, recoveryResult } = await import('./blockRecovery');
+    const p = RecoverResultBody.safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
+    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many reports for this browser', code: 'rate_limited' }, 429); }
+    const kept = await recoveryResult(b, p.data.url, p.data.ok);
+    return kept ? c.json({ ok: true }) : c.json({ error: 'no switch of this browser was made for that host', code: 'no_change' }, 409);
+  })
+  // The platform rung (platformAuto.ts): the page after a switch passed or was refused again; a pass is remembered for
+  // the org and host, a refusal of the remembered platform forgets it. Only for a browser created with the rung.
+  .post(`${GUEST_PREFIX}/platform`, async (c) => {
+    const b = withCaptcha(c.get('captchaBrowser' as never) as GuestBrowser);
+    if (!b) return c.json({ error: 'this browser was created without captcha', code: 'captcha_off' }, 409);
+    if (!b.captcha.platform_auto) return c.json({ error: 'this browser was created without the platform rung', code: 'platform_auto_off' }, 409);
+    const { PlatformResultBody, rememberPlatform } = await import('./platformAuto');
+    const p = PlatformResultBody.safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
+    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many reports for this browser', code: 'rate_limited' }, 429); }
+    const host = hostOf(p.data.url);
+    if (!host) return c.json({ error: 'url has no host', code: 'bad_request' }, 400);
+    await rememberPlatform(b.orgId, host, p.data.platform, p.data.ok);
+    return c.json({ ok: true });
+  })
   // mode "auto" (auto.ts): the agent's verdict blocked a page; the answer is the browser's next
   // egress, applied before it answers ("reload"), or why there is none.
   .post(`${GUEST_PREFIX}/egress`, async (c) => {
@@ -776,24 +846,96 @@ export const captchaGuestRoute = new Hono()
 /** How long the create waits for the agent to say it runs. */
 const AGENT_READY_WAIT_S = 20;
 
+/** The agent's config (guest/captcha-agent.cjs): where it asks, its token, how it solves; `nonce`, a
+ *  warm-pool claim's, which the agent names in its start line (startPreinstalledCaptchaAgent). */
+function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; ladder?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
+  let wait: Record<string, unknown> = {};
+  try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
+  // A clicking browser's Turnstile wait is its click window (guest/captcha-agent.cjs waitFor), written out whole: an agent
+  // from before turnstile_click (a warm pool's, placed before a deploy and only handed this config at its claim) reads
+  // only `turnstile`, and would otherwise lose the free click.
+  if (s?.click && s.solve === 'auto' && typeof wait.turnstile_click === 'number') {
+    wait = { ...wait, turnstile: Math.max(Number(wait.turnstile) || 0, wait.turnstile_click) };
+  }
+  // `egress`: an auto browser's egress at start; the agent then watches every page for blocks
+  // (auto.ts) and resets Chromium's connections after a change. Absent for a fixed egress.
+  const egress = auto && auto.egress !== 'fixed' ? auto.egress : undefined;
+  // `recover`: first-page block recovery (blockRecovery.ts), never beside auto's own egress ladder.
+  // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
+  // `slide`: the auto ladder's slide rung on DataDome's "slide right" CAPTCHA (captchaSlideEnabled at create).
+  // `carry`: the agent's carry of a solve whose page went away (captchaCarryEnabled at create).
+  const recover = !!opts.recover && !!s && !egress;
+  // `recover_switches`, `recover_budget_ms`: recovery's exit ladder (browserBlockLadder, blockRecovery.ts); absent,
+  // the agent takes one exit per site, as before.
+  const ladder = recover && !!opts.ladder;
+  return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
+    ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(s?.slide && s.solve === 'auto' ? { slide: true } : {}),
+    ...(s?.carry && s.solve === 'auto' ? { carry: true } : {}),
+    ...(egress ? { egress, reset_sockets: true } : {}),
+    ...(recover ? { recover: true } : {}), ...(ladder ? { recover_switches: RECOVER_LADDER.switches, recover_budget_ms: RECOVER_LADDER.budgetMs } : {}),
+    ...(opts.nonce ? { nonce: opts.nonce } : {}),
+    // `platform_auto`: the platform rung (browsers/platformAuto.ts), for a browser created with it.
+    ...(s?.platform_auto && opts.platformAuto ? { platform_auto: opts.platformAuto } : {}) });
+}
+
+// ── a warm pool's browser: the agent ahead of its config ────────────────────
+
+/** How long a fill waits for the agent it put in place to say it idles (the supervisor's loop looks each second). */
+const AGENT_IDLE_WAIT_S = 8;
+/** How long a claim waits for the idle agent to start on its config: it reads it at once (a few ms). */
+const AGENT_CLAIM_WAIT_MS = 5_000;
+
+/**
+ * A warm-pool fill of an org that may ask for CAPTCHA solving (browsers/service.ts fillPoolBrowser): the
+ * agent goes in before the browser has an owner, with no config and no token (image.ts
+ * captchaAgentIdleCmd), and the supervisor runs it idle: it waits for a config and touches nothing of
+ * the browser meanwhile. A claim with CAPTCHA solving then only writes the config
+ * (startPreinstalledCaptchaAgent), instead of the agent, its config, the supervisor's next look and a
+ * node start. True when the agent idles; false leaves the browser as any other (a claim installs the
+ * agent the regular way).
+ */
+export async function preinstallCaptchaAgent(sandboxId: string): Promise<boolean> {
+  try {
+    await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);
+    const r = await execInvm(sandboxId, captchaAgentIdleCmd(AGENT_IDLE_WAIT_S), AGENT_IDLE_WAIT_S * 1000 + 15_000);
+    return (r?.exit_code ?? 1) === 0;
+  } catch { return false; }
+}
+
+/**
+ * A warm-pool claim's CAPTCHA solving on a browser whose agent idles (preinstallCaptchaAgent): writes the
+ * config, the token in it, beside its place (root's, 0600), then puts it in place and waits for the
+ * agent's start line naming this claim's nonce (image.ts captchaAgentClaimCmd). 'absent': no idle agent
+ * there (nothing written stays), and the caller installs it the regular way (installCaptchaAgent). An
+ * agent that does not start is the regular install's failure: browser_captcha_failed.
+ */
+export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId: string, token: string, s: CaptchaSettings,
+  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
+  const nonce = browserId.slice(-12) + Date.now().toString(36);
+  let code = -1;
+  try {
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, ladder: opts.ladder, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
+    const r = await execInvm(sandboxId, captchaAgentClaimCmd(nonce, AGENT_CLAIM_WAIT_MS), AGENT_CLAIM_WAIT_MS + 15_000);
+    code = r?.exit_code ?? -1;
+  } catch { /* reported below */ }
+  if (code === 0) return 'started';
+  if (code === 5) return 'absent';
+  throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+}
+
 /**
  * Puts the agent and its config into the guest, root's (the config 0600: the token stays out of
  * the browser user's reach), and proves the supervisor runs it (image.ts captchaAgentInstallCmd).
  * The agent goes first, so the supervisor's loop never starts the config without it.
  */
-export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null): Promise<void> {
-  let wait: Record<string, unknown> = {};
-  try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
-  // `egress`: an auto browser's egress at start; the agent then watches every page for blocks
-  // (auto.ts) and resets Chromium's connections after a change. Absent for a fixed egress.
-  const egress = auto && auto.egress !== 'fixed' ? auto.egress : undefined;
-  // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
-  const config = JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
-    ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(egress ? { egress, reset_sockets: true } : {}) });
+export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null,
+  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
+  const config = agentConfig(token, s, auto, { recover: opts.recover, ladder: opts.ladder, platformAuto: opts.platformAuto });
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);
-    await writeFile(sandboxId, CAPTCHA_CONFIG, Buffer.from(config), 0o600, 30_000);
+    // Beside its place, moved in by the command (never half-written where an agent already running reads it).
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(config), 0o600, 30_000);
     const r = await execInvm(sandboxId, captchaAgentInstallCmd(AGENT_READY_WAIT_S), AGENT_READY_WAIT_S * 1000 + 15_000);
     ok = (r?.exit_code ?? 1) === 0;
   } catch { /* reported below */ }

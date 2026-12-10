@@ -1,0 +1,94 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "replay-from-mark",
+  "pr": 4241,
+  "commit": "4eceb1fa0ddbdae0c480121be10065976196218a",
+  "claim": "A crash cut's journal replays from the last cut's mark, not the log tail: over 40 cuts on real ext4, log blocks replayed 10138 -> 2817 and replay time 148.8 -> 66.2 ms, images byte-identical.",
+  "metrics": [
+    {
+      "name": "journal log blocks replayed over 40 crash cuts (whole replay vs from the mark)",
+      "unit": "blocks",
+      "before": 10138,
+      "after": 2817,
+      "n": 3,
+      "where": "local",
+      "source": "jang rig 2026-12-07, unit test on real kernel ext4 (loop mount, 4 MiB journal, commit=1), not a soak: sudo PT_VOLFS_TEST_HELPER=pt-volfs ./volimg.test -test.run '^TestJournalReplayFromAMarkIsTheWholeReplay$' at 57e054e6c (this PR plus the logging), 3 runs; totals line, median of runs: whole 10138 (9988, 10138, 10161), from the mark 2817 (2780, 2817, 2843); helper's replayed count"
+    },
+    {
+      "name": "journal replay time summed over 40 crash cuts (whole replay vs from the mark)",
+      "unit": "ms",
+      "before": 148.8,
+      "after": 66.2,
+      "n": 3,
+      "where": "local",
+      "source": "same 3 runs: totals line, median of runs: whole 148.8 (147.4, 148.8, 151.3), from the mark 66.2 (65.7, 66.2, 66.3); each time runs from the helper's start through the replay and the image open, and for the mark also laying back the carried blocks; the copy of the cut is not counted"
+    },
+    {
+      "name": "median journal replay time per crash cut (whole replay vs from the mark)",
+      "unit": "ms",
+      "before": 4.08,
+      "after": 1.56,
+      "n": 3,
+      "where": "local",
+      "source": "same 3 runs: per-cut median from the totals line, median of runs: whole 4.08 (3.90, 4.08, 4.20), from the mark 1.56 (1.43, 1.56, 1.57); 31-32 of 40 cuts replayed from a mark, 2180-2264 carried blocks laid back, 3 cuts with the tail past the mark, log wrapped"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/volimg/volfs_replaymark_test.go::TestJournalReplayFromAMarkIsTheWholeReplay",
+      "kind": "unit",
+      "command": "jang (6.8.0-88, root, loop device), test binary from 57e054e6c, static pt-volfs from cmd/pt-volfs/build.sh: 3 runs, each PASS in 54 s; every cut's image from the mark byte-identical to the whole replay's and e2fsck -fn clean",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "same test binary with pt-volfs built from the base branch (perf/vol-rpo-heavy-writes d87c2d05c, no marks): FAIL at the first cut, volfs_replaymark_test.go:174: the helper sent no mark"
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.large_save_many_paths_reads_back",
+      "kind": "giga",
+      "command": "Run for #4199, not for this PR: Dev without either change (b0f9aff203fa), python3 giga.py run --target dev --check volume.deep.large_save_many_paths_reads_back, run 20261207T063600-7f9e47: PASS, 69.0 s, mount_commit 3096 ms",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "4eceb1fa0ddbdae0c480121be10065976196218a",
+      "result": "pass",
+      "detail": "Tests run 47744902663 on the change: all 26 Go jobs passed (go-volfs-trixie, go-volimg, go-host-agent vold-a and vold-b); its api-unit (1) failed in src/browsers/live.origins.e2e.test.ts (no connection), which passed on 936450ede",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/47744902663"
+    },
+    {
+      "kind": "ci",
+      "commit": "936450edeba0e524b8b06e6d7b7782ad591ffe66",
+      "result": "pass",
+      "detail": "Tests run 47747140811 on the merge of main: every job that ran passed (api-unit 1-3, api-int 1-2, infra-sh, test-guards) except gate, red for the missing feature label and this file",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/47747140811"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check on Dev with this change",
+      "why": "Dev serves main and this PR is not merged; the check ran for #4199 on Dev without either change. It saves a running mount through explicit commits, which freeze the guest; whether any of its commits replayed a crash cut was not checked"
+    },
+    {
+      "what": "a pre-prod gate run on this head",
+      "why": "the gate runs on the load lane for the release that carries this merge; a development agent does not dispatch it"
+    },
+    {
+      "what": "soak RPO (max unsaved age) with this change",
+      "why": "the rig soak harness was not run for this PR; only the unit test above measured the replay"
+    },
+    {
+      "what": "commit time and guest write throughput with this change",
+      "why": "not run: the numbers above are the replay step alone, on a 256 MiB test image with a 4 MiB journal, not a whole commit on a host"
+    }
+  ],
+  "rollback": "Revert the squash commit: every crash cut replays its journal from the log tail again. A mount's mark is a local journal.mark file beside its layers that the reverted code does not read; no schema or flag change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4241",
+    "hosts/host-agent/internal/vold/replaymark.go",
+    "hosts/host-agent/cmd/pt-volfs/main.c",
+    "hosts/host-agent/internal/volimg/volfs_replaymark_test.go"
+  ]
+}

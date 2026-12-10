@@ -2183,9 +2183,10 @@ func heartbeatLoop(ctx context.Context) {
 			body["installedVersion"] = v
 		}
 		var resp struct {
-			Stale         []string `json:"stale"`
-			ReapDisk      []string `json:"reapDisk"`
-			ReapTemplates []string `json:"reapTemplates"`
+			Stale                     []string `json:"stale"`
+			ReapDisk                  []string `json:"reapDisk"`
+			ReapTemplates             []string `json:"reapTemplates"`
+			SerializeTemplateEviction bool     `json:"serializeTemplateEviction"`
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
@@ -2357,15 +2358,20 @@ func heartbeatLoop(ctx context.Context) {
 			drops := append([]string(nil), resp.ScratchDrop...)
 			go scratchApplyDrops(drops)
 		}
+		reapedTemplates := 0
 		for _, name := range resp.ReapTemplates {
 			if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
 				continue
 			}
-			if err := os.RemoveAll(filepath.Join(dataRoot, "templates", name)); err != nil {
+			if removed, err := evictTemplateDir(filepath.Join(dataRoot, "templates", name), resp.SerializeTemplateEviction); err != nil {
 				log.Printf("[host-agent] heartbeat: reap-template %s failed: %v", name, err)
+			} else if !removed {
+				log.Printf("[host-agent] heartbeat: reap-template %s deferred: materialize in flight", name)
+			} else {
+				reapedTemplates++
 			}
 		}
-		if n := len(resp.ReapTemplates); n > 0 {
+		if n := reapedTemplates; n > 0 {
 			log.Printf("[host-agent] heartbeat: reaped %d orphaned template dir(s)", n)
 		}
 	}
@@ -5464,21 +5470,30 @@ func handle(ctx context.Context, c hostCommand) {
 		// needed here (chunks stay in cas-chunks and re-materialize on any future
 		// spawn; the follow-up cas.gc op reclaims the now-orphaned ones). Removes
 		// the whole templates/<dir> (rootfs.ext4 + .manifest-etag sidecar), same
-		// as the heartbeat reapTemplates path. Idempotent: RemoveAll on a missing
-		// dir is a no-op, so at-least-once redelivery is safe.
+		// as the heartbeat reapTemplates path. Idempotent: a missing dir is a
+		// no-op, so at-least-once redelivery is safe. With
+		// serializeTemplateEviction (flags.template_eviction_serialized) it waits
+		// up to 100 s for a CAS materialization writing the dir, then moves the
+		// dir to vms-trash (template_evict.go); the result's deferredMs says how
+		// long it waited.
 		var p struct {
-			Name string `json:"name"`
+			Name                      string `json:"name"`
+			SerializeTemplateEviction bool   `json:"serializeTemplateEviction"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if p.Name == "" || p.Name == "_kernel" || strings.ContainsAny(p.Name, "/\\") || strings.Contains(p.Name, "..") {
 			errMsg = "template.evict: invalid template dir name"
 		} else {
 			dir := filepath.Join(dataRoot, "templates", p.Name)
-			if err := os.RemoveAll(dir); err != nil {
+			if waited, err := evictTemplateCommand(ctx, dir, p.SerializeTemplateEviction); err != nil {
 				errMsg = err.Error()
 			} else {
-				log.Printf("[host-agent] template.evict %s → rootfs dir removed (chunks kept; cas.gc reclaims orphans)", p.Name)
-				result = map[string]any{"evicted": p.Name}
+				log.Printf("[host-agent] template.evict %s → rootfs dir removed after %s waiting for a writer (chunks kept; cas.gc reclaims orphans)", p.Name, waited)
+				res := map[string]any{"evicted": p.Name}
+				if ms := deferredMs(waited); ms > 0 {
+					res["deferredMs"] = ms
+				}
+				result = res
 			}
 		}
 
@@ -5729,13 +5744,8 @@ func handle(ctx context.Context, c hostCommand) {
 			beatEarlyForCell(sid)
 		}
 	}
-	var cerr error
-	for attempt, backoff := 0, 500*time.Millisecond; attempt < 4; attempt, backoff = attempt+1, backoff*2 {
-		if cerr = post(); cerr == nil {
-			break
-		}
-		time.Sleep(backoff)
-	}
+	// complete_retry.go: the first retry after 100 ms, the window as long as before.
+	cerr := postCompleteWithRetry(post, time.Sleep)
 	// The guest's caps go out after the completion, never in front of it
 	// (volBootCapsAfterComplete).
 	if status == "done" {

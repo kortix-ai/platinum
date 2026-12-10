@@ -25,7 +25,7 @@ import {
 } from './bootstrap.ts';
 import { resolveCaches, type Config } from './config.ts';
 import { PlatinumApiError, PlatinumClient } from './platinum.ts';
-import { StateStore, type RunnerRecord } from './state.ts';
+import { StateStore, type CreateAttempt, type RunnerRecord } from './state.ts';
 
 export type Logger = (level: 'info' | 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void;
 
@@ -111,6 +111,9 @@ export function processTimeoutMs(ttlSeconds: number): number {
   return Math.max(30, ttlSeconds - 60) * 1000;
 }
 
+/** How long a create key is reused: under the API's 24 h keep of it. */
+const ATTEMPT_MAX_AGE_MS = 23 * 3_600_000;
+
 interface Inflight {
   key: string;
   jobId?: string;
@@ -132,6 +135,8 @@ export class Scaler {
   private readonly cooldown = new Map<string, number>();
   /** Jobs a VM of this scaler ran (or another agent took): never started again. */
   private readonly served = new Map<string, number>();
+  /** Creates whose VM id is not known yet, by launch key (state.ts CreateAttempt). */
+  private readonly attempts = new Map<string, CreateAttempt>();
   private readonly log: Logger;
   private readonly now: () => number;
   private stopping = false;
@@ -166,6 +171,7 @@ export class Scaler {
     const st = this.d.state;
     if (!st) return 0;
     const recs = await st.load();
+    for (const a of st.loadedAttempts()) this.attempts.set(a.key, a);
     for (const rec of recs) {
       const key = rec.key;
       const entry: Inflight = { key, jobId: rec.jobId, startedAt: rec.startedAt, sandboxId: rec.sandboxId, done: Promise.resolve() };
@@ -179,6 +185,11 @@ export class Scaler {
   /** One scheduling pass. Returns how many VMs it started. */
   async tick(): Promise<number> {
     if (this.stopping) return 0;
+    // A create key lives as long as the API keeps it (24 h): an attempt older
+    // than that can no longer recover its VM (which its TTL has deleted).
+    for (const [k, a] of this.attempts) {
+      if (this.now() - a.at > ATTEMPT_MAX_AGE_MS && !this.inflight.has(k)) { this.attempts.delete(k); void this.d.state?.removeAttempt(k).catch(() => {}); }
+    }
     const free = this.cfg.maxRunners - this.inflight.size;
     if (free <= 0) return 0;
     return this.cfg.mode === 'acquire' ? this.tickAcquire(free) : this.tickMetrics(free);
@@ -209,7 +220,10 @@ export class Scaler {
     const booting = [...this.inflight.values()].filter((r) => this.now() - r.startedAt < graceMs).length;
     const want = Math.max(0, m.scheduledJobs - m.idleAgents - booting);
     const n = Math.min(want, free);
-    for (let i = 0; i < n; i++) this.launch(`m-${++this.seq}-${this.now()}`);
+    // A create of an earlier pass whose answer was lost goes first, under its
+    // own key: the API answers it with the VM it made, not a second one.
+    const lost = [...this.attempts.keys()].filter((k) => k.startsWith('m-') && !this.inflight.has(k));
+    for (let i = 0; i < n; i++) this.launch(lost[i] ?? `m-${++this.seq}-${this.now()}`);
     return n;
   }
 
@@ -220,6 +234,13 @@ export class Scaler {
     entry.done = this.runOne(entry, job)
       .catch((e) => this.log('error', 'runner lifecycle crashed', { key, error: String(e) }))
       .finally(() => this.forget(key));
+  }
+
+  private async dropAttempt(key: string): Promise<void> {
+    this.attempts.delete(key);
+    if (this.d.state) {
+      try { await this.d.state.removeAttempt(key); } catch (e) { this.log('warn', 'state file update failed', { error: String(e) }); }
+    }
   }
 
   private async forget(key: string): Promise<void> {
@@ -242,13 +263,36 @@ export class Scaler {
       ...(job?.pipeline ? { buildkite_pipeline: job.pipeline } : {}),
       ...(job?.buildNumber !== undefined ? { buildkite_build: String(job.buildNumber) } : {}),
     };
+    // The create's key, written down before the create is sent and reused
+    // until the VM's id is known or the create is refused for good.
+    const attempt = this.attempts.get(entry.key)
+      ?? { key: entry.key, createKey: `bk-${cfg.scalerId}-${entry.key}-${this.now()}-${Math.random().toString(36).slice(2, 10)}`, at: this.now() };
+    this.attempts.set(entry.key, attempt);
+    if (this.d.state) {
+      try { await this.d.state.putAttempt(attempt); }
+      catch (e) {
+        // Not written down: a lost answer could not be recovered after a restart, so no create.
+        if (entry.jobId) this.cooldown.set(entry.jobId, this.now() + Math.min(30, cfg.retryCooldownSeconds) * 1000);
+        this.log('warn', 'state file update failed; create not sent', { job: entry.jobId, error: String(e) });
+        return;
+      }
+    }
     let created;
     try {
       created = await this.d.platinum.createRunner({
         size: cfg.size, image: cfg.image, caches, ttlSeconds: cfg.ttlSeconds, metadata, sshKeys: cfg.sshKeys,
-      });
+      }, attempt.createKey);
     } catch (e) {
       this.stats.createFailures++;
+      // Refused for good (a 4xx other than a timeout or a pace): no VM was made,
+      // so the next try gets a new key. Anything else (no answer, a 5xx) may
+      // have made one: the key is kept for the next pass.
+      // A create that made its VM and deleted it again (deleted: true, e.g. its
+      // cache copies could not be attached) is over too: its key can only replay a gone VM.
+      const deletedAgain = e instanceof PlatinumApiError && (e.body as { deleted?: unknown } | undefined)?.deleted === true;
+      if (deletedAgain || (e instanceof PlatinumApiError && e.status >= 400 && e.status < 500 && ![408, 425, 429].includes(e.status))) {
+        await this.dropAttempt(entry.key);
+      }
       // The job stays scheduled; the next pass tries again. A short cooldown
       // keeps a refusing API (cap reached, no capacity) from being hammered
       // once per job per pass.
@@ -265,6 +309,7 @@ export class Scaler {
       promote: decision.promote, promoteWhy: decision.why,
     };
     await this.save(rec);
+    await this.dropAttempt(entry.key);
     this.log('info', 'runner created', {
       sandbox: created.id, job: entry.jobId, pipeline: job?.pipeline, build: job?.buildNumber,
       size: cfg.size, expires_at: created.expiresAt, caches: caches.length ? caches.map((c) => c.tag).join(',') : undefined,
