@@ -88,10 +88,10 @@
     {
       "id": "verify/giga/checks_browsers_bfcache.py::browsers.bfcache",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target lane --check browsers.bfcache (heavy, serial; runs in the pre-prod gate)",
-      "result": "not_run",
-      "fails_without_change": false,
-      "without_change": "Not run yet: the lane runs it on this head. Its CDP flow (_back) against Dev browsers: with the switch dropped, mark kept and 1 BackForwardCacheRestore; with it kept, no mark and 0; back_verdict None for each."
+      "command": "grantrun.py (scratch, in a Dev sandbox): the check's own _browser() (guest switch read, CDP back flow, switch_verdict, back_verdict) on Dev browsers of our org running this commit's supervisor with PT_BROWSER_BFCACHE=1 in the create's env: PASS 3 of 3 (switch gone, 1 BackForwardCacheRestore each); without it PASS 3 of 3 (switch kept, 0). Lane: giga.py run --check browsers.bfcache",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a Dev browser of gh/main (its own supervisor), expecting the cache on: FAIL on: Chromium runs with --disable-back-forward-cache"
     }
   ],
   "eval": [
@@ -101,12 +101,19 @@
       "result": "pass",
       "detail": "Emulation on Dev of what the grant does (the switch dropped from the running browser's lists, Chromium restarted; the supervisor step itself is proven in image.test.ts): 6 check sessions per arm, every back a restore with the cache on and none without, camouflage reads of the restored page identical to a fresh load's, a click on the restored page navigates, 0 of 300 actions failed.",
       "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcloop.ts with WC_CHECK=1"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "f637d95d064e9e0d78d691502c776bd87279788e",
+      "result": "pass",
+      "detail": "This commit's browser supervisor (BROWSER_SUPERVISOR rendered from its image.ts in a Dev sandbox) started in fresh Dev browsers of our org in place of the template's, with the create's env plus PT_BROWSER_BFCACHE=1 (on) or without it (off): the check's _browser() passed 3 of 3 on and 3 of 3 off; against gh/main's own supervisor its on verdict fails.",
+      "source": "scratchpad grantrun.py + swap.sh (the branch's supervisor started in place of the template's), results dyn/bfcache.jsonl"
     }
   ],
   "not_measured": [
     {
-      "what": "dynamic test browsers.bfcache on the lane",
-      "why": "Needs this head deployed; the bench lane runs it. Recorded here once it has."
+      "what": "the check's grant step on a control plane running this head",
+      "why": "Dev's control plane runs main until this merges, so the org override PATCH and the create env it writes were not driven end to end there; bfcacheFlag.test.ts covers them and the pre-prod gate runs the whole check"
     },
     {
       "what": "pre-prod gate run on this head",
