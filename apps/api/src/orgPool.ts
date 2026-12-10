@@ -43,7 +43,10 @@ export async function regionSupply(ex: Exec = db, now = Date.now(), ahead = fals
   if (supplyCache && now - supplyCache.at < SUPPLY_TTL_MS) {
     if (ahead && !supplyAhead && now - supplyCache.at >= SUPPLY_TTL_MS / 2) {
       const sent = Date.now();
-      supplyAhead = readSupply(ex).then((value) => { supplyCache = { at: sent, value }; }).finally(() => { supplyAhead = null; });
+      // A background read that failed keeps the entry it was refreshing: storing its null
+      // would drop the share ceiling for a whole TTL on one dropped connection. The entry
+      // still expires at its own TTL, and the next foreground read answers then.
+      supplyAhead = readSupply(ex).then((value) => { if (value) supplyCache = { at: sent, value }; }).finally(() => { supplyAhead = null; });
     }
     return supplyCache.value;
   }

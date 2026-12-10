@@ -163,6 +163,8 @@ dbTest('a row the joined read brought along is not stored when an eviction ran w
     if (/from "api_keys" left join "bauth_member"/i.test(q)) evict(cacheKey.member(o, u));
   });
   expect(first.out?.orgId).toBe(o);
+  // The joined read really went out (with it off this case would read three statements anyway).
+  expect(first.reads.some((q) => /left join "bauth_member"/i.test(q))).toBe(true);
   // What it brought was not stored: the membership and the ban were read on their own, after the eviction
   // (with the rows stored, the request would have sent the joined read alone).
   expect(first.reads).toHaveLength(3);
