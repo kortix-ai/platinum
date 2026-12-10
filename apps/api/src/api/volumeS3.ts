@@ -49,7 +49,7 @@ import {
   S3ConfigError, contentTypeAllowed, corsFromXml, corsHeaders, corsRuleFor, corsToXml, lifecycleFromXml, lifecycleToXml, type S3Config,
 } from '../vol/s3Config';
 import {
-  MetadataTooLarge, forgetDeletedVolumesObjects, forgetIfVersion, forgetObjects, metaFromRequest, objectMeta, objectsAfter, objectsWrittenBefore, recordObject,
+  MetadataTooLarge, forgetDeleted, forgetDeletedVolumesObjects, forgetIfVersion, forgetObjects, metaFromRequest, objectMeta, objectsAfter, objectsWrittenBefore, recordObject,
   type S3Checksum, type S3ObjectMeta,
 } from '../vol/s3Objects';
 import { grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
@@ -205,12 +205,33 @@ type Ctx = {
   grant: VolumeS3Grant | null;
   /** The call's bucket as a volume, read once (null: no such live volume). */
   volume: () => Promise<VolumeRecord | null>;
+  /** That read, when it is done, found the volume and is at most VOLUME_READ_MAX_AGE_MS old; else null. Never reads. */
+  volumeRead: () => VolumeRecord | null;
 };
 
-/** The call's bucket as a volume, read at most once per call. */
-function volumeOnce(orgId: string, bucket: string): () => Promise<VolumeRecord | null> {
+/**
+ * How long one read of the call's volume serves it. A call this short reads
+ * the row once; a longer one (a paced DeleteObjects, a large Complete) reads
+ * it again this often, so what it acts on, and hands the files API, is never
+ * older than this.
+ */
+export const VOLUME_READ_MAX_AGE_MS = 1_000;
+
+/** The call's bucket as a volume, read at most once per VOLUME_READ_MAX_AGE_MS. */
+function volumeOnce(orgId: string, bucket: string, now: () => number = performance.now.bind(performance)): Pick<Ctx, 'volume' | 'volumeRead'> {
   let p: Promise<VolumeRecord | null> | null = null;
-  return () => (p ??= bucket ? resolveVolume(orgId, bucket) : Promise.resolve(null));
+  let at = 0;
+  let done: VolumeRecord | null = null;
+  const volume = () => {
+    if (p && now() - at <= VOLUME_READ_MAX_AGE_MS) return p;
+    at = now();
+    done = null;
+    const mine: Promise<VolumeRecord | null> = bucket ? resolveVolume(orgId, bucket) : Promise.resolve(null);
+    p = mine;
+    mine.then((v) => { if (p === mine) done = v; }, () => { if (p === mine) p = null; });
+    return mine;
+  };
+  return { volume, volumeRead: () => (done && now() - at <= VOLUME_READ_MAX_AGE_MS ? done : null) };
 }
 
 async function liveVolume(ctx: Ctx): Promise<VolumeRecord> {
@@ -232,7 +253,15 @@ function api(ctx: Ctx, method: string, sub: string, query: Record<string, string
   if (init.json !== undefined) { body = JSON.stringify(init.json); headers.set('content-type', 'application/json'); }
   const bucket = init.bucket ?? ctx.bucket;
   const path = `/v1/volumes${bucket ? `/${encodeURIComponent(bucket)}` : ''}${sub}${qs.size ? `?${qs}` : ''}`;
-  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth, { auditedBySender: init.auditedBySender }))).then((res) => {
+  // The volume this call just read goes with the request, and the files API
+  // takes it rather than reading the row again; but not to a block volume's
+  // read, which answers at the head the row names, and is often sent right
+  // after this call's own write moved it.
+  // (`bucket` may be another call's, a copy's source: the files API takes the
+  // record only for the volume the path names, internalRequest.ts.)
+  const vol = ctx.volumeRead();
+  const known = vol && (method !== 'GET' || isSharedfs(vol)) ? vol : undefined;
+  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth, { volume: known, auditedBySender: init.auditedBySender }))).then((res) => {
     if (res.status >= 500) dispatchedCall.set(res, `${method} ${path.split('?')[0]}`);
     return res;
   });
@@ -344,7 +373,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
       throw new S3Err(403, 'SignatureDoesNotMatch', 'the signature does not match, or the access key is not a live API key; make credentials with POST /v1/volumes/s3-credentials');
     }
     seen(auth);
-    const volume = volumeOnce(auth.orgId, t.bucket);
+    const { volume, volumeRead } = volumeOnce(auth.orgId, t.bucket);
     const origin = req.headers.get('origin');
     if (origin && t.bucket) {
       cors = await volume().then((v) => {
@@ -360,7 +389,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     versionOk(q.get('versionId'));
     const fwd = new Headers();
     for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
-    const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd, grant, volume };
+    const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd, grant, volume, volumeRead };
     if (grant) await withinGrant(ctx, grant);
     // One S3 call is one write against the org's S3 object write budget
     // (writeLimit.ts orgS3WriteDecision; never the mutation budget a sandbox
@@ -1069,13 +1098,20 @@ async function remember(ctx: Ctx, path: string, version: string, m: S3ObjectMeta
   }
 }
 
-/** `inBatch`: one key of a DeleteObjects, whose one audit row deleteObjects writes. */
-async function deleteOne(ctx: Ctx, key: string, inBatch = false): Promise<void> {
+/**
+ * Delete one key. Its S3 record is dropped by `forget` when given (a
+ * DeleteObjects drops its keys' records together, forgetDeleted), else here.
+ * `inBatch`: one key of a DeleteObjects, whose one audit row deleteObjects writes.
+ */
+async function deleteOne(ctx: Ctx, key: string, forget?: (volumeId: string, path: string) => void, inBatch = false): Promise<void> {
   const { path } = objectPath(key);
+  // Read first: the files API then takes this read (api) rather than one of its own.
+  const vol = await ctx.volume().catch(() => null);
   const res = await api(ctx, 'DELETE', '/files', { path }, { auditedBySender: inBatch });
   if (res.ok) {
-    const vol = await ctx.volume().catch(() => null);
-    if (vol) await forgetObjects(vol.id, [path]).catch(() => {});
+    if (!vol) return;
+    if (forget) forget(vol.id, path);
+    else await forgetObjects(vol.id, [path]).catch(() => {});
     return;
   }
   const e = await fromApi(res);
@@ -1120,6 +1156,36 @@ async function deleteWriteToken(ctx: Ctx, deadline: number): Promise<void> {
   }
 }
 
+/** Records dropped a statement by a DeleteObjects; a call of more drops them as it goes. */
+export const FORGET_BATCH_KEYS = 100;
+
+/**
+ * A DeleteObjects' deleted keys' S3 records, dropped FORGET_BATCH_KEYS a
+ * statement rather than one each. Each key keeps the time its file was
+ * deleted, and its record goes only if no S3 write recorded it since
+ * (forgetDeleted): a PUT of the key that lands while the batch fills keeps
+ * its record. A failed drop is left to the record GC (gcS3Objects), as the
+ * per-key drop's was: a record whose file is gone answers nothing.
+ */
+function forgetBatcher() {
+  let pending: Array<{ volumeId: string; path: string; deletedAt: Date }> = [];
+  const inFlight: Promise<void>[] = [];
+  const send = () => {
+    const batch = pending;
+    pending = [];
+    const byVolume = new Map<string, Array<{ path: string; deletedAt: Date }>>();
+    for (const r of batch) byVolume.set(r.volumeId, [...(byVolume.get(r.volumeId) ?? []), r]);
+    for (const [volumeId, rows] of byVolume) inFlight.push(forgetDeleted(volumeId, rows).catch(() => {}));
+  };
+  return {
+    add: (volumeId: string, path: string) => {
+      pending.push({ volumeId, path, deletedAt: new Date(Date.now()) }); // the time the file went, for forgetDeleted: no row is deleted here
+      if (pending.length >= FORGET_BATCH_KEYS) send();
+    },
+    flush: async () => { if (pending.length) send(); await Promise.all(inFlight); },
+  };
+}
+
 /** Keys an audit row of a DeleteObjects names; the counts cover all of them. */
 const DELETE_AUDIT_KEYS = 10;
 
@@ -1158,6 +1224,7 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
   const deadline = Date.now() + deletePaceDeadlineMs;
   const work = async (): Promise<string> => {
     const results: Array<{ key: string; err: S3Err | null }> = keys.map((key) => ({ key, err: null }));
+    const forgetting = forgetBatcher();
     // Block b's gate resolves once blocks 1..b each drew their token, in order.
     const gates: Promise<void>[] = [Promise.resolve()];
     const gate = (b: number): Promise<void> => {
@@ -1171,13 +1238,14 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
           objectPath(results[i]!.key);
           if (ctx.grant && !grantReaches(ctx.grant, results[i]!.key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
           await gate(Math.floor(i / DELETE_KEYS_PER_TOKEN));
-          await deleteOne(ctx, results[i]!.key, true);
+          await deleteOne(ctx, results[i]!.key, forgetting.add, true);
         } catch (e) {
           results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(DELETES_IN_FLIGHT, keys.length) }, worker));
+    await forgetting.flush();
     await auditDeleteObjects(ctx, results);
     let out = `<DeleteResult xmlns="${NS}">`;
     for (const r of results) {
@@ -1264,7 +1332,8 @@ function slots(n: number) {
  * read at all.
  */
 async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
-  const vol = await resolveVolume(ctx.auth.orgId, bucket);
+  // The call's own bucket is the record this call already read (volumeOnce), not one more read.
+  const vol = bucket === ctx.bucket ? await ctx.volume() : await resolveVolume(ctx.auth.orgId, bucket);
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
   return writeToVolume({ ...ctx, bucket }, vol, path, segments, blocks);
 }
@@ -1305,7 +1374,7 @@ async function writeToVolume(c: Ctx, vol: { fsType?: string | null }, path: stri
 
 /** writeToVolume on a stand-in files API (`dispatch`), for tests. */
 export function __writeToVolumeForTests(dispatch: Dispatch, vol: { fsType?: string | null }, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
-  const c = { dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers() } as unknown as Ctx;
+  const c = { dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers(), volumeRead: () => null } as unknown as Ctx;
   return writeToVolume(c, vol, path, segments, blocks);
 }
 
@@ -1474,6 +1543,8 @@ async function copyObject(ctx: Ctx): Promise<Response> {
   const src = copySource(ctx);
   const dst = objectPath(ctx.key);
   if (dst.folder) throw new S3Err(400, 'InvalidRequest', 'a copy must name a file key, not a folder');
+  // The destination's volume, read first: every files-API call on it below takes this read (api).
+  await ctx.volume().catch(() => null);
   const from = await objectAt(ctx, src.key, src.bucket);
   if (from.folder) throw new S3Err(400, 'InvalidRequest', 'a copy source must be a file key, not a folder');
   // x-amz-metadata-directive: COPY (the default) keeps the source's
@@ -1532,7 +1603,9 @@ async function writableVolume(ctx: Ctx, opening = false) {
     const why = await creditGateBlockReason(a.orgId);
     if (why) throw new S3Err(403, 'AccessDenied', why === 'insufficient_credits' ? 'insufficient credits; add credits to write to volumes' : 'this organization cannot write volumes');
   }
-  const vol = await resolveVolume(a.orgId, ctx.bucket);
+  // The record this call reads once (volumeOnce): uploadAllowed, writeWhole and
+  // remember read the same one, not one more each.
+  const vol = await ctx.volume();
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
   return vol;
 }
@@ -1788,7 +1861,8 @@ export type GcRun = { forgotten_deleted_volumes: number; verified: number; forgo
 function systemCtx(dispatch: Dispatch, v: { id: string; orgId: string }, vol?: VolumeRecord): Ctx {
   const auth = { orgId: v.orgId, apiKeyId: null, role: 'org' } as AuthCtx;
   const fwd = new Headers({ 'user-agent': 'platinum-s3-lifecycle' });
-  return { dispatch, auth, bucket: v.id, fwd, grant: null, volume: () => Promise.resolve(vol ?? (v as unknown as VolumeRecord)) } as unknown as Ctx;
+  // volumeRead: none, so the files API reads the volume itself (`v` may be only its id and org).
+  return { dispatch, auth, bucket: v.id, fwd, grant: null, volume: () => Promise.resolve(vol ?? (v as unknown as VolumeRecord)), volumeRead: () => null } as unknown as Ctx;
 }
 
 /** The file's version now, or null when there is no file there. */

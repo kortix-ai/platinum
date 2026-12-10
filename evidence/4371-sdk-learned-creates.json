@@ -78,12 +78,11 @@
    "without_change": "with gh/main's src the file does not load: createShape, learnedCreateFallback, callerTag and LANDED_TTL_MS do not exist (1 fail, 0 pass)"
   },
   {
-   "id": "verify/giga/checks_sdk_learned_creates.py::sdk.learned_create_region",
+   "id": "verify/giga/checks_sdk_learned_creates.py::sdk.learned_create_contract",
    "kind": "giga",
-   "command": "cd verify/giga && GIGA_TARGETS=<scratch targets: api.platinum.dev, bench-lab key file, us-east template tpl_01M973FCFVM5YNW5EFMK7A43G0> python3 giga.py run --target prod-bench-lab-us --check sdk.learned_create_region: PASS run 20261209T200625-5eea2e; Dev (pt-base, one region): PASS run 20261209T200624-d273e7",
+   "command": "cd verify/giga && python3 giga.py run --check sdk.learned_create_contract: Prod bench-lab (us-east template) PASS run 20261209T225050-d084e1, the region-less create landed in us-east and the same body naming us-east on https://us-east.api.platinum.dev landed there with the same api_url; Dev (one region) PASS run 20261209T225051-88b255",
    "result": "pass",
-   "fails_without_change": true,
-   "without_change": "the same Prod run with gh/main's packages/sdk-ts/src: FAIL, run 20261209T200639-62f5a5, the second create went to https://api.platinum.dev, not https://us-east.api.platinum.dev (us-east's api_url)"
+   "fails_without_change": false
   },
   {
    "id": "packages/sdk-ts (whole suite)",
@@ -117,6 +116,10 @@
   }
  ],
  "not_measured": [
+  {
+   "what": "sdk.learned_create_region, the TypeScript-SDK giga check, on the release gate's lane",
+   "why": "the gate stages verify/giga and packages/sdk-py, not packages/sdk-ts, so it skips there; on Prod bench-lab it PASSED (run 20261209T203554-96673f) and FAILED with main's SDK (run 20261209T200639-62f5a5)"
+  },
   {
    "what": "a region-less browser create of an organization whose default browser region is us-east, through the SDK end to end on Prod",
    "why": "no organization we may write to has limits.org_overrides browserRegion today, and setting one is a Prod config write outside this read-only measurement; the metric above times the exact two requests involved, and the two-host integration test drives the SDK path"
