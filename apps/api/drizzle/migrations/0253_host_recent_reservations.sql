@@ -1,4 +1,5 @@
 CREATE TABLE "host_recent_reservations" (
+	"id" bigserial PRIMARY KEY NOT NULL,
 	"host_id" text NOT NULL,
 	"cpu" integer NOT NULL,
 	"ram_mb" integer NOT NULL,

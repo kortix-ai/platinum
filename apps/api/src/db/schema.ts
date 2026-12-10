@@ -709,6 +709,8 @@ export const hosts = pgTable('hosts', {
 // whose create has not committed its sandbox yet is not dropped as a leak. No
 // foreign key: a reference to hosts would take a lock on the host row.
 export const hostRecentReservations = pgTable('host_recent_reservations', {
+  // A primary key for the regional publication's replica identity (db/ownership.ts).
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
   hostId: text('host_id').notNull(),
   cpu: integer('cpu').notNull(),
   ramMb: integer('ram_mb').notNull(),

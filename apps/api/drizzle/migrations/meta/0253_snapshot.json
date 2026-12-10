@@ -1,5 +1,5 @@
 {
-  "id": "71b7333d-76d6-4a9b-9054-030170ffd479",
+  "id": "6658fa6d-0ef2-4c51-ab0d-d31b6619bddb",
   "prevId": "eed68cec-39c7-4c7c-8dad-6205f7bf5dc4",
   "version": "7",
   "dialect": "postgresql",
@@ -8213,6 +8213,12 @@
       "name": "host_recent_reservations",
       "schema": "",
       "columns": {
+        "id": {
+          "name": "id",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
         "host_id": {
           "name": "host_id",
           "type": "text",
