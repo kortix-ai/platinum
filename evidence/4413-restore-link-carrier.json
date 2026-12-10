@@ -69,7 +69,7 @@
     {
       "id": "verify/giga/checks_browsers_net_settled.py::browsers.fresh_restore_no_link_wait",
       "kind": "giga",
-      "command": "cd verify/giga && python3 giga.py list (the check registers, heavy, serial); 151 giga unit modules pass. The live check reads the host-agent journal of each fresh browser's host and fails on a settle wait over 4 x 25 ms; it runs on the lane at the pre-prod gate",
+      "command": "cd verify/giga && python3 giga.py list (registers, heavy, serial); 151 giga unit modules pass. Live, it reads each fresh browser restore's host-agent journal and fails on a missing restoreClone TOTAL line, a settle wait over 4 x 25 ms, or TOTAL less warm over 1000 ms (Prod link-watch waits: 1118 ms or more). Runs at the pre-prod gate",
       "result": "pass",
       "fails_without_change": false
     }
