@@ -37,7 +37,7 @@ beforeAll(async () => {
            SELECT ${sbx('')} || g, ${org}, 'acme/app', 'platinum-4vcpu', ${runner('')} || g, 'done', now() - make_interval(mins => g)
              FROM generate_series(1, ${DONE}::int) g`;
   await pg`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, metadata, created_at, deleted_at)
-           SELECT ${sbx('')} || g, ${org}, ${tpl}, 'deleted', 4, 8192, 20, jsonb_build_object('runner_name', ${runner('')} || g),
+           SELECT ${sbx('')} || g, ${org}, ${tpl}, 'deleted', 4, 8192, 20, jsonb_build_object('runner_name', ${runner('')}::text || g),
                   now() - make_interval(mins => g), now() - make_interval(mins => g) + interval '5 minutes'
              FROM generate_series(1, ${DONE}::int) g`;
   // live now: a busy VM with its sandbox, and an orphan (a sandbox still up whose VM row is done)
