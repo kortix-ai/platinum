@@ -8,7 +8,7 @@ import { describe, expect, test } from 'bun:test';
 type Doc = { status: number; headers: Record<string, string> } | null;
 type Facts = { status?: number; title?: string; text?: string; url?: string; px?: boolean; dd?: { rt?: string | null; t?: string | null; frame?: string } | null };
 const agent = require('./captcha-agent.cjs') as {
-  classifyBlock: (doc: Doc, facts: Facts, opts?: { px?: boolean }) => { signal: string; action: string; t?: string | null; retryAfterMs?: number | null } | null;
+  classifyBlock: (doc: Doc, facts: Facts, opts?: { px?: boolean; cf?: boolean }) => { signal: string; action: string; t?: string | null; retryAfterMs?: number | null } | null;
   blockHeaders: (h: Record<string, string>) => Record<string, string>;
   retryAfterMs: (v: unknown, now?: number) => number | null;
 };
@@ -121,5 +121,39 @@ describe('PerimeterX on the first request: the exit ladder\'s only', () => {
     expect(classifyBlock(WALMART_BLOCKED, { ...WALMART_FACTS, px: false }, { px: true })).toBeNull();
     // A store page that loads PerimeterX's script on every page (200, not /blocked) is not a block.
     expect(classifyBlock(WALMART_BLOCKED, { ...WALMART_FACTS, url: 'https://www.walmart.com/search?q=instant+pot' }, { px: true })).toBeNull();
+  });
+});
+
+// glassdoor.com's home through managed US exits its edge refuses (Dev, 2026-12-09, 4 of 24 IPRoyal exits, all answered
+// from IAD): 403, server cloudflare, content-length 9, no cf-mitigated; the page is the bare line "Forbidden".
+const CF_EDGE_DOC: Doc = { status: 403, headers: blockHeaders({ server: 'cloudflare', 'cf-ray': 'a677e6320ca2c40e-IAD', 'content-length': '9', 'content-type': 'text/plain' }) };
+const CF_EDGE_FACTS: Facts = { status: 403, url: 'https://www.glassdoor.com/', title: '', text: 'Forbidden' };
+// Cloudflare's own block page (WAF block, error 1020).
+const CF_BLOCK_PAGE: Facts = { status: 403, url: 'https://example.com/', title: 'Attention Required! | Cloudflare',
+  text: 'Please enable cookies. Sorry, you have been blocked You are unable to access example.com Why have I been blocked?' };
+
+describe('Cloudflare\'s edge refusing the exit outright: browserBlockCloudflare only (opts.cf)', () => {
+  test('Glassdoor\'s bare 403 and Cloudflare\'s block page are a switch with the grant', () => {
+    expect(classifyBlock(CF_EDGE_DOC, CF_EDGE_FACTS, { cf: true })).toEqual({ signal: 'cloudflare_block', action: 'switch' });
+    expect(classifyBlock(CF_EDGE_DOC, CF_BLOCK_PAGE, { cf: true })).toEqual({ signal: 'cloudflare_block', action: 'switch' });
+    expect(classifyBlock(CF_EDGE_DOC, { ...CF_EDGE_FACTS, text: 'error code: 1020' }, { cf: true })).toEqual({ signal: 'cloudflare_block', action: 'switch' });
+  });
+
+  test('without the grant (or with the ladder alone) nothing, as before', () => {
+    expect(classifyBlock(CF_EDGE_DOC, CF_EDGE_FACTS)).toBeNull();
+    expect(classifyBlock(CF_EDGE_DOC, CF_EDGE_FACTS, { px: true })).toBeNull();
+    expect(classifyBlock(CF_EDGE_DOC, CF_BLOCK_PAGE, { cf: false })).toBeNull();
+  });
+
+  test('with the grant, Cloudflare\'s challenge stays the CAPTCHA ladder\'s, and a site\'s own 403 or another server\'s is no refusal', () => {
+    expect(classifyBlock(CF_DOC, { status: 403, title: 'Just a moment...', text: 'www.glassdoor.com Performing security verification' }, { cf: true }))
+      .toEqual({ signal: 'cloudflare_challenge', action: 'solver' });
+    // A sign-in wall behind Cloudflare has a title; a longer page is the site's own.
+    expect(classifyBlock(CF_EDGE_DOC, { status: 403, title: 'Sign in', text: 'Please sign in to continue' }, { cf: true })).toBeNull();
+    expect(classifyBlock(CF_EDGE_DOC, { status: 403, title: '', text: 'x'.repeat(65) }, { cf: true })).toBeNull();
+    expect(classifyBlock({ status: 403, headers: blockHeaders({ server: 'nginx' }) }, CF_EDGE_FACTS, { cf: true })).toBeNull();
+    // Not a 403, or no response seen (the server is not in the DOM): nothing.
+    expect(classifyBlock({ ...CF_EDGE_DOC!, status: 200 }, { ...CF_EDGE_FACTS, status: 200 }, { cf: true })).toBeNull();
+    expect(classifyBlock(null, CF_EDGE_FACTS, { cf: true })).toBeNull();
   });
 });
