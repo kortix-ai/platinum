@@ -110,6 +110,13 @@
    "command": "cd hosts/sharedfs && go test -race -run 'TestPair|TestStreamBuf' ./internal/metad/",
    "result": "pass",
    "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_sharedfs.py::volume.shared.chunked_files_round_trip",
+   "kind": "giga",
+   "command": "Mac, ffffdf0c8: CP volume routes (ptfs e2e stack, scratch DB) over two metads paired with -peer, -durability s3, local S3 (moto); giga.py run --target local --check volume.shared.chunked_files_round_trip: PASS (run 20261210T022357-3ba069); serving metad /stats peer_puts 10, peer holds the same 10 chunks",
+   "result": "pass",
+   "fails_without_change": false
   }
  ],
  "eval": [
@@ -123,8 +130,8 @@
  ],
  "not_measured": [
   {
-   "what": "lane run of verify/giga/checks_sharedfs.py::volume.shared.bulk_writes_read_back on this head",
-   "why": "no lane or fleet credentials in this session; the bench lane (Benchmaxxer / dynamic) runs it on the PR, and its result goes in tests[] once it has passed"
+   "what": "dynamic test: a giga check that fails without the change",
+   "why": "The change makes the pair's copy streamed and its upload single; a write reads back the same either way, so volume.shared.chunked_files_round_trip passes with or without it. The pair tests in tests[] are the discriminating ones"
   },
   {
    "what": "the pre-prod gate on the PR head",

@@ -511,6 +511,40 @@ def format2_files_round_trip(ctx):
         vols.cleanup()
 
 
+@check("volume.shared.chunked_files_round_trip", "volume", kind="correctness", cost="light")
+def chunked_files_round_trip(ctx):
+    """Files of one chunk and of several (a tail and a zero run between random runs) written
+    through a shared volume's files API go through metad's chunk store, and with it the copy to a
+    paired metad when it runs with -peer (hosts/sharedfs/internal/metad/pair.go); each reads back
+    byte for byte, overwritten whole the new bytes read back, and the listing names every size."""
+    from checks_deep_volumes import get, put
+    import hashlib, os
+    vols = Vols(ctx)
+    try:
+        v = _volume(ctx, vols, "chunks")
+        files = {
+            "/one.bin": os.urandom(1 << 20),
+            "/d/multi.bin": os.urandom((3 << 20) + 123_457) + bytes(300_000) + os.urandom(200_000),
+        }
+        for rnd in range(2):
+            for p, data in files.items():
+                code, b, _ = put(ctx, v, p, data, mkdirs="true")
+                if code not in (200, 201):
+                    raise Fail(f"PUT {p} (round {rnd}) -> {code}: {str(b)[:160]}")
+            for p, data in files.items():
+                code, body, _ = get(ctx, v, p)
+                if code != 200 or hashlib.sha256(body or b"").digest() != hashlib.sha256(data).digest():
+                    raise Fail(f"GET {p} (round {rnd}) -> {code}, {len(body or b'')} bytes, not the {len(data)} written")
+            files = {p: os.urandom(len(d)) for p, d in files.items()}
+        code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/&recursive=true")
+        sizes = {e.get("path"): e.get("size") for e in (ls or {}).get("entries", [])} if code == 200 else {}
+        for p, d in files.items():
+            if sizes.get(p) != len(d):
+                raise Fail(f"listing -> {code}: {p} size {sizes.get(p)!r}, want {len(d)}")
+    finally:
+        vols.cleanup()
+
+
 @check("volume.shared.put_past_request_cap_reads_back", "volume", kind="correctness", cost="heavy", needs=("fleet",))
 def put_past_request_cap_reads_back(ctx):
     """A shared volume takes a 200 MB file as one files-API PUT (past the 128 MiB request-body cap
