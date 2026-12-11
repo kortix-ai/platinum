@@ -8,12 +8,16 @@ eviction could fail "directory not empty". Platinum Dev, 2026-11-07..09: the gig
 giga-patch templates, each deleted while a prewarm materialized it. With the flag on, a host leaves a
 directory a materialization is writing until that writer is done, then moves it to vms-trash for the
 trash worker (host-agent template_evict.go, internal/cas/evict.go). Such an eviction reports how long it
-waited, and the control plane records that as a template_evict_deferred host event naming the command.
+waited, and the control plane records that as a template_evict_deferred host event naming the command, after the
+completion has committed and without waiting for it (hosts.ts): the check reads the host's events again until they
+say the two met, EVENT_GRACE_S at most after both commands ended.
 
 template.delete_during_materialize builds a template with from-patch. A patch is assembled in a work
 directory that is removed after the upload (host-agent template_patch.go), so no host holds the new
-template's rootfs and its first materialization is cold on every host. Publish prewarm would assemble it on
-every host first, so the check turns templatePublishPrewarm off for its org. It then asks for that
+template's rootfs and its first materialization is cold on every host, unless the template's
+volume.gateway.mkrootfs already assembled it on the host the materialization lands on (gate effc832a8, 2026-12-11:
+two of eight attempts answered in 3 ms, a miss). Publish prewarm would assemble it on every host first, so the
+check turns templatePublishPrewarm off for its org. It then asks for that
 materialization and DELETEs the template while it runs, with the flag on from its first DELETE until the
 check ends (it runs alone, and only evictions read the flag; one config refresh, not one per attempt). An attempt
 counts only when the host says the two met: the delete's own eviction was deferred, or a command of the two
@@ -54,6 +58,15 @@ ATTEMPTS = 8
 BUDGET_S = 1500         # no attempt starts after this; the whole check stays well under a run's wall cap
 BUILD_S = 600
 SETTLE_S = 240          # both commands end: a deferred eviction waits up to 100 s per attempt, 2 attempts
+# The control plane writes template_evict_deferred (and a lost race's cmd_failed) after the completion commits,
+# fire-and-forget (hosts.ts): 37..56 ms after the eviction's finishedAt for all 49 deferrals on the lane, 2026-12-09..11.
+# A deferred eviction ends at its first look (every 100 ms) after the writer is done, just as the check has the
+# materialization's answer and looks: it read the events, then the rows, saw both rows done with events read before
+# the deferral was written, and stopped looking. Every gate that failed "no attempt met a writer" in those days
+# (8ee7721de, 4e779c5be, 776252959, e7aed26c4, bc6b03190, effc832a8) had 2 to 5 recorded deferrals it never read.
+# After both commands end, the events are read again every EVENT_POLL_S until they say the two met, for
+# EVENT_GRACE_S at most; an attempt they still say nothing about is a miss.
+EVENT_GRACE_S, EVENT_POLL_S = 5.0, 0.5
 RACE_KINDS = ("cmd_retry", "cmd_failed", "cmd_failed_benign")
 # What main's eviction did to a writer: the publication rename (or a later write) lost its file, or the
 # unlink lost to a file the writer created after the listing.
@@ -292,7 +305,7 @@ def judge(seen, mat, evicts, races, deferred):
         problems.append(f"DELETE /v1/templates/:id -> {dcode}: {str(db)[:160]}")
     if not mat or mat.get("status") != "done":
         problems.append(f"the materialization ended {(mat or {}).get('status')} after {(mat or {}).get('attempts')} "
-                        f"retries: {str((mat or {}).get('errorMessage'))[:160]}")
+                        f"attempt(s): {str((mat or {}).get('errorMessage'))[:160]}")
     for r in evicts:
         if r.get("status") != "done":
             problems.append(f"the eviction {r.get('id')} ended {r.get('status')}: {str(r.get('errorMessage'))[:160]}")
@@ -391,7 +404,7 @@ def attempt(ctx, admin, settings, src, name, delay_s, patch_mb=None):
     if seen["delete"] is None:
         why, d = miss(seen, None, [])
         return {"exercised": False, "why": why, "dir": d, "answer_s": (seen.get("materialize_ms") or 0) / 1000 or None}
-    end = time.time() + SETTLE_S
+    end, quiet_until = time.time() + SETTLE_S, None
     while True:
         events = _events(ctx, admin, host)
         mat_ids = lineage({cmd}, events)
@@ -403,7 +416,20 @@ def attempt(ctx, admin, settings, src, name, delay_s, patch_mb=None):
         mine = [(c, r) for c, r in mine if r and r.get("hostId") == host]
         ev_ids = set().union(*(c for c, _ in mine))
         evicts = [r for _, r in mine]
-        if settled([mat] + evicts) or time.time() > end:
+        races = race_events(events, mat_ids | ev_ids)
+        deferred = deferrals(events, ev_ids)
+        if settled([mat] + evicts):
+            # Both ended. What says whether they met is written after the completions (EVENT_GRACE_S): these events
+            # were read before the rows, so they count once they say so, or once the grace has passed.
+            if races or deferred or not evicts:
+                break
+            if quiet_until is None:
+                quiet_until = time.time() + EVENT_GRACE_S
+            elif time.time() >= quiet_until:
+                break
+            time.sleep(EVENT_POLL_S)
+            continue
+        if time.time() > end:
             break
         time.sleep(3)
     if not settled([mat] + evicts):
@@ -412,15 +438,14 @@ def attempt(ctx, admin, settings, src, name, delay_s, patch_mb=None):
     if not evicts:
         why, d = miss(seen, mat, [])
         return {"exercised": False, "why": why, "dir": d}
-    races = race_events(events, mat_ids | ev_ids)
-    deferred = deferrals(events, ev_ids)
     for e in deferred:
         ctx.time("evict_deferred", float((e.get("context") or {}).get("deferredMs") or 0))
     picked, finished = _ts(mat.get("pickedAt")), _ts(mat.get("finishedAt"))
     if picked is not None and finished is not None:
         ctx.time("host_materialize", (finished - picked) * 1000)
-    if (mat.get("attempts") or 0) and not races:
-        ctx.note(f"the materialization was retried {mat.get('attempts')} time(s) for another reason: "
+    # attempts counts completions (hosts.ts adds one to each, and a retry carries it to the new row): 1 ran once.
+    if (mat.get("attempts") or 0) > 1 and not races:
+        ctx.note(f"the materialization was retried {mat.get('attempts') - 1} time(s) for another reason: "
                  f"{str(mat.get('errorMessage'))[:200]}")
     exercised, problems = judge(seen, mat, evicts, races, deferred)
     if not exercised:
@@ -440,7 +465,9 @@ def delete_during_materialize(ctx):
     failure of either command that lost the race. Then the caller's materialization did not answer 502, the
     materialization and the eviction both ended done, and no event of the two says rename ... no such file or
     directory or directory not empty. An attempt the host does not report as a meeting is repeated with the
-    DELETE sent sooner or later; four such attempts, or the time budget, fail the check."""
+    DELETE sent sooner or later; ATTEMPTS such attempts, or the time budget, fail the check. The host's events are
+    read again after both commands end until they say the two met, EVENT_GRACE_S at most: the control plane writes
+    them after the completion."""
     admin = _operator_key(ctx)
     if not admin:
         raise Skip(f"needs the operator key (meta.admin_key_file): it turns {FLAG} on and reads host commands")

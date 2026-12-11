@@ -1,7 +1,8 @@
 """template.delete_during_materialize (checks_template_evict.py) end to end against a fake API and host.
 
 A serialized host (flags.template_eviction_serialized on at the DELETE) defers the delete's eviction until the
-materialization is done and the control plane records template_evict_deferred: the check passes. Main's host
+materialization is done and the control plane records template_evict_deferred: the check passes, also when that
+event is written after both commands ended (the control plane records it after the completion commits). Main's host
 unlinks the directory under the writer: the materialization is retried after "rename ... no such file or
 directory" and the check fails. An eviction the host does not report as meeting the writer (before it, after
 it, or alongside it with nothing reported) proves nothing: the attempt is repeated, sooner or later, and never
@@ -33,10 +34,15 @@ class World:
     """The API and one host. modes: one host behaviour per attempt (the last repeats). "serialized": the fix,
     when the DELETE's eviction carries the flag; "main": recursive unlink under the writer; "early" / "late":
     the eviction runs before the writer registers / after it left; "quiet": a host that never defers, its
-    eviction picked while the materialization runs; "fast": the materialization ends before any DELETE."""
+    eviction picked while the materialization runs; "fast": the materialization ends before any DELETE.
+    event_lag: seconds after the eviction ended before its template_evict_deferred event can be read. The control
+    plane writes it after the completion commits, without waiting for it: 37-56 ms on the lane (49 deferrals,
+    2026-12-09..11), so the default is 0.04. A row's attempts counts its completions, as host_commands.attempts
+    does (hosts.ts adds one per completion, and a retry carries it to the new row)."""
 
-    def __init__(self, modes=("serialized",), flag=None, has_flag=True, put_code=200, prewarm=None, foreign=False):
-        self.modes, self.put_code, self.foreign = list(modes), put_code, foreign
+    def __init__(self, modes=("serialized",), flag=None, has_flag=True, put_code=200, prewarm=None, foreign=False,
+                 event_lag=0.04):
+        self.modes, self.put_code, self.foreign, self.event_lag = list(modes), put_code, foreign, event_lag
         self.config = {te.FLAG: flag or {"key": te.FLAG, "value": False, "source": "default"}} if has_flag else {}
         self.overrides = {ORG: dict(prewarm)} if prewarm is not None else {}
         self.config_calls, self.templates, self.deleted, self.rows, self.events = [], 0, [], {}, []
@@ -92,7 +98,9 @@ class World:
         if p == f"/internal/admin/hosts/{HOST}/events":
             if self.foreign and self.deleted and "cmd_foreign_1" not in self.rows:
                 self.add_foreign()
-            return 200, [dict(e) for e in self.events], 1.0
+            now = time.time()
+            return 200, [{k: v for k, v in e.items() if k != "visible"} for e in self.events
+                         if e.get("visible", 0) <= now], 1.0
         raise AssertionError(f"unexpected {method} {path}")
 
     def add_foreign(self):
@@ -112,7 +120,7 @@ class World:
                "createdAt": iso(now), "pickedAt": iso(now + 0.01), "finishedAt": None, "errorMessage": None}
         self.rows[cmd] = row
         if self.mode() == "fast":
-            row.update(status="done", finishedAt=iso(now + 0.02))
+            row.update(status="done", attempts=1, finishedAt=iso(now + 0.02))
             return 200, {"template_id": tid, "status": "ready", "queued": 1, "host_id": HOST, "command_id": cmd}, 1.0
         self.release.setdefault(tid, threading.Event()).wait(5)
         if self.mode() == "main":  # the waited id was rotated by the retry: the request saw no end
@@ -124,9 +132,9 @@ class World:
         self.flag_at_delete.append(self.flag_on())
         mat = next((r for r in self.rows.values() if r["op"] == "template.materialize" and r["status"] == "in_progress"), None)
         now = time.time()
-        ev = {"id": self._id("cmd"), "hostId": HOST, "op": "template.evict", "attempts": 0, "createdAt": iso(now),
+        ev = {"id": self._id("cmd"), "hostId": HOST, "op": "template.evict", "attempts": 1, "createdAt": iso(now),
               "pickedAt": iso(now + 0.05), "errorMessage": None, "status": "done", "finishedAt": iso(now + 0.06)}
-        other = {"id": self._id("cmd"), "hostId": "host_synthetic_b", "op": "template.evict", "attempts": 0,
+        other = {"id": self._id("cmd"), "hostId": "host_synthetic_b", "op": "template.evict", "attempts": 1,
                  "createdAt": iso(now), "pickedAt": iso(now + 0.05), "errorMessage": None, "status": "done",
                  "finishedAt": iso(now + 0.06)}
         mode = self.mode()
@@ -134,24 +142,26 @@ class World:
             pass
         elif mode == "evict_retried" and self.flag_on():  # the first wait timed out; the retry deferred
             first, ev["id"] = ev["id"], self._id("cmd")
-            mat.update(status="done", finishedAt=iso(now + 2.0))
-            ev.update(attempts=1, finishedAt=iso(now + 2.05))
+            mat.update(status="done", attempts=1, finishedAt=iso(now + 2.0))
+            ev.update(attempts=2, finishedAt=iso(now + 2.05))
             self.events.append({"ts": iso(now + 1.0), "kind": "cmd_retry", "severity": "warn",
                                 "context": {"commandId": ev["id"], "retriedFrom": first, "op": "template.evict",
                                             "reason": "template.evict deferred: materialize in flight: context deadline exceeded"}})
             self.events.append({"ts": iso(now + 2.06), "kind": "template_evict_deferred", "severity": "info",
+                                "visible": time.time() + self.event_lag,
                                 "context": {"commandId": ev["id"], "op": "template.evict", "deferredMs": 950}})
         elif mode == "evict_lost":  # main's unlink met a file the writer had just published: retried
             first, ev["id"] = ev["id"], self._id("cmd")
-            mat.update(status="done", finishedAt=iso(now + 1.0))
-            ev.update(attempts=1, finishedAt=iso(now + 1.5))
+            mat.update(status="done", attempts=1, finishedAt=iso(now + 1.0))
+            ev.update(attempts=2, finishedAt=iso(now + 1.5))
             self.events.append({"ts": iso(now + 0.5), "kind": "cmd_retry", "severity": "warn",
                                 "context": {"commandId": ev["id"], "retriedFrom": first, "op": "template.evict",
                                             "reason": "unlinkat /data/templates/org__giga: directory not empty"}})
         elif mode == "serialized" and self.flag_on():
-            mat.update(status="done", finishedAt=iso(now + 2.0))
+            mat.update(status="done", attempts=1, finishedAt=iso(now + 2.0))
             ev.update(finishedAt=iso(now + 2.05))
             self.events.append({"ts": iso(now + 2.06), "kind": "template_evict_deferred", "severity": "info",
+                                "visible": time.time() + self.event_lag,
                                 "context": {"commandId": ev["id"], "op": "template.evict", "deferredMs": 1950}})
         elif mode in ("serialized", "main"):
             retry = self._id("cmd")
@@ -160,14 +170,14 @@ class World:
                                 "context": {"commandId": retry, "retriedFrom": mat["id"], "op": "template.materialize",
                                             "reason": RENAME_ENOENT}})
             del self.rows[mat["id"]]
-            mat.update(id=retry, status="done", attempts=1, pickedAt=iso(now + 1.1), finishedAt=iso(now + 3.0))
+            mat.update(id=retry, status="done", attempts=2, pickedAt=iso(now + 1.1), finishedAt=iso(now + 3.0))
             self.rows[retry] = mat
         elif mode == "early":  # the writer registers after the eviction already ran
-            mat.update(status="done", pickedAt=iso(now + 0.5), finishedAt=iso(now + 2.0))
+            mat.update(status="done", attempts=1, pickedAt=iso(now + 0.5), finishedAt=iso(now + 2.0))
         elif mode == "late":  # the writer had left before the eviction was picked
-            mat.update(status="done", pickedAt=iso(now - 2.0), finishedAt=iso(now))
+            mat.update(status="done", attempts=1, pickedAt=iso(now - 2.0), finishedAt=iso(now))
         elif mode == "quiet":  # picked while the materialization ran; nothing deferred, nothing lost
-            mat.update(status="done", pickedAt=iso(now - 1.0), finishedAt=iso(now + 1.0))
+            mat.update(status="done", attempts=1, pickedAt=iso(now - 1.0), finishedAt=iso(now + 1.0))
         self.rows[ev["id"]], self.rows[other["id"]] = ev, other
         self.release.setdefault(tid, threading.Event()).set()
         return 200, {"id": tid, "state": "deprecated", "derived_deprecated": 0}, 1.0
@@ -197,7 +207,10 @@ class FakeCtx:
         self.notes.append(msg)
 
 
-def run(world, key=True, first=0.05, pauses=None, presign=None):
+GRACE_S = 0.3  # EVENT_GRACE_S in these tests
+
+
+def run(world, key=True, first=0.05, pauses=None, presign=None, attempts=None):
     ctx = FakeCtx(world, key)
     dropped = []
     with mock.patch.object(te, "shared_template", lambda c: ("tpl_synthetic_src", "giga-deep-synthetic")), \
@@ -208,7 +221,8 @@ def run(world, key=True, first=0.05, pauses=None, presign=None):
             mock.patch.object(te.core, "request_pause", lambda c, s, *a, **k: pauses.append(s) if pauses is not None else None), \
             mock.patch.object(te, "PATCH_MB", 0), mock.patch.object(te, "FIRST_DELAY_S", first), \
             mock.patch.object(te, "MIN_DELAY_S", 0.0125), mock.patch.object(te, "MAX_DELAY_S", 0.4), \
-            mock.patch.object(te, "SETTLE_S", 1):
+            mock.patch.object(te, "SETTLE_S", 1), mock.patch.object(te, "EVENT_GRACE_S", GRACE_S), \
+            mock.patch.object(te, "EVENT_POLL_S", 0.01), mock.patch.object(te, "ATTEMPTS", attempts or te.ATTEMPTS):
         try:
             te.delete_during_materialize(ctx)
         except (Fail, Skip) as e:
@@ -229,6 +243,27 @@ class DeleteDuringMaterialize(unittest.TestCase):
         self.assertEqual(ctx.metrics.get("exercised_attempt"), 1)
         self.assertEqual(ctx.timings.get("evict_deferred"), [1950.0])
         self.assertEqual(dropped, [])  # the DELETE under test removed it
+
+    def test_a_deferral_recorded_after_both_commands_ended_still_counts(self):
+        # Gate effc832a8 (2026-12-11): the host deferred two evictions 200 ms each and the control plane recorded
+        # both, 38 and 42 ms after the eviction ended; the check had read the events before that, saw both rows
+        # done and stopped looking: "no attempt met a writer". Every failed gate of 2026-12-09..11 had 2 to 5.
+        w = World(["serialized"], event_lag=GRACE_S / 3)
+        ctx, _, err = run(w)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics.get("exercised_attempt"), 1)
+        self.assertEqual(ctx.timings.get("evict_deferred"), [1950.0])
+
+    def test_a_deferral_recorded_after_the_grace_is_not_waited_for(self):
+        # The wait for the events is bounded: a deferral the control plane has not recorded EVENT_GRACE_S after both
+        # commands ended is no proof, and the next attempt counts only its own eviction's events.
+        w = World(["serialized"], event_lag=30)
+        t0 = time.monotonic()
+        ctx, _, err = run(w, attempts=2)
+        self.assertIsInstance(err, Fail)
+        self.assertIn("no attempt met a writer", str(err))
+        self.assertEqual(w.templates, 2)
+        self.assertLess(time.monotonic() - t0, 2 * (GRACE_S + 0.4) + 1)  # each: its DELETE delay + the grace
 
     def test_mains_recursive_unlink_fails_and_everything_is_put_back(self):
         w = World(["main"])
@@ -283,6 +318,9 @@ class DeleteDuringMaterialize(unittest.TestCase):
         ctx, _, err = run(w, first=0.05)
         self.assertIsNone(err)
         self.assertEqual(ctx.metrics.get("exercised_attempt"), 2)
+        # attempts counts completions: a materialization that ran once was not retried (gate effc832a8 noted
+        # "retried 1 time(s) for another reason: None" on every attempt)
+        self.assertFalse([n for n in ctx.notes if "retried" in n], ctx.notes)
         # aimed 1.2 s later (picked 0.05 s after the DELETE, materialization 0.5..2.0 s), held to MAX_DELAY_S 0.4
         self.assertEqual(ctx.metrics.get("delete_after_s"), 0.4)
 
