@@ -261,7 +261,10 @@ async function claimForAdopt(tx: { execute: (q: any) => Promise<any> }, s3Key: s
  * NOT wired into the reconciler, and deliberately so: "the system cannot
  * silently destroy them" is the requirement, and a background loop deleting
  * customer backups is the definition of silent. An operator invokes this, sees
- * the plan, and runs it again with dryRun:false.
+ * the plan, and runs it again with dryRun:false. The one schedule is the
+ * operator's own decision: storage.org_erasure = on runs the scan and this reap
+ * daily (orgErasure.ts orphanBackupSweep, audited as system.orphan_backups_swept),
+ * because a backup no row owns has no other expiry and the DPA promises one.
  *
  * Each key is re-checked against the DB in the same breath as its delete. The
  * manifest can be minutes stale, and in that window an adopt (or a restore that

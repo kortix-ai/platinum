@@ -316,6 +316,14 @@ export const DESTROY_SITES = {
        + 'deleteBrowser, exactly as DELETE /v1/browsers/:id (the sandbox through DELETE /v1/sandboxes/:id first; a live child refuses it, the '
        + 'mark goes back and the browser is retried after 10 minutes).',
   },
+  'org-erasure': {
+    file: 'orgErasure.ts', sites: 2, safety: 'user-requested',
+    why: 'the DPA Section 6 erasure of an org its owner deleted (org_tombstones), at least 30 days after the delete (the '
+       + 'return window, a constant), only while storage.org_erasure is on (default off; dry_run reports and writes nothing '
+       + 'else). The owner asked for the org to go and the contract says what then happens to its data: every sandbox of the '
+       + 'org is tombstoned with sandbox.delete, its objects deleted, and its row purged once its host and bill are done. '
+       + 'The tombstone is re-read before every step, so an org restored meanwhile is left alone; the builder org is never picked.',
+  },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
     why: 'POST /admin/orgs/:orgId/purge-storage, dryRun-first + audited: an operator explicitly asking to reclaim ONE named org.',

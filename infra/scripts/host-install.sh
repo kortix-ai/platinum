@@ -92,17 +92,32 @@ go version
 # reinstall of a host set up before this step) is left alone too, with a
 # warning: mounting over it would hide everything in it.
 log "1b/7 data dir /var/platinum/data (XFS reflink=1)"
-mkdir -p /var/platinum/data
-_rl=/var/platinum/data/.pt-reflink-probe
-if : > "$_rl" && cp --reflink=always "$_rl" "$_rl.2" 2>/dev/null; then
-  echo "  data dir already supports reflink"
-elif [ -n "$(ls -A /var/platinum/data 2>/dev/null | grep -v '^\.pt-reflink-probe')" ]; then
-  echo "  [!] /var/platinum/data has no reflink and already holds files; forks and backups will refuse on this host (see infra/scripts/setup-data-dir.sh)"
-else
-  rm -f "$_rl"
-  bash "$REPO_DIR/infra/scripts/setup-data-dir.sh"
+# PT_DATA_CRYPT=1: the data volume and swap are encrypted at rest, the key
+# sealed to this host's TPM2 (infra/scripts/setup-data-crypt.sh,
+# docs/internal/host-disk-encryption.md). Off by default. A host installed with
+# it keeps it on a re-run (host.env carries it), and setup-data-dir.sh then
+# refuses anything but the encrypted volume, so it always runs: the reflink
+# probe below would accept a plaintext data dir, and its probe file would land
+# on the OS disk under the mount point.
+if [ -z "${PT_DATA_CRYPT:-}" ] && [ -r /etc/platinum/host.env ]; then
+  PT_DATA_CRYPT=$(sed -n 's/^PT_DATA_CRYPT=//p' /etc/platinum/host.env | tail -1)
 fi
-rm -f "$_rl" "$_rl.2"
+export PT_DATA_CRYPT="${PT_DATA_CRYPT:-}"
+if [ "$PT_DATA_CRYPT" = 1 ]; then
+  bash "$REPO_DIR/infra/scripts/setup-data-dir.sh"
+else
+  mkdir -p /var/platinum/data
+  _rl=/var/platinum/data/.pt-reflink-probe
+  if : > "$_rl" && cp --reflink=always "$_rl" "$_rl.2" 2>/dev/null; then
+    echo "  data dir already supports reflink"
+  elif [ -n "$(ls -A /var/platinum/data 2>/dev/null | grep -v '^\.pt-reflink-probe')" ]; then
+    echo "  [!] /var/platinum/data has no reflink and already holds files; forks and backups will refuse on this host (see infra/scripts/setup-data-dir.sh)"
+  else
+    rm -f "$_rl"
+    bash "$REPO_DIR/infra/scripts/setup-data-dir.sh"
+  fi
+  rm -f "$_rl" "$_rl.2"
+fi
 
 # Ubuntu ships /etc/containers/registries.conf with unqualified-search-registries
 # COMMENTED OUT, so podman refuses to resolve short image names and a Dockerfile
@@ -371,7 +386,7 @@ fleet_default() {  # $1=key → the fleet's value, or nothing
   esac
 }
 HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
-  PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY PT_CPU_GOVERNOR)
+  PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY PT_DATA_CRYPT PT_CPU_GOVERNOR)
 # Every other PT_VM_* and PT_NET_* key the host or this installer's environment
 # has is carried too, by pattern: a per-sandbox limit added later must not need
 # a line here to survive a reinstall (test/host-install-vm-net-carry.test.sh).
