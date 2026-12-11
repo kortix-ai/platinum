@@ -453,6 +453,9 @@ jobs:
       - name: install
         working-directory: apps/api
         run: bun install
+      - name: install packages/pi-worker (the local provisioner runs its worker from source)
+        working-directory: packages/pi-worker
+        run: bun install --frozen-lockfile
       - name: migrate the test DB
         working-directory: apps/api
         # Integration tests run against the REAL schema (INSERT INTO
