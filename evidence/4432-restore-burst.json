@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "restore-burst",
   "pr": 4432,
-  "commit": "72f9220edfba77f72adf8c4b565a2e1540cda91c",
+  "commit": "31787744a9bf7b389100b0c307132b2c749bd401",
   "claim": "A warm fork clones its rootfs and verifies its IP with no process spawned, retries its agent dial every 5 ms, not 20, and skips 7 lchowns; Prod clone= p50 is 114 of 307 ms.",
   "metrics": [
     {
@@ -84,6 +84,14 @@
       "without_change": "with the \"fork \" label left out of the in-process path: FAIL, 0 in-process clone attempts"
     },
     {
+      "id": "hosts/host-agent/cmd/host-agent/spawn_reflink_linux_test.go::TestCloneSpawnFileRemovesWhatAFailedIoctlWrote",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -count=1 (go1.27.4): pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with cloneSpawnFile's os.Remove of its own failed destination taken out (re-run 2026-12-11 11:40 UTC): FAIL, \"the failed ioctl's destination was left behind\" (lstat found the file)"
+    },
+    {
       "id": "hosts/host-agent/cmd/host-agent/restore_burst_test.go::TestVerifyTakesAConnectOrARefusalAsProofWithoutIPNeigh",
       "kind": "unit",
       "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -count=1 (go1.27.4): pass",
@@ -117,7 +125,7 @@
     {
       "id": "verify/giga/checks_restore_burst.py::sandbox.restore_burst_contract",
       "kind": "giga",
-      "command": "Six concurrent creates of one template; each must answer running, run a command and report an eth0 IPv4 address no other sandbox of the burst has. Passed on Dev (gh/main code) before this change; runs on the lane for this head",
+      "command": "Six concurrent creates of one template; each must answer running, run a command and report an eth0 IPv4 address no other sandbox of the burst has; with host access, each create that was a warm fork (its restoreClone TOTAL line) must hold the newIp its host routes. The contract part passed on Dev (gh/main code) before this change; runs on the lane for this head",
       "result": "pass",
       "fails_without_change": false
     }
