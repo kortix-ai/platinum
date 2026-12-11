@@ -8,10 +8,11 @@
 // and the ordinary path runs, behind a row lock the ordinary path's duplicate
 // answer never takes). So a boot an org with the setting sends is noted here:
 //
-//   - the create and start routes note the sandbox's org (noteBoot), only for an
-//     org with the setting, before or as they send the boot;
+//   - the create, start, clone and from-snapshot routes note the sandbox's org
+//     (noteBoot), only for an org with the setting, before or as they send the boot;
 //   - the command the boot sends notes its id on that entry (noteBootCommand,
-//     hostCommandPolicy.ts), only for sandbox.create, restore_clone and start;
+//     hostCommandPolicy.ts), only for sandbox.create, restore_clone, start and
+//     clone (a clone or create from a disk snapshot: a cold boot of its disk);
 //   - the completion of THAT command takes the entry (takeBoot): only it may try
 //     the one-trip path, and only once. A duplicate or late completion, another
 //     op's report, a boot this control plane did not send: no entry, not tried.
@@ -23,7 +24,7 @@
 
 export const BOOT_ORG_TTL_MS = 30 * 60_000;
 export const BOOT_ORG_MAX = 100_000;
-export const BOOT_HINT_OPS = new Set(['sandbox.create', 'sandbox.restore_clone', 'sandbox.start']);
+export const BOOT_HINT_OPS = new Set(['sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.clone']);
 
 type Hint = { orgId: string; commandId: string | null; at: number };
 const hints = new Map<string, Hint>();

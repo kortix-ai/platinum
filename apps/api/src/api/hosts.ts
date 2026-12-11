@@ -922,15 +922,15 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
 // answer the host and wake the sandbox's waiters: it reads the command, then
 // finalizes it beside the sandbox row's lock, then writes the sandbox's new
 // state, then COMMITs; a start reads its newest start in between, a fifth
-// (hosts.complete-one-trip.int.test.ts: 4 for a create or restore, 5 for a start;
-// ~14 ms each on prod). For the completion every boot ends
-// with (a create, a warm-snapshot restore or a start reporting its sandbox
-// running) every decision in between can be made by the statements themselves,
-// so they go out as ONE pipelined batch on one connection:
+// (hosts.complete-one-trip.int.test.ts: 4 for a create, restore or clone, 5 for a
+// start; ~14 ms each on prod). For the completion every boot ends with (a create,
+// a warm-snapshot restore, a start, or a clone or create from a disk snapshot
+// reporting its sandbox running) every decision in between can be made by the
+// statements themselves, so they go out as ONE pipelined batch on one connection:
 //
 //   BEGIN
 //   1. UPDATE host_commands  finalize: only this host's command, unfinished, one
-//                            of the three ops, issued for the reported sandbox,
+//                            of the four ops, issued for the reported sandbox,
 //                            and not a mounted create (its waiters' event carries
 //                            the mount projection; the ordinary path builds it)
 //   2. SELECT sandboxes ... FOR UPDATE   the row the ordinary path locks, in the
@@ -953,8 +953,9 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
 //
 // Who tries it at all: only the completion of the very command a boot this
 // control plane sent for an org with the setting (bootOrgHint.ts), once. Never
-// tried: any other command's report (a clone, a restore from backup, a resize
-// boot, a resume), a boot another control plane sent, a duplicate or late
+// tried: any other command's report (a memory fork's clone, which no route notes,
+// a restore from backup, a resize boot, a resume), a boot another control plane
+// sent, a duplicate or late
 // completion (the first one took the entry), a mounted create (not noted), and a
 // body the ordinary path treats specially (oneTripCompletionEligible). Those pay
 // nothing, as before.
@@ -978,8 +979,11 @@ function oneTripWanted(sandboxId: string, commandId: string): boolean {
   return org !== undefined && completePipelinedEnabled(org);
 }
 
-/** The ops whose running report may complete in one round trip. */
-export const ONE_TRIP_COMPLETE_OPS = ['sandbox.create', 'sandbox.restore_clone', 'sandbox.start'] as const;
+/** The ops whose running report may complete in one round trip. sandbox.clone: POST /:id/clone and
+ *  POST /from-snapshot (restoreSnapshotAsNewSandbox), whose new sandbox is born 'resuming' on the host that
+ *  holds the snapshot and is written running exactly as a create is (no op-specific column: the ordinary path's
+ *  start and stop records, resize marker and archive pointers are other ops'). */
+export const ONE_TRIP_COMPLETE_OPS = ['sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.clone'] as const;
 
 /** How often a completion committed in one round trip, and how often it was handed to the ordinary path
  *  after trying (an eligible body whose batch rolled back or found no command). For tests and logs. */
