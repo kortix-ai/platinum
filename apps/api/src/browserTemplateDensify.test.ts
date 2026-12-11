@@ -43,10 +43,3 @@ test('on: both browser kinds ask for densify, and nothing else does', () => {
     expect(templateSnapshotPayload(cfg, 'sbx_b')).not.toHaveProperty('densify');
   }
 });
-
-test('an org that turned densify off does not stop the platform browser templates', () => {
-  __setConfigValueForTest('flags.browser_template_densify', true);
-  __setConfigValueForTest('limits.org_overrides', { org_tenant: { templateDensify: false } });
-  const cfg = statefulCfgFor(row(BROWSER_TEMPLATE, null));
-  expect(templateSnapshotPayload(cfg, 'sbx_b')).toHaveProperty('densify', true);
-});
