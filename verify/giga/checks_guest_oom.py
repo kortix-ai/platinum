@@ -18,6 +18,7 @@ a sandbox restored from a template captured before it runs the older agent until
 from __future__ import annotations
 
 import concurrent.futures as cf
+import hashlib
 import os
 import random
 import time
@@ -33,6 +34,18 @@ PART = 16773120
 # The host installs the guard (pt-control's memory.min) after the create answers: wait for it.
 GUARD_UP = ("for i in $(seq 1 60); do [ -e /sys/fs/cgroup/pt-control/memory.min ] && [ -s /run/pt/guard.pid ] && exit 0; "
             "sleep 1; done; exit 1")
+# The version the host agent of this tree installs (guest_guard.go ptGuardVersion: the first 6 bytes of the
+# script's sha256, in hex). A guest restored from a template runs the template's guard until the baseline
+# replaces it: up to 60 s more is waited for this one, then the joins run regardless (the asserts read the end).
+_GUARD_SH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "hosts", "host-agent", "cmd",
+                         "host-agent", "pt-guard.sh")
+try:
+    with open(_GUARD_SH, "rb") as _f:
+        GUARD_VERSION = hashlib.sha256(_f.read()).hexdigest()[:12]
+except OSError:
+    GUARD_VERSION = ""
+GUARD_IS = ("for i in $(seq 1 60); do [ \"$(cat /run/pt/guard.version 2>/dev/null)\" = \"$1\" ] && exit 0; sleep 1; done; "
+            "cat /run/pt/guard.version 2>/dev/null; exit 1")
 # packages/sdk-ts/src/index.ts JOIN_PARTS_ATOMIC_SH, as the SDK sends it.
 JOIN_PARTS_ATOMIC_SH = ('d=$1; t=$2; shift 2; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; '
                         '[ $rc = 0 ] && { cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; }; rm -f -- "$@" "$t"; exit $rc')
@@ -72,6 +85,11 @@ def large_join_keeps_the_agent(ctx):
     sid, _ = ctx.create(shape=(1, 512, 2))
     if ctx.exec(sid, GUARD_UP, timeout_ms=90000, check_rc=False)[1] != 0:
         raise Fail("the guest guard was not up 60 s after the create (no pt-control memory.min or guard pid)")
+    if GUARD_VERSION:
+        out, rc, _ = ctx.exec(sid, f"set -- {GUARD_VERSION}; {GUARD_IS}", timeout_ms=90000, check_rc=False)
+        ctx.metric("guard_version_matched", rc == 0)
+        if rc != 0:
+            ctx.note(f"the guest's guard is {out.strip()!r}, not this tree's {GUARD_VERSION}, after 60 s; joining anyway")
     before = _state(ctx, sid)
     for k, v in before.items():
         ctx.metric(f"before_{k}", v)

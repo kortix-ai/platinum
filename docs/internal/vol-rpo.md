@@ -201,8 +201,9 @@ agent start (the baseline exec):
    its exec, process and terminal children there with clone3
    `CLONE_INTO_CGROUP`, so what they fork at once is charged there too, and the
    guard sweeps every second). `cpu.weight` 1000 vs 100; `memory.min` for
-   control follows its processes' own resident memory, from a floor of the
-   smaller of 256 MiB and 1/8 of RAM, never the page cache charged to it. The
+   control follows what its processes use (`memory.stat` anon + file_mapped +
+   kernel) plus 64 MiB, from a floor of the smaller of 256 MiB and 1/8 of RAM,
+   never page cache charged to it that no one maps. The
    agent runs at `oom_score_adj` -999 (0 while it starts a command, so commands
    start at 0) and pt-ka at -900: under OOM the kernel takes a command first.
    The agent locks its pages (`mlockall(MCL_CURRENT)`). The keepalive's
