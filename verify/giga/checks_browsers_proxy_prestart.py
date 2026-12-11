@@ -20,10 +20,12 @@ import shlex
 import time
 
 import gutil as g
+import core
 from core import Fail, Skip, check
 from checks_browsers import _Cdp, _create_running, _operator_key, browsers_on, failure_metric
 
 FLAG = "flags.browser_proxy_prestart"
+CONFIG_REFRESH_S = 25  # config.ts REFRESH_MS is 20 s: every control-plane node reads a flag change within it
 CAPTURE_WAIT_S = 900
 HOST_ID = ("cat /var/lib/platinum/host-id 2>/dev/null || cat /etc/platinum/host-id 2>/dev/null || "
            "sed -n 's/^HOST_ID=//p' /etc/platinum/host.env 2>/dev/null | head -1")
@@ -71,29 +73,31 @@ def browsers_proxy_prestart(ctx):
     if not hosts:
         raise Skip("no host access (meta.hosts_ssh / meta.host_ssh): the check recaptures on every host")
     old = _flag(ctx, key, "PUT", True)
-    flipped, tpl = int(time.time()), None
+    # A recapture builds on whichever node takes it: wait until every node reads the flag.
+    core.request_pause(ctx, CONFIG_REFRESH_S)
+    flipped, tpls = int(time.time()), []
     try:
         with browsers_on(ctx), failure_metric(ctx):
-            bid, sid, _ = _create_running(ctx, {"console_events": True})
-            try:
-                name = _template_of(ctx, sid)
-            finally:
-                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-            tpl = name[len("stateful-"):] if name.startswith("stateful-") else name
-            for host, keyfile in hosts:
-                hid = _on_host(host, keyfile, HOST_ID).split()[0]
-                code, b, _ = ctx.req("POST", f"/internal/admin/templates/{tpl}/capture?host={hid}", None, retry_503=False,
-                                     headers={"Authorization": f"Bearer {key}"})
-                if code != 202:
-                    raise Fail(f"recapture of {tpl} on {hid} -> {code}: {str(b)[:160]}")
+            # Both browser kinds' templates: either may serve a browser once the flag is on.
+            names = []
+            for extra in ({}, {"headful": True}):
+                bid, sid, _ = _create_running(ctx, {"console_events": True, **extra})
+                try:
+                    names.append(_template_of(ctx, sid))
+                finally:
+                    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+            tpls = [n_[len("stateful-"):] if n_.startswith("stateful-") else n_ for n_ in names]
+            _recapture(ctx, key, hosts, tpls, fail=True)
+            name = names[0]
 
             def captured_everywhere():
                 for host, keyfile in hosts:
-                    out = _on_host(host, keyfile, f"stat -c %Y /var/platinum/data/snapshot-templates/{name}/meta.json 2>/dev/null || echo 0")
-                    if int(out.split()[0]) < flipped:
-                        return None
+                    for n_ in names:
+                        out = _on_host(host, keyfile, f"stat -c %Y /var/platinum/data/snapshot-templates/{n_}/meta.json 2>/dev/null || echo 0")
+                        if int(out.split()[0]) < flipped:
+                            return None
                 return True
-            g.until(captured_everywhere, CAPTURE_WAIT_S, 15, f"{name} recaptured on all {len(hosts)} hosts after the flag went on")
+            g.until(captured_everywhere, CAPTURE_WAIT_S, 15, f"{', '.join(names)} recaptured on all {len(hosts)} hosts after the flag went on")
 
             seen, boots = {}, []
             for n in range(MAX_CREATES):
@@ -125,26 +129,40 @@ def browsers_proxy_prestart(ctx):
             else:
                 raise Fail(f"no two of {MAX_CREATES} browsers were restored from one host's image (boot ids: {boots})")
     except BaseException:
-        _restore(ctx, key, old, hosts, tpl)
+        _restore(ctx, key, old, hosts, tpls)
         raise
-    _restore(ctx, key, old, hosts, tpl)
+    _restore(ctx, key, old, hosts, tpls)
     return {"hosts_recaptured": len(hosts), "creates_to_pair": len(boots)}
 
 
-def _restore(ctx, key, old, hosts, tpl):
-    """The flag back as it was, then every host captures the template again (not waited for), so no image the check made
-    with the flag on stays prestarted."""
+def _recapture(ctx, key, hosts, tpls, fail):
+    """Every host captures each template again. fail: a refused capture fails the check (else it is noted)."""
+    for host, keyfile in hosts:
+        try:
+            hid = _on_host(host, keyfile, HOST_ID).split()[0]
+        except Exception as e:  # noqa: BLE001
+            if fail:
+                raise
+            ctx.note(f"could not read {host}'s host id: {e}")
+            continue
+        for tpl in tpls:
+            code, b, _ = ctx.req("POST", f"/internal/admin/templates/{tpl}/capture?host={hid}", None, retry_503=False,
+                                 headers={"Authorization": f"Bearer {key}"})
+            if code != 202:
+                if fail:
+                    raise Fail(f"recapture of {tpl} on {hid} -> {code}: {str(b)[:160]}")
+                ctx.note(f"could not recapture {tpl} on {hid}: {code}")
+
+
+def _restore(ctx, key, old, hosts, tpls):
+    """The flag back as it was; once every node reads it, every host captures the templates again (not waited for), so
+    no image the check made with the flag on stays prestarted."""
     try:
         _flag(ctx, key, "PUT", old) if old is not None else _flag(ctx, key, "DELETE")
     except Exception as e:  # noqa: BLE001 - the check's own result is the one to report
         ctx.note(f"could not put {FLAG} back: {e}")
         return
-    if not tpl:
+    if not tpls:
         return
-    for host, keyfile in hosts:
-        try:
-            hid = _on_host(host, keyfile, HOST_ID).split()[0]
-            ctx.req("POST", f"/internal/admin/templates/{tpl}/capture?host={hid}", None, retry_503=False,
-                    headers={"Authorization": f"Bearer {key}"})
-        except Exception as e:  # noqa: BLE001
-            ctx.note(f"could not recapture {tpl} on {host}: {e}")
+    core.request_pause(ctx, CONFIG_REFRESH_S)
+    _recapture(ctx, key, hosts, tpls, fail=False)

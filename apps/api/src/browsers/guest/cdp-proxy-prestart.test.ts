@@ -53,7 +53,7 @@ test('a proxy released without the create\'s env says so, and never logs a relea
   await Bun.sleep(500);
   writeFileSync(fifo, 'go\n');
   const out = new TextDecoder().decode((await p.stdout.getReader().read()).value);
-  expect(out).toStartWith('[cdp-proxy] prestart: not fully released');
+  expect(out).toStartWith("[cdp-proxy] prestart: released without the create's env");
   expect(out).not.toContain('released from prestart');
 });
 

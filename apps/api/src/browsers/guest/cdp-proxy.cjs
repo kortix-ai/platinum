@@ -282,10 +282,12 @@
 let PRESTARTED = false;
 if (process.env.PT_PROXY_PRESTART_FIFO) {
   const fs0 = require('fs');
-  let released = true, envRead = true;
+  let envRead = true;
   // Parked: the builder's hold waits for this before it marks the builder ready to capture.
   try { fs0.writeFileSync(process.env.PT_PROXY_PRESTART_PARKED || `${process.env.PT_PROXY_PRESTART_FIFO}.parked`, ''); } catch { /* the hold gives up on the prestart */ }
-  try { fs0.readFileSync(process.env.PT_PROXY_PRESTART_FIFO); } catch { released = false; /* the hold went away: start with what the env has */ }
+  // A read that fails (the FIFO gone, an interrupted read) never runs on the builder's env: exit, and the
+  // supervisor's loop starts a proxy once the create's env file is there (image.ts PROXY_PRESTART).
+  try { fs0.readFileSync(process.env.PT_PROXY_PRESTART_FIFO); } catch (e) { console.error(`[cdp-proxy] prestart: the release could not be read (${e.message}); exiting`); process.exit(1); }
   // Before anything draws a random value (kernelRandom below).
   kernelRandom(fs0, require('crypto'), globalThis);
   try {
@@ -300,9 +302,9 @@ if (process.env.PT_PROXY_PRESTART_FIFO) {
   // The guest's record that this browser's proxy came from the image, with a sample of its draws that
   // is used for nothing else: two browsers restored from one image must log different samples (giga
   // browsers.proxy_prestart).
-  PRESTARTED = released && envRead;
-  if (released && envRead) console.log(`[cdp-proxy] released from prestart sample=${require('crypto').randomBytes(8).toString('hex')}-${Math.random().toString(36).slice(2, 12)}`);
-  else console.log('[cdp-proxy] prestart: not fully released; started with what the env has');
+  PRESTARTED = true;
+  if (envRead) console.log(`[cdp-proxy] released from prestart sample=${require('crypto').randomBytes(8).toString('hex')}-${Math.random().toString(36).slice(2, 12)}`);
+  else console.log('[cdp-proxy] prestart: released without the create\'s env; started with what the env has');
 }
 // kernelRandom:begin
 /** A prestarted proxy's random draws, all from the kernel's pool, which the host reseeds at every
@@ -330,6 +332,8 @@ function kernelRandom(fs0, crypto, g) {
     return b;
   };
   const fill = (v, off = 0, size) => {
+    if (v instanceof ArrayBuffer) { fill(new Uint8Array(v), off, size); return v; }
+    if (!ArrayBuffer.isView(v)) throw new TypeError('kernelRandom: expected a Buffer, TypedArray, DataView or ArrayBuffer');
     const u = new Uint8Array(v.buffer, v.byteOffset, v.byteLength), end = size === undefined ? u.length : off + size;
     u.set(bytes(end - off), off);
     return v;
