@@ -1244,25 +1244,29 @@ export const ENV_COMPLETE_WAIT = `pt_env_ok() {
  * restored browser ever runs on the builder's env. Not for a live image, which runs its own.
  */
 export const PROXY_PRESTART_ENV = 'PT_BROWSER_PROXY_PRESTART';
+// Root's directory (the FIFO and the create's env, which root writes) and the browser user's (only the
+// proxy's parked mark): root never writes in a directory the browser user could redirect.
 const PRESTART_DIR = `${RUN_DIR}/prestart`;
 const PRESTART_GO = `${PRESTART_DIR}/go`;
 const PRESTART_ENV_FILE = `${PRESTART_DIR}/release.env`;
-const prestartOn = () => `[ -n "$${CAPTURE_ENV}" ] && [ -n "$${PROXY_PRESTART_ENV}" ] && [ -z "$${LIVE_CLASS_ENV}" ]`;
+const PRESTART_PARKED = `${RUN_DIR}/prestart-k/parked`;
+const prestartOn = () => `[ -n "$${PROXY_PRESTART_ENV}" ] && [ -n "$${CAPTURE_ENV}" ] && [ -z "$${LIVE_CLASS_ENV}" ]`;
 /** The proxy's restart loop when prestarted: the first start parks (guest/cdp-proxy.cjs); every
  *  later one exports the create's env first, waiting for it while the browser is not released. */
 function proxyPrestartLoop(nodeOpts: string): string {
   return `if ${prestartOn()}; then
-  mkdir -p ${PRESTART_DIR} && chown kernel:kernel ${PRESTART_DIR} && chmod 700 ${PRESTART_DIR} && mkfifo -m 600 ${PRESTART_GO} && chown kernel:kernel ${PRESTART_GO} && pt_prestart=1
+  mkdir -p -m 755 ${PRESTART_DIR} ${RUN_DIR}/prestart-k && chown -h kernel:kernel ${RUN_DIR}/prestart-k && chmod 700 ${RUN_DIR}/prestart-k \
+    && mkfifo -m 600 ${PRESTART_GO} && chown -h kernel:kernel ${PRESTART_GO} && pt_prestart=1
 fi
 if [ -n "$pt_prestart" ]; then
 (first=1; while :; do
   if [ -n "$first" ]; then
-    PT_PROXY_PRESTART_FIFO=${PRESTART_GO} PT_PROXY_RELEASE_ENV=${PRESTART_ENV_FILE} ${nodeOpts}${AS_BROWSER} node $R/cdp-proxy.js
+    PT_PROXY_PRESTART_FIFO=${PRESTART_GO} PT_PROXY_PRESTART_PARKED=${PRESTART_PARKED} PT_PROXY_RELEASE_ENV=${PRESTART_ENV_FILE} ${nodeOpts}${AS_BROWSER} node "$R/cdp-proxy.js"
     first=
   else
     until [ -f ${PRESTART_ENV_FILE} ]; do sleep 0.05; done
-    while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <${PRESTART_ENV_FILE}
-    ${nodeOpts}${AS_BROWSER} node $R/cdp-proxy.js
+    while IFS= read -r l; do case $l in PT_BROWSER_*=*) export -- "$l";; esac; done <${PRESTART_ENV_FILE}
+    ${nodeOpts}${AS_BROWSER} node "$R/cdp-proxy.js"
   fi
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -1271,14 +1275,14 @@ fi
 `;
 }
 /** In the hold: the builder marks itself ready only once a prestarted proxy is parked (at most 30 s). */
-const PRESTART_PARKED_WAIT = `  if [ -n "$pt_prestart" ]; then n=0; until [ -f ${PRESTART_GO}.parked ] || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
-    [ -f ${PRESTART_GO}.parked ] || echo "[pt-browser] WARNING: the prestarted CDP proxy did not park in 30 s"; fi
+const PRESTART_PARKED_WAIT = `  if [ -n "$pt_prestart" ]; then n=0; until [ -f ${PRESTART_PARKED} ] || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
+    [ -f ${PRESTART_PARKED} ] || echo "[pt-browser] WARNING: the prestarted CDP proxy did not park in 30 s"; fi
 `;
-/** In the hold, once the create's env is whole: hand it to the prestarted proxy and release it. */
-const PRESTART_RELEASE = `  if [ -n "$pt_prestart" ]; then
-    printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >${PRESTART_ENV_FILE}.new; chown kernel:kernel ${PRESTART_ENV_FILE}.new; chmod 600 ${PRESTART_ENV_FILE}.new; mv -f ${PRESTART_ENV_FILE}.new ${PRESTART_ENV_FILE}
-    timeout 2 sh -c 'echo go >${PRESTART_GO}' || echo "[pt-browser] WARNING: the prestarted CDP proxy did not take its release"
-  fi
+/** Where a cold boot starts the proxy (after the hold and the policies): hand the prestarted proxy
+ *  the create's whole env (the hold's pt_env) in root's directory, readable by the browser user, and
+ *  release it. */
+const PRESTART_RELEASE = `  printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >${PRESTART_ENV_FILE}.new; chown -h root:kernel ${PRESTART_ENV_FILE}.new; chmod 640 ${PRESTART_ENV_FILE}.new; mv -f ${PRESTART_ENV_FILE}.new ${PRESTART_ENV_FILE}
+  timeout 2 sh -c 'echo go >${PRESTART_GO}' || echo "[pt-browser] WARNING: the prestarted CDP proxy did not take its release"
 `;
 const HOLD_WAIT_FOR_DISPLAY = WAIT_FOR_DISPLAY.replace('[ $n -ge 100 ]', '[ $n -ge 600 ]');
 const L_READY = `  : >${CAPTURE_READY}\n`;
@@ -1302,7 +1306,7 @@ ${PRESTART_PARKED_WAIT}${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${
   while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <<PTENV
 $pt_env
 PTENV
-${PRESTART_RELEASE}  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
+  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
 fi
 `;
 }
@@ -1673,11 +1677,11 @@ done) &
   [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
   sleep 1
 done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? proxyPrestartLoop(display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : '') : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}[ -n "$pt_prestart" ] || (while :; do
+${display ? `. $R/display.sh\n` : ''}${capture ? proxyPrestartLoop(display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : '') : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}${capture ? `if [ -n "$pt_prestart" ]; then\n${PRESTART_RELEASE}else\n` : ''}(while :; do
   ${display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : ''}${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
-done) &
+done) &${capture ? '\nfi' : ''}
 while :; do
   ${KC}
   rm -f ${PROFILE_DIR}/Singleton*

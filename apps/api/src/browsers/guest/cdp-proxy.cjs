@@ -281,7 +281,7 @@
 if (process.env.PT_PROXY_PRESTART_FIFO) {
   const fs0 = require('fs');
   // Parked: the builder's hold waits for this before it marks the builder ready to capture.
-  try { fs0.writeFileSync(`${process.env.PT_PROXY_PRESTART_FIFO}.parked`, ''); } catch { /* the hold waits its bounded time */ }
+  try { fs0.writeFileSync(process.env.PT_PROXY_PRESTART_PARKED || `${process.env.PT_PROXY_PRESTART_FIFO}.parked`, ''); } catch { /* the hold waits its bounded time */ }
   try { fs0.readFileSync(process.env.PT_PROXY_PRESTART_FIFO); } catch { /* the hold went away: start with what the env has */ }
   try {
     for (const l of fs0.readFileSync(process.env.PT_PROXY_RELEASE_ENV || '', 'utf8').split('\n')) {
@@ -290,6 +290,7 @@ if (process.env.PT_PROXY_PRESTART_FIFO) {
     }
   } catch (e) { console.error(`[cdp-proxy] prestart: the create's env could not be read (${e.message}); starting with what the env has`); }
   delete process.env.PT_PROXY_PRESTART_FIFO;
+  delete process.env.PT_PROXY_PRESTART_PARKED;
   delete process.env.PT_PROXY_RELEASE_ENV;
 }
 const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
