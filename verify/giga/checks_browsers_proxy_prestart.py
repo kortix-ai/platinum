@@ -8,8 +8,12 @@ it the create's whole env and releases it where a cold boot would start it (imag
 
 With the operator credential and host access: the flag is switched on (and put back after), the browser template is
 recaptured on every host of the target (a fresh browser may land on any of them), and once every host holds a capture
-made after the flag went on, a fresh browser (console_events, which no warm-pool bucket serves) must log that its proxy
-was released from the prestart, and must answer CDP through it.
+made after the flag went on, fresh browsers (console_events, which no warm-pool bucket serves) are made until two of
+them were restored from one host's image (their kernel boot_id). Each must log that its proxy was released from the
+prestart, the first must answer CDP through it, and the two must log different samples of the proxy's draws: the
+proxy draws from the kernel's pool after the release (guest/cdp-proxy.cjs kernelRandom), not from node's generators,
+whose state is the image's. After the check the flag is put back and every host captures again, so no image the check
+made stays prestarted.
 """
 import re
 import shlex
@@ -23,7 +27,12 @@ FLAG = "flags.browser_proxy_prestart"
 CAPTURE_WAIT_S = 900
 HOST_ID = ("cat /var/lib/platinum/host-id 2>/dev/null || cat /etc/platinum/host-id 2>/dev/null || "
            "sed -n 's/^HOST_ID=//p' /etc/platinum/host.env 2>/dev/null | head -1")
-RELEASED = "[cdp-proxy] released from prestart"
+RELEASED = "[cdp-proxy] released from prestart sample="
+MAX_CREATES = 12  # browsers land on any host, and each host captures its own image
+# The guest's boot id (one per image: every restore of one image shares it) and its proxy's prestart line.
+GUEST = ("for i in $(seq 1 50); do grep -aq 'cdp-proxy.*prestart' /var/log/pt-app.log && break; sleep 0.2; done; "
+         "printf 'boot=%s\\n' \"$(cat /proc/sys/kernel/random/boot_id)\"; "
+         "grep -a 'cdp-proxy.*prestart' /var/log/pt-app.log | tail -n 1 | sed 's/^.*\\[cdp-proxy\\]/line=[cdp-proxy]/'")
 
 
 def _flag(ctx, key, method, value=None):
@@ -52,8 +61,9 @@ def _template_of(ctx, sid):
 
 @check("browsers.proxy_prestart", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_proxy_prestart(ctx):
-    """With flags.browser_proxy_prestart on and the browser template recaptured on every host, a fresh browser's CDP
-    proxy was released from the image's prestart and answers. Needs the operator credential and host access."""
+    """With flags.browser_proxy_prestart on and the browser template recaptured on every host, fresh browsers' CDP
+    proxies were released from the image's prestart, answer, and two restores of one image drew different values.
+    Needs the operator credential and host access."""
     key = _operator_key(ctx)
     if not key:
         raise Skip(f"no operator credential (meta.admin_key_file) to switch {FLAG} on for the check")
@@ -61,7 +71,7 @@ def browsers_proxy_prestart(ctx):
     if not hosts:
         raise Skip("no host access (meta.hosts_ssh / meta.host_ssh): the check recaptures on every host")
     old = _flag(ctx, key, "PUT", True)
-    flipped = int(time.time())
+    flipped, tpl = int(time.time()), None
     try:
         with browsers_on(ctx), failure_metric(ctx):
             bid, sid, _ = _create_running(ctx, {"console_events": True})
@@ -85,25 +95,56 @@ def browsers_proxy_prestart(ctx):
                 return True
             g.until(captured_everywhere, CAPTURE_WAIT_S, 15, f"{name} recaptured on all {len(hosts)} hosts after the flag went on")
 
-            bid, sid, cdp_url = _create_running(ctx, {"console_events": True})
-            try:
-                out, _, _ = ctx.exec(sid, ["sh", "-c", f"grep -cF {shlex.quote(RELEASED)} /var/log/pt-app.log || true"])
-                if int((out or "0").strip().splitlines()[-1] or 0) < 1:
-                    raise Fail(f"{sid}: no {RELEASED!r} in the guest log: its proxy was not the image's prestarted one")
-                cdp = _Cdp(cdp_url, timeout=60)
+            seen, boots = {}, []
+            for n in range(MAX_CREATES):
+                bid, sid, cdp_url = _create_running(ctx, {"console_events": True})
                 try:
-                    v = cdp.call("Browser.getVersion", timeout=20)
-                    if not v or "product" not in v:
-                        raise Fail(f"{sid}: the prestarted proxy did not answer Browser.getVersion ({str(v)[:120]})")
+                    out, _, _ = ctx.exec(sid, ["sh", "-c", GUEST])
+                    d = dict(l.split("=", 1) for l in (out or "").splitlines() if "=" in l)
+                    line = d.get("line", "")
+                    if not line.startswith(RELEASED):
+                        raise Fail(f"{sid}: its proxy was not released from the prestart ({line or 'no prestart line in the guest log'})")
+                    if n == 0:
+                        cdp = _Cdp(cdp_url, timeout=60)
+                        try:
+                            v = cdp.call("Browser.getVersion", timeout=20)
+                            if not v or "product" not in v:
+                                raise Fail(f"{sid}: the prestarted proxy did not answer Browser.getVersion ({str(v)[:120]})")
+                        finally:
+                            cdp.close()
                 finally:
-                    cdp.close()
-            finally:
-                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+                    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+                boot, sample = d.get("boot", ""), line[len(RELEASED):]
+                boots.append(boot[:8])
+                if boot in seen:
+                    if seen[boot] == sample:
+                        raise Fail(f"two browsers restored from one image (boot_id {boot[:8]}) logged the same sample {sample}: "
+                                   "the proxy's draws are the image's")
+                    break
+                seen[boot] = sample
+            else:
+                raise Fail(f"no two of {MAX_CREATES} browsers were restored from one host's image (boot ids: {boots})")
     except BaseException:
-        try:
-            _flag(ctx, key, "PUT", old) if old is not None else _flag(ctx, key, "DELETE")
-        except Exception as e:  # noqa: BLE001 - the check's own failure is the one to report
-            ctx.note(f"could not put {FLAG} back: {e}")
+        _restore(ctx, key, old, hosts, tpl)
         raise
-    _flag(ctx, key, "PUT", old) if old is not None else _flag(ctx, key, "DELETE")
-    return {"hosts_recaptured": len(hosts)}
+    _restore(ctx, key, old, hosts, tpl)
+    return {"hosts_recaptured": len(hosts), "creates_to_pair": len(boots)}
+
+
+def _restore(ctx, key, old, hosts, tpl):
+    """The flag back as it was, then every host captures the template again (not waited for), so no image the check made
+    with the flag on stays prestarted."""
+    try:
+        _flag(ctx, key, "PUT", old) if old is not None else _flag(ctx, key, "DELETE")
+    except Exception as e:  # noqa: BLE001 - the check's own result is the one to report
+        ctx.note(f"could not put {FLAG} back: {e}")
+        return
+    if not tpl:
+        return
+    for host, keyfile in hosts:
+        try:
+            hid = _on_host(host, keyfile, HOST_ID).split()[0]
+            ctx.req("POST", f"/internal/admin/templates/{tpl}/capture?host={hid}", None, retry_503=False,
+                    headers={"Authorization": f"Bearer {key}"})
+        except Exception as e:  # noqa: BLE001
+            ctx.note(f"could not recapture {tpl} on {host}: {e}")

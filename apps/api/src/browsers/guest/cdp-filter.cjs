@@ -950,7 +950,15 @@ const proofUrls = (port) => [`http://127.0.0.1:${port}/json/version`, 'file:///'
  *  Chromium, so its tab gets a certificate warning page. No openssl in the guest, no key on disk. */
 function selfSignedCert() {
   const crypto = require('crypto');
-  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  // The key's secret from the kernel's pool, not OpenSSL's generator: a proxy started before its
+  // template's image was taken (cdp-proxy.cjs prestart) carries that generator's state in every
+  // browser made from the image, and key generation inside OpenSSL never reaches the proxy's
+  // replacement draws (kernelRandom). A value outside the curve's order is drawn again.
+  const ecdh = crypto.createECDH('prime256v1');
+  for (;;) { try { ecdh.setPrivateKey(crypto.randomBytes(32)); break; } catch { /* not a valid P-256 scalar */ } }
+  const pub = ecdh.getPublicKey(), b64 = (x) => Buffer.from(x).toString('base64url');
+  const privateKey = crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', d: b64(ecdh.getPrivateKey()), x: b64(pub.subarray(1, 33)), y: b64(pub.subarray(33)) } });
+  const publicKey = crypto.createPublicKey(privateKey);
   const der = (tag, ...parts) => {
     const body = Buffer.concat(parts), n = body.length;
     return Buffer.concat([Buffer.from([tag]), Buffer.from(n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 255]), body]);

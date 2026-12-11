@@ -280,21 +280,85 @@
 // was taken is the same in every browser made from it.
 if (process.env.PT_PROXY_PRESTART_FIFO) {
   const fs0 = require('fs');
+  let released = true, envRead = true;
   // Parked: the builder's hold waits for this before it marks the builder ready to capture.
-  try { fs0.writeFileSync(process.env.PT_PROXY_PRESTART_PARKED || `${process.env.PT_PROXY_PRESTART_FIFO}.parked`, ''); } catch { /* the hold waits its bounded time */ }
-  try { fs0.readFileSync(process.env.PT_PROXY_PRESTART_FIFO); } catch { /* the hold went away: start with what the env has */ }
+  try { fs0.writeFileSync(process.env.PT_PROXY_PRESTART_PARKED || `${process.env.PT_PROXY_PRESTART_FIFO}.parked`, ''); } catch { /* the hold gives up on the prestart */ }
+  try { fs0.readFileSync(process.env.PT_PROXY_PRESTART_FIFO); } catch { released = false; /* the hold went away: start with what the env has */ }
+  // Before anything draws a random value (kernelRandom below).
+  kernelRandom(fs0, require('crypto'), globalThis);
   try {
     for (const l of fs0.readFileSync(process.env.PT_PROXY_RELEASE_ENV || '', 'utf8').split('\n')) {
       const i = l.indexOf('=');
       if (i > 0 && l.startsWith('PT_BROWSER_')) process.env[l.slice(0, i)] = l.slice(i + 1);
     }
-  } catch (e) { console.error(`[cdp-proxy] prestart: the create's env could not be read (${e.message}); starting with what the env has`); }
+  } catch (e) { envRead = false; console.error(`[cdp-proxy] prestart: the create's env could not be read (${e.message}); starting with what the env has`); }
   delete process.env.PT_PROXY_PRESTART_FIFO;
   delete process.env.PT_PROXY_PRESTART_PARKED;
   delete process.env.PT_PROXY_RELEASE_ENV;
-  // The guest's record that this browser's proxy came from the image (giga browsers.proxy_prestart).
-  console.log('[cdp-proxy] released from prestart');
+  // The guest's record that this browser's proxy came from the image, with a sample of its draws that
+  // is used for nothing else: two browsers restored from one image must log different samples (giga
+  // browsers.proxy_prestart).
+  if (released && envRead) console.log(`[cdp-proxy] released from prestart sample=${require('crypto').randomBytes(8).toString('hex')}-${Math.random().toString(36).slice(2, 12)}`);
+  else console.log('[cdp-proxy] prestart: not fully released; started with what the env has');
 }
+// kernelRandom:begin
+/** A prestarted proxy's random draws, all from the kernel's pool, which the host reseeds at every
+ *  restore (clone hygiene). Node's own generators were seeded before the image was taken, so their
+ *  state is the same in every browser made from it, and a restore is not a fork (same pid): V8's
+ *  Math.random state, and OpenSSL's DRBG behind node's crypto, would hand every clone the same
+ *  values (the captcha solver's pointer paths, stealth.cjs's MARK, cdp-filter's proof certificate).
+ *  So every JS-level random source of this process is replaced here, at the release, before its
+ *  first draw. What stays the image's: OpenSSL's draws inside a TLS handshake (only the policy
+ *  proof's TLS server on 127.0.0.1, which serves a fixed page to this guest's own Chromium), V8's
+ *  hash seed, and the process's address-space layout (image.ts PROXY_PRESTART says why each is
+ *  acceptable). Reads are pooled 4 KiB at a time; a used byte is zeroed in the pool. */
+function kernelRandom(fs0, crypto, g) {
+  const read = (n) => {
+    const b = Buffer.alloc(n), fd = fs0.openSync('/dev/urandom', 'r');
+    try { for (let o = 0; o < n;) { const r = fs0.readSync(fd, b, o, n - o, null); if (!(r > 0)) throw new Error('/dev/urandom read nothing'); o += r; } } finally { fs0.closeSync(fd); }
+    return b;
+  };
+  let pool = Buffer.alloc(0), at = 0;
+  const bytes = (n) => {
+    if (n > 1024) return read(n);
+    if (at + n > pool.length) { pool = read(4096); at = 0; }
+    const b = Buffer.from(pool.subarray(at, at + n));
+    pool.fill(0, at, at + n); at += n;
+    return b;
+  };
+  const fill = (v, off = 0, size) => {
+    const u = new Uint8Array(v.buffer, v.byteOffset, v.byteLength), end = size === undefined ? u.length : off + size;
+    u.set(bytes(end - off), off);
+    return v;
+  };
+  const later = (cb, v) => { process.nextTick(cb, null, v); };
+  g.Math.random = () => { const b = bytes(7); return (b.readUIntBE(0, 6) * 32 + (b[6] >>> 3)) / 9007199254740992; };
+  crypto.randomBytes = (n, cb) => { const b = bytes(n); if (typeof cb !== 'function') return b; later(cb, b); };
+  crypto.randomFillSync = (v, off, size) => fill(v, off || 0, size);
+  crypto.randomFill = (v, a, b, c) => {
+    const cb = [a, b, c].find((x) => typeof x === 'function');
+    later(cb, fill(v, typeof a === 'number' ? a : 0, typeof b === 'number' ? b : undefined));
+  };
+  // crypto.getRandomValues is a getter that forwards to the WebCrypto object (node 22), which is also
+  // globalThis.crypto: its own method replaces all three.
+  const getRandomValues = (v) => fill(v);
+  for (const w of new Set([crypto.webcrypto, g.crypto])) if (w && typeof w === 'object') w.getRandomValues = getRandomValues;
+  const uuid = () => {
+    const b = bytes(16); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const h = b.toString('hex');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
+  crypto.randomUUID = uuid;
+  if (crypto.webcrypto) crypto.webcrypto.randomUUID = uuid;
+  crypto.randomInt = (min, max, cb) => {
+    if (typeof max !== 'number') { cb = max; max = min; min = 0; }
+    const range = max - min, lim = 281474976710656 - (281474976710656 % range);
+    let x; do x = bytes(6).readUIntBE(0, 6); while (x >= lim);
+    if (typeof cb !== 'function') return min + (x % range);
+    later(cb, min + (x % range));
+  };
+}
+// kernelRandom:end
 const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
 
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
@@ -1431,7 +1495,9 @@ function captchaSolver() {
   }
   return solver;
 }
-const solverPoll = setInterval(() => { if (captchaSolver() || process.uptime() > 900) clearInterval(solverPoll); }, 1000);
+// From here, not process.uptime(): a prestarted proxy's uptime counts from the builder's start.
+const solverPollFrom = performance.now();
+const solverPoll = setInterval(() => { if (captchaSolver() || performance.now() - solverPollFrom > 900e3) clearInterval(solverPoll); }, 1000);
 
 // ── a page, always (part 5) ─────────────────────────────────────────────────
 

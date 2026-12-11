@@ -1242,6 +1242,19 @@ export const ENV_COMPLETE_WAIT = `pt_env_ok() {
  * 2026-12-11, 207 no-pool creates: restore end to its proxy listening). A restart of the proxy
  * exports PRESTART_ENV_FILE first, and one before the release waits for it, so no proxy of a
  * restored browser ever runs on the builder's env. Not for a live image, which runs its own.
+ *
+ * Random state. Node seeds V8's Math.random and OpenSSL's generator at its start, so a prestarted
+ * proxy's are the image's, the same in every browser restored from it, and a restore is no fork:
+ * neither reseeds. So the proxy replaces every JS random source at its release with reads of the
+ * kernel's pool, which the host reseeds at every restore (guest/cdp-proxy.cjs kernelRandom), and its
+ * proof certificate's key comes from there too (guest/cdp-filter.cjs selfSignedCert); the giga check
+ * browsers.proxy_prestart compares two restores of one image. What stays the image's, in every
+ * browser restored from one host's image until it is captured again: OpenSSL's draws inside a TLS
+ * handshake (only the policy proof's server on 127.0.0.1, serving a fixed page to the guest's own
+ * Chromium), V8's hash seed, and node's address-space layout. The proxy is reachable only through its
+ * own browser's authenticated CDP endpoint, so another browser's layout helps only someone who
+ * already holds that browser's credentials; a live image accepts the same layout residual for every
+ * process (LIVE below).
  */
 export const PROXY_PRESTART_ENV = 'PT_BROWSER_PROXY_PRESTART';
 // Root's directory (the FIFO and the create's env, which root writes) and the browser user's (only the
@@ -1271,18 +1284,27 @@ if [ -n "$pt_prestart" ]; then
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
 done) &
+pt_prestart_loop=$!
 fi
 `;
 }
-/** In the hold: the builder marks itself ready only once a prestarted proxy is parked (at most 30 s). */
+/** In the hold: the builder marks itself ready only once a prestarted proxy is parked (at most 30 s).
+ *  One that never parks is killed with its loop (only a node started with the prestart's env, which
+ *  stays in /proc/<pid>/environ) and the image is taken without a prestart: every browser made from
+ *  it starts its proxy after the release, as a cold boot does, instead of carrying one stuck before
+ *  its FIFO. */
 const PRESTART_PARKED_WAIT = `  if [ -n "$pt_prestart" ]; then n=0; until [ -f ${PRESTART_PARKED} ] || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
-    [ -f ${PRESTART_PARKED} ] || echo "[pt-browser] WARNING: the prestarted CDP proxy did not park in 30 s"; fi
+    if [ ! -f ${PRESTART_PARKED} ]; then echo "[pt-browser] WARNING: the prestarted CDP proxy did not park in 30 s; this image starts its proxy after the release"
+      kill -9 "$pt_prestart_loop" 2>/dev/null
+      for p in $(pgrep -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'); do grep -qz '^PT_PROXY_PRESTART_FIFO=' /proc/$p/environ 2>/dev/null && kill -9 $p; done
+      pt_prestart=; fi; fi
 `;
 /** Where a cold boot starts the proxy (after the hold and the policies): hand the prestarted proxy
  *  the create's whole env (the hold's pt_env) in root's directory, readable by the browser user, and
- *  release it. */
-const PRESTART_RELEASE = `  printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >${PRESTART_ENV_FILE}.new; chown -h root:kernel ${PRESTART_ENV_FILE}.new; chmod 640 ${PRESTART_ENV_FILE}.new; mv -f ${PRESTART_ENV_FILE}.new ${PRESTART_ENV_FILE}
-  timeout 2 sh -c 'echo go >${PRESTART_GO}' || echo "[pt-browser] WARNING: the prestarted CDP proxy did not take its release"
+ *  release it, in the background: a proxy that died during the hold has no reader on the FIFO, and
+ *  its loop starts a cold one from the env file, so nothing waits on the release. */
+const PRESTART_RELEASE = `  (umask 077; printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >${PRESTART_ENV_FILE}.new); chown -h root:kernel ${PRESTART_ENV_FILE}.new; chmod 640 ${PRESTART_ENV_FILE}.new; mv -f ${PRESTART_ENV_FILE}.new ${PRESTART_ENV_FILE}
+  (timeout 30 sh -c 'echo go >${PRESTART_GO}' || echo "[pt-browser] WARNING: the prestarted CDP proxy did not take its release") &
 `;
 const HOLD_WAIT_FOR_DISPLAY = WAIT_FOR_DISPLAY.replace('[ $n -ge 100 ]', '[ $n -ge 600 ]');
 const L_READY = `  : >${CAPTURE_READY}\n`;
