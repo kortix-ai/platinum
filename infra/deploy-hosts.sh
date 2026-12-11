@@ -500,6 +500,11 @@ for H in "${HOSTS[@]}"; do
     # The direct TLS listener's per-source connection cap (apps/edge/src/directListener.ts), in
     # place before an operator turns the listener on for this host.
     sudo bash /opt/platinum/infra/scripts/ensure-direct-listener-firewall.sh
+    # The edge's control-plane TLS port (apps/edge/src/cpTls.ts, EDGE_CP_TLS_PORT in edge-proxy.env)
+    # to the control plane's addresses only, before the edge restarts and publishes it: a host
+    # without the control plane's chain fails its roll here instead of publishing a port the
+    # control plane cannot reach. No port set: removes any rule, changes nothing else.
+    sudo bash /opt/platinum/infra/scripts/ensure-edge-cp-tls-firewall.sh
     # The fleet addresses' timer (ensure-direct-fleet-set.sh) is linked under the direct listener
     # (WantedBy= it, BindsTo= it): it runs only where the listener runs, which fills the set itself
     # before it starts (ExecStartPre). Enabling it here starts nothing.

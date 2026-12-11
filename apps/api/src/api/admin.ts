@@ -3695,9 +3695,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /internal/admin/org-erasure/:orgId
+  // Where the DPA erasure of one org stands in THIS region (orgErasure.ts): the
+  // switch, whether the org is eligible and why not, its grace and deadline,
+  // its org_erasures row and what is left of it, counted now. Read-only.
+  .get('/org-erasure/:orgId', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const orgId = c.req.param('orgId');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid org id' }, 400);
+    const [org] = await db.execute(sql`SELECT 1 FROM bauth_organization WHERE id = ${orgId} LIMIT 1`) as any[];
+    if (!org) return c.json({ error: `org ${orgId} not found`, org_id: orgId }, 404);
+    const { orgErasurePlan } = await import('../orgErasure');
+    return c.json(await orgErasurePlan(orgId));
+  })
+
   // POST /internal/admin/orphan-backups/reap  body: { dryRun?: true, limit?: 100 }
-  // dryRun defaults TRUE. Nothing else in the CP deletes these objects, and
-  // nothing automatic ever will — an operator has to ask, twice.
+  // dryRun defaults TRUE. Nothing else in the CP deletes these objects unless an
+  // operator turns storage.org_erasure on, which runs the same reap daily
+  // (orgErasure.ts orphanBackupSweep) — an operator has to ask either way.
   .post('/orphan-backups/reap', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);

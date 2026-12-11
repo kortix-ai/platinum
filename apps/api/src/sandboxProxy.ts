@@ -22,6 +22,9 @@ import { appsEnabled, cfgBool, K } from './config';
 // Wire:
 //   client → Caddy (:443, `*.sbx.<dom>`) → Bun CP → host.public_ip:80 → VM
 //                                                   ^ private edge-proxy
+// The CP → host leg crosses the public internet (the CP and its hosts are at
+// different providers). With flags.edge_tls it goes to the edge's TLS port
+// instead, pinned to the certificate that host published (edgeTls.ts).
 //
 // We forward to the same edge-proxy that single-box deploys already use, so
 // HMAC token check (?t=…), public/private gating, exposed-port table, and
@@ -55,6 +58,8 @@ import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
 import { cacheRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
+import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
+import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -206,7 +211,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
              s.exposed_ports AS exposed_ports,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
              s.deleted_at AS deleted_at, s.auto_resume AS auto_resume,
-             a.port AS app_port, a.org_id AS app_org_id
+             a.port AS app_port, a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls
         FROM apps a
         JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
         LEFT JOIN hosts h ON h.id = s.host_id
@@ -244,6 +249,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     exposures: { [String(r.app_port)]: { public: true, has_token: false } },
     deleted: !!r.deleted_at,
     autoResume: r.auto_resume !== false,
+    edgeTls: parseEdgeTlsPin(r.edge_tls),
   } : null;
   cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
@@ -269,6 +275,8 @@ type RouteRow = {
   // May the host edge wake this sandbox for an inbound request when it is
   // stopped? Forwarded in the route hint; the CP's /resume enforces it too.
   autoResume: boolean;
+  // The host edge's published certificate for this CP's TLS leg (edgeTls.ts), if any.
+  edgeTls?: EdgeTlsPin | null;
 };
 // The cache, and how a lifecycle write drops a sandbox from it: previewRouteCache.ts.
 type RouteCacheEntry = CacheEntry<RouteRow>;
@@ -510,7 +518,8 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, jsonb_build_object('exposures', s.metadata->'exposures') AS metadata,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
-             s.deleted_at AS deleted_at, s.auto_resume AS auto_resume
+             s.deleted_at AS deleted_at, s.auto_resume AS auto_resume,
+             h.metadata->'edgeTls' AS edge_tls
         FROM sandboxes s
         LEFT JOIN hosts h ON h.id = s.host_id
         LEFT JOIN bauth_organization o ON o.id = s.org_id
@@ -534,6 +543,7 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
     exposures: r.metadata?.exposures ?? {},
     deleted: !!r.deleted_at,
     autoResume: r.auto_resume !== false,
+    edgeTls: parseEdgeTlsPin(r.edge_tls),
   } : null;
   // A stop, expose or unexpose that committed while this read ran has already
   // forgotten the sandbox (previewRouteCache.ts): this answer must not undo that.
@@ -668,7 +678,9 @@ const WS_PREVIEW_CREDENTIALS = new Set(['x-pt-token', 'x-pt-preview-token']);
  */
 export type SandboxProxyWSData = {
   kind: 'sandbox-proxy';
-  upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>
+  upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>, wss:// to a pinned TLS port
+  /** The edge's pinned certificate for a wss:// upstream (edgeTls.ts). */
+  upstreamTls?: EdgeLegTls;
   sbxId: string;                // metered once the edge accepts the upgrade (src/requestMeter.ts)
   orgId: string;
   userId: string | null;
@@ -947,11 +959,14 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
     fwd['x-pt-route-sig'] = hint.sig;
   }
 
-  // Upstream URL: ws://<host-public-ip>:<edge-port><path-with-query>. We
-  // re-emit the path so the host edge sees the original request line; its
-  // matchSandboxHost regex keys on Host, so it doesn't care that the
-  // upstream URL's hostname is an IP rather than the sbx-domain pattern.
-  const upstreamUrl = `ws://${route.publicIp}:${EDGE_PORT}${url.pathname}${url.search}`;
+  // Upstream URL: ws://<host-public-ip>:<edge-port><path-with-query>, or
+  // wss:// to the edge's pinned TLS port (edgeTls.ts). We re-emit the path so
+  // the host edge sees the original request line; its matchSandboxHost regex
+  // keys on Host, so it doesn't care that the upstream URL's hostname is an IP
+  // rather than the sbx-domain pattern.
+  const leg = edgeLeg(route, EDGE_PORT);
+  if (leg.scheme === 'refused') return { kind: 'response', response: notFound(leg.reason, 502, 'The sandbox host cannot be reached over an encrypted connection.') };
+  const upstreamUrl = `${leg.scheme === 'tls' ? 'wss' : 'ws'}://${route.publicIp}:${leg.port}${url.pathname}${url.search}`;
 
   // One slot per open preview WebSocket (proxyAdmission.ts), taken before the
   // 101 and released by closeSandboxProxyUpstream, or by the caller when the
@@ -981,6 +996,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
       kind: 'sandbox-proxy',
       release,
       upstreamUrl,
+      ...(leg.scheme === 'tls' ? { upstreamTls: leg.tls } : {}),
       sbxId: route.sbxId,
       orgId: route.orgId,
       userId: route.userId,
@@ -1165,7 +1181,7 @@ export function closeRevokedPreviewToken(sbxId: string, token: string): number {
  * has not reconciled yet never serves a port that moved to another sandbox.
  */
 export async function resolveSandboxTcpUpstream(sbxId: string, port: number, publicPort: number, clientIp: string): Promise<
-  | { ok: true; url: string; headers: Record<string, string>; sbxId: string; orgId: string; userId: string | null; internalOrg: boolean }
+  | { ok: true; url: string; tls?: EdgeLegTls; headers: Record<string, string>; sbxId: string; orgId: string; userId: string | null; internalOrg: boolean }
   | { ok: false; reason: string }
 > {
   const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
@@ -1180,12 +1196,16 @@ export async function resolveSandboxTcpUpstream(sbxId: string, port: number, pub
   if (exposure?.protocol !== 'tcp') return { ok: false, reason: 'port-not-tcp' };
   if (exposure.public_port !== publicPort) return { ok: false, reason: 'public-port-moved' };
   if (!route.publicIp) return { ok: false, reason: 'sandbox-not-placed-on-a-host-yet' };
+  // Clear or TLS to the host edge (edgeTls.ts); a host that must be TLS and cannot be opens nothing.
+  const leg = edgeLeg(route, EDGE_PORT);
+  if (leg.scheme === 'refused') return { ok: false, reason: leg.reason };
   // No hint secret (single-box dev): the edge reads the route from its own DB.
   const hint = await buildRouteHint(route);
   touchActivity(route.sbxId);
   return {
     ok: true,
-    url: `ws://${route.publicIp}:${EDGE_PORT}/`,
+    url: `${leg.scheme === 'tls' ? 'wss' : 'ws'}://${route.publicIp}:${leg.port}/`,
+    ...(leg.scheme === 'tls' ? { tls: leg.tls } : {}),
     headers: {
       host: `${port}-${shortId}.${sbxDomainValue() || 'sbx.invalid'}`,
       'x-pt-tcp': '1',
@@ -1199,9 +1219,19 @@ export async function resolveSandboxTcpUpstream(sbxId: string, port: number, pub
 function edgeTarget(data: SandboxProxyWSData) {
   const u = new URL(data.upstreamUrl);
   return {
-    hostname: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 80), pathAndQs: (u.pathname || '/') + u.search,
+    hostname: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || (u.protocol === 'wss:' ? 443 : 80)), pathAndQs: (u.pathname || '/') + u.search,
     headers: data.upstreamHeaders, host: data.upstreamHeaders.host,
+    ...(data.upstreamTls ? { tls: data.upstreamTls } : {}),
   };
+}
+
+/** A WebSocket leg to an edge failed before it was accepted: a TLS leg's failure is counted and logged (edgeTls.ts). */
+function noteWsLegFailure(data: SandboxProxyWSData, e: any): void {
+  if (!data.upstreamTls) return;
+  let where = '?', port = 0;
+  try { const u = new URL(data.upstreamUrl); where = u.hostname; port = Number(u.port || 443); } catch {}
+  if (e instanceof EdgeTlsUnverified) noteEdgeTlsFailure(where, port, 'unverified', e.code);
+  else if (e?.status === undefined) noteEdgeTlsFailure(where, port, 'failed', String(e?.message ?? e));
 }
 const edgeLegOpts = (data: SandboxProxyWSData) => ({
   budget: cpWsBudget, sandboxKey: data.sbxId, relayClose: (code: number, reason: string) => relayedClose(code, reason),
@@ -1242,6 +1272,7 @@ export async function prepareSandboxProxyUpstream(data: SandboxProxyWSData, sign
     return { ok: true, protocol: prepared.protocol };
   } catch (e: any) {
     finish(false);
+    noteWsLegFailure(data, e);
     const status: number | undefined = e?.status;
     console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade before the 101: ${e?.message ?? e}`);
     // A refusal the edge decided is relayed as itself; anything else is the edge being unreachable.
@@ -1325,6 +1356,7 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     data.pendingBytes = 0;
   }, (e: any) => {
     finish(false);
+    noteWsLegFailure(data, e);
     data.pendingFromClient = [];
     data.pendingBytes = 0;
     console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade: ${e?.message ?? e}`);
@@ -1507,6 +1539,12 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     void req.body?.cancel(new Error('client aborted before proxy admission')).catch(() => {});
     return notFound('client-aborted', 499);
   }
+  // Clear or TLS to the host edge (edgeTls.ts). A host that must be TLS and cannot be gets nothing.
+  const leg = edgeLeg(route, EDGE_PORT);
+  if (leg.scheme === 'refused') {
+    void req.body?.cancel(new Error('edge TLS unavailable')).catch(() => {});
+    return notFound(leg.reason, 502, 'The sandbox host cannot be reached over an encrypted connection.');
+  }
   // NOT counted here. The meter moves once the edge has answered and only when
   // the edge did not turn the request away itself — see EDGE_VERDICT_HEADER
   // below. Counting before the dial billed customers for traffic that never
@@ -1647,7 +1685,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   try {
     const res = await forwardOverTcp({
       hostname: route.publicIp!,
-      port: EDGE_PORT,
+      port: leg.port,
+      ...(leg.scheme === 'tls' ? { tls: leg.tls } : {}),
       onServed: () => reservation.served(),
       // Debounced (see touchActivity) so a busy preview doesn't hammer the hot
       // sandboxes table; fire-and-forget, never blocks the proxy hot path.
@@ -1758,8 +1797,13 @@ export function forwardOverTcp(opts: {
   signal?: AbortSignal;
   /** Replace the server idle timeout with body-level limits while the body is open. */
   idle?: ProxyIdleControl;
-  /** Stamped with performance.now() when the TCP connect to the edge completes. */
+  /** Stamped with performance.now() when the connection to the edge is ready to write (TLS: verified). */
   timing?: { connectedAt?: number };
+  /**
+   * TLS to the edge's pinned certificate (edgeTls.ts). Nothing is written until the handshake
+   * verified it; one that does not verify is a 502 `edge-tls-unverified`, never a retry in clear.
+   */
+  tls?: EdgeLegTls;
 }): Promise<Response> {
   const { hostname, port, reqBytes, reqBodyBytes, signal, onServed } = opts;
   let requestBytesReleased = false;
@@ -2144,12 +2188,26 @@ export function forwardOverTcp(opts: {
     // Socket, at runtime it's a Promise. Catching synchronous-reject
     // failures here protects us regardless of whether Bun.connect returns
     // a sync Socket or an async Promise in any given build.
+    // A TLS leg that is not verified EDGE_TLS_HANDSHAKE_TIMEOUT_MS after the dial (a dropped SYN,
+    // a peer that never answers the ClientHello) fails, counted, rather than holding the request.
+    let tlsDone = false;
+    const tlsTimer: ReturnType<typeof setTimeout> | undefined = opts.tls ? setTimeout(() => {
+      if (dead || tlsDone) return;
+      noteEdgeTlsFailure(hostname, port, 'failed', `no verified handshake ${EDGE_TLS_HANDSHAKE_TIMEOUT_MS} ms after the dial`);
+      fail('edge-tls-handshake-timeout', 504);
+    }, EDGE_TLS_HANDSHAKE_TIMEOUT_MS) : undefined;
     const connectPromise = Promise.resolve(bunConnect({
       hostname,
       port,
+      ...(opts.tls ? { tls: pinnedTlsOptions(opts.tls) } : {}),
       socket: {
         open(s) {
           sock = s;
+          // Over TLS a write before the handshake is dropped (Bun writes 0): handshake() starts the upload.
+          if (opts.tls) {
+            if (dead) { try { s.end(); } catch {} }
+            return;
+          }
           if (opts.timing) opts.timing.connectedAt = performance.now();
           // Aborted while the SYN was still outstanding: Bun.connect can't be
           // cancelled, so the socket arrives after we are already dead.
@@ -2160,6 +2218,21 @@ export function forwardOverTcp(opts: {
           // upstream hung on the missing Content-Length bytes and the request
           // 502'd at the proxy budget — every file upload above that size. Drain
           // the request across `drain` events instead. See socketWrite.ts.
+          void pumpUpload(s);
+        },
+        handshake(s, ok, err) {
+          tlsDone = true;
+          clearTimeout(tlsTimer);
+          if (!opts.tls || dead) return;
+          if (!ok || err) {
+            // Only a certificate that is not the pin is "unverified"; a reset or close mid-handshake
+            // (an edge restarting) is a failed connection. Neither is retried in clear.
+            const e = handshakeFailure(err);
+            const unverified = e instanceof EdgeTlsUnverified;
+            noteEdgeTlsFailure(hostname, port, unverified ? 'unverified' : 'failed', unverified ? (e as EdgeTlsUnverified).code : e.message);
+            return fail(unverified ? 'edge-tls-unverified' : 'edge-tls-handshake-failed', 502, e);
+          }
+          if (opts.timing) opts.timing.connectedAt = performance.now();
           void pumpUpload(s);
         },
         drain(s) {
@@ -2194,6 +2267,7 @@ export function forwardOverTcp(opts: {
           }
         },
         close() {
+          clearTimeout(tlsTimer);
           cleanup();
           cancelRequestUpload(new Error('upstream socket closed'));
           if (body === 'open') {
@@ -2232,6 +2306,7 @@ export function forwardOverTcp(opts: {
       const msg = e?.message ?? String(e);
       const code = e?.code ? ` (${e.code})` : '';
       console.error(`[sbx-proxy] connect failed ${hostname}:${port} ${msg}${code}`);
+      if (opts.tls) noteEdgeTlsFailure(hostname, port, 'failed', `${msg}${code}`);
       fail('upstream-connect-failed', 502, e);
     });
 
