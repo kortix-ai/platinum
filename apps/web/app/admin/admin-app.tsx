@@ -622,21 +622,29 @@ const useInterval = (fn, ms) => {
     };
   }, [ms]);
 };
-// One GET per token and URL at a time across the whole panel. Two mounted views
-// that read the same URL used to send it twice, 0.3 s apart (prod 2026-11-09:
-// the capacity alert bar and the overview's capacity plan; the sidebar's stuck
-// badge and the commands view). A mount or a poll joins a request for the same
-// key that is already in flight. A refresh or reload() never joins one: it
-// follows a write, and a request that started before the write can answer with
-// the state before it. Joined views share one parsed object: `data` is read-only.
+// One GET per token and URL across views that load together. The overview sent
+// capacity-plan.json twice on every open (prod 2026-11-09: the alert bar's
+// answer landed at 426 ms, the capacity plan view asked again at 479 ms), and
+// the sidebar's stuck badge and the commands view both sent stuck.json.
+//
+//   poll    joins a request for the same token and URL that is in flight
+//   mount   also reuses an answer that landed less than SHARED_GET_REUSE_MS ago
+//   fresh   reload() and the pt:admin-refresh event: always a new request. They
+//           follow a write, and a request or answer from before the write
+//           carries the state before it.
+//
+// A poll never reuses a settled answer: a view's next tick must reach the API.
+// Views that share a request share one parsed object: `data` is read-only.
+const SHARED_GET_REUSE_MS = 2000;
 const sharedGets = new Map();
-const sharedGet = (key, path, token, fresh) => {
-  const running = sharedGets.get(key);
-  if (running && !fresh) return running;
+const sharedGet = (key, path, token, mode) => {
+  const entry = sharedGets.get(key);
+  if (entry && mode !== 'fresh' && (!entry.settled || mode === 'mount')) return entry.request;
   const request = apiJSON(path, token);
-  sharedGets.set(key, request);
-  const done = () => { if (sharedGets.get(key) === request) sharedGets.delete(key); };
-  request.then(done, done);
+  const next = { request, settled: false };
+  sharedGets.set(key, next);
+  const drop = () => { if (sharedGets.get(key) === next) sharedGets.delete(key); };
+  request.then(() => { next.settled = true; setTimeout(drop, SHARED_GET_REUSE_MS); }, drop);
   return request;
 };
 const useFetch = (path, token, ms) => {
@@ -644,15 +652,16 @@ const useFetch = (path, token, ms) => {
   const [result, setResult] = useState({ key: null, data: null, err: null, loading: false });
   const requestRef = useRef(0);
   const inflightRef = useRef(null);
-  // `fresh` is any argument: reload(true) or the pt:admin-refresh event. The
-  // mount and the interval call load() bare.
-  const load = useCallback((fresh) => {
+  // load() bare is a poll tick, load('mount') the first load of this key, and
+  // any other argument (reload's true, the pt:admin-refresh event) is fresh.
+  const load = useCallback((how) => {
     if (!path) return Promise.resolve();
-    if (inflightRef.current && !fresh) return inflightRef.current;
+    const mode = how === undefined ? 'poll' : how === 'mount' ? 'mount' : 'fresh';
+    if (inflightRef.current && mode !== 'fresh') return inflightRef.current;
     const request = ++requestRef.current;
     const pending = (async () => {
     try {
-      const data = await sharedGet(key, path, token, !!fresh);
+      const data = await sharedGet(key, path, token, mode);
       if (request !== requestRef.current) return;
       setResult({ key, data, err: null, loading: false });
     } catch (e) {
@@ -666,7 +675,7 @@ const useFetch = (path, token, ms) => {
     return pending;
   }, [path, token, key]);
   useEffect(() => {
-    void load();
+    void load('mount');
     window.addEventListener('pt:admin-refresh', load);
     // A tab/filter change must invalidate the previous request before it can
     // overwrite the new page, including after this component unmounts.

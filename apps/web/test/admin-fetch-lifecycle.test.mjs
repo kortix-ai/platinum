@@ -120,6 +120,28 @@ test('views that mount on one URL send one request and both read its answer', as
   expect(r.twins()[0].loading).toBe(false);
 });
 
+test('a view that mounts just after another view got its answer reuses it; a later mount or a poll asks again', async () => {
+  // Prod 2026-11-09: the alert bar's capacity-plan.json landed at 426 ms and the
+  // capacity plan view sent it again at 479 ms. Neither request overlapped.
+  const pending = [];
+  const r = rig(path => new Promise(resolve => pending.push({ path, resolve })));
+  await r.render({ poll: 600 });
+  await act(async () => pending[0].resolve({ n: 1 }));
+  await r.flush(50);
+  await r.render({ poll: 600, copies: 1 });
+  expect(pending.length).toBe(1);
+  expect(r.twins()[0].data).toEqual({ n: 1 });
+  await r.flush(700); // both views poll: a settled answer is not reused by a tick
+  expect(pending.length).toBe(2);
+  await act(async () => pending[1].resolve({ n: 2 }));
+  expect(r.latest().data).toEqual({ n: 2 });
+  expect(r.twins()[0].data).toEqual({ n: 2 });
+  await r.render({ path: null });
+  await r.flush(2100);
+  await r.render({ poll: 0 });
+  expect(pending.length).toBe(3);
+});
+
 test('reload() and the refresh event never take the answer of a request that started before the write', async () => {
   const pending = [];
   const r = rig(path => new Promise(resolve => pending.push({ path, resolve })));

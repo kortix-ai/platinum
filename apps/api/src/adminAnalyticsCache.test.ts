@@ -31,8 +31,13 @@ test('topology.json reads its template counts through cachedAnalytics with a sta
   const body = route('/topology.json');
   expect(body).toContain("cachedAnalytics('admin:topology:templates', TOPOLOGY_TEMPLATES_TTL_MS");
   expect(body).toContain('{ staleMs: TOPOLOGY_TEMPLATES_STALE_MS }');
-  expect(body).toContain('const read = adminReadDb();');
-  expect(body).not.toContain('db.execute(');
+  expect(body).toContain('() => adminReadDb().execute(topologyTemplatesQuery())');
+  // Prod 2026-11-10: with the host and activity reads also on the one-connection
+  // admin pool, a topology.json waited behind an analytics refresh (18.8 s against
+  // 0.15-0.23 s warm). Only the cached aggregate belongs there.
+  expect(body.match(/adminReadDb\(\)/g)?.length).toBe(1);
+  expect(body).toContain('const hostRows = await db.execute(sql`');
+  expect(body).toContain('const actRows = await db.execute(sql`');
   // live_sbx is one grouped read, not a correlated subquery per template.
   const query = src.slice(src.indexOf('export function topologyTemplatesQuery'), src.indexOf('export function topologyHostMetadata'));
   expect(query).toContain('WITH live AS (');

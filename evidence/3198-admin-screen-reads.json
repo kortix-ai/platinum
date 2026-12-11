@@ -12,7 +12,10 @@
    "n": 5,
    "where": "prod",
    "window": "2026-11-09T19:20Z/PT2H",
-   "source": "headless Chrome over the real admin panel (CDP Network timings, scratch measure.mjs) plus curl -w %{time_total} with the admin token; 5 cold opens took 14.5, 10.8, 17.0, 17.9 and 4.7 s"
+   "source": "headless Chrome over the real admin panel (CDP Network timings, scratch measure.mjs) plus curl -w %{time_total} with the admin token; 5 cold opens took 14.5, 10.8, 17.0, 17.9 and 4.7 s. After (prod 2026-11-10, #3198 deployed at 1e5ffe256): giga admin.screen_reads topology_first_ms 293 ms; 8 curl reads 150-550 ms; the 24-screen panel run 1,776 ms. One read took 18.8 s: it waited behind an analytics refresh on the one-connection admin pool (reproduced locally: 28.0 s on #3198's route, 0.003 s with the reads on the request pool, #3208)",
+   "after": 293,
+   "where_after": "prod",
+   "n_after": 1
   },
   {
    "name": "topology.json response size, raw JSON",
@@ -43,7 +46,7 @@
    "n_after": 1,
    "where_before": "prod",
    "where_after": "local",
-   "source": "before: 20 topology.json calls in 65 s of one headless templates tab (CDP Network log); after: useFetch interval 30000 ms in admin-app.tsx"
+   "source": "before: 20 topology.json calls in 65 s of one headless templates tab (CDP Network log); after: useFetch interval 30000 ms in admin-app.tsx. Prod 2026-11-10, #3198 deployed: 1 topology.json in the 63 s templates window (was 18)"
   },
   {
    "name": "templates query buffers touched (live_sbx, total_sbx, last_used_at for 1,413 templates)",
@@ -86,7 +89,10 @@
    "before": 7514,
    "n": 1,
    "where": "prod",
-   "source": "headless Chrome over the real admin panel, compute units screen (CDP Network timings)"
+   "source": "headless Chrome over the real admin panel, compute units screen (CDP Network timings). After: median of 5 panel reads on prod 2026-11-10 (max 357 ms); giga sandboxes_page_ms 207",
+   "after": 231,
+   "where_after": "prod",
+   "n_after": 5
   },
   {
    "name": "inference.json?hours=24 wall time on a first load",
@@ -94,18 +100,21 @@
    "before": 2083,
    "n": 1,
    "where": "prod",
-   "source": "headless Chrome over the real admin panel, inference screen (CDP Network timings)"
+   "source": "headless Chrome over the real admin panel, inference screen (CDP Network timings). After: first panel read on prod 2026-11-10; curl reads 89-94 ms; giga inference_ms 94",
+   "after": 617,
+   "where_after": "prod",
+   "n_after": 1
   },
   {
    "name": "capacity-plan.json requests when the overview opens (alert bar + capacity plan view)",
    "unit": "requests",
    "before": 2,
-   "after": 1,
+   "after": 2,
    "n_before": 1,
-   "n_after": 1,
+   "n_after": 10,
    "where_before": "prod",
-   "where_after": "local",
-   "source": "before: CDP Network log of one headless overview open (calls 278 ms apart); after: apps/web/test/admin-fetch-lifecycle.test.mjs mounts two views on one URL and counts apiJSON calls"
+   "where_after": "prod",
+   "source": "Correction 2026-11-10: the after value of 1 came from a unit test of in-flight joins. On prod the capacity plan view usually mounts after the alert bar's answer has landed, so 7 of 10 overview opens still sent 2 requests with this PR deployed (headless Chrome, CDP). #3208 makes a mount reuse an answer under 2 s old: 0 of 10"
   }
  ],
  "tests": [
@@ -186,20 +195,26 @@
    "result": "pass",
    "detail": "admin.screen_reads PASS against a local control plane at this commit (Bun 1.4.2, Postgres 16 with both migration lanes, a seeded host whose raw metadata carries agentInstanceId, buildSlots and a no-rootfs presence entry); the same run at main's admin.ts FAILs",
    "source": "giga.py run --target local --check admin.screen_reads (runs 20261109T200620-f9925c pass, 20261109T200635-0c3248 fail at main)"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "62f8d1be0377fa30db5f86878f08436b22ae8b69",
+   "result": "pass",
+   "detail": "giga admin.screen_reads PASS on prod (topology_first_ms 293, topology_second_ms 215, 1,431 templates, sandboxes_page_ms 207, inference_ms 94); the 24-screen panel run: 162 calls, p50 184 ms, p95 429 ms (before: 175 calls, p50 231 ms, p95 788 ms, max 14,536 ms), no non-2xx",
+   "source": "GIGA_TARGETS=targets.json (prod: api.platinum.dev, meta.admin_key_file) python3 verify/giga/giga.py run --target prod --check admin.screen_reads; measure.mjs https://www.platinum.dev (read-only GETs)"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "62f8d1be0377fa30db5f86878f08436b22ae8b69",
+   "result": "pass",
+   "detail": "giga admin.screen_reads PASS on Development after the merge (it failed there on main the day before: host metadata carried agentInstanceId, buildSlots, ...)",
+   "source": "python3 verify/giga/giga.py run --target dev --check admin.screen_reads"
   }
  ],
  "not_measured": [
   {
-   "what": "admin.screen_reads on Development",
-   "why": "Development deploys from main, so it runs after the merge; recorded then as a live-dev eval"
-  },
-  {
    "what": "the pre-prod gate on this head",
    "why": "the change touches admin read paths only (no create, resume or volume path the gate times); a live-dev run follows the merge"
-  },
-  {
-   "what": "after-deploy wall times of topology.json, sandboxes.json and inference.json on prod",
-   "why": "they reach prod with the next promotion; measure with the same headless-panel run over all 24 screens"
   }
  ],
  "rollback": "git revert of the PR's commits (no migration, no config); the routes return to per-request reads and the tab to a 3 s poll",
