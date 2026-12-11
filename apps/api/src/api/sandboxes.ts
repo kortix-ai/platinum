@@ -3247,6 +3247,84 @@ export async function mintFromExposure(
   return { url: `${httpBaseUrl(hostFor(port, regionLabelOf(cur.region)))}?t=${token}`, expiresAt };
 }
 
+// The pieces of exposePorts' write that a create's own INSERT shares (createExposures), so the
+// two cannot drift: a port's next generation, the cap, an http port's record and its answer.
+/** A port's next generation: its current one, never below its last revoke. */
+function nextExposureGeneration(meta: any, port: number): number {
+  const prev = meta.exposures[String(port)] ?? {};
+  const revokedGen = meta.revoked_generations?.[String(port)] ?? 0;
+  return Math.max(prev.generation ?? 0, revokedGen);
+}
+/** Whether exposing `reqs` takes the sandbox past EXPOSURES_PER_SANDBOX. */
+function overExposureCap(exposures: Record<string, unknown>, reqs: ExposeReq[]): boolean {
+  const adding = new Set(reqs.map((r) => String(r.port)).filter((p) => !(p in exposures)));
+  return adding.size > 0 && Object.keys(exposures).length + adding.size > EXPOSURES_PER_SANDBOX;
+}
+/** An http port's metadata.exposures record: exactly what the unchanged fast path reads as its own. */
+function httpExposureRecord(req: ExposeReq, generation: number) {
+  const isPublic = req.public ?? false;
+  return { public: isPublic, has_token: !isPublic, generation };
+}
+/** An http port's answer: its URL on `host`, with a token for a private one. */
+async function httpExposedPort(sbxId: string, req: ExposeReq, generation: number, host: string, httpBaseUrl: (host: string) => string): Promise<ExposedPort> {
+  const isPublic = req.public ?? false;
+  let url = httpBaseUrl(host);
+  let token: string | undefined;
+  if (!isPublic) {
+    token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
+    url = `${url}?t=${token}`;
+  }
+  return { port: req.port, url, token, public: isPublic, protocol: 'http' };
+}
+
+/**
+ * A create's http exposures, written by its own INSERT instead of by exposePorts after the host's
+ * running report: that was a read, then a locked read, an UPDATE and a COMMIT, 4 sequential round
+ * trips between the report and the answer of every create that exposes a port (every browser create:
+ * its CDP port). exposePorts' locked write applied to the row being inserted (`metadata` is that row's,
+ * a caller's own exposures and revoked generations included), so the row is the one exposePorts
+ * would leave. Null (exposePorts after the report, as before) for any tcp port, which takes a lock all
+ * of a region's tcp exposes share, and for a list over EXPOSURES_PER_SANDBOX, which is refused there.
+ * `generations` is each request's, in order, for createdExposures.
+ *
+ * One difference from exposing after the report: a waited create that does not end running (its wait
+ * ran out, 202, or the box failed to start) keeps the exposures it asked for, and answers no URL. Before,
+ * it exposed nothing. A private port still takes a token only the API mints (POST /:id/expose, which then
+ * writes nothing), and the edge never wakes a failed box.
+ */
+type CreateExposures = { metadata: Record<string, unknown>; exposedPorts: number[]; generations: number[] };
+function createExposures(metadata: Record<string, unknown>, reqs: ExposeReq[]): CreateExposures | null {
+  if (!reqs.length || reqs.some((r) => r.protocol === 'tcp')) return null;
+  const meta: any = { ...metadata };
+  meta.exposures = { ...(meta.exposures ?? {}) };
+  if (overExposureCap(meta.exposures, reqs)) return null;
+  const ports = new Set<number>();
+  const generations: number[] = [];
+  for (const req of reqs) {
+    ports.add(req.port);
+    const generation = nextExposureGeneration(meta, req.port);
+    meta.exposures[String(req.port)] = httpExposureRecord(req, generation);
+    generations.push(generation);
+  }
+  return { metadata: meta, exposedPorts: Array.from(ports), generations };
+}
+
+/**
+ * The answer's `exposed` for exposures createExposures wrote, once the box runs: what exposePorts
+ * answers for them, from the row's region as the create's transaction read it, with no database
+ * read. The tokens are minted now, so a URL's ttl_seconds counts from the answer, as before.
+ */
+async function createdExposures(sbxId: string, reqs: ExposeReq[], generations: number[], region: string | null): Promise<ExposedPort[]> {
+  const { regionLabelOf, hostFor, httpBaseUrl } = previewUrlParts(sbxId);
+  const regionLabel = regionLabelOf(region);
+  const out: ExposedPort[] = [];
+  for (const [i, req] of reqs.entries()) out.push(await httpExposedPort(sbxId, req, generations[i]!, hostFor(req.port, regionLabel), httpBaseUrl));
+  // As exposePorts after its write. The row was born with these exposures, so any route read of it has
+  // them; this only keeps the step exposePorts took.
+  forgetRoute(sbxId);
+  return out;
+}
+
 async function exposePorts(
   sbxId: string,
   reqs: ExposeReq[],
@@ -3350,15 +3428,13 @@ async function exposePorts(
       const [h] = await tx.execute(sqlExpr`SELECT h.public_ip AS public_ip FROM sandboxes s JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}`) as unknown as Array<{ public_ip: string | null }>;
       return (hostIp = h?.public_ip ?? null);
     };
-    const adding = new Set(reqs.map((r) => String(r.port)).filter((p) => !(p in meta.exposures)));
-    if (adding.size > 0 && Object.keys(meta.exposures).length + adding.size > EXPOSURES_PER_SANDBOX) {
+    if (overExposureCap(meta.exposures, reqs)) {
       throw new ExposureLimit(`a sandbox can hold at most ${EXPOSURES_PER_SANDBOX} exposed ports`);
     }
     for (const req of reqs) {
       ports.add(req.port);
       const prev = meta.exposures[String(req.port)] ?? {};
-      const revokedGen = meta.revoked_generations?.[String(req.port)] ?? 0;
-      const generation = Math.max(prev.generation ?? 0, revokedGen);
+      const generation = nextExposureGeneration(meta, req.port);
       const host = hostFor(req.port, regionLabel);
       if (req.protocol === 'tcp') {
         // Re-exposing keeps the address: a game server's players keep theirs.
@@ -3396,15 +3472,9 @@ async function exposePorts(
         });
         continue;
       }
-      const isPublic = req.public ?? false;
-      let url = httpBaseUrl(host);
-      let token: string | undefined;
-      if (!isPublic) {
-        token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
-        url = `${url}?t=${token}`;
-      }
-      meta.exposures[String(req.port)] = { public: isPublic, has_token: !isPublic, generation };
-      out.push({ port: req.port, url, token, public: isPublic, protocol: 'http' });
+      const exposedPort = await httpExposedPort(sbxId, req, generation, host, httpBaseUrl);
+      meta.exposures[String(req.port)] = httpExposureRecord(req, generation);
+      out.push(exposedPort);
     }
     // One UPDATE covers exposedPorts + metadata for all requested ports.
     await tx.update(sandboxes).set({
@@ -3449,8 +3519,13 @@ function normalizeWaitTarget(target: string | undefined): string | undefined {
   return target === 'paused' ? 'stopped' : target;
 }
 
+/** The state maybeWait waits for on this request, if any. */
+function waitTargetOf(c: any, bodyWait?: boolean): string | undefined {
+  return normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
+}
+
 async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: WaitOpts = {}): Promise<string> {
-  const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
+  const target = waitTargetOf(c, bodyWait);
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000, opts.maxMs ?? 60000);
   return waitForSandboxTarget(sbxId, currentState, target, timeoutMs, opts);
@@ -5974,6 +6049,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ram_mb:  raw.ram_mb  ?? pool?.ramMb ?? tpl.defaultRamMb   ?? 512,
       disk_gb: raw.disk_gb ?? pool?.diskGb ?? tpl.defaultDiskGb ?? 2,
     };
+    // Only a create that waits for running exposes its ports (after the wait, below): such a create's
+    // http exposures ride its INSERT (createExposures). One that does not wait exposes nothing, as before.
+    const createWaitsForRunning = waitTargetOf(c, body.wait) === 'running';
     // Retention clamp (offload, not delete). auto_archive_days resolved in the
     // CreateBody.transform above (persistent default 7, ephemeral 7, or an
     // explicit caller value) is capped here to the org's retention max — which
@@ -6527,7 +6605,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       | { kind: 'idem_mismatch' }
       | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; placedPool: string | null;
           // The placed host's region as this transaction saw it (undefined: not read).
-          hostRegion?: string | null };
+          hostRegion?: string | null;
+          // The http exposures the sandbox's INSERT carried (createExposures), for the answer once it runs.
+          exposures?: CreateExposures | null };
 
     let outcome!: SpawnOutcome;
     let committedAudit: (() => Promise<void>) | undefined;
@@ -7224,6 +7304,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         } : {}),
       };
       if (body.max_cost_usd != null) noteOrgCap(auth.orgId);
+      // The http ports a create that waits for running exposes, written with the row (createExposures):
+      // after the host's report the answer only signs their tokens. Null: exposePorts after the report.
+      const insertExposures = createWaitsForRunning && body.expose?.length ? createExposures(sbxMetadata, body.expose) : null;
       const sandboxInsertBase = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
@@ -7260,7 +7343,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // lease"; shipping the rows at 0 would leave the first lease cycle with
         // an epoch it already believes it holds.
         ...(attachSet.length ? { secretsEpoch: 1 } : {}),
-        metadata: sbxMetadata,
+        metadata: insertExposures ? insertExposures.metadata : sbxMetadata,
+        ...(insertExposures ? { exposedPorts: insertExposures.exposedPorts } : {}),
       });
       const sandboxInsert = plainIdentity
         ? sandboxInsertBase.returning({ region: sandboxes.region, placedPool: sandboxes.placedPool, hostId: sandboxes.hostId })
@@ -7808,7 +7892,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const inserted = plainInserted ? (await plainInserted)[0] : null;
       outcome = { kind: 'cold', sbxId, placement: terminalGates ? { ...placement, hostId: inserted!.hostId! } : placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null,
-        hostRegion: inserted ? inserted.region : hostRow ? hostRow.region ?? null : undefined };
+        hostRegion: inserted ? inserted.region : hostRow ? hostRow.region ?? null : undefined, exposures: insertExposures };
       } finally {
         // Also drain a binding INSERT if snapshot/mount/policy construction
         // failed before enqueue; the original binding SQL error wins.
@@ -8138,7 +8222,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     // cold-boot post-tx side effects
-    const { sbxId, placement, useRestore, placedPool, hostRegion } = outcome;
+    const { sbxId, placement, useRestore, placedPool, hostRegion, exposures: insertedExposures } = outcome;
     if (body.ssh_keys.length > 0) {
       (async () => {
         const deadline = Date.now() + 30000;
@@ -8244,7 +8328,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
-      try { exposed = (await exposePorts(sbxId, body.expose)).ports; }
+      // Exposures the INSERT carried (createExposures) are only signed now: no round trip. A region
+      // this transaction did not read, or any other list, goes through exposePorts as before.
+      try {
+        exposed = insertedExposures && hostRegion !== undefined
+          ? await createdExposures(sbxId, body.expose, insertedExposures.generations, hostRegion)
+          : (await exposePorts(sbxId, body.expose)).ports;
+      }
       catch (e) {
         // The sandbox exists; only its ports did not open. Say so and let the
         // caller retry POST /:id/expose rather than 500 a successful create.

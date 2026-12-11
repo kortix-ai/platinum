@@ -15,9 +15,9 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserTemplateDensifyEnabled, cfgNumber, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
+import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
-import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, browserSpec } from "./browsers/image";
+import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec } from "./browsers/image";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -672,6 +672,18 @@ export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | nu
 }
 
 /**
+ * The env a snapshot builder boots with: the template's capture env, and for a platform browser
+ * template captured while flags.browser_proxy_prestart is on, PROXY_PRESTART_ENV (image.ts): its
+ * CDP proxy starts before the capture hold and is parked in the image. A builder of any other
+ * template boots with exactly the env it always had.
+ */
+export function templateSnapshotBuilderEnv(cfg: { template: string; ownerOrgId?: string | null; envVars?: Record<string, string> }): Record<string, string> {
+  const env = { ...(cfg.envVars ?? {}) };
+  if (keepsPageCache(cfg) && browserProxyPrestartEnabled()) env[PROXY_PRESTART_ENV] = '1';
+  return env;
+}
+
+/**
  * The template.snapshot payload for a builder of this config. `keepPageCache`
  * (above) and `densify` are each sent only when on: `densify` when the
  * template's org, or for a platform template the platform, has templateDensify
@@ -955,7 +967,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         vsockCid: placement.vsockCid,
         kernelPath: tpl.kernelPath,
         rootfsPath: tpl.rootfsPath,
-        envVars: cfg.envVars ?? {},
+        envVars: templateSnapshotBuilderEnv(cfg),
         // Chunked-template materialization. Mirror of the field set in
         // /v1/sandboxes (sandboxes.ts) — without these the host-agent's
         // CAS materializer is bypassed on the builder spawn. If the

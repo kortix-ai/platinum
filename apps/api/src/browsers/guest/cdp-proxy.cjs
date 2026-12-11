@@ -269,6 +269,116 @@
 // 504. So no client reaches a browser whose exit is unchecked, or one about to be deleted.
 
 'use strict';
+// Prestart (image.ts PROXY_PRESTART, flags.browser_proxy_prestart). A browser template's builder can
+// start this proxy before its capture hold: node boots and compiles this file, then the read below
+// blocks, before any env is read or any random value drawn, and the memory image is taken there. A
+// create restored from the image has its hold write the create's whole PT_BROWSER_ lines to
+// PT_PROXY_RELEASE_ENV and open the FIFO: this read returns, the lines are put in the env, and the
+// rest of this file runs as on a cold start. A cold start of node in the restored guest, beside
+// Chromium's own start on the same vCPUs, is what a create waited ~350 ms for (us-east 2026-12-11).
+// Nothing above this block may read the env or draw a random value: whatever ran before the image
+// was taken is the same in every browser made from it.
+// Whether this proxy was released from a prestart (the timing line below has no boot of its own then).
+let PRESTARTED = false;
+if (process.env.PT_PROXY_PRESTART_FIFO) {
+  const fs0 = require('fs');
+  let envRead = true;
+  // Parked: the builder's hold waits for this before it marks the builder ready to capture.
+  try { fs0.writeFileSync(process.env.PT_PROXY_PRESTART_PARKED || `${process.env.PT_PROXY_PRESTART_FIFO}.parked`, ''); } catch { /* the hold gives up on the prestart */ }
+  // A read that fails (the FIFO gone, an interrupted read) never runs on the builder's env: exit, and the
+  // supervisor's loop starts a proxy once the create's env file is there (image.ts PROXY_PRESTART).
+  try { fs0.readFileSync(process.env.PT_PROXY_PRESTART_FIFO); } catch (e) { console.error(`[cdp-proxy] prestart: the release could not be read (${e.message}); exiting`); process.exit(1); }
+  // Before anything draws a random value (kernelRandom below).
+  kernelRandom(fs0, require('crypto'), globalThis);
+  try {
+    for (const l of fs0.readFileSync(process.env.PT_PROXY_RELEASE_ENV || '', 'utf8').split('\n')) {
+      const i = l.indexOf('=');
+      if (i > 0 && l.startsWith('PT_BROWSER_')) process.env[l.slice(0, i)] = l.slice(i + 1);
+    }
+  } catch (e) { envRead = false; console.error(`[cdp-proxy] prestart: the create's env could not be read (${e.message}); starting with what the env has`); }
+  delete process.env.PT_PROXY_PRESTART_FIFO;
+  delete process.env.PT_PROXY_PRESTART_PARKED;
+  delete process.env.PT_PROXY_RELEASE_ENV;
+  // The guest's record that this browser's proxy came from the image, with a sample of its draws that
+  // is used for nothing else: two browsers restored from one image must log different samples (giga
+  // browsers.proxy_prestart).
+  PRESTARTED = true;
+  if (envRead) console.log(`[cdp-proxy] released from prestart sample=${require('crypto').randomBytes(8).toString('hex')}-${Math.random().toString(36).slice(2, 12)}`);
+  else console.log('[cdp-proxy] prestart: released without the create\'s env; started with what the env has');
+}
+// kernelRandom:begin
+/** A prestarted proxy's random draws, all from the kernel's pool, which the host reseeds at every
+ *  restore (clone hygiene). Node's own generators were seeded before the image was taken, so their
+ *  state is the same in every browser made from it, and a restore is not a fork (same pid): V8's
+ *  Math.random state, and OpenSSL's DRBG behind node's crypto, would hand every clone the same
+ *  values (the captcha solver's pointer paths, stealth.cjs's MARK, cdp-filter's proof certificate key).
+ *  So every JS-level random source of this process is replaced here, at the release, before its
+ *  first draw. What stays the image's: OpenSSL's draws inside a TLS handshake (only the policy
+ *  proof's TLS server on 127.0.0.1, which serves a fixed page to this guest's own Chromium), V8's
+ *  hash seed, and the process's address-space layout (image.ts PROXY_PRESTART says why each is
+ *  acceptable). Reads are pooled 4 KiB at a time; a used byte is zeroed in the pool. */
+function kernelRandom(fs0, crypto, g) {
+  const read = (n) => {
+    const b = Buffer.alloc(n), fd = fs0.openSync('/dev/urandom', 'r');
+    try { for (let o = 0; o < n;) { const r = fs0.readSync(fd, b, o, n - o, null); if (!(r > 0)) throw new Error('/dev/urandom read nothing'); o += r; } } finally { fs0.closeSync(fd); }
+    return b;
+  };
+  let pool = Buffer.alloc(0), at = 0;
+  const bytes = (n) => {
+    if (n > 1024) return read(n);
+    if (at + n > pool.length) { pool = read(4096); at = 0; }
+    const b = Buffer.from(pool.subarray(at, at + n));
+    pool.fill(0, at, at + n); at += n;
+    return b;
+  };
+  const fill = (v, off = 0, size) => {
+    if (v instanceof ArrayBuffer) { fill(new Uint8Array(v), off, size); return v; }
+    if (!ArrayBuffer.isView(v)) throw new TypeError('kernelRandom: expected a Buffer, TypedArray, DataView or ArrayBuffer');
+    const u = new Uint8Array(v.buffer, v.byteOffset, v.byteLength), end = size === undefined ? u.length : off + size;
+    u.set(bytes(end - off), off);
+    return v;
+  };
+  const later = (cb, v) => { process.nextTick(cb, null, v); };
+  g.Math.random = () => { const b = bytes(7); return (b.readUIntBE(0, 6) * 32 + (b[6] >>> 3)) / 9007199254740992; };
+  crypto.randomBytes = (n, cb) => { const b = bytes(n); if (typeof cb !== 'function') return b; later(cb, b); };
+  crypto.randomFillSync = (v, off, size) => fill(v, off || 0, size);
+  crypto.randomFill = (v, a, b, c) => {
+    const cb = [a, b, c].find((x) => typeof x === 'function');
+    later(cb, fill(v, typeof a === 'number' ? a : 0, typeof b === 'number' ? b : undefined));
+  };
+  // crypto.getRandomValues is a getter that forwards to the WebCrypto object (node 22), which is also
+  // globalThis.crypto: its own method replaces all three.
+  const getRandomValues = (v) => fill(v);
+  for (const w of new Set([crypto.webcrypto, g.crypto])) if (w && typeof w === 'object') w.getRandomValues = getRandomValues;
+  const uuid = () => {
+    const b = bytes(16); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const h = b.toString('hex');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
+  crypto.randomUUID = uuid;
+  if (crypto.webcrypto) crypto.webcrypto.randomUUID = uuid;
+  // The one key generated in this process, the policy proof's (cdp-filter.cjs selfSignedCert): an EC
+  // P-256 key, whose secret OpenSSL would draw inside the call. Made here from the pool instead; a value
+  // outside the curve's order is drawn again. Any other key type has no caller here (a test holds the
+  // guest modules to this one) and goes to OpenSSL.
+  const generateKeyPairSync = crypto.generateKeyPairSync;
+  crypto.generateKeyPairSync = (type, opts) => {
+    if (type !== 'ec' || !opts || !['prime256v1', 'P-256'].includes(opts.namedCurve) || opts.publicKeyEncoding || opts.privateKeyEncoding) return generateKeyPairSync(type, opts);
+    const ecdh = crypto.createECDH('prime256v1');
+    for (;;) { try { ecdh.setPrivateKey(bytes(32)); break; } catch { /* not a valid P-256 scalar */ } }
+    const pub = ecdh.getPublicKey(), b64 = (x) => Buffer.from(x).toString('base64url');
+    const privateKey = crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', d: b64(ecdh.getPrivateKey()), x: b64(pub.subarray(1, 33)), y: b64(pub.subarray(33)) } });
+    return { privateKey, publicKey: crypto.createPublicKey(privateKey) };
+  };
+  crypto.randomInt = (min, max, cb) => {
+    if (typeof max !== 'number') { cb = max; max = min; min = 0; }
+    const range = max - min, lim = 281474976710656 - (281474976710656 % range);
+    let x; do x = bytes(6).readUIntBE(0, 6); while (x >= lim);
+    if (typeof cb !== 'function') return min + (x % range);
+    later(cb, min + (x % range));
+  };
+}
+// kernelRandom:end
 const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
 
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
@@ -1197,7 +1307,7 @@ function startInjector() {
       // Not a live image's proxy: it ran from its builder on, so its numbers would be the builder's.
       if (!startTiming.logged && !LIVE) {
         startTiming.logged = true;
-        console.log(`[cdp-proxy] timing boot=${Math.round(T0)}ms listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
+        console.log(`[cdp-proxy] timing boot=${PRESTARTED ? 'prestart' : `${Math.round(T0)}ms`} listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
       }
       markReady();
     };
@@ -1417,7 +1527,9 @@ function captchaSolver() {
   }
   return solver;
 }
-const solverPoll = setInterval(() => { if (captchaSolver() || process.uptime() > 900) clearInterval(solverPoll); }, 1000);
+// From here, not process.uptime(): a prestarted proxy's uptime counts from the builder's start.
+const solverPollFrom = performance.now();
+const solverPoll = setInterval(() => { if (captchaSolver() || performance.now() - solverPollFrom > 900e3) clearInterval(solverPoll); }, 1000);
 
 // ── a page, always (part 5) ─────────────────────────────────────────────────
 
@@ -1503,7 +1615,14 @@ const HIDDEN = /^(page|iframe|worker|shared_worker|service_worker)$/;
  */
 const CLIENT_NAMES = /UtilityScript|pptr:|__puppeteer_evaluation_script__|__playwright_evaluation_script__/;
 const RUNS_CODE = /"method"\s*:\s*"(?:Runtime\.(?:evaluate|callFunctionOn|compileScript)|Page\.addScriptToEvaluateOnNewDocument)"/;
-const CLASS_NAME = 'U' + require('crypto').randomBytes(5).toString('hex');
+// From the kernel's pool, which the host reseeds on every restore (clone hygiene), not node's: a
+// proxy started before the template's image was taken (prestart) carries the same generator state
+// in every browser made from the image.
+const CLASS_NAME = 'U' + (() => {
+  const b = Buffer.alloc(5), fd = fs.openSync('/dev/urandom', 'r');
+  try { fs.readSync(fd, b, 0, 5, null); } finally { fs.closeSync(fd); }
+  return b.toString('hex');
+})();
 const camoWave4 = () => process.env.PT_BROWSER_CAMO === '4';
 /** The message with the client's names out (CLIENT_NAMES), or null when it has none. `method`: the command's,
  *  when headMethod found it (a command that runs no code is then not read), or null. */
