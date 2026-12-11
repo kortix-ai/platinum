@@ -86,7 +86,15 @@
       "fails_without_change": false
     }
   ],
-  "eval": [],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "f93e95eefebfc08dfa81159d06e9567a21a6e621",
+      "result": "pass",
+      "detail": "The PR's Tests run on this commit: api-unit 1-3 (cdp-proxy-prestart, proxyPrestart, browserProxyPrestartEnv and restrictedCdp among them), api-int 1-2, edge, infra-sh, native-runtime and runner-cache passed; test-guards failed only on this file's missing eval, which this entry adds.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/48812441640"
+    }
+  ],
   "not_measured": [
     {
       "what": "A live run of browsers.proxy_prestart",
