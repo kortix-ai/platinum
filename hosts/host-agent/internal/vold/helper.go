@@ -144,7 +144,13 @@ func (s *Scratch) readUnit(u, in int64, p []byte) error {
 	return err
 }
 
-// ReadAt reads through the scratch overlay.
+// ReadAt reads through the scratch overlay. Each read answered is progress
+// of the commit under ctx (progressed): a journal replay reads the image
+// from the host's disk and asks the store nothing, so without it the
+// commit's stall deadline could not tell a long replay that is walking its
+// log from one that is stuck, and cut both (prod 2026-12-11, node-5: four
+// crash-consistent saves cut at "no progress in replay for 10m0s", each
+// retry starting the replay over and cut the same way).
 func (s *Scratch) ReadAt(ctx context.Context, p []byte, off int64) error {
 	if !inImage(off, int64(len(p)), s.img.Size()) {
 		return errOutside
@@ -152,6 +158,7 @@ func (s *Scratch) ReadAt(ctx context.Context, p []byte, off int64) error {
 	if err := s.img.ReadAt(ctx, p, off); err != nil {
 		return err
 	}
+	defer progressed(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.units) == 0 {
@@ -171,7 +178,7 @@ func (s *Scratch) ReadAt(ctx context.Context, p []byte, off int64) error {
 }
 
 // WriteAt writes into the scratch overlay, completing partial units from the
-// image below.
+// image below. A write that lands is progress, as a read is (ReadAt).
 func (s *Scratch) WriteAt(ctx context.Context, p []byte, off int64) error {
 	if !inImage(off, int64(len(p)), s.img.Size()) {
 		return errOutside
@@ -204,6 +211,7 @@ func (s *Scratch) WriteAt(ctx context.Context, p []byte, off int64) error {
 		s.mu.Unlock()
 		p, off = p[n:], off+n
 	}
+	progressed(ctx)
 	return nil
 }
 

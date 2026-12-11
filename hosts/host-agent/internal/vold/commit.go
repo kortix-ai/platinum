@@ -937,6 +937,9 @@ func (m *Mount) settleReplay(ctx context.Context, e *epoch, sc *Scratch, pre Ima
 		if err := ctx.Err(); err != nil {
 			return n, dropped, err
 		}
+		// A batch is local reads and copies: progress, as the replay's
+		// reads are (Scratch.ReadAt), for a replay of many units.
+		progressed(ctx)
 		batch := units[:min(len(units), shieldBatch)]
 		units = units[len(batch):]
 		keep = keep[:0]
@@ -1045,18 +1048,53 @@ func (t replayTimes) text(st ReplayStats) string {
 }
 
 // liveReplays bounds the journal replays of live crash epochs that run at
-// once on this host (each is a pt-volfs run and a shield pass).
+// once on this host (each is a pt-volfs run and a shield pass). A commit
+// holds its slot for those only, never for the rest of the commit
+// (commitEpochFinish gives it back once the replay is settled).
 var liveReplays = make(chan struct{}, liveReplayMax)
 
 const liveReplayMax = 2
 
-// liveReplaySlot waits for a live replay slot; release gives it back.
+// liveReplaysDone counts the slots given back: a commit waiting for one
+// sees the replays ahead of it finish.
+var liveReplaysDone atomic.Int64
+
+// liveReplayTick is how often a commit waiting for a slot looks whether a
+// replay ahead of it finished.
+var liveReplayTick = time.Second
+
+// liveReplaySlot waits for a live replay slot; release gives it back, once
+// however often it is called.
+//
+// Each slot given back meanwhile is progress of the waiting commit
+// (progressed): the replays ahead of it are finishing. Without it the wait
+// counted against the commit's stall deadline, and a commit queued behind
+// slow replays was cut at "no progress in replay" and its retry queued
+// again at the back (prod 2026-12-11, node-5: main2's three volumes cut
+// after 10 minutes of waiting, twice, while other crash commits held both
+// slots). Slots that nobody gives back are still no progress.
 func liveReplaySlot(ctx context.Context) (release func(), err error) {
-	select {
-	case liveReplays <- struct{}{}:
-		return func() { <-liveReplays }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	seen := liveReplaysDone.Load()
+	tick := time.NewTicker(liveReplayTick)
+	defer tick.Stop()
+	for {
+		select {
+		case liveReplays <- struct{}{}:
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					<-liveReplays
+					liveReplaysDone.Add(1)
+				})
+			}, nil
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for one of the host's %d live replay slots: %w", liveReplayMax, ctx.Err())
+		case <-tick.C:
+			if n := liveReplaysDone.Load(); n != seen {
+				seen = n
+				progressed(ctx)
+			}
+		}
 	}
 }
 
@@ -2216,14 +2254,19 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		// The replay becomes part of the base once this commit lands. A VM
 		// that is down reads none of it; a running guest's (e.live) is kept
 		// off its device by shieldReplay.
+		release := func() {}
 		if e.live.Load() {
 			// A host whose guests all stall at once must not run a replay
-			// (pt-volfs) for every mount together.
-			release, werr := liveReplaySlot(ctx)
+			// (pt-volfs) for every mount together. The slot is given back
+			// once the replay is settled, below: held through the rest of
+			// this commit (compose, index, upload, the head CAS), two slow
+			// commits kept every other crash commit on the host waiting.
+			r, werr := liveReplaySlot(ctx)
 			if werr != nil {
 				return failIntent(fmt.Errorf("journal replay: %w", werr))
 			}
-			defer release()
+			release = r
+			defer r()
 		}
 		tr.slot = time.Since(tr.start)
 		// The epoch as the guest wrote it, without any replay.
@@ -2275,6 +2318,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		tr.cold = m.coldReads.Load() - tr.cold
 		m.fixed.end(monoclock.Now())
 		m.replays.note(tr.slot + tr.helper + tr.shield)
+		release()
 		how := "the whole log"
 		if out != nil && out.FromMark {
 			how = fmt.Sprintf("from the mark (transactions %d-%d, %d carried blocks still in the log, %d laid back)", from.Seq, out.EndSeq, len(out.Eligible), carried)
