@@ -1601,15 +1601,17 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tap=%dms cfg=%dms hot=%dms launch=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tapup=%dms cfg=%dms hot=%dms launch=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
 		msClone,
 		msWarm, warmSkipLabel(warmRead, warmSkip),
-		// The rest of ch= besides clone and warm, in order: the jail and the
-		// template chown, the IP and detached TAP, the config patch, the hot-page
-		// prepare and the uffd marker, and startCH (its systemd scope included).
+		// The rest of ch= besides clone and warm, in order (each rounded down, so
+		// the seven come to ch= within a few ms): jail= the config read, egress
+		// policy, sandbox CA, jail and template chown; tapup= the IP and the
+		// detached TAP; cfg= the config patch; hot= the hot-page prepare and the
+		// uffd marker; launch= startCH (its systemd scope) and the vms[] entry.
 		tJail.Sub(tStart).Milliseconds(),
 		tTap.Sub(tCloned).Milliseconds(),
 		msCfg,

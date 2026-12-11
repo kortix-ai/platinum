@@ -11,9 +11,9 @@ import (
 // had no number. clone= stays right after ch= for the parsers that expect it.
 func TestRestoreTotalLineBreaksDownCh(t *testing.T) {
 	fn := funcBody(t, readSource(t, "snapshot.go"), "func restoreCloneFrom(")
-	want := "restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tap=%dms cfg=%dms hot=%dms launch=%dms resume=%dms"
+	want := "restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tapup=%dms cfg=%dms hot=%dms launch=%dms resume=%dms"
 	if !strings.Contains(fn, want) {
-		t.Fatalf("restoreCloneFrom's TOTAL line does not break ch= into jail/tap/cfg/hot/launch (want %q)", want)
+		t.Fatalf("restoreCloneFrom's TOTAL line does not break ch= into jail/tapup/cfg/hot/launch (want %q)", want)
 	}
 	for _, mark := range []string{"tJail := time.Now()", "tCloned := time.Now()", "tTap := time.Now()", "tLaunch := time.Now()"} {
 		if !strings.Contains(fn, mark) {
