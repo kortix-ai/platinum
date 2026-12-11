@@ -46,8 +46,12 @@ def _flag(ctx, key, method, value=None):
 
 
 def _on(hk, cmd):
-    """cmd as root on the host hk = (user@host, key): what it printed, or "" when it printed nothing."""
-    return (g._ssh(hk[0], hk[1], f"sudo -n sh -c {shlex.quote(cmd)}", 60).stdout or "").strip()
+    """cmd as root on the host hk = (user@host, key): what it printed. Every command here exits 0 when it
+    worked (the greps end in `|| true`), so a non-zero exit is ssh or sudo failing, reported as that."""
+    r = g._ssh(hk[0], hk[1], f"sudo -n sh -c {shlex.quote(cmd)}", 60)
+    if r.returncode != 0:
+        raise Fail(f"{hk[0]}: {cmd[:60]!r} exited {r.returncode}: {(r.stderr or '').strip()[:200]}")
+    return (r.stdout or "").strip()
 
 
 def _host(hk, cmd):
