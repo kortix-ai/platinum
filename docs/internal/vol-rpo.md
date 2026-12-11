@@ -191,14 +191,21 @@ agent start (the baseline exec):
 
 1. **Bounded dirty memory.** `vm.dirty_bytes` = 2 s of the disk's rate,
    `dirty_background_bytes` = 0.25 s, expire 5 s, flusher every 1 s (at
-   200 MB/s: 400 MB and 50 MB). A sync or freeze has at most ~2 s to write
-   back, writers are throttled one by one (balance_dirty_pages) instead of the
-   filesystem stalling, and guest-side RPO is ≤ ~6 s on top of the host's.
+   200 MB/s: 400 MB and 50 MB), and never more than 15 % / 5 % of the guest's
+   RAM (a 512 MB guest: 69 MiB and 23 MiB). A sync or freeze has at most ~2 s
+   to write back, writers are throttled one by one (balance_dirty_pages)
+   instead of the filesystem stalling, and guest-side RPO is ≤ ~6 s on top of
+   the host's.
 2. **Isolation.** cgroup v2 `pt-control` (invm-agent, pt-ka, the terminal
-   holder, sshd, the guard) and `pt-work` (everything else; invm-agent puts its
-   exec, process and terminal children there as they start, and the guard
-   sweeps every second). `cpu.weight` 1000 vs 100, `memory.min` 256 MiB for
-   control. The agent locks its pages (`mlockall(MCL_CURRENT)`). The keepalive's
+   holder, sshd, the guard) and `pt-work` (everything else; invm-agent starts
+   its exec, process and terminal children there with clone3
+   `CLONE_INTO_CGROUP`, so what they fork at once is charged there too, and the
+   guard sweeps every second). `cpu.weight` 1000 vs 100; `memory.min` for
+   control follows its processes' own resident memory, from a floor of the
+   smaller of 256 MiB and 1/8 of RAM, never the page cache charged to it. The
+   agent runs at `oom_score_adj` -999 (0 while it starts a command, so commands
+   start at 0) and pt-ka at -900: under OOM the kernel takes a command first.
+   The agent locks its pages (`mlockall(MCL_CURRENT)`). The keepalive's
    lock and the guard live on `/run/pt` (tmpfs). Host-internal execs use
    `sh -c` with an explicit PATH, not a login shell that reads profile files
    from the disk.
