@@ -61,6 +61,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
 import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
+import { startVolApiStatsFlush } from './vol/volApiStats';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
@@ -3725,6 +3726,10 @@ setInterval(() => { if (globalLeader.isLeader()) void promoteMeteringIfReady(); 
 // reconciler, with its own leadership check per pass for the same reason as
 // startBoundarySentinel. Each reaper's flag still gates it.
 startStorageReclaimLoop(() => regionLeader.isLeader());
+// Volume S3 API and shared volume file API counters (vol/volApiStats.ts):
+// every process writes its last minutes to region_state once a minute, for
+// alert-cron's vol_s3_* and vol_sharedfs_* alerts. One bounded row.
+startVolApiStatsFlush(sql, `${process.env.HOSTNAME ?? 'cp'}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
 // The archive memory drop (archiveMemoryDrop.ts): old archives stop pinning
 // their guest-RAM image in S3. Region leader, own leadership check per pass,
 // flags.archive_drop_memory OFF by default and dry run by default under it.
