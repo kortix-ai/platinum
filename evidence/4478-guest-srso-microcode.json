@@ -132,6 +132,13 @@
    "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check guest.srso_follows_cmdline: PASS 1.8 s, run 20261211T212820-66281b (Dev Intel E3-1231 v3: token none, state Not affected, 1486 ns pair)",
    "result": "pass",
    "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_guest_srso.py::guest.srso_org_override",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check guest.srso_follows_cmdline,guest.srso_org_override (meta.admin_key_file = the Dev operator key): both PASS, run 20261211T232216-571a30 on Dev at 7c3973c21 (srso_org_override 96.5 s): override off, cold boot token none; on, cold boot token microcode; on, browser token none; the org's override put back to unset",
+   "result": "pass",
+   "fails_without_change": false
   }
  ],
  "eval": [
@@ -141,13 +148,16 @@
    "result": "pass",
    "detail": "guest.srso_follows_cmdline passed on Dev (main's hosts, nothing asked). Dev hosts are Intel (Not affected), so this proves the guest script and the API path; the override path needs this head's control plane and hosts, which only the PR lane runs before merge.",
    "source": "giga run 20261211T212820-66281b"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "7c3973c21fb1db4a9336dc92c9d7ea05b43a261a",
+   "result": "pass",
+   "detail": "Dev on 7c3973c21 (control plane and hosts, both deploys green): with the Dev org's guestSrsoMicrocode on, a skipWarmPool cold boot's guest command line carries spec_rstack_overflow=microcode and a browser's does not; off, the cold boot carries none. Dev hosts are Intel (Not affected), so the token is a no-op there. Exactly one host journal line in the window: platinum-dev-h3-20261017 sbx_01M9KPQ3G0BHZ66V3MDH6RV4XE cold boot with spec_rstack_overflow=microcode (host SRSO state Not affected).",
+   "source": "giga run 20261211T232216-571a30; journalctl -u platinum-host-agent --since -15min on the three Dev hosts"
   }
  ],
  "not_measured": [
-  {
-   "what": "dynamic test guest.srso_org_override (the org override off then on, a cold boot with and without the token, a browser keeping Safe RET)",
-   "why": "It needs this head's control plane and hosts, and Dev runs main: it reaches Dev only by merging, and the PR lane is off since 2026-12-06. It is registered, so the release gate runs it on the Zen 4c lane; the Dev run after merge is added in a follow-up commit"
-  },
   {
    "what": "rootfs and fs-io on Prod EU with bench-lab's override on",
    "why": "Prod is read-only for this work and nothing is enabled by this PR; after the release bench-lab's override is set, its EU template recaptured and both measured before any global flag"
@@ -155,6 +165,10 @@
   {
    "what": "the pre-prod gate run on this head",
    "why": "The lane runs it after ready-for-test; with every override and the flag off, no command carries guestSrso and every guest command line is unchanged"
+  },
+  {
+   "what": "the microcode mode on Zen 4c hardware through Cloud Hypervisor (guest state Vulnerable: Microcode, no safe RET, and the syscall cost)",
+   "why": "Dev hosts are Intel and Prod is read-only for this work; the release gate's lane (EPYC 8324P) runs guest.srso_org_override, and bench-lab's override after the release measures it on the EU hosts"
   }
  ],
  "rollback": "Unset the org's guestSrsoMicrocode (or the flag): no new boot or capture asks. Captures taken with it keep it until re-captured (snapshotTemplates[].guestSrso names them); guests until a cold boot.",
