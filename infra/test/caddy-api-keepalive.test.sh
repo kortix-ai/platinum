@@ -122,6 +122,13 @@ OUT=$(bash "$I" "$T/Caddyfile" 2>&1); RC=$?
 [ $RC -eq 3 ] && cmp -s "$T/before" "$T/Caddyfile" && pass "an idle timeout of 2m (not above the 120 s hint) is refused, nothing changed" || fail "idle 2m: exit $RC: $OUT"
 sed -i 's/idle 2m/idle 5m/' "$T/Caddyfile"; OUT=$(bash "$I" "$T/Caddyfile" 2>&1); RC=$?
 [ $RC -eq 0 ] && [ "$(hints "$T/Caddyfile")" = 1 ] && pass "an idle timeout of 5m is above it: installed" || fail "idle 5m: exit $RC: $OUT"
+# A file with no API block it can see is a failure the deploy prints, not "nothing to do".
+printf '{\n\tauto_https disable_redirects\n}\napi.example,\nother.example {\n\treverse_proxy 127.0.0.1:3000\n}\n' > "$T/Caddyfile"; cp "$T/Caddyfile" "$T/before"
+OUT=$(bash "$I" "$T/Caddyfile" 2>&1); RC=$?
+[ $RC -eq 4 ] && cmp -s "$T/before" "$T/Caddyfile" && echo "$OUT" | grep -q 'no API site block' && pass "no API block on the opening line: exit 4, nothing changed, said so" || fail "no API block: exit $RC: $OUT"
+# The write keeps the file's mode (moved into place, not truncated in place) and leaves no temp files.
+eu; chmod 640 "$T/Caddyfile"; bash "$I" "$T/Caddyfile" >/dev/null 2>&1
+[ "$(stat -c %a "$T/Caddyfile")" = 640 ] && [ "$(hints "$T/Caddyfile")" = 1 ] && [ -z "$(ls "$T" | grep 'ka-')" ] && pass "the installed file keeps its mode (640) and no temp file is left beside it" || fail "mode $(stat -c %a "$T/Caddyfile"), temps: $(ls "$T" | grep 'ka-' | tr '\n' ' ')"
 
 # 4. A real Caddy serving the installed file: the hint on HTTP/1.1, none on HTTP/2.
 LIVE=0
@@ -129,6 +136,9 @@ if ! docker image inspect caddy:2 >/dev/null 2>&1 && ! docker pull -q caddy:2 >/
 elif ! curl --version 2>/dev/null | grep -qi 'HTTP2'; then echo "  SKIP live claims: this curl has no HTTP/2"
 else
   LIVE=1
+  # us-east's shape (a :80 block with nested handles) through a real caddy validate, not the stub.
+  us; OUT=$(CADDY="docker run --rm -v $T:$T caddy:2 caddy" bash "$I" "$T/Caddyfile" 2>&1); RC=$?
+  [ $RC -eq 0 ] && [ "$(hints "$T/Caddyfile")" = 1 ] && pass "us-east shape validates in a real Caddy with the hint ($OUT)" || fail "us-east shape, real caddy: exit $RC: $OUT"
   # The fixture as installed, plus test-only globals and an upstream on :3000 that sends its own
   # Keep-Alive (Bun does): Caddy strips an upstream's hop-by-hop headers, so the client sees only Caddy's.
   eu; sed -i 's#^import /etc/caddy/conf.d.*##' "$T/Caddyfile"; bash "$I" "$T/Caddyfile" >/dev/null 2>&1
@@ -149,6 +159,6 @@ else
     || fail "control: an unscoped Keep-Alive on h2 did not break the client — the matcher test proves nothing: $(echo "$RAW" | grep -iE 'keep-alive|error' | head -2)"
 fi
 
-EXPECTED_PASSES=$((11 + LIVE * 3))
+EXPECTED_PASSES=$((13 + LIVE * 4))
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the API keep-alive hint installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]

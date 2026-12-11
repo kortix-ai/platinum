@@ -23,7 +23,10 @@
 # before any reload, and a failure restores it byte for byte. The deploy calls it on every CP.
 #
 # usage: install-api-keepalive.sh [main-caddyfile]
-#   PT_API_KEEPALIVE_S  the hint in seconds (default 120; 0 removes the hint)
+#   PT_API_KEEPALIVE_S  the hint in seconds (default 120; 0 removes the hint). The deploy passes
+#                       the lane profile's PT_API_KEEPALIVE_S when /etc/platinum.env has one, so a
+#                       profile change rolls it back; a plain revert of this file would not (the
+#                       lines stay in the Caddyfile and the installer leaves the box).
 #   CADDY=<command>     the caddy binary (tests pass a docker wrapper)
 #   NO_RELOAD=1         validate and install, do not reload the service
 #   CADDY_ENVFILES      extra env files for validate, where there is no systemd (tests)
@@ -62,7 +65,17 @@ if [ "$HINT" -gt 0 ]; then
 fi
 
 # The new file: every managed line removed, then the hint added to each API site block.
-NEW=$(mktemp); BACKUP=$(mktemp); trap 'rm -f "$NEW" "$BACKUP"' EXIT
+# Written beside the real file (through a symlink) and moved over it, so a full disk or a
+# kill never leaves a half-written Caddyfile for the next reload or restart to load.
+DEST=$(readlink -f "$MAIN")
+NEW=$(mktemp "$DEST.ka-new.XXXXXX"); BACKUP=$(mktemp "$DEST.ka-old.XXXXXX"); trap 'rm -f "$NEW" "$BACKUP"' EXIT
+put() { # replace $DEST with $1's bytes, keeping $DEST's owner and mode
+  local tmp; tmp=$(mktemp "$DEST.ka-put.XXXXXX")
+  if cat "$1" > "$tmp" && chmod --reference="$DEST" "$tmp" && { chown --reference="$DEST" "$tmp" 2>/dev/null || true; } \
+     && mv -f "$tmp" "$DEST"; then return 0; fi
+  rm -f "$tmp"; return 1
+}
+RC=0
 awk -v hint="$HINT" -v mark="$MARK" -v matcher="$MATCHER" '
   function api_site(code,   addrs, n, i, a) {
     sub(/\{[[:space:]]*$/, "", code)
@@ -87,8 +100,14 @@ awk -v hint="$HINT" -v mark="$MARK" -v matcher="$MATCHER" '
     }
     depth += gsub(/\{/, "{", code) - gsub(/\}/, "}", code)
   }
-  END { if (added == 0 && hint > 0) print "install-api-keepalive: no API site block found" > "/dev/stderr" }
-' "$MAIN" > "$NEW"
+  END { if (added == 0 && hint > 0) exit 4 }
+' "$MAIN" > "$NEW" || RC=$?
+if [ "$RC" -eq 4 ]; then
+  # Not a success: a file whose API name sits on a line of its own before the `{`, or behind a
+  # brace the scan cannot balance, would otherwise report "nothing to do" with no hint served.
+  echo "install-api-keepalive: no API site block (an \`api\` or \`api-*\` name on the line that opens the block) in $MAIN — nothing changed"
+  exit 4
+elif [ "$RC" -ne 0 ]; then echo "install-api-keepalive: could not read $MAIN (awk exit $RC) — nothing changed"; exit 1; fi
 
 if cmp -s "$MAIN" "$NEW"; then
   echo "install-api-keepalive: $MAIN already as wanted (hint ${HINT} s) — nothing to do"; exit 0
@@ -105,14 +124,14 @@ caddy_env() { # the caddy SERVICE's environment, as install-sbx-edge.sh reads it
 validate() { ( caddy_env; $CADDY validate --config "$MAIN" --adapter caddyfile ); }
 
 cp "$MAIN" "$BACKUP"
-cat "$NEW" > "$MAIN"   # in place: keeps the file's owner and mode
+put "$NEW" || { echo "install-api-keepalive: could not write $DEST — nothing changed"; exit 1; }
 if ! validate >/dev/null 2>&1; then
   echo "install-api-keepalive: the Caddyfile does not validate with the hint — restored $MAIN, nothing changed"
   validate 2>&1 | tail -3 || true
-  cat "$BACKUP" > "$MAIN"; exit 1
+  put "$BACKUP"; exit 1
 fi
 BLOCKS=$(grep -c "^[[:space:]]*header $MATCHER " "$MAIN" || true)
 WHAT="hint ${HINT} s on ${BLOCKS} API site block(s)"; [ "$HINT" -gt 0 ] || WHAT="hint removed"
 if [ "${NO_RELOAD:-0}" = "1" ]; then echo "install-api-keepalive: $WHAT (validated; reload skipped)"; exit 0; fi
 if systemctl reload caddy; then echo "install-api-keepalive: $WHAT, caddy reloaded"
-else echo "install-api-keepalive: caddy reload failed — restored $MAIN"; cat "$BACKUP" > "$MAIN"; systemctl reload caddy || true; exit 1; fi
+else echo "install-api-keepalive: caddy reload failed — restored $MAIN"; put "$BACKUP"; systemctl reload caddy || true; exit 1; fi

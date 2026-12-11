@@ -50,11 +50,11 @@ def api_keepalive_hint(ctx):
             if u.scheme == "https" else http.client.HTTPConnection(u.hostname, port, timeout=30))
     try:
         code, h, first_ms = _get(conn, host)
-        if code != 200:
-            raise Fail(f"GET /health over HTTP/1.1 -> {code}")
         if "cf-ray" in h:
             raise Skip("the API is behind Cloudflare: the client's connection ends there and its hop-by-hop "
                        "headers are Cloudflare's, so the origin's Keep-Alive hint is not visible from this runner")
+        if code != 200:
+            raise Fail(f"GET /health over HTTP/1.1 -> {code}")
         ctx.metric("edge", "caddy" if "caddy" in h.get("via", "").lower() else "direct")
         m = HINT.search(h.get("keep-alive", ""))
         if not m:
