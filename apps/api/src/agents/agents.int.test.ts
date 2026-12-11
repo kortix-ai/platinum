@@ -465,11 +465,13 @@ describe('Platinum Agents, end to end', () => {
 
     // A blob of a type a browser would run is never served as itself: an
     // inert attachment, wherever it is read from.
-    const html = await (await fetch(`${base}/v1/sessions/${ses}/blobs`, { method: 'POST', headers: { 'content-type': 'text/html' }, body: '<script>alert(1)</script>' })).json() as any;
-    const served = await fetch(`${base}/v1/sessions/${ses}/blobs/${html.blob}`);
-    expect(served.headers.get('content-disposition')).toBe('attachment');
-    expect(served.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(served.headers.get('content-security-policy')).toContain('sandbox');
+    for (const type of ['text/html', 'text/html; x=json', 'text/html; charset=text/event-stream', 'image/svg+xml']) {
+      const html = await (await fetch(`${base}/v1/sessions/${ses}/blobs`, { method: 'POST', headers: { 'content-type': type }, body: `<script>alert(${JSON.stringify(type)})</script>` })).json() as any;
+      const served = await fetch(`${base}/v1/sessions/${ses}/blobs/${html.blob}`);
+      expect(`${type}: ${served.headers.get('content-disposition')}`).toBe(`${type}: attachment`);
+      expect(served.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(served.headers.get('content-security-policy')).toContain('sandbox');
+    }
 
     // Stopped by the platform behind the control plane's back (auto-stop): a
     // read finds it stopped, records it, and still does not wake it.

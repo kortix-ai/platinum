@@ -90,7 +90,7 @@ export class ProvisionError extends Error {
 export interface Provisioner {
   readonly kind: 'platinum' | 'local';
   /** A volume a session asks to mount: its id when the caller may use it, else a refusal. */
-  checkVolume(auth: AuthCtx, ref: string, write: boolean): Promise<string>;
+  checkVolume(auth: AuthCtx, ref: string, write: boolean, opts?: { isSessionVolume?: (id: string) => Promise<boolean> }): Promise<string>;
   /** The session's two volumes, made once at create. */
   createVolumes(auth: AuthCtx, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes>;
   /**
@@ -102,8 +102,8 @@ export interface Provisioner {
   ensureWorker(auth: AuthCtx, s: SessionRef, input: CreateWorkerInput): Promise<WorkerUp>;
   /** Stops the session's sandbox; the volumes stay. */
   stopWorker(auth: AuthCtx, s: SessionRef): Promise<void>;
-  /** Whether the session's sandbox is running now. Never wakes it: a stopped sandbox answers false. */
-  isRunning(auth: AuthCtx, s: SessionRef): Promise<boolean>;
+  /** Whether the session's sandbox is running now. Never wakes it. `unknown`: the platform did not say. */
+  isRunning(auth: AuthCtx, s: SessionRef): Promise<'running' | 'stopped' | 'unknown'>;
   /** The sandbox's own log (the worker's stdout), for when the worker cannot answer. Never wakes it. */
   sandboxLog(auth: AuthCtx, s: SessionRef, tail: number): Promise<string[] | null>;
   /** Deletes the session's sandbox and both volumes. Missing parts are fine. */
@@ -247,11 +247,12 @@ export class PlatinumProvisioner implements Provisioner {
     return { url: String(r.body.url).replace(/\?t=.*$/, '').replace(/\/$/, ''), previewToken: r.body.token };
   }
 
-  async checkVolume(auth: AuthCtx, ref: string, _write: boolean): Promise<string> {
+  async checkVolume(auth: AuthCtx, ref: string, _write: boolean, opts: { isSessionVolume?: (id: string) => Promise<boolean> } = {}): Promise<string> {
     const r = await this.api.volumes(auth, 'GET', `/${encodeURIComponent(ref)}`);
     if (r.status === 404) throw new ProvisionError(`no volume ${ref} in this organization`, 404, 'volume_not_found');
     if (r.status !== 200 || !r.body?.id) fail(`read volume ${ref}`, r);
     refuseSessionVolume(ref, String(r.body.name ?? ''));
+    await opts.isSessionVolume?.(r.body.id as string).then((own) => { if (own) refuseSessionVolume(ref, 'agent-state-'); });
     return r.body.id as string;
   }
 
@@ -403,10 +404,13 @@ export class PlatinumProvisioner implements Provisioner {
     if (r.status >= 400 && r.status !== 404) fail(`delete sandbox ${id}`, r);
   }
 
-  async isRunning(auth: AuthCtx, s: SessionRef): Promise<boolean> {
-    if (!s.sandboxId) return false;
-    const r = await this.api.sandboxes(auth, 'GET', `/${s.sandboxId}`);
-    return r.status === 200 && r.body?.state === 'running';
+  async isRunning(auth: AuthCtx, s: SessionRef): Promise<'running' | 'stopped' | 'unknown'> {
+    if (!s.sandboxId) return 'stopped';
+    const r = await this.api.sandboxes(auth, 'GET', `/${s.sandboxId}`).catch(() => null);
+    if (!r) return 'unknown';
+    if (r.status === 404) return 'stopped';
+    if (r.status !== 200) return 'unknown';
+    return r.body?.state === 'running' ? 'running' : 'stopped';
   }
 
   async sandboxLog(auth: AuthCtx, s: SessionRef, tail: number): Promise<string[] | null> {
@@ -516,7 +520,7 @@ export class LocalProvisioner implements Provisioner {
 
   async sandboxLog(): Promise<string[] | null> { return null; }
 
-  async isRunning(_auth: AuthCtx, s: SessionRef): Promise<boolean> { return this.procs.has(s.id); }
+  async isRunning(_auth: AuthCtx, s: SessionRef): Promise<'running' | 'stopped' | 'unknown'> { return this.procs.has(s.id) ? 'running' : 'stopped'; }
 
   async stopWorker(_auth: AuthCtx, s: SessionRef) {
     const p = this.procs.get(s.id);

@@ -204,14 +204,17 @@ function filesQuery(c: any): string {
 }
 
 /** Copies a worker response through: status, JSON body, and for a stream the live body. */
-function relay(res: Response): Response {
+function relay(res: Response, opts: { untrusted?: boolean } = {}): Response {
   const headers = new Headers();
   for (const h of ['content-type', 'cache-control', 'content-length', 'x-file-modified-at']) { const v = res.headers.get(h); if (v) headers.set(h, v); }
   const type = headers.get('content-type') ?? '';
-  if (type.includes('text/event-stream')) headers.set('x-accel-buffering', 'no');
-  // Bytes the agent or a client chose (blobs, files): never run in the API's
-  // origin. Not script-capable types are served inert, the rest as attachments.
-  if (!type.includes('json') && !type.includes('text/event-stream')) {
+  const essence = type.split(';')[0]!.trim().toLowerCase();
+  if (essence === 'text/event-stream') headers.set('x-accel-buffering', 'no');
+  // Bytes the agent or a client chose (blobs, files) never run in the API's
+  // origin: served inert, and as an attachment unless a browser only shows
+  // the type. A route that serves such bytes always asks for it (untrusted);
+  // any other answer that is not the worker's own JSON or event stream gets it too.
+  if (opts.untrusted || (essence !== 'application/json' && essence !== 'text/event-stream')) {
     const guarded = guardObjectHeaders({ 'content-type': type || 'application/octet-stream' });
     for (const [k, v] of Object.entries(guarded)) headers.set(k, v);
   }
@@ -339,7 +342,7 @@ export const sessionsRoute = new Hono<Env>()
       });
     }
     const live = await workerRead(c.get('auth'), s, `/v1/blobs/${encodeURIComponent(blob)}`);
-    if (live) return relay(live);
+    if (live) return relay(live, { untrusted: true });
     throw new AgentsError(404, 'blob_not_found', 'no such blob in this session');
   }))
   .get('/:id/events/stream', handle(async (c) => {
@@ -359,7 +362,11 @@ export const sessionsRoute = new Hono<Env>()
     return relay(await workerFetch(c.get('auth'), c.req.param('id'), `/v1/events/stream?${q}`, { signal: c.req.raw.signal, stream: true }));
   }))
   // The session's files: its working directory and its mounts (pi-worker files.ts).
-  .get('/:id/files', handle(async (c) => relay(await workerFetch(c.get('auth'), c.req.param('id'), `/v1/files?${filesQuery(c)}`))))
+  .get('/:id/files', handle(async (c) => {
+    const res = await workerFetch(c.get('auth'), c.req.param('id'), `/v1/files?${filesQuery(c)}`);
+    // A directory listing is the worker's JSON; a file is untrusted bytes, whatever its name says.
+    return relay(res, { untrusted: res.ok && !(res.headers.get('content-type') ?? '').startsWith('application/json') }); 
+  }))
   .put('/:id/files', handle(async (c) => {
     await declaredSize(c, FILE_BODY_MAX, 'file_too_large');
     const bytes = await c.req.arrayBuffer();

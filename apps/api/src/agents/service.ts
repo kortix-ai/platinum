@@ -3,11 +3,11 @@
 // each session's worker.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { and, desc, eq, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { cfgBool, cfgString, K } from '../config';
-import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { publicApiUrl } from '../publicUrl';
 import { decrypt, encrypt } from '../secrets';
 import { orgScope } from '../api/_helpers';
@@ -65,7 +65,7 @@ const LIFECYCLE_KEEP = 100;
 export async function note(sessionId: string, op: string, detail: Record<string, unknown> = {}) {
   const entry = { at: new Date().toISOString(), op, ...detail };
   console.log(`[agents] ${JSON.stringify({ session: sessionId, ...entry })}`);
-  await db.execute(sql`UPDATE agent_sessions SET lifecycle = (
+  await dbGlobal.execute(sql`UPDATE agent_sessions SET lifecycle = (
       SELECT coalesce(jsonb_agg(e ORDER BY o), '[]'::jsonb) FROM (
         SELECT e, o FROM jsonb_array_elements(lifecycle || ${JSON.stringify([entry])}::jsonb) WITH ORDINALITY AS t(e, o)
         ORDER BY o DESC LIMIT ${LIFECYCLE_KEEP}) last)
@@ -108,7 +108,7 @@ export async function createAgent(auth: AuthCtx, input: unknown) {
   const def = definitionZ.parse(input);
   refuseTestModel(def);
   const id = `agt_${ulid()}`;
-  return db.transaction(async (tx) => {
+  return dbGlobal.transaction(async (tx) => {
     const [a] = await tx.insert(agents).values({
       id, orgId: auth.orgId, name: def.name, description: def.description ?? null, metadata: def.metadata,
       latestVersion: 1, createdBy: auth.userId ?? null,
@@ -121,16 +121,16 @@ export async function createAgent(auth: AuthCtx, input: unknown) {
 }
 
 export async function getAgent(auth: AuthCtx, id: string, version?: number) {
-  const [a] = await db.select().from(agents).where(and(eq(agents.id, id), orgScope(auth, agents))).limit(1);
+  const [a] = await dbGlobal.select().from(agents).where(and(eq(agents.id, id), orgScope(auth, agents))).limit(1);
   if (!a) throw new AgentsError(404, 'agent_not_found', 'agent not found');
-  const [v] = await db.select().from(agentVersions)
+  const [v] = await dbGlobal.select().from(agentVersions)
     .where(and(eq(agentVersions.agentId, id), eq(agentVersions.version, version ?? a.latestVersion))).limit(1);
   if (!v) throw new AgentsError(404, 'version_not_found', `agent ${id} has no version ${version}`);
   return { agent: a, version: v };
 }
 
 export async function listAgents(auth: AuthCtx, opts: { limit: number; after?: string; includeArchived: boolean }) {
-  const rows = await db.select({ a: agents, v: agentVersions }).from(agents)
+  const rows = await dbGlobal.select({ a: agents, v: agentVersions }).from(agents)
     .innerJoin(agentVersions, and(eq(agentVersions.agentId, agents.id), eq(agentVersions.version, agents.latestVersion)))
     .where(and(orgScope(auth, agents), opts.includeArchived ? undefined : isNull(agents.archivedAt), opts.after ? lt(agents.id, opts.after) : undefined))
     .orderBy(desc(agents.id)).limit(opts.limit + 1);
@@ -138,7 +138,7 @@ export async function listAgents(auth: AuthCtx, opts: { limit: number; after?: s
 }
 
 export async function updateAgent(auth: AuthCtx, id: string, patch: z.output<typeof updateZ>) {
-  return db.transaction(async (tx) => {
+  return dbGlobal.transaction(async (tx) => {
     // FOR UPDATE: two updates of one agent cannot both mint version N+1.
     const [a] = await tx.select().from(agents).where(and(eq(agents.id, id), orgScope(auth, agents))).for('update').limit(1);
     if (!a) throw new AgentsError(404, 'agent_not_found', 'agent not found');
@@ -166,7 +166,7 @@ export async function updateAgent(auth: AuthCtx, id: string, patch: z.output<typ
 }
 
 export async function archiveAgent(auth: AuthCtx, id: string) {
-  const [a] = await db.update(agents).set({ archivedAt: sql`coalesce(${agents.archivedAt}, now())`, updatedAt: new Date() })
+  const [a] = await dbGlobal.update(agents).set({ archivedAt: sql`coalesce(${agents.archivedAt}, now())`, updatedAt: new Date() })
     .where(and(eq(agents.id, id), orgScope(auth, agents))).returning();
   if (!a) throw new AgentsError(404, 'agent_not_found', 'agent not found');
   return getAgent(auth, id);
@@ -174,7 +174,7 @@ export async function archiveAgent(auth: AuthCtx, id: string) {
 
 export async function listVersions(auth: AuthCtx, id: string) {
   await getAgent(auth, id);
-  const rows = await db.select().from(agentVersions).where(eq(agentVersions.agentId, id)).orderBy(desc(agentVersions.version));
+  const rows = await dbGlobal.select().from(agentVersions).where(eq(agentVersions.agentId, id)).orderBy(desc(agentVersions.version));
   return rows.map(versionView);
 }
 
@@ -231,7 +231,7 @@ export async function createSession(auth: AuthCtx, input: { agent: string | { id
   if (version.config.model_secret && !canManageSecrets(auth)) {
     throw new AgentsError(403, 'owner_admin_only', `this agent's model_secret is bound to the session's sandbox, which needs an org owner or admin (or an approved service key)`);
   }
-  const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(agentSessions)
+  const [{ n }] = await dbGlobal.select({ n: sql<number>`count(*)::int` }).from(agentSessions)
     .where(and(eq(agentSessions.orgId, auth.orgId), isNull(agentSessions.deletedAt)));
   if (n >= MAX_LIVE_SESSIONS_PER_ORG) {
     throw new AgentsError(409, 'session_limit', `this organization has ${n} sessions, the most it may hold (${MAX_LIVE_SESSIONS_PER_ORG}). Delete one to start another.`);
@@ -249,11 +249,16 @@ export async function createSession(auth: AuthCtx, input: { agent: string | { id
     if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'volumes', readOnly ? 'read' : 'write')) {
       throw new AgentsError(403, 'insufficient_scope', `mounting ${m.volume}${readOnly ? ' read-only' : ''} needs volumes:${readOnly ? 'read' : 'write'} on this key`);
     }
-    try { mounts.push({ volume: await provisioner().checkVolume(auth, m.volume, !readOnly), path: m.path.replace(/\/+$/, ''), read_only: readOnly }); }
+    const isSessionVolume = async (volumeId: string) => {
+      const [hit] = await dbGlobal.select({ id: agentSessions.id }).from(agentSessions)
+        .where(or(eq(agentSessions.stateVolumeId, volumeId), eq(agentSessions.workspaceVolumeId, volumeId))).limit(1);
+      return !!hit;
+    };
+    try { mounts.push({ volume: await provisioner().checkVolume(auth, m.volume, !readOnly, { isSessionVolume }), path: m.path.replace(/\/+$/, ''), read_only: readOnly }); }
     catch (e) { if (e instanceof ProvisionError) throw new AgentsError(e.status, e.code, e.message); throw e; }
   }
   const token = newToken();
-  const [row] = await db.insert(agentSessions).values({
+  const [row] = await dbGlobal.insert(agentSessions).values({
     id: `ses_${ulid()}`, orgId: auth.orgId, agentId: agent.id, agentVersion: version.version,
     title: input.title ?? null, metadata: input.metadata ?? {}, status: 'provisioning', mounts,
     versionPolicy: input.version_policy ?? 'pinned',
@@ -270,7 +275,7 @@ export function sandboxSpec(config: AgentDefinition): SandboxSpec {
 
 /** What the provisioner needs to start a session's worker, from its pinned version. */
 async function workerInput(s: SessionRow, token: string): Promise<CreateWorkerInput> {
-  const [v] = await db.select({ config: agentVersions.config }).from(agentVersions)
+  const [v] = await dbGlobal.select({ config: agentVersions.config }).from(agentVersions)
     .where(and(eq(agentVersions.agentId, s.agentId), eq(agentVersions.version, s.agentVersion))).limit(1);
   const secret = v?.config.model_secret;
   return {
@@ -286,18 +291,18 @@ export async function provisionSession(auth: AuthCtx, row: SessionRow, token: st
   try {
     const p = provisioner();
     const volumes = await p.createVolumes(auth, row.id, async (v) => {
-      await db.update(agentSessions).set({ ...v, updatedAt: new Date() }).where(eq(agentSessions.id, row.id));
+      await dbGlobal.update(agentSessions).set({ ...v, updatedAt: new Date() }).where(eq(agentSessions.id, row.id));
     });
     await note(row.id, 'volumes_created', { state_volume_id: volumes.stateVolumeId, workspace_volume_id: volumes.workspaceVolumeId, ms: since(t0) });
     const withVolumes = { ...row, ...volumes };
     const input = await workerInput(withVolumes, token);
     input.onSandbox = async (r) => {
-      await db.update(agentSessions).set({ sandboxId: r.sandboxId, imageKey: r.imageKey, updatedAt: new Date() }).where(eq(agentSessions.id, row.id));
+      await dbGlobal.update(agentSessions).set({ sandboxId: r.sandboxId, imageKey: r.imageKey, updatedAt: new Date() }).where(eq(agentSessions.id, row.id));
     };
     const t1 = Date.now();
     const up = await p.ensureWorker(auth, sessionRef(withVolumes), input);
     await note(row.id, 'ready', { sandbox_id: up.sandboxId, image_key: up.imageKey, how: up.how, ms: since(t1), total_ms: since(t0) });
-    const [done] = await db.update(agentSessions).set({
+    const [done] = await dbGlobal.update(agentSessions).set({
       status: 'ready', sandboxId: up.sandboxId, imageKey: up.imageKey, ...volumes, ...endpointColumns(up.endpoint), updatedAt: new Date(),
     }).where(and(eq(agentSessions.id, row.id), eq(agentSessions.status, 'provisioning'))).returning();
     // Deleted while it was being made: take the new parts down again.
@@ -305,7 +310,7 @@ export async function provisionSession(auth: AuthCtx, row: SessionRow, token: st
     return done ?? null;
   } catch (e: any) {
     await note(row.id, 'provision_failed', { error: errText(e), code: e?.code, ms: since(t0) });
-    await db.update(agentSessions).set({ status: 'failed', error: String(e?.message ?? e).slice(0, 2000), updatedAt: new Date() })
+    await dbGlobal.update(agentSessions).set({ status: 'failed', error: String(e?.message ?? e).slice(0, 2000), updatedAt: new Date() })
       .where(and(eq(agentSessions.id, row.id), eq(agentSessions.status, 'provisioning')));
     return null;
   }
@@ -316,11 +321,11 @@ function endpointColumns(e: WorkerEndpoint) {
 }
 
 export async function getSession(auth: AuthCtx, id: string): Promise<SessionRow> {
-  const [s] = await db.select().from(agentSessions)
+  const [s] = await dbGlobal.select().from(agentSessions)
     .where(and(eq(agentSessions.id, id), orgScope(auth, agentSessions), isNull(agentSessions.deletedAt))).limit(1);
   if (!s) throw new AgentsError(404, 'session_not_found', 'session not found');
   if (s.status === 'provisioning' && Date.now() - s.updatedAt.getTime() > PROVISION_STALE_MS) {
-    const [failed] = await db.update(agentSessions).set({ status: 'failed', error: 'provisioning was abandoned', updatedAt: new Date() })
+    const [failed] = await dbGlobal.update(agentSessions).set({ status: 'failed', error: 'provisioning was abandoned', updatedAt: new Date() })
       .where(and(eq(agentSessions.id, id), eq(agentSessions.status, 'provisioning'))).returning();
     return failed ?? s;
   }
@@ -328,7 +333,7 @@ export async function getSession(auth: AuthCtx, id: string): Promise<SessionRow>
 }
 
 export async function listSessions(auth: AuthCtx, opts: { limit: number; after?: string; agentId?: string }) {
-  const rows = await db.select().from(agentSessions)
+  const rows = await dbGlobal.select().from(agentSessions)
     .where(and(orgScope(auth, agentSessions), isNull(agentSessions.deletedAt),
       opts.agentId ? eq(agentSessions.agentId, opts.agentId) : undefined, opts.after ? lt(agentSessions.id, opts.after) : undefined))
     .orderBy(desc(agentSessions.id)).limit(opts.limit + 1);
@@ -361,13 +366,15 @@ const WAKE_LEASE_MS = 20 * 60_000;
 
 async function wake(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
   // One wake at a time: two would each build a sandbox on the same volumes.
+  const waitUntil = Date.now() + 120_000;
   for (;;) {
-    const [took] = await db.update(agentSessions).set({ wakeLeaseUntil: new Date(Date.now() + WAKE_LEASE_MS) })
+    const [took] = await dbGlobal.update(agentSessions).set({ wakeLeaseUntil: new Date(Date.now() + WAKE_LEASE_MS) })
       .where(and(eq(agentSessions.id, s.id), isNull(agentSessions.deletedAt),
         sql`(${agentSessions.wakeLeaseUntil} IS NULL OR ${agentSessions.wakeLeaseUntil} < now())`))
       .returning();
     if (took) break;
-    // Another wake has it: use what it brings up.
+    // Another wake has it: use what it brings up, for as long as a first message waits.
+    if (Date.now() > waitUntil) throw new AgentsError(409, 'session_busy', 'the session is being started by another request; retry shortly', { retry_after: 5 });
     await Bun.sleep(1000);
     const cur = await getSession(auth, s.id);
     if (cur.status === 'ready' && cur.workerUrl && !cur.wakeLeaseUntil) {
@@ -376,10 +383,10 @@ async function wake(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
     s = cur;
   }
   try {
-    const [fresh] = await db.select().from(agentSessions).where(eq(agentSessions.id, s.id)).limit(1);
+    const [fresh] = await dbGlobal.select().from(agentSessions).where(eq(agentSessions.id, s.id)).limit(1);
     return await wakeHeld(auth, fresh ?? s);
   } finally {
-    await db.update(agentSessions).set({ wakeLeaseUntil: null }).where(eq(agentSessions.id, s.id)).catch(() => {});
+    await dbGlobal.update(agentSessions).set({ wakeLeaseUntil: null }).where(eq(agentSessions.id, s.id)).catch(() => {});
   }
 }
 
@@ -395,10 +402,10 @@ async function wakeHeld(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
       sandbox_id: up.sandboxId, image_key: up.imageKey, ...(up.reason ? { reason: up.reason } : {}), ...(up.replaced ? { replaced: up.replaced } : {}), ms: since(t0),
     });
   }
-  const [won] = await db.update(agentSessions).set({
+  const [won] = await dbGlobal.update(agentSessions).set({
     status: 'ready', sandboxId: up.sandboxId, imageKey: up.imageKey, ...endpointColumns(up.endpoint), updatedAt: new Date(),
   }).where(and(eq(agentSessions.id, s.id), s.sandboxId ? eq(agentSessions.sandboxId, s.sandboxId) : isNull(agentSessions.sandboxId),
-    isNull(agentSessions.deletedAt))).returning();
+    isNull(agentSessions.deletedAt), ne(agentSessions.status, 'deleting'))).returning();
   if (won) return up.endpoint;
   // The session was deleted meanwhile (or changed under the lease's guard).
   if (up.sandboxId !== s.sandboxId) await p.destroy(auth, { ...sessionRef(s), sandboxId: up.sandboxId, stateVolumeId: null, workspaceVolumeId: null }).catch(() => {});
@@ -464,9 +471,12 @@ function notFromWorker(res: Response): boolean {
  */
 export async function sandboxUp(auth: AuthCtx, s: SessionRow): Promise<boolean> {
   if (s.status !== 'ready' || !s.workerUrl) return false;
-  const running = await provisioner().isRunning(auth, sessionRef(s)).catch(() => false);
+  const state = await provisioner().isRunning(auth, sessionRef(s)).catch(() => 'unknown' as const);
+  // The platform did not say: not up for a read that must not wake it, and not recorded either.
+  if (state === 'unknown') return false;
+  const running = state === 'running';
   if (!running) {
-    const [moved] = await db.update(agentSessions).set({ status: 'stopped', updatedAt: new Date() })
+    const [moved] = await dbGlobal.update(agentSessions).set({ status: 'stopped', updatedAt: new Date() })
       .where(and(eq(agentSessions.id, s.id), eq(agentSessions.status, 'ready'), s.sandboxId ? eq(agentSessions.sandboxId, s.sandboxId) : isNull(agentSessions.sandboxId)))
       .returning({ id: agentSessions.id });
     if (moved) await note(s.id, 'stopped', { sandbox_id: s.sandboxId, by: 'platform' });
@@ -493,7 +503,7 @@ export async function workerRead(auth: AuthCtx, s: SessionRow, path: string): Pr
 
 /** A session's lifecycle status as the control plane last recorded it. */
 export async function sessionStatus(id: string): Promise<string | null> {
-  const [r] = await db.select({ status: agentSessions.status }).from(agentSessions).where(eq(agentSessions.id, id)).limit(1);
+  const [r] = await dbGlobal.select({ status: agentSessions.status }).from(agentSessions).where(eq(agentSessions.id, id)).limit(1);
   return r?.status ?? null;
 }
 
@@ -512,8 +522,9 @@ export async function stopSession(auth: AuthCtx, id: string) {
   const s = await getSession(auth, id);
   if (s.status === 'provisioning') throw new AgentsError(409, 'session_provisioning', 'the session is still starting');
   if (s.status === 'ready') await provisioner().stopWorker(auth, sessionRef(s));
-  const [row] = await db.update(agentSessions).set({ status: s.status === 'failed' ? 'failed' : 'stopped', updatedAt: new Date() })
-    .where(eq(agentSessions.id, id)).returning();
+  const [row] = await dbGlobal.update(agentSessions).set({ status: s.status === 'failed' ? 'failed' : 'stopped', updatedAt: new Date() })
+    .where(and(eq(agentSessions.id, id), ne(agentSessions.status, 'deleting'))).returning();
+  if (!row) throw new AgentsError(409, 'session_deleting', 'the session is being deleted');
   await note(id, 'stopped', { sandbox_id: s.sandboxId, by: 'request' });
   return row;
 }
@@ -554,7 +565,7 @@ export async function updateSession(auth: AuthCtx, id: string, patch: { agent_ve
   if (recycle) await provisioner().stopWorker(auth, sessionRef(s));
   if (recycle) set.status = 'stopped';
   const from = s.agentVersion;
-  [s] = await db.update(agentSessions).set(set).where(eq(agentSessions.id, id)).returning();
+  [s] = await dbGlobal.update(agentSessions).set(set).where(eq(agentSessions.id, id)).returning();
   if (set.agentVersion !== undefined) await note(id, 'version_moved', { from, to: set.agentVersion, by, sandbox_stopped: recycle });
   if (patch.version_policy) await note(id, 'version_policy', { policy: patch.version_policy });
   return s;
@@ -579,14 +590,14 @@ export async function restartSession(auth: AuthCtx, id: string, opts: { agent_ve
     }
     if (version.version !== s.agentVersion) {
       const from = s.agentVersion;
-      [s] = await db.update(agentSessions).set({ agentVersion: version.version, updatedAt: new Date() }).where(eq(agentSessions.id, id)).returning();
+      [s] = await dbGlobal.update(agentSessions).set({ agentVersion: version.version, updatedAt: new Date() }).where(eq(agentSessions.id, id)).returning();
       await note(id, 'version_moved', { from, to: version.version, by: 'restart' });
     }
   }
   if (s.status === 'provisioning') throw new AgentsError(409, 'session_provisioning', 'the session is still starting');
   if (!s.stateVolumeId || !s.workspaceVolumeId) throw new AgentsError(409, 'session_failed', `the session never got its volumes: ${s.error ?? 'unknown error'}; delete it and start another`);
   if (s.status === 'ready') await provisioner().stopWorker(auth, sessionRef(s));
-  const [stopped] = await db.update(agentSessions).set({ status: 'stopped', error: null, updatedAt: new Date() }).where(eq(agentSessions.id, id)).returning();
+  const [stopped] = await dbGlobal.update(agentSessions).set({ status: 'stopped', error: null, updatedAt: new Date() }).where(eq(agentSessions.id, id)).returning();
   try { await wake(auth, stopped); }
   catch (e) { if (e instanceof ProvisionError) throw new AgentsError(e.status, e.code, e.message); throw e; }
   await note(id, 'restarted', { agent_version: s.agentVersion, ms: since(t0) });
@@ -632,7 +643,7 @@ export async function sessionLogs(auth: AuthCtx, id: string, tail: number) {
 export async function followLatest(auth: AuthCtx, id: string) {
   const s = await getSession(auth, id);
   if (s.versionPolicy !== 'latest' || s.status === 'provisioning' || s.status === 'failed') return;
-  const [a] = await db.select({ latest: agents.latestVersion, archivedAt: agents.archivedAt }).from(agents).where(eq(agents.id, s.agentId)).limit(1);
+  const [a] = await dbGlobal.select({ latest: agents.latestVersion, archivedAt: agents.archivedAt }).from(agents).where(eq(agents.id, s.agentId)).limit(1);
   if (!a || a.archivedAt || a.latest <= s.agentVersion) return;
   try {
     await updateSession(auth, id, { agent_version: 'latest' }, 'auto');
@@ -649,18 +660,18 @@ export async function followLatest(auth: AuthCtx, id: string) {
  */
 export async function deleteSession(auth: AuthCtx, id: string) {
   const s = await getSession(auth, id);
-  await db.update(agentSessions).set({ status: 'deleting', updatedAt: new Date() }).where(eq(agentSessions.id, id));
+  await dbGlobal.update(agentSessions).set({ status: 'deleting', updatedAt: new Date() }).where(eq(agentSessions.id, id));
   try {
     await provisioner().destroy(auth, sessionRef(s));
   } catch (e: any) {
-    await db.update(agentSessions).set({ error: `delete: ${errText(e)}`.slice(0, 2000), updatedAt: new Date() }).where(eq(agentSessions.id, id));
+    await dbGlobal.update(agentSessions).set({ error: `delete: ${errText(e)}`.slice(0, 2000), updatedAt: new Date() }).where(eq(agentSessions.id, id));
     await note(id, 'delete_failed', { error: errText(e), code: e?.code });
     if (e instanceof ProvisionError) throw new AgentsError(e.status, e.code, `the session is not deleted yet: ${e.message}; retry the delete`);
     throw e;
   }
   await deleteHistory(id);
   // DESTROY(agents-session-delete)
-  await db.update(agentSessions).set({ status: 'deleted', deletedAt: new Date(), updatedAt: new Date() }).where(eq(agentSessions.id, id));
+  await dbGlobal.update(agentSessions).set({ status: 'deleted', deletedAt: new Date(), updatedAt: new Date() }).where(eq(agentSessions.id, id));
   await note(id, 'deleted', { sandbox_id: s.sandboxId, kept_mounts: (s.mounts ?? []).map((m) => m.volume) });
 }
 
@@ -669,14 +680,14 @@ export async function deleteSession(auth: AuthCtx, id: string) {
 /** The session a worker token belongs to. */
 export async function sessionForToken(token: string): Promise<SessionRow | null> {
   if (!/^ptw_[A-Za-z0-9_-]{20,100}$/.test(token)) return null;
-  const [s] = await db.select().from(agentSessions)
+  const [s] = await dbGlobal.select().from(agentSessions)
     .where(and(eq(agentSessions.workerTokenHash, hashToken(token)), isNull(agentSessions.deletedAt))).limit(1);
   return s ?? null;
 }
 
 export async function workerBoot(s: SessionRow) {
-  const [a] = await db.select().from(agents).where(eq(agents.id, s.agentId)).limit(1);
-  const [v] = await db.select().from(agentVersions).where(and(eq(agentVersions.agentId, s.agentId), eq(agentVersions.version, s.agentVersion))).limit(1);
+  const [a] = await dbGlobal.select().from(agents).where(eq(agents.id, s.agentId)).limit(1);
+  const [v] = await dbGlobal.select().from(agentVersions).where(and(eq(agentVersions.agentId, s.agentId), eq(agentVersions.version, s.agentVersion))).limit(1);
   return {
     session_id: s.id,
     agent: { ...toWorkerAgent(s.agentId, s.agentVersion, v.config), name: a?.name ?? v.config.name },

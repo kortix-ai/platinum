@@ -9,7 +9,7 @@
 
 import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, gt, inArray, lt, sql } from 'drizzle-orm';
-import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { MessageView, type Message } from '../../../../packages/pi-worker/src/messages.ts';
 import type { SessionEvent } from '../../../../packages/pi-worker/src/protocol.ts';
 import { agentBlobKey, agentBlobStore } from './blobStore';
@@ -39,23 +39,23 @@ export function blobRefs(e: any): string[] {
 export async function ingestJournal(s: SessionRow, events: SessionEvent[]): Promise<{ acked_seq: number; missing_blobs: string[] }> {
   const valid = events.filter((e) => Number.isInteger(e?.seq) && e.seq > 0 && typeof e.type === 'string');
   if (valid.length) {
-    await db.insert(agentSessionEvents)
+    await dbGlobal.insert(agentSessionEvents)
       .values(valid.map((e) => ({ sessionId: s.id, seq: e.seq, type: e.type, event: e as any })))
       .onConflictDoNothing();
   }
   // The copy is complete up to the first gap after what was already acknowledged.
-  const [cur] = await db.select({ journalSeq: agentSessions.journalSeq }).from(agentSessions).where(eq(agentSessions.id, s.id)).limit(1);
+  const [cur] = await dbGlobal.select({ journalSeq: agentSessions.journalSeq }).from(agentSessions).where(eq(agentSessions.id, s.id)).limit(1);
   let acked = cur?.journalSeq ?? 0;
-  const after = await db.select({ seq: agentSessionEvents.seq }).from(agentSessionEvents)
+  const after = await dbGlobal.select({ seq: agentSessionEvents.seq }).from(agentSessionEvents)
     .where(and(eq(agentSessionEvents.sessionId, s.id), gt(agentSessionEvents.seq, acked)))
     .orderBy(asc(agentSessionEvents.seq)).limit(JOURNAL_MAX_EVENTS * 4);
   for (const r of after) { if (r.seq !== acked + 1) break; acked = r.seq; }
-  await db.update(agentSessions).set({ journalSeq: sql`greatest(${agentSessions.journalSeq}, ${acked})` }).where(eq(agentSessions.id, s.id));
+  await dbGlobal.update(agentSessions).set({ journalSeq: sql`greatest(${agentSessions.journalSeq}, ${acked})` }).where(eq(agentSessions.id, s.id));
 
   const refs = [...new Set(valid.flatMap((e) => blobRefs(e)))];
   let missing: string[] = [];
   if (refs.length) {
-    const held = await db.select({ blob: agentSessionBlobs.blob }).from(agentSessionBlobs)
+    const held = await dbGlobal.select({ blob: agentSessionBlobs.blob }).from(agentSessionBlobs)
       .where(and(eq(agentSessionBlobs.sessionId, s.id), inArray(agentSessionBlobs.blob, refs)));
     const have = new Set(held.map((h) => h.blob));
     missing = refs.filter((r) => !have.has(r));
@@ -71,12 +71,12 @@ export async function storeJournalBlob(s: SessionRow, blob: string, bytes: Uint8
   if (blob !== `sha256:${hex}`) throw new BlobMismatch(`the bytes hash to sha256:${hex}, not ${blob}`);
   const key = agentBlobKey(s.orgId, s.id, blob);
   await agentBlobStore().put(key, bytes, mimeType);
-  await db.insert(agentSessionBlobs).values({ sessionId: s.id, blob, mimeType, size: bytes.byteLength, storageKey: key }).onConflictDoNothing();
+  await dbGlobal.insert(agentSessionBlobs).values({ sessionId: s.id, blob, mimeType, size: bytes.byteLength, storageKey: key }).onConflictDoNothing();
 }
 
 /** A blob of the session from object storage, or null when the journal has not sent it. */
 export async function readBlob(s: SessionRow, blob: string): Promise<{ bytes: Uint8Array; mime_type: string } | null> {
-  const [row] = await db.select().from(agentSessionBlobs).where(and(eq(agentSessionBlobs.sessionId, s.id), eq(agentSessionBlobs.blob, blob))).limit(1);
+  const [row] = await dbGlobal.select().from(agentSessionBlobs).where(and(eq(agentSessionBlobs.sessionId, s.id), eq(agentSessionBlobs.blob, blob))).limit(1);
   if (!row) return null;
   const bytes = await agentBlobStore().get(row.storageKey);
   return bytes ? { bytes, mime_type: row.mimeType } : null;
@@ -91,14 +91,14 @@ export async function readEvents(s: SessionRow, q: EventQuery) {
   let rows;
   if (q.order === 'desc') {
     if (q.before) where.push(lt(agentSessionEvents.seq, q.before));
-    rows = (await db.select({ event: agentSessionEvents.event, seq: agentSessionEvents.seq }).from(agentSessionEvents)
+    rows = (await dbGlobal.select({ event: agentSessionEvents.event, seq: agentSessionEvents.seq }).from(agentSessionEvents)
       .where(and(...where)).orderBy(desc(agentSessionEvents.seq)).limit(q.limit + 1)).reverse();
     const more = rows.length > q.limit;
     if (more) rows = rows.slice(1);
     return { data: rows.map((r) => r.event), has_more: more, last_seq: s.journalSeq };
   }
   where.push(gt(agentSessionEvents.seq, q.after ?? 0));
-  rows = await db.select({ event: agentSessionEvents.event, seq: agentSessionEvents.seq }).from(agentSessionEvents)
+  rows = await dbGlobal.select({ event: agentSessionEvents.event, seq: agentSessionEvents.seq }).from(agentSessionEvents)
     .where(and(...where)).orderBy(asc(agentSessionEvents.seq)).limit(q.limit + 1);
   const more = rows.length > q.limit;
   return { data: rows.slice(0, q.limit).map((r) => r.event), has_more: more, last_seq: s.journalSeq };
@@ -117,7 +117,7 @@ export async function messageView(s: SessionRow): Promise<MessageView> {
     views.set(s.id, cached);
   }
   for (;;) {
-    const rows = await db.select({ event: agentSessionEvents.event, seq: agentSessionEvents.seq }).from(agentSessionEvents)
+    const rows = await dbGlobal.select({ event: agentSessionEvents.event, seq: agentSessionEvents.seq }).from(agentSessionEvents)
       .where(and(eq(agentSessionEvents.sessionId, s.id), gt(agentSessionEvents.seq, cached.seq)))
       .orderBy(asc(agentSessionEvents.seq)).limit(5000);
     for (const r of rows) {
@@ -149,8 +149,8 @@ export async function messagesChangedSince(s: SessionRow, after: number): Promis
 /** A deleted session's history: its journaled events, its blobs and their bytes. */
 export async function deleteHistory(sessionId: string) {
   views.delete(sessionId);
-  const blobs = await db.select({ key: agentSessionBlobs.storageKey }).from(agentSessionBlobs).where(eq(agentSessionBlobs.sessionId, sessionId));
+  const blobs = await dbGlobal.select({ key: agentSessionBlobs.storageKey }).from(agentSessionBlobs).where(eq(agentSessionBlobs.sessionId, sessionId));
   for (const b of blobs) await agentBlobStore().remove(b.key).catch(() => {});
-  await db.delete(agentSessionBlobs).where(eq(agentSessionBlobs.sessionId, sessionId));
-  await db.delete(agentSessionEvents).where(eq(agentSessionEvents.sessionId, sessionId));
+  await dbGlobal.delete(agentSessionBlobs).where(eq(agentSessionBlobs.sessionId, sessionId));
+  await dbGlobal.delete(agentSessionEvents).where(eq(agentSessionEvents.sessionId, sessionId));
 }

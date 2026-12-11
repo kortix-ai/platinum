@@ -2959,6 +2959,9 @@ export function agentsEnabled(orgId: string, isAdmin: boolean): boolean {
   if (isAdmin) return true;
   return grant !== false;
 }
+// The Managed PI grant (agentsEnabled): PATCH /internal/admin/org-overrides/:orgId {"set":{"agents":true}}.
+ORG_OVERRIDE_PATCH_FIELDS.add('agents');
+
 /** Whether Managed PI is on for anyone: the flag, or at least one org grant. Gates the worker channel. */
 export function agentsOnAnywhere(): boolean {
   if (cfgBool(K.AGENTS_ENABLED)) return true;
