@@ -42,6 +42,10 @@ export function parseSfsPins(pem: string): SfsPins {
   const text = pem.includes('\\n') && !pem.includes('\n') ? pem.replace(/\\n/g, '\n') : pem;
   const blocks = [...text.matchAll(/-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g)];
   if (blocks.length === 0) throw new Error('no certificate');
+  // as the Go parser: anything outside the blocks (a half-written file, a torn last block) is refused
+  if (text.replace(/-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g, '').trim() !== '') {
+    throw new Error('text outside the certificates (a partly written file?)');
+  }
   const fingerprints = new Set<string>();
   const certs: string[] = [];
   for (const [block, type] of blocks) {
@@ -146,19 +150,43 @@ export function sfsFetchTls(pins: SfsPins): SfsFetchTls {
  * https:// address without usable pins, so the call fails instead of going out unverified.
  */
 export function sharedfsTlsFor(url: string, env: Record<string, string | undefined> = process.env): { tls?: SfsFetchTls } {
-  if (!/^https:\/\//i.test(url)) return {};
+  if (!/^https:\/\//i.test(url)) {
+    legs.plain++;
+    return {};
+  }
   if (!bunKeepsExactPins()) {
     const msg = `shared volume service ${new URL(url).host}: Bun ${bunVersion()} cannot keep the pins exact (needs 1.4 or later)`;
     warnOnce(`${msg} (calls to it fail)`);
+    legs.refused++;
     throw new Error(msg);
   }
   const p = sfsPins(env);
   if ('error' in p) {
     const msg = `shared volume service ${new URL(url).host}: an https:// address needs pins; ${p.error}`;
     warnOnce(`${msg} (calls to it fail; none goes out unverified)`);
+    legs.refused++;
     throw new Error(msg);
   }
+  legs.tls++;
   return { tls: sfsFetchTls(p.pins) };
+}
+
+// Calls from this process to metad (file API, /stats) by how they went out: pinned TLS, plaintext, or
+// refused before connecting (an https:// address without usable pins, or a Bun that cannot keep them).
+const legs = { tls: 0, plain: 0, refused: 0 };
+
+/** /metrics lines (server.ts): whether pins are set, and the legs by scheme. */
+export function sharedfsTlsMetricLines(env: Record<string, string | undefined> = process.env): string[] {
+  return [
+    '# HELP platinum_sharedfs_tls_pins PT_SHAREDFS_TLS_PINS is set on this process (1): every call to metad is TLS pinned to it.',
+    '# TYPE platinum_sharedfs_tls_pins gauge',
+    `platinum_sharedfs_tls_pins ${sfsPinsConfigured(env) ? 1 : 0}`,
+    '# HELP platinum_sharedfs_leg_total Calls from this control plane to metad (file API, /stats) by scheme: tls (pinned), plain, refused (never sent).',
+    '# TYPE platinum_sharedfs_leg_total counter',
+    `platinum_sharedfs_leg_total{scheme="tls"} ${legs.tls}`,
+    `platinum_sharedfs_leg_total{scheme="plain"} ${legs.plain}`,
+    `platinum_sharedfs_leg_total{scheme="refused"} ${legs.refused}`,
+  ];
 }
 
 function bunVersion(): string {
@@ -176,4 +204,5 @@ export function __resetSfsTlsForTests(recheck = SFS_PINS_RECHECK_MS): void {
   loaded = null;
   warned.clear();
   recheckMs = recheck;
+  legs.tls = legs.plain = legs.refused = 0;
 }

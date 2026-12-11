@@ -196,6 +196,7 @@ import {
   touchActivity,
 } from './sandboxProxy';
 import { edgeLegMetricLines } from './edgeTls';
+import { sharedfsTlsMetricLines } from './vol/sharedfsTls';
 import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
@@ -2896,6 +2897,7 @@ app.get('/metrics', async (c) => {
     `platinum_request_meter_legacy_edge_responses_total ${proxyMeter.ambiguousLegacyEdgeResponses}`,
     // The CP's leg to each host edge: in clear or TLS, and TLS failures (edgeTls.ts, flags.edge_tls).
     ...edgeLegMetricLines(),
+    ...sharedfsTlsMetricLines(),
     // ── shadow usage export ───────────────────────────────────────────────
     // Every series here is a fleet total or a fixed-value label. Organization,
     // user, sandbox, period and event id never appear: a per-tenant label set

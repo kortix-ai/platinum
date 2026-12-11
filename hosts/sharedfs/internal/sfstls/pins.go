@@ -80,13 +80,14 @@ func (p *Pins) Config() *tls.Config {
 }
 
 // fileKey: what tells a pins file changed: its inode, size, mtime, and
-// mode and ctime (a chmod that makes a refused file acceptable again).
+// mode and owner (a chmod or chown that makes a refused file acceptable
+// again).
 type fileKey [5]int64
 
 func keyOf(fi os.FileInfo) fileKey {
-	k := fileKey{0, fi.Size(), fi.ModTime().UnixNano(), int64(fi.Mode()), 0}
+	k := fileKey{0, fi.Size(), fi.ModTime().UnixNano(), int64(fi.Mode()), -1}
 	if s, ok := fi.Sys().(*syscall.Stat_t); ok {
-		k[0], k[4] = int64(s.Ino), s.Ctim.Nano()
+		k[0], k[4] = int64(s.Ino), int64(s.Uid)
 	}
 	return k
 }

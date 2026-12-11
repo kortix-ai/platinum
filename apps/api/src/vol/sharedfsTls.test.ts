@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { __setSharedfsFilesForTests, sfsFiles, sharedfsFilesReachable } from './sharedfsFiles';
 import { metadStatsUrls } from '../sharedfsHealth';
-import { __resetSfsTlsForTests, bunKeepsExactPins, parseSfsPins, sfsPins, sharedfsTlsFor, SHAREDFS_TLS_NAME } from './sharedfsTls';
+import { __resetSfsTlsForTests, bunKeepsExactPins, parseSfsPins, sfsPins, sharedfsTlsFor, sharedfsTlsMetricLines, SHAREDFS_TLS_NAME } from './sharedfsTls';
 
 // The control plane's legs to metad (file API :7602, /stats :7601) over TLS pinned to the lane's
 // metad certificates (sharedfsTls.ts). Certificates are made by openssl, as `pt-sharedfs tls-cert`
@@ -73,6 +73,7 @@ test('pins: certificates for the metad name and CA:TRUE only, inline or as a fil
   expect(() => parseSfsPins(makeCert({ name: 'other.invalid' }).cert)).toThrow(`not for ${SHAREDFS_TLS_NAME}`);
   expect(() => parseSfsPins(makeCert({ ca: false }).cert)).toThrow('CA:TRUE');
   expect(() => parseSfsPins('')).toThrow('no certificate');
+  expect(() => parseSfsPins(a.cert + b.cert.slice(0, 200))).toThrow('text outside');
   const f = join(a.dir, 'pins.pem');
   writeFileSync(f, a.cert, { mode: 0o644 });
   chmodSync(f, 0o644);
@@ -222,4 +223,22 @@ test('the pinned path runs only on a Bun that refuses before sending (1.4 or lat
   expect(bunKeepsExactPins('2.0.0')).toBe(true);
   expect(bunKeepsExactPins('1.3.14')).toBe(false);
   expect(bunKeepsExactPins('none')).toBe(false);
+});
+
+test('/metrics counts every call to metad by how it went out', () => {
+  __resetSfsTlsForTests();
+  const id = makeCert();
+  sharedfsTlsFor('http://10.0.0.5:7602', {});
+  sharedfsTlsFor('https://10.0.0.5:7602', { PT_SHAREDFS_TLS_PINS: id.cert });
+  __resetSfsTlsForTests(); // the counters too
+  sharedfsTlsFor('https://10.0.0.5:7602', { PT_SHAREDFS_TLS_PINS: id.cert });
+  sharedfsTlsFor('https://10.0.0.5:7602', { PT_SHAREDFS_TLS_PINS: id.cert });
+  expect(() => sharedfsTlsFor('https://10.0.0.5:7602', {})).toThrow();
+  sharedfsTlsFor('http://10.0.0.5:7602', {});
+  const lines = sharedfsTlsMetricLines({ PT_SHAREDFS_TLS_PINS: id.cert }).join('\n');
+  expect(lines).toContain('platinum_sharedfs_tls_pins 1');
+  expect(lines).toContain('platinum_sharedfs_leg_total{scheme="tls"} 2');
+  expect(lines).toContain('platinum_sharedfs_leg_total{scheme="plain"} 1');
+  expect(lines).toContain('platinum_sharedfs_leg_total{scheme="refused"} 1');
+  expect(sharedfsTlsMetricLines({}).join('\n')).toContain('platinum_sharedfs_tls_pins 0');
 });
