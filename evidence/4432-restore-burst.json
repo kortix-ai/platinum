@@ -127,7 +127,7 @@
       "kind": "ci",
       "commit": "72f9220edfba77f72adf8c4b565a2e1540cda91c",
       "result": "pass",
-      "detail": "Every host-agent shard of the PR's Tests run passed on this commit under -race: go (hosts/host-agent)=success, go-host-agent (cmd-rest)=success, go-host-agent (cas)=success, go-host-agent (reflink)=success, go-host-agent (cmd-vol)=success, go-host-agent (vold-b)=success, go-host-agent (vold-a)=success, go-host-agent (cmd-ptguard)=success. The run's two failures are outside this change: sharedfs client2 TestUploadTimeoutPerChunk (connection timed out) and api-unit's restricted-CDP managed-policy browser e2e.",
+      "detail": "All 8 host-agent shards of the PR's Tests run passed on this commit under -race (go hosts/host-agent, cmd-rest, cmd-vol, cmd-ptguard, cas, reflink, vold-a, vold-b). The run's two failures are outside this change: sharedfs client2 TestUploadTimeoutPerChunk (connection timed out) and api-unit's restricted-CDP managed-policy browser e2e.",
       "source": "https://github.com/kortix-ai/platinum/actions/runs/48770661925"
     }
   ],
