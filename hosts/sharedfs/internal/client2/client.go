@@ -8,7 +8,6 @@ package client2
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"log"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -107,10 +107,10 @@ type Config struct {
 	CredPoll time.Duration
 	OnCred   func(nonce string)
 
-	// TLS: a pinned client config (sfstls.LoadPins). Set, every leg to
-	// metad (ops, catch-up, chunks) is TLS verified against the pins and
-	// never falls back to plaintext; nil = plaintext.
-	TLS *tls.Config
+	// TLS: the metads' pins (sfstls.OpenPins). Set, every leg to metad
+	// (ops, catch-up, chunks) is TLS verified against them and never falls
+	// back to plaintext; nil = plaintext.
+	TLS *sfstls.Pins
 }
 
 func (c *Config) defaults() {

@@ -237,7 +237,9 @@ func TestListenModes(t *testing.T) {
 	if got := echoPlain(pl.Addr().String()); got != "echo hi\n" {
 		t.Fatalf("prefer, plaintext: %q", got)
 	}
-	waitFor(t, func() bool { return pst.TLS.Load() == 1 && pst.Plain.Load() == 1 && pst.PlainLive.Load() == 0 && pst.TLSLive.Load() == 0 })
+	waitFor(t, func() bool {
+		return pst.TLS.Load() == 1 && pst.Plain.Load() == 1 && pst.PlainLive.Load() == 0 && pst.TLSLive.Load() == 0
+	})
 
 	var rst Stats
 	_, rl := serve(Require, &rst)
@@ -350,5 +352,67 @@ func waitFor(t *testing.T, f func() bool) {
 		if time.Now().After(end) {
 			t.Fatal("condition not met in 5 s")
 		}
+	}
+}
+
+// A pins file is read again when it changes: a new metad's certificate is
+// trusted without a restart, a broken or group-writable file keeps the last
+// good set (never widens it), and a removed pin is refused from then on.
+func TestPinsReload(t *testing.T) {
+	old := PinsRecheck
+	PinsRecheck = 0
+	t.Cleanup(func() { PinsRecheck = old })
+	dirA, srvA, _ := identity(t)
+	dirB, srvB, _ := identity(t)
+	certA, certB := mustRead(t, dirA, CertFile), mustRead(t, dirB, CertFile)
+	file := filepath.Join(t.TempDir(), "pins.pem")
+	write := func(b []byte, mode os.FileMode) {
+		tmp := file + ".new"
+		if err := os.WriteFile(tmp, b, mode); err != nil {
+			t.Fatal(err)
+		}
+		os.Chmod(tmp, mode)
+		if err := os.Rename(tmp, file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(certA, 0o644)
+	p, err := OpenPins(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := func(srv *tls.Config) bool { return handshake(t, srv, p.Config()) == nil }
+	if !ok(srvA) || ok(srvB) {
+		t.Fatal("A only at first")
+	}
+	write(append(append([]byte{}, certA...), certB...), 0o644)
+	if !ok(srvA) || !ok(srvB) {
+		t.Fatal("B not trusted after it was added")
+	}
+	write([]byte("garbage"), 0o644)
+	if !ok(srvA) || !ok(srvB) {
+		t.Fatal("a broken file dropped the last good set")
+	}
+	write(certA, 0o666)
+	if !ok(srvB) {
+		t.Fatal("a group-writable file was read")
+	}
+	if _, err := OpenPins(file); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Fatalf("OpenPins on a world-writable file: %v", err)
+	}
+	write(certA, 0o644)
+	if !ok(srvA) || ok(srvB) {
+		t.Fatal("B still trusted after it was removed")
+	}
+}
+
+func TestParsePinsRefusesNonCA(t *testing.T) {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "x"}, DNSNames: []string{ServerName},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if _, err := ParsePins(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})); err == nil || !strings.Contains(err.Error(), "CA:TRUE") {
+		t.Fatalf("a CA:FALSE pin: %v", err)
 	}
 }

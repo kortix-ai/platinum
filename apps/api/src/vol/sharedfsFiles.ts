@@ -11,7 +11,8 @@
 //                            the first address that answers (failover below).
 //                            An https:// address is TLS verified against
 //                            PT_SHAREDFS_TLS_PINS (sharedfsTls.ts), never sent
-//                            unverified or in clear
+//                            unverified or in clear; with those pins set an
+//                            http:// address is upgraded to https://
 //   PT_SHAREDFS_FILES_TOKEN  the secret metad was started with (its
 //                            SFS_FILES_TOKEN): sent as the bearer, and the
 //                            key of the per-volume credential each call
@@ -24,7 +25,7 @@ import { createConnection } from 'node:net';
 import { VolConflict } from './volConflict';
 import { activeSharedfsSecret, mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
 import { recordSfsCall } from './volApiStats';
-import { sharedfsTlsFor } from './sharedfsTls';
+import { sfsUpgradeUrl, sharedfsTlsFor } from './sharedfsTls';
 
 /** One file, folder or link of a shared volume. `mtime` is unix ms. */
 export type SfsEntry = {
@@ -78,7 +79,8 @@ function conf(): Conf | null {
   const url = override ? override.url : process.env.PT_SHAREDFS_FILES_URL?.trim();
   // a comma list (key rotation) sends only its active entry: metad compares the bearer with each entry
   const token = activeSharedfsSecret(override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN);
-  const urls = (url ?? '').split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
+  // with pins configured, every address is reached over TLS (an http:// one is upgraded)
+  const urls = (url ?? '').split(',').map((u) => sfsUpgradeUrl(u.trim().replace(/\/+$/, ''))).filter(Boolean);
   return urls.length > 0 && token ? { urls, token } : null;
 }
 

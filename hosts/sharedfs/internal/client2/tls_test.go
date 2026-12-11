@@ -36,7 +36,7 @@ func tlsCred() string {
 type tlsPair struct {
 	srv  *tls.Config
 	cert *x509.Certificate
-	cli  *tls.Config
+	cli  *sfstls.Pins
 }
 
 // testTLSHandshakes counts the TLS handshakes test metads completed (the
@@ -54,7 +54,7 @@ func makeTLS(t *testing.T) *tlsPair {
 		t.Fatal(err)
 	}
 	srv.VerifyConnection = func(tls.ConnectionState) error { testTLSHandshakes.Add(1); return nil }
-	return &tlsPair{srv: srv, cert: cert, cli: sfstls.PinConfig(cert)}
+	return &tlsPair{srv: srv, cert: cert, cli: sfstls.FixedPins(cert)}
 }
 
 // testTLS: with SFS_TEST_TLS=1 the shared harnesses (newHenv, newCasEnv,
@@ -74,15 +74,15 @@ func (p *tlsPair) server(cfg *metad.Config) {
 	}
 }
 
-func (p *tlsPair) client() *tls.Config {
+func (p *tlsPair) client() *sfstls.Pins {
 	if p == nil {
 		return nil
 	}
 	return p.cli
 }
 
-// pinsOf: a client config pinned to every identity (nil when TLS is off).
-func pinsOf(ps ...*tlsPair) *tls.Config {
+// pinsOf: pins of every identity (nil when TLS is off).
+func pinsOf(ps ...*tlsPair) *sfstls.Pins {
 	var certs []*x509.Certificate
 	for _, p := range ps {
 		if p == nil {
@@ -90,7 +90,7 @@ func pinsOf(ps ...*tlsPair) *tls.Config {
 		}
 		certs = append(certs, p.cert)
 	}
-	return sfstls.PinConfig(certs...)
+	return sfstls.FixedPins(certs...)
 }
 
 // tap is a TCP proxy that keeps every byte it carries, both ways.
@@ -201,7 +201,7 @@ func tlsStat(s *metad.Server, port, k string) int64 {
 	return p[k]
 }
 
-func tlsClient(t *testing.T, ops, http, id string, tc *tls.Config, cred string) (*Client, error) {
+func tlsClient(t *testing.T, ops, http, id string, tc *sfstls.Pins, cred string) (*Client, error) {
 	t.Helper()
 	c, err := New(Config{Metad: ops, HTTP: http, Vol: "va", Cache: t.TempDir(), ID: id, Mountpoint: "/x", TLS: tc,
 		Cred: func() string { return cred }, ReqTimeout: 3 * time.Second})

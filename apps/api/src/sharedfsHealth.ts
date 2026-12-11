@@ -33,7 +33,7 @@
 // region_state ('alert.sharedfs_metad'), re-based once it is WINDOW_MS old,
 // so a slope covers 10-20 minutes, not one tick. Never throws.
 import type postgres from 'postgres';
-import { sharedfsTlsFor } from './vol/sharedfsTls';
+import { sfsUpgradeUrl, sharedfsTlsFor } from './vol/sharedfsTls';
 
 type Severity = 'critical' | 'warning';
 export interface SharedfsAlert { key: string; severity: Severity; message: string; count: number }
@@ -73,7 +73,8 @@ export const SHAREDFS_HEALTH_MAX_AGE_S = 300;
 const STATE_KEY = 'alert.sharedfs_metad';
 
 export function metadStatsUrls(env: Record<string, string | undefined> = process.env): string[] {
-  return (env.PT_ALERT_SHAREDFS_METAD_STATS ?? '').split(',').map((s) => s.trim()).filter((s) => /^https?:\/\//.test(s));
+  return (env.PT_ALERT_SHAREDFS_METAD_STATS ?? '').split(',').map((s) => s.trim()).filter((s) => /^https?:\/\//.test(s))
+    .map((s) => sfsUpgradeUrl(s, env)); // with pins configured, /stats is read over TLS too
 }
 
 /** host:port of a stats URL, for the alert key. */

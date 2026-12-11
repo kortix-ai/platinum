@@ -62,9 +62,9 @@ func TestTLSPeerCopies(t *testing.T) {
 				cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), false
 				cfg.Peer, cfg.Durability = "https://"+hls[1-i].Addr().String(), "peer"
 				cfg.TLSMode, cfg.TLS, cfg.TLSCert = sfstls.Require, ids[i].srv, ids[i].cert
-				cfg.PeerTLS = sfstls.PinConfig(ids[1-i].cert)
+				cfg.PeerTLS = sfstls.FixedPins(ids[1-i].cert)
 				if wrongPin && i == 0 {
-					cfg.PeerTLS = sfstls.PinConfig(newTLSID(t).cert)
+					cfg.PeerTLS = sfstls.FixedPins(newTLSID(t).cert)
 				}
 				var err error
 				if s[i], err = New(cfg, kv); err != nil {

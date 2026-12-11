@@ -39,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -163,8 +164,17 @@ func sharedfsRunsWithOtherTLS(pid int) bool {
 	if have == sharedfsTLSPins {
 		return false
 	}
-	return sharedfsTLSPins == "" || sharedfsBinTakes("-tls-pins")
+	if sharedfsTLSPins == "" || sharedfsBinTakes("-tls-pins") {
+		return true
+	}
+	if !sharedfsTLSNoFlagLogged.Swap(true) {
+		log.Printf("[host-agent] sharedfs: PT_SHAREDFS_TLS_PINS is set but %s takes no -tls-pins: running clients stay in PLAINTEXT until a binary that does is installed", sharedfsBin)
+	}
+	return false
 }
+
+// sharedfsTLSNoFlagLogged: the binary-without-TLS line is said once.
+var sharedfsTLSNoFlagLogged atomic.Bool
 
 // sharedfsHandoverIfStale hands the volume over to a client of the current
 // binary (started with the credential argument) when its serving client

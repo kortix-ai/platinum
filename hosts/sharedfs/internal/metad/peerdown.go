@@ -2,7 +2,6 @@ package metad
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"log"
 	"net"
@@ -11,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 )
 
 // A paired metad whose peer is down writes alone.
@@ -105,14 +106,23 @@ type peerLink struct {
 	switches, backs, soloPuts, probes atomic.Int64
 }
 
-func newPeerLink(peer string, peerTLS *tls.Config) *peerLink {
+func newPeerLink(peer string, peerTLS *sfstls.Pins) *peerLink {
 	timeout := peerDial.get() + time.Second
 	if peerTLS != nil {
 		timeout += peerDial.get() // the handshake's round trip on top of the connect
 	}
-	return &peerLink{url: peer, client: &http.Client{Timeout: timeout,
-		Transport: &http.Transport{DialContext: peerDialer(), MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second,
-			TLSClientConfig: peerTLS, TLSHandshakeTimeout: peerDial.get()}}}
+	return &peerLink{url: peer, client: &http.Client{Timeout: timeout, Transport: peerTransport(2, 30*time.Second, peerTLS)}}
+}
+
+// peerTransport: the transport of a peer client; with pins an https://
+// peer is reached through a pinned handshake bounded as the connect is
+// (peerDial), closing as a plaintext connection does.
+func peerTransport(idle int, idleFor time.Duration, pins *sfstls.Pins) *http.Transport {
+	tr := &http.Transport{DialContext: peerDialer(), MaxIdleConnsPerHost: idle, IdleConnTimeout: idleFor}
+	if pins != nil {
+		tr.DialTLSContext = pins.DialTLS(peerDialer(), peerDial.get())
+	}
+	return tr
 }
 
 func peerDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {

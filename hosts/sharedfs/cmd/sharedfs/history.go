@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -46,10 +45,10 @@ func init() {
 }
 
 // hcli: the wire client of these commands; never creates a volume.
-func hdial(addr string, tc *tls.Config, vol, at string) (*mcli, error) {
+func hdial(addr string, pins *sfstls.Pins, vol, at string) (*mcli, error) {
 	nc, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err == nil && tc != nil {
-		nc, err = sfstls.Client(nc, tc, 5*time.Second)
+	if err == nil && pins != nil {
+		nc, err = pins.Client(nc, 5*time.Second)
 	}
 	if err != nil {
 		return nil, err
@@ -128,7 +127,7 @@ func (c *mcli) resolve(p string) (uint64, string, error) {
 
 type histFlags struct {
 	metad, http, vol, pins string
-	tc                     *tls.Config // from pins (load)
+	tc                     *sfstls.Pins // from pins (load)
 	hc                     *http.Client
 }
 
@@ -145,12 +144,13 @@ func (h *histFlags) load() error {
 	if h.pins == "" {
 		return nil
 	}
-	tc, err := sfstls.LoadPins(h.pins)
+	pins, err := sfstls.OpenPins(h.pins)
 	if err != nil {
 		return err
 	}
-	h.tc = tc
-	h.hc.Transport = &http.Transport{TLSClientConfig: tc, TLSHandshakeTimeout: 10 * time.Second}
+	d := &net.Dialer{Timeout: 10 * time.Second}
+	h.tc = pins
+	h.hc.Transport = &http.Transport{DialContext: d.DialContext, DialTLSContext: pins.DialTLS(d.DialContext, 0)}
 	return nil
 }
 

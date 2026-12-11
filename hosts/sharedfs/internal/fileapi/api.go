@@ -32,7 +32,6 @@ package fileapi
 import (
 	"context"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -62,11 +61,11 @@ type Config struct {
 	// RequireCred (metad -allow "cred"): the bearer alone is refused.
 	Keys        *access.Keyring
 	RequireCred bool
-	// TLS: set when metad runs TLS (sfstls), a client config pinned to
-	// metad's own certificate: every session, writer and HTTP call to
-	// Metad / MetadHTTP is TLS, so a metad that requires it serves this API
-	// too. nil = plaintext.
-	TLS *tls.Config
+	// TLS: set when metad runs TLS (sfstls), pins of metad's own
+	// certificate: every session, writer and HTTP call to Metad / MetadHTTP
+	// is TLS, so a metad that requires it serves this API too. nil =
+	// plaintext.
+	TLS *sfstls.Pins
 }
 
 // CPHost is the host id of the control plane's file API credentials.
@@ -121,9 +120,9 @@ func New(cfg Config) (*API, error) {
 	base := sfstls.HTTPBase(cfg.MetadHTTP, cfg.TLS != nil)
 	hc := &http.Client{Timeout: 120 * time.Second}
 	if cfg.TLS != nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig, tr.ForceAttemptHTTP2 = cfg.TLS, false
-		hc.Transport = tr
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		hc.Transport = &http.Transport{DialContext: d.DialContext, DialTLSContext: cfg.TLS.DialTLS(d.DialContext, 0),
+			MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second}
 	}
 	a := &API{cfg: cfg, httpBase: strings.TrimRight(base, "/"), hc: hc, quit: make(chan struct{})}
 	go func() {

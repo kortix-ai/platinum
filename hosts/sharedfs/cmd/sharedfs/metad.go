@@ -282,7 +282,7 @@ func runMetad(args []string) error {
 		}
 	}
 	if *tlsPins != "" {
-		if cfg.PeerTLS, err = sfstls.LoadPins(*tlsPins); err != nil {
+		if cfg.PeerTLS, err = sfstls.OpenPins(*tlsPins); err != nil {
 			return err
 		}
 	}
@@ -311,7 +311,7 @@ func startFiles(cfg metad.Config, addr, cache string) error {
 	if cfg.TLSCert != nil {
 		// over loopback to this metad's own ports, pinned to its own
 		// certificate: a metad that requires TLS serves its file API too
-		fc.TLS = sfstls.PinConfig(cfg.TLSCert)
+		fc.TLS = sfstls.FixedPins(cfg.TLSCert)
 	}
 	api, err := fileapi.New(fc)
 	if err != nil {

@@ -22,9 +22,10 @@
 # --peer IP pairs this metad with the one on the other box (its private IPv4):
 # METAD_ARGS gets -peer http://IP:7601, and every chunk PUT here is also stored
 # there before it is answered; the pair uploads each chunk to S3 once. Without
-# --peer no -peer is written, as before. With -tls-pins among the kept flags
-# (sharedfs TLS, docs/internal/sharedfs-deploy.md) the peer is -peer
-# https://IP:7601, verified against those pins. Both boxes of a pair name each other
+# --peer no -peer is written, as before. With -tls-pins among the kept flags or
+# an SFS_TLS_PINS line in the env (sharedfs TLS, docs/internal/sharedfs-deploy.md)
+# the peer is -peer https://IP:7601, verified against those pins: add the pins
+# only once both boxes of the pair run -tls prefer. Both boxes of a pair name each other
 # and run the same -durability. A paired metad answers chunk PUTs 503 while
 # its peer is down (runbook, "Pair the metads"). Re-pairing or unpairing a box
 # whose env exists: --from-env that env itself, --force-env (the box's own
@@ -78,11 +79,14 @@ ENV=/etc/platinum/sharedfs-metad-fdb.env
 MARKER=/etc/platinum/sharedfs-metad-fdb.copied
 
 # --- the env file -----------------------------------------------------------------
-# peer_scheme FLAGS...: https when the flags pin the metads' TLS certificates
-# (-tls-pins): the peer's chunk port is then reached over TLS, as metad
-# requires of an -tls require node; else http, as before.
+# peer_scheme FLAGS...: https when the metads' TLS certificates are pinned
+# (-tls-pins in the flags, or PINS_ENV=1: an SFS_TLS_PINS line in the env):
+# the peer's chunk port is then reached over TLS, as metad requires of an
+# -tls require node; else http, as before.
+PINS_ENV=0
 peer_scheme() {
   local tok
+  [ "$PINS_ENV" = 1 ] && { echo https; return; }
   for tok in "$@"; do
     case "$tok" in -tls-pins|-tls-pins=*) echo https; return ;; esac
   done
@@ -99,6 +103,7 @@ render_env() {
     case "$k" in
       METAD_ARGS) args=$v ;;
       SFS_PG_*) ;;
+      SFS_TLS_PINS) [ -n "${v//\"/}" ] && PINS_ENV=1; printf '%s\n' "$line" ;;
       *) printf '%s\n' "$line" ;;
     esac
   done < "$src"

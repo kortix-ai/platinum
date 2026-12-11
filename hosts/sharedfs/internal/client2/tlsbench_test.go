@@ -37,11 +37,11 @@ func TestTLSCostBench(t *testing.T) {
 	cfg := Config{Metad: ops, HTTP: net.JoinHostPort(host, strconv.Itoa(wire2.HTTPPort)), Vol: fmt.Sprintf("bench%d", time.Now().UnixNano()),
 		Mountpoint: "/x", NoLeases: true, ReqTimeout: 30 * time.Second}
 	if p := os.Getenv("SFS_TLS_BENCH_PINS"); p != "" {
-		tc, err := sfstls.LoadPins(p)
+		pins, err := sfstls.OpenPins(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg.TLS = tc
+		cfg.TLS = pins
 	}
 	open := func(id string) (*Client, time.Duration) {
 		c2 := cfg

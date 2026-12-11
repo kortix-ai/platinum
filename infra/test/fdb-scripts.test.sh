@@ -148,6 +148,11 @@ sed 's|-gc-keep 24h"|-gc-keep 24h -tls prefer -tls-pins /etc/platinum/sharedfs-t
 bash "$F/install-metad.sh" --private-ip 10.0.0.1 --peer 10.0.0.2 --from-env "$T/tls-metad.env" --render "$T/mtls" >/dev/null 2>&1
 wantt="${want/ -cache-max 200G / -cache-max 200G -peer https:\/\/10.0.0.2:7601 } -tls prefer -tls-pins /etc/platinum/sharedfs-tls/pins.pem"
 [ "$(grep '^METAD_ARGS=' "$T/mtls/etc/platinum/sharedfs-metad-fdb.env")" = "$wantt" ] && pass "--peer with -tls-pins: -peer https://<peer>:7601, the TLS flags kept" || fail "tls peer args: $(grep '^METAD_ARGS=' "$T/mtls/etc/platinum/sharedfs-metad-fdb.env")"
+# the pins named in the env file instead of the flags: the same https peer
+{ cat "$T/old-metad.env"; echo 'SFS_TLS_PINS=/etc/platinum/sharedfs-tls/pins.pem'; } > "$T/tlsenv-metad.env"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --peer 10.0.0.2 --from-env "$T/tlsenv-metad.env" --render "$T/mtlsenv" >/dev/null 2>&1
+grep -q -- '-peer https://10.0.0.2:7601' "$T/mtlsenv/etc/platinum/sharedfs-metad-fdb.env" && grep -q '^SFS_TLS_PINS=/etc/platinum/sharedfs-tls/pins.pem$' "$T/mtlsenv/etc/platinum/sharedfs-metad-fdb.env" \
+  && pass "--peer with SFS_TLS_PINS in the env: -peer https://<peer>:7601, the line kept" || fail "tls env peer: $(grep -E '^(METAD_ARGS|SFS_TLS)' "$T/mtlsenv/etc/platinum/sharedfs-metad-fdb.env")"
 for bad in "--peer x" "--peer 10.0.0.1"; do
   # shellcheck disable=SC2086
   bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" $bad --render "$T/mbad" >/dev/null 2>&1 && fail "accepted $bad" || pass "refused: $bad"

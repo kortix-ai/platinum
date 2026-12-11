@@ -96,12 +96,11 @@ type Config struct {
 	// TLS (package sfstls, tls.go): TLSMode is Run's switch for the ops and
 	// chunk ports (the file API's listener takes it from its caller), TLS
 	// the server config and TLSCert its certificate (both nil when off).
-	// PeerTLS: the pinned client config an https:// Peer is verified
-	// against. TLSFiles: the file API listener's counters, shown in /stats.
+	// PeerTLS: the pins an https:// Peer is verified against. TLSFiles: the file API listener's counters, shown in /stats.
 	TLSMode  sfstls.Mode
 	TLS      *tls.Config
 	TLSCert  *x509.Certificate
-	PeerTLS  *tls.Config
+	PeerTLS  *sfstls.Pins
 	TLSFiles *sfstls.Stats
 }
 

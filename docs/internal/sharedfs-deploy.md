@@ -124,11 +124,17 @@ metad → S3 (the endpoint's scheme). `hostd` is not in the shipped binary.
 `pt-sharedfs tls-cert -dir /etc/platinum/sharedfs-tls` writes `metad.key` (0600) and `metad.crt`
 (self-signed, 5 years, one name `metad.sharedfs.pt.invalid`, under `.invalid` so no public CA can
 issue it) and prints the certificate. The lane's **pins file** is the concatenation of its metads'
-certificates. A client trusts a metad only if the certificate it presents is one of the pins, byte for
-byte (Go: `RootCAs` plus an exact-match check; Bun: `ca` plus `checkServerIdentity` on the SHA-256).
-A client with pins never falls back to plaintext: a metad that does not complete a pinned handshake
-gets no byte of the hello. Client authentication stays what it was: the control plane's per-volume
-credential, now inside TLS.
+certificates, mode 0644 or stricter (a pins file anyone else can write is refused: it would be a man
+in the middle). A client trusts a metad only if the certificate it presents is one of the pins, byte
+for byte (Go: `RootCAs` plus an exact-match check; Bun: `ca` plus a throwing `checkServerIdentity` on
+the SHA-256, on Bun 1.4 or later only). A client with pins never falls back to plaintext: a metad that
+does not complete a pinned handshake gets no byte of the hello, and the control plane upgrades every
+`http://` address to `https://` once its pins are set. Client authentication stays what it was: the
+control plane's per-volume credential, now inside TLS.
+
+Every reader re-reads its pins file when it changes (within 2 s, at the next connection): adding or
+removing a pin needs no restart. A file that turns unreadable or invalid keeps the last good set
+(logged). A change applies to new connections; to cut a metad off at once, stop it.
 
 **The switch.**
 
@@ -150,8 +156,10 @@ credential, now inside TLS.
 1. Ship the binaries (host roll, metad install, CP deploy). Nothing changes: TLS is off.
 2. On each metad box: `pt-sharedfs tls-cert`. Build the lane's pins file from the printed certificates.
    Put it on every metad box, every host and the control plane before any metad serves TLS.
-3. Each metad in turn: add `-tls prefer -tls-pins <pins>` to `METAD_ARGS` (and `-peer https://...` for a
-   pair), restart (planned restart: the maintenance window above). Check
+3. Each metad in turn: add `-tls prefer` to `METAD_ARGS`, restart (planned restart: the maintenance window
+   above). A pair keeps `-peer http://` until both of its metads run `prefer`; then each in turn gets
+   `-tls-pins <pins>` and `-peer https://...` (`install-metad.sh --peer` renders https once the pins are
+   in the flags or the env file) and restarts. Check
    `curl --cacert <pins> --resolve metad.sharedfs.pt.invalid:7601:<ip> https://metad.sharedfs.pt.invalid:7601/stats`
    and `tls.mode` = `prefer`.
 4. Control plane: `PT_SHAREDFS_TLS_PINS`, then `https://` in `PT_SHAREDFS_FILES_URL` and
@@ -162,8 +170,9 @@ credential, now inside TLS.
    `-tls require` on each metad in turn.
 
 Roll back in reverse: metads to `prefer` first, then hosts and the control plane, then `off`.
-Replacing a metad's key: add its new certificate to every pins file first (step 2), then switch it.
-Alert on `tls.not_after` 60 days ahead.
+Replacing a metad's key: add its new certificate to every pins file first (readers pick it up within
+2 s), then switch the metad to it, then drop the old certificate from the pins. Alert on
+`tls.not_after` 60 days ahead.
 
 **Cost** (measured locally, see the PR that added it): one extra round trip per new connection for the
 TLS 1.3 handshake, and AES-GCM on every byte. Ops and chunk connections are long-lived, so the steady

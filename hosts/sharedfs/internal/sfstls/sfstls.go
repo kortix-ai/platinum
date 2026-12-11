@@ -115,10 +115,11 @@ func MakeCert(dir string, now time.Time) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	host, _ := os.Hostname()
+	// a random id tells the pins of a bundle apart (`openssl x509 -subject`);
+	// no hostname: anyone who can reach the port reads the certificate
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "sharedfs metad " + host},
+		Subject:      pkix.Name{CommonName: "sharedfs metad " + serial.Text(16)[:8]},
 		DNSNames:     []string{ServerName},
 		NotBefore:    now.Add(-5 * time.Minute),
 		NotAfter:     now.Add(ValidFor),
@@ -201,23 +202,11 @@ func LoadServer(dir string) (*tls.Config, *x509.Certificate, error) {
 	return &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS13}, leaf, nil
 }
 
-// LoadPins reads a pins file (PEM certificates, nothing else) as a client
-// config.
-func LoadPins(file string) (*tls.Config, error) {
-	b, err := os.ReadFile(file)
-	if err != nil {
-		return nil, fmt.Errorf("tls pins: %w", err)
-	}
-	certs, err := ParsePins(b)
-	if err != nil {
-		return nil, fmt.Errorf("tls pins %s: %w", file, err)
-	}
-	return PinConfig(certs...), nil
-}
-
 // ParsePins parses a pins bundle: one or more CERTIFICATE blocks, each for
-// ServerName. Any other block (a private key pasted by mistake into a file
-// every host reads) is refused.
+// ServerName and CA:TRUE (as the control plane's parser requires: OpenSSL
+// anchors on nothing else, so a bundle both sides take is the same). Any
+// other block (a private key pasted by mistake into a file every host
+// reads) is refused.
 func ParsePins(b []byte) ([]*x509.Certificate, error) {
 	var out []*x509.Certificate
 	for {
@@ -235,6 +224,9 @@ func ParsePins(b []byte) ([]*x509.Certificate, error) {
 		}
 		if err := c.VerifyHostname(ServerName); err != nil {
 			return nil, fmt.Errorf("certificate %.16s: %w", Fingerprint(c), err)
+		}
+		if !c.IsCA {
+			return nil, fmt.Errorf("certificate %.16s is not CA:TRUE (the control plane's OpenSSL cannot anchor on it; make it with pt-sharedfs tls-cert)", Fingerprint(c))
 		}
 		out = append(out, c)
 	}

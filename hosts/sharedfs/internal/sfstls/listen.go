@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"sync"
@@ -175,6 +176,7 @@ func (l *listener) sniff(c net.Conn) {
 		if l.o.Refuse != nil {
 			c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			l.o.Refuse(c)
+			linger(c)
 		}
 		c.Close()
 		return
@@ -183,6 +185,18 @@ func (l *listener) sniff(c net.Conn) {
 	l.o.Stats.PlainLive.Add(1)
 	l.logf("plain", c, "PLAINTEXT connection served (-tls prefer): the client has no -tls-pins")
 	l.deliver(&countedPlain{firstByte: fc, live: &l.o.Stats.PlainLive})
+}
+
+// linger lets a refused client read the reason: closing a socket with
+// unread input resets it, and the reset can discard the reason before the
+// client reads it. So the write side is shut and what the client sent is
+// read and dropped, for at most a second and 64 KiB.
+func linger(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		cw.CloseWrite()
+	}
+	c.SetReadDeadline(time.Now().Add(time.Second))
+	io.Copy(io.Discard, io.LimitReader(c, 64<<10))
 }
 
 // logf: at most one line a minute per kind and source address.

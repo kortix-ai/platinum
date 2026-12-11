@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -82,23 +81,25 @@ type store struct {
 // in list order as fallbacks.
 func newStore(addr, vol, org, id string) *store { return newStoreTLS(addr, vol, org, id, nil) }
 
-// newStoreTLS is newStore over TLS with tc (pinned, sfstls): every base is
+// newStoreTLS is newStore over TLS with pins (sfstls): every base is
 // https:// whatever scheme it was given, so no chunk goes out in clear.
-func newStoreTLS(addr, vol, org, id string, tc *tls.Config) *store {
+func newStoreTLS(addr, vol, org, id string, pins *sfstls.Pins) *store {
 	var bases []string
 	for _, a := range wire.Addrs(addr) {
-		bases = append(bases, strings.TrimRight(sfstls.HTTPBase(a, tc != nil), "/"))
+		bases = append(bases, strings.TrimRight(sfstls.HTTPBase(a, pins != nil), "/"))
 	}
 	if len(bases) == 0 {
-		bases = []string{sfstls.HTTPBase(addr, tc != nil)}
+		bases = []string{sfstls.HTTPBase(addr, pins != nil)}
 	}
 	// a metad that does not even take the connection is not waited for
 	// longer than the ops connection waits for it (conn.dial); with TLS the
 	// handshake has as long again. No ALPN: HTTP/1.1, one request per
 	// connection at a time, as in plaintext.
 	d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 2 * time.Second}
-	tr := &http.Transport{DialContext: d.DialContext, MaxIdleConnsPerHost: putWidth, MaxConnsPerHost: putWidth, IdleConnTimeout: 90 * time.Second,
-		TLSClientConfig: tc, TLSHandshakeTimeout: 5 * time.Second}
+	tr := &http.Transport{DialContext: d.DialContext, MaxIdleConnsPerHost: putWidth, MaxConnsPerHost: putWidth, IdleConnTimeout: 90 * time.Second}
+	if pins != nil {
+		tr.DialTLSContext = pins.DialTLS(d.DialContext, 5*time.Second)
+	}
 	st := &store{bases: bases, vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second},
 		puts: make(chan struct{}, putWidth), until: make([]int64, len(bases)),
 		answered: make([]atomic.Int64, len(bases))}

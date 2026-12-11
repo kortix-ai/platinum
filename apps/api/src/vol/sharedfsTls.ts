@@ -8,15 +8,24 @@
 // the SNI and the name checked, and the certificate the metad presents must be one of the pins byte
 // for byte (its SHA-256), so a pinned key cannot vouch for another certificate it signs.
 //
-// An https:// address with no usable pins is never tried in clear and never against the public CAs:
-// the call fails (sharedfsTlsFor throws). An http:// address is plaintext, as before; a metad that runs
-// `-tls require` refuses it.
+// With PT_SHAREDFS_TLS_PINS set, every address is reached over TLS: an http:// one is upgraded to
+// https:// (sfsUpgradeUrl, as the Go clients do), so a list that still names one, or a failover to it,
+// never sends the bearer (the secret that keys every volume credential) in clear. An https:// address
+// with no usable pins is never tried in clear and never against the public CAs: the call fails
+// (sharedfsTlsFor throws). Without pins an http:// address is plaintext, as before.
+//
+// A pins file (a path, not inline PEM) is read again when it changes (stat at most every
+// SFS_PINS_RECHECK_MS), so a new metad certificate added before that metad switches to it, or a removed
+// one, applies without a restart; a file that turns unreadable or invalid keeps the last good set.
 //
 // Bun: checkServerIdentity must THROW to refuse (a returned Error is ignored by Bun 1.3.14), and it
-// replaces the default name check, so it checks the name too.
+// replaces the default name check, so it checks the name too. Bun 1.3.14 also sends the request before
+// that check refuses a leaf that merely chains to a pin (measured), so the pinned path refuses to run on
+// a Bun older than 1.4 (the control plane runs 1.4.2, infra/deploy-bundle.sh). Such a leaf needs a pinned
+// metad's private key, which could impersonate that metad anyway; the guard keeps "exactly the pins" true.
 
 import { X509Certificate } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 
 export const SHAREDFS_TLS_NAME = 'metad.sharedfs.pt.invalid';
 
@@ -48,26 +57,65 @@ export function parseSfsPins(pem: string): SfsPins {
   return { ca: certs.join('\n'), fingerprints };
 }
 
-let loaded: { raw: string; pins: SfsPins | null; error: string | null } | null = null;
+export const SFS_PINS_RECHECK_MS = 2_000;
+let recheckMs = SFS_PINS_RECHECK_MS;
+let loaded: { raw: string; pins: SfsPins | null; error: string | null; stat: string; checkedAt: number } | null = null;
 const warned = new Set<string>();
 
-/** PT_SHAREDFS_TLS_PINS parsed (inline PEM or a file path), or why it cannot be used. Cached per value. */
+function fileKey(path: string): string {
+  try { const s = statSync(path); return `${s.ino}:${s.size}:${s.mtimeMs}`; } catch (e) { return `error:${(e as Error)?.message}`; }
+}
+
+function warnOnce(msg: string): void {
+  if (warned.has(msg)) return;
+  warned.add(msg);
+  console.error(`[sharedfs-tls] ${msg}`);
+}
+
+/** Pins are configured: every shared volume service address is reached over TLS. */
+export function sfsPinsConfigured(env: Record<string, string | undefined> = process.env): boolean {
+  return (env.PT_SHAREDFS_TLS_PINS ?? '').trim() !== '';
+}
+
+/** With pins configured, http:// becomes https:// (never a plaintext leg once TLS is on). */
+export function sfsUpgradeUrl(url: string, env: Record<string, string | undefined> = process.env): string {
+  return sfsPinsConfigured(env) ? url.replace(/^http:\/\//i, 'https://') : url;
+}
+
+/** PT_SHAREDFS_TLS_PINS parsed (inline PEM or a file path, read again when it changes), or why it cannot be used. */
 export function sfsPins(env: Record<string, string | undefined> = process.env): { pins: SfsPins } | { error: string } {
   const raw = (env.PT_SHAREDFS_TLS_PINS ?? '').trim();
-  if (!loaded || loaded.raw !== raw) {
-    let pins: SfsPins | null = null;
-    let error: string | null = null;
-    if (!raw) error = 'PT_SHAREDFS_TLS_PINS is unset';
-    else {
-      try {
-        pins = parseSfsPins(raw.startsWith('-----BEGIN') ? raw : readFileSync(raw, 'utf8'));
-      } catch (e) {
-        error = `PT_SHAREDFS_TLS_PINS: ${(e as Error)?.message ?? e}`;
-      }
-    }
-    loaded = { raw, pins, error };
+  const inline = raw.startsWith('-----BEGIN');
+  const now = Date.now();
+  if (loaded && loaded.raw === raw && (inline || !raw || now - loaded.checkedAt < recheckMs)) {
+    return loaded.pins ? { pins: loaded.pins } : { error: loaded.error! };
   }
-  return loaded.pins ? { pins: loaded.pins } : { error: loaded.error! };
+  const stat = inline || !raw ? '' : fileKey(raw);
+  if (loaded && loaded.raw === raw && loaded.stat === stat) {
+    loaded.checkedAt = now;
+    return loaded.pins ? { pins: loaded.pins } : { error: loaded.error! };
+  }
+  let pins: SfsPins | null = null;
+  let error: string | null = null;
+  if (!raw) error = 'PT_SHAREDFS_TLS_PINS is unset';
+  else {
+    try {
+      if (!inline && (statSync(raw).mode & 0o022) !== 0) throw new Error(`${raw} is writable by group or others: chmod go-w`);
+      pins = parseSfsPins(inline ? raw : readFileSync(raw, 'utf8'));
+    } catch (e) {
+      error = `PT_SHAREDFS_TLS_PINS: ${(e as Error)?.message ?? e}`;
+    }
+  }
+  if (!pins && loaded && loaded.raw === raw && loaded.pins) {
+    // a pins file that turned unreadable or invalid keeps the last good set (never widens trust)
+    warnOnce(`${error}; keeping the ${loaded.pins.fingerprints.size} certificate(s) read before`);
+    loaded.stat = stat;
+    loaded.checkedAt = now;
+    return { pins: loaded.pins };
+  }
+  if (pins && loaded && loaded.raw === raw && loaded.pins) console.log(`[sharedfs-tls] PT_SHAREDFS_TLS_PINS changed: ${pins.fingerprints.size} certificate(s) now`);
+  loaded = { raw, pins, error, stat, checkedAt: now };
+  return pins ? { pins } : { error: error! };
 }
 
 /** The fetch `tls` option that accepts exactly these pins. */
@@ -93,20 +141,33 @@ export function sfsFetchTls(pins: SfsPins): SfsFetchTls {
  */
 export function sharedfsTlsFor(url: string, env: Record<string, string | undefined> = process.env): { tls?: SfsFetchTls } {
   if (!/^https:\/\//i.test(url)) return {};
+  if (!bunKeepsExactPins()) {
+    const msg = `shared volume service ${new URL(url).host}: Bun ${bunVersion()} cannot keep the pins exact (needs 1.4 or later)`;
+    warnOnce(`${msg} (calls to it fail)`);
+    throw new Error(msg);
+  }
   const p = sfsPins(env);
   if ('error' in p) {
     const msg = `shared volume service ${new URL(url).host}: an https:// address needs pins; ${p.error}`;
-    if (!warned.has(msg)) {
-      warned.add(msg);
-      console.error(`[sharedfs-tls] ${msg} (calls to it fail; none goes out unverified)`);
-    }
+    warnOnce(`${msg} (calls to it fail; none goes out unverified)`);
     throw new Error(msg);
   }
   return { tls: sfsFetchTls(p.pins) };
 }
 
-/** Test seam: forget the parsed pins and the warnings. */
-export function __resetSfsTlsForTests(): void {
+function bunVersion(): string {
+  return (globalThis as { Bun?: { version?: string } }).Bun?.version ?? 'none';
+}
+
+/** Bun 1.4 or later (see the top of this file). */
+export function bunKeepsExactPins(v = bunVersion()): boolean {
+  const m = /^(\d+)\.(\d+)/.exec(v);
+  return !!m && (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 4));
+}
+
+/** Test seam: forget the parsed pins and the warnings; optionally set the file recheck interval. */
+export function __resetSfsTlsForTests(recheck = SFS_PINS_RECHECK_MS): void {
   loaded = null;
   warned.clear();
+  recheckMs = recheck;
 }

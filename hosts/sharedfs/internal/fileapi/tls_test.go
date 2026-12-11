@@ -40,7 +40,7 @@ func tlsRig(t *testing.T, apiTLS bool) (s *metad.Server, base string, hc *http.C
 	s.Serve(s.WrapTLS(ol, hl))
 	fc := Config{Metad: ol.Addr().String(), MetadHTTP: hl.Addr().String(), Token: testToken, Cache: t.TempDir(), Idle: time.Minute}
 	if apiTLS {
-		fc.TLS = sfstls.PinConfig(cert)
+		fc.TLS = sfstls.FixedPins(cert)
 	}
 	api, err := New(fc)
 	if err != nil {

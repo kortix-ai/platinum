@@ -2,7 +2,6 @@ package metad
 
 import (
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/pagecache"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -49,12 +49,13 @@ type ChunkStore struct {
 	fsync  bool
 	peer   string
 	client *http.Client
-	// peerTLS: the pinned config an https:// peer is verified against
-	// (sfstls); org stores copy it from the base store
-	peerTLS *tls.Config
-	auth    func() string // the credential replica requests to the peer carry (Server.peerCred); nil = none
-	link    *peerLink     // the peer's state, shared by this node's stores (peerdown.go); nil: no peer
-	tmp     atomic.Uint64
+	auth   func() string // the credential replica requests to the peer carry (Server.peerCred); nil = none
+	link   *peerLink     // the peer's state, shared by this node's stores (peerdown.go); nil: no peer
+	tmp    atomic.Uint64
+
+	// peerTLS: the pins an https:// peer is verified against (sfstls); org
+	// stores copy it from the base store
+	peerTLS *sfstls.Pins
 
 	s3         *S3
 	durability string // node | peer | s3
@@ -179,7 +180,7 @@ func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 
 // newChunkStore is NewChunkStore whose peer requests (replica copies, reads,
 // the down prober) are verified against peerTLS when the peer is https://.
-func newChunkStore(dir string, fsync bool, peer string, peerTLS *tls.Config) (*ChunkStore, error) {
+func newChunkStore(dir string, fsync bool, peer string, peerTLS *sfstls.Pins) (*ChunkStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -203,8 +204,7 @@ func newChunkStore(dir string, fsync bool, peer string, peerTLS *tls.Config) (*C
 	}
 	s := &ChunkStore{dir: dir, fsync: fsync, peer: strings.TrimRight(peer, "/"), durability: d,
 		ents: map[string]*centry{}, queued: map[string]bool{}, ups: map[string]*upState{}, waiters: map[string][]chan error{},
-		client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: peerDialer(),
-			MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second, TLSClientConfig: peerTLS, TLSHandshakeTimeout: peerDial.get()}},
+		client:  &http.Client{Timeout: 30 * time.Second, Transport: peerTransport(64, 90*time.Second, peerTLS)},
 		peerTLS: peerTLS}
 	if s.peer != "" {
 		s.link = newPeerLink(s.peer, peerTLS)
