@@ -867,6 +867,108 @@ function placementMetadata(preferTemplateDir: string | null): SQL {
     : sql`false`} AS tpl_local OFFSET 0) u`;
 }
 
+/**
+ * THE RESERVATION SENT WITHOUT ITS COMMENTS (placement.compact_reservation_sql, off by default).
+ *
+ * The pick statement below was 18-19 KB of text, 13 KB of it `--` comments. The
+ * driver (patches/postgres) keeps two things only for a statement of at most
+ * 16,384 characters: the parameter types this process has described, which let a
+ * connection that has not prepared the statement send Parse, Bind and Execute in
+ * one write, and the warm-on-open list a new connection prepares before its first
+ * query. Above it, the pick is cold on every connection that has not run it yet,
+ * and request connections live 42-70 s (db/poolSize.ts REQUEST_LIFETIME_TOP_S).
+ * A cold pick goes out alone (Parse + Describe), waits a round trip, executes
+ * and takes the host row lock, and `apply` and COMMIT follow only once its
+ * reply is back: the lock spans a round trip that a warm reservation does not
+ * have. In a burst every reservation queued on that host row waits it out.
+ * Measured with the real reserveHost through a 15 ms round trip (EU CP to its
+ * database): one reservation on a connection that had not run it took 91 ms
+ * (6 round trips) against ~17 ms warm; a c100 burst's server-side time from
+ * BEGIN to apply was p90 128-155 ms on cold connections against 5-6 ms warm.
+ * Prod 2026-12-11 14:49Z c100 (bench-lab): the first creates, with no queue
+ * ahead of them, spent 139-159 ms in the reservation and 24-33 ms in the
+ * admission statement beside it.
+ *
+ * Sent without its comments the pick is 2.8-3.9 KB, so the driver keeps its types
+ * and warm-on-open can prepare it: the reservation is BEGIN through COMMIT in one
+ * round trip on every connection, as on a warm one (scheduler.compactSql.int.test.ts:
+ * 1 round trip against 3 on a new connection). Only comments, trailing blanks and
+ * blank lines are left out; the statements, their parameters and their locks are
+ * unchanged (scheduler.compactSql.test.ts renders every variant both ways).
+ */
+const compactTemplates = new WeakMap<TemplateStringsArray, readonly string[]>();
+
+/**
+ * A template's static parts without their `--` line comments and the blank lines
+ * they leave, or null when that is not certain to be the same SQL: a comment or
+ * quoted text that an interpolation falls inside, quoted text left open, or text
+ * this scanner does not read (a block comment, a backslash, an E'' string).
+ * Quoted strings ('..', ".." and $tag$..$tag$) are copied as they are.
+ */
+export function stripSqlLineComments(parts: readonly string[]): string[] | null {
+  const SEP = '\u0000';
+  const s = parts.join(SEP);
+  if (!s.includes('--')) return [...parts];
+  if (s.includes('/*') || s.includes('\\') || /(^|[^A-Za-z0-9_])[Ee]'/.test(s)) return null;
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i]!;
+    if (c === '-' && s[i + 1] === '-') {
+      const nl = s.indexOf('\n', i);
+      const end = nl < 0 ? s.length : nl;
+      if (s.slice(i, end).includes(SEP)) return null;
+      i = end;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      for (;;) {
+        if (j >= s.length) return null;
+        if (s[j] === SEP) return null;
+        if (s[j] === c) { if (s[j + 1] === c) { j += 2; continue; } break; }
+        j++;
+      }
+      out += s.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    if (c === '$') {
+      const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(s.slice(i, i + 64));
+      if (tag) {
+        const close = s.indexOf(tag[0], i + tag[0].length);
+        if (close < 0 || s.slice(i, close).includes(SEP)) return null;
+        out += s.slice(i, close + tag[0].length);
+        i = close + tag[0].length;
+        continue;
+      }
+    }
+    out += c;
+    i++;
+  }
+  const lines = out.split('\n').map((l) => l.replace(/[ \t]+$/, ''));
+  const kept = lines.filter((l, k) => l.trim() !== '' || k === 0 || k === lines.length - 1).join('\n');
+  const back = kept.split(SEP);
+  return back.length === parts.length ? back : null;
+}
+
+/**
+ * sql`` for the reservation's statements: their comments left out of the text sent
+ * when placement.compact_reservation_sql is on (see above). Each template is
+ * stripped once, on its first use.
+ */
+function reservationSql(strings: TemplateStringsArray, ...values: any[]): SQL {
+  let on = false;
+  try { on = cfgBool(K.COMPACT_RESERVATION_SQL); } catch { on = false; }
+  if (!on) return sql(strings, ...values);
+  let parts = compactTemplates.get(strings);
+  if (parts === undefined) {
+    parts = stripSqlLineComments(strings) ?? strings;
+    compactTemplates.set(strings, parts);
+  }
+  return sql(parts as unknown as TemplateStringsArray, ...values);
+}
+
 function allocationStatement(
   req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean },
   gpus: number,
@@ -913,7 +1015,7 @@ function allocationStatement(
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
   const prefer = preferHostIds && preferHostIds.length ? preferHostIds : null;
-  const pick = sql`
+  const pick = reservationSql`
     WITH cand AS (
       SELECT id FROM ${hosts} ${placementMetadata(preferTemplateDir)}
       WHERE ${candidateHostsWhere(req, gpus, datacenters, exclude, family, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, pool, guestKernel, memoryImageCpuFeatures, admitted, ramOvercommit, sql`u.md`)}${onlyHostId ? sql` AND id = ${onlyHostId}` : sql``}
@@ -1117,7 +1219,7 @@ function allocationStatement(
     SELECT set_config('pt.reserve_pick', COALESCE((SELECT id FROM cand), ''), true) AS pick${asyncCommit ? sql`,
            set_config('synchronous_commit', 'off', true) AS async_commit` : sql``}
   `;
-  const apply = sql`
+  const apply = reservationSql`
     WITH upd AS (
     UPDATE ${hosts}
        SET cpu_allocated     = cpu_allocated     + ${req.cpu},
@@ -1224,7 +1326,7 @@ function candidateHostsWhere(
   // Each host's metadata, unpacked (placementMetadata): every read below goes to this value.
   md: SQL = sql`metadata`,
 ): SQL {
-  return sql`state = 'ready' AND ${admitted}
+  return reservationSql`state = 'ready' AND ${admitted}
         -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
         -- request passes 'general' and so never sees a dedicated host.
         AND ${hosts.pool} = ${pool}
