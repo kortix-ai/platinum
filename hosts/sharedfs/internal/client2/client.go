@@ -8,6 +8,7 @@ package client2
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"log"
@@ -105,6 +106,11 @@ type Config struct {
 	Cred     func() string
 	CredPoll time.Duration
 	OnCred   func(nonce string)
+
+	// TLS: a pinned client config (sfstls.LoadPins). Set, every leg to
+	// metad (ops, catch-up, chunks) is TLS verified against the pins and
+	// never falls back to plaintext; nil = plaintext.
+	TLS *tls.Config
 }
 
 func (c *Config) defaults() {
@@ -441,7 +447,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg:       cfg,
 		epoch:     newEpoch(),
-		st:        newStore(cfg.HTTP, cfg.Vol, cfg.Org, cfg.ID),
+		st:        newStoreTLS(cfg.HTTP, cfg.Vol, cfg.Org, cfg.ID, cfg.TLS),
 		log:       log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
 		dataDir:   filepath.Join(cfg.Cache, "data"),
 		inodes:    map[uint64]*wire2.Inode{},

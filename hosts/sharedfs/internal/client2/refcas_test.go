@@ -148,7 +148,9 @@ func newCasEnv(t *testing.T) *casEnv {
 		cfg.Prefix = fmt.Sprintf("sfstest-cas-%d", time.Now().UnixNano())
 		t.Cleanup(func() { metad.Wipe(kv, cfg.Prefix, "hv") })
 	}
-	e := &casEnv{henv: &henv{t: t}, kv: kv, cfg: cfg}
+	tp := testTLS(t)
+	tp.server(&cfg)
+	e := &casEnv{henv: &henv{t: t, tls: tp}, kv: kv, cfg: cfg}
 	ol, _ := net.Listen("tcp", "127.0.0.1:0")
 	hl, _ := net.Listen("tcp", "127.0.0.1:0")
 	e.ol, e.hl = ol.Addr().String(), hl.Addr().String()
@@ -179,7 +181,7 @@ func (e *casEnv) start(ol, hl net.Listener) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	s.Serve(ol, hl)
+	s.Serve(s.WrapTLS(ol, hl))
 	e.s = s
 }
 

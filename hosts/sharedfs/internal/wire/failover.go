@@ -1,10 +1,13 @@
 package wire
 
 import (
+	"crypto/tls"
 	"hash/fnv"
 	"net"
 	"strings"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 )
 
 // Addrs splits a comma list of metad addresses ("a:7600,b:7600").
@@ -43,4 +46,16 @@ func DialTuned(addr string, timeout time.Duration) (net.Conn, error) {
 		setUserTimeout(tc, 6*time.Second)
 	}
 	return nc, nil
+}
+
+// Dial is DialTuned, then with tc (a pinned client config, sfstls) a TLS
+// handshake within timeout before anything else is written: a metad that
+// does not prove a pinned certificate gets no byte in clear. nil tc dials
+// plaintext, as DialTuned.
+func Dial(addr string, timeout time.Duration, tc *tls.Config) (net.Conn, error) {
+	nc, err := DialTuned(addr, timeout)
+	if err != nil || tc == nil {
+		return nc, err
+	}
+	return sfstls.Client(nc, tc, timeout)
 }

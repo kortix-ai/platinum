@@ -135,7 +135,7 @@ func (a *API) startWriter(vol string) (*client2.Client, error) {
 	cfg := client2.Config{
 		Metad: a.cfg.Metad, HTTP: a.cfg.MetadHTTP, Vol: vol, Cache: cache,
 		ID: "files-api/" + vol, Mountpoint: "/files-api",
-		NoLeases: true, CTO: "strict",
+		NoLeases: true, CTO: "strict", TLS: a.cfg.TLS,
 	}
 	if a.cfg.Keys != nil {
 		cfg.Cred, cfg.CredPoll = a.writerCred(vol), credTTL/20

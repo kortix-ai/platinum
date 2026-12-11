@@ -194,16 +194,18 @@ func TestAppendUploadFailsOverToAnotherMetad(t *testing.T) {
 	kv := metad.NewMemKV()
 	var ops, htp []string
 	var srv []*metad.Server
+	ids := []*tlsPair{testTLS(t), testTLS(t)} // SFS_TEST_TLS: each metad its own identity
 	for i := 0; i < 2; i++ {
 		cfg := metad.DefaultConfig()
 		cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfstest", t.TempDir(), false
+		ids[i].server(&cfg)
 		s, err := metad.New(cfg, kv)
 		if err != nil {
 			t.Fatal(err)
 		}
 		ol, _ := net.Listen("tcp", "127.0.0.1:0")
 		hl, _ := net.Listen("tcp", "127.0.0.1:0")
-		s.Serve(ol, hl)
+		s.Serve(s.WrapTLS(ol, hl))
 		srv = append(srv, s)
 		ops, htp = append(ops, ol.Addr().String()), append(htp, hl.Addr().String())
 	}
@@ -213,7 +215,8 @@ func TestAppendUploadFailsOverToAnotherMetad(t *testing.T) {
 		}
 	})
 	mk := func(id string, o, h []string) *Client {
-		c, err := New(Config{Metad: strings.Join(o, ","), HTTP: strings.Join(h, ","), Vol: "fo", Cache: t.TempDir(), ID: id, Mountpoint: "/x", ReqTimeout: 2 * time.Second})
+		c, err := New(Config{Metad: strings.Join(o, ","), HTTP: strings.Join(h, ","), Vol: "fo", Cache: t.TempDir(), ID: id, Mountpoint: "/x", ReqTimeout: 2 * time.Second,
+			TLS: pinsOf(ids...)})
 		if err != nil {
 			t.Fatal(err)
 		}

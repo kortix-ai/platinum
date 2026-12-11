@@ -304,7 +304,7 @@ func TestPeerLinkAlive(t *testing.T) {
 		w.WriteHeader(int(code.Load()))
 	}))
 	defer srv.Close()
-	l := newPeerLink(srv.URL)
+	l := newPeerLink(srv.URL, nil)
 	cs := &ChunkStore{}
 	l.join(cs)
 	for c, want := range map[int32]bool{404: true, 200: true, 503: false, 401: false} {
@@ -316,7 +316,7 @@ func TestPeerLinkAlive(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := ln.Addr().String()
 	ln.Close()
-	l = newPeerLink("http://" + addr)
+	l = newPeerLink("http://"+addr, nil)
 	l.join(cs)
 	if l.alive() {
 		t.Fatal("a refused connection is alive")

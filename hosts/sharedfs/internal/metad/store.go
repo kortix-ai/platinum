@@ -2,6 +2,7 @@ package metad
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -48,9 +49,12 @@ type ChunkStore struct {
 	fsync  bool
 	peer   string
 	client *http.Client
-	auth   func() string // the credential replica requests to the peer carry (Server.peerCred); nil = none
-	link   *peerLink     // the peer's state, shared by this node's stores (peerdown.go); nil: no peer
-	tmp    atomic.Uint64
+	// peerTLS: the pinned config an https:// peer is verified against
+	// (sfstls); org stores copy it from the base store
+	peerTLS *tls.Config
+	auth    func() string // the credential replica requests to the peer carry (Server.peerCred); nil = none
+	link    *peerLink     // the peer's state, shared by this node's stores (peerdown.go); nil: no peer
+	tmp     atomic.Uint64
 
 	s3         *S3
 	durability string // node | peer | s3
@@ -170,6 +174,12 @@ func (s *ChunkStore) verifiedRecently(sha string) bool {
 var ErrNotFound = errors.New("not found")
 
 func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
+	return newChunkStore(dir, fsync, peer, nil)
+}
+
+// newChunkStore is NewChunkStore whose peer requests (replica copies, reads,
+// the down prober) are verified against peerTLS when the peer is https://.
+func newChunkStore(dir string, fsync bool, peer string, peerTLS *tls.Config) (*ChunkStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -194,9 +204,10 @@ func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 	s := &ChunkStore{dir: dir, fsync: fsync, peer: strings.TrimRight(peer, "/"), durability: d,
 		ents: map[string]*centry{}, queued: map[string]bool{}, ups: map[string]*upState{}, waiters: map[string][]chan error{},
 		client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: peerDialer(),
-			MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}}}
+			MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second, TLSClientConfig: peerTLS, TLSHandshakeTimeout: peerDial.get()}},
+		peerTLS: peerTLS}
 	if s.peer != "" {
-		s.link = newPeerLink(s.peer)
+		s.link = newPeerLink(s.peer, peerTLS)
 	}
 	return s, nil
 }

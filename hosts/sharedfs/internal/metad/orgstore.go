@@ -86,7 +86,7 @@ func (g *orgStores) For(org string) (*ChunkStore, error) {
 // open makes org's store (g.mu held): its dir, S3 view and workers.
 func (g *orgStores) open(org string) (*ChunkStore, error) {
 	b := g.base
-	s, err := NewChunkStore(filepath.Join(g.dir, "o", org), b.fsync, b.peer)
+	s, err := newChunkStore(filepath.Join(g.dir, "o", org), b.fsync, b.peer, b.peerTLS)
 	if err != nil {
 		return nil, err
 	}

@@ -22,7 +22,9 @@
 # --peer IP pairs this metad with the one on the other box (its private IPv4):
 # METAD_ARGS gets -peer http://IP:7601, and every chunk PUT here is also stored
 # there before it is answered; the pair uploads each chunk to S3 once. Without
-# --peer no -peer is written, as before. Both boxes of a pair name each other
+# --peer no -peer is written, as before. With -tls-pins among the kept flags
+# (sharedfs TLS, docs/internal/sharedfs-deploy.md) the peer is -peer
+# https://IP:7601, verified against those pins. Both boxes of a pair name each other
 # and run the same -durability. A paired metad answers chunk PUTs 503 while
 # its peer is down (runbook, "Pair the metads"). Re-pairing or unpairing a box
 # whose env exists: --from-env that env itself, --force-env (the box's own
@@ -76,6 +78,17 @@ ENV=/etc/platinum/sharedfs-metad-fdb.env
 MARKER=/etc/platinum/sharedfs-metad-fdb.copied
 
 # --- the env file -----------------------------------------------------------------
+# peer_scheme FLAGS...: https when the flags pin the metads' TLS certificates
+# (-tls-pins): the peer's chunk port is then reached over TLS, as metad
+# requires of an -tls require node; else http, as before.
+peer_scheme() {
+  local tok
+  for tok in "$@"; do
+    case "$tok" in -tls-pins|-tls-pins=*) echo https; return ;; esac
+  done
+  echo http
+}
+
 # render_env SRC: the new env on stdout.
 render_env() {
   local src=$1 line args="" k v
@@ -101,13 +114,13 @@ render_env() {
     esac
   done
   printf 'METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster -listen %s:7600 -http %s:7601 -files %s:7602 -chunks %s/sharedfs/chunks -files-cache %s/sharedfs/files-cache -cache-max %s%s%s\n' \
-    "$PRIVATE_IP" "$PRIVATE_IP" "$PRIVATE_IP" "$DATA" "$DATA" "$CACHE_MAX" "${PEER:+ -peer http://$PEER:7601}" "${kept[*]:+ ${kept[*]}}"
+    "$PRIVATE_IP" "$PRIVATE_IP" "$PRIVATE_IP" "$DATA" "$DATA" "$CACHE_MAX" "${PEER:+ -peer $(peer_scheme "${kept[@]}")://$PEER:7601}" "${kept[*]:+ ${kept[*]}}"
 }
 
 new=$(mktemp); trap 'rm -f "$new"' EXIT
 render_env "$FROM_ENV" > "$new"
 grep -q '^SFS_FILES_TOKEN=.' "$new" || fdb_log "WARNING: no SFS_FILES_TOKEN in $FROM_ENV: the control plane's file API calls will be refused"
-[ -z "$PEER" ] || fdb_log "paired with the metad at $PEER (-peer http://$PEER:7601): that box must name this one ($PRIVATE_IP) and run the same -durability"
+[ -z "$PEER" ] || fdb_log "paired with the metad at $PEER ($(grep -o -- '-peer [^ ]*' "$new")): that box must name this one ($PRIVATE_IP) and run the same -durability"
 grep -q -- '-durability s3' "$new" || fdb_log "WARNING: METAD_ARGS has no '-durability s3': with node durability a chunk is on one metad's disk until uploaded (docs/internal/sharedfs-deploy.md)"
 mkdir -p "$(dirname "$ROOT$ENV")"
 if [ -f "$ROOT$ENV" ] && ! cmp -s "$new" "$ROOT$ENV"; then

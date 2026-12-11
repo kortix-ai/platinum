@@ -142,6 +142,30 @@ func sharedfsRunsWithoutCred(pid int) bool {
 	return sharedfsBinTakesCred()
 }
 
+// sharedfsRunsWithOtherTLS: the client pid's -tls-pins is not this host's
+// PT_SHAREDFS_TLS_PINS (a plaintext client after TLS was turned on, a TLS
+// one after it was turned off, or another pins file), and a client of the
+// current binary would be started with it.
+func sharedfsRunsWithOtherTLS(pid int) bool {
+	b, err := procCmdline(strconv.Itoa(pid))
+	if err != nil {
+		return false
+	}
+	have := ""
+	args := strings.Split(string(b), "\x00")
+	for i, a := range args {
+		if a == "-tls-pins" && i+1 < len(args) {
+			have = args[i+1]
+		} else if v, ok := strings.CutPrefix(a, "-tls-pins="); ok {
+			have = v
+		}
+	}
+	if have == sharedfsTLSPins {
+		return false
+	}
+	return sharedfsTLSPins == "" || sharedfsBinTakes("-tls-pins")
+}
+
 // sharedfsHandoverIfStale hands the volume over to a client of the current
 // binary (started with the credential argument) when its serving client
 // runs another binary or none.
@@ -183,6 +207,10 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 	// predates it) never presents one; metad refuses it once its -allow
 	// has "cred", so it is handed over to one that does
 	stale = stale || sharedfsRunsWithoutCred(oldPid)
+	// likewise a client whose TLS setting is not this host's: turning
+	// PT_SHAREDFS_TLS_PINS on (or off) moves every volume to a client that
+	// has it, with no remount
+	stale = stale || sharedfsRunsWithOtherTLS(oldPid)
 	if !stale && !force {
 		return errSharedfsNoHandover
 	}
@@ -205,7 +233,7 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 		// handover (still committing), or one an agent started before it
 		// restarted in the middle of a handover.
 		st, _, err := sharedfsStale(newPid)
-		if err != nil || st || !sharedfsMounted(to) {
+		if err != nil || st || sharedfsRunsWithOtherTLS(newPid) || !sharedfsMounted(to) {
 			k := fmt.Sprintf("%s/%d", volumeID, newPid)
 			sharedfsHandoverMu.Lock()
 			logged := sharedfsRetireLogged[k]

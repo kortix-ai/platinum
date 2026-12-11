@@ -22,6 +22,8 @@ package metad
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +42,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -89,6 +92,17 @@ type Config struct {
 	// SFS_TAIL_POLL_US default. Tests set it per server, so a test never
 	// writes a package variable a tailer goroutine is reading.
 	tailPoll time.Duration
+
+	// TLS (package sfstls, tls.go): TLSMode is Run's switch for the ops and
+	// chunk ports (the file API's listener takes it from its caller), TLS
+	// the server config and TLSCert its certificate (both nil when off).
+	// PeerTLS: the pinned client config an https:// Peer is verified
+	// against. TLSFiles: the file API listener's counters, shown in /stats.
+	TLSMode  sfstls.Mode
+	TLS      *tls.Config
+	TLSCert  *x509.Certificate
+	PeerTLS  *tls.Config
+	TLSFiles *sfstls.Stats
 }
 
 func DefaultConfig() Config {
@@ -135,6 +149,8 @@ type Server struct {
 	peerMu  sync.Mutex // peerTok, peerAt: this metad's credential on its peer (peerCred)
 	peerTok string
 	peerAt  time.Time
+
+	tlsOps, tlsHTTP sfstls.Stats // Run's wrapped ports (tls.go)
 }
 
 func New(cfg Config, kv KV) (*Server, error) {
@@ -144,7 +160,10 @@ func New(cfg Config, kv KV) (*Server, error) {
 	if cfg.Prefix == "" {
 		cfg.Prefix = "sfs"
 	}
-	cs, err := NewChunkStore(cfg.Chunks, cfg.Fsync, cfg.Peer)
+	if err := checkPeerTLS(cfg); err != nil {
+		return nil, err
+	}
+	cs, err := newChunkStore(cfg.Chunks, cfg.Fsync, cfg.Peer, cfg.PeerTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -360,6 +379,7 @@ func Run(cfg Config) error {
 		return err
 	}
 	opsLn, httpLn = WrapAllow(opsLn, allow, "ops"), WrapAllow(httpLn, allow, "http")
+	opsLn, httpLn = s.WrapTLS(opsLn, httpLn)
 	accessMode := "off"
 	if s.keys != nil {
 		accessMode = "credential checked, uncredentialed admitted"
@@ -367,8 +387,8 @@ func Run(cfg Config) error {
 			accessMode = "credential required"
 		}
 	}
-	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s store=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q",
-		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, s.storeID, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode)
+	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s store=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q tls=%s",
+		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, s.storeID, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode, s.tlsDesc())
 	s.Serve(opsLn, httpLn)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -507,6 +527,7 @@ func (s *Server) Stats() map[string]any {
 		"access":    s.stats.access.out(),
 		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
 		"store_refused": s.stats.storeRefused.Load(),
+		"tls":           s.tlsOut(),
 	}
 	if _, ok := s.kv.(*pgKV); ok {
 		out["pg"] = PgStats()

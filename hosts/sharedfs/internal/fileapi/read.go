@@ -22,6 +22,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
@@ -76,6 +77,9 @@ func (a *API) dialOpt(vol, at string, create bool, mode string) (*sess, error) {
 // client id.
 func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string) (*sess, error) {
 	nc, err := net.DialTimeout("tcp", a.cfg.Metad, 5*time.Second)
+	if err == nil && a.cfg.TLS != nil {
+		nc, err = sfstls.Client(nc, a.cfg.TLS, 5*time.Second)
+	}
 	if err != nil {
 		return nil, err
 	}

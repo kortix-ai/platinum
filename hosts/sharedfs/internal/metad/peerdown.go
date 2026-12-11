@@ -2,6 +2,7 @@ package metad
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log"
 	"net"
@@ -104,9 +105,14 @@ type peerLink struct {
 	switches, backs, soloPuts, probes atomic.Int64
 }
 
-func newPeerLink(peer string) *peerLink {
-	return &peerLink{url: peer, client: &http.Client{Timeout: peerDial.get() + time.Second,
-		Transport: &http.Transport{DialContext: peerDialer(), MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second}}}
+func newPeerLink(peer string, peerTLS *tls.Config) *peerLink {
+	timeout := peerDial.get() + time.Second
+	if peerTLS != nil {
+		timeout += peerDial.get() // the handshake's round trip on top of the connect
+	}
+	return &peerLink{url: peer, client: &http.Client{Timeout: timeout,
+		Transport: &http.Transport{DialContext: peerDialer(), MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second,
+			TLSClientConfig: peerTLS, TLSHandshakeTimeout: peerDial.get()}}}
 }
 
 func peerDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {

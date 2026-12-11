@@ -72,6 +72,13 @@ var (
 	sharedfsKickC = make(chan struct{}, 1)
 )
 
+// sharedfsTLSPins: a pins file (PEM, the lane's metad certificates). Set,
+// every client this host starts speaks only TLS verified against it to
+// metad, and a client running without it (or with another file) is handed
+// over to one that has it (sharedfs_handover.go). Unset, clients speak
+// plaintext, as before.
+var sharedfsTLSPins = strings.TrimSpace(os.Getenv("PT_SHAREDFS_TLS_PINS"))
+
 // sharedfsDefaultCacheMB: each client's metadata cache budget when
 // PT_SHAREDFS_CACHE_MB is unset: 1/64 of the host's memory, at least 256
 // MiB and at most 4 GiB. One client serves every sandbox of its volume on
@@ -425,7 +432,11 @@ func sharedfsStartSlot(volumeID, slot string) error {
 		"-cache", cache,
 		"-id", id,
 		"-cache-mb", strconv.Itoa(sharedfsCacheMB)}
-	args = append(append(args, sharedfsCredArgs(volumeID)...), root)
+	tlsArgs, err := sharedfsTLSArgs()
+	if err != nil {
+		return err
+	}
+	args = append(append(append(args, sharedfsCredArgs(volumeID)...), tlsArgs...), root)
 	cmd := exec.Command(sharedfsBin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// Its own session: an agent restart (KillMode=process) leaves it serving.

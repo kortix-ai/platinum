@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
@@ -44,8 +46,11 @@ func init() {
 }
 
 // hcli: the wire client of these commands; never creates a volume.
-func hdial(addr, vol, at string) (*mcli, error) {
+func hdial(addr string, tc *tls.Config, vol, at string) (*mcli, error) {
 	nc, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err == nil && tc != nil {
+		nc, err = sfstls.Client(nc, tc, 5*time.Second)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -122,21 +127,39 @@ func (c *mcli) resolve(p string) (uint64, string, error) {
 }
 
 type histFlags struct {
-	metad, http, vol string
+	metad, http, vol, pins string
+	tc                     *tls.Config // from pins (load)
+	hc                     *http.Client
 }
 
 func (h *histFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&h.metad, "metad", "127.0.0.1:7600", "metad ops addr")
 	fs.StringVar(&h.http, "http", "", "metad chunk HTTP addr (default: metad host:7601)")
 	fs.StringVar(&h.vol, "vol", "", "volume")
+	fs.StringVar(&h.pins, "tls-pins", os.Getenv("PT_SHAREDFS_TLS_PINS"), "pins file (PEM, the metads' certificates): talk to metad over TLS verified against it (default $PT_SHAREDFS_TLS_PINS)")
+}
+
+// load reads -tls-pins after the flags are parsed.
+func (h *histFlags) load() error {
+	h.hc = &http.Client{Timeout: 60 * time.Second}
+	if h.pins == "" {
+		return nil
+	}
+	tc, err := sfstls.LoadPins(h.pins)
+	if err != nil {
+		return err
+	}
+	h.tc = tc
+	h.hc.Transport = &http.Transport{TLSClientConfig: tc, TLSHandshakeTimeout: 10 * time.Second}
+	return nil
 }
 
 func (h *histFlags) httpBase() string {
 	if h.http != "" {
-		return "http://" + h.http
+		return sfstls.HTTPBase(h.http, h.tc != nil)
 	}
 	host, _, _ := net.SplitHostPort(h.metad)
-	return "http://" + net.JoinHostPort(host, "7601")
+	return sfstls.HTTPBase(net.JoinHostPort(host, "7601"), h.tc != nil)
 }
 
 func runVersions(args []string) error {
@@ -145,10 +168,13 @@ func runVersions(args []string) error {
 	h.bind(fs)
 	withSha := fs.Bool("sha", false, "also read each version and print its sha256")
 	fs.Parse(args)
+	if err := h.load(); err != nil {
+		return err
+	}
 	if fs.NArg() != 1 || h.vol == "" {
 		return fmt.Errorf("usage: sharedfs versions -metad A -vol V [-sha] PATH")
 	}
-	c, err := hdial(h.metad, h.vol, "")
+	c, err := hdial(h.metad, h.tc, h.vol, "")
 	if err != nil {
 		return err
 	}
@@ -199,7 +225,7 @@ func typeName(t string) string {
 }
 
 func (h *histFlags) fileSha(at string, dir uint64, name string) (string, error) {
-	s, err := hdial(h.metad, h.vol, at)
+	s, err := hdial(h.metad, h.tc, h.vol, at)
 	if err != nil {
 		return "", err
 	}
@@ -265,13 +291,11 @@ func (h *histFlags) copyFile(s *mcli, in *wire2.Inode, w io.Writer) error {
 	return nil
 }
 
-var histHTTP = &http.Client{Timeout: 60 * time.Second}
-
 func (h *histFlags) getChunk(sha string) ([]byte, error) {
 	var last error
 	for try := 0; try < 5; try++ {
 		req, _ := http.NewRequestWithContext(context.Background(), "GET", h.httpBase()+"/chunk/"+sha, nil)
-		resp, err := histHTTP.Do(req)
+		resp, err := h.hc.Do(req)
 		if err == nil {
 			b, rerr := io.ReadAll(resp.Body)
 			resp.Body.Close()
@@ -302,7 +326,7 @@ func (h *histFlags) readPoint(at, path string) (string, error) {
 	} else if t, err = time.Parse(time.RFC3339Nano, at); err != nil {
 		return "", fmt.Errorf("-at %q: not a stamp, an RFC 3339 time or a duration", at)
 	}
-	c, err := hdial(h.metad, h.vol, "")
+	c, err := hdial(h.metad, h.tc, h.vol, "")
 	if err != nil {
 		return "", err
 	}
@@ -330,7 +354,7 @@ func (h *histFlags) readPoint(at, path string) (string, error) {
 func (h *histFlags) clockPoint(c *mcli, t time.Time) (string, error) {
 	var err error
 	if c == nil {
-		if c, err = hdial(h.metad, h.vol, ""); err != nil {
+		if c, err = hdial(h.metad, h.tc, h.vol, ""); err != nil {
 			return "", err
 		}
 		defer c.nc.Close()
@@ -348,6 +372,9 @@ func runRestore(args []string) error {
 	h.bind(fs)
 	atArg := fs.String("at", "", "read point: stamp (from sharedfs versions), RFC 3339 time, or age (e.g. 10m)")
 	fs.Parse(args)
+	if err := h.load(); err != nil {
+		return err
+	}
 	if fs.NArg() != 2 || h.vol == "" || *atArg == "" {
 		return fmt.Errorf("usage: sharedfs restore -metad A -vol V -at STAMP|TIME|AGO PATH DEST")
 	}
@@ -355,7 +382,7 @@ func runRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	s, err := hdial(h.metad, h.vol, at)
+	s, err := hdial(h.metad, h.tc, h.vol, at)
 	if err != nil {
 		return fmt.Errorf("read point %s: %v", at, err)
 	}

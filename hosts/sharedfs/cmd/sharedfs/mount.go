@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
@@ -62,6 +63,7 @@ func runMount(args []string) error {
 	fs.IntVar(&c.MaxBackground, "max-background", 0, "FUSE max_background (default 64)")
 	fs.DurationVar(&c.SpinRead, "spin", 0, "FUSE reader spins this long on a non-blocking read before blocking (0 = block)")
 	credFile := fs.String("cred", "", "file holding the control plane's credential for the volume (re-read when it changes; the nonce metad accepted is written to <cache>/cred.applied)")
+	tlsPins := fs.String("tls-pins", "", "pins file (PEM, the metads' certificates): every connection to metad is TLS verified against it, never plaintext")
 	fs.Parse(args)
 	c.CacheBytes <<= 20
 	if fs.NArg() != 1 || c.Vol == "" {
@@ -76,6 +78,13 @@ func runMount(args []string) error {
 	}
 	if c.Cache == "" {
 		c.Cache = fmt.Sprintf("/var/platinum/sharedfs/cache/%s-%s", c.Vol, baseName(c.Mountpoint))
+	}
+	if *tlsPins != "" {
+		tc, err := sfstls.LoadPins(*tlsPins)
+		if err != nil {
+			return err
+		}
+		c.TLS = tc
 	}
 	if *credFile != "" {
 		c.Cred = client2.CredFile(*credFile)

@@ -96,7 +96,7 @@ func (k *conn) dial() error {
 	addrs := wire.Addrs(cfg.Metad) // comma list = failover set
 	idx := int(k.ai.Load() % int64(len(addrs)))
 	addr := addrs[idx]
-	nc, err := wire.DialTuned(addr, 5*time.Second)
+	nc, err := wire.Dial(addr, 5*time.Second, cfg.TLS)
 	if err != nil {
 		k.ai.Add(1)
 		return err
