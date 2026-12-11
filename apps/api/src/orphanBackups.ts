@@ -169,6 +169,26 @@ export function backupPrefixesFor(cfg: { prefix: string }, reportedKeys: Iterabl
   return [...out];
 }
 
+/** One text[] bind parameter, every element quoted and escaped (as reconciler.ts textArray). A JS array
+ *  spliced straight into drizzle's sql`` becomes a parenthesized list, `($1, $2)`: a row, which Postgres refuses
+ *  to cast to text[] ("cannot cast type record to text[]") as soon as there are two ids. */
+const textArrayLiteral = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
+
+/** The one org each sandbox id was billed to, or null when it was billed to several (never guessed). Ids with
+ *  no billing row are absent from the map. */
+export async function billedOrgOf(ids: string[]): Promise<Map<string, string | null>> {
+  const orgOf = new Map<string, string | null>();
+  if (!ids.length) return orgOf;
+  const owners = await db.execute(sql`
+    SELECT sandbox_id, array_agg(DISTINCT org_id) AS orgs
+      FROM billing_events WHERE sandbox_id = ANY(${textArrayLiteral(ids)}::text[]) GROUP BY sandbox_id`) as any[];
+  for (const r of owners) {
+    const orgs = (r.orgs ?? []) as string[];
+    orgOf.set(r.sandbox_id as string, orgs.length === 1 ? orgs[0] : null);
+  }
+  return orgOf;
+}
+
 /**
  * List the bucket, diff against the DB, and record what has no row. Idempotent:
  * re-seeing an orphan only moves last_seen_at, so the retention clock is set by
@@ -193,15 +213,7 @@ export async function scanOrphanBackups(): Promise<{ scanned: number; orphans: n
   // deletion ledger on both ids where both exist, and no sandbox_id anywhere in
   // the table is billed to more than one org. An id that IS ambiguous stays
   // NULL here and is refused by adopt rather than guessed.
-  const ids = orphans.map(o => o.sandboxId);
-  const owners = await db.execute(sql`
-    SELECT sandbox_id, array_agg(DISTINCT org_id) AS orgs
-      FROM billing_events WHERE sandbox_id = ANY(${ids}::text[]) GROUP BY sandbox_id`) as any[];
-  const orgOf = new Map<string, string | null>();
-  for (const r of owners) {
-    const orgs = (r.orgs ?? []) as string[];
-    orgOf.set(r.sandbox_id as string, orgs.length === 1 ? orgs[0] : null);
-  }
+  const orgOf = await billedOrgOf(orphans.map(o => o.sandboxId));
 
   let firstSeen = 0;
   for (const o of orphans) {
