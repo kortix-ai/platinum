@@ -111,6 +111,20 @@ describe('through the re-notify gate', () => {
 });
 
 describe('globalReplicationCheck', () => {
+  test('a failed state read skips the tick instead of overwriting the episode with an empty state', async () => {
+    let calls = 0;
+    const sql = (() => { calls++; throw new Error('region_state read refused'); }) as any;
+    const g = Object.assign(async () => [], { end: async () => {} }) as any;
+    const err = console.error;
+    console.error = () => {};
+    try {
+      const alerts = await globalReplicationCheck(sql, { globalUrl: 'postgres://home/x', ownUrl: 'postgres://here/y',
+        readSubscriptions: async () => [usEast], openGlobal: () => g });
+      expect(alerts).toEqual([]);
+    } finally { console.error = err; }
+    expect(calls).toBe(1); // the read; no save followed
+  });
+
   test('the home region and single-region lanes are not checked', async () => {
     let touched = 0;
     const sql = new Proxy(() => {}, { apply() { touched++; throw new Error('queried'); }, get() { touched++; throw new Error('queried'); } }) as any;

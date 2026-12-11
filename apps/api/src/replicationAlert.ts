@@ -102,7 +102,7 @@ export function replicationTick(prev: ReplicationState, subs: SubscriptionRow[] 
   if (hard && hardForMs >= stuckForMs) { reason = hard; downForMs = hardForMs; }
   else if (stuckForMs > 0) {
     reason = `slot ${slot!.slot_name} has confirmed no progress for ${Math.round(stuckForMs / 60_000)} min while ${lag} bytes `
-      + 'of WAL wait behind it: its apply worker is not applying (an apply error loop?)';
+      + 'of WAL wait behind it: its apply worker is failing on every start, or one very large transaction is still applying';
     downForMs = stuckForMs;
   }
 
@@ -144,13 +144,15 @@ async function within<T>(p: () => Promise<T>, ms: number): Promise<T | null> {
   finally { clearTimeout(timer); }
 }
 
-export async function loadReplicationState(sql: postgres.Sql): Promise<ReplicationState> {
+/** null = the read failed: the caller skips the tick rather than overwrite the
+ *  real state (its episode count and down-since) with an empty one. */
+export async function loadReplicationState(sql: postgres.Sql): Promise<ReplicationState | null> {
   try {
     const [row] = await sql<{ value: Partial<ReplicationState> }[]>`SELECT value FROM region_state WHERE key = ${REPLICATION_STATE_KEY}`;
     return { ...emptyReplicationState(), ...(row?.value ?? {}) };
   } catch (e) {
     console.error('[alert-cron] replication state read failed:', (e as Error)?.message ?? e);
-    return emptyReplicationState();
+    return null;
   }
 }
 
@@ -195,6 +197,7 @@ export async function globalReplicationCheck(sql: postgres.Sql, deps: Replicatio
       slots = await within(() => publisherQuery(gg), timeoutMs);
     } catch { slots = null; }
     const prev = await loadReplicationState(sql);
+    if (prev === null) return [];
     const t = replicationTick(prev, [...subs], slots ? [...slots] : null, (deps.now ?? Date.now)());
     await saveReplicationState(sql, t.state);
     if (t.reason) console.log(`[alert-cron] global replication down for ${Math.round(t.downForMs / 1000)} s: ${t.reason}`);
