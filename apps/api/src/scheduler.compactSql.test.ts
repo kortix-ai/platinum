@@ -86,10 +86,14 @@ describe('stripSqlLineComments', () => {
     expect(stripSqlLineComments(parts)).toEqual(['SELECT 1\n  , ', ' AS x\nFROM t']);
   });
 
-  test('leaves -- inside quoted text alone', () => {
-    expect(stripSqlLineComments(["SELECT '--not a comment' AS \"a--b\", $q$ -- kept $q$ -- gone\n"]))
-      .toEqual(["SELECT '--not a comment' AS \"a--b\", $q$ -- kept $q$\n"]);
-    expect(stripSqlLineComments(["SELECT 'it''s -- kept' -- gone"])).toEqual(["SELECT 'it''s -- kept'"]);
+  test('leaves -- and blanks inside quoted text alone', () => {
+    expect(stripSqlLineComments(["SELECT '--not a comment' AS \"a--b\", 'x  ' AS y -- gone\n"]))
+      .toEqual(["SELECT '--not a comment' AS \"a--b\", 'x  ' AS y\n"]);
+    expect(stripSqlLineComments(["SELECT 'it''s -- kept' -- gone"])).toEqual(["SELECT 'it''s -- kept' "]);
+  });
+
+  test('keeps the blanks at the end of the last line, where the next interpolation may follow', () => {
+    expect(stripSqlLineComments(['x = 1 -- c\n  OR x = 2 ', 'AND y'])).toEqual(['x = 1\n  OR x = 2 ', 'AND y']);
   });
 
   test('refuses (null) when an interpolation falls inside a comment or quoted text, or a quote is left open', () => {
@@ -98,10 +102,18 @@ describe('stripSqlLineComments', () => {
     expect(stripSqlLineComments(["SELECT 'open -- x\n"])).toBeNull();
   });
 
-  test('refuses (null) text it does not read: a block comment, a backslash, an E\'\' string', () => {
+  test('refuses (null) text it does not read', () => {
+    // A block comment, a backslash, an E'' string.
     expect(stripSqlLineComments(['SELECT 1 /* a -- b */ + 2 -- c\n'])).toBeNull();
     expect(stripSqlLineComments(["SELECT 'a\\' -- b\n"])).toBeNull();
     expect(stripSqlLineComments(["SELECT E'it\\'s' -- b\n"])).toBeNull();
+    // A `$`: a dollar quote, or one in an identifier.
+    expect(stripSqlLineComments(['SELECT $q$ -- kept $q$ -- gone\n'])).toBeNull();
+    expect(stripSqlLineComments(["SELECT 1 AS x$a$, ' $a$ -- ' AS v -- c\n"])).toBeNull();
+    // A carriage return (it ends a comment in Postgres).
+    expect(stripSqlLineComments(['SELECT 1 -- c\r, 2 AS v\n'])).toBeNull();
+    // A line break inside quoted text (blank-line removal must never reach a value).
+    expect(stripSqlLineComments(["SELECT 'a  \n\nb' AS v -- c\n"])).toBeNull();
   });
 
   test('a template without comments comes back as it was', () => {

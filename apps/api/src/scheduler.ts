@@ -889,27 +889,39 @@ function placementMetadata(preferTemplateDir: string | null): SQL {
  * ahead of them, spent 139-159 ms in the reservation and 24-33 ms in the
  * admission statement beside it.
  *
- * Sent without its comments the pick is 2.8-3.9 KB, so the driver keeps its types
- * and warm-on-open can prepare it: the reservation is BEGIN through COMMIT in one
- * round trip on every connection, as on a warm one (scheduler.compactSql.int.test.ts:
- * 1 round trip against 3 on a new connection). Only comments, trailing blanks and
- * blank lines are left out; the statements, their parameters and their locks are
- * unchanged (scheduler.compactSql.test.ts renders every variant both ways).
+ * Sent without its comments the pick is 2.8-3.9 KB, so the driver keeps its types:
+ * the reservation is BEGIN through COMMIT in one round trip on every connection, as
+ * on a warm one (scheduler.compactSql.int.test.ts: 1 round trip against 3 on a new
+ * connection). Only comments, trailing blanks and blank lines are left out; the
+ * statements, their parameters and their locks are unchanged
+ * (scheduler.compactSql.test.ts renders every variant both ways).
+ *
+ * Under the limit the pick also joins warm-on-open's list, as the create's other
+ * statements already are (db/warmOnOpen.ts: run inside a transaction, pinned by a
+ * create): a new request connection prepares it before its first query instead of on
+ * its first reservation. That is server memory for each connection's life (a few
+ * hundred KB for a prepared pick, which a connection that reserves holds anyway) and
+ * a few ms more of warm-up per new connection; the round trip saved comes from the
+ * remembered types alone. Watch [db.warm] when turning the flag on.
  */
 const compactTemplates = new WeakMap<TemplateStringsArray, readonly string[]>();
 
 /**
- * A template's static parts without their `--` line comments and the blank lines
- * they leave, or null when that is not certain to be the same SQL: a comment or
- * quoted text that an interpolation falls inside, quoted text left open, or text
- * this scanner does not read (a block comment, a backslash, an E'' string).
- * Quoted strings ('..', ".." and $tag$..$tag$) are copied as they are.
+ * A template's static parts without their `--` line comments, the blanks those
+ * leave at line ends and the lines they leave blank; or null when that is not
+ * certain to be the same SQL. It refuses anything it does not read: a block
+ * comment, a backslash, an E'' string, a `$` (static SQL here has no dollar
+ * quotes; parameters are not in the static parts), a carriage return, quoted text
+ * that holds a line break, is left open or has an interpolation inside, and a
+ * comment with an interpolation inside. So every blank it removes is outside
+ * quoted text, and quoted strings ('..' and "..") are copied as they are. The last
+ * line, which may run into the next interpolation, keeps its trailing blanks.
  */
 export function stripSqlLineComments(parts: readonly string[]): string[] | null {
   const SEP = '\u0000';
   const s = parts.join(SEP);
   if (!s.includes('--')) return [...parts];
-  if (s.includes('/*') || s.includes('\\') || /(^|[^A-Za-z0-9_])[Ee]'/.test(s)) return null;
+  if (/\/\*|\\|\$|\r|(^|[^A-Za-z0-9_])[Ee]'/.test(s)) return null;
   let out = '';
   let i = 0;
   while (i < s.length) {
@@ -924,8 +936,7 @@ export function stripSqlLineComments(parts: readonly string[]): string[] | null 
     if (c === "'" || c === '"') {
       let j = i + 1;
       for (;;) {
-        if (j >= s.length) return null;
-        if (s[j] === SEP) return null;
+        if (j >= s.length || s[j] === SEP || s[j] === '\n') return null;
         if (s[j] === c) { if (s[j + 1] === c) { j += 2; continue; } break; }
         j++;
       }
@@ -933,21 +944,15 @@ export function stripSqlLineComments(parts: readonly string[]): string[] | null 
       i = j + 1;
       continue;
     }
-    if (c === '$') {
-      const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(s.slice(i, i + 64));
-      if (tag) {
-        const close = s.indexOf(tag[0], i + tag[0].length);
-        if (close < 0 || s.slice(i, close).includes(SEP)) return null;
-        out += s.slice(i, close + tag[0].length);
-        i = close + tag[0].length;
-        continue;
-      }
-    }
     out += c;
     i++;
   }
-  const lines = out.split('\n').map((l) => l.replace(/[ \t]+$/, ''));
-  const kept = lines.filter((l, k) => l.trim() !== '' || k === 0 || k === lines.length - 1).join('\n');
+  const lines = out.split('\n');
+  const last = lines.length - 1;
+  const kept = lines
+    .map((l, k) => (k < last ? l.replace(/[ \t]+$/, '') : l))
+    .filter((l, k) => l.trim() !== '' || k === 0 || k === last)
+    .join('\n');
   const back = kept.split(SEP);
   return back.length === parts.length ? back : null;
 }
