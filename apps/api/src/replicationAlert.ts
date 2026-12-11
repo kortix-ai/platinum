@@ -95,6 +95,9 @@ export function failoverGaps(subs: SubscriptionRow[] | null, slots: SlotRow[] | 
   if (!subs || subs.length !== 1 || !slots) return [];
   const slot = slots.find((p) => p.slot_name === subs[0].slot);
   if (!slot) return [];
+  // Postgres 16 has no failover slots at all (no column, no setting): nothing to fix, so nothing to say.
+  // A home whose settings read failed still reports a slot that says failover = false.
+  if (slot.failover == null && settings?.sync_replication_slots == null) return [];
   const gaps: string[] = [];
   if (slot.failover === false) gaps.push(`slot ${slot.slot_name} has failover = false`);
   for (const name of ['sync_replication_slots', 'hot_standby_feedback'] as const) {

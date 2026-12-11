@@ -109,11 +109,12 @@ describe('failoverGaps', () => {
   test('the slot marked failover but the parameters off is still not safe', () => {
     expect(failoverGaps([usEast], [safe], { ...on, sync_replication_slots: 'off' })).toEqual(['sync_replication_slots = off']);
   });
-  test('Postgres 16 (no failover column, no sync_replication_slots) is not reported', () => {
-    expect(failoverGaps([usEast], [slot(true, '0/1', 0)], { sync_replication_slots: null, hot_standby_feedback: 'off' }))
-      .toEqual(['hot_standby_feedback = off']);
-    expect(failoverGaps([usEast], [{ ...slot(true, '0/1', 0), failover: null }], { sync_replication_slots: null, hot_standby_feedback: null }))
-      .toEqual([]);
+  test('Postgres 16 (no failover column, no sync_replication_slots) is not reported, whatever hot_standby_feedback says', () => {
+    expect(failoverGaps([usEast], [slot(true, '0/1', 0)], { sync_replication_slots: null, hot_standby_feedback: 'off' })).toEqual([]);
+    expect(failoverGaps([usEast], [{ ...slot(true, '0/1', 0), failover: null }], null)).toEqual([]);
+  });
+  test('a 17+ home whose settings read failed still reports a slot that is not a failover slot', () => {
+    expect(failoverGaps([usEast], [{ ...safe, failover: false }], null)).toEqual(['slot pt_us_east has failover = false']);
   });
   test('a missing slot, an unread home database or no single subscription is left to the down check', () => {
     expect(failoverGaps([usEast], [], on)).toEqual([]);

@@ -173,7 +173,12 @@ When it fires:
    and `failover = true`. A recreated slot alone streams only new changes, which
    is why it reloads instead. On 2026-12-11 it took 438 s for 4.66 GB with no
    read outage. `infra/scripts/global-replication-repair.selftest.sh` runs it
-   end to end against a throwaway Postgres 18.
+   end to end against a throwaway Postgres 18. It covers a table that does not
+   match, an abort after the detach followed by a rerun, and inserts, updates
+   and deletes made while the slot was gone. If an abort happens after the
+   detach, the subscription's conninfo stays in `/var/tmp/pt_repl_repair/subconn`
+   (mode 0600) for the rerun. The script removes it once the subscription exists
+   again.
 
 ### Surviving a failover
 
@@ -196,6 +201,13 @@ alert-cron tick checks all three, and the warning
 Postgres 16 there is neither the column nor the setting, so nothing is
 reported there. After the parameters change, confirm that a standby holds the
 slot with `synced = true`.
+
+Not covered: Postgres also recommends `synchronized_standby_slots` on the
+primary, so that a subscriber never applies a change the promoted standby has
+not received yet. PlanetScale does not list it, and neither the alert nor this
+runbook checks it. Without it, a failover can leave us-east holding a few
+changes that the new primary lost. Those rows are corrected the next time they
+change, or by the repair above.
 
 The catalogue is global, so anything that walks it and hands hosts work must apply the residency rule the create path applies (`templateResidency.residencySql`): the prewarm pass and the on-demand materializer did not, and the US host was ordered to materialize Frankfurt-only templates every ~11 s (322 failures in the 30 min before the fix, 0 after). The seed baker checks `residencyFor` before baking.
 
