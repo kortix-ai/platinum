@@ -2013,6 +2013,17 @@ function execReplyCut(): { error: string; code: 'exec_reply_cut'; retryable: fal
 // (RpcReplyTooLarge): the command ran and its output does not fit, which is
 // neither a lost dial nor a null "exec failed", so the caller says what it is
 // (run-code: execOutputTooLarge; find/grep/replace: apiOnError's 413).
+/** Stderr that says only that `interp` could not be run: empty (the guest's own exec failed), or env(1)'s
+ *  one line about it. A script that ran and exited 127 prints something else. */
+export function interpreterMissingStderr(stderr: string, interp: string): boolean {
+  const t = stderr.trim();
+  if (!t) return true;
+  if (t.includes('\n')) return false;
+  const q = `['\u2018\u2019"]?`;
+  const name = interp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^(?:/usr/bin/)?env: ${q}${name}${q}: No such file or directory$`).test(t);
+}
+
 async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number, deadlineAt?: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
   try { return await execInvm(sandboxId, cmd, timeoutMs); }
   catch (err) {
@@ -12918,9 +12929,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // 127 with no output is how a missing interpreter looks from here (the
     // guest could not exec it, so nothing ran to print anything). Confirm it
     // with one cheap probe — a script can exit 127 too — and say so, instead
-    // of handing back an empty stderr to guess from.
+    // of handing back an empty stderr to guess from. When the sandbox has env
+    // vars, env(1) runs first and prints its own one line about the missing
+    // program ("env: 'node': No such file or directory", pt-base), which hid
+    // the case on every sandbox with env set: that line counts as no output.
     const interp = lang === 'python' ? 'python3' : lang === 'node' ? 'node' : 'bash';
-    if (exit_code === 127 && !result.stdout && !String(result.stderr ?? '').trim()) {
+    if (exit_code === 127 && !result.stdout && interpreterMissingStderr(String(result.stderr ?? ''), interp)) {
       const probe = await execInvmRetry(sbx.id, ['sh', '-c', `command -v ${interp}`], 5000, deadlineAt).catch(() => null);
       if (probe && (probe.exit_code ?? (probe.ok ? 0 : 1)) !== 0) {
         const msg = `${interp} is not installed in this sandbox's template`;
