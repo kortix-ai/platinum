@@ -12,7 +12,7 @@ awk '/^carry_keys\(\) \{/{p=1} p{print} p&&/^EDGE_CARRY=/{exit}' scripts/host-in
 sed -e "s|/etc/platinum/host.env|$W/host.env|g" -e "s|/etc/platinum/edge-proxy.env|$W/edge-proxy.env|g" "$W/block.sh" > "$W/run.sh"
 printf 'echo "HOST<<$HOST_CARRY>>"\necho "EDGE<<$EDGE_CARRY>>"\n' >> "$W/run.sh"
 run() { env -u PT_BUILD_USERNS -u PT_BUILD_ROOTLESS -u PT_CH_PRIVDROP -u PT_CH_UID -u PT_CH_UID_PER_VM -u PT_VM_NET_MBPS -u PT_VM_DISK_MBPS -u PT_VM_DISK_IOPS -u EDGE_PEER_GATE -u EDGE_TRUSTED_PEERS \
-  -u PT_GUEST_RAM_THP -u PT_GUEST_CMDLINE_EXTRA -u PT_TEMPLATE_COMPACTION -u PT_RESUME_SYNC_WARM_HOT -u PT_RESUME_READAHEAD_AFTER_READY -u PT_RESTORE_PRELAUNCH -u PT_FLEET_PROFILE \
+  -u PT_GUEST_RAM_THP -u PT_GUEST_CMDLINE_EXTRA -u PT_TEMPLATE_COMPACTION -u PT_RESUME_SYNC_WARM_HOT -u PT_RESUME_READAHEAD_AFTER_READY -u PT_RESTORE_PRELAUNCH -u PT_GUEST_SRSO_MICROCODE -u PT_FLEET_PROFILE \
   "$@" bash -euo pipefail "$W/run.sh"; }
 # The carry rules on their own, without the fleet profile filling the gaps (cases 2-4).
 run0() { run PT_FLEET_PROFILE=0 "$@"; }
@@ -83,6 +83,15 @@ out=$(run PT_VM_NET_MBPS=100)
 grep -qF 'PT_CH_PRIVDROP=0' <<<"$out" && grep -qF 'PT_GUEST_RAM_THP=0' <<<"$out" && pass "a host's explicit 0 survives the profile" || fail "explicit 0 overridden: $out"
 grep -qF 'PT_VM_NET_MBPS=100' <<<"$out" && ! grep -qF 'PT_VM_NET_MBPS=500' <<<"$out" && pass "the installer env beats the profile" || fail "env lost to the profile: $out"
 rm -f "$W/host.env"
+
+# 7b) the guest SRSO flag (hosts/host-agent guest_srso.go) survives a reinstall, and the
+#     fleet profile never turns it on: it is a per-host product choice, off by default
+printf 'ADMIN_TOKEN=t\nPT_GUEST_SRSO_MICROCODE=1\n' > "$W/host.env"
+out=$(run0)
+grep -qxF 'HOST<<PT_GUEST_SRSO_MICROCODE=1>>' <<<"$out" && pass "a reinstall keeps PT_GUEST_SRSO_MICROCODE" || fail "PT_GUEST_SRSO_MICROCODE lost: $out"
+rm -f "$W/host.env"
+out=$(run)
+! grep -qF 'PT_GUEST_SRSO_MICROCODE' <<<"$out" && pass "the fleet profile leaves PT_GUEST_SRSO_MICROCODE unset" || fail "profile set PT_GUEST_SRSO_MICROCODE: $out"
 
 # 8) PT_FLEET_PROFILE=0 installs without it
 out=$(run0)

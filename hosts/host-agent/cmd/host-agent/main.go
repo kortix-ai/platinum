@@ -8064,7 +8064,7 @@ func guestCmdlineExtra() string {
 // startVM for why each token is there.
 func guestKernelCmdline(netCmdline string, lim vmRateLimits) string {
 	return "console=ttyS0 " + guestQuietArg() + "root=/dev/vda rw " + guestPanicArg() +
-		" clocksource=kvm-clock" + guestAsyncPFArg() + guestInitcallBlacklist + " init=/sbin/pt-init " + netCmdline +
+		" clocksource=kvm-clock" + guestAsyncPFArg() + guestSRSOArg() + guestInitcallBlacklist + " init=/sbin/pt-init " + netCmdline +
 		guestSysctlArgs(lim) + guestCmdlineExtra()
 }
 
