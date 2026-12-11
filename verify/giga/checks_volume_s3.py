@@ -344,3 +344,35 @@ def s3_public_read(ctx):
             vols.cleanup()
     if bad:
         raise Fail("; ".join(bad))
+
+
+@check("volume.s3.alert_counters", "volume", kind="correctness")
+def s3_alert_counters(ctx):
+    """The volume S3 API counts what it answers for alerting (alert-cron's vol_s3_5xx_rate and
+    vol_s3_latency_p95 read the same counts from region_state): 12 unsigned GETs of a missing
+    volume's object each answer 403 AccessDenied, and the CP's platinum_vol_s3_answers_total rises
+    by at least 12 (platinum_vol_s3_errors_total counts only 5xx). Needs the admin
+    /metrics of the target (the bench CP's own token, or meta.admin_key_file). Before: no counter."""
+    from checks_load_cp import admin_token, metrics
+
+    if not admin_token(ctx):
+        raise Skip(f"no admin token for {ctx.t.name}: /metrics is admin-only")
+    m0 = metrics(ctx)
+    if "platinum_vol_s3_answers_total" not in m0:
+        raise Fail("/metrics has no platinum_vol_s3_answers_total: the S3 front does not count its answers")
+    n = 12
+    for i in range(n):
+        code, body, _ = rq(ctx, "GET", f"{ctx.t.api}/v1/s3/vol_00000000000000000000000000/alert-{i}", absolute=True)
+        if (code, _code(body)) != (403, "AccessDenied"):
+            raise Fail(f"unsigned GET of a missing volume -> {code} {_code(body)}, want 403 AccessDenied")
+    # Several CP processes may answer /metrics (blue-green): read until this one shows the requests.
+    seen = []
+    for _ in range(6):
+        m1 = metrics(ctx)
+        a = m1.get("platinum_vol_s3_answers_total", 0) - m0["platinum_vol_s3_answers_total"]
+        e = m1.get("platinum_vol_s3_errors_total", 0) - m0.get("platinum_vol_s3_errors_total", 0)
+        seen.append((a, e))
+        if a >= n:
+            ctx.metric("vol_s3_answers_counted", a)
+            return
+    raise Fail(f"platinum_vol_s3_answers_total rose by {[s[0] for s in seen]} after {n} S3 answers, want >= {n}")

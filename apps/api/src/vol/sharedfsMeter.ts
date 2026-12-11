@@ -30,7 +30,7 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volLimits } from '../config';
+import { sfsOrgWriteOps, volLimits } from '../config';
 import { PT_REGION } from '../cpRegion';
 import { volumeSizeCap } from './limits';
 import { orgStoredBytes, orgStoredExactMarked, orgStoredFromMark, orgStoredUpperBound, type OrgStoredMark } from './service';
@@ -173,7 +173,7 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
       room.set(r.org_id, gib === null ? null : await orgRoom(r.org_id, gib * GIB, now, opts.reads));
     }
     const items = rows.map((r) => ({
-      id: r.id, org: r.org_id,
+      id: r.id, org: r.org_id, org_write_ops: sfsOrgWriteOps(r.org_id),
       ...quotaItem(sharedfsQuota({ maxBytes: r.max_bytes === null ? null : Number(r.max_bytes), sizeGb: Number(r.size_gb), logicalBytes: Number(r.logical_bytes) }, room.get(r.org_id) ?? null)),
     }));
     const res = await batch(items);
