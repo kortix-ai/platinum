@@ -31,8 +31,6 @@
     "volumes-files",
     "volumes-mount",
     "volumes-history",
-    "---Hosted agents---",
-    "hosted-agents",
     "---Browsers---",
     "browsers",
     "browsers-manage",

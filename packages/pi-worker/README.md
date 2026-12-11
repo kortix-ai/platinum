@@ -1,6 +1,6 @@
 # pi-worker
 
-The worker behind [hosted agents](../../docs/hosted-agents.md): one stock PI session (`@earendil-works/pi-coding-agent` 1.4.0) per session sandbox, configured entirely by its agent version. The sandbox is also the agent's computer: PI runs there the way it runs on a laptop.
+The worker behind [hosted agents](../../docs/internal/hosted-agents.md): one stock PI session (`@earendil-works/pi-coding-agent` 1.4.0) per session sandbox, configured entirely by its agent version. The sandbox is also the agent's computer: PI runs there the way it runs on a laptop.
 
 ```text
 client ──REST/SSE──▶ control plane ──private URL──▶ session sandbox

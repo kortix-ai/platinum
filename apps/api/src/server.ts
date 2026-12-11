@@ -3531,6 +3531,12 @@ const hiddenApiPrefixes = (): string[] => [
   // Volume caches (api/caches.ts): experimental, granted per org
   // (limits.org_overrides[org].cacheMaxGiB), so never in the public spec yet.
   '/v1/caches',
+  // Managed PI (agents/, api/agents.ts): experimental, granted per org
+  // (limits.org_overrides[org].agents), so never in the public spec, the docs
+  // or the SDKs yet; /agent-worker is the session sandboxes' machine channel.
+  '/v1/agents',
+  '/v1/sessions',
+  '/agent-worker',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',

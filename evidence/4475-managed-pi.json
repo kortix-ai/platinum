@@ -97,7 +97,7 @@
   ],
   "rollback": "Unset the org grant (PATCH /internal/admin/org-overrides/ORG_ID with {\"unset\":[\"agents\"]}) and keep flags.agents_enabled off: every agents route answers 404 again. Then revert the PR on main; migration 0257_agents only adds five tables.",
   "links": [
-    "docs/hosted-agents.md",
+    "docs/internal/hosted-agents.md",
     "apps/api/src/agents/agents.live.test.ts",
     "verify/giga/checks_agents.py"
   ]
