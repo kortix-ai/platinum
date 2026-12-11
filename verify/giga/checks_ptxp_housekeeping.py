@@ -79,6 +79,49 @@ blob __W__/app/node_modules/y
 echo FIXTURE-OK
 """.replace("__HK__", HK).replace("__WTS__", WTS).replace("__W__", W)
 
+# The work the user cannot get back, hashed: it must read the same after any pass.
+UNSAVED = (f"cd {WTS} && sha256sum t-dirty/a.txt t-dirty/new-untracked.txt t-env/.env.local t-busy/a.txt t-kept/a.txt t-locked/a.txt "
+           f"&& git -C {W}/app for-each-ref --format='%(refname:short) %(objectname)' refs/heads")
+
+
+def _cleanup_script(mode, age_min, trim_min):
+    """cleanup.rs script_with for /work at the Pressure tier's windows, no caches, no Docker."""
+    q = shlex.quote
+    header = "\n".join([
+        f"MODE={mode}", f"WORK={q(W)}", f"SCR={q(HK + '/scratch')}", "SCR_AT=85", "SCR_URGENT=95",
+        f"AGE_MIN={age_min}", f"TRIM_MIN={trim_min}", "NOPROC_MIN=0", "TRIM_MAIN=0", "CACHES=0", "CACHE_TARGET=75",
+        "DOCKER_ALL=0", f"STORES={q(HK + '/no-store')}", "ALLOW=''", "ALLOW_ALL=1", "CHECKOUTS=''", "SEEN=''",
+        "AGENT_STARTED=1", f"STATE={q(HK + '/state')}",
+    ])
+    return "\n".join([header, _src("pace.sh"), _src("rebuildable.sh"), _src("cleanup.sh")])
+
+
+def _run_cleanup(ctx, sid, mode, *, age_min, trim_min, extra=""):
+    g.put_file(ctx, sid, f"{HK}/clean.sh", _cleanup_script(mode, age_min, trim_min).encode())
+    later = "$(( $(date +%s) + 4 * 86400 ))"
+    env = (f"export HOME={HK}/home XDG_DATA_HOME={HK}/home/.local/share GIT_CONFIG_GLOBAL={HK}/gitconfig GIT_CONFIG_NOSYSTEM=1 "
+           f"PTXP_CLEAN_NOW={later} PTXP_CLEAN_CWDS={WTS}/t-busy PTXP_CLEAN_SHARED=0 PTXP_CLEAN_NO_SUDO=1 "
+           f"PTXP_CLEAN_NO_DOCKER=1 PTXP_CLEAN_LOCAL_FS=1 PTXP_CLEAN_CACHE_DIRS= PTXP_CLEAN_PM_BUSY=0 "
+           f"PTXP_CLEAN_STORE={HK}/no-store {extra}")
+    # The environment from a file: a path on a process's command line counts as "in use" (cleanup.sh), and
+    # the exec's own command line would otherwise name every placed folder.
+    g.put_file(ctx, sid, f"{HK}/clean.env", (env + "\n").encode())
+    out, rc, _ = ctx.exec(sid, f"bash -c '. {HK}/clean.env; bash {HK}/clean.sh'", timeout_ms=240000, check_rc=False)
+    if rc != 0:
+        raise Fail(f"cleanup.sh {mode} exit {rc}: {out[-300:]!r}")
+    return out
+
+
+def _exists(ctx, sid, paths):
+    """{path: True/False} for each path, in one exec."""
+    script = "; ".join(f"[ -e {shlex.quote(p)} ] && echo 1 || echo 0" for p in paths)
+    out, _, _ = ctx.exec(sid, script)
+    flags = out.split()
+    if len(flags) != len(paths):
+        raise Fail(f"exists: {out!r}")
+    return {p: f == "1" for p, f in zip(paths, flags)}
+
+
 @check("ptxp.housekeeping.rebuildable_and_paced_deletions", "ptxp", kind="correctness", cost="light")
 def rebuildable_and_paced(ctx):
     """#3978: build output is found from git's index (only folders git ignores and tracks no file of),
@@ -113,3 +156,41 @@ def rebuildable_and_paced(ctx):
         raise Fail(f"a deletion at io full 90% (ceiling 50) took {stalled_ms} ms: it did not wait for the disk")
     if int(quiet_ms) > 2000:
         raise Fail(f"a deletion at io full 1% took {quiet_ms} ms: it waited on a quiet disk")
+
+
+@check("ptxp.housekeeping.never_loses_work", "ptxp", kind="correctness", cost="light")
+def never_loses_work(ctx):
+    """#3979: at the Pressure tier (idle 1 day), a finished worktree is removed with its branch kept,
+    worktrees kept for their work lose only their build output, busy/kept/locked worktrees and the
+    main checkout are untouched, every unsaved byte reads the same, and clean.log names each branch."""
+    sid = _box(ctx)
+    out, _, _ = ctx.exec(sid, FIXTURE, timeout_ms=180000)
+    if "FIXTURE-OK" not in out:
+        raise Fail(f"fixture: {out[-200:]!r}")
+    before, _, _ = ctx.exec(sid, UNSAVED)
+    report = _run_cleanup(ctx, sid, "apply", age_min=1440, trim_min=1440)
+    after, _, _ = ctx.exec(sid, UNSAVED)
+    if before != after:
+        raise Fail(f"unsaved work changed:\nbefore {before!r}\nafter {after!r}")
+    paths = {}
+    for n in ("t-dirty", "t-ahead", "t-env"):
+        for d in ("node_modules", "target", "web/.next"):
+            paths[f"{WTS}/{n}/{d}"] = False
+        paths[f"{WTS}/{n}/web/vendor-mods/node_modules/committed.js"] = True
+        paths[f"{WTS}/{n}/web/next.config.mjs"] = True
+    for n in ("t-busy", "t-kept", "t-locked"):
+        for d in ("node_modules/x/blob", "target/debug/blob", "web/.next/cache/blob"):
+            paths[f"{WTS}/{n}/{d}"] = True
+    paths[f"{W}/app/node_modules/y/blob"] = True
+    paths[f"{WTS}/t-clean"] = False
+    have = _exists(ctx, sid, list(paths))
+    wrong = [f"{p} {'missing' if want else 'still there'}" for p, want in paths.items() if have[p] != want]
+    if wrong:
+        raise Fail("after the pass: " + "; ".join(wrong[:6]) + f"\nreport: {report[-400:]!r}")
+    out, _, _ = ctx.exec(sid, f"git -C {W}/app rev-parse --verify -q refs/heads/t-clean && git -C {W}/app log -1 --format=%s t-ahead")
+    if "local only" not in out:
+        raise Fail(f"branches after the pass: {out!r}")
+    log, _, _ = ctx.exec(sid, f"cat {W}/.pt/clean.log", check_rc=False)
+    for n, kind in (("t-clean", "\tworktree\t"), ("t-dirty", "\ttrim\t"), ("t-ahead", "\ttrim\t"), ("t-env", "\ttrim\t")):
+        if not any(kind in l and f"/{n}\t{n}\t" in l for l in log.splitlines()):
+            raise Fail(f"clean.log has no {kind.strip()} line naming {n} and its branch: {log[-400:]!r}")
