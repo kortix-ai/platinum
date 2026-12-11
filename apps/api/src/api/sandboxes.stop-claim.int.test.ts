@@ -256,6 +256,17 @@ dbTest('flags.sandbox_fork_stop_keeps_memory turns it on for every org but one w
     const byId2 = await stopPayloads([browser2, optedOut2]);
     expect(byId2[browser2]).toMatchObject({ sandboxId: browser2, keepForkMemory: true });
     expect(byId2[optedOut2]).not.toHaveProperty('keepForkMemory');
+
+    // Overrides both ways under the flag (the statement's granted-or-not-opted-out branch).
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { stopKeepsForkMemory: true }, [otherOrgId]: { stopKeepsForkMemory: false } });
+    const granted = await runningBox(false);
+    const optedOut3 = await runningBox(false, otherOrgId);
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: granted, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: optedOut3, hostId })).toBeTruthy();
+    const byId3 = await stopPayloads([granted, optedOut3]);
+    expect(byId3[granted]).toMatchObject({ sandboxId: granted, keepForkMemory: true });
+    expect(byId3[optedOut3]).toMatchObject({ sandboxId: optedOut3 });
+    expect(byId3[optedOut3]).not.toHaveProperty('keepForkMemory');
   } finally {
     __setConfigValueForTest(K.SANDBOX_FORK_STOP_KEEPS_MEMORY, undefined);
     __setConfigValueForTest(K.FORK_STOP_KEEPS_MEMORY, undefined);

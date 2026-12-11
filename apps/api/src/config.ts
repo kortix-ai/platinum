@@ -2950,20 +2950,9 @@ export function forkStopKeepsMemory(): boolean {
 /**
  * Whether a stop of one org's warm forks that are not browsers keeps their memory
  * (flags.sandbox_fork_stop_keeps_memory): the org's own `stopKeepsForkMemory` override (true/false),
- * else the flag (default off). Never throws.
- */
-export function stopKeepsForkMemoryEnabled(orgId: string | null | undefined): boolean {
-  if (!orgId) return false;
-  const orgs = stopKeepsForkMemoryOrgs();
-  if (orgs.on.includes(orgId)) return true;
-  if (orgs.off.includes(orgId)) return false;
-  return orgs.all;
-}
-
-/**
- * The same setting as data for a statement: the flag, and the orgs whose override turns it on or off.
- * The stop claim (sandboxStopAdmission.ts) decides on the claimed row's org inside its one statement,
- * so it needs no read of the sandbox first. Never throws.
+ * else the flag (default off). As data for a statement: the flag, and the orgs whose override turns
+ * it on or off. The stop claim (sandboxStopAdmission.ts) decides on the claimed row's org inside its
+ * one statement, so it needs no read of the sandbox first. Never throws.
  */
 export function stopKeepsForkMemoryOrgs(): { all: boolean; on: string[]; off: string[] } {
   let all = false;

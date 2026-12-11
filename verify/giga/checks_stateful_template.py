@@ -147,7 +147,7 @@ def _densify_on(ctx):
 
 def _org_overrides_on(ctx, admin, fields):
     """Turn the boolean org overrides `fields` on for this run's org (PATCH /internal/admin/org-overrides) and
-    wait for every control-plane node to read them; returns the undo, which puts back what each one was."""
+    wait for every control-plane node to read them; returns the undo, run here too when the wait raises."""
     code, me, _ = ctx.req("GET", "/v1/me")
     org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:
@@ -162,11 +162,22 @@ def _org_overrides_on(ctx, admin, fields):
         return b
 
     old = patch({"set": {f: True for f in fields}}).get("old") or {}
-    request_pause(ctx, CONFIG_SETTLE_S)
 
     def undo():
-        back = {f: old[f] for f in fields if isinstance(old.get(f), bool)}
-        patch({**({"set": back} if back else {}), "unset": [f for f in fields if f not in back]})
+        # A field that was already true stays (a deliberate grant, or an overlapping run's, which that run's own
+        # undo takes back); one that was false goes back to false; one this run added is unset. Putting back a
+        # true this run read would let two overlapping runs leave the field on for good.
+        kept = [f for f in fields if old.get(f) is True]
+        back = {f: False for f in fields if old.get(f) is False}
+        unset = [f for f in fields if f not in kept and f not in back]
+        if back or unset:
+            patch({**({"set": back} if back else {}), **({"unset": unset} if unset else {})})
+
+    try:
+        request_pause(ctx, CONFIG_SETTLE_S)
+    except BaseException:
+        undo()
+        raise
     return undo
 
 
@@ -276,6 +287,7 @@ def stateful_stop_keeps_memory(ctx):
     Skip, not a Fail. Times warm_fork_stop_<n>_ms and warm_fork_start_<n>_ms."""
     from checks_browsers import _memory_not_saved
     from checks_memory_clone import count_now, counter_alive, start_counter
+    from checks_restore import _start_waited
 
     admin = _admin_key(ctx)
     if not admin:
@@ -313,13 +325,10 @@ def stateful_stop_keeps_memory(ctx):
             if saved is not True:
                 _memory_not_saved(ctx, admin, sid, n, saved)
             t0 = clock()
-            code, r, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running&wait_timeout_ms=60000", {},
-                                 timeout=240)
-            if code not in (200, 202):
-                raise Fail(f"start {n} -> {code}: {str(r)[:160]}")
+            _, r = _start_waited(ctx, sid)
             ctx.wait_state(sid, {"running"}, timeout=300)
             ctx.time(f"warm_fork_start_{n}_ms", (clock() - t0) * 1000)
-            restore = r.get("restore") if isinstance(r, dict) else None
+            restore = r.get("restore")
             if restore is not None and (restore != "memory" or r.get("ram_restored") is not True):
                 raise Fail(f"start {n} answered restore={restore!r} ram_restored={r.get('ram_restored')!r} after a stop "
                            "that saved memory: the resume was not warm")
