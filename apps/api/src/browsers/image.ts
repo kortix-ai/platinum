@@ -1231,6 +1231,81 @@ export const ENV_COMPLETE_WAIT = `pt_env_ok() {
  *  first read; the hold reads it before the image is taken, so every copy of one image shares it
  *  (giga browsers.humanoid_day pairs restores by it). Each supervisor sources its hold from the
  *  guest bundle (guestScripts). */
+/**
+ * Prestart (flags.browser_proxy_prestart, seedBaker.ts builderEnv). A builder captured with
+ * PROXY_PRESTART_ENV starts the CDP proxy before its hold (PROXY_PRESTART): node boots and compiles
+ * the proxy, which then blocks at its first statement on PRESTART_GO, before any env read or random
+ * draw (guest/cdp-proxy.cjs), and the hold marks the builder ready only once it is parked. A create
+ * restored from that image has its hold write the create's whole PT_BROWSER_ lines to
+ * PRESTART_ENV_FILE and open PRESTART_GO: the proxy listens within milliseconds instead of starting
+ * node beside Chromium on the guest's vCPUs, which a create waited ~350 ms for (us-east EPYC
+ * 2026-12-11, 207 no-pool creates: restore end to its proxy listening). A restart of the proxy
+ * exports PRESTART_ENV_FILE first, and one before the release waits for it, so no proxy of a
+ * restored browser ever runs on the builder's env. Not for a live image, which runs its own.
+ *
+ * Random state. Node seeds V8's Math.random and OpenSSL's generator at its start, so a prestarted
+ * proxy's are the image's, the same in every browser restored from it, and a restore is no fork:
+ * neither reseeds. So the proxy replaces every JS random source at its release with reads of the
+ * kernel's pool, which the host reseeds at every restore (guest/cdp-proxy.cjs kernelRandom), and its
+ * proof certificate's key comes from there too (guest/cdp-filter.cjs selfSignedCert); the giga check
+ * browsers.proxy_prestart compares two restores of one image. What stays the image's, in every
+ * browser restored from one host's image until it is captured again: OpenSSL's draws inside a TLS
+ * handshake (only the policy proof's server on 127.0.0.1, serving a fixed page to the guest's own
+ * Chromium), V8's hash seed, and node's address-space layout. The proxy is reachable only through its
+ * own browser's authenticated CDP endpoint, so another browser's layout helps only someone who
+ * already holds that browser's credentials; a live image accepts the same layout residual for every
+ * process (LIVE below).
+ */
+export const PROXY_PRESTART_ENV = 'PT_BROWSER_PROXY_PRESTART';
+// Root's directory (the FIFO and the create's env, which root writes) and the browser user's (only the
+// proxy's parked mark): root never writes in a directory the browser user could redirect.
+const PRESTART_DIR = `${RUN_DIR}/prestart`;
+const PRESTART_GO = `${PRESTART_DIR}/go`;
+const PRESTART_ENV_FILE = `${PRESTART_DIR}/release.env`;
+const PRESTART_PARKED = `${RUN_DIR}/prestart-k/parked`;
+const prestartOn = () => `[ -n "$${PROXY_PRESTART_ENV}" ] && [ -n "$${CAPTURE_ENV}" ] && [ -z "$${LIVE_CLASS_ENV}" ]`;
+/** The proxy's restart loop when prestarted: the first start parks (guest/cdp-proxy.cjs); every
+ *  later one exports the create's env first, waiting for it while the browser is not released. */
+function proxyPrestartLoop(nodeOpts: string): string {
+  return `if ${prestartOn()}; then
+  mkdir -p -m 755 ${PRESTART_DIR} ${RUN_DIR}/prestart-k && chown -h kernel:kernel ${RUN_DIR}/prestart-k && chmod 700 ${RUN_DIR}/prestart-k \
+    && mkfifo -m 600 ${PRESTART_GO} && chown -h kernel:kernel ${PRESTART_GO} && pt_prestart=1
+fi
+if [ -n "$pt_prestart" ]; then
+(first=1; while :; do
+  if [ -n "$first" ]; then
+    PT_PROXY_PRESTART_FIFO=${PRESTART_GO} PT_PROXY_PRESTART_PARKED=${PRESTART_PARKED} PT_PROXY_RELEASE_ENV=${PRESTART_ENV_FILE} ${nodeOpts}${AS_BROWSER} node "$R/cdp-proxy.js"
+    first=
+  else
+    until [ -f ${PRESTART_ENV_FILE} ]; do sleep 0.05; done
+    while IFS= read -r l; do case $l in PT_BROWSER_*=*) export -- "$l";; esac; done <${PRESTART_ENV_FILE}
+    ${nodeOpts}${AS_BROWSER} node "$R/cdp-proxy.js"
+  fi
+  echo "[pt-browser] the CDP proxy exited ($?); starting it again"
+  sleep 0.5
+done) &
+pt_prestart_loop=$!
+fi
+`;
+}
+/** In the hold: the builder marks itself ready only once a prestarted proxy is parked (at most 30 s).
+ *  One that never parks is killed with its loop (only a node started with the prestart's env, which
+ *  stays in /proc/<pid>/environ) and the image is taken without a prestart: every browser made from
+ *  it starts its proxy after the release, as a cold boot does, instead of carrying one stuck before
+ *  its FIFO. */
+const PRESTART_PARKED_WAIT = `  if [ -n "$pt_prestart" ]; then n=0; until [ -f ${PRESTART_PARKED} ] || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
+    if [ ! -f ${PRESTART_PARKED} ]; then echo "[pt-browser] WARNING: the prestarted CDP proxy did not park in 30 s; this image starts its proxy after the release"
+      kill -9 "$pt_prestart_loop" 2>/dev/null
+      for p in $(pgrep -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'); do grep -qz '^PT_PROXY_PRESTART_FIFO=' /proc/$p/environ 2>/dev/null && kill -9 $p; done
+      pt_prestart=; fi; fi
+`;
+/** Where a cold boot starts the proxy (after the hold and the policies): hand the prestarted proxy
+ *  the create's whole env (the hold's pt_env) in root's directory, readable by the browser user, and
+ *  release it, in the background: a proxy that died during the hold has no reader on the FIFO, and
+ *  its loop starts a cold one from the env file, so nothing waits on the release. */
+const PRESTART_RELEASE = `  (umask 077; printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >${PRESTART_ENV_FILE}.new); chown -h root:kernel ${PRESTART_ENV_FILE}.new; chmod 640 ${PRESTART_ENV_FILE}.new; mv -f ${PRESTART_ENV_FILE}.new ${PRESTART_ENV_FILE}
+  (timeout 30 sh -c 'echo go >${PRESTART_GO}' || echo "[pt-browser] WARNING: the prestarted CDP proxy did not take its release") &
+`;
 const HOLD_WAIT_FOR_DISPLAY = WAIT_FOR_DISPLAY.replace('[ $n -ge 100 ]', '[ $n -ge 600 ]');
 const L_READY = `  : >${CAPTURE_READY}\n`;
 const WARM_ANSWERED = `  w=; curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 && w=1\n`;
@@ -1247,7 +1322,7 @@ ${display ? WARM_ANSWERED : ''}  kill -9 $c
   rm -rf ${WARM_PROFILE}
   ${READ_CHROMIUM}
   mkfifo ${CAPTURE_GO}
-${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
+${PRESTART_PARKED_WAIT}${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
   rm -f ${CAPTURE_GO}
   . $R/env-wait.sh
   while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <<PTENV
@@ -1624,11 +1699,11 @@ done) &
   [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
   sleep 1
 done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}(while :; do
+${display ? `. $R/display.sh\n` : ''}${capture ? proxyPrestartLoop(display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : '') : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}${capture ? `if [ -n "$pt_prestart" ]; then\n${PRESTART_RELEASE}else\n` : ''}(while :; do
   ${display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : ''}${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
-done) &
+done) &${capture ? '\nfi' : ''}
 while :; do
   ${KC}
   rm -f ${PROFILE_DIR}/Singleton*
