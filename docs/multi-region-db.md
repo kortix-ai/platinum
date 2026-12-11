@@ -152,10 +152,11 @@ single-region lanes have no subscriber, so they are not checked.
 
 What users saw on 2026-12-10: every Kortix Dev sandbox create in us-east
 answered 404 from 16:00 until the repair at 10:2x the next day (about 110
-creates), because the Kortix template made after 15:05 never reached the
-region. Kortix showed its catch-all "The sandbox provider could not start this
-session". Look for `[req] POST /v1/sandboxes 404` per hour on the regional
-control plane, not only 401s.
+creates, 0 before or after). Kortix showed its catch-all "The sandbox provider
+could not start this session". The row the region was missing is not on
+record: none of those creates was audited as `sandbox.create.template_not_found`,
+and the 404s carry no body in the log. Look for `[req] POST /v1/sandboxes 404`
+per hour on the regional control plane, not only 401s.
 
 When it fires:
 
