@@ -28,6 +28,8 @@ import { internalRequest } from '../internalRequest';
 import { auditAs } from '../audit';
 import { SigV4BodyError, credentialKey, parseSigV4, signingKeyIfValid, verifiedBody, type SigV4Request } from '../sigv4';
 import { orgS3WriteDecision } from '../writeLimit';
+import { S3Err, archiveBinding, archiveRequest } from '../vol/s3Archive';
+import { scopedVolumeIds } from '../volumeScope';
 import { scopeAllows } from '../scopes';
 import { orgVolumesEnabled, volumesAvailable } from '../config';
 import { getOrgSuspension } from '../orgSuspension';
@@ -93,10 +95,6 @@ export async function volumeS3Credential(apiKeyId: string): Promise<{ access_key
 }
 
 // ── errors and XML ──────────────────────────────────────────────────────────
-
-class S3Err extends Error {
-  constructor(readonly status: number, readonly code: string, message: string, readonly headers: Record<string, string> = {}) { super(message); }
-}
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 /** A character reference names a Unicode scalar value, or the document is MalformedXML (never a RangeError's 500). */
@@ -177,7 +175,8 @@ export function describeError(e: unknown, depth = 0): string {
 
 // ── the request ─────────────────────────────────────────────────────────────
 
-type Target = { bucket: string; key: string };
+const ARCHIVE_PATH = '/v1/s3-archive';
+type Target = { archive?: boolean; bucket: string; key: string };
 
 /** Whether `host` (a Host header, port and all) is the S3 host, s3.<domain>, where every path is /<bucket>/<key>. Pure. */
 export function isS3Host(host: string): boolean {
@@ -188,15 +187,17 @@ export function isS3Host(host: string): boolean {
 function s3Target(req: Request): Target | null {
   const url = new URL(req.url);
   let path: string;
-  if (isS3Host(req.headers.get('host') ?? url.host)) path = url.pathname;
+  const archive = url.pathname.startsWith(ARCHIVE_PATH + '/') && !isS3Host(req.headers.get('host') ?? url.host);
+  if (archive) path = url.pathname.slice(ARCHIVE_PATH.length);
+  else if (isS3Host(req.headers.get('host') ?? url.host)) path = url.pathname;
   else if (url.pathname === VOLUME_S3_PATH || url.pathname.startsWith(`${VOLUME_S3_PATH}/`)) path = url.pathname.slice(VOLUME_S3_PATH.length) || '/';
   else return null;
   const rest = path.replace(/^\//, '');
   const i = rest.indexOf('/');
   try {
-    return { bucket: decodeURIComponent(i < 0 ? rest : rest.slice(0, i)), key: i < 0 ? '' : decodeURIComponent(rest.slice(i + 1)) };
+    return { archive, bucket: decodeURIComponent(i < 0 ? rest : rest.slice(0, i)), key: i < 0 ? '' : decodeURIComponent(rest.slice(i + 1)) };
   } catch {
-    return { bucket: '\0', key: '' };
+    return { archive, bucket: '\0', key: '' };
   }
 }
 
@@ -382,6 +383,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     if (e.code === 'SlowDown') throttled.add(res);
     return res;
   };
+  if (t.archive && (unsigned(req) || req.method === 'OPTIONS')) return fail(new S3Err(403, 'AccessDenied', 'signed archive requests only'));
   if (req.method === 'OPTIONS') {
     try { return await preflight(req, t, rid); } catch (e) { return fail(e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error')); }
   }
@@ -410,6 +412,33 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     }
     seen(auth);
     const { volume, volumeRead } = volumeOnce(auth.orgId, t.bucket);
+    if (t.archive) {
+      const deny = () => new S3Err(403, 'AccessDenied', 'archive access denied');
+      if (grant || sig.presigned || !volumesAvailable() || !orgVolumesEnabled(auth.orgId) ||
+          !Array.isArray(auth.scopes) || !scopeAllows(auth.scopes, 'volumes', write ? 'write' : 'read')) throw deny();
+      const { b, admin } = await archiveBinding(auth.orgId, t.bucket, auth.apiKeyId);
+      const ids = scopedVolumeIds(auth.scopes);
+      if (ids.length && !ids.includes(b.volumeId)) throw deny();
+      const ctx: Ctx = { req, q: url.searchParams, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key,
+        rid, fwd: new Headers(), grant, volume, volumeRead };
+      if (write && !orgS3WriteDecision(auth.orgId).ok) throw new S3Err(503, 'SlowDown', 'too many writes');
+      if (!write && await getOrgSuspension(auth.orgId)) throw deny();
+      const vol = write ? await writableVolume(ctx, true) : await volume();
+      if (!vol || vol.id !== b.volumeId || (req.headers.has('x-amz-copy-source') && configOf(vol).upload)) throw deny();
+      let res: Response | undefined;
+      try {
+        res = await archiveRequest(b, admin, t.key, req, sig, signingKey, (n, type) => uploadAllowed(ctx, n, type));
+      } finally {
+        if (write) await auditAs(auth, req.headers, 'volume.s3.archive', {
+          resourceType: 'volume', resourceId: vol.id, status: res?.ok ? 'ok' : 'error',
+          metadata: { method: req.method, key: t.key, operation: [...ctx.q.keys()].filter(k => ['versioning', 'object-lock', 'lifecycle', 'retention', 'legal-hold'].includes(k)),
+            version: ctx.q.get('versionId') ?? res?.headers.get('x-amz-version-id'), bypass: req.headers.get('x-amz-bypass-governance-retention') === 'true' },
+        });
+      }
+      for (const [k, v] of Object.entries(guardObjectHeaders(Object.fromEntries(res.headers)))) res.headers.set(k, v);
+      res.headers.set('x-amz-request-id', rid);
+      return res;
+    }
     const origin = req.headers.get('origin');
     if (origin && t.bucket) {
       cors = await volume().then((v) => {
