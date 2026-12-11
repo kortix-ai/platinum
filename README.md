@@ -35,7 +35,7 @@ Platinum is the compute layer for AI agents, on hardware you control. It runs ag
 - **Networking:** signed preview URLs for ports a sandbox exposes, and per-sandbox egress rules.
 - **Secrets:** stored encrypted. The host adds them to outbound HTTPS requests for hosts you allow, so the sandbox never sees the value.
 - **Webhooks:** signed HTTP events for sandbox, snapshot and template changes.
-- **Inference:** an OpenAI-compatible endpoint in front of a model server you point it at.
+- **AI Gateway:** an OpenAI-compatible endpoint in front of a model server you point it at.
 - **Teams:** organizations, scoped API keys and an audit log.
 - **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
 
@@ -250,7 +250,7 @@ Schema changes must be backward compatible and applied before the code that read
 | [Runners](docs/runners.md) | GitHub Actions on Platinum: labels, machine sizes, sticky disks. |
 | [Secrets](docs/secrets.md) | Encrypted secrets injected on the way out, never seen by the sandbox. |
 | [Webhooks](docs/webhooks.md) | Signed events and delivery retries. |
-| [Inference](docs/inference.md) | The OpenAI-compatible endpoint. |
+| [AI Gateway](docs/inference.md) | The OpenAI-compatible endpoint. |
 | [Architecture](https://sandbox.platinum.dev/architecture/) | Components, lifecycle, storage, networking and security. |
 | [Upgrades](https://sandbox.platinum.dev/deployment/upgrades) and [backups](https://sandbox.platinum.dev/deployment/backups) | Running it in production. |
 | [Limitations](docs/LIMITATIONS.md) | What is not supported yet, and measured numbers with their caveats. |

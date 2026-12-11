@@ -29,7 +29,8 @@ export const siteTabs = (blog: boolean): Tab[] => (blog ? TABS_WITH_BLOG : TABS)
 // id lets cta-probe swap it to "Dashboard" for a signed-in visitor
 const CTA = { id: 'nav-cta', label: 'Sign in', href: '/dashboard#login' };
 
-export default function RightPane({ children, blog = false }: { children: React.ReactNode; blog?: boolean }) {
+// A variant page (/v3) can bring its own bar (`nav`) instead of the section tabs; the home page uses siteTabs.
+export default function RightPane({ children, blog = false, nav }: { children: React.ReactNode; blog?: boolean; nav?: React.ReactNode }) {
   const scrollRef = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const runwayRef = useRef<HTMLDivElement | null>(null);
@@ -114,7 +115,7 @@ export default function RightPane({ children, blog = false }: { children: React.
         <div ref={runwayRef} className="pt-mobile-runway" aria-hidden />
         {/* display:contents on desktop, opaque backdrop on mobile */}
         <div className="pt-mobile-content">
-          <ScrollSpyTabs tabs={siteTabs(blog)} cta={CTA} scrollRoot={scrollRef} />
+          {nav ?? <ScrollSpyTabs tabs={siteTabs(blog)} cta={CTA} scrollRoot={scrollRef} />}
           {children}
         </div>
       </div>

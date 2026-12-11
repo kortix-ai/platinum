@@ -77,7 +77,7 @@ export default async function Home() {
                 applicationCategory: 'DeveloperApplication',
                 operatingSystem: 'Cloud',
                 description:
-                  'MicroVM sandboxes for AI agents: running in 0.6 s, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
+                  'MicroVM sandboxes for AI agents: running in under a second, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
                 offers: {
                   '@type': 'Offer',
                   price: '0.0324',
@@ -167,7 +167,7 @@ export default async function Home() {
           </h1>
 
           <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
-            Small, powerful computers for AI agents. They are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
+            Small, powerful computers for AI agents. They're <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in under a second</strong>,
             stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
           </p>
 

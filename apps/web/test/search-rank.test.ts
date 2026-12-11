@@ -37,7 +37,7 @@ test('an API reference page is never moved up: its title is its route', () => {
 
 test('"billing" leads with Billing, not CLI and Audit log', () => {
   const items = [page('/docs/cli', 'CLI'), page('/docs/audit', 'Audit log'), page('/docs/billing', '<mark>Billing</mark>'),
-    page('/docs/inference', 'Inference')];
+    page('/docs/inference', 'AI Gateway')];
   assert.deepEqual(pages(rankSearch('billing', items)), ['/docs/billing', '/docs/cli', '/docs/audit', '/docs/inference']);
 });
 

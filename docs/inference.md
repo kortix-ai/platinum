@@ -1,10 +1,10 @@
 ---
 icon: Sparkles
-title: Inference
+title: AI Gateway
 description: Call large language models through an OpenAI-compatible API, billed per token from your credits.
 ---
 
-Inference serves large language models behind an OpenAI-compatible API. Use any OpenAI client: set the base URL to `$PT_API_URL/v1/inference` and pass a Platinum API key.
+The AI Gateway serves large language models behind one OpenAI-compatible API. Use any OpenAI client: set the base URL to `$PT_API_URL/v1/inference` and pass a Platinum API key.
 
 See usage, models, a quickstart and a playground in the **AI Gateway** tab of the [dashboard](https://www.platinum.dev/dashboard#inference).
 

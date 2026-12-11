@@ -135,7 +135,7 @@ export const ROUTES: Route[] = [
     mock: (l) => ({ ...(l || {}), balance_usd: 42.5, balance_micros: 42_500_000 }) },
   { key: 'ledger', label: 'Billing activity', match: exact('/v1/billing/ledger'), mock: (l, c) => ({ ...(l || {}), ledger: ledger(c), has_more: false }) },
   { key: 'invoices', label: 'Invoices', match: exact('/v1/billing/invoices'), mock: (l, c) => { const inv = invoices(c); return { ...(l || {}), invoices: inv, total: inv.length, has_more: false }; } },
-  { key: 'inference', label: 'Inference', match: (p) => p.startsWith('/v1/inference/') },
+  { key: 'inference', label: 'AI Gateway', match: (p) => p.startsWith('/v1/inference/') },
   { key: 'members', label: 'Members', match: (p) => p.startsWith('/v1/auth/orgs/members') || p.startsWith('/v1/auth/orgs/invites') },
   // Whole pages with many endpoints: each module answers the paths it knows and passes the rest through (undefined).
   { key: 'runners', label: 'Runners', match: (p) => p.startsWith('/v1/runners'), mock: (l, c, url) => mockRunners(url.pathname, url, l, c.count) ?? l },

@@ -1,6 +1,6 @@
 ---
 name: platinum
-description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork a running sandbox's disk, manage templates from Docker images. Also serves OpenAI-compatible model inference.
+description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork a running sandbox's disk, manage templates from Docker images. Also has an AI Gateway: one OpenAI-compatible endpoint for open models.
 ---
 
 # platinum — Platinum sandbox cloud skill
@@ -116,7 +116,7 @@ Wire Platinum into Claude Code / Cursor / Windsurf with the CLI: `pt mcp init <c
 
 The agent gets 11 task-shaped tools: `sandbox_{create,list,delete,expose}`, `run_command`, `run_code`, `fs_{read,write,list,search}`, `template_list`. Omit a `sandbox_id` and calls target one auto-managed default sandbox. Scope with `pt mcp start --readonly` or `--permissions read,exec,write,manage`.
 
-## Inference
+## AI Gateway
 
 OpenAI-compatible chat completions with one fixed price per model and zero data retention. Use any OpenAI client with base URL `https://api.platinum.dev/v1/inference` and an API key with the `inference` scope (`pt key create --name inference --scope inference`).
 

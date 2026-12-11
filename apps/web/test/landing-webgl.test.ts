@@ -36,7 +36,8 @@ test('every WebGL component on the landing mounts only inside WebGLOnly', () => 
   const all = [...files('app'), ...files('components')];
   const gl = all.filter((f) => /from ['"](three|@paper-design\/shaders-react|@react-three\/[a-z]+)['"]|import\(['"]@paper-design\/shaders-react['"]\)/.test(src(f)));
   const entry = gl.filter((f) => !f.includes('/journey/') && !f.endsWith('journey-canvas.tsx'));
-  assert.deepEqual(entry.sort(), ['app/_landing/hex-3d.tsx', 'app/_landing/journey-noise-bg.tsx', 'app/_landing_classic/hex-3d.tsx', 'app/_landing_classic/journey-noise-bg.tsx'], 'a new WebGL entry point needs WebGLOnly');
+  assert.deepEqual(entry.sort(), ['app/_landing/hex-3d.tsx', 'app/_landing/journey-noise-bg.tsx', 'app/_landing_classic/hex-3d.tsx', 'app/_landing_classic/journey-noise-bg.tsx', 'app/v2/parts.tsx'], 'a new WebGL entry point needs WebGLOnly');
+  assert.match(src('app/v2/parts.tsx'), /<WebGLOnly fallback=\{still\}>[\s\S]*<MeshGradient[\s\S]*<\/WebGLOnly>/, '/v2 band shader has a guard and a still');
   const importsHexMount = all.filter((f) => /hex-3d-mount'/.test(src(f)));
   assert.deepEqual(importsHexMount, [], 'hex-3d is imported nowhere; if it comes back, wrap it in WebGLOnly');
 });

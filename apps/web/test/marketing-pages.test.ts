@@ -43,7 +43,7 @@ function assertResolves(href: string, where: string) {
 }
 
 test('the header lists the five products in brand order, then the pages; the footer adds the rest', () => {
-  assert.deepEqual(PRODUCTS.map((p) => p.label), ['Sandboxes', 'Volumes', 'Runners', 'Inference', 'Browsers']);
+  assert.deepEqual(PRODUCTS.map((p) => p.label), ['Sandboxes', 'Volumes', 'Runners', 'AI Gateway', 'Browsers']);
   assert.deepEqual(headerLinks(true).map((l) => l.label), ['Pricing', 'Docs', 'Blog', 'Changelog', 'Contact']);
   assert.deepEqual(footerColumns(true).map((c) => c.label), ['Products', 'Resources', 'Company', 'Legal']);
   assert.equal(SIGN_IN.href, '/dashboard#login');

@@ -1,0 +1,45 @@
+/* /v2-og-scroller: the journey as a narrow fixed strip on the left, the /v2 content scrolling on the right. */
+
+.v2.v2-og { --og-nav: 78px; display: flex; flex-direction: column; height: 100vh; overflow: clip; }
+.v2-og > .v2-nav { flex: none; position: relative; border-bottom: 1px solid var(--line); }
+.v2-og > .v2-nav .v2-wrap { max-width: none; }
+.v2-og .v2-og-row { flex: 1 1 auto; min-height: 0; display: flex; }
+.v2-og .v2-og-left { position: relative; flex: 0 0 clamp(300px, 24vw, 420px); height: 100%; overflow: hidden; border-right: 1px solid var(--line); }
+.v2-og .v2-og-scene { position: absolute; inset: 0; }
+.v2-og .v2-og-pane { position: relative; flex: 1 1 auto; min-width: 0; height: 100%; overflow-y: auto; overflow-x: hidden; }
+/* the pane is the containing block, so nothing absolutely positioned inside it (the price picker's hidden radios)
+ * resolves against the page and stretches the document past the screen */
+
+/* the section index, at the bottom of the strip over the scene */
+.v2-og .v2-og-index { position: absolute; left: 28px; right: 28px; bottom: 32px; z-index: 3; }
+.v2-og .v2-og-index .v2-index { position: static; padding-top: 0; }
+.v2-og .v2-og-index .v2-index a { color: rgba(244, 244, 247, 0.55); border-left-color: rgba(244, 244, 247, 0.18); }
+.v2-og .v2-og-index .v2-index a:hover { color: rgba(244, 244, 247, 0.85); }
+.v2-og .v2-og-index .v2-index a.is-on { color: #f4f4f7; border-left-color: #f4f4f7; }
+html[data-pt-theme='light'] .v2-og .v2-og-index .v2-index a { color: rgba(10, 10, 12, 0.5); border-left-color: rgba(10, 10, 12, 0.18); }
+html[data-pt-theme='light'] .v2-og .v2-og-index .v2-index a.is-on { color: #0a0a0c; border-left-color: #0a0a0c; }
+
+/* the content, one column: the strip is the visual and holds the index */
+.v2-og .v2-hero.is-solo { grid-template-columns: 1fr; min-height: calc(100vh - var(--og-nav)); }
+.v2-og .v2-flow.is-solo { grid-template-columns: 1fr; }
+.v2-og .v2-wrap { max-width: 1240px; }
+
+/* Below 1280px the window scrolls and the journey becomes the hero's backdrop: full width under the header, the
+ * headline at the bottom of the screen on a scrim. The section index stays on wide screens only. */
+@media (max-width: 1279px) {
+  .v2.v2-og { display: block; position: relative; height: auto; overflow: visible; }
+  .v2-og > .v2-nav { position: sticky; top: 0; }
+  .v2-og .v2-og-row { display: block; }
+  .v2-og .v2-og-left { position: absolute; top: var(--og-nav); left: 0; right: 0; height: calc(100svh - var(--og-nav)); border-right: 0; z-index: 0; }
+  .v2-og .v2-og-left::after { content: ''; position: absolute; inset: 0; z-index: 3; pointer-events: none; background: linear-gradient(to bottom, transparent 22%, color-mix(in srgb, var(--bg) 82%, transparent) 50%, var(--bg) 78%); }
+  .v2-og .v2-og-index { display: none; }
+  .v2-og .v2-og-pane { height: auto; overflow: visible; }
+  .v2-og .v2-hero.is-solo { min-height: calc(100svh - var(--og-nav)); align-items: end; padding: 0 0 36px; }
+  .v2-og .v2-hero.is-solo::before { display: none; }
+  .v2-og main > section:first-child { position: relative; z-index: 1; }
+  .v2-og [id] { scroll-margin-top: calc(var(--og-nav) + 12px); }
+}
+@media (max-width: 720px) {
+  .v2.v2-og { --og-nav: 64px; }
+  .v2-og .v2-hero.is-solo .v2-h1 { font-size: clamp(44px, 13vw, 64px); }
+}

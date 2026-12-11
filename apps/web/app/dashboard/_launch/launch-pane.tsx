@@ -220,7 +220,7 @@ export default function LaunchPane({ throttle = 0, launch = false, cold = false,
         <a href="/docs" className="pt-launch-cta">
           Read the docs <span aria-hidden style={{ marginLeft: 5 }}>→</span>
         </a>
-        <div ref={quoteRef} className="pt-launch-quote" aria-hidden>Ignition in 400 ms.</div>
+        <div ref={quoteRef} className="pt-launch-quote" aria-hidden>Ignition in under a second.</div>
       </footer>
     </aside>
   );

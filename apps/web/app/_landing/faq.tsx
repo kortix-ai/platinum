@@ -8,7 +8,7 @@
 export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: string }[] }[] = [
   {
     q: 'What exactly is a Platinum sandbox?',
-    a: 'A full microVM with its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files. Anything you can do with a VM, you can do here. It is running in about 0.6 s (p50, production), driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
+    a: 'A full microVM with its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files. Anything you can do with a VM, you can do here. It is running in under a second, driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
   },
   {
     q: 'How does billing work?',
@@ -55,10 +55,11 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
 ];
 
-export default function Faq() {
+// `items`: a variant page (/v3) can pass its own list; the home page uses FAQ_ITEMS.
+export default function Faq({ items = FAQ_ITEMS }: { items?: typeof FAQ_ITEMS }) {
   return (
     <div>
-      {FAQ_ITEMS.map((f) => (
+      {items.map((f) => (
         <details key={f.q} className="pt-faq">
           <summary className="pt-faq-q">
             <span>{f.q}</span>
