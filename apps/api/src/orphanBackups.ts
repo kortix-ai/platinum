@@ -169,9 +169,10 @@ export function backupPrefixesFor(cfg: { prefix: string }, reportedKeys: Iterabl
   return [...out];
 }
 
-/** One text[] bind parameter, every element quoted and escaped (as reconciler.ts textArray). A JS array
- *  spliced straight into drizzle's sql`` becomes a parenthesized list, `($1, $2)`: a row, which Postgres refuses
- *  to cast to text[] ("cannot cast type record to text[]") as soon as there are two ids. */
+/** One text[] bind parameter, every element quoted and escaped: the encoding of scheduler.ts pgTextArray, kept
+ *  local so this module does not import the scheduler. A JS array spliced straight into drizzle's sql`` becomes
+ *  one parameter per element in parentheses, `($1, $2)`: with two or more ids a row ("cannot cast type record to
+ *  text[]"), with one a bare string ("malformed array literal"). Every scan that found an orphan failed. */
 const textArrayLiteral = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
 
 /** The one org each sandbox id was billed to, or null when it was billed to several (never guessed). Ids with

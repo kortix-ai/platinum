@@ -1,6 +1,7 @@
 // billedOrgOf: whose data an orphaned backup is, from billing_events. Until 2026-12-11 the query bound the id list
-// as a JS array straight into drizzle's sql``, which renders a parenthesized list `($1, $2)`: a row, and Postgres
-// refused it with "cannot cast type record to text[]" whenever a scan found two or more orphans. The daily
+// as a JS array straight into drizzle's sql``, which renders one parameter per element in parentheses: Postgres
+// refused it ("cannot cast type record to text[]" for two or more ids, "malformed array literal" for one), so every
+// scan that found an orphan failed. The daily
 // orphan-backup sweep of the org erasure (orgErasure.ts, storage.org_erasure=on) hit it on Dev on its first run.
 import { afterAll, describe, expect } from 'bun:test';
 import { DB_READY, dbTest, intPg } from './test/integration';
