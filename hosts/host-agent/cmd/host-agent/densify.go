@@ -45,7 +45,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -84,8 +83,11 @@ var (
 	}
 	// densifySnapshot reflinks the rootfs to a private file for the copy to read,
 	// a seam for tests.
+	// Through runReflink, like every reflink on the host (reflinkGate), as a
+	// background one.
 	densifySnapshot = func(src, dst string) ([]byte, error) {
-		return exec.Command("cp", "--reflink=always", "--", src, dst).CombinedOutput()
+		out, _, _, err := runReflink("densify-src "+filepath.Base(filepath.Dir(src)), true, "cp", "--reflink=always", "--", src, dst)
+		return out, err
 	}
 	// densifyStatfs reports the data root's free and total bytes, a seam for tests.
 	densifyStatfs = func(dir string) (free, total uint64, err error) {
