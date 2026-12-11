@@ -1,0 +1,111 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "work-housekeeping",
+  "pr": 3979,
+  "commit": "68b432bac3eb9525f77a98159cf4772eed262a29",
+  "claim": "A PTXP box's agent cleans /work by itself without losing work: at 93% it freed 53.2 GB to 42% in 37 s, and 0 of 77 unsaved items changed.",
+  "metrics": [
+    {
+      "name": "/work used, before and after the agent's own first pass (Pressure tier)",
+      "unit": "percent",
+      "before": 93,
+      "after": 42,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-12-11T20:24Z/2026-12-11T20:40Z",
+      "source": "python3 -I verify/experience/housekeeping/run.py --api https://api.platinum.dev --profile default --allow-prod --bin ptxp-x86_64-linux --ptxp ptxp-macos: throwaway e2e-hk-87dd95 (16 vCPU/64 GB, v2 layout, deleted afterwards), 30 linked worktrees each with node_modules (4,000 files + a 1.2 GB fallocated blob), .next and target; the agent started, nothing else run. Binary ptxp 0.2.5737 (363b16324231), ptxp/ tree identical to this stack's head. df -P /work and the agent's record"
+    },
+    {
+      "name": "unsaved items intact (same sha256): changed, untracked and kept files, unpushed commits, branch heads",
+      "unit": "items",
+      "before": 77,
+      "after": 77,
+      "n": 1,
+      "where": "prod",
+      "source": "the housekeeping e2e (verify/experience/housekeeping/run.py, metric 1); before = items hashed before the pass, after = items whose hash is unchanged after it (never_lost.lost = [])"
+    },
+    {
+      "name": "space the pass freed (8 finished worktrees, build output of 13 idle worktrees, 1 unused pnpm store)",
+      "unit": "bytes",
+      "after": 53234696192,
+      "n": 1,
+      "where": "prod",
+      "source": "the housekeeping e2e (verify/experience/housekeeping/run.py, metric 1); the agent's record pressure_freed"
+    },
+    {
+      "name": "exec `true` through the API every second during the pass, p99",
+      "unit": "ms",
+      "after": 302,
+      "n": 47,
+      "where": "prod",
+      "source": "the housekeeping e2e (verify/experience/housekeeping/run.py, metric 1); p50 170 ms, max 302 ms"
+    },
+    {
+      "name": "io full pressure (avg10) during the pass, max",
+      "unit": "percent",
+      "after": 1.82,
+      "n": 19,
+      "where": "prod",
+      "source": "the housekeeping e2e (verify/experience/housekeeping/run.py, metric 1); /proc/pressure/io every 2 s, 0 samples at or over the guard's 50% ceiling"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_ptxp_housekeeping.py::ptxp.housekeeping.never_loses_work",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target prod --check ptxp.housekeeping.never_loses_work (run 20261211T214806-f9dc3c)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GIGA_PTXP_SRC=main's ptxp/crates/ptxp/src at 9b22405d0571 (#3978 merged, this PR's base): FAIL 'after the pass: .../t-dirty/node_modules still there; ...' (run 20261211T214819-91fd8b): idle worktrees kept for their work kept their build output"
+    },
+    {
+      "id": "ptxp/crates/ptxp/src/cleanup.rs::idle_worktrees_lose_only_their_build_output_never_their_work, nearly_full_takes_build_output_with_no_process_for_an_hour, a_keep_rule_or_a_command_line_keeps_a_finished_worktree, caches_lose_their_least_recently_used_files_only_when_the_disk_fills",
+      "kind": "unit",
+      "command": "cd ptxp && cargo test --workspace (rust 1.95.0, macOS; 955 passed, 0 failed on the stack's head)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/experience/housekeeping/run.py",
+      "kind": "e2e",
+      "command": "python3 -I verify/experience/housekeeping/run.py --api https://api.platinum.dev --profile default --allow-prod --bin ptxp-x86_64-linux --ptxp ptxp-macos --out result.json (throwaway e2e-hk-87dd95, deleted afterwards)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-prod",
+      "commit": "68b432bac3eb9525f77a98159cf4772eed262a29",
+      "detail": "giga check on a fresh pt-base sandbox in prod: a finished worktree removed with its branch kept; dirty, ahead and env worktrees lost only node_modules, .next and target; busy, kept and locked worktrees and the main checkout untouched; unsaved hashes identical; clean.log names each branch",
+      "source": "giga run 20261211T214806-f9dc3c",
+      "result": "pass"
+    },
+    {
+      "kind": "live-prod",
+      "commit": "68b432bac3eb9525f77a98159cf4772eed262a29",
+      "detail": "housekeeping e2e e2e-hk-87dd95: the agent's own pass at 93% (Pressure tier) after 37 s, 8 worktrees removed (all 8 heads still their branch), 13 trimmed, /work 93% to 42%, 0 of 77 unsaved items changed; box and volumes deleted (sandbox GET 404)",
+      "source": "verify/experience/housekeeping/run.py",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "phase 2 of the e2e (ptxp work clean trimming caches least recently used first at 90%)",
+      "why": "/work stayed at 42% after phase 1 in this run, so the harness found nothing to trim: 'nothing safe to remove (42% to 42% used)'; the LRU rule is covered by the unit test caches_lose_their_least_recently_used_files_only_when_the_disk_fills"
+    },
+    {
+      "what": "deletion time of a real pnpm tree",
+      "why": "the fixture's node_modules are 4,000 small files and a fallocated blob, cheaper to delete than a real pnpm tree: the run shows the rules and pacing, not the worst case"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "ptxp runs inside PTXP boxes and is released by ptxp-release, not by the control-plane or host rollout the gate measures"
+    }
+  ],
+  "rollback": "Revert the squash commit on main; boxes pick up the previous ptxp at their next update. Nothing stored changes shape: /work/.pt/clean.log is append-only and ignored by older builds.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3979",
+    "docs/internal/storage-classes.md"
+  ]
+}
