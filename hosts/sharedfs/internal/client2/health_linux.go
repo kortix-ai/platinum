@@ -29,12 +29,12 @@ func lastDataRecv(nc net.Conn) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	var info *unix.TCPInfo
-	now := time.Now()
 	if raw.Control(func(fd uintptr) {
 		info, err = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
 	}) != nil || err != nil {
 		return time.Time{}, false
 	}
+	now := time.Now() // after the kernel's clock read: never earlier than it
 	return now.Add(min(jiffy-time.Duration(info.Last_data_recv)*time.Millisecond, 0)), true
 }
 

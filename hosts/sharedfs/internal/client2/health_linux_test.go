@@ -36,10 +36,12 @@ func TestUnreadReplyIsNotSilence(t *testing.T) {
 
 	// a's reader takes the event of b's create and then waits on a's frame
 	// queue: everything metad sends a after it stays in the socket
-	a.fqmu.Lock()
-	create(t, b, "x")
-	time.Sleep(2*deadAfter + time.Second)
-	a.fqmu.Unlock()
+	func() {
+		a.fqmu.Lock()
+		defer a.fqmu.Unlock() // also on t.Fatal: Close waits on it
+		create(t, b, "x")
+		time.Sleep(2*deadAfter + time.Second)
+	}()
 
 	if n := a.stats.deadConns.Load(); n != 0 {
 		t.Fatalf("metad answered every ping, yet the client called it silent %d times", n)
@@ -80,14 +82,16 @@ func TestLastDataRecvUnread(t *testing.T) {
 	if age := time.Since(before); age < 200*time.Millisecond {
 		t.Fatalf("nothing sent yet, but data seen %v ago", age)
 	}
+	sent := time.Now()
 	if _, err := s.Write([]byte("pong")); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(50 * time.Millisecond)
 	for _, nc := range []net.Conn{c, tls.Client(c, &tls.Config{})} {
+		// the latest the kernel's clock allows: never before the bytes left
 		at, ok := lastDataRecv(nc)
-		if !ok || time.Since(at) > 40*time.Millisecond+jiffy || !at.After(before) {
-			t.Fatalf("%T: unread data not seen (ok=%v, %v ago)", nc, ok, time.Since(at))
+		if !ok || at.Before(sent) || !at.After(before) {
+			t.Fatalf("%T: unread data not seen (ok=%v, %v ago, sent %v ago)", nc, ok, time.Since(at), time.Since(sent))
 		}
 	}
 }
