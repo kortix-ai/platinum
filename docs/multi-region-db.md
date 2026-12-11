@@ -137,12 +137,18 @@ alert-cron now checks both ends on every regional tick
 (`apps/api/src/replicationAlert.ts`, alert key `global_replication_down`):
 
 - the regional database has exactly one enabled `pt_global` subscription;
-- its slot exists in the home database's `pg_replication_slots` and is active.
+- its slot exists in the home database's `pg_replication_slots` and is active;
+- while WAL is waiting past the slot, its `confirmed_flush_lsn` moves. This
+  catches an apply worker that crashes on every start while the slot is intact.
+  In that case `active` flips with each restart, but the position never
+  advances.
 
-Two bad ticks in a row (about 4 minutes) send a warning, and five (about 10
-minutes) page. The streak is stored in `region_state`
-(`alert.replication_down_streak`). The home region and single-region lanes have
-no subscriber, so they are not checked.
+Three minutes down (the second bad tick, at the earliest) sends a warning, and
+nine minutes page. The state is time-based and stored in `region_state`
+(`alert.replication_down`), so the windows hold however many control planes run
+the cron. Each outage is a new episode with a higher alert count, so a second
+outage pages again even inside the re-notify hour. The home region and
+single-region lanes have no subscriber, so they are not checked.
 
 When it fires:
 

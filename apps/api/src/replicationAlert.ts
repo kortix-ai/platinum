@@ -12,11 +12,18 @@
 //
 // So every regional alert-cron tick asks both ends:
 //   subscriber (this region's database): exactly one pt_global subscription, enabled;
-//   publisher  (PT_DATABASE_URL_GLOBAL):  that subscription's slot exists and has a consumer.
-// REPLICATION_DOWN_WARN_RUNS consecutive bad ticks (2, about 4 minutes) warn;
-// REPLICATION_DOWN_CRIT_RUNS (5, about 10 minutes) page. A worker restart or a
-// publisher failover settles inside one tick and never alerts. The streak lives in
-// region_state ('alert.replication_down_streak'). Never throws.
+//   publisher  (PT_DATABASE_URL_GLOBAL):  that subscription's slot exists and has a consumer,
+//              and, while it is behind, its confirmed_flush_lsn moves.
+// The last rule catches an apply worker that crashes on every start with the
+// slot intact: the slot's `active` flips on and off with each restart, but the
+// confirmed position never advances.
+//
+// Down for REPLICATION_DOWN_WARN_MS (3 min: the second bad tick at the earliest)
+// warns; REPLICATION_DOWN_CRIT_MS (9 min) pages. The state is time-based, so any
+// number of control planes in a region can run this without shortening the
+// windows. It lives in region_state ('alert.replication_down'). Each outage is a
+// new episode with a higher alert count, so a second outage pages again even if
+// the first was announced minutes ago. Never throws.
 //
 // The home region and single-region lanes (no PT_DATABASE_URL_GLOBAL, or the
 // same URL as DATABASE_URL) have no subscriber, so nothing is checked there.
@@ -26,13 +33,28 @@ type Severity = 'critical' | 'warning';
 export interface ReplicationAlert { key: string; severity: Severity; message: string; count: number }
 
 export interface SubscriptionRow { name: string; enabled: boolean; slot: string | null }
-export interface SlotRow { slot_name: string; active: boolean }
+export interface SlotRow { slot_name: string; active: boolean; confirmed_lsn?: string | null; lag_bytes?: string | number | null }
 
-export const REPLICATION_DOWN_WARN_RUNS = 2;
-export const REPLICATION_DOWN_CRIT_RUNS = 5;
-export const REPLICATION_STREAK_KEY = 'alert.replication_down_streak';
+/** What one region remembers between ticks. Times are epoch ms. */
+export interface ReplicationState {
+  /** First tick that saw a hard failure (no slot, no consumer, ...) in the current run of them. */
+  downSince: number | null;
+  /** The slot's confirmed_flush_lsn last seen, and the first tick that saw it. */
+  lsn: string | null;
+  lsnSince: number | null;
+  /** Outages announced so far; the alert's count, so a new outage is "worse" than the last one. */
+  episode: number;
+  /** Whether the current outage has reached the warning window. */
+  alerting: boolean;
+}
 
-/** Pure. Why replication into this region is down, or null when it is up.
+export const REPLICATION_DOWN_WARN_MS = 3 * 60_000;
+export const REPLICATION_DOWN_CRIT_MS = 9 * 60_000;
+export const REPLICATION_STATE_KEY = 'alert.replication_down';
+export const emptyReplicationState = (): ReplicationState =>
+  ({ downSince: null, lsn: null, lsnSince: null, episode: 0, alerting: false });
+
+/** Pure. A hard reason replication into this region is down, or null.
  *  subs null = this region's own read failed (alert-cron's database checks
  *  cover that; the tick does not count). slots null = the home database did not
  *  answer, which counts: a region cut off from it for minutes is not replicating. */
@@ -50,54 +72,95 @@ export function replicationDownReason(subs: SubscriptionRow[] | null, slots: Slo
   return null;
 }
 
-/** Pure. The alert for `streak` consecutive down ticks, or none. */
-export function replicationDownAlerts(reason: string | null, streak: number): ReplicationAlert[] {
-  if (!reason || streak < REPLICATION_DOWN_WARN_RUNS) return [];
-  const severity: Severity = streak >= REPLICATION_DOWN_CRIT_RUNS ? 'critical' : 'warning';
-  return [{
-    key: 'global_replication_down', severity, count: 1,
-    message: `global-table replication into this region is down for ${streak} runs in a row (about ${streak * 2} min): ${reason}. `
-      + 'New API keys, token revocations, org suspensions and templates stop reaching this region. '
-      + 'Here: SELECT s.subname, s.subenabled, s.subslotname, w.pid, w.received_lsn FROM pg_subscription s '
-      + 'LEFT JOIN pg_stat_subscription w ON w.subid = s.oid. On the home database: SELECT slot_name, active FROM pg_replication_slots. '
-      + 'A recreated slot streams only new changes: copy the gap too (docs/multi-region-db.md, "Replication is down").',
-  }];
+function lagBytes(slot: SlotRow | undefined): number | null {
+  if (slot?.lag_bytes == null) return null;
+  const n = Number(slot.lag_bytes);
+  return Number.isFinite(n) ? n : null;
 }
 
-const subscriberQuery = (sql: postgres.Sql) => sql<SubscriptionRow[]>`
+/** Pure. One tick: the next state, and the alert (if any). subs null = skip the tick. */
+export function replicationTick(prev: ReplicationState, subs: SubscriptionRow[] | null, slots: SlotRow[] | null, nowMs: number):
+  { state: ReplicationState; alerts: ReplicationAlert[]; reason: string | null; downForMs: number } {
+  if (subs === null) return { state: prev, alerts: [], reason: null, downForMs: 0 };
+  const state: ReplicationState = { ...prev };
+  const hard = replicationDownReason(subs, slots);
+  state.downSince = hard ? (prev.downSince ?? nowMs) : null;
+
+  // Progress: the slot's confirmed position while WAL waits past it. The
+  // baseline restarts whenever the position moves or the slot is caught up, and
+  // survives ticks where the slot is momentarily inactive (a restarting worker)
+  // or unreadable, so a flapping apply loop cannot reset it.
+  const slot = subs.length === 1 && slots ? slots.find((p) => p.slot_name === subs[0].slot) : undefined;
+  const lsn = slot?.confirmed_lsn ?? null;
+  const lag = lagBytes(slot);
+  const behind = lsn !== null && lag !== null && lag > 0;
+  if (lsn !== null && (lsn !== prev.lsn || !behind || prev.lsnSince === null)) { state.lsn = lsn; state.lsnSince = nowMs; }
+  const stuckForMs = behind ? nowMs - state.lsnSince! : 0;
+  const hardForMs = hard ? nowMs - state.downSince! : 0;
+
+  let reason: string | null = null, downForMs = 0;
+  if (hard && hardForMs >= stuckForMs) { reason = hard; downForMs = hardForMs; }
+  else if (stuckForMs > 0) {
+    reason = `slot ${slot!.slot_name} has confirmed no progress for ${Math.round(stuckForMs / 60_000)} min while ${lag} bytes `
+      + 'of WAL wait behind it: its apply worker is not applying (an apply error loop?)';
+    downForMs = stuckForMs;
+  }
+
+  if (downForMs < REPLICATION_DOWN_WARN_MS) {
+    if (!reason) state.alerting = false;
+    return { state, alerts: [], reason, downForMs };
+  }
+  if (!prev.alerting) { state.episode = prev.episode + 1; state.alerting = true; }
+  const severity: Severity = downForMs >= REPLICATION_DOWN_CRIT_MS ? 'critical' : 'warning';
+  const min = Math.round(downForMs / 60_000);
+  return { state, reason, downForMs, alerts: [{
+    key: 'global_replication_down', severity, count: state.episode,
+    message: `global-table replication into this region has been down for ${min} min: ${reason}. `
+      + 'New API keys, token revocations, org suspensions and templates stop reaching this region. '
+      + 'Here: SELECT s.subname, s.subenabled, s.subslotname, w.pid, w.received_lsn FROM pg_subscription s '
+      + 'LEFT JOIN pg_stat_subscription w ON w.subid = s.oid. On the home database: SELECT slot_name, active, confirmed_flush_lsn '
+      + 'FROM pg_replication_slots. A recreated slot streams only new changes: copy the gap too '
+      + '(docs/multi-region-db.md, "Replication is down").',
+  }] };
+}
+
+export const subscriberQuery = (sql: postgres.Sql) => sql<SubscriptionRow[]>`
   SELECT subname AS name, subenabled AS enabled, subslotname AS slot
     FROM pg_subscription
    WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
      AND 'pt_global' = ANY(subpublications)`;
 
-const publisherQuery = (sql: postgres.Sql) => sql<SlotRow[]>`
-  SELECT slot_name, active FROM pg_replication_slots
+export const publisherQuery = (sql: postgres.Sql) => sql<SlotRow[]>`
+  SELECT slot_name, active, confirmed_flush_lsn::text AS confirmed_lsn,
+         pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint AS lag_bytes
+    FROM pg_replication_slots
    WHERE slot_type = 'logical' AND database = current_database()`;
 
-async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
+async function within<T>(p: () => Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([p, new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); })]);
+    return await Promise.race([Promise.resolve().then(p), new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); })]);
   } catch { return null; }
   finally { clearTimeout(timer); }
 }
 
-/** Consecutive down ticks, persisted like alert-cron's other streaks. On a state
- *  failure a down tick returns the warning threshold: toward alerting. */
-export async function bumpReplicationStreak(sql: postgres.Sql, down: boolean): Promise<number> {
+export async function loadReplicationState(sql: postgres.Sql): Promise<ReplicationState> {
   try {
-    const rows = await sql<{ n: number }[]>`
-      INSERT INTO region_state (key, value, updated_by)
-      VALUES (${REPLICATION_STREAK_KEY}, jsonb_build_object('streak', ${down ? 1 : 0}::int), 'alert-cron')
-      ON CONFLICT (key) DO UPDATE
-        SET value = jsonb_build_object('streak',
-              CASE WHEN ${down} THEN COALESCE((region_state.value->>'streak')::int, 0) + 1 ELSE 0 END),
-            updated_at = now(), updated_by = 'alert-cron'
-      RETURNING (value->>'streak')::int AS n`;
-    return rows[0]?.n ?? (down ? REPLICATION_DOWN_WARN_RUNS : 0);
+    const [row] = await sql<{ value: Partial<ReplicationState> }[]>`SELECT value FROM region_state WHERE key = ${REPLICATION_STATE_KEY}`;
+    return { ...emptyReplicationState(), ...(row?.value ?? {}) };
   } catch (e) {
-    console.error('[alert-cron] replication streak state failed:', (e as Error)?.message ?? e);
-    return down ? REPLICATION_DOWN_WARN_RUNS : 0;
+    console.error('[alert-cron] replication state read failed:', (e as Error)?.message ?? e);
+    return emptyReplicationState();
+  }
+}
+
+export async function saveReplicationState(sql: postgres.Sql, state: ReplicationState): Promise<void> {
+  try {
+    await sql`INSERT INTO region_state (key, value, updated_by)
+      VALUES (${REPLICATION_STATE_KEY}, ${sql.json(state as any)}, 'alert-cron')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
+  } catch (e) {
+    console.error('[alert-cron] replication state write failed:', (e as Error)?.message ?? e);
   }
 }
 
@@ -108,10 +171,13 @@ export interface ReplicationCheckDeps {
   ownUrl?: string;
   /** Opens the home database client (tests); defaults to a 1-connection postgres(). */
   openGlobal?: (url: string) => postgres.Sql;
+  /** Reads this region's pt_global subscriptions (tests); defaults to subscriberQuery. */
+  readSubscriptions?: (sql: postgres.Sql) => Promise<SubscriptionRow[]>;
+  now?: () => number;
   timeoutMs?: number;
 }
 
-/** One tick: read both ends, bump the streak, return the alert (if any). Never throws. */
+/** One tick: read both ends, advance the state, return the alert (if any). Never throws. */
 export async function globalReplicationCheck(sql: postgres.Sql, deps: ReplicationCheckDeps = {}): Promise<ReplicationAlert[]> {
   const globalUrl = (deps.globalUrl ?? process.env.PT_DATABASE_URL_GLOBAL ?? '').trim();
   const ownUrl = (deps.ownUrl ?? process.env.DATABASE_URL ?? '').trim();
@@ -119,18 +185,20 @@ export async function globalReplicationCheck(sql: postgres.Sql, deps: Replicatio
   const timeoutMs = deps.timeoutMs ?? 5_000;
   let g: postgres.Sql | null = null;
   try {
-    const subs = await within(subscriberQuery(sql), timeoutMs);
+    const subs = await within(() => (deps.readSubscriptions ?? subscriberQuery)(sql), timeoutMs);
+    if (subs === null) return [];
     let slots: SlotRow[] | null = null;
     try {
       g = (deps.openGlobal ?? ((u) => postgres(u, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 2,
         connection: { application_name: 'platinum-alert-cron-global' } as any })))(globalUrl);
-      slots = await within(publisherQuery(g), timeoutMs);
+      const gg = g;
+      slots = await within(() => publisherQuery(gg), timeoutMs);
     } catch { slots = null; }
-    const reason = replicationDownReason(subs ? [...subs] : null, slots ? [...slots] : null);
-    if (subs === null) return [];
-    const streak = await bumpReplicationStreak(sql, reason !== null);
-    if (reason) console.log(`[alert-cron] global replication down (${streak} run(s)): ${reason}`);
-    return replicationDownAlerts(reason, streak);
+    const prev = await loadReplicationState(sql);
+    const t = replicationTick(prev, [...subs], slots ? [...slots] : null, (deps.now ?? Date.now)());
+    await saveReplicationState(sql, t.state);
+    if (t.reason) console.log(`[alert-cron] global replication down for ${Math.round(t.downForMs / 1000)} s: ${t.reason}`);
+    return t.alerts;
   } catch (e) {
     console.error('[alert-cron] global replication check failed:', (e as Error)?.message ?? e);
     return [];

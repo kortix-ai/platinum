@@ -2,51 +2,75 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { url } from './db/client';
 import { DB_READY, dbTest, intPg } from './test/integration';
-import { REPLICATION_STREAK_KEY, bumpReplicationStreak, globalReplicationCheck } from './replicationAlert';
+import {
+  REPLICATION_STATE_KEY, globalReplicationCheck, loadReplicationState, publisherQuery, subscriberQuery,
+  type SubscriptionRow,
+} from './replicationAlert';
 
-// The real queries against a real PostgreSQL. CI's database has no pt_global
-// subscription, which is exactly what a regional database must never be: with
-// a separate home URL configured, every tick is down, the streak climbs in
-// region_state, and the alert warns at the second tick and pages at the fifth.
-// The home side reads this same database's pg_replication_slots, so both
-// catalogue queries run as written.
+// The real catalogue queries and the region_state round trip against a real
+// PostgreSQL. CI's database has no subscription and no logical slot (wal_level
+// replica), so the subscriber side is injected where a test needs one; the
+// publisher side always runs publisherQuery against this database. A broken
+// publisherQuery would read as "did not answer", which these tests tell apart
+// from "does not exist".
 let pg: ReturnType<typeof postgres> | null = null;
+const MIN = 60_000;
+const regional = 'postgres://this-region.invalid/regional';
+const ours: SubscriptionRow = { name: 'pt_int_test', enabled: true, slot: 'pt_int_test_slot' };
 
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(2);
-  await pg`DELETE FROM region_state WHERE key = ${REPLICATION_STREAK_KEY}`;
+  await pg`DELETE FROM region_state WHERE key = ${REPLICATION_STATE_KEY}`;
 });
 
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM region_state WHERE key = ${REPLICATION_STREAK_KEY}`.catch(() => {});
+  await pg`DELETE FROM region_state WHERE key = ${REPLICATION_STATE_KEY}`.catch(() => {});
   await pg.end();
 });
 
-dbTest('a regional database without its subscription warns on the 2nd tick and pages on the 5th', async () => {
-  const deps = { globalUrl: url, ownUrl: 'postgres://this-region.invalid/regional' };
-  const severities: string[] = [];
-  for (let i = 1; i <= 5; i++) {
-    const alerts = await globalReplicationCheck(pg!, deps);
-    severities.push(alerts.map((a) => `${a.key}:${a.severity}`).join(',') || '-');
-  }
-  expect(severities).toEqual(['-', 'global_replication_down:warning', 'global_replication_down:warning',
-    'global_replication_down:warning', 'global_replication_down:critical']);
-  const [row] = await pg!`SELECT (value->>'streak')::int AS n FROM region_state WHERE key = ${REPLICATION_STREAK_KEY}`;
-  expect(row.n).toBe(5);
-}, 30_000);
-
-dbTest('one good tick resets the streak', async () => {
-  expect(await bumpReplicationStreak(pg!, true)).toBeGreaterThan(0);
-  expect(await bumpReplicationStreak(pg!, false)).toBe(0);
-  expect(await bumpReplicationStreak(pg!, true)).toBe(1);
+dbTest('both catalogue queries run as written', async () => {
+  expect(Array.isArray(await subscriberQuery(pg!))).toBe(true);
+  const slots = await publisherQuery(pg!);
+  expect(Array.isArray(slots)).toBe(true);
 });
 
-dbTest('an unreachable home database still yields a verdict, not a throw', async () => {
-  await pg!`DELETE FROM region_state WHERE key = ${REPLICATION_STREAK_KEY}`;
-  const deps = { globalUrl: 'postgres://nobody@127.0.0.1:1/none', ownUrl: 'postgres://this-region.invalid/regional', timeoutMs: 3_000 };
-  await globalReplicationCheck(pg!, deps);
-  const alerts = await globalReplicationCheck(pg!, deps);
-  expect(alerts.map((a) => a.severity)).toEqual(['warning']);
+dbTest('a missing slot on a reachable home database: warns at 4 min, pages at 10, state persists between ticks', async () => {
+  await pg!`DELETE FROM region_state WHERE key = ${REPLICATION_STATE_KEY}`;
+  const logs: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => { logs.push(a.join(' ')); };
+  const out: string[] = [];
+  try {
+    for (let i = 0; i <= 5; i++) {
+      const alerts = await globalReplicationCheck(pg!, { globalUrl: url, ownUrl: regional,
+        readSubscriptions: async () => [ours], now: () => i * 2 * MIN });
+      out.push(alerts.map((a) => `${a.severity}#${a.count}`).join(',') || '-');
+    }
+  } finally { console.log = log; }
+  expect(out).toEqual(['-', '-', 'warning#1', 'warning#1', 'warning#1', 'critical#1']);
+  expect(logs.at(-1)).toContain('slot pt_int_test_slot does not exist on the home database');
+  const state = await loadReplicationState(pg!);
+  expect(state).toMatchObject({ downSince: 0, episode: 1, alerting: true });
+}, 30_000);
+
+dbTest('an unreachable home database is "did not answer", not a throw', async () => {
+  await pg!`DELETE FROM region_state WHERE key = ${REPLICATION_STATE_KEY}`;
+  const logs: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => { logs.push(a.join(' ')); };
+  try {
+    const alerts = await globalReplicationCheck(pg!, { globalUrl: 'postgres://nobody@127.0.0.1:1/none', ownUrl: regional,
+      readSubscriptions: async () => [ours], timeoutMs: 3_000 });
+    expect(alerts).toEqual([]);
+  } finally { console.log = log; }
+  expect(logs.join('\n')).toContain('the home database did not answer the replication-slot read');
+}, 30_000);
+
+dbTest('this region with no pt_global subscription at all is down', async () => {
+  await pg!`DELETE FROM region_state WHERE key = ${REPLICATION_STATE_KEY}`;
+  const t = (i: number) => globalReplicationCheck(pg!, { globalUrl: url, ownUrl: regional, now: () => i * 2 * MIN });
+  await t(0); await t(1);
+  expect((await t(2)).map((a) => a.message).join('')).toContain('no pt_global subscription');
 }, 30_000);
