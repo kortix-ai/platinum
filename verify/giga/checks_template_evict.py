@@ -66,7 +66,8 @@ SETTLE_S = 240          # both commands end: a deferred eviction waits up to 100
 # (8ee7721de, 4e779c5be, 776252959, e7aed26c4, bc6b03190, effc832a8) had 2 to 5 recorded deferrals it never read.
 # After both commands end, the events are read again every EVENT_POLL_S until they say the two met, for
 # EVENT_GRACE_S at most; an attempt they still say nothing about is a miss.
-EVENT_GRACE_S, EVENT_POLL_S = 5.0, 0.5
+EVENT_GRACE_S, EVENT_POLL_S = 5.0, 1.0
+SETTLE_POLL_S = 3       # between looks while a command of the two has not ended
 RACE_KINDS = ("cmd_retry", "cmd_failed", "cmd_failed_benign")
 # What main's eviction did to a writer: the publication rename (or a later write) lost its file, or the
 # unlink lost to a file the writer created after the listing.
@@ -404,37 +405,52 @@ def attempt(ctx, admin, settings, src, name, delay_s, patch_mb=None):
     if seen["delete"] is None:
         why, d = miss(seen, None, [])
         return {"exercised": False, "why": why, "dir": d, "answer_s": (seen.get("materialize_ms") or 0) / 1000 or None}
-    end, quiet_until = time.time() + SETTLE_S, None
-    while True:
+
+    def look():
+        """The host's events, then both commands' rows, read once."""
         events = _events(ctx, admin, host)
         mat_ids = lineage({cmd}, events)
         mat = newest(_rows(ctx, admin, "template.materialize"), mat_ids)
         ev_rows = _rows(ctx, admin, "template.evict")
-        # Each eviction the DELETE queued, followed through its retries first (a retry rewrites the row under a
-        # new id), then kept when its row is on the materializing host.
-        mine = [(c, newest(ev_rows, c)) for c in (lineage({i}, events) for i in seen["evicts"])]
-        mine = [(c, r) for c, r in mine if r and r.get("hostId") == host]
+        # Each eviction the DELETE queued, followed through its retries first, then kept when its row is on the
+        # materializing host. A retry rewrites the row under a new id and writes the cmd_retry event that names both
+        # after that (hosts.ts): until the event is read, the eviction has no row ("lost"), and has not ended.
+        found = [(c, newest(ev_rows, c)) for c in (lineage({i}, events) for i in seen["evicts"])]
+        mine = [(c, r) for c, r in found if r and r.get("hostId") == host]
         ev_ids = set().union(*(c for c, _ in mine))
         evicts = [r for _, r in mine]
-        races = race_events(events, mat_ids | ev_ids)
-        deferred = deferrals(events, ev_ids)
-        if settled([mat] + evicts):
-            # Both ended. What says whether they met is written after the completions (EVENT_GRACE_S): these events
-            # were read before the rows, so they count once they say so, or once the grace has passed.
-            if races or deferred or not evicts:
+        lost = sum(1 for _, r in found if not r)
+        return {"mat": mat, "evicts": evicts, "lost": lost,
+                "ended": settled([mat] + evicts) and not lost,
+                "races": race_events(events, mat_ids | ev_ids), "deferred": deferrals(events, ev_ids)}
+
+    end, quiet_until, o = time.time() + SETTLE_S, None, look()
+    while True:
+        if o["ended"]:
+            # Both ended. Whether they met is written after the completions (EVENT_GRACE_S), and these events were
+            # read before the rows: they are read again until they say so; after the grace, nothing said is a miss.
+            if o["races"] or o["deferred"] or not o["evicts"]:
                 break
             if quiet_until is None:
                 quiet_until = time.time() + EVENT_GRACE_S
             elif time.time() >= quiet_until:
                 break
             time.sleep(EVENT_POLL_S)
+            try:
+                o = look()
+            except Fail as e:  # the commands have ended: one refused read in the grace is no answer yet
+                ctx.note(f"a read in the event grace was refused, the last kept: {str(e)[:160]}")
             continue
+        quiet_until = None
         if time.time() > end:
             break
-        time.sleep(3)
-    if not settled([mat] + evicts):
+        time.sleep(SETTLE_POLL_S)
+        o = look()
+    mat, evicts, races, deferred = o["mat"], o["evicts"], o["races"], o["deferred"]
+    if not o["ended"]:
+        lost = f", {o['lost']} with no row" if o["lost"] else ""
         raise Fail(f"host {host}: the materialization {cmd} and the delete's eviction did not end in {SETTLE_S}s "
-                   f"(materialize {(mat or {}).get('status')}, evictions {[r.get('status') for r in evicts]})")
+                   f"(materialize {(mat or {}).get('status')}, evictions {[r.get('status') for r in evicts]}{lost})")
     if not evicts:
         why, d = miss(seen, mat, [])
         return {"exercised": False, "why": why, "dir": d}
@@ -443,10 +459,11 @@ def attempt(ctx, admin, settings, src, name, delay_s, patch_mb=None):
     picked, finished = _ts(mat.get("pickedAt")), _ts(mat.get("finishedAt"))
     if picked is not None and finished is not None:
         ctx.time("host_materialize", (finished - picked) * 1000)
-    # attempts counts completions (hosts.ts adds one to each, and a retry carries it to the new row): 1 ran once.
+    # attempts counts the command's runs: hosts.ts adds one at each completion, the reaper one at each re-queue, and a
+    # retry carries it to the new row. 1 ran once. A done row keeps no error; the cmd_retry event says why.
     if (mat.get("attempts") or 0) > 1 and not races:
-        ctx.note(f"the materialization was retried {mat.get('attempts') - 1} time(s) for another reason: "
-                 f"{str(mat.get('errorMessage'))[:200]}")
+        ctx.note(f"the materialization ran {mat.get('attempts')} times, retried for another reason"
+                 + (f": {str(mat.get('errorMessage'))[:200]}" if mat.get("errorMessage") else ""))
     exercised, problems = judge(seen, mat, evicts, races, deferred)
     if not exercised:
         why, d = miss(seen, mat, evicts)
