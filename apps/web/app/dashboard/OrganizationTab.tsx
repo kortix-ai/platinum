@@ -861,7 +861,8 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           <SettingsRow title="Data processing addendum (DPA)"
             description={DPA_SIGN_URL ? 'Optional. Sign it online, then download your signed copy.' : `Optional. Email ${LEGAL_EMAIL} for a signed DPA.`}>
             {DPA_SIGN_URL
-              ? <Button variant="secondary" size="sm" {...({ render: <a href={DPA_SIGN_URL} target="_blank" rel="noopener noreferrer" /> } as object)}>
+              ? <Button variant="secondary" size="sm" {...({ render: <a href={DPA_SIGN_URL} target="_blank" rel="noopener noreferrer" /> } as object)}
+                  aria-label="Sign the DPA (opens in a new tab)">
                   <ArrowSquareOut size={14} aria-hidden /> Sign the DPA
                 </Button>
               : <Button variant="secondary" size="sm" {...({ render: <a href={`mailto:${LEGAL_EMAIL}?subject=${encodeURIComponent('Platinum DPA')}`} /> } as object)}>

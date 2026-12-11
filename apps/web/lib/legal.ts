@@ -8,9 +8,15 @@
 // dashboard's Organization settings and /subprocessors link to it. Kortix signed the template once, so nobody
 // countersigns, and the product keeps no signing state. While DPA_SIGN_URL is null, both offer LEGAL_EMAIL instead.
 //
-// A new subprocessor: add its row with `addedOn` = the day it merges and move SUBPROCESSORS_UPDATED to that day.
-// The page shows "From <addedOn + 30 days>". Email every customer who signed the DPA the same day (DPA Section 4:
-// 30 days' notice), and send the vendor no customer data before that date. Removing a vendor needs no notice.
+// A new subprocessor: add its row with `addedOn` = the day the row is LIVE on platinum.dev (the prod promotion that
+// carries it, not the merge to main), and move SUBPROCESSORS_UPDATED to that day. The page shows "From <addedOn + 30
+// days>". The same day, email every customer who signed the DPA (DPA Section 4: 30 days' notice; the signers are the
+// completed documents of the DPA template in Documenso, each copied to legal@kortix.com; procedure in the company
+// repo's sales/legal/platinum-dpa/README.md), and send the vendor no customer data before that date. Removing a
+// vendor needs no notice. test/subprocessors.test.ts freezes the first list: every later row needs `addedOn`.
+//
+// The residential proxy and captcha providers are never named in this repo or on the site (owner, 2026-12-11): their
+// rows say so and name them to a customer on request.
 
 export const LEGAL_EMAIL = 'legal@kortix.com';
 
@@ -24,7 +30,7 @@ export type Subprocessor = {
   purpose: string;
   /** Where it stores or processes that data. */
   location: string;
-  /** YYYY-MM-DD the row was added, for a vendor that started after the list was first published. */
+  /** YYYY-MM-DD the row went live on platinum.dev; required for every vendor added after the first list. */
   addedOn?: string;
 };
 
@@ -50,9 +56,10 @@ export const SUBPROCESSORS_OPTIONAL: readonly Subprocessor[] = [
   { name: 'OVHcloud', purpose: 'Servers for the US region', location: 'United States' },
   { name: 'Wasabi', purpose: 'Object storage for the US region', location: 'United States' },
   { name: 'OVHcloud', purpose: 'Servers for the high-frequency EU pool, for organizations Kortix assigns to it', location: 'France' },
-  // The proxy and captcha providers are named to a customer on request, never on this page (owner, 2026-12-11).
-  { name: 'Residential proxy provider', purpose: 'Residential proxy for browsers, when you turn on the managed proxy. We name it to you on request.', location: 'Worldwide (proxy network)' },
-  { name: 'CAPTCHA-solving provider', purpose: 'Solving CAPTCHAs in browsers, when Kortix turns it on for your organization. We name it to you before we turn it on.', location: 'Named with the provider' },
+  // Unnamed on purpose (header). The proxy carries sandbox and browser web traffic: network.residential_proxy on a
+  // sandbox (docs/residential-proxy.md), the managed proxy on a browser, and browser auto mode (docs/browsers-auto.md).
+  { name: 'Residential proxy provider', purpose: 'Residential proxy for sandbox and browser web traffic, when you turn on the residential proxy or use browser auto mode. We name it to you on request.', location: 'Worldwide (proxy network)' },
+  { name: 'CAPTCHA-solving provider', purpose: 'Solving CAPTCHAs in browsers, for organizations Kortix turns it on for. We name it to you on request.', location: 'On request' },
   { name: 'Morph', purpose: 'Model inference, when you use Platinum Inference', location: 'United States' },
   { name: 'OpenCode Zen (Anomaly Innovations)', purpose: 'Model inference, when you use Platinum Inference', location: 'United States' },
   { name: 'Google', purpose: 'Model inference (Gemini) and speech, when you use Platinum Inference', location: 'United States' },

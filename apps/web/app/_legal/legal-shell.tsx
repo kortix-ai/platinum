@@ -1,6 +1,6 @@
 // Shared chrome for the public legal pages (/terms, /privacy, /subprocessors). Server component.
 // The site's header and footer around the legal text, on the landing's cell grid (2026-11-30): the head (title,
-// effective date, contact, intro, a switch to the other legal page) in one cell, the text in the next, centred.
+// effective or updated date, contact, intro, a switch between the legal pages) in one cell, the text in the next, centred.
 // Styles: legal.css, scoped under .pt-legal so nothing leaks into the dashboard/admin CSS.
 import '../_landing/landing.css';
 import './legal.css';
@@ -26,7 +26,6 @@ export function LegalShell({
   intro: string;
   children: React.ReactNode;
 }) {
-  const here = path;
   return (
     <SiteShell grid className="pt-legal">
       <Row>
@@ -42,7 +41,7 @@ export function LegalShell({
             <p className="lg-intro">{intro}</p>
             <nav className="lg-switch" aria-label="Legal pages">
               {PAGES.map((p) => (
-                <a key={p.href} href={p.href} aria-current={p.href === here ? 'page' : undefined}>{p.label}</a>
+                <a key={p.href} href={p.href} aria-current={p.href === path ? 'page' : undefined}>{p.label}</a>
               ))}
             </nav>
           </div>

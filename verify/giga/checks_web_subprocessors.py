@@ -4,8 +4,9 @@ Organization settings (apps/web/app/dashboard/OrganizationTab.tsx, group "Compli
 The list is a legal statement: the Platinum DPA's signed register names the same vendors. The check reads what a
 visitor gets:
 
-1. GET /subprocessors answers 200 with both groups ("Core infrastructure and services", "Used only when you enable
-   a feature"), at least MIN_ROWS vendor rows, and a way to get the DPA (the signing link or legal@kortix.com).
+1. GET /subprocessors answers 200 with both groups, at least MIN_ROWS vendor rows, and the DPA sentence: the
+   signing link to Kortix's Documenso, or "To sign our Data Processing Addendum, email legal@kortix.com". (Every legal
+   page prints legal@kortix.com in its head, so the address alone proves nothing.)
 2. The site footer on that page links /subprocessors.
 3. The served /dashboard scripts carry the DPA row ("Data processing addendum (DPA)" survives minification).
 
@@ -23,10 +24,12 @@ import checks_web_cm as web
 from core import Fail, Skip, check
 
 MIN_ROWS = 10
-GROUPS = ("Core infrastructure and services", "Used only when you enable a feature")
+GROUPS = ("Core infrastructure and services", "Used only for some organizations or features")
 DPA_ROW = "Data processing addendum (DPA)"
-_ROW = re.compile(r'<th scope="row"[^>]*>([^<]+)</th>')
+_ROW = re.compile(r'<th\b[^>]*\bscope="row"[^>]*>([^<]+)</th>')
 _FOOTER = re.compile(r'<footer class="pt-site-foot".*?</footer>', re.S)
+_DPA = re.compile(r'<p class="lg-dpa">(?:To sign our Data Processing Addendum, email <a href="mailto:legal@kortix\.com">'
+                  r'|Owners and admins can <a href="https://prod-documenso-[0-9a-f]+\.apps\.kortix\.com/d/[\w-]+")')
 
 
 def page_problems(html: str) -> tuple[list[str], int]:
@@ -35,8 +38,8 @@ def page_problems(html: str) -> tuple[list[str], int]:
     rows = _ROW.findall(html)
     if len(rows) < MIN_ROWS:
         problems.append(f"{len(rows)} vendor rows, wanted at least {MIN_ROWS}")
-    if "legal@kortix.com" not in html and "/d/" not in html:
-        problems.append("no way to get the DPA: neither the signing link nor legal@kortix.com")
+    if not _DPA.search(html):
+        problems.append("no way to get the DPA: neither the Documenso signing link nor the email-legal sentence")
     foot = _FOOTER.search(html)
     if not foot or 'href="/subprocessors"' not in foot.group(0):
         problems.append("the site footer does not link /subprocessors")

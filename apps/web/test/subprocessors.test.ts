@@ -23,11 +23,34 @@ test('every row names the vendor, its purpose and where it processes, once', () 
   assert.ok(SUBPROCESSORS_CORE.length >= 5 && SUBPROCESSORS_OPTIONAL.length >= 1);
   for (const row of ALL) {
     for (const field of ['name', 'purpose', 'location'] as const) assert.ok(row[field].trim(), `${row.name}: ${field}`);
-    if (row.addedOn) assert.match(row.addedOn, /^\d{4}-\d{2}-\d{2}$/, `${row.name}: addedOn`);
   }
   const keys = ALL.map((r) => `${r.name}|${r.purpose}`);
   assert.equal(new Set(keys).size, keys.length, 'no row twice');
   assert.match(SUBPROCESSORS_UPDATED, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+// The list as first published (2026-12-11). Any other row is a new subprocessor: it needs the day it went live, which
+// starts the 30-day notice, and SUBPROCESSORS_UPDATED moves with it.
+const FIRST_LIST = new Set([
+  'Scaleway', 'PlanetScale', 'Cloudflare', 'Vercel', 'Better Stack', 'Resend', 'Mailtrap', 'Stripe', 'Hivelocity',
+  'OVHcloud', 'Wasabi', 'Residential proxy provider', 'CAPTCHA-solving provider', 'Morph',
+  'OpenCode Zen (Anomaly Innovations)', 'Google', 'Inworld',
+]);
+const realDay = (d: string) => {
+  const t = new Date(`${d}T00:00:00Z`);
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
+};
+
+test('a vendor added after the first list carries a real addedOn, and the updated date covers it', () => {
+  assert.ok(realDay(SUBPROCESSORS_UPDATED), SUBPROCESSORS_UPDATED);
+  for (const row of ALL) {
+    if (!FIRST_LIST.has(row.name)) assert.ok(row.addedOn, `${row.name} is new: it needs addedOn (the day it went live)`);
+    if (row.addedOn) {
+      assert.ok(realDay(row.addedOn), `${row.name}: addedOn ${row.addedOn} is not a real day`);
+      assert.ok(row.addedOn <= SUBPROCESSORS_UPDATED, `${row.name}: SUBPROCESSORS_UPDATED is older than its addedOn`);
+    }
+  }
+  assert.ok(!realDay('2026-02-30'));
 });
 
 test('vendors that get no Production traffic are not listed', () => {

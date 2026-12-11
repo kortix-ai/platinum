@@ -6,9 +6,13 @@ import checks_web_subprocessors as c
 from core import Fail, REGISTRY
 
 FOOTER = '<footer class="pt-site-foot"><ul><li><a href="/privacy">Privacy policy</a></li><li><a href="/subprocessors">Subprocessors</a></li></ul></footer>'
-ROWS = "".join(f'<tr><th scope="row">Vendor {i}</th><td>p</td><td>l</td></tr>' for i in range(12))
-PAGE = (f"<main><h2>{c.GROUPS[0]}</h2><table>{ROWS}</table><h2>{c.GROUPS[1]}</h2>"
-        '<p>email <a href="mailto:legal@kortix.com">legal@kortix.com</a></p></main>' + FOOTER)
+ROWS = "".join(f'<tr role="row"><th role="rowheader" scope="row">Vendor {i}</th><td>p</td><td>l</td></tr>' for i in range(12))
+# The legal head prints legal@kortix.com on every legal page, as the server does.
+HEAD = '<p class="lg-meta"><span>Questions: <a href="mailto:legal@kortix.com">legal@kortix.com</a></span></p>'
+DPA_EMAIL = '<p class="lg-dpa">To sign our Data Processing Addendum, email <a href="mailto:legal@kortix.com">legal@kortix.com</a>.</p>'
+DPA_LINK = ('<p class="lg-dpa">Owners and admins can <a href="https://prod-documenso-a2cb4d59aae6d935.apps.kortix.com/d/AbC_1-2" '
+            'target="_blank">sign the Data Processing Addendum</a> online.</p>')
+PAGE = (f"{HEAD}<main><h2>{c.GROUPS[0]}</h2><table>{ROWS}</table><h2>{c.GROUPS[1]}</h2>{DPA_EMAIL}</main>" + FOOTER)
 DASH = '<script src="/_next/static/chunks/a.js" async=""></script>'
 
 
@@ -45,11 +49,18 @@ class SubprocessorsCheck(unittest.TestCase):
 
     def test_too_few_rows_fails(self):
         with self.assertRaisesRegex(Fail, "3 vendor rows"):
-            run(page=PAGE.replace(ROWS, ROWS[: ROWS.index("Vendor 3") - len('<tr><th scope="row">')]))
+            run(page=PAGE.replace(ROWS, ROWS[: ROWS.index('<tr role="row"><th role="rowheader" scope="row">Vendor 3')]))
 
-    def test_no_way_to_the_dpa_fails(self):
+    def test_no_way_to_the_dpa_fails_even_with_the_address_in_the_head(self):
         with self.assertRaisesRegex(Fail, "no way to get the DPA"):
-            run(page=PAGE.replace("legal@kortix.com", "someone"))
+            run(page=PAGE.replace(DPA_EMAIL, ""))
+
+    def test_the_signing_link_counts(self):
+        self.assertEqual(run(page=PAGE.replace(DPA_EMAIL, DPA_LINK))["subprocessor_rows"], 12)
+
+    def test_a_signing_link_elsewhere_does_not_count(self):
+        with self.assertRaisesRegex(Fail, "no way to get the DPA"):
+            run(page=PAGE.replace(DPA_EMAIL, DPA_LINK.replace("prod-documenso-a2cb4d59aae6d935.apps.kortix.com", "evil.example")))
 
     def test_footer_without_the_link_fails(self):
         with self.assertRaisesRegex(Fail, "footer does not link"):

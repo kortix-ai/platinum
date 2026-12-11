@@ -1,4 +1,4 @@
-/* The legal pages (/terms, /privacy) on the landing's cell grid (grid.css): the head in one cell, the text in the
+/* The legal pages (/terms, /privacy, /subprocessors) on the landing's cell grid (grid.css): the head in one cell, the text in the
    next, centred like a blog post. Inter throughout, as on the landing; the text set for reading, not as fine print. */
 
 .landing-root.pt-legal, .landing-root.pt-legal :not(pre, code, pre *, code *, svg, svg *) {
@@ -16,9 +16,9 @@
 .pt-legal .lg-intro { margin: 22px 0 0; font-size: 16px; line-height: 1.7; color: var(--pt-300); text-wrap: pretty; }
 
 /* the other legal page, one click away */
-.pt-legal .lg-switch { display: flex; gap: 6px; margin-top: 28px; }
+.pt-legal .lg-switch { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 28px; }
 .pt-legal .lg-switch a {
-  display: inline-flex; align-items: center; height: 32px; padding: 0 12px; font-size: 13px;
+  display: inline-flex; align-items: center; height: 32px; padding: 0 12px; font-size: 13px; white-space: nowrap;
   color: var(--pt-400); text-decoration: none; background: var(--pl-cell-2);
   transition: color .14s ease, background-color .14s ease;
 }
@@ -42,11 +42,12 @@
 .pt-legal .legal-prose a:hover { text-decoration-color: var(--pt-200); }
 
 /* /subprocessors: the register tables. Under 640px each row is a block: name, purpose, location. */
-.pt-legal .lg-table { margin: 0 0 28px; overflow-x: auto; border: 1px solid var(--pl-line); border-radius: 8px; }
+.pt-legal .lg-table { margin: 0 0 28px; overflow-x: auto; border: 1px solid var(--pl-line); }
 .pt-legal .lg-table table { width: 100%; min-width: 560px; table-layout: fixed; border-collapse: collapse; font-size: 14px; line-height: 1.55; }
 .pt-legal .lg-table :is(th, td) { padding: 10px 14px; text-align: left; vertical-align: top; border-top: 1px solid var(--pl-line); color: var(--pt-300); background: none; text-transform: none; letter-spacing: normal; border-bottom: 0; }
-.pt-legal .lg-table th:nth-child(1) { width: 30%; }
-.pt-legal .lg-table th:nth-child(2) { width: 44%; }
+/* table-layout: fixed takes the widths from the header row; on the phone layout the header is hidden. */
+.pt-legal .lg-table thead th:nth-child(1) { width: 30%; }
+.pt-legal .lg-table thead th:nth-child(2) { width: 44%; }
 .pt-legal .lg-table thead th { border-top: 0; font-size: 12px; font-weight: 500; color: var(--pt-500); }
 .pt-legal .lg-table tbody th { font-size: 14px; font-weight: 600; color: var(--pt-100); }
 .pt-legal .lg-table .lg-from { display: block; color: var(--pt-100); }
