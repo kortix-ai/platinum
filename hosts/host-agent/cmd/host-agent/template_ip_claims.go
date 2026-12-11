@@ -14,29 +14,58 @@ package main
 // it does not hold (#4434). allocIP now skips every template's baked address,
 // in both of its passes, like a stopped sandbox's claim (stopClaims).
 //
-// The set is rebuilt from the templates' meta.json: at boot, by every capture
-// before it stops its source, and after the reaper evicts templates. A claim
-// whose template is gone holds one address until the next rebuild, which is
-// harmless.
+// A capture adds its address (claimTemplateIP) before it stops its source. The
+// set is rebuilt from the templates' meta.json at boot and after the reaper
+// evicts templates, which is when an address is given back: a recapture keeps
+// the old address claimed while forks of the old capture may still answer for
+// it. A claim whose template is gone holds one address until the next rebuild,
+// which is harmless. templateClaimsMu serializes the adds and rebuilds, so a
+// rebuild that read the directory before a capture wrote its meta.json cannot
+// swap that capture's claim away.
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 )
 
 // templateIPClaims holds the pool index of every snapshot template's baked
-// guest address. Guarded by ipMu.
-var templateIPClaims = map[int]bool{}
+// guest address. Read and written under ipMu; templateClaimsMu (taken first)
+// serializes claimTemplateIP and refreshTemplateIPClaims.
+var (
+	templateIPClaims = map[int]bool{}
+	templateClaimsMu sync.Mutex
+)
+
+// claimTemplateIP adds one template's baked address to the claims.
+func claimTemplateIP(ip string) {
+	idx, ok := recovery.IPOct(ip)
+	if !ok {
+		return
+	}
+	templateClaimsMu.Lock()
+	defer templateClaimsMu.Unlock()
+	ipMu.Lock()
+	templateIPClaims[idx] = true
+	ipMu.Unlock()
+}
 
 // refreshTemplateIPClaims rebuilds templateIPClaims from
 // <dataRoot>/snapshot-templates/*/meta.json.
 func refreshTemplateIPClaims() {
+	templateClaimsMu.Lock()
+	defer templateClaimsMu.Unlock()
 	set := map[int]bool{}
 	root := filepath.Join(dataRoot, "snapshot-templates")
-	entries, _ := os.ReadDir(root)
+	entries, err := os.ReadDir(root)
+	if err != nil && !os.IsNotExist(err) {
+		log.Printf("[host-agent] template IP claims: read %s: %v (keeping the current claims)", root, err)
+		return
+	}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue

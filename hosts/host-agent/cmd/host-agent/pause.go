@@ -1956,6 +1956,14 @@ func claimGuestIP(sandboxID, ip string, commit, arriving bool) (int, error) {
 		return -1, nil
 	}
 	idx := (hi << 8) | lo
+	ipMu.Lock()
+	baked := templateIPClaims[idx]
+	ipMu.Unlock()
+	if baked {
+		// Allowed (the box needs this exact address back), but every fork of the
+		// template wakes up holding it too (template_ip_claims.go, #4434).
+		log.Printf("[host-agent] %s claims %s, a snapshot template's baked address", sandboxID, ip)
+	}
 
 	// Who holds it? A tracked VM names the thief in the error, which is what an
 	// operator needs to act (stop that box, or resume this one elsewhere).

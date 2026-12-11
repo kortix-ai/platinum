@@ -70,9 +70,33 @@ func TestTemplateIPClaimsFollowTheTemplatesOnDisk(t *testing.T) {
 // returns that address to the pool).
 func TestSnapshotTemplateClaimsTheBakedAddressBeforeStoppingItsSource(t *testing.T) {
 	fn := funcBody(t, readSource(t, "snapshot.go"), "func snapshotTemplate(")
-	claim := strings.Index(fn, "refreshTemplateIPClaims()")
+	claim := strings.Index(fn, "claimTemplateIP(v.ip)")
 	stop := strings.Index(fn, "// Source no longer needed — kill it so its IP/TAP get released.\n\tstopVM(sandboxID)")
 	if claim < 0 || stop < 0 || claim > stop {
-		t.Fatalf("snapshotTemplate must refresh the template IP claims before stopVM releases the source's address (claim at %d, stop at %d)", claim, stop)
+		t.Fatalf("snapshotTemplate must claim its baked address before stopVM releases the source's address (claim at %d, stop at %d)", claim, stop)
+	}
+}
+
+// A capture adds its claim; it does not rebuild the set, so a recaptured
+// template's old address stays claimed until the reaper or a boot rebuilds it
+// (old forks may still answer for it).
+func TestClaimTemplateIPAddsWithoutDroppingOthers(t *testing.T) {
+	withTemplateIPClaims(t)
+	writeTemplateMeta(t, "stateful-tpl_a", "10.42.9.9")
+	refreshTemplateIPClaims()
+	claimTemplateIP("10.42.9.10") // a capture whose meta.json was replaced since
+	ipMu.Lock()
+	a, b := templateIPClaims[(9<<8)|9], templateIPClaims[(9<<8)|10]
+	ipMu.Unlock()
+	if !a || !b {
+		t.Fatalf("claims after a capture: 10.42.9.9=%v 10.42.9.10=%v, want both", a, b)
+	}
+}
+
+// The reaper gives an evicted template's address back.
+func TestReaperRefreshesTemplateIPClaimsAfterEvicting(t *testing.T) {
+	fn := funcBody(t, readSource(t, "reaper.go"), "func sweepUnusedSnapshotTemplates(")
+	if !strings.Contains(fn, "refreshTemplateIPClaims()") {
+		t.Fatal("sweepUnusedSnapshotTemplates evicts templates without refreshing their baked-address claims")
 	}
 }
