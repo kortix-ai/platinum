@@ -84,7 +84,9 @@ def agents_on(ctx):
 def _stream_until(ctx, sid, after, want, timeout):
     """Follows GET /v1/sessions/:id/events/stream and returns the events up to the first `want`."""
     url = f"{ctx.t.api.rstrip('/')}/v1/sessions/{sid}/events/stream?after={after}"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {ctx.t.key}", "Accept": "text/event-stream"})
+    # giga's own User-Agent, as ctx.req sends: the edge refuses Python's default one (403).
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {ctx.t.key}", "Accept": "text/event-stream",
+                                               "User-Agent": "giga-eval/1"})
     seen = []
     deadline = time.monotonic() + timeout
     with urllib.request.urlopen(req, timeout=timeout) as r:
