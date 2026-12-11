@@ -1,0 +1,132 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "guest-srso-microcode",
+ "pr": 4478,
+ "commit": "0c82f45bcbceec1367fa045b052e59c799409781",
+ "claim": "With PT_GUEST_SRSO_MICROCODE=1 a Zen 3/4 guest boots without the SRSO Safe RET thunk: a 512 B read+write pair 880 -> 298 ns, a 256 MiB page-cache write 214 -> 98 ms.",
+ "metrics": [
+  {
+   "name": "Guest 512 B read+write pair, 6.8.0-88 nested on EPYC 8434P, Safe RET vs spec_rstack_overflow=microcode",
+   "unit": "ns",
+   "before": 880,
+   "after": 298,
+   "n_before": 2000000,
+   "n_after": 2000000,
+   "where": "local",
+   "source": "nested KVM on the PTXP box (EPYC 8434P guest, kvm_amd loaded): qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -kernel vmlinuz-6.8.0-88-generic (linux-image-unsigned 6.8.0-88.89) with a busybox initramfs running a static C loop of 1,000,000 read(/dev/zero,512)+write(/dev/null,512) pairs, two rounds per mode: 880.0 / 881.9 ns default, 297.8 / 297.6 off, 298.0 / 297.4 microcode; 2026-12-11 21:10-21:20 UTC"
+  },
+  {
+   "name": "Guest getppid syscall, same nested A/B",
+   "unit": "ns",
+   "before": 340,
+   "after": 86,
+   "n_before": 4000000,
+   "n_after": 4000000,
+   "where": "local",
+   "source": "same nested KVM run: 2,000,000 getppid() per round, two rounds per mode: 340.0 / 339.6 ns default, 85.7 / 85.3 microcode"
+  },
+  {
+   "name": "Guest 256 MiB written in 8 KiB writes to tmpfs (page-cache fill), same nested A/B, worse round",
+   "unit": "ms",
+   "before": 214,
+   "after": 98,
+   "n_before": 2,
+   "n_after": 2,
+   "where": "local",
+   "source": "same nested KVM run: 32,768 read(/dev/zero,8192)+write(file,8192) into /tmp (tmpfs), two rounds per mode: 214.4 / 163.7 ms default, 98.0 / 83.7 microcode"
+  },
+  {
+   "name": "Rootfs bench small-file shell op (head -c 64K + sync loop) in the nested guest on ext4, worse round",
+   "unit": "ms",
+   "before": 2.88,
+   "after": 2.29,
+   "n_before": 200,
+   "n_after": 200,
+   "where": "local",
+   "source": "same nested KVM run, /bin/sh -c the bench's loop on an ext4 image (QEMU virtio, cache=unsafe) with a 64 MB journal: 2879.6 / 2853.4 us per op default, 2135.6 / 2287.1 microcode"
+  },
+  {
+   "name": "Prod EU bench-lab guest (node-7, EPYC 8534P, Mitigation: Safe RET): 512 B read+write pair",
+   "unit": "ns",
+   "before": 882,
+   "n_before": 1000000,
+   "where": "prod",
+   "source": "bench-lab sandbox sbx_01M9KEQCQ4994N5AVSG4NJ28QQ (eu-west, 8 vCPU/16 GB, restore) 2026-12-11 21:05 UTC: dd if=/dev/zero of=/dev/null bs=512 count=1000000 timed with date +%s%N = 882 ms; a second sandbox sbx_01M9KFYHGFSFKRVBSZ5EXGZVB3 with this PR's giga script: 885 ns; a us-east guest on a Ryzen 9950X3D (Not affected) 132 ns; a pure Python 3M-add loop 348 vs 162 ms (2.15x)"
+  },
+  {
+   "name": "Prod EU bench-lab guest: rootfs bench small-file op (the benchmark's exact shell loop)",
+   "unit": "ms",
+   "before": 4.83,
+   "n_before": 100,
+   "where": "prod",
+   "source": "sbx_01M9KEQCQ4994N5AVSG4NJ28QQ 2026-12-11 21:05 UTC: for i in $(seq 1 100); do f=f$i && head -c 65536 /dev/zero > $f && ((command -v fsync ... && fsync $f) || sync); done = 4.830 ms/op (207 ops/s); without spawns (python os.sync after a new 64 KiB file) 1.50 ms; /bin/true spawn 0.649 ms; us-east 9950X3D guest 1.085 ms/op"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestGuestSRSOMicrocodeOnAddsTheKernelParameter",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -run TestGuestSRSO",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With guestKernelCmdline not calling guestSRSOArg it failed: PT_GUEST_SRSO_MICROCODE=\"1\": want spec_rstack_overflow=microcode once, before init=: \"console=ttyS0 quiet loglevel=1 root=/dev/vda rw panic=-1 clocksource=kvm-clock no-kvmapf initcall_blacklist=jent_mod_init,hid_bpf_init init=/sbin/pt-init ...\""
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestGuestSRSOMicrocodeOffByDefault",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -run TestGuestSRSO",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "shell",
+   "command": "cd infra && bash test/host-install-hardening-carry.test.sh",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With PT_GUEST_SRSO_MICROCODE left out of host-install.sh's carry list it failed 22 passed, 1 failed: PT_GUEST_SRSO_MICROCODE lost: HOST<<>>"
+  },
+  {
+   "id": "verify/giga/test_guest_srso.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_guest_srso -v",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_guest_srso.py::guest.srso_follows_cmdline",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check guest.srso_follows_cmdline: PASS 1.8 s, run 20261211T212820-66281b (Dev Intel E3-1231 v3: token none, state Not affected, 1486 ns pair)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "0c82f45bcbceec1367fa045b052e59c799409781",
+   "result": "pass",
+   "detail": "guest.srso_follows_cmdline passed on Dev (main's hosts, flag off): the guest reads its SRSO state and syscall cost through the public exec API; the same guest script on a Prod EU bench-lab guest printed Mitigation: Safe RET, AMD EPYC 8534P, 885 ns, and the check's verdict passed it.",
+   "source": "giga run 20261211T212820-66281b; sbx_01M9KFYHGFSFKRVBSZ5EXGZVB3 (deleted after)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the rootfs and fs-io benchmarks on a Prod EU host with the flag on",
+   "why": "Prod is read-only for this work; the flag needs this merge, a host roll, the flag in host.env and the templates re-baked; the nested A/B above is the Zen 4c measurement"
+  },
+  {
+   "what": "dynamic test guest.srso_follows_cmdline with the flag on",
+   "why": "Dev hosts are Intel (not affected, the token is ignored) and no lane host has the flag; once a Zen 3/4 lane or Prod host has PT_GUEST_SRSO_MICROCODE=1 the check asserts the microcode state there and its syscall_pair_ns is the after number"
+  },
+  {
+   "what": "the pre-prod gate run on this head",
+   "why": "The lane runs it after ready-for-test; with the flag off everywhere the guest command line is byte for byte unchanged"
+  }
+ ],
+ "rollback": "Unset PT_GUEST_SRSO_MICROCODE in /etc/platinum/host.env and restart platinum-host-agent: cold boots get the kernel's default SRSO mitigation again; a guest booted with the token keeps it until its next cold boot, a template until it is re-baked. Otherwise revert; no schema, API or CH change.",
+ "links": [
+  "hosts/host-agent/cmd/host-agent/guest_srso.go",
+  "verify/giga/checks_guest_srso.py"
+ ]
+}
