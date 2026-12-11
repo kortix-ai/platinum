@@ -1,0 +1,107 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "subprocessors",
+  "pr": 4446,
+  "commit": "4aee0f67648c",
+  "claim": "platinum.dev/subprocessors lists 19 subprocessor rows checked against Production, and Organization settings gives owners and admins one DPA row.",
+  "metrics": [
+    {
+      "name": "vendor rows served at /subprocessors (giga web.subprocessors metric subprocessor_rows)",
+      "unit": "rows",
+      "before": 0,
+      "after": 19,
+      "n": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "cd verify/giga && python3 -I run_check.py ORIGIN (a 15-line harness that calls checks_web_subprocessors.web_subprocessors with web_origin patched to ORIGIN). Before: https://www.platinum.dev (gh/prod) -> Fail GET /subprocessors -> 404. After: next dev of 4aee0f676 on http://localhost:3917 with NEXT_PUBLIC_API_ORIGIN=https://api-dev.platinum.dev -> PASS, subprocessor_rows 19, dpa_row_markers 1"
+    },
+    {
+      "name": "DPA row markers in the served /dashboard scripts (giga web.subprocessors metric dpa_row_markers)",
+      "unit": "markers",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "the same two runs; the prod run stops at the 404 before reading /dashboard, and gh/main has no 'Data processing addendum (DPA)' string in apps/web (git grep on gh/main: 0 hits)"
+    },
+    {
+      "name": "horizontal page overflow of /subprocessors at 1280, 390 and 360 px",
+      "unit": "px",
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "node shots.mjs (playwright-core 1.57.0, cached chromium-1255) on next dev of 4aee0f676: document.documentElement.scrollWidth - innerWidth = 0 at each width; legal switch pills 32 px with no internal overflow; first vendor-name cell 304 px wide at 390 px"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/test/subprocessors.test.ts (8 tests: list shape, first list frozen by name and location, real addedOn for later rows, unused vendors absent, unnamed proxy and captcha rows, 30-day From date, page.tsx carries the strings the giga check matches, links and canonical, the DPA row)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/subprocessors.test.ts (bun 1.3.14): 8 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with OrganizationTab.tsx, lib/site-nav.ts and app/_legal/legal-shell.tsx restored from gh/main and app/subprocessors/page.tsx removed: 5 pass, 3 fail (page strings: ENOENT page.tsx; footer and legal links; the DPA row)"
+    },
+    {
+      "id": "verify/giga/checks_web_subprocessors.py::web.subprocessors",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -I run_check.py http://localhost:3917 against next dev of 4aee0f676: PASS, subprocessor_rows 19, dpa_row_markers 1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against https://www.platinum.dev (gh/prod, without the change): Fail GET https://www.platinum.dev/subprocessors -> 404, wanted 200"
+    },
+    {
+      "id": "verify/giga/test_web_subprocessors.py (9 tests: registered light web check, the served shape passes, a 404, too few rows, no DPA sentence even with the address in the legal head, a signing link counts, a signing link to another host does not, a footer without the link, a dashboard without the row)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_web_site test_web_subprocessors: OK",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web related suites and typecheck",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/subprocessors.test.ts test/marketing-pages.test.ts test/blog.test.ts test/seo-metadata.test.ts test/usage-next-limit.test.tsx: 43 pass, 0 fail; bun run typecheck: exit 0; infra/ci test_lanes_test: OK",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "browser check of the page and the DPA row (see metrics)",
+      "kind": "e2e",
+      "command": "node shots.mjs on next dev of 4aee0f676: page overflow 0 px at 3 widths; dashboard as the Dev key's owner shows the Compliance row with button 'Email legal', href mailto:legal@kortix.com?subject=Platinum%20DPA, at 1440 and 390 px",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "4aee0f67648c",
+      "detail": "next dev of the commit against https://api-dev.platinum.dev, signed in through the Dev owner key: Organization settings shows Compliance with one DPA row and the email action; /subprocessors serves 19 rows with no overflow at 1280, 390 and 360 px",
+      "source": "node shots.mjs (playwright-core 1.57.0, chromium-1255); screenshots attached to the PR",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "4aee0f67648c",
+      "detail": "web.subprocessors PASS on the local build of the commit (19 rows, DPA row marker 1); FAIL on www.platinum.dev today (404)",
+      "source": "python3 -I run_check.py with web_origin patched to each origin",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "web-only change with no apps/api, host, edge or guest code; the gate runs web.subprocessors on the release from the candidate's own verify/giga"
+    },
+    {
+      "what": "a giga run of web.subprocessors through giga.py on the lane target",
+      "why": "the lane has no public web, so the check builds this checkout with next build; it was run directly against a local next dev and against www.platinum.dev instead, with the same function"
+    }
+  ],
+  "rollback": "Revert the PR's squash commit on main and promote the revert; no API, schema or host change.",
+  "links": [
+    "apps/web/lib/legal.ts",
+    "https://github.com/kortix-ai/company/pull/550"
+  ]
+}
