@@ -58,7 +58,7 @@ data_crypt_dev() {
     if blkid -L pt-data-luks >/dev/null 2>&1; then
       echo "error: the encrypted data volume ($(blkid -L pt-data-luks)) is locked. Its TPM2 did not open it: see 'systemctl status systemd-cryptsetup@ptdata', or re-provision the host empty (docs/internal/host-disk-encryption.md)." >&2
     else
-      echo "error: PT_DATA_CRYPT=1 needs a dedicated data volume (layout A in docs/host-disk-layout.md: free NVMe data partitions). This host has none, and the loop image fallback on the OS disk is not encrypted." >&2
+      echo "error: PT_DATA_CRYPT=1 needs a dedicated data volume (layout A in docs/host-disk-layout.md: free NVMe data partitions). This host has none (or building it failed: see the error above), and the loop image fallback on the OS disk is not encrypted." >&2
     fi
     exit 1
   fi

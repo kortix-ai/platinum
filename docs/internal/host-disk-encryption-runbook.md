@@ -168,6 +168,19 @@ sudo bash /opt/platinum/infra/scripts/setup-data-crypt.sh check
 systemctl is-active platinum-host-agent
 ```
 
+On the first host of each provider, also run the locked-volume drill. A host whose TPM stops
+unsealing must stay reachable, with its system services up and its agent down:
+
+```bash
+sudo systemctl mask systemd-cryptsetup@ptdata.service && sudo reboot
+# after boot:
+systemctl is-active systemd-logind systemd-resolved systemd-timesyncd   # all "active"
+systemctl is-active platinum-host-agent                                 # "inactive" or "failed"
+systemctl status platinum-data-os-binds.service --no-pager | grep -i condition   # skipped, not failed
+findmnt /tmp; findmnt /var/platinum/data                                # the OS /tmp; no data mount
+sudo systemctl unmask systemd-cryptsetup@ptdata.service && sudo reboot
+```
+
 All of these must hold before the host rejoins:
 
 - the volume opened at boot unattended;

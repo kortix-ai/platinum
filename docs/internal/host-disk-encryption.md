@@ -216,11 +216,17 @@ both call `infra/scripts/setup-data-dir.sh`. The steps:
 7. **OS directories** (`bind-os-dirs`, only onto the LUKS2 mapper). `/tmp`, `/var/tmp` and
    `/var/log/journal` are bind-mounted from `data/os/*`. A `/tmp` that is already tmpfs is RAM
    and is kept. `01-bootstrap.sh`'s `chown` of `/var/platinum` skips `data/os`.
-   - **`/tmp` and `/var/tmp`** become `tmp.mount` and `var-tmp.mount` units with
-     `ConditionPathIsMountPoint=/var/platinum/data`. They are not fstab lines, because every
-     `PrivateTmp=` service (logind, resolved, timesyncd) requires `tmp.mount`. A failed bind
-     would fail those services. A skipped one, when the volume did not open, leaves them
-     running on the OS directory.
+   - **`/tmp` and `/var/tmp`** are bound at boot by the oneshot service
+     `platinum-data-os-binds.service`.
+     - The service has `ConditionPathIsMountPoint=/var/platinum/data`, is ordered after the data
+       mount and is ordered `Before=local-fs.target`.
+     - They are deliberately neither fstab lines nor `tmp.mount`/`var-tmp.mount` files.
+       systemd gives such a mount unit a hard dependency on the mount its bind source lives on,
+       so a locked volume would fail it. Every `PrivateTmp=` service (logind, resolved,
+       timesyncd) hard-requires `/var/tmp`, so those services would fail with it.
+     - A bind made at run time has no unit file and carries no such dependency. When the volume
+       stays locked, the service is skipped and the OS directories stay. The proof on a real
+       host is the locked-volume drill in runbook step 7.
    - **The journal** is an fstab bind with `nofail,x-systemd.requires-mounts-for=/var/platinum/data`.
      When the volume is locked, the journal flush fails and journald keeps the logs in RAM,
      which is safe. journald is restarted onto the new journal.
@@ -228,7 +234,8 @@ both call `infra/scripts/setup-data-dir.sh`. The steps:
    Then `harden-os` turns `kdump-tools` off. A crash dump goes to `/var/crash` on the OS disk,
    and it holds the volume key.
 8. **Agent guard** (`guard`): a drop-in for `platinum-host-agent.service` with:
-   - `RequiresMountsFor=/var/platinum/data /tmp /var/tmp`;
+   - `RequiresMountsFor=/var/platinum/data`, plus `Requires=` and `After=` on
+     `platinum-data-os-binds.service`;
    - `ExecStartPre=/bin/bash … setup-data-crypt.sh check-mount`. It passes only if:
      - `/var/platinum/data` is mounted from `/dev/mapper/ptdata`;
      - that mapping is an active LUKS2 one;
@@ -248,7 +255,11 @@ both call `infra/scripts/setup-data-dir.sh`. The steps:
    - `/tmp`, `/var/tmp` and the journal are on the volume or in RAM;
    - `kdump-tools` is not active.
 
-   The install fails if any of these does not hold.
+   The install fails if any of these does not hold. The giga check `hosts.data_crypt_contract`
+   (`verify/giga/checks_host_disk_crypt.py`) runs the same `check` on the pre-prod gate's
+   lane:
+   - an encrypted host must pass it;
+   - a host installed without the switch must carry none of its pieces.
 
 `host-install.sh` records `PT_DATA_CRYPT` in `/etc/platinum/host.env` and reads it back on a
 re-run. The one-command `/install.sh` rewrites `host.env` without it. Either way, a host whose
@@ -461,9 +472,9 @@ libaio. The buffered row writes through XFS with `--direct=0` and `end_fsync`.
     +3.3 µs per boot read against +27 µs with the queues on.
   - It keeps buffered writes at 7064 MB/s, against 2505 MB/s for nowq.
   - What it gives up:
-    - A single sequential `O_DIRECT` read stream is capped at about one core's AES rate:
-      1848 MB/s, against 5717 MB/s with the queues on. The densify copy is the only such
-      reader, and it runs at idle priority.
+    - Sequential `O_DIRECT` reads lose the queue's parallelism: one stream reaches 1848 MB/s
+      against 5717 MB/s, and eight streams 12532 MB/s against 20730 MB/s (−40%). The densify
+      copy is the only such reader on a host, and it runs at idle priority.
     - `O_DIRECT` 4 KiB random writes are capped at about 189 k IOPS per volume. No large
       writer on a host uses `O_DIRECT` 4 KiB writes.
 - **CPU:** about one core per 2 GB/s of encrypted cold I/O, from the cipher rate above.

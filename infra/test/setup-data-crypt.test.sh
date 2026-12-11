@@ -12,8 +12,10 @@
 #   - swap: every plaintext disk swap is commented out of fstab; partitions come
 #     back as /dev/urandom-keyed dm-crypt, a swap file is turned off and deleted,
 #     zram is kept, RESUME=none; a re-run changes nothing.
-#   - bind-os-dirs: /tmp and /var/tmp as mount units that a locked volume skips,
-#     the journal as a hard bind; refused unless the data dir is the mapper.
+#   - bind-os-dirs: /tmp and /var/tmp bound by a oneshot service that a locked
+#     volume skips (no tmp.mount/var-tmp.mount files: their bind source would
+#     hard-require the data mount), the journal as a hard bind; refused unless
+#     the data dir is the mapper.
 #   - harden-os, guard, check-mount: no kdump; the agent needs the data mount,
 #     /tmp and /var/tmp on the volume.
 #   - setup-data-dir.sh: PT_DATA_CRYPT=1 refuses a plaintext pt-data, a host
@@ -110,7 +112,7 @@ case "$*" in
   *) exit 1 ;;
 esac
 EOF
-for s in swapoff modprobe chattr apt-get blkdiscard wipefs mount chown systemd-tmpfiles update-initramfs; do
+for s in swapoff modprobe chattr apt-get blkdiscard wipefs mount chown systemd-tmpfiles update-initramfs udevadm; do
   printf '#!/usr/bin/env bash\necho "%s $*" >> "$LOG"\nexit 0\n' "$s" > "$d/bin/$s"
 done
 printf '#!/usr/bin/env bash\n[ "$1" = -u ] && echo 0 && exit 0\nexec /usr/bin/id "$@"\n' > "$d/bin/id"
@@ -211,16 +213,16 @@ expect "not the mapper: nothing bound" '! grep -q "mount --bind" "$LOG" && [ ! -
 export FINDMNT_OUT=/dev/mapper/ptdata STATUS_OUT="/dev/mapper/ptdata is active and is in use.
   type:    LUKS2"
 bash "$crypt" bind-os-dirs 2>"$d/err" || fail "bind-os-dirs exited nonzero: $(cat "$d/err")"
-u="$d/sd/var-tmp.mount"
-expect "/var/tmp: a mount unit binding it from the volume" 'grep -qx "What=$d/data/os/var-tmp" "$u" && grep -qx "Where=/var/tmp" "$u" && grep -qx "Options=bind" "$u" && grep -qx "WantedBy=local-fs.target" "$u"'
-expect "/var/tmp: a locked volume skips the unit instead of failing it" 'grep -qx "ConditionPathIsMountPoint=$d/data" "$u" && grep -q "^After=" "$u" && ! grep -q "^Requires=" "$u"'
-expect "/tmp and /var/tmp are not fstab lines (a failed one would fail PrivateTmp services)" '! grep -qE " /(var/)?tmp " "$FSTAB"'
+u="$d/sd/platinum-data-os-binds.service"
+expect "/var/tmp: bound from the volume by the oneshot service" 'grep -qxF "ExecStart=/bin/sh -c '"'"'mountpoint -q /var/tmp || mount --bind $d/data/os/var-tmp /var/tmp'"'"'" "$u" && grep -qx "Type=oneshot" "$u" && grep -qx "WantedBy=local-fs.target" "$u"'
+expect "the service is skipped, not failed, on a locked volume, and before local-fs" 'grep -qx "ConditionPathIsMountPoint=$d/data" "$u" && grep -q "^After=.*\.mount$" "$u" && grep -qx "Before=local-fs.target" "$u" && ! grep -q "^Requires=" "$u"'
+expect "no tmp.mount/var-tmp.mount files and no fstab lines (either would hard-require the data mount)" '[ ! -e "$d/sd/tmp.mount" ] && [ ! -e "$d/sd/var-tmp.mount" ] && ! grep -qE " /(var/)?tmp " "$FSTAB"'
 expect "the journal bound from the volume, hard" 'grep -qx "$d/data/os/journal /var/log/journal none bind,nofail,x-systemd.requires-mounts-for=$d/data 0 0" "$FSTAB"'
-expect "a tmpfs /tmp is RAM and kept" '[ ! -e "$d/sd/tmp.mount" ] && grep -q "/tmp is tmpfs" "$d/err"'
-expect "mounted now, units enabled, journald restarted onto it" 'grep -q "mount --bind $d/data/os/var-tmp /var/tmp" "$LOG" && grep -q "systemctl enable var-tmp.mount" "$LOG" && grep -q "systemctl restart systemd-journald" "$LOG"'
+expect "a tmpfs /tmp is RAM and kept" '! grep -q "mountpoint -q /tmp " "$u" && grep -q "/tmp is tmpfs" "$d/err"'
+expect "mounted now, the service enabled, journald restarted onto it" 'grep -q "mount --bind $d/data/os/var-tmp /var/tmp" "$LOG" && grep -q "systemctl enable platinum-data-os-binds.service" "$LOG" && grep -q "systemctl restart systemd-journald" "$LOG"'
 expect "var-tmp is world-writable sticky" '[ "$(stat -c %a "$d/data/os/var-tmp")" = 1777 ]'
 unset TMP_TMPFS; bash "$crypt" bind-os-dirs 2>/dev/null || fail "bind-os-dirs re-run exited nonzero"
-expect "a disk /tmp gets its unit, and a re-run adds no duplicate journal line" 'grep -qx "What=$d/data/os/tmp" "$d/sd/tmp.mount" && [ "$(grep -c " /var/log/journal " "$FSTAB")" = 1 ]'
+expect "a disk /tmp is bound by the service too, and a re-run adds no duplicate journal line" 'grep -q "mount --bind $d/data/os/tmp /tmp" "$u" && [ "$(grep -c " /var/log/journal " "$FSTAB")" = 1 ]'
 grep -q -- '-path /var/platinum/data/os' "$here/../01-bootstrap.sh" || fail "01-bootstrap.sh would chown the bound /tmp and journal to platinum"
 
 # ── harden-os, guard, check-mount, check ─────────────────────────────────────
@@ -229,7 +231,7 @@ expect "kdump turned off (a crash dump on the OS disk holds the key)" 'grep -q "
 : > "$LOG"; bash "$crypt" harden-os 2>/dev/null; expect "kdump already off: nothing done" '! grep -q "disable" "$LOG"'
 bash "$crypt" guard 2>/dev/null
 g="$d/sd/platinum-host-agent.service.d/10-data-crypt.conf"
-expect "agent drop-in requires the data mount, /tmp and /var/tmp" 'grep -qx "RequiresMountsFor=$d/data /tmp /var/tmp" "$g"'
+expect "agent drop-in requires the data mount and the binds service" 'grep -qx "RequiresMountsFor=$d/data" "$g" && grep -qx "Requires=platinum-data-os-binds.service" "$g" && grep -qx "After=platinum-data-os-binds.service" "$g"'
 expect "agent drop-in runs check-mount through bash, by absolute path" 'grep -qE "^ExecStartPre=/bin/bash /.*/setup-data-crypt.sh check-mount$" "$g"'
 export FINDMNT_OUT=/dev/sda1
 if bash "$crypt" check-mount 2>/dev/null; then fail "check-mount passed on a plaintext mount"; else ok; fi
@@ -244,6 +246,8 @@ if bash "$crypt" check-mount 2>/dev/null; then ok; else fail "check-mount refuse
 export TARGET_SRC=/dev/vda1
 expect "check flags OS dirs that are not on the volume" '{ bash "$crypt" check 2>/dev/null || true; } | grep -q "FAIL /tmp is on the OS disk in the clear"'
 expect "check flags an active kdump" '{ KDUMP_ON=1 bash "$crypt" check 2>/dev/null || true; } | grep -q "FAIL kdump-tools is active"'
+echo 1 > "$d/kexec_crash_loaded"
+expect "check flags a loaded crash kernel" '{ KEXEC_CRASH_LOADED="$d/kexec_crash_loaded" bash "$crypt" check 2>/dev/null || true; } | grep -q "FAIL kdump-tools is active or a crash kernel is loaded"'
 unset TARGET_SRC PT_DATA_DIR
 
 # ── setup-data-dir.sh: PT_DATA_CRYPT=1 takes the mapper or nothing ───────────
@@ -285,7 +289,7 @@ expect "raid0: crypto_LUKS partitions are skipped" 'grep -q "= crypto_LUKS \] &&
 expect "raid0: encrypted builds skip LVM physical volumes" 'grep -q "= LVM2_member \] && continue" "$raid0"'
 expect "raid0: a locked encrypted pt-data is never rebuilt" 'grep -q "blkid -L pt-data-luks" "$raid0"'
 expect "raid0: a failed format takes the new array apart" 'grep -q "mdadm --zero-superblock" "$raid0"'
-expect "host-install: PT_DATA_CRYPT carried into host.env and read back on a re-run" 'grep -q "PT_DATA_CRYPT)$" "$hostinstall" && grep -qF "sed -n '"'"'s/^PT_DATA_CRYPT=//p'"'"' /etc/platinum/host.env" "$hostinstall"'
+expect "host-install: PT_DATA_CRYPT carried into host.env and read back on a re-run" 'grep -q "PT_RESUME_READAHEAD_AFTER_READY PT_DATA_CRYPT PT_CPU_GOVERNOR)$" "$hostinstall" && grep -qF "sed -n '"'"'s/^PT_DATA_CRYPT=//p'"'"' /etc/platinum/host.env" "$hostinstall"'
 expect "host-install: with the switch, setup-data-dir.sh always runs (no reflink-probe shortcut)" 'grep -A1 -x "if \[ \"\$PT_DATA_CRYPT\" = 1 \]; then" "$hostinstall" | grep -q "setup-data-dir.sh"'
 
 echo "setup-data-crypt: $pass passed, $failn failed"

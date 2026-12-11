@@ -99,9 +99,9 @@ if grep -aq PT-PLAINTEXT-CANARY-7f3a "$MD"; then die "plaintext canary found on 
 ok "64 MiB canary readable through the mapper, absent from the raw md device"
 
 # 4a. check-mount / check while open
-bash "$crypt" guard 2>/dev/null; grep -q "RequiresMountsFor=$W/mnt /tmp /var/tmp" "$W/systemd/platinum-host-agent.service.d/10-data-crypt.conf" || die "guard"
+bash "$crypt" guard 2>/dev/null; grep -qx "RequiresMountsFor=$W/mnt" "$W/systemd/platinum-host-agent.service.d/10-data-crypt.conf" || die "guard"
 bash "$crypt" check-mount 2> "$W/check-mount.log" && die "check-mount passed although /tmp is not on the volume"
-grep -qx "/tmp is on the OS disk, not the encrypted volume (is tmp.mount active?)" "$W/check-mount.log" \
+grep -qx "/tmp is on the OS disk, not the encrypted volume (did platinum-data-os-binds.service run?)" "$W/check-mount.log" \
   || { cat "$W/check-mount.log"; die "check-mount refused for another reason than the unbound /tmp"; }
 # /tmp, /var/tmp and the journal are not bound here (bind-os-dirs would mount
 # over this machine's own /tmp), so check must name exactly those three and

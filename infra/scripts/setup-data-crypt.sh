@@ -168,6 +168,7 @@ cmd_format() {
   # header and signature included, so the installer's re-run starts clean and
   # nothing half-made survives a reboot.
   fail_wipe() {
+    udevadm settle 2>/dev/null || true   # udev still probing the mapping would keep it open
     cryptsetup close "$NAME" 2>/dev/null || true
     cryptsetup luksErase --batch-mode "$dev" >/dev/null 2>&1 || true
     wipefs -a "$dev" >/dev/null 2>&1 || true
@@ -266,10 +267,14 @@ cmd_swap() {
 # and guest error text, Dockerfile lines and edge request paths in the journal.
 # Each is bind-mounted from a directory on the encrypted volume; one that is
 # already tmpfs is RAM and stays.
-#   /tmp and /var/tmp: mount units with ConditionPathIsMountPoint, so a locked
-#     volume SKIPS them (the OS directories stay) instead of failing them: a
-#     failed tmp.mount would fail every PrivateTmp= service (logind, resolved,
-#     timesyncd). The agent's guard refuses to start on the OS /tmp.
+#   /tmp and /var/tmp: bound by a oneshot service (BINDS_UNIT) with
+#     ConditionPathIsMountPoint, so a locked volume SKIPS the binds and the OS
+#     directories stay. Not tmp.mount/var-tmp.mount unit files: a bind's source
+#     under the volume gives a mount unit a hard dependency on the data mount, a
+#     locked volume would fail it, and every PrivateTmp= service (logind,
+#     resolved, timesyncd) hard-requires /var/tmp. Mounts made at run time have
+#     no unit file and so no such dependency. The agent's guard requires the
+#     service and refuses to start on the OS /tmp.
 #   the journal: an fstab bind that requires the volume; when it fails, the
 #     journal flush fails and journald keeps the logs in RAM, which is safe.
 OS_BINDS="/tmp:1777:root /var/tmp:1777:root /var/log/journal:2755:systemd-journal"
@@ -277,39 +282,44 @@ os_src() {  # $1=target → its directory on the volume, under one os/ dir that
   # 01-bootstrap.sh's chown of /var/platinum skips
   case "$1" in /var/tmp) echo "$DATA_DIR/os/var-tmp" ;; *) echo "$DATA_DIR/os/$(basename "$1")" ;; esac
 }
+BINDS_UNIT=platinum-data-os-binds.service
 unit_name() {  # $1=path → its mount unit name
   if command -v systemd-escape >/dev/null 2>&1; then systemd-escape -p --suffix=mount "$1"
   else local p="${1#/}"; echo "${p//\//-}.mount"; fi
 }
-write_tmp_unit() {  # $1=target $2=src
-  local u tmp
-  u="$(unit_name "$1")"; tmp="$(mktemp)"
-  cat > "$tmp" <<EOF
-# Written by infra/scripts/setup-data-crypt.sh (PT_DATA_CRYPT=1): $1 on the
-# encrypted data volume. Skipped, never failed, when the volume did not open.
+write_binds_unit() {  # $@ = "target=src" pairs
+  local tmp pair
+  tmp="$(mktemp)"
+  {
+    cat <<EOF
+# Written by infra/scripts/setup-data-crypt.sh (PT_DATA_CRYPT=1): /tmp and
+# /var/tmp on the encrypted data volume. Skipped, never failed, when the volume
+# did not open; a run-time bind leaves no mount unit that services hard-require.
 [Unit]
-Description=$1 on the encrypted data volume
+Description=/tmp and /var/tmp on the encrypted data volume
+DefaultDependencies=no
 ConditionPathIsMountPoint=$DATA_DIR
-After=$(unit_name "$DATA_DIR")
 Wants=$(unit_name "$DATA_DIR")
-[Mount]
-What=$2
-Where=$1
-Type=none
-Options=bind
-[Install]
-WantedBy=local-fs.target
+After=$(unit_name "$DATA_DIR")
+Before=local-fs.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
 EOF
+    for pair in "$@"; do
+      printf "ExecStart=/bin/sh -c 'mountpoint -q %s || mount --bind %s %s'\n" "${pair%%=*}" "${pair#*=}" "${pair%%=*}"
+    done
+    printf '[Install]\nWantedBy=local-fs.target\n'
+  } > "$tmp"
   mkdir -p "$SYSTEMD_DIR"
-  replace_file "$SYSTEMD_DIR/$u" "$tmp" 0644; rm -f "$tmp"
-  echo "$u"
+  replace_file "$SYSTEMD_DIR/$BINDS_UNIT" "$tmp" 0644; rm -f "$tmp"
 }
 cmd_bind_os_dirs() {
   [ "$(id -u)" = 0 ] || die "must run as root"
   # The encrypted volume itself, not merely something mounted there (a
   # plaintext loop image would turn these binds into plaintext ones).
   cmd_check_data_mount || die "$DATA_DIR is not the encrypted volume; not binding OS directories onto it"
-  local spec target mode grp src fstype journal=0 units=()
+  local spec target mode grp src fstype journal=0 binds=()
   for spec in $OS_BINDS; do
     IFS=: read -r target mode grp <<<"$spec"
     fstype="$(findmnt -rno FSTYPE --mountpoint "$target" 2>/dev/null || true)"
@@ -327,7 +337,7 @@ cmd_bind_os_dirs() {
         printf '%s %s none bind,nofail,x-systemd.requires-mounts-for=%s 0 0\n' "$src" "$target" "$DATA_DIR" >> "$FSTAB"
       fi
     else
-      units+=("$(write_tmp_unit "$target" "$src")")
+      binds+=("$target=$src")
     fi
     if [ -z "$fstype" ]; then
       mount --bind "$src" "$target"
@@ -335,8 +345,11 @@ cmd_bind_os_dirs() {
       say "$target -> $src"
     fi
   done
-  systemctl daemon-reload 2>/dev/null || true
-  [ "${#units[@]}" -eq 0 ] || systemctl enable "${units[@]}" >/dev/null 2>&1 || say "could not enable ${units[*]}; enable them before the next boot"
+  if [ "${#binds[@]}" -gt 0 ]; then
+    write_binds_unit "${binds[@]}"
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable "$BINDS_UNIT" >/dev/null 2>&1 || say "could not enable $BINDS_UNIT; enable it before the next boot"
+  fi
   if [ "$journal" = 1 ]; then
     systemd-tmpfiles --create --prefix /var/log/journal >/dev/null 2>&1 || true
     systemctl restart systemd-journald 2>/dev/null || say "journald not restarted: it writes the new journal after the next boot"
@@ -359,18 +372,22 @@ cmd_harden_os() {
 # bash runs the script, so a roll that rsyncs /opt/platinum without the exec
 # bit cannot keep the agent down.
 cmd_guard() {
-  local d="$SYSTEMD_DIR/platinum-host-agent.service.d" tmp
+  local d="$SYSTEMD_DIR/platinum-host-agent.service.d" tmp req=""
   mkdir -p "$d"; tmp="$(mktemp)"
-  cat > "$tmp" <<EOF
+  # The binds service exists unless /tmp and /var/tmp are both tmpfs.
+  [ -f "$SYSTEMD_DIR/$BINDS_UNIT" ] && req="$BINDS_UNIT"
+  {
+    cat <<EOF
 # Written by infra/scripts/setup-data-crypt.sh (PT_DATA_CRYPT=1). The data dir is
 # the encrypted volume /dev/mapper/$NAME, and /tmp and /var/tmp live on it;
 # without them the agent does not start, so nothing a sandbox writes can land on
 # the OS disk in the clear.
 [Unit]
-RequiresMountsFor=$DATA_DIR /tmp /var/tmp
-[Service]
-ExecStartPre=/bin/bash $SELF check-mount
+RequiresMountsFor=$DATA_DIR
 EOF
+    [ -z "$req" ] || printf 'Requires=%s\nAfter=%s\n' "$req" "$req"
+    printf '[Service]\nExecStartPre=/bin/bash %s check-mount\n' "$SELF"
+  } > "$tmp"
   replace_file "$d/10-data-crypt.conf" "$tmp" 0644; rm -f "$tmp"
   systemctl daemon-reload 2>/dev/null || true
   say "host agent guarded: $d/10-data-crypt.conf"
@@ -413,7 +430,7 @@ cmd_check_mount() {
   cmd_check_data_mount || return 1
   local t
   for t in /tmp /var/tmp; do
-    os_tmp_ok "$t" || { echo "$t is on the OS disk, not the encrypted volume (is $(unit_name "$t") active?)" >&2; return 1; }
+    os_tmp_ok "$t" || { echo "$t is on the OS disk, not the encrypted volume (did $BINDS_UNIT run?)" >&2; return 1; }
   done
 }
 
@@ -450,7 +467,11 @@ cmd_check() {
     [ "$(lsblk -dno TYPE "$name" 2>/dev/null)" = crypt ] || plain="$plain $name"
   done < <(swapon --show=NAME --noheadings --raw 2>/dev/null)
   [ -z "$plain" ] && ok "no plaintext disk swap" || bad "plaintext swap:$plain"
-  systemctl is-active --quiet kdump-tools 2>/dev/null && bad "kdump-tools is active (crash dumps on the OS disk hold the key)" || ok "no kernel crash dumps to the OS disk"
+  if systemctl is-active --quiet kdump-tools 2>/dev/null || [ "$(cat "${KEXEC_CRASH_LOADED:-/sys/kernel/kexec_crash_loaded}" 2>/dev/null)" = 1 ]; then
+    bad "kdump-tools is active or a crash kernel is loaded (crash dumps on the OS disk hold the key)"
+  else
+    ok "no kernel crash dumps to the OS disk"
+  fi
   return "$fails"
 }
 
