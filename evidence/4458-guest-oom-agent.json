@@ -1,0 +1,190 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "guest-oom-agent",
+  "pr": 4458,
+  "commit": "b9e145ec4bee03e50b747feaf60b178ca54c7c30",
+  "claim": "A 170 MB files.write join on a default 512 MB sandbox no longer OOM-kills the in-VM agent: 9 of 100 joins lost their reply (exec_transport) on Dev before, 0 of 100 after.",
+  "metrics": [
+    {
+      "name": "178,956,972-byte files.write joins (11 parts + in-guest cat) answered exec_transport, 512 MB sandbox",
+      "unit": "percent of joins",
+      "before": 9.0,
+      "after": 0.0,
+      "n_before": 100,
+      "n_after": 100,
+      "where": "dev",
+      "window": "2026-12-11T16:09Z/2026-12-11T16:48Z",
+      "source": "bun ab-oom.ts <stock|full> 20, 5 batches, the arms side by side, each on its own fresh default sandbox (repo packages/sdk-ts files.write of a random 128 MiB body as base64; after each join: pgrep -x invm-agent, /proc/vmstat oom_kill); full = this branch's invm-agent swapped in (pt-init restarts it from the disk), its pt-guard.sh and the 15 %/5 % dirty limits. Stock 9 failures in 5 of 5 sandboxes (1, 5, 1, 1, 1)"
+    },
+    {
+      "name": "OOM kills of invm-agent in the guest per 100 such joins",
+      "unit": "kills",
+      "before": 9,
+      "after": 0,
+      "n_before": 100,
+      "n_after": 100,
+      "where": "dev",
+      "source": "the same runs: the sum of each sandbox's /proc/vmstat oom_kill at the end; every stock kill named invm-agent in dmesg ('Killed process 111 (invm-agent)')"
+    },
+    {
+      "name": "the same joins with the host-agent half only (old in-VM agent) answered exec_transport",
+      "unit": "percent of joins",
+      "before": 9.0,
+      "after": 0.0,
+      "n_before": 100,
+      "n_after": 100,
+      "where": "dev",
+      "source": "bun ab-oom.ts host 20 in the same 5 batches (arm 'host': the guard replaced in /run/pt and restarted, dirty limits lowered, agent untouched); 0 OOM kills, the agent's pid unchanged in 5 of 5 sandboxes"
+    },
+    {
+      "name": "pt-control memory.min on a 512 MB guest (MemTotal 470180 kB)",
+      "unit": "bytes",
+      "before": 268435456,
+      "after": 60182528,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "cat /sys/fs/cgroup/pt-control/memory.min at the end of each stock and full sandbox in ab-oom.ts (a 469384 kB guest read 60080128)"
+    },
+    {
+      "name": "vm.dirty_bytes on a 512 MB guest",
+      "unit": "bytes",
+      "before": 1073741824,
+      "after": 72219648,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "cat /proc/sys/vm/dirty_bytes at the end of each sandbox in ab-oom.ts (dirty_background_bytes 134217728 -> 24073216)"
+    },
+    {
+      "name": "invm-agent oom_score_adj in the guest",
+      "unit": "oom_score_adj",
+      "before": 0,
+      "after": -999,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "cat /proc/$(pgrep -x invm-agent)/oom_score_adj at the end of each stock and full sandbox in ab-oom.ts; pt-ka read 0 and -900"
+    },
+    {
+      "name": "an exec's sh -c 'cat /proc/self/cgroup' child that ran in pt-control, 1 vCPU guest",
+      "unit": "of 30 execs",
+      "before": 29,
+      "n": 30,
+      "where": "dev",
+      "source": "30 x POST /v1/sandboxes/:id/exec sh -c 'cat /proc/self/cgroup; true' on one default sandbox, 2026-12-11 (before only; after, the start is in pt-work by construction: TestExecGrandchildrenRunInTheWorkCgroup)"
+    },
+    {
+      "name": "files.write wall time of the 178,956,972-byte body, upload and join, p50",
+      "unit": "ms",
+      "before": 12894,
+      "after": 11073,
+      "n_before": 91,
+      "n_after": 100,
+      "where": "dev",
+      "source": "the ok joins of ab-oom.ts stock vs full (from one PTXP box, three sandboxes uploading at once); p90 19031 before, 19608 after"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/workstart_test.go::TestExecGrandchildrenRunInTheWorkCgroup",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -race -c -o agent.test ./cmd/invm-agent && cd cmd/invm-agent && sudo ./agent.test -test.run TestExecGrandchildrenRunInTheWorkCgroup (root: makes a cgroup; CI's go job skips it)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the old start (cmd.Start, then the move): run 0: the command's child ran in \"0::/pt-work\" (the caller's cgroup), want \"0::/invm-agent-test-486661\""
+    },
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/workstart_test.go::TestCommandsOfAProtectedAgentStartAtZero",
+      "kind": "unit",
+      "command": "the same root test binary, -test.run TestCommandsOfAProtectedAgentStartAtZero",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the old start: the command and its child at \"-999\\n-999\\n\", want 0 and 0"
+    },
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/workstart_test.go::TestStartWorkFallsBackWhenTheCgroupIsRefused, TestAgentOOMProtectionIsDroppedOnlyForStarts",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -race -count=1 ./... (go1.26.10, non-root)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go::TestPtGuardControlMemoryFollowsItsProcesses",
+      "kind": "shell",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestPtGuardControlMemoryFollowsItsProcesses ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "pt-guard.sh from gh/main: memory.min 1073741824, want 591396864; 1073741824, want 268435456 (page cache not protected); 268435456, want 60183040 (512 MB guest)"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go::TestPtGuardTakesItsControlProcessesOutOfTheWork",
+      "kind": "shell",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestPtGuardTakesItsControlProcessesOutOfTheWork ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "pt-guard.sh from gh/main: pt-control holds the guard's own pid, want pt-ka (77); pt-ka's oom_score_adj \"0\", want -900"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go::TestGuestWritebackHeldToTheRAM",
+      "kind": "shell",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestGuestWritebackHeldToTheRAM ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "guest_writeback.go from gh/main, 512 MB guest: dirty_bytes 1000000000, want 72219648; dirty_background_bytes 125000000, want 24073216 (the same at an org's rate)"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vsockrpc_largereply_test.go::TestRelayFramedReplySaysTheAgentClosedBeforeAnswering",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestRelayFramedReplySaysTheAgentClosedBeforeAnswering ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "gh/main: 502 \"vsock read header: EOF\\n\", without the explanation"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent: TestPtGuard*, TestGuestWriteback*, TestGuestGuard*, TestGuestBaseline*, TestGuestZram*, TestRelayFramedReply*",
+      "kind": "shell",
+      "command": "cd hosts/host-agent && go test -count=1 -run 'TestPtGuard|TestGuestWriteback|TestGuestGuard|TestGuestBaseline|TestGuestZram|TestGuestEnv|TestRelayFramedReply|TestGuestSysctl' ./cmd/host-agent (199.8 s); dash -n pt-guard.sh",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_guest_oom.py::guest.large_join_keeps_the_agent",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=dev-targets.json python3 -I giga.py run --target dev --check guest.large_join_keeps_the_agent; with the change: python3 -I run_patched.py 3 and 1 (the check, its create followed by installing this branch's agent, guard and dirty limits): 4 of 4 runs passed, 40 joins, 0 OOM kills, agent adj -999",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Dev as deployed (gh/main): 3 of 4 runs failed, an agent OOM kill each (3 in 33 joins: 'join 3: exec_transport ... agent pid 111 -> 775'), and both runs with the limit asserts failed them: 'pt-control memory.min 268435456, want at most 1/8 of RAM (60183040); vm.dirty_bytes 1073741824, want at most 15 % of RAM (72219648)'"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "b9e145ec4bee03e50b747feaf60b178ca54c7c30",
+      "result": "pass",
+      "detail": "Dev, 512 MB default sandboxes: stock 9 of 100 joins exec_transport (9 invm-agent OOM kills); this commit's host-agent half alone 0 of 100; with its invm-agent too 0 of 100 (the first 60 of each arm on f82d4bc1a, the last 40 on this commit). The giga check with this commit in the guest passed 4 of 4 (40 joins).",
+      "source": "bun ab-oom.ts <stock|host|full> 20 (5 batches) and python3 -I run_patched.py, run from a PTXP box against https://api-dev.platinum.dev with a Dev org key"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from this machine; the release's own giga run on the load lane runs guest.large_join_keeps_the_agent at promotion"
+    },
+    {
+      "what": "the change as deployed on Dev hosts",
+      "why": "Dev hosts get the host-agent half only after merge and a host roll, and default creates get the in-VM agent only after template recapture; until then it was measured by installing both in each sandbox, as above"
+    },
+    {
+      "what": "production rate of this failure",
+      "why": "no production reads or writes were made for this change; the CP logs the new 502 text on exec_transport from the next host roll on, which makes it countable"
+    }
+  ],
+  "rollback": "git revert of this PR and a host roll: the host agent reinstalls the previous pt-guard.sh in every guest (version change); the previous in-VM agent returns with the next template recapture. Running guests keep the lower dirty limits until their next boot (the baseline only lowers them).",
+  "links": [
+    "hosts/invm-agent/cmd/invm-agent/control.go",
+    "hosts/host-agent/cmd/host-agent/pt-guard.sh",
+    "hosts/host-agent/cmd/host-agent/guest_writeback.go",
+    "verify/giga/checks_guest_oom.py"
+  ]
+}
