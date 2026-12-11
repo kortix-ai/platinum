@@ -357,7 +357,11 @@ export function noteAnswer(req: Request, res: Response, ms: number, now = Date.n
   const m = req.method;
   let small = false;
   if (m === 'HEAD') small = true;
-  else if (m === 'GET') { const n = sizeOf(res.headers.get('content-length')); small = n !== null && n <= LAT_MAX_BYTES; }
+  else if (m === 'GET') {
+    // An error answer is a short XML body that carries no length here.
+    const n = sizeOf(res.headers.get('content-length'));
+    small = n !== null ? n <= LAT_MAX_BYTES : res.status >= 400;
+  }
   else if (m === 'PUT') {
     const n = sizeOf(req.headers.get('x-amz-decoded-content-length')) ?? sizeOf(req.headers.get('content-length'));
     small = n !== null && n <= LAT_MAX_BYTES;

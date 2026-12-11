@@ -102,16 +102,18 @@ describe('the counters', () => {
 describe('the S3 front counts its answers', () => {
   const req = (method: string, h: Record<string, string> = {}) => new Request('http://s3.test/b/k', { method, headers: h });
   const res = (status: number, h: Record<string, string> = {}) => new Response(null, { status, headers: h });
-  test('a 500 is an error; a small GET, HEAD and PUT are timed, a big one is not', () => {
+  test('a 500 is an error; a small GET, HEAD and PUT and an error answer are timed, a big one is not', () => {
     noteAnswer(req('GET'), res(500, { 'content-length': '10' }), 3000, T0);
     noteAnswer(req('HEAD'), res(200), 3000, T0);
     noteAnswer(req('PUT', { 'content-length': '100' }), res(200), 3000, T0);
     noteAnswer(req('PUT', { 'content-length': String(1 << 30) }), res(200), 3000, T0);
     noteAnswer(req('GET'), res(200, { 'content-length': String(1 << 30) }), 3000, T0);
     noteAnswer(req('POST'), res(200), 3000, T0);
+    noteAnswer(req('GET'), res(403), 3000, T0); // an error body: small, timed
+    noteAnswer(req('GET'), res(200), 3000, T0); // a streamed body of no known length: not timed
     const [b] = volApiBuckets(T0);
-    expect(b!.s3).toBe(6);
+    expect(b!.s3).toBe(8);
     expect(b!.s3err).toBe(1);
-    expect(b!.lat[latBucket(3000)]).toBe(3);
+    expect(b!.lat[latBucket(3000)]).toBe(4);
   });
 });

@@ -61,7 +61,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
 import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
-import { startVolApiStatsFlush } from './vol/volApiStats';
+import { startVolApiStatsFlush, volApiTotals } from './vol/volApiStats';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
@@ -2751,6 +2751,7 @@ app.get('/metrics', async (c) => {
   const guard = ledgerGuardReport();
   const bhm = reads.billing_health;
   const sampler = billingSamplerCounters();
+  const volApi = volApiTotals();
   // A SNAPSHOT of the leader's last sentinel scan — no queries on the scrape
   // path. The three checks behind it are bounded but they are still three
   // statements against the accounting tables, and running them per scrape would
@@ -2829,6 +2830,19 @@ app.get('/metrics', async (c) => {
     `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour, as of the uptime sampler's last cycle. Only the process running the sampler (the region leader) reports it: 0 there until its first cycle after boot, absent on every other process.`,
     `# TYPE aec_billing_micros_last_hour counter`,
     ...(cycle ? [`aec_billing_micros_last_hour ${cycle.microsLastHour}`] : []),
+    // ── volume S3 API and shared volume file API (vol/volApiStats.ts) ──────
+    `# HELP platinum_vol_s3_answers_total Volume S3 API answers this process has sent. alert-cron's vol_s3_5xx_rate reads the same counts per minute from region_state.`,
+    `# TYPE platinum_vol_s3_answers_total counter`,
+    `platinum_vol_s3_answers_total ${volApi.s3}`,
+    `# HELP platinum_vol_s3_errors_total Volume S3 API answers that were 5xx, a 503 SlowDown throttle and a 501 excluded.`,
+    `# TYPE platinum_vol_s3_errors_total counter`,
+    `platinum_vol_s3_errors_total ${volApi.s3err}`,
+    `# HELP platinum_vol_sharedfs_calls_total Calls from this process to the shared volume file API, by outcome (unreachable: no answer or timed out; failed: the service answered a failure; busy: volume_busy).`,
+    `# TYPE platinum_vol_sharedfs_calls_total counter`,
+    `platinum_vol_sharedfs_calls_total{outcome="ok"} ${volApi.sfsOk}`,
+    `platinum_vol_sharedfs_calls_total{outcome="unreachable"} ${volApi.sfsUnreachable}`,
+    `platinum_vol_sharedfs_calls_total{outcome="failed"} ${volApi.sfsFailed}`,
+    `platinum_vol_sharedfs_calls_total{outcome="busy"} ${volApi.sfsBusy}`,
     // ── billing settlement, admission and accounting health ────────────────
     `# HELP platinum_billing_oldest_unsettled_compute_s Age of the oldest unsettled compute watermark on a live sandbox with a billable cpu/ram shape. MAX_SAMPLE_SECS caps what ONE cycle bills, but the watermark now advances only to the instant billed, so a backlog drains at ~15x wall-clock instead of being forgiven. A climb is deferred revenue and a settlement-latency problem; only platinum_billing_forgiven_secs_total is revenue actually written off.`,
     `# TYPE platinum_billing_oldest_unsettled_compute_s gauge`,

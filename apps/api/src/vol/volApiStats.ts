@@ -48,6 +48,9 @@ export interface Bucket {
 }
 
 const ring: Bucket[] = [];
+/** Since this process started, for /metrics (monotonic counters). */
+const totals = { s3: 0, s3err: 0, sfsOk: 0, sfsUnreachable: 0, sfsFailed: 0, sfsBusy: 0 };
+export function volApiTotals(): Readonly<typeof totals> { return totals; }
 
 function bucketAt(now: number): Bucket {
   const m = Math.floor(now / 60_000);
@@ -73,8 +76,8 @@ export function s3StatusIsError(status: number, throttled: boolean): boolean {
 /** One S3 answer. latencyMs null: not a small GET/HEAD/PUT, no latency sample. */
 export function recordS3Answer(status: number, throttled: boolean, latencyMs: number | null, now = Date.now()): void {
   const b = bucketAt(now);
-  b.s3++;
-  if (s3StatusIsError(status, throttled)) b.s3err++;
+  b.s3++; totals.s3++;
+  if (s3StatusIsError(status, throttled)) { b.s3err++; totals.s3err++; }
   if (latencyMs !== null && !throttled && Number.isFinite(latencyMs)) b.lat[latBucket(latencyMs)]!++;
 }
 
@@ -88,6 +91,7 @@ export type SfsOutcome = 'ok' | 'unreachable' | 'failed' | 'busy' | 'stopped';
 
 export function recordSfsCall(o: SfsOutcome, now = Date.now()): void {
   if (o === 'stopped') return;
+  if (o === 'ok') totals.sfsOk++; else if (o === 'unreachable') totals.sfsUnreachable++; else if (o === 'failed') totals.sfsFailed++; else totals.sfsBusy++;
   const b = bucketAt(now);
   b.sfs++;
   if (o === 'unreachable' || o === 'failed') b.sfsFail++;
@@ -103,7 +107,8 @@ export function volApiBuckets(now = Date.now()): Bucket[] {
 export function __resetVolApiStatsForTests(): void { ring.length = 0; }
 
 /**
- * Write this instance's buckets into the shared row, dropping instances not
+ * Write this instance's buckets into the shared row (as JSON text: the
+ * control plane's client serializes no objects, so no sql.json), dropping instances not
  * heard from for INSTANCE_TTL_MS, in one statement (the row lock orders
  * concurrent writers). Nothing to say: no write. Never throws.
  */
@@ -114,7 +119,7 @@ export async function flushVolApiStats(sql: postgres.Sql, instance: string, now 
   const cutoff = now - INSTANCE_TTL_MS;
   try {
     await sql`INSERT INTO region_state (key, value, updated_by)
-      VALUES (${key}, ${sql.json(entry as any)}, 'cp')
+      VALUES (${key}, ${JSON.stringify(entry)}::jsonb, 'cp')
       ON CONFLICT (key) DO UPDATE SET value = (
         SELECT COALESCE(jsonb_object_agg(e.k, e.v), '{}'::jsonb)
           FROM jsonb_each(region_state.value || EXCLUDED.value) AS e(k, v)
