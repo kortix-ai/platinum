@@ -278,6 +278,8 @@
 // Chromium's own start on the same vCPUs, is what a create waited ~350 ms for (us-east 2026-12-11).
 // Nothing above this block may read the env or draw a random value: whatever ran before the image
 // was taken is the same in every browser made from it.
+// Whether this proxy was released from a prestart (the timing line below has no boot of its own then).
+let PRESTARTED = false;
 if (process.env.PT_PROXY_PRESTART_FIFO) {
   const fs0 = require('fs');
   let released = true, envRead = true;
@@ -298,6 +300,7 @@ if (process.env.PT_PROXY_PRESTART_FIFO) {
   // The guest's record that this browser's proxy came from the image, with a sample of its draws that
   // is used for nothing else: two browsers restored from one image must log different samples (giga
   // browsers.proxy_prestart).
+  PRESTARTED = released && envRead;
   if (released && envRead) console.log(`[cdp-proxy] released from prestart sample=${require('crypto').randomBytes(8).toString('hex')}-${Math.random().toString(36).slice(2, 12)}`);
   else console.log('[cdp-proxy] prestart: not fully released; started with what the env has');
 }
@@ -1300,7 +1303,7 @@ function startInjector() {
       // Not a live image's proxy: it ran from its builder on, so its numbers would be the builder's.
       if (!startTiming.logged && !LIVE) {
         startTiming.logged = true;
-        console.log(`[cdp-proxy] timing boot=${Math.round(T0)}ms listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
+        console.log(`[cdp-proxy] timing boot=${PRESTARTED ? 'prestart' : `${Math.round(T0)}ms`} listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
       }
       markReady();
     };
