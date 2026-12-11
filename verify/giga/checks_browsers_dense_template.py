@@ -45,24 +45,29 @@ def _flag(ctx, key, method, value=None):
     return b.get("old") if isinstance(b, dict) else None
 
 
-def _host(ctx, sid, cmd):
-    out = g.host_ssh(f"sudo -n sh -c {shlex.quote(cmd)}", timeout=60, ctx=ctx, sid=sid) or ""
-    if not out.strip():
-        raise Fail(f"the host answered nothing to {cmd[:60]!r} (ssh or sudo failed)")
-    return out.strip()
+def _on(hk, cmd):
+    """cmd as root on the host hk = (user@host, key): what it printed, or "" when it printed nothing."""
+    return (g._ssh(hk[0], hk[1], f"sudo -n sh -c {shlex.quote(cmd)}", 60).stdout or "").strip()
 
 
-def _template_of(ctx, sid):
+def _host(hk, cmd):
+    out = _on(hk, cmd)
+    if not out:
+        raise Fail(f"{hk[0]} answered nothing to {cmd[:60]!r} (ssh or sudo failed)")
+    return out
+
+
+def _template_of(hk, sid):
     def read():
-        out = g.host_ssh("sudo -n journalctl -u platinum-host-agent --since '-30min' --no-pager -o cat | "
-                         f"grep -F {shlex.quote(sid + ' template-hot ')} || true", timeout=60, ctx=ctx, sid=sid) or ""
+        out = _on(hk, "journalctl -u platinum-host-agent --since '-30min' --no-pager -o cat | "
+                      f"grep -F {shlex.quote(sid + ' template-hot ')} || true")
         m = re.search(rf"{re.escape(sid)} template-hot (\S+)", out)
         return m.group(1) if m else None
     return g.until(read, 30, 2, f"{sid}'s template-hot line (its template) in the host-agent journal")
 
 
-def _state(ctx, sid, name):
-    out = _host(ctx, sid, STATE.format(name=name)).split()
+def _state(hk, name):
+    out = _host(hk, STATE.format(name=name)).split()
     if out[0] == "missing":
         return None
     if len(out) != 6:
@@ -84,8 +89,11 @@ def browsers_dense_template_clone(ctx):
         with browsers_on(ctx), failure_metric(ctx):
             bid, sid, _ = _create_running(ctx, {"console_events": True})
             try:
-                name = _template_of(ctx, sid)
-                host_id = _host(ctx, sid, HOST_ID).split()[0]
+                # The browser's host, found by its VM directory while it still has one: every later command
+                # runs there by address (a lookup by the deleted browser's id finds no host, 2026-12-11 gate).
+                hk = g.sandbox_host(ctx, sid)
+                name = _template_of(hk, sid)
+                host_id = _host(hk, HOST_ID).split()[0]
                 tpl = name[len("stateful-"):] if name.startswith("stateful-") else name
             finally:
                 ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
@@ -95,7 +103,7 @@ def browsers_dense_template_clone(ctx):
                 raise Fail(f"recapture of {tpl} on {host_id} -> {code}: {str(b)[:160]}")
 
             def captured():
-                st = _state(ctx, sid, name)
+                st = _state(hk, name)
                 return st if st and st["built"] >= flipped else None
             st = g.until(captured, CAPTURE_WAIT_S, 10, f"{name} recaptured on {host_id} after the flag went on")
             if not st["kept"]:
@@ -104,11 +112,11 @@ def browsers_dense_template_clone(ctx):
                 raise Fail(f"{name}: recaptured with {FLAG} on but without the densify-wanted marker (the payload did not ask)")
 
             def dense():
-                skipped = g.host_ssh(f"sudo -n journalctl -u platinum-host-agent --since @{flipped} --no-pager -o cat | "
-                                     f"grep -F {shlex.quote('densify ' + name + ' skipped')} || true", timeout=60, ctx=ctx, sid=sid) or ""
+                skipped = _on(hk, f"journalctl -u platinum-host-agent --since @{flipped} --no-pager -o cat | "
+                                  f"grep -F {shlex.quote('densify ' + name + ' skipped')} || true")
                 if skipped.strip():
                     raise Fail(f"the host skipped densifying {name}: {skipped.strip().splitlines()[-1][:200]}")
-                cur = _state(ctx, sid, name)
+                cur = _state(hk, name)
                 if cur:
                     ctx.note(f"{name}: {cur['allocated'] >> 20} of {cur['apparent'] >> 20} MiB allocated, {cur['extents']} extents")
                 return cur if cur and cur["allocated"] >= cur["apparent"] else None
