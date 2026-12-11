@@ -31,6 +31,7 @@ import type { DirectSocketData } from './directSockets';
 import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
 import { parseSandboxHost as parseHost } from './sandboxHost';
 import { dialUnlessStale, isGuestGoneVerdict, makeSharedRecheck, RECHECK_FIRST_MS_DEFAULT, type FreshRoute } from './staleRoute';
+import { startCpTlsListener } from './cpTls';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -495,8 +496,11 @@ const direct = makeDirectRouting({
   maxRequestBodyBytes: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
 });
 
-const server = EDGE_ROLE === 'direct' ? null : Bun.serve<WSData>({
-  port: PORT,
+// The proxy's handlers, bound on :80 and, for the control plane's encrypted leg, on
+// EDGE_CP_TLS_PORT with this host's own key (cpTls.ts): the same gate, hints, claims and legs.
+const proxyServe = (port: number, tls?: { cert: string; key: string }) => Bun.serve<WSData>({
+  port,
+  ...(tls ? { tls } : {}),
   maxRequestBodySize: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
   idleTimeout: EDGE_IDLE_TIMEOUT_S,
   async fetch(req, srv) {
@@ -639,6 +643,7 @@ const server = EDGE_ROLE === 'direct' ? null : Bun.serve<WSData>({
   // Client message size and send buffer: guestWebSocket.ts (PREVIEW_WS_SERVE_LIMITS).
   websocket: { ...makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }), ...PREVIEW_WS_SERVE_LIMITS },
 });
+const server = EDGE_ROLE === 'direct' ? null : proxyServe(PORT);
 
 /** The WebSocket leg: dial the guest, then answer the client's upgrade (wsProxy.ts). */
 async function upgradeToGuest(req: Request, srv: import('bun').Server<WSData>, c: GuestCall): Promise<Response> {
@@ -835,6 +840,14 @@ async function rejudgeStale(shortId: string, route: Route, fresh: NonNullable<Fr
 }
 
 if (server) console.log(`[edge-proxy] listening on :${server.port}`);
+// The control plane's encrypted leg (cpTls.ts): the proxy's own process, never the direct one.
+if (server) {
+  startCpTlsListener({
+    env: process.env, otherPorts: [PORT, Number(process.env.EDGE_DIRECT_PORT ?? 0) || 0],
+    serve: (port, tls) => proxyServe(port, tls),
+    cpBase: CP_BASE, cpToken: CP_TOKEN, cpConfigured: !!(process.env.CONTROL_PLANE_URL && process.env.ADMIN_TOKEN),
+  });
+}
 if (EDGE_ROLE === 'proxy') {
   if (process.env.EDGE_DIRECT_PORT) console.log('[edge-direct] the direct listener runs in its own process (platinum-edge-direct, EDGE_ROLE=direct); this one relays its close');
 } else {

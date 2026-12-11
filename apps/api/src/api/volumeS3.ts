@@ -55,6 +55,7 @@ import {
 } from '../vol/s3Objects';
 import { grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
 import type { VolumeRecord } from '../vol/commits';
+import { LAT_MAX_BYTES, recordS3Answer } from '../vol/volApiStats';
 
 export const VOLUME_S3_PATH = '/v1/s3';
 const NS = 'http://s3.amazonaws.com/doc/2006-03-01/';
@@ -332,11 +333,40 @@ export function volumeS3Front(dispatch: Dispatch) {
   return async (c: any, next: () => Promise<void>) => {
     const t = s3Target(c.req.raw);
     if (!t) return next();
+    const started = performance.now();
     const res = await serve(c.req.raw, t, dispatch, (auth) => c.set('auth', auth));
+    noteAnswer(c.req.raw, res, performance.now() - started);
     // Errors, listings and 304s too: nothing the S3 front answers is a page.
     for (const [k, v] of Object.entries(S3_RESPONSE_GUARD)) res.headers.set(k, v);
     return res;
   };
+}
+
+/** Answers that are a throttle (503 SlowDown): the client's to slow down, not our failure. */
+const throttled = new WeakSet<Response>();
+
+/** A size header as a byte count, or null when absent or not a number. */
+const sizeOf = (v: string | null) => (v !== null && /^\d+$/.test(v) ? Number(v) : null);
+
+/**
+ * Count one answer for alerting (vol/volApiStats.ts). Latency is the time to
+ * the answer's headers, sampled only for a GET/HEAD/PUT of at most
+ * LAT_MAX_BYTES: a big object's time is its size, not our health.
+ */
+export function noteAnswer(req: Request, res: Response, ms: number, now = Date.now()): void {
+  const m = req.method;
+  let small = false;
+  if (m === 'HEAD') small = true;
+  else if (m === 'GET') {
+    // An error answer is a short XML body that carries no length here.
+    const n = sizeOf(res.headers.get('content-length'));
+    small = n !== null ? n <= LAT_MAX_BYTES : res.status >= 400;
+  }
+  else if (m === 'PUT') {
+    const n = sizeOf(req.headers.get('x-amz-decoded-content-length')) ?? sizeOf(req.headers.get('content-length'));
+    small = n !== null && n <= LAT_MAX_BYTES;
+  }
+  recordS3Answer(res.status, throttled.has(res), small ? ms : null, now);
 }
 
 async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: AuthCtx) => void): Promise<Response> {
@@ -345,9 +375,13 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
   const resource = `/${t.bucket}${t.key ? `/${t.key}` : ''}`;
   // CORS answer headers for this call, once its bucket's rules are known.
   let cors: Record<string, string> = {};
-  const fail = (e: S3Err) => req.method === 'HEAD'
-    ? new Response(null, { status: e.status, headers: { 'x-amz-request-id': rid, ...cors, ...e.headers } })
-    : xmlResponse(errorXml(e, resource, rid), e.status, { 'x-amz-request-id': rid, ...cors, ...e.headers });
+  const fail = (e: S3Err) => {
+    const res = req.method === 'HEAD'
+      ? new Response(null, { status: e.status, headers: { 'x-amz-request-id': rid, ...cors, ...e.headers } })
+      : xmlResponse(errorXml(e, resource, rid), e.status, { 'x-amz-request-id': rid, ...cors, ...e.headers });
+    if (e.code === 'SlowDown') throttled.add(res);
+    return res;
+  };
   if (req.method === 'OPTIONS') {
     try { return await preflight(req, t, rid); } catch (e) { return fail(e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error')); }
   }

@@ -19,6 +19,10 @@
 //   sharedfs_error_rate:<addr>        ops answered EIO, or lease renewals failing (warning; critical >= 10%)
 //   sharedfs_lost_ops:<host>          a client recorded LOST n ACKNOWLEDGED OPS (critical)
 //   sharedfs_client_restart_loop:<host> a client keeps exiting and being started (warning; critical >= 10/h)
+//   sharedfs_kv_slow:<addr>           metad's metadata store (FDB) is slow: commit latency EWMA
+//                                     (/stats live.commit_ewma_us) or the median read-version wait
+//                                     (txn.grv.p50_us, FDB's throttle shows here first) at or past
+//                                     its threshold while transactions ran (warning; critical 5x)
 //   sharedfs_mount_down:<host>        a volume an attachment names is not mounted (critical)
 //
 // A planned metad restart holds back the metad-is-away alerts for a bounded
@@ -42,7 +46,14 @@ export interface MetadSample {
   at: number; // ms
   s3Pending: number; s3Stuck: number; opsTotal: number; eio: number; renewErrors: number;
   diskFree: number; diskTotal: number; diskLow: boolean;
+  /** KV backend timing (absent from a metad that predates it, or on a backend that does not fill it). */
+  kvUpdates?: number; commitEwmaUs?: number; grvP50Us?: number;
 }
+
+/** sharedfs_kv_slow thresholds (ms); 5x either is critical. */
+export interface KvLimits { commitMs: number; grvMs: number }
+export const SHAREDFS_KV_DEFAULTS: KvLimits = { commitMs: 100, grvMs: 50 };
+export const SHAREDFS_KV_CRIT_X = 5;
 
 export const SHAREDFS_WINDOW_MS = 10 * 60_000;
 /** Chunks waiting for S3 below which growth is not news (one big write is thousands of 1 MiB chunks). */
@@ -77,6 +88,7 @@ export function parseMetadStats(j: any, at: number): MetadSample | null {
     s3Pending: n(c.s3_pending), s3Stuck: n(c.s3_stuck),
     opsTotal: n(j.ops_total), eio: n(j.eio), renewErrors: n(j.live?.renew_errors),
     diskFree: n(c.disk_free), diskTotal: n(c.disk_total), diskLow: n(c.disk_low) > 0,
+    kvUpdates: n(j.txn?.updates), commitEwmaUs: n(j.live?.commit_ewma_us), grvP50Us: n(j.txn?.grv?.p50_us),
   };
 }
 
@@ -114,8 +126,19 @@ export function sharedfsHostAlerts(rows: SharedfsHostRow[], nowS: number): Share
 }
 
 /** Alerts from one metad's sample against its baseline. */
-export function sharedfsMetadAlerts(addr: string, cur: MetadSample, base: MetadSample | undefined): SharedfsAlert[] {
+export function sharedfsMetadAlerts(addr: string, cur: MetadSample, base: MetadSample | undefined, kv: KvLimits = SHAREDFS_KV_DEFAULTS): SharedfsAlert[] {
   const out: SharedfsAlert[] = [];
+  // Both numbers are sticky on an idle metad (an EWMA, a ring of the last
+  // transactions), so they are read only when transactions ran since the baseline.
+  const ran = base !== undefined && (cur.kvUpdates ?? 0) > (base.kvUpdates ?? 0);
+  const commitMs = (cur.commitEwmaUs ?? 0) / 1000, grvMs = (cur.grvP50Us ?? 0) / 1000;
+  if (ran && (commitMs >= kv.commitMs || grvMs >= kv.grvMs)) {
+    const crit = commitMs >= kv.commitMs * SHAREDFS_KV_CRIT_X || grvMs >= kv.grvMs * SHAREDFS_KV_CRIT_X;
+    out.push({ key: `sharedfs_kv_slow:${addr}`, severity: crit ? 'critical' : 'warning', count: Math.round(Math.max(commitMs, grvMs)),
+      message: `metad ${addr}: its metadata store is slow: commit latency EWMA ${commitMs.toFixed(1)} ms (threshold ${kv.commitMs} ms), `
+        + `median read-version wait ${grvMs.toFixed(1)} ms (threshold ${kv.grvMs} ms). Every shared-volume op waits on it, `
+        + 'and metad answers "volume is busy" once it backs up. Check the FDB cluster (fdbcli status: ratekeeper, storage queues) and metad /stats txn.' });
+  }
   if (cur.diskTotal > 0) {
     const freePct = (cur.diskFree / cur.diskTotal) * 100;
     if (cur.diskLow || freePct < SHAREDFS_DISK_WARN_FREE_PCT) {
@@ -167,6 +190,7 @@ async function fetchStats(url: string, timeoutMs: number): Promise<any> {
 
 export interface SharedfsCheckDeps {
   urls?: string[];
+  kv?: KvLimits;
   fetchStats?: (url: string) => Promise<any>;
   now?: () => number;
 }
@@ -257,7 +281,7 @@ async function sharedfsChecks(sql: postgres.Sql, deps: SharedfsCheckDeps): Promi
       if (state[addr]) next[addr] = state[addr];
       return;
     }
-    out.push(...sharedfsMetadAlerts(addr, cur, state[addr]));
+    out.push(...sharedfsMetadAlerts(addr, cur, state[addr], deps.kv));
     next[addr] = nextBaseline(cur, state[addr]);
   }));
   try {
