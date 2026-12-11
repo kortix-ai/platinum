@@ -1,5 +1,9 @@
 # @platinum-dev/sdk changelog
 
+## 0.13.3
+
+- Large file writes stream to the sandbox while uploading (`PUT /files?stream=true`), ~1.5x faster for 128 MiB+.
+
 ## Unreleased
 
 ### Changed

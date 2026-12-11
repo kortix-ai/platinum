@@ -203,8 +203,9 @@ pub async fn keep_placed() {
                     wait = SCAN_IDLE;
                 }
                 let text: String = lines.iter().map(|l| format!("{}\t{}\t{}\n", l.action, l.path, l.detail)).collect();
-                let _ = std::fs::create_dir_all("/run/pt");
-                let _ = std::fs::write(LAST, &text);
+                if std::fs::write(LAST, &text).is_err() && ptxp_link::agent_context::ensure_dir() {
+                    let _ = std::fs::write(LAST, &text);
+                }
                 if let Some(s) = summary(&lines) {
                     eprintln!("placement: {s}");
                 }

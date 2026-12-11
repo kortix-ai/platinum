@@ -365,7 +365,12 @@ pub fn pass(why: Why, paths: &Paths, work: &str, metrics: bool, how: &Run) -> an
     if let Some(d) = paths.lock.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&paths.lock)?;
+    let open = || std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&paths.lock);
+    let lock = match open() {
+        // /run/pt came back root's after a restart (agent_context::ensure_dir).
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && paths.lock.parent() == Some(Path::new(ptxp_link::agent_context::DIR)) && ptxp_link::agent_context::ensure_dir() => open()?,
+        r => r?,
+    };
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
@@ -399,24 +404,40 @@ pub fn pass(why: Why, paths: &Paths, work: &str, metrics: bool, how: &Run) -> an
     Ok(Some((r?, rec)))
 }
 
+/// After a pass that could not run at all (no record was written, so
+/// [`decide`] would ask again on the next tick), the agent waits this long.
+const FAILED_WAIT: u64 = 10 * 60;
+
 /// The agent's loop: a pass whenever [`decide`] says one is due.
 pub async fn keep_clean() {
     let started = ptxp_api::root_disk::now_secs();
     let paths = Paths::default();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failed_at = 0u64;
     loop {
         tick.tick().await;
+        let now = ptxp_api::root_disk::now_secs();
+        if failed_at > 0 && now.saturating_sub(failed_at) < FAILED_WAIT {
+            continue;
+        }
         let rec = Record::read(&paths.record).unwrap_or_default();
         let used = used_pct(Path::new(spec::WORK));
-        let Some(why) = decide(ptxp_api::root_disk::now_secs(), &rec, used, idle(), started) else { continue };
+        let Some(why) = decide(now, &rec, used, idle(), started) else { continue };
         let p = paths.clone();
         let r = tokio::time::timeout(PASS_MAX + Duration::from_secs(60), tokio::task::spawn_blocking(move || pass(why, &p, spec::WORK, true, &Run::box_shell()))).await;
+        failed_at = 0;
         let msg = match r {
             Ok(Ok(Ok(Some((rep, _))))) => summary(&rep),
             Ok(Ok(Ok(None))) => "another pass is running".into(),
-            Ok(Ok(Err(e))) => format!("failed: {e:#}"),
-            Ok(Err(e)) => format!("failed: {e}"),
+            Ok(Ok(Err(e))) => {
+                failed_at = now;
+                format!("failed: {e:#} (next try in {} min)", FAILED_WAIT / 60)
+            }
+            Ok(Err(e)) => {
+                failed_at = now;
+                format!("failed: {e} (next try in {} min)", FAILED_WAIT / 60)
+            }
             Err(_) => "did not finish within the hour".into(),
         };
         eprintln!("cleanup ({}, disk {}% used): {msg}", why.as_str(), used.unwrap_or(0));
