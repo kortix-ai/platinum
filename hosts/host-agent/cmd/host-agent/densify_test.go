@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -373,4 +374,47 @@ func TestDensifyCopiesFromAPrivateReflink(t *testing.T) {
 	if got, _ := os.ReadFile(path); !bytes.Equal(got, want) {
 		t.Fatal("the densified rootfs's bytes differ")
 	}
+}
+
+// The dense copy's destination is allocated whole before dd writes into it (and dd keeps that allocation), so it lands
+// in as few extents as free space allows: a bare O_DIRECT dd allocated one extent per 16 MiB block (lane gate
+// 2026-12-11: 540 extents for a ~8.6 GiB browser rootfs).
+func TestDensifyPreallocatesTheWholeCopy(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src.ext4"), filepath.Join(dir, "dst.ext4")
+	const size = 48 << 20
+	f, err := os.Create(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil { // sparse: no blocks at all
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := densifyPreallocate(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(dst, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Size != size {
+		t.Fatalf("preallocated size %d, want %d", st.Size, size)
+	}
+	if got := st.Blocks * 512; got < size {
+		t.Skipf("this filesystem allocated %d of %d bytes (no fallocate here)", got, size)
+	}
+	// dd must not truncate what was allocated.
+	if !strings.Contains(densifyCopySource(t), "conv=notrunc,fsync") {
+		t.Fatal("the dense copy's dd truncates its preallocated destination (conv without notrunc)")
+	}
+}
+
+func densifyCopySource(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("densify.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

@@ -78,8 +78,18 @@ var (
 	// priority and evict the warmed memory images (warmSnapshotPageCache) the
 	// next forks fault from. GNU dd reads holes as zeros (the copy is dense) and
 	// drops O_DIRECT for a final block shorter than bs.
+	//
+	// The destination is allocated whole first (densifyPreallocate), and dd writes
+	// into it without truncating: a bare O_DIRECT dd allocates one bs-sized extent
+	// per write, and with other writers on the host those interleave. The lane's
+	// gate (2026-12-11) found a densified browser rootfs of ~8.6 GiB in 540
+	// extents, one per 16 MiB block, where one allocation takes the longest runs
+	// the free space has.
 	densifyCopy = func(src, dst string) ([]byte, error) {
-		return lowPrioBuildCommand("dd", "if="+src, "of="+dst, "bs=16M", "iflag=direct", "oflag=direct", "conv=fsync", "status=none").CombinedOutput()
+		if err := densifyPreallocate(src, dst); err != nil {
+			return nil, err
+		}
+		return lowPrioBuildCommand("dd", "if="+src, "of="+dst, "bs=16M", "iflag=direct", "oflag=direct", "conv=notrunc,fsync", "status=none").CombinedOutput()
 	}
 	// densifySnapshot reflinks the rootfs to a private file for the copy to read,
 	// a seam for tests.
@@ -103,6 +113,29 @@ var (
 )
 
 // densifyTemplateRootfsAsync densifies a capture's rootfs in the background.
+// densifyPreallocate creates dst (empty) and allocates src's whole size for it
+// in one fallocate, so the dense copy lands in as few extents as the data root's
+// free space allows. A filesystem without fallocate leaves dst as dd would have
+// made it (the copy still works, only in more extents).
+func densifyPreallocate(src, dst string) error {
+	st, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if st.Size() == 0 {
+		return nil
+	}
+	if err := syscall.Fallocate(int(f.Fd()), 0, 0, st.Size()); err != nil && err != syscall.EOPNOTSUPP {
+		return fmt.Errorf("densify: preallocating %d bytes for %s: %w", st.Size(), filepath.Base(dst), err)
+	}
+	return nil
+}
+
 func densifyTemplateRootfsAsync(templateName, snapDir string) {
 	go func() {
 		defer guard("densifyTemplateRootfs")
