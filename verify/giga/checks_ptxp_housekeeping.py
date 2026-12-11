@@ -194,3 +194,45 @@ def never_loses_work(ctx):
     for n, kind in (("t-clean", "\tworktree\t"), ("t-dirty", "\ttrim\t"), ("t-ahead", "\ttrim\t"), ("t-env", "\ttrim\t")):
         if not any(kind in l and f"/{n}\t{n}\t" in l for l in log.splitlines()):
             raise Fail(f"clean.log has no {kind.strip()} line naming {n} and its branch: {log[-400:]!r}")
+
+
+@check("ptxp.housekeeping.scratch_disk_empties_idle_placed_folders", "ptxp", kind="correctness", cost="light")
+def scratch_disk_empties_idle_placed(ctx):
+    """#3992: with the scratch disk's deps filesystem 90% full, idle worktrees' placed folders are emptied
+    (the mount points stay), /work's own files and every unsaved byte stay, busy/kept/locked worktrees are
+    untouched, and placement's reinstall list drops what was emptied; at 70% nothing is."""
+    sid = _box(ctx)
+    out, _, _ = ctx.exec(sid, FIXTURE, timeout_ms=180000)
+    if "FIXTURE-OK" not in out:
+        raise Fail(f"fixture: {out[-200:]!r}")
+    placed = [f"{WTS}/{n}/node_modules" for n in ("t-dirty", "t-ahead", "t-busy", "t-locked", "t-kept")]
+    ctx.exec(sid, f"printf '%s\\n' {' '.join(placed)} > {W}/.pt/placed-installed")
+    mounts = shlex.quote("\n".join(placed))
+    before, _, _ = ctx.exec(sid, UNSAVED)
+    # /work's own rules trim nothing (no window): only the scratch disk's tier acts.
+    _run_cleanup(ctx, sid, "apply", age_min=0, trim_min=0, extra=f"PTXP_CLEAN_MOUNTS={mounts} PTXP_CLEAN_SCR_PCT=70")
+    if not all(_exists(ctx, sid, [f"{p}/x/blob" for p in placed]).values()):
+        raise Fail("the scratch disk at 70%: a placed folder was emptied")
+    report = _run_cleanup(ctx, sid, "apply", age_min=0, trim_min=0, extra=f"PTXP_CLEAN_MOUNTS={mounts} PTXP_CLEAN_SCR_PCT=90")
+    after, _, _ = ctx.exec(sid, UNSAVED)
+    if before != after:
+        raise Fail(f"unsaved work changed:\nbefore {before!r}\nafter {after!r}")
+    paths = {}
+    for n in ("t-dirty", "t-ahead"):
+        paths[f"{WTS}/{n}/node_modules"] = True          # the mount point stays
+        paths[f"{WTS}/{n}/node_modules/x"] = False       # its contents go
+        paths[f"{WTS}/{n}/target/debug/blob"] = True     # /work's build output is not the scratch disk's
+        paths[f"{WTS}/{n}/web/.next/cache/blob"] = True
+    for n in ("t-busy", "t-locked", "t-kept"):
+        paths[f"{WTS}/{n}/node_modules/x/blob"] = True
+    have = _exists(ctx, sid, list(paths))
+    wrong = [f"{p} {'missing' if want else 'still there'}" for p, want in paths.items() if have[p] != want]
+    if wrong:
+        lines = [l for l in report.splitlines() if any(n in l for n in ("t-dirty", "t-ahead"))]
+        raise Fail("scratch at 90%: " + "; ".join(wrong[:6]) + f"\nreport: {lines[:6]!r}")
+    had, _, _ = ctx.exec(sid, f"cat {W}/.pt/placed-installed")
+    if "/t-dirty/" in had or "/t-ahead/" in had or "/t-busy/" not in had:
+        raise Fail(f"placement's reinstall list after the pass: {had!r}")
+    log, _, _ = ctx.exec(sid, f"cat {W}/.pt/clean.log", check_rc=False)
+    if not any("\ttrim\t" in l and f"/t-dirty\tt-dirty\t" in l and "on the scratch disk" in l for l in log.splitlines()):
+        raise Fail(f"clean.log names no scratch trim of t-dirty: {log[-400:]!r}")
