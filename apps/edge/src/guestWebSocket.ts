@@ -100,7 +100,42 @@ export type GuestWsTarget = {
   headers: Record<string, string>;
   /** The Host header; `<hostname>:<port>` when absent. The control plane's leg to an edge names the sandbox here. */
   host?: string;
+  /**
+   * TLS to a peer whose certificate is pinned (the control plane's leg to a host edge, cpTls.ts):
+   * `ca` is the only trust anchor and `serverName` the name it must carry. Nothing is written
+   * before the handshake verified both; a peer that fails either is never sent a byte.
+   */
+  tls?: EdgeLegTls;
 };
+
+/** A pinned TLS peer: its certificate as the only trust anchor, and the name it must carry. */
+export type EdgeLegTls = { ca: string; serverName: string };
+
+/** Bun.connect's TLS options for a pinned peer: verification on, whatever the default. */
+export const pinnedTlsOptions = (t: EdgeLegTls) => ({ ca: t.ca, serverName: t.serverName, rejectUnauthorized: true });
+
+/** A TLS handshake whose peer certificate did not verify: never retried in clear. */
+export class EdgeTlsUnverified extends Error {
+  constructor(readonly code: string) { super(`edge TLS handshake not verified: ${code}`); }
+}
+
+/**
+ * Is this handshake failure about the peer's certificate (X.509 or name), rather than the
+ * connection (a reset, a close mid-handshake, a timeout)? Only the first is reported as
+ * "unverified": an edge restarting during a roll must not read as an impostor.
+ */
+export function isCertificateFailure(code: string): boolean {
+  return /^(DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_|CERT_|ERR_TLS_CERT_ALTNAME_INVALID|HOSTNAME_MISMATCH|INVALID_CA|INVALID_PURPOSE|PATH_LENGTH_EXCEEDED|ERR_SSL_|X509_)/.test(code);
+}
+
+/** A TLS handshake to a pinned peer that has not completed this long after the TCP connect fails the leg. */
+export const EDGE_TLS_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+/** Why a handshake failed, as an Error: EdgeTlsUnverified for a certificate, else a plain connection error. */
+export function handshakeFailure(err: unknown): Error {
+  const code = String((err as any)?.code ?? (err as any)?.message ?? 'unverified');
+  return isCertificateFailure(code) ? new EdgeTlsUnverified(code) : new Error(`edge TLS handshake failed: ${code}`);
+}
 
 export type GuestWsLimits = {
   /** The largest guest→client message relayed (PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES). */
@@ -610,14 +645,27 @@ export function prepareGuestWebSocket(
       }
     };
 
+    // A TLS leg not verified this long after the dial (a dropped SYN, a peer that never answers the
+    // ClientHello) fails rather than waiting on the kernel's retries.
+    const tlsTimer = target.tls
+      ? setTimeout(() => fail(new Error(`edge TLS handshake not done ${EDGE_TLS_HANDSHAKE_TIMEOUT_MS} ms after the dial`)), EDGE_TLS_HANDSHAKE_TIMEOUT_MS)
+      : undefined;
     connect<GuestState>({
       hostname: target.hostname,
       port: target.port,
+      ...(target.tls ? { tls: pinnedTlsOptions(target.tls) } : {}),
       data: { queue: [], queued: 0 },
       socket: {
         open(g) {
           guest = g;
           if (settled) { g.terminate(); return; }
+          // Over TLS a write before the handshake is dropped (Bun writes 0): it goes in handshake().
+          if (!target.tls) g.write(handshakeRequest(target, key));
+        },
+        handshake(g, ok, err) {
+          clearTimeout(tlsTimer);
+          if (settled) return;
+          if (!ok || err) { fail(handshakeFailure(err)); return; }
           g.write(handshakeRequest(target, key));
         },
         data(g, bytes) {
@@ -717,6 +765,7 @@ export function prepareGuestWebSocket(
           if (st.ending) { try { g.end(); } catch {} }
         },
         close() {
+          clearTimeout(tlsTimer);
           if (!settled) fail(new Error('guest WebSocket closed before acceptance'));
           // A guest gone without a close frame: 1006, which relayedClose makes explicit.
           else if (!finished) relayToClient(1006, '');
