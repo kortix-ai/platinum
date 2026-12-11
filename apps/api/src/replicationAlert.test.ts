@@ -113,7 +113,8 @@ describe('through the re-notify gate', () => {
 describe('globalReplicationCheck', () => {
   test('a failed state read skips the tick instead of overwriting the episode with an empty state', async () => {
     let calls = 0;
-    const sql = (() => { calls++; throw new Error('region_state read refused'); }) as any;
+    // Every statement fails; json() exists so a save would reach the statement and be counted.
+    const sql = Object.assign(() => { calls++; throw new Error('region_state refused'); }, { json: (v: unknown) => v }) as any;
     const g = Object.assign(async () => [], { end: async () => {} }) as any;
     const err = console.error;
     console.error = () => {};
