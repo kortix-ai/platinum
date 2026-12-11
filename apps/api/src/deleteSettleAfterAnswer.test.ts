@@ -7,7 +7,8 @@
 // Run: cd apps/api && bun test ./src/deleteSettleAfterAnswer.test.ts
 import { afterEach, expect, test } from 'bun:test';
 import { __setConfigValueForTest, configValidationError, deleteSettleAfterAnswerEnabled, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from './config';
-import { deleteSettlementsRunning, drainDeleteSettlements, settleAfterAnswer } from './deleteSettlement';
+import { deleteSettlementsRunning, drainDeleteSettlements, settleAfterAnswer, settleAfterAnswerMax, settleAfterAnswerRoom } from './deleteSettlement';
+import { publishRequestPoolMax, requestPoolMax } from './db/poolSize';
 
 afterEach(() => {
   __setConfigValueForTest(K.DELETE_SETTLE_AFTER_ANSWER, undefined);
@@ -49,6 +50,26 @@ test('a shutdown waits for a settlement still running after its answer, and is b
   setTimeout(finish, 10);
   expect(await drainDeleteSettlements(5_000)).toBe(0);
   expect(deleteSettlementsRunning()).toBe(0);
+});
+
+test('at most half the request pool may be held by settlements after their answer', async () => {
+  const pool = requestPoolMax();
+  try {
+    publishRequestPoolMax(24);
+    expect(settleAfterAnswerMax()).toBe(12);
+    publishRequestPoolMax(1);
+    expect(settleAfterAnswerMax()).toBe(1);
+    publishRequestPoolMax(4);
+    expect(settleAfterAnswerRoom()).toBe(true);
+    const releases: Array<() => void> = [];
+    for (let i = 0; i < 2; i++) settleAfterAnswer(new Promise<void>((r) => { releases.push(r); }));
+    expect(settleAfterAnswerRoom(), 'a third settlement fits under a pool of 4').toBe(false);
+    releases.shift()!();
+    expect(await drainDeleteSettlements(20)).toBe(1);
+    expect(settleAfterAnswerRoom()).toBe(true);
+    releases.shift()!();
+    expect(await drainDeleteSettlements(1_000)).toBe(0);
+  } finally { publishRequestPoolMax(pool); }
 });
 
 test('a settlement that fails is logged and still released, never an unhandled rejection', async () => {

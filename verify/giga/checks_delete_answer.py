@@ -130,7 +130,6 @@ def delete_answer_frees_pool(ctx):
     """A DELETE's answer frees the org's pool and count at once, a create right after it runs, the sandbox
     404s, and its machine's port goes dark within 60 s: with the org's delete_settle_after_answer off and on."""
     admin = _admin(ctx)
-    ctx.reserve(2 * (2 + TIMED))
     if not admin:
         ctx.note("no operator key (meta.admin_key_file): the contract ran once, with the org's setting as it is")
         _contract(ctx, "asis")

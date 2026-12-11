@@ -9,9 +9,18 @@
 //
 // A shutdown waits for the ones still running (server.ts gracefulShutdown, before the database
 // pools close), as it waits for requests in flight: a deploy does not cut one off.
+//
+// BOUNDED. Each settlement still owns its request-pool connection until it has drained, as it
+// did while the route waited for it; what changes is that its caller is free to send the next
+// request at once. A caller deleting one box after another (an SDK loop, the expiry sweep) while
+// the settlements are slow (a held watermark row, a slow database) would otherwise pile held
+// connections onto the pool every other request needs. So at most half the request pool may be
+// held by settlements running after their answer (settleAfterAnswerRoom); past that, a DELETE
+// waits for its settlement before answering, exactly as with the setting off.
 import type { deleteAuditTail } from './audit';
 import type { deleteTerminalTail } from './billingDeleteTail';
 import type { PipelinedTx } from './db/pipeline';
+import { requestPoolMax } from './db/poolSize';
 
 /**
  * DELETE's post-COMMIT tail with the audit row FIRST: the sandbox.delete audit INSERT, autocommitted
@@ -32,6 +41,16 @@ export function deleteTailAuditFirst(
 }
 
 const settling = new Set<Promise<unknown>>();
+
+/** The most settlements that may run after their answer at once: half the request pool, at least 1. */
+export function settleAfterAnswerMax(): number {
+  return Math.max(1, Math.floor(requestPoolMax() / 2));
+}
+
+/** May one more DELETE answer before its settlement (see BOUNDED above)? */
+export function settleAfterAnswerRoom(): boolean {
+  return settling.size < settleAfterAnswerMax();
+}
 
 /** Run `work` (never throws) behind the DELETE's answer; a shutdown waits for it (drainDeleteSettlements). */
 export function settleAfterAnswer(work: Promise<unknown>): void {

@@ -20,7 +20,8 @@ import { dbTest, DB_READY, intPg, isDisposableTestDatabaseUrl } from '../test/in
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { flushAudit } from '../audit';
 import { __setConfigValueForTest, K, loadConfig } from '../config';
-import { deleteSettlementsRunning, drainDeleteSettlements } from '../deleteSettlement';
+import { deleteSettlementsRunning, drainDeleteSettlements, settleAfterAnswer } from '../deleteSettlement';
+import { publishRequestPoolMax, requestPoolMax } from '../db/poolSize';
 import { orgPoolUsage } from '../orgPool';
 import { db } from '../db/client';
 
@@ -159,4 +160,26 @@ dbTest('setting ON: an unheld DELETE settles right behind its answer, once', asy
   expect(await drainDeleteSettlements(5_000)).toBe(0);
   const [w2] = await pg`SELECT life_sample_count FROM sandbox_billing_watermark WHERE sandbox_id=${id}`;
   expect(Number(w2.life_sample_count)).toBe(1);
+}, 15_000);
+
+dbTest('setting ON with the after-answer bound full: DELETE waits for its settlement, as with the setting off', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { deleteSettleAfterAnswer: true } });
+  const pool = requestPoolMax();
+  publishRequestPoolMax(2);   // the bound is 1
+  let freeSlot!: () => void;
+  settleAfterAnswer(new Promise<void>((r) => { freeSlot = r; }));
+  const id = await runningBox();
+  const lock = await holdWatermark(id);
+  let answer!: Promise<Response>;
+  try {
+    answer = Promise.resolve(app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' }));
+    expect(await settled(answer, 1_000), 'DELETE answered before its settlement with no room after the answer').toBe(false);
+  } finally { await lock.release(); freeSlot(); publishRequestPoolMax(pool); }
+  const res = await answer;
+  expect(res.status, await res.clone().text()).toBe(200);
+  const [w] = await pg`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id=${id}`;
+  expect(w.finalized_at, 'answered before the settlement finished').not.toBeNull();
+  const [a] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE action='sandbox.delete' AND resource_id=${id}`;
+  expect(a.n).toBe(1);
+  expect(await drainDeleteSettlements(5_000)).toBe(0);
 }, 15_000);

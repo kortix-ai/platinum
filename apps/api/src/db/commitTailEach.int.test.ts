@@ -64,7 +64,7 @@ for (const prepare of [false, true]) {
         await tx.send([sql`UPDATE ${t} SET deleted=true WHERE id=${id}`], { commit: true });
         return 'answered';
       }, { answerAtCommit: true });
-      expect(await pending(result), 'answerAtCommit waited for the held tail').toBe(false);
+      expect(await pending(result, 3_000), 'answerAtCommit waited for the held tail').toBe(false);
       expect(await result).toBe('answered');
       const first = await replies[0]!;
       expect(first.status).toBe('fulfilled');

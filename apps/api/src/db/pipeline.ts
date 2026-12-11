@@ -153,11 +153,15 @@ export function refusalDetail(e: unknown): string | null {
 export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promise<T>, opts: { answerAtCommit?: boolean } = {}): Promise<T> {
   if (!opts.answerAtCommit) return pipelinedTransactionWhole(db, run);
   let answer!: (v: T) => void;
+  let answered = false;
   const atCommit = new Promise<T>((r) => { answer = r; });
-  const whole = pipelinedTransactionWhole(db, run, answer);
+  const whole = pipelinedTransactionWhole(db, run, (v) => { answered = true; answer(v); });
   // Once answered at COMMIT, the drain's own outcome changes nothing for the caller (the
   // transaction ended with an acknowledged COMMIT, which the patched `begin` never rejects).
-  whole.catch(() => {});
+  // Said if it happens anyway; before an answer the race already hands the caller the error.
+  whole.catch((e: any) => {
+    if (answered) console.warn(`[db] a transaction answered at its COMMIT failed while its tail drained: ${e?.message ?? e}`);
+  });
   return Promise.race([atCommit, whole]);
 }
 

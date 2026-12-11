@@ -44,7 +44,7 @@ import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { claimProcKey, recordProcStart, releaseProcKey } from '../procIdempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
-import { deleteTailAuditFirst, settleAfterAnswer } from '../deleteSettlement';
+import { deleteTailAuditFirst, settleAfterAnswer, settleAfterAnswerRoom } from '../deleteSettlement';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { inlineCreateMayRestore } from '../inlineRestore';
@@ -14389,12 +14389,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
         }
       };
-      if (settleLater && terminalDone) {
+      if (settleLater && terminalDone && settleAfterAnswerRoom()) {
         // Durable before the answer: the tombstone with its command (one COMMIT) and the audit
         // row (first behind that COMMIT). The settlement queued behind them finishes after the
-        // answer; its interval ends at deleted_at whenever it runs.
-        await audited;
+        // answer; its interval ends at deleted_at whenever it runs. Tracked (and so counted
+        // against the bound) before the await, so concurrent DELETEs cannot overshoot it.
         settleAfterAnswer(settle());
+        await audited;
       } else {
         await settle();
         await audited;
