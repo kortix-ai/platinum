@@ -122,16 +122,32 @@ def stateful_burst_restore(ctx):
 CONFIG_SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node
 
 
+def _admin_key(ctx):
+    """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    return open(os.path.expanduser(p)).read().strip() or None
+
+
 def _densify_on(ctx):
     """With the operator key (meta.admin_key_file), turn templateDensify and restoreFastNet on for this
     run's org, so the capture below is densified on its host (host-agent densify.go) and its restores skip
     the shell MAC stamp (restoreCloneOpts); returns the undo. Without the key the check still runs, on a
     sparse capture with the stamp."""
-    p = ctx.t.meta.get("admin_key_file")
-    admin = open(os.path.expanduser(p)).read().strip() if p and os.path.exists(os.path.expanduser(p)) else None
+    admin = _admin_key(ctx)
     if not admin:
         ctx.metric("template_densify", "not set (no operator key)")
         return lambda: None
+    undo = _org_overrides_on(ctx, admin, ("templateDensify", "restoreFastNet"))
+    ctx.metric("template_densify", True)
+    ctx.metric("restore_fast_net", True)
+    return undo
+
+
+def _org_overrides_on(ctx, admin, fields):
+    """Turn the boolean org overrides `fields` on for this run's org (PATCH /internal/admin/org-overrides) and
+    wait for every control-plane node to read them; returns the undo, which puts back what each one was."""
     code, me, _ = ctx.req("GET", "/v1/me")
     org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:
@@ -145,10 +161,7 @@ def _densify_on(ctx):
             raise Fail(f"PATCH org-overrides {body} -> {c}: {str(b)[:200]}")
         return b
 
-    fields = ("templateDensify", "restoreFastNet")
     old = patch({"set": {f: True for f in fields}}).get("old") or {}
-    ctx.metric("template_densify", True)
-    ctx.metric("restore_fast_net", True)
     request_pause(ctx, CONFIG_SETTLE_S)
 
     def undo():
@@ -222,3 +235,104 @@ def _stateful_burst_restore(ctx):
                        f"restores {[round(x) for x in restores]}")
     finally:
         drop_template(ctx, tid)
+
+
+# The org override behind a warm fork's memory-keeping stop (flags.sandbox_fork_stop_keeps_memory per org;
+# apps/api/src/sandboxStopAdmission.ts). A browser follows flags.fork_stop_keeps_memory instead: this check
+# makes no browser.
+STOP_KEEPS_FORK_MEMORY = "stopKeepsForkMemory"
+KEEP_CYCLES = 2
+
+
+def _warm_create(ctx, template):
+    """A sandbox of `template` that came up from its capture ("via": "restore"): a warm fork. Creates that
+    cold-booted while the capture was still being made are deleted, up to BAKE_WAIT_S."""
+    t0 = clock()
+    cold = 0
+    while True:
+        sid, sb = create_bare(ctx, template)
+        if sb.get("via") == "restore":
+            ctx.metric("stateful_cold_spawns_before_warm", cold)
+            return sid
+        cold += 1
+        ctx.delete(sid)
+        if clock() - t0 > BAKE_WAIT_S:
+            raise Fail(f"no create came up via restore in {BAKE_WAIT_S} s after the template was ready "
+                       f"({cold} cold boots): the warm capture was never made")
+        time.sleep(20)
+
+
+# serial: it sets an org override that every stop of the org's warm forks reads, so a neighbour's
+# stateful-template stop would change under it.
+@check("template.stateful_stop_keeps_memory", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def stateful_stop_keeps_memory(ctx):
+    """A sandbox created from a stateful template (a warm fork restored from its memory image, not a browser)
+    keeps its memory across stop and start when its org has stopKeepsForkMemory: each stop answers
+    memory_saved true, each start answers restore "memory", and a counter started through POST /processes
+    after the create is still running under the same PID, its count not reset, on the same boot
+    (/proc/sys/kernel/random/boot_id). Two cycles: the second re-snapshots a VM that was itself resumed from
+    memory. The check sets the override for its own org with the operator key and puts back what it read.
+    A stop that saved only the disk on a host whose agent predates keepForkMemory (forkKeepMemoryV) is a
+    Skip, not a Fail. Times warm_fork_stop_<n>_ms and warm_fork_start_<n>_ms."""
+    from checks_browsers import _memory_not_saved
+    from checks_memory_clone import count_now, counter_alive, start_counter
+
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip(f"needs the operator credential (meta.admin_key_file) to set {STOP_KEEPS_FORK_MEMORY} for the run's org")
+    if ctx.created + 4 > ctx.t.budget_sandboxes:
+        raise Skip("sandbox budget")
+    undo = _org_overrides_on(ctx, admin, (STOP_KEEPS_FORK_MEMORY,))
+    name = f"giga-keep-{ctx.run_id.lower()}"[:64]
+    tid = None
+    try:
+        code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
+            "name": name, "base_image": BASE_IMAGE, "size_mb": 1024, "default_ram_mb": 512, "capture": "stateful",
+        }, timeout=120)
+        tid = (b or {}).get("id") if isinstance(b, dict) else None
+        if code not in (200, 202) or not tid:
+            raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        sid = _warm_create(ctx, name)
+        marker = f"keep-{int(clock() * 1000) % 10_000_000}"
+        pid = start_counter(ctx, sid, marker)
+        boot = ctx.exec(sid, "cat /proc/sys/kernel/random/boot_id")[0].strip()
+        for n in range(1, KEEP_CYCLES + 1):
+            before = count_now(ctx, sid, marker)
+            t0 = clock()
+            code, s, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped&wait_timeout_ms=60000", {},
+                                 timeout=240)
+            if code not in (200, 202):
+                raise Fail(f"stop {n} -> {code}: {str(s)[:160]}")
+            ctx.wait_state(sid, {"stopped"}, timeout=300)
+            ctx.time(f"warm_fork_stop_{n}_ms", (clock() - t0) * 1000)
+            code, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
+            saved = row.get("memory_saved") if isinstance(row, dict) else None
+            if saved is not True:
+                _memory_not_saved(ctx, admin, sid, n, saved)
+            t0 = clock()
+            code, r, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running&wait_timeout_ms=60000", {},
+                                 timeout=240)
+            if code not in (200, 202):
+                raise Fail(f"start {n} -> {code}: {str(r)[:160]}")
+            ctx.wait_state(sid, {"running"}, timeout=300)
+            ctx.time(f"warm_fork_start_{n}_ms", (clock() - t0) * 1000)
+            restore = r.get("restore") if isinstance(r, dict) else None
+            if restore is not None and (restore != "memory" or r.get("ram_restored") is not True):
+                raise Fail(f"start {n} answered restore={restore!r} ram_restored={r.get('ram_restored')!r} after a stop "
+                           "that saved memory: the resume was not warm")
+            count = counter_alive(ctx, sid, marker, pid, f"after start {n}")
+            if count < before:
+                raise Fail(f"after start {n} the count is {count}, below the {before} it had reached before the stop: it reset")
+            now = ctx.exec(sid, "cat /proc/sys/kernel/random/boot_id")[0].strip()
+            if now != boot:
+                raise Fail(f"after start {n} the guest's boot_id changed ({boot} -> {now}): it booted again")
+        ctx.metric("cycles_memory_kept", KEEP_CYCLES)
+    finally:
+        try:
+            if tid:
+                drop_template(ctx, tid)
+        finally:
+            undo()
