@@ -292,6 +292,8 @@ if (process.env.PT_PROXY_PRESTART_FIFO) {
   delete process.env.PT_PROXY_PRESTART_FIFO;
   delete process.env.PT_PROXY_PRESTART_PARKED;
   delete process.env.PT_PROXY_RELEASE_ENV;
+  // The guest's record that this browser's proxy came from the image (giga browsers.proxy_prestart).
+  console.log('[cdp-proxy] released from prestart');
 }
 const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
 
