@@ -1194,7 +1194,8 @@ function startInjector() {
         return { platform: f.platform, n };
       };
       log(`injector attached (${v.product})`);
-      if (!startTiming.logged) {
+      // Not a live image's proxy: it ran from its builder on, so its numbers would be the builder's.
+      if (!startTiming.logged && !LIVE) {
         startTiming.logged = true;
         console.log(`[cdp-proxy] timing boot=${Math.round(T0)}ms listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
       }
