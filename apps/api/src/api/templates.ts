@@ -840,8 +840,10 @@ async function buildInlineTemplate(
     return waitFor(existing.id);
   }
   if (admission.kind === 'quota_exceeded' || admission.kind === 'paced') {
+    // The org's template quota or build pacing refused it: the caller's to act on, so the create answers what
+    // POST /v1/templates/from-spec answers (429), not an Error the create turns into a bare 502.
     const response = baseTemplateAdmissionResponse(admission)!;
-    throw new Error(`No build host: ${await response.text()}`);
+    throw new InlineSpecRejectedError(response.status, await response.json() as Record<string, unknown>);
   }
 
   await enqueueHostCommand({

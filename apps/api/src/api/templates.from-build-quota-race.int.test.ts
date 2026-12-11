@@ -414,8 +414,11 @@ dbTest('parallel unique inline image builds cannot exceed the organization templ
 
   expect(outcomes.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
   expect(outcomes.filter(({ status }) => status === 'rejected')).toHaveLength(5);
-  expect(outcomes.filter(({ status }) => status === 'rejected').every((outcome) =>
-    String((outcome as PromiseRejectedResult).reason).includes('org_template_quota_exceeded'))).toBe(true);
+  // Each refusal is the 429 the create answers (InlineSpecRejectedError), not a plain Error the create turned into a 502.
+  expect(outcomes.filter(({ status }) => status === 'rejected').every((outcome) => {
+    const reason = (outcome as PromiseRejectedResult).reason;
+    return reason?.status === 429 && reason?.body?.code === 'org_template_quota_exceeded';
+  })).toBe(true);
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });
