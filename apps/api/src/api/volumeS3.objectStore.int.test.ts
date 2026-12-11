@@ -709,6 +709,13 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
     const { VersionId } = await writerClient.send(new sdk.PutObjectCommand(ingest));
     expect(VersionId).toBeTruthy();
     const first = { ...object, VersionId };
+    // Neither a different tenant nor an administrator naming an external
+    // copy source may exercise the independent provider credentials.
+    const foreign = await orgWithKey();
+    const wrongTenant = await foreign.s3.sign(server.url.origin + '/v1/s3-archive/' + Bucket + '/' + Key + '?versionId=' + VersionId);
+    expect((await app.fetch(wrongTenant)).status).toBe(403);
+    await expect(archive.send(new sdk.CopyObjectCommand({ Bucket, Key: 'denied', CopySource: 'another-bucket/source' })))
+      .rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
     expect((await archive.send(new sdk.HeadObjectCommand({ ...first, ChecksumMode: 'ENABLED' }))).ChecksumSHA256).toBe(ChecksumSHA256);
     await expect(archive.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } });
     await archive.send(new sdk.PutObjectCommand({ ...object, Body: 'second' }));
