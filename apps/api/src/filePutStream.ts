@@ -13,7 +13,8 @@
 // and asks for `stream=true`. The body is spooled exactly as a plain PUT's is
 // (the same admission, per-org slots, limits, receive timers and length
 // check), and the guest's write_file reads the spool as it grows, so the copy
-// runs alongside the upload instead of after it.
+// runs alongside the upload instead of after it. The write starts only once the
+// spool has admitted the body and holds its first byte.
 //
 //   - The body fails (a disconnect, a receive timeout, the wrong length): that
 //     is the answer, as on the plain path, and the guest's write is stopped.
@@ -77,7 +78,13 @@ export async function spoolWhileWriting(opts: {
   const spooling = (opts.spool ?? spoolFileUpload)(opts.body, opts.size, opts.signal, { orgId: opts.orgId, onProgress: progress.progress });
   spooling.then(() => progress.end(), (error) => { progress.fail(error); bodyFailed.abort(error); });
   const tail = spoolTail(progress, opts.size);
-  const writing = (async () => opts.write(tail.stream, AbortSignal.any([opts.signal, bodyFailed.signal])))();
+  // Not before the spool admitted the body and holds its first byte: until then nothing reaches the host (no
+  // connection, no guest open with O_TRUNC), so a PUT queued or refused at admission holds only a promise, as a
+  // plain one does. A body that fails first (refused, gone, short) rejects the wait and nothing is written.
+  const writing = (async () => {
+    await progress.waitFor(1);
+    return opts.write(tail.stream, AbortSignal.any([opts.signal, bodyFailed.signal]));
+  })();
   const [spooled, written] = await Promise.allSettled([spooling, writing]);
   await tail.close();
   if (spooled.status === 'rejected') throw spooled.reason;

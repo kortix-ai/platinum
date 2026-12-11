@@ -4,7 +4,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spoolProgress, spoolTail } from './fileUploadSpool';
-import { filePutStreamEnabled, wantsStreamedPut } from './filePutStream';
+import { filePutStreamEnabled, spoolWhileWriting, wantsStreamedPut } from './filePutStream';
 
 const dir = mkdtempSync(join(tmpdir(), 'pt-spool-tail-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -69,6 +69,40 @@ test('spoolTail close() stops a pending read from reading, even though a consume
   const outcome = await Promise.race([pending.then(() => 'read'), nap(50).then(() => 'still pending')]);
   expect(outcome).toBe('still pending');
   reader.cancel().catch(() => {});
+});
+
+test('the guest write starts only once the spool holds the first byte: a body refused at admission writes nothing', async () => {
+  let writes = 0;
+  const write = async (source: ReadableStream<Uint8Array>) => { writes++; await source.cancel(); return { ok: true }; };
+  // Admission waits, then refuses (a busy spool, a capped org): no byte is ever spooled.
+  const refused = spoolWhileWriting({
+    body: null, size: 10, signal: new AbortController().signal, write, rewrite: async () => ({ ok: true }),
+    spool: (async () => { await nap(40); throw new Error('file upload spool is busy (org-cap), retry shortly'); }) as any,
+  });
+  await expect(refused).rejects.toThrow('spool is busy');
+  expect(writes).toBe(0);
+
+  // Admitted: the write starts with the first spooled byte, while the rest still arrives.
+  const path = join(dir, 'admitted.upload');
+  writeFileSync(path, '');
+  let startedBeforeEnd = false;
+  let ended = false;
+  const ok = await spoolWhileWriting({
+    body: null, size: 4, signal: new AbortController().signal,
+    write: async (source) => { startedBeforeEnd = !ended; return { ok: true, size: (await new Response(source).arrayBuffer()).byteLength }; },
+    rewrite: async () => { throw new Error('not expected'); },
+    spool: (async (_b: unknown, _n: unknown, _s: unknown, o: { onProgress: (p: string, n: number) => void }) => {
+      await nap(20);
+      appendFileSync(path, 'ab'); o.onProgress(path, 2);
+      await nap(40);
+      appendFileSync(path, 'cd'); o.onProgress(path, 4);
+      ended = true;
+      return { path, size: 4, openReadable: async () => new Blob([]).stream(), dispose: async () => {} };
+    }) as any,
+  });
+  expect(startedBeforeEnd).toBe(true);
+  expect(ok.ack).toEqual({ ok: true, size: 4 });
+  expect(ok.rewritten).toBe(false);
 });
 
 test('stream=true streams only a plain PUT with a declared, non-empty body, unless switched off', () => {
