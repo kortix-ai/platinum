@@ -812,8 +812,10 @@ async function waitReady(sandboxId: string, answered: unknown, runningDeadline: 
 
 const wsScheme = (url: string) => url.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
 
-async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<{ cdp_url: string; expires_at: string; cdp_url_direct?: string }> {
-  let minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
+/** `read`: the sandbox's exposure as a transaction already read it (a cold create's hand-out, handOutInOneTrip):
+ *  the URL is minted from that row, with no read of its own; everything else is as without it. */
+async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number, read?: { exposure: ExposureRow | undefined }): Promise<{ cdp_url: string; expires_at: string; cdp_url_direct?: string }> {
+  let minted = read ? await mintFromExposure(sandboxId, BROWSER_PORT, ttlS, read.exposure) : await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
   if (!minted) {
     // The exposure was revoked (an unexpose, the operator's sweep): put it back (needs running), as
     // this browser's own (service metadata), the one expose the sandbox API takes on a browser's sandbox.
@@ -1575,6 +1577,9 @@ async function initializeSteps(
   // browsers.answer_at_restore taken for this create, and how its exit is checked (built once below).
   let answerEarly = false;
   let exitOpts: ExitOptions | null = null;
+  // What the hand-out read in its own transaction once its steps ended (handOutInOneTrip, handedOutReads); null
+  // when it read nothing there.
+  const handOut: { reads: ReturnType<typeof handedOutReads> } = { reads: null };
   const steps = (async () => {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
     // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
@@ -1958,19 +1963,33 @@ async function initializeSteps(
     // Last, so the start tab's first request goes out as every later one will: through the proxy,
     // signed, with the profile's cookies, through a restricted browser's filter.
     if (input.start_url) await openStart(auth, id, sandboxId, input.start_url);
-    // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
+    // A maximum run time counts from here, not from the create call (limits.ts CLOCK). Its own statement,
+    // before the hand-out's transaction and never in it: that transaction would then hold this sandbox's row
+    // beside the billing watermark's (handOutInOneTrip).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
     // Answered before the exit check: ready (readyAt) once finishAfterAnswer has released the hold.
     // Every create but a restored one has seen Chromium answer by now (chromiumAnsweredAt); a
     // restored one's mark is a read's probe's (checkedView), never overwritten here.
+    // A warm-pool fill's answer mark is fillPoolBrowser's, once its create path has returned: the claim
+    // takes only an answered fill, so none is claimed while this create can still fail or pause it.
+    const answered = !(restored || input.pool);
     if (!answerEarly) {
-      const now = new Date();
-      // A warm-pool fill's answer mark is fillPoolBrowser's, once its create path has returned: the claim
-      // takes only an answered fill, so none is claimed while this create can still fail or pause it.
-      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored || input.pool ? {} : { chromiumAnsweredAt: now }) })
-        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
-      if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
+      // In one round trip (handOutInOneTrip): the ready mark, billing from it, browser.ready, and the reads the
+      // hand-out below makes (the row, and the exposure its first URL is minted from), in one transaction, where
+      // the steps one by one took six: ~48 ms fewer at Prod us-east's ~9.5 ms a round trip (2026-12-11). An org
+      // with direct routing still reads its direct URL's host after it (mintCdp), as before.
+      const inOne = await handOutInOneTrip(auth, id, sandboxId, new Date(), { answered, pooled: !!input.pool });
+      handOut.reads = inOne ? handedOutReads(inOne.reads) : null;
+      if (!inOne) {
+        // Its transaction failed, so nothing of it was kept: the same steps one by one, as before. Only a browser
+        // not marked ready yet, which on this path is every one but one whose transaction committed and whose
+        // answer was lost: that one's billing and browser.ready went out with it, and are not sent twice.
+        const now = new Date();
+        const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(answered ? { chromiumAnsweredAt: now } : {}) })
+          .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.readyAt))).returning({ id: browsers.id });
+        if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
+      }
     }
     // Where a create's steps spend their time, in order: pre= the reads before the sandbox create
     // (egress country, live template, profile exit, floor fill), sbx= the sandbox create (admission,
@@ -1978,10 +1997,11 @@ async function initializeSteps(
     // row= the browser row and its created event, ready= the box running and Chromium answering or its
     // proxy listening, with expose, the restriction write, the proxy step and extensions (which restart
     // Chromium), extras= the restriction proof, recording, console, ad hosts, rest= solver, prepare,
-    // signer, CAPTCHA agent, start URL, the clock restart, the ready mark and billing. Not in total=:
-    // createBrowser's work before these steps and the read and CDP URL after them. A no-pool create
-    // on a busy host (2026-12-11) took 1,085 ms at p50 against a 346 ms host restore, and nothing said
-    // where the other ~740 ms went.
+    // signer, CAPTCHA agent, start URL, the clock restart, the ready mark and billing, and with them (in
+    // one round trip, handOutInOneTrip) the row and exposure reads the answer is made from. Not in total=:
+    // createBrowser's work before these steps, and the CDP URL after them (and the reads, for a hand-out
+    // step by step or an early answer). A no-pool create on a busy host (2026-12-11) took 1,085 ms at
+    // p50 against a 346 ms host restore, and nothing said where the other ~740 ms went.
     const tEnd = Date.now();
     console.log(`[browser-timing] ${id} ${sandboxId} total=${tEnd - t0} pre=${tPre - t0} sbx=${tSbx - tPre} row=${tRow - tSbx} ready=${tReady - tRow} extras=${tExtras - tReady} rest=${tEnd - tExtras} restored=${restored} early=${answerEarly} pool=${!!input.pool}`);
   })();
@@ -2004,11 +2024,20 @@ async function initializeSteps(
     // The ready write committed before the failure could: browser.ready went out and the browser
     // is ready, so it is handed out below. Its steps only have the event left to record.
     await steps.catch(() => {});
+    // Read again below, after the failure's own reads and writes, as before.
+    handOut.reads = null;
   }
   // Started before anything below can fail: whatever happens to this answer, the browser's exit
   // check finishes, and either releases its clients or refuses them and cleans up.
   const finishing = answerEarly && proxy && exitOpts ? finishAfterAnswer(auth, id, sandboxId!, proxy, exitOpts, t0) : null;
-  if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
+  // The hand-out's own reads, made in its transaction after its ready mark (handOutInOneTrip): a browser marked
+  // deleted (and not failed) by then is cleaned up here as cleanIfDeleted cleans it, from the same row. A delete
+  // that commits after them lands on a browser already handed out, as one after cleanIfDeleted's read always did.
+  // None (an early answer, a hand-out step by step, its row left out): read now, as before.
+  const handed = handOut.reads;
+  if (handed) {
+    if (handed.row.deletedAt && !handed.row.failedAt) { await deleteSandboxes(auth, handed.row); throw deletedWhileStarting(); }
+  } else if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
   // Past ready the browser has sent browser.ready and is the caller's by id. Only a sandbox that
   // is gone or failed fails it now (browser.failed, cleanup). Anything else, such as a pause
   // landing or a transient error minting the CDP URL, keeps the browser and answers a retryable
@@ -2016,7 +2045,7 @@ async function initializeSteps(
   let v: BrowserView;
   // A warm-pool fill reads the browser it pooled (Dev lane 2026-12-06: with the pooled rows left out
   // here, every fill failed "browser not found" and no create was ever served from a pool).
-  try { const { row, sbx } = await load(auth, id, !!input.pool); v = view(row, sbx); }
+  try { const { row, sbx } = handed ?? await load(auth, id, !!input.pool); v = view(row, sbx); }
   catch (e) { throw notHandedOut(id, (e as Error).message); }
   // A check that already failed is the create's own error, with its code, as with the flag off.
   if (finishing && v.status === 'failed') {
@@ -2034,7 +2063,8 @@ async function initializeSteps(
   // A warm-pool fill is handed to nobody: no URL is minted (its claim mints the first one).
   if (input.pool) return v;
   try {
-    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events, block_ads: !!input.block_ads };
+    // Minted from the exposure the hand-out read, when it did (mintCdp `read`).
+    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S, handed ? { exposure: handed.exposure } : undefined)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events, block_ads: !!input.block_ads };
     // The last look before it is handed out: a client gone by now never gets it either.
     if (gone?.aborted) throw new Error(ABANDONED);
     return out;
@@ -2085,34 +2115,60 @@ async function fromReadBack(auth: AuthCtx, sandboxId: string, reads: unknown[] |
   return [loaded(rows[0]), cdp];
 }
 
+/** What a hand-out in one round trip writes and reads besides its ready mark (handOutInOneTrip). */
+type HandOutOpts = {
+  /** browser.created first: a fast claim's viewport, which the claim left it for. */
+  created?: boolean;
+  /** Chromium marked answered at the ready mark: a cold create that waited for it (initializeSteps). */
+  answered?: boolean;
+  /** A warm-pool fill's own hand-out: its pooled row read back (load `pooled`), and no exposure (no URL is minted). */
+  pooled?: boolean;
+};
+
 /**
- * flags.browser_fast_claim: a claimed browser that applied a viewport or CAPTCHA solving first is handed out
- * in one round trip, in one transaction: browser.created when the claim left it for now (`created`), its
- * ready mark, its billing started from that mark (billingHold.ts startBillingSql), browser.ready, its row and
- * its exposure read back, and COMMIT. Billing and browser.ready only when the mark landed (the browser not
- * deleted or failed meanwhile), as the separate steps do. The events go to the org's webhooks once it has
- * committed. Null when the transaction failed, so nothing of it was kept: the caller then takes the steps one
- * by one, as before (a COMMIT that landed but whose answer was lost would have its events recorded twice).
+ * A browser handed out in one round trip, in one transaction: browser.created when a claim left it for now
+ * (`created`), its ready mark (with Chromium answered, for `answered`), its billing started from that mark
+ * (billingHold.ts startBillingSql), browser.ready, its row and its exposure read back (loadQuery and exposureQuery,
+ * in that order: `reads`), and COMMIT. Billing and browser.ready only when the mark landed (the browser not deleted
+ * or failed meanwhile), as the separate steps do. The events go to the org's webhooks once it has committed. Null
+ * when the transaction failed, so nothing of it was kept: the caller then takes the steps one by one, as before (a
+ * COMMIT that landed but whose answer was lost would have its events recorded twice, unless the caller's ready mark
+ * is guarded as initializeSteps' is). It locks the browser's row, then its billing watermark, and no other row:
+ * never the sandbox's, which a sandbox DELETE's billing preparation waits for while it holds that watermark
+ * (api/sandboxes.ts), across two connections no deadlock check sees. Used by flags.browser_fast_claim's claims that
+ * applied a viewport or CAPTCHA solving first (claimFromPool), and by every cold create that is handed out when its
+ * steps end (initializeSteps).
  */
-async function handOutInOneTrip(auth: AuthCtx, id: string, sandboxId: string, now: Date, created: boolean): Promise<{ ready: boolean; handed: Awaited<ReturnType<typeof fromReadBack>> } | null> {
+async function handOutInOneTrip(auth: AuthCtx, id: string, sandboxId: string, now: Date, opts: HandOutOpts = {}): Promise<{ ready: boolean; reads: unknown[] } | null> {
   const marked = sql`EXISTS (SELECT 1 FROM ${browsers} r WHERE r.id = ${id} AND r.ready_at IS NOT NULL AND r.deleted_at IS NULL AND r.failed_at IS NULL)`;
+  // Where each statement's answer is, in the order sent.
+  const at = { created: -1, mark: -1, ready: -1, reads: -1 };
   let answers: unknown[];
   try {
-    answers = await pipelinedTransaction(db, (tx) => tx.send([
-      ...(created ? [browserEventInsert(id, 'browser.created', 'starting')] : []),
-      tx.update(browsers).set({ readyAt: now, updatedAt: now })
-        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id }),
-      startBillingSql(sandboxId, now, marked),
-      browserEventInsert(id, 'browser.ready', 'running', undefined, marked),
-      loadQuery(tx as never, auth, id), exposureQuery(tx as never, sandboxId),
-    ], { commit: true }));
+    answers = await pipelinedTransaction(db, (tx) => {
+      const q: Array<Parameters<typeof tx.send>[0][number]> = [];
+      if (opts.created) at.created = q.push(browserEventInsert(id, 'browser.created', 'starting')) - 1;
+      at.mark = q.push(tx.update(browsers).set({ readyAt: now, updatedAt: now, ...(opts.answered ? { chromiumAnsweredAt: now } : {}) })
+        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id })) - 1;
+      q.push(startBillingSql(sandboxId, now, marked));
+      at.ready = q.push(browserEventInsert(id, 'browser.ready', 'running', undefined, marked)) - 1;
+      at.reads = q.push(loadQuery(tx as never, auth, id, !!opts.pooled)) - 1;
+      if (!opts.pooled) q.push(exposureQuery(tx as never, sandboxId));
+      return tx.send(q, { commit: true });
+    });
   } catch (e) {
     console.warn(`[browsers] ${id}: its hand-out in one transaction failed (${(e as Error).message}); handed out step by step`);
     return null;
   }
-  const k = created ? 1 : 0;
-  announceBrowserEvents([...(created ? answers[0] as RawBrowserEvent[] : []), ...answers[k + 2] as RawBrowserEvent[]]);
-  return { ready: (answers[k] as unknown[]).length > 0, handed: await fromReadBack(auth, sandboxId, answers.slice(k + 3)).catch(() => null) };
+  announceBrowserEvents([...(at.created >= 0 ? answers[at.created] as RawBrowserEvent[] : []), ...answers[at.ready] as RawBrowserEvent[]]);
+  return { ready: (answers[at.mark] as unknown[]).length > 0, reads: answers.slice(at.reads) };
+}
+
+/** A cold create's hand-out reads (handOutInOneTrip `reads`): its row as load reads it, and its exposure. Null when the
+ *  row is not there (load's filters left it out): the caller then reads as before. */
+function handedOutReads(reads: unknown[]): { row: Row; sbx: Sbx; exposure: ExposureRow | undefined } | null {
+  const [rows, exposures] = reads as [Array<{ row: Row; sbx: unknown }> | undefined, ExposureRow[] | undefined];
+  return rows?.[0] ? { ...loaded(rows[0]), exposure: exposures?.[0] } : null;
 }
 
 /** The platform rung's config for a claimed pooled browser: its stored machine, drawn as a create of its kind draws it. */
@@ -2259,8 +2315,8 @@ async function claimFromPool(
   // Applied and proven: handed out now, and billed from now, as a cold create from its ready mark.
   if (input.captcha || input.viewport) {
     const now = new Date();
-    const inOne = fast ? await handOutInOneTrip(auth, id, sandboxId, now, createdWithHandOut) : null;
-    if (inOne) ({ ready, handed } = inOne);
+    const inOne = fast ? await handOutInOneTrip(auth, id, sandboxId, now, { created: createdWithHandOut }) : null;
+    if (inOne) { ready = inOne.ready; handed = await fromReadBack(auth, sandboxId, inOne.reads).catch(() => null); }
     else {
       if (createdWithHandOut) await recordBrowserEvent(id, 'browser.created', 'starting');
       const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })

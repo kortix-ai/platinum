@@ -78,6 +78,7 @@ export function footerColumns(blog: boolean): FooterColumn[] {
       links: [
         { id: 'privacy', label: 'Privacy policy', href: '/privacy' },
         { id: 'terms', label: 'Terms of service', href: '/terms' },
+        { id: 'subprocessors', label: 'Subprocessors', href: '/subprocessors' },
       ],
     },
   ];
