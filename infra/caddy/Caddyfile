@@ -119,6 +119,9 @@
 # instead. The DNS record must exist before the name is added here, or Caddy
 # retries certificate issuance for it forever.
 api.platinum.dev, eu-west.api.platinum.dev {
+	# pt-keepalive-hint for HTTP/1.1 clients: infra/caddy/install-api-keepalive.sh, re-applied by every CP deploy
+	@pt_keepalive_h1 protocol http/1.1
+	header @pt_keepalive_h1 Keep-Alive "timeout=120"
 	encode zstd gzip
 	import security_headers
 	header X-Robots-Tag "noindex, nofollow"

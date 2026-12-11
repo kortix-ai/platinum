@@ -210,6 +210,7 @@ import { fleetModulesBundle, resolveFleetGuestKernel } from './guestKernelVersio
 import { hostDeployKeyStage } from './hostDeployKey';
 import { scopeServe } from './db/backgroundStatements';
 import { InternalReqStats, quietInternalRequest } from './internalReqStats';
+import { REQ_ERR_KEY, reqErrLine, type ReqErr } from './reqErrLog';
 
 type Variables = { auth: AuthCtx };
 
@@ -293,6 +294,9 @@ app.use('*', async (c: any, next: any) => {
       const method = scrub(String(c.req.method)).slice(0, 12);
       if (quietInternalRequest(clean, c.res?.status ?? 0, ms)) internalReq.note(method, clean, ms);
       else console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+      // A failed mutation's error code on its own line, from the body ensureErrorCode already parsed (reqErrLog.ts).
+      const errLine = reqErrLine(method, path, c.res?.status ?? 0, who, c.get(REQ_ERR_KEY) as ReqErr | undefined);
+      if (errLine) console.log(errLine);
     }
   }
 });

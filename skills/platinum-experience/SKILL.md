@@ -146,11 +146,10 @@ like this:
    kept) or `ptxp rm <machine> --yes` (deletes its disk; the home is
    untouched), and only machines you created in this task. Remove your
    finished worktrees too (`git worktree remove <path>` once pushed). Beyond
-   that there is nothing to run: every machine cleans its own disk by itself,
-   daily and whenever it fills (finished worktrees that are pushed and
-   untouched, unused package caches, Docker build cache; never anything
-   uncommitted, unpushed, running or recent, and branches always stay). The
-   context's `Housekeeping:` line says what it last removed. Never
+   that there is nothing to run: every machine cleans its own disk by itself
+   (pushed idle worktrees, idle worktrees' `node_modules`/`target`, old
+   caches; never anything uncommitted, unpushed or running; branches stay;
+   `ptxp work clean --plan` previews, `ptxp work keep <path>` exempts). Never
    force-remove a worktree that has changes (`git worktree remove --force`)
    or delete unpushed branches to tidy up: finished ones go by themselves. A disk still
    nearly full afterwards (`ptxp status` says so): `ptxp doctor --fix` cleans

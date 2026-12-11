@@ -1,38 +1,84 @@
-# The box's own cleanup ([`cleanup.rs`], docs/internal/ptxp.md "Box
-# cleanup"): finished worktrees, package-manager caches, dangling Docker.
-# `ptxp agent` runs it by itself, as dev, at the lowest CPU and IO priority.
-# The header sets MODE (plan|apply), WORK, AGE_MIN, AGE_OTHER_MIN, CACHES,
-# DOCKER_ALL, STORES, ALLOW and ALLOW_ALL.
+# ptxp-cleanup-pass: the box's own cleanup ([`cleanup.rs`], docs/internal/storage-classes.md
+# "Housekeeping"): finished worktrees, the build output of idle ones,
+# package-manager caches, dangling Docker. `ptxp agent` runs it by itself, as
+# dev, at a low CPU and IO priority, holding the scan lock (workscan.rs).
+# The header sets MODE (plan|apply), WORK, SCR, AGE_MIN, TRIM_MIN, NOPROC_MIN,
+# TRIM_MAIN, CACHES, CACHE_TARGET, DOCKER_ALL, STORES, ALLOW, ALLOW_ALL,
+# CHECKOUTS (the checkout list workscan.rs read from git's registry), SEEN and
+# AGENT_STARTED (where processes have been), STATE (a folder for this pass's
+# cache), CLEANLOG and RULES; then come pace.sh and rebuildable.sh.
 #
-# Nothing with work in it is removed, whoever made it and wherever it lives:
-# a linked worktree goes only when it is on this box's own disk (never a
-# shared or network filesystem: another box may be in it), clean (no change,
-# no untracked file, no ignored file but build output, links out of it and
-# copies of the main worktree's files), its HEAD is on a remote, no process
-# runs in it, holds a file open in it or mounts it into a container, and it
-# is untouched for AGE_MIN (in a folder coding agents make worktrees in) or
-# AGE_OTHER_MIN (anywhere else). Its branch stays. apply checks every item
-# again right before it removes it (and, without ALLOW_ALL, removes only
-# what plan listed in ALLOW).
+# Nothing the user cannot get back is ever removed:
+#   - A linked worktree (never a main checkout) goes only when it is on this
+#     box's own disk (never a shared or network filesystem: another box may
+#     be in it), no `keep` rule covers it (`ptxp work keep`), no process runs
+#     in it, holds a file open in it, names it on its command line or mounts
+#     it into a container, nothing in it changed for AGE_MIN, it is clean (no
+#     change, no untracked file, no ignored file but build output, links out
+#     of it and copies of the main worktree's files) and its HEAD is on a
+#     remote. `git worktree remove` without --force; its branch stays. Every
+#     removal is a line in CLEANLOG with the branch and commit, so
+#     `git worktree add <path> <branch>` makes it again.
+#   - A worktree kept (its work is not saved anywhere else) loses only its
+#     rebuildable folders (rebuildable.sh: node_modules, .next, .turbo,
+#     target, .venv; ignored by git, no tracked file, not on the scratch disk
+#     already), and only once nothing in it changed for TRIM_MIN and no
+#     process is in it; with NOPROC_MIN, also once no process has been in it
+#     for that long (the disk is nearly full), main checkouts too
+#     (TRIM_MAIN). Locked worktrees and `keep` paths are never touched.
+#   - Caches are re-downloadable: when their disk is CACHES% full, files
+#     nobody used for the longest go first (least recently used), until the
+#     disk is at CACHE_TARGET%, never a file used in the last hour or linked
+#     from elsewhere (a hard link frees nothing and is someone's install).
+#     The pnpm store is pruned by pnpm (it knows what projects use).
+# apply checks every item again right before it acts (and, without
+# ALLOW_ALL, acts only on what plan listed in ALLOW). Deletions are paced on
+# the disk's pressure (pace.sh).
 #
 # Output, one item per line: kind TAB action TAB path TAB kb TAB files TAB reason.
 # Test hooks (never this computer's sudo, Docker, package managers or
 # filesystems): PTXP_CLEAN_CWDS, PTXP_CLEAN_SHARED, PTXP_CLEAN_NO_SUDO,
 # PTXP_CLEAN_NO_DOCKER, PTXP_CLEAN_LOCAL_FS, PTXP_CLEAN_STORE,
-# PTXP_CLEAN_CACHE_DIRS, PTXP_CLEAN_CACHE_MIN_KB, PTXP_CLEAN_PM_BUSY.
+# PTXP_CLEAN_CACHE_DIRS, PTXP_CLEAN_PM_BUSY, PTXP_CLEAN_NOW, PTXP_CLEAN_PCT.
 set -u
 # PTXP_GIT_GUARD=0: this pass removes only worktrees it checked are clean and
 # pushed; the git safety net (gitnet.rs) need not copy their build output.
 export GIT_OPTIONAL_LOCKS=0 LC_ALL=C PTXP_GIT_GUARD=0
+T=$(printf '\t')
+NOW=${PTXP_CLEAN_NOW:-$(date +%s)}
+SCR=${SCR:-/scratch}
+STATE=${STATE:-${TMPDIR:-/tmp}}
+CLEANLOG=${CLEANLOG:-$WORK/.pt/clean.log}
+RULES=${RULES:-$WORK/.pt/storage-rules}
+TRIM_MIN=${TRIM_MIN:-0}; NOPROC_MIN=${NOPROC_MIN:-0}; TRIM_MAIN=${TRIM_MAIN:-0}
+CACHE_TARGET=${CACHE_TARGET:-75}; AGENT_STARTED=${AGENT_STARTED:-0}
 emit() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" "${5:-}" "${6:-}"; }
-kb() { du -sk "$1" 2>/dev/null | awk '{print $1+0; exit}'; }
+kb() { timeout 120 du -sk "$@" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }
 nfiles() { find "$1" -xdev 2>/dev/null | wc -l | tr -d ' '; }
+# Free space of the filesystem at a path (KB): what an item freed is the
+# difference, so nothing is walked twice to measure it.
+avail() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 + 0 }'; }
+freed() { f=$(( $(avail "$1") - $2 )); [ "$f" -gt 0 ] && echo "$f" || echo 0; }
+# Percent used (space or inodes, the fuller), as df rounds it.
+pct() {
+  [ -n "${PTXP_CLEAN_PCT:-}" ] && { echo "$PTXP_CLEAN_PCT"; return; }
+  s=$(df -Pk "$1" 2>/dev/null | awk 'NR == 2 { u = $3; a = $4; if (u + a > 0) printf "%d\n", (u * 100 + u + a - 1) / (u + a); else print 0 }')
+  i=$(df -Pi "$1" 2>/dev/null | awk 'NR == 2 { u = $3; a = $4; if (u + a > 0) printf "%d\n", (u * 100 + u + a - 1) / (u + a); else print 0 }')
+  [ "${i:-0}" -gt "${s:-0}" ] 2>/dev/null && echo "$i" || echo "${s:-0}"
+}
 allowed() { [ "$MODE" = plan ] || [ "${ALLOW_ALL:-0}" = 1 ] || printf '%s\n' "$ALLOW" | grep -qxF "$1"; }
 oneline() { printf '%s' "$1" | tr '\t\n' '  ' | cut -c1-200; }
 dfline() {
-  u=$(df -Pk / 2>/dev/null | awk 'NR==2{print $3"\t"$4}')
-  i=$(df -Pi / 2>/dev/null | awk 'NR==2{print $3}')
-  emit df "$1" / "$u" "$i"
+  u=$(df -Pk "$WORK" 2>/dev/null | awk 'NR==2{print $3"\t"$4}')
+  i=$(df -Pi "$WORK" 2>/dev/null | awk 'NR==2{print $3}')
+  emit df "$1" "$WORK" "$u" "$i"
+}
+# One line per removal in CLEANLOG (on /work, saved): time, what, path,
+# branch, commit, KB, why. Enough to make any of it again.
+logrm() {
+  [ "$MODE" = apply ] || return 0
+  mkdir -p "${CLEANLOG%/*}" 2>/dev/null
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$1" "$2" "${3:--}" "${4:--}" "${5:-0}" "$(oneline "${6:-}")" >> "$CLEANLOG" 2>/dev/null
 }
 dfline before
 
@@ -48,11 +94,19 @@ local_fs() {
   return 0
 }
 
-# Where processes are: every process's cwd and open files (other users'
-# through sudo when it asks nothing), and what running containers mount.
+# `keep <path>` rules (ptxp work keep; placement's too): never touched.
+kept() {
+  [ -f "$RULES" ] || return 1
+  awk -v p="$1" '$1 == "keep" { $1 = ""; sub(/^ +/, ""); sub(/\/+$/, ""); if ($0 != "" && (p == $0 || index(p, $0 "/") == 1)) { f = 1; exit } } END { exit !f }' "$RULES"
+}
+
+# Where processes are now: every process's cwd, open files and the absolute
+# paths on its command line (other users' through sudo when it asks
+# nothing), and what running containers mount.
 CWDS=$(mktemp "${TMPDIR:-/tmp}/ptxp-clean.XXXXXX")
-trap 'rm -f "$CWDS" "$CWDS.wt" "$CWDS.repos" "$CWDS.cmd"' EXIT
-procs='for p in /proc/[0-9]*; do readlink "$p/cwd"; for f in "$p"/fd/*; do readlink "$f"; done; done 2>/dev/null | grep "^/" | sort -u'
+trap 'rm -f "$CWDS" "$CWDS".*' EXIT
+# (Never this pass itself: its command line holds the paths it may act on.)
+procs='for p in /proc/[0-9]*; do readlink "$p/cwd"; for f in "$p"/fd/*; do readlink "$f"; done; c=$(tr "\0" "\n" < "$p/cmdline"); case "$c" in *ptxp-cleanup-pass*) continue ;; esac; printf "%s\n" "$c" | sed -n "s#^[^/]*=/#/#; /^\//p"; done 2>/dev/null | grep "^/" | sort -u'
 sh -c "$procs" > "$CWDS" 2>/dev/null
 if [ "${PTXP_CLEAN_NO_SUDO:-0}" != 1 ] && sudo -n true 2>/dev/null; then
   sudo -n sh -c "$procs" >> "$CWDS" 2>/dev/null
@@ -68,14 +122,28 @@ if [ -n "$D" ]; then
 fi
 [ -n "${PTXP_CLEAN_CWDS:-}" ] && printf '%s\n' "$PTXP_CLEAN_CWDS" >> "$CWDS"
 in_use() { awk -v w="$1" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$CWDS"; }
-
-# A folder coding agents make worktrees in, whichever agent: a `worktrees`
-# folder under a dot-folder (.claude, .codex, .cursor, .agents, .opencode,
-# …), `.worktrees`, or a workspace manager's (conductor). Only the age differs.
-agent_wt() {
-  case "$1" in */.*/worktrees/*|*/.worktrees/*|*/conductor/workspaces/*|*/.conductor/*) return 0 ;; esac
-  return 1
+# The same, looked at again right before something is deleted (this user's
+# processes: their cwd and command line).
+in_use_now() {
+  local p c
+  under() { W=$1 awk 'BEGIN { w = ENVIRON["W"] } $0 == w || index($0, w "/") == 1 { f = 1; exit } END { exit !f }'; }
+  [ -n "${PTXP_CLEAN_CWDS:-}" ] && printf '%s\n' "$PTXP_CLEAN_CWDS" | under "$1" && return 0
+  for p in /proc/[0-9]*; do
+    c=$(readlink "$p/cwd" 2>/dev/null) && case "$c" in "$1"|"$1"/*) return 0 ;; esac
+  done
+  for p in /proc/[0-9]*; do
+    c=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null); case "$c" in *ptxp-cleanup-pass*) continue ;; esac
+    printf '%s\n' "$c"
+  done | sed -n 's#^[^/]*=/#/#; /^\//p' | under "$1"
 }
+# The last time (unix s) a process was seen in it (SEEN: the agent's record,
+# `path<TAB>unix seconds`), or the agent's start when it saw none: what
+# happened before the agent ran is not known.
+seen_at() {
+  s=$(awk -F '\t' -v w="$1" '($1 == w || index($1, w "/") == 1) && $2 > m { m = $2 } END { print m + 0 }' "${SEEN:-/dev/null}" 2>/dev/null)
+  [ "${s:-0}" -gt "$AGENT_STARTED" ] && echo "$s" || echo "$AGENT_STARTED"
+}
+
 # Ignored paths a clean worktree may hold and still go: build output and
 # caches of any toolchain (all rebuilt by the next install or build).
 junk() {
@@ -98,44 +166,68 @@ not_own() {
     t=$(readlink "$wt/$1")
     case "$t" in "$wt"/*) return 1 ;; /*) return 0 ;; *) return 1 ;; esac
   fi
-  [ -f "$wt/$1" ] && [ -f "$MAIN/$1" ] && cmp -s "$wt/$1" "$MAIN/$1"
+  [ -f "$wt/$1" ] && [ -n "${MAIN:-}" ] && [ -f "$MAIN/$1" ] && cmp -s "$wt/$1" "$MAIN/$1"
 }
 
 age_text() {
   m=$1
   if [ "$m" -eq 1440 ]; then echo day
-  elif [ $((m % 1440)) -eq 0 ]; then echo "$((m / 1440)) days"
+  elif [ "$m" -ge 1440 ] && [ $((m % 1440)) -eq 0 ]; then echo "$((m / 1440)) days"
+  elif [ "$m" -eq 60 ]; then echo hour
   elif [ $((m % 60)) -eq 0 ]; then echo "$((m / 60)) hours"
   else echo "$m minutes"; fi
 }
+mtime() { stat -c %Y "$@" 2>/dev/null | sort -n | tail -n 1; }
+key_of() { stat -c '%Y.%s.%i' "$1" 2>/dev/null; }
 
-# check_wt <worktree> <locked>: 0 when it may go (R says why), else 1 (R: why it stays).
-# MAIN: the repository's main worktree.
+# A worktree found dirty, remembered by its index and one of its changed
+# paths: while neither changed, it is still dirty and git status (a walk of
+# its source tree) is not run again. Remembering can only keep a worktree.
+SCACHE=$STATE/clean-status.tsv
+[ "$MODE" = apply ] && : > "$SCACHE.new"
+still_dirty() { # still_dirty <wt> <index key>
+  awk -F '\t' -v w="$1" -v k="$2" '$1 == w && $2 == k { print $3 "\t" $4; f = 1; exit } END { exit !f }' "$SCACHE" 2>/dev/null > "$CWDS.sc" || return 1
+  IFS="$T" read -r sp sk < "$CWDS.sc"
+  [ -n "$sp" ] && [ "$(key_of "$wt/$sp")" = "$sk" ] && { [ "$MODE" = apply ] && printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$sp" "$sk" >> "$SCACHE.new"; return 0; }
+  return 1
+}
+
+# check_wt <worktree> <locked> <index>: 0 when it may go (R says why), else 1
+# (R: why it stays). Sets LAST (unix s of the last change seen, 0 when not
+# looked at), ST (git status, when it ran) and TRIM_OK (1: its rebuildable
+# folders may be looked at). MAIN: the repository's main worktree.
 check_wt() {
-  wt=$1
+  wt=$1; LAST=0; ST=; TRIM_OK=0
   [ -d "$wt" ] || { R="folder gone (git worktree prune clears it)"; return 1; }
   [ "$2" = 1 ] && { R="locked"; return 1; }
   case "$wt" in "$WORK"/.ptxp-old*) R="in a backup ptxp made of /work"; return 1 ;; esac
+  kept "$wt" && { R="a keep rule (ptxp work keep)"; return 1; }
   local_fs "$wt" || { R="on a shared filesystem: another box may be in it"; return 1; }
   in_use "$wt" && { R="in use: a process runs in it"; return 1; }
-  gd=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || { R="not readable by git"; return 1; }
-  if agent_wt "$wt"; then age=$AGE_MIN; else age=$AGE_OTHER_MIN; fi
+  TRIM_OK=1
+  gd=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || { R="not readable by git"; TRIM_OK=0; return 1; }
   # Before git status, which may refresh the index.
-  if [ "$age" -gt 0 ] && [ -n "$(find "$wt" "$gd/index" "$gd/HEAD" "$gd/logs/HEAD" -prune -mmin -"$age" 2>/dev/null | head -n 1)" ]; then
-    R="touched in the last $(age_text "$age")"; return 1
+  LAST=$(mtime "$wt" "$gd/index" "$gd/HEAD" "$gd/logs/HEAD"); LAST=${LAST:-0}
+  if [ "$AGE_MIN" -gt 0 ] && [ $((NOW - LAST)) -lt $((AGE_MIN * 60)) ]; then
+    R="touched in the last $(age_text "$AGE_MIN")"; return 1
   fi
-  st=$(git -C "$wt" status --porcelain=v1 --ignored=traditional --untracked-files=normal 2>/dev/null) || { R="git status failed"; return 1; }
-  dirty=0; keep=
+  ik=$(key_of "${3:-$gd/index}")
+  if [ -n "$ik" ] && still_dirty "$wt" "$ik"; then R="uncommitted changes"; return 1; fi
+  ST=$(git -C "$wt" status --porcelain=v1 --ignored=traditional --untracked-files=normal 2>/dev/null) || { R="git status failed"; return 1; }
+  dirty=; keep=
   while IFS= read -r sl; do
     case "$sl" in
       '') ;;
       '!! '*) p=${sl#!! }; junk "$p" || not_own "$p" || keep=$p ;;
-      *) dirty=1 ;;
+      *) [ -n "$dirty" ] || { dirty=${sl#???}; dirty=${dirty##* -> }; dirty=${dirty%/}; } ;;
     esac
   done <<EOF
-$st
+$ST
 EOF
-  [ "$dirty" = 1 ] && { R="uncommitted changes"; return 1; }
+  if [ -n "$dirty" ]; then
+    case "$dirty" in \"*) ;; *) [ "$MODE" = apply ] && [ -n "$ik" ] && printf '%s\t%s\t%s\t%s\n' "$wt" "$ik" "$dirty" "$(key_of "$wt/$dirty")" >> "$SCACHE.new" ;; esac
+    R="uncommitted changes"; return 1
+  fi
   [ -n "$keep" ] && { R="ignored file worth keeping: $keep"; return 1; }
   [ -f "$wt/.gitmodules" ] && { R="has submodules"; return 1; }
   h=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { R="no commit"; return 1; }
@@ -145,42 +237,160 @@ EOF
   return 0
 }
 
+# Placed folders (placement.sh: bind mounts from the scratch disk) under a
+# worktree let go first, so git can delete their mount points; placement's
+# next scan frees what they held. The git wrapper does this for a person's
+# `git worktree remove`, but this pass runs git past the wrapper.
+release() {
+  awk -v w="$1" 'index($5, w "/") == 1 { print length($5) "\t" $5 }' /proc/self/mountinfo 2>/dev/null | sort -rn | cut -f2- |
+    while IFS= read -r m; do
+      if [ "$(id -u)" = 0 ]; then umount -l "$m" 2>/dev/null; elif [ "${PTXP_CLEAN_NO_SUDO:-0}" != 1 ]; then sudo -n umount -l "$m" 2>/dev/null; fi
+    done
+}
+mountpoint_here() { awk -v p="$1" '$5 == p { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; }
+branch_of() { git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || echo "(detached)"; }
+head_of() { git -C "$1" rev-parse -q --short=12 --verify HEAD 2>/dev/null; }
+
+# The rebuildable folders of a checkout that are here, on this disk, with
+# something in them: `kind<TAB>path`. A placed one (a mount from the scratch
+# disk) is placement's: it costs /work nothing.
+trimmable() {
+  rebuildable "$1" | while IFS="$T" read -r kind p; do
+    [ -d "$p" ] && [ ! -L "$p" ] || continue
+    mountpoint_here "$p" && continue
+    [ -n "$(ls -A "$p" 2>/dev/null | head -n 1)" ] || continue
+    kept "$p" && continue
+    printf '%s\t%s\n' "$kind" "$p"
+  done
+}
+
+# trim <checkout> <why>: its rebuildable folders deleted (plan: listed).
+trim() {
+  local c=$1 why=$2 kind p names a n k
+  set --
+  while IFS="$T" read -r kind p; do
+    ignored_untracked "$c" "$p" || continue
+    set -- "$@" "$p"
+  done <<EOF
+$(trimmable "$c")
+EOF
+  [ "$#" -gt 0 ] || return 0
+  names=$(for p in "$@"; do printf '%s, ' "${p#"$c"/}"; done); names=${names%, }
+  if [ "$MODE" = plan ]; then
+    emit trim remove "$c" "$(kb "$@")" "$#" "$names: $why"
+    return 0
+  fi
+  allowed "$c" || return 0
+  # Checked again right before: a process may have come.
+  in_use_now "$c" && { emit trim keep "$c" "" "" "in use: a process came"; return 0; }
+  a=$(avail "$c"); n=0
+  for p in "$@"; do
+    if del_paced "$p"; then n=$((n + 1)); else emit trim failed "$p" "" "" "could not remove all of it"; fi
+  done
+  [ "$n" -gt 0 ] || return 0
+  k=$(freed "$c" "$a")
+  emit trim removed "$c" "$k" "$n" "$names: $why"
+  logrm trim "$c" "$(branch_of "$c")" "$(head_of "$c")" "$k" "$names: $why (an install or build makes them again)"
+}
+
+# idle_for <checkout> <last change>: why its build output may go now, or nothing.
+idle_for() {
+  local c=$1 last=$2
+  if [ "$TRIM_MIN" -gt 0 ] && [ $((NOW - last)) -ge $((TRIM_MIN * 60)) ]; then
+    echo "nothing changed in $(age_text "$TRIM_MIN")"; return
+  fi
+  if [ "$NOPROC_MIN" -gt 0 ] && [ $((NOW - $(seen_at "$c"))) -ge $((NOPROC_MIN * 60)) ]; then
+    echo "no process in it for $(age_text "$NOPROC_MIN"), /work nearly full"
+  fi
+}
+
+# last_change <wt>: the newest of its index, HEAD and changed files (from ST).
+last_change() {
+  local l=$LAST sl p m
+  while IFS= read -r sl; do
+    case "$sl" in ''|'!! '*) continue ;; esac
+    p=${sl#???}; p=${p##* -> }; p=${p%/}
+    case "$p" in \"*) continue ;; esac
+    m=$(stat -c %Y "$1/$p" 2>/dev/null) && [ "$m" -gt "$l" ] && l=$m
+  done <<EOF
+$(printf '%s\n' "$ST" | head -n 500)
+EOF
+  echo "$l"
+}
+
 # ── worktrees ────────────────────────────────────────────────────────────────
-# Every repository under /work (a worktree's .git is a file naming its
-# repository, so worktrees made anywhere, by any agent, are found through it).
+# Every checkout of every repository with one under /work, from the list
+# workscan.rs read from git's own registry (worktrees made anywhere, by any
+# agent, are found through their repository). Without a list (an older
+# caller), found through git.
+checkout_list() {
+  if [ -n "${CHECKOUTS:-}" ] && [ -f "$CHECKOUTS" ]; then cat "$CHECKOUTS"; return; fi
+  find "$WORK" -maxdepth 6 \( -name node_modules -o -name '.ptxp-old*' -o -path "$WORK/.cache" -o -path "$WORK/.recovered" \) -prune -o -name .git -print -prune 2>/dev/null |
+    while IFS= read -r g; do git -C "${g%/.git}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; done | sort -u |
+    while IFS= read -r common; do
+      git --git-dir="$common" worktree list --porcelain 2>/dev/null | awk -v c="$common" '
+        /^worktree / { if (p != "") print (n++ ? "wt" : "main") "\t" c "\t" p "\t" l "\t"; p = substr($0, 10); l = 0 }
+        /^bare$/ { n = -1000; p = "" }
+        /^locked/ { l = 1 }
+        END { if (p != "") print (n++ ? "wt" : "main") "\t" c "\t" p "\t" l "\t" }'
+    done
+}
 if [ "${PTXP_CLEAN_SHARED:-0}" = 1 ] || ! local_fs "$WORK"; then
   emit wt keep "$WORK" "" "" "shared /work: other boxes may be in its worktrees"
 else
-  find "$WORK" -maxdepth 6 \( -name node_modules -o -name '.ptxp-old*' -o -path "$WORK/.cache" -o -path "$WORK/.recovered" \) -prune -o -name .git -print -prune 2>/dev/null |
-    while IFS= read -r g; do git -C "${g%/.git}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; done | sort -u > "$CWDS.repos"
-  while IFS= read -r common <&3; do
-    { git --git-dir="$common" worktree list --porcelain 2>/dev/null; echo; } > "$CWDS.wt" || continue
-    # The first entry is the main worktree (or the bare repository): never an item.
-    first=1; wt=; locked=0
-    while IFS= read -r l <&4; do
-      case "$l" in
-        'worktree '*) wt=${l#worktree }; locked=0 ;;
-        locked|'locked '*) locked=1 ;;
-        '')
-          if [ -n "$wt" ]; then
-            if [ "$first" = 1 ]; then first=0; MAIN=$wt
-            elif check_wt "$wt" "$locked" </dev/null; then
-              if [ "$MODE" = plan ]; then
-                emit wt remove "$wt" "$(kb "$wt")" "$(nfiles "$wt")" "$R"
-              elif allowed "$wt"; then
-                k=$(kb "$wt"); n=$(nfiles "$wt")
-                if e=$(git --git-dir="$common" worktree remove "$wt" 2>&1 </dev/null); then emit wt removed "$wt" "$k" "$n" "$R"
-                else emit wt failed "$wt" "" "" "$(oneline "$e")"; fi
-              fi
-            else
-              emit wt keep "$wt" "" "" "$R"
-            fi
-          fi
-          wt= ;;
-      esac
-    done 4< "$CWDS.wt"
-    [ "$MODE" = apply ] && git --git-dir="$common" worktree prune 2>/dev/null </dev/null
-  done 3< "$CWDS.repos"
+  checkout_list > "$CWDS.co"
+  awk -F '\t' '$1 == "main" { print $2 "\t" $3 }' "$CWDS.co" > "$CWDS.mains"
+  while IFS="$T" read -r kind common wt locked idx <&3; do
+    [ -n "$wt" ] || continue
+    MAIN=$(awk -F '\t' -v c="$common" '$1 == c { print $2; exit }' "$CWDS.mains")
+    if [ "$kind" = main ]; then
+      # A main checkout is never removed; its build output goes only when
+      # /work is nearly full and no process has been in it for NOPROC_MIN.
+      [ "$TRIM_MAIN" = 1 ] && [ "$NOPROC_MIN" -gt 0 ] || continue
+      [ -d "$wt" ] && local_fs "$wt" && ! kept "$wt" && ! in_use "$wt" || continue
+      why=$(idle_for "$wt" "$NOW")
+      [ -n "$why" ] && trim "$wt" "$why (the main checkout)"
+      continue
+    fi
+    if check_wt "$wt" "$locked" "$idx" </dev/null; then
+      if [ "$MODE" = plan ]; then
+        emit wt remove "$wt" "$(kb "$wt")" "$(nfiles "$wt")" "$R"
+      elif allowed "$wt" && in_use_now "$wt"; then
+        emit wt keep "$wt" "" "" "in use: a process came"
+      elif allowed "$wt"; then
+        br=$(branch_of "$wt"); hd=$(head_of "$wt")
+        a=$(avail "$wt")
+        release "$wt"
+        # Its ignored build output first, paced: the bulk of most worktrees.
+        printf '%s\n' "$ST" | sed -n 's#^!! ##p' | while IFS= read -r p; do
+          p=${p%/}; case "$p" in ''|\"*|..*|/*) continue ;; esac
+          junk "$p" && [ -d "$wt/$p" ] && [ ! -L "$wt/$p" ] && del_paced "$wt/$p"
+        done
+        if e=$(git --git-dir="$common" worktree remove "$wt" 2>&1 </dev/null); then
+          k=$(freed "$WORK" "$a")
+          emit wt removed "$wt" "$k" "" "$R"
+          logrm worktree "$wt" "$br" "$hd" "$k" "$R; git worktree add $wt $br"
+        else
+          emit wt failed "$wt" "" "" "$(oneline "$e")"
+        fi
+      fi
+    else
+      emit wt keep "$wt" "" "" "$R"
+      # Kept: its rebuildable folders, once idle long enough.
+      # The index and HEAD alone can rule it out (the newest change is at
+      # least theirs) before git status reads its tree.
+      if [ "$TRIM_OK" = 1 ] && [ "$LAST" -gt 0 ] && [ -n "$(idle_for "$wt" "$LAST")" ] && [ -n "$(trimmable "$wt" | head -n 1)" ]; then
+        # The last change, from git status (run now if the reaper did not).
+        [ -n "$ST" ] || ST=$(git -C "$wt" status --porcelain=v1 --untracked-files=normal 2>/dev/null)
+        why=$(idle_for "$wt" "$(last_change "$wt")")
+        [ -n "$why" ] && trim "$wt" "$why; kept: $R"
+      fi
+    fi
+  done 3< "$CWDS.co"
+  if [ "$MODE" = apply ]; then
+    cut -f2 "$CWDS.co" | sort -u | while IFS= read -r common; do git --git-dir="$common" worktree prune 2>/dev/null </dev/null; done
+    mv "$SCACHE.new" "$SCACHE" 2>/dev/null
+  fi
 fi
 
 # ── package-manager caches ───────────────────────────────────────────────────
@@ -196,12 +406,17 @@ if [ -z "${PTXP_CLEAN_STORE+x}" ]; then
 fi
 cr=; [ -n "$CONF" ] && { cr=$(real "$CONF"); [ -n "$cr" ] || cr=$CONF; }
 
-# Every node_modules' store (pnpm writes it to .modules.yaml), read once.
+# Every node_modules' store (pnpm writes it to .modules.yaml), read once:
+# every node_modules in every checkout, wherever its package.json is (tracked
+# or not), and pnpm's global one. This looks inside checkouts, so it runs
+# only when a second store is there to decide about (older layouts; rare).
 MODS=
 mods() {
   [ -n "$MODS" ] && return
   g=; command -v pnpm >/dev/null 2>&1 && [ -z "${PTXP_CLEAN_STORE+x}" ] && g=$(timeout 20 pnpm root -g 2>/dev/null)
-  MODS=$(find "$WORK" ${g:+"$g"} -xdev \( -name .git -o -path "$WORK/.cache" \) -prune -o -type d -name node_modules -prune -print 2>/dev/null |
+  MODS=$({ if [ -f "$CWDS.co" ]; then cut -f3 "$CWDS.co" | while IFS= read -r c; do [ -d "$c" ] && find "$c" -xdev -maxdepth 6 \( -name .git -o -name .cache \) -prune -o -type d -name node_modules -prune -print 2>/dev/null; done
+      else find "$WORK" -xdev \( -name .git -o -path "$WORK/.cache" \) -prune -o -type d -name node_modules -prune -print 2>/dev/null; fi
+      [ -n "$g" ] && echo "$g"; } |
     while IFS= read -r d; do [ -f "$d/.modules.yaml" ] && awk -v d="$d" '/^storeDir:/ { sub(/^storeDir: */, ""); print d "\t" $0 }' "$d/.modules.yaml"; done)
   [ -n "$MODS" ] || MODS=none
 }
@@ -216,6 +431,7 @@ for s in $STORES; do
     case "$sr/" in "$cr"/*) continue ;; esac
   fi
   local_fs "$s" || { emit store keep "$s" "" "" "on a shared filesystem"; continue; }
+  kept "$s" && { emit store keep "$s" "" "" "a keep rule"; continue; }
   mods
   user=$(printf '%s\n' "$MODS" | awk -F '\t' -v a="$s" -v b="$sr" 'NF == 2 && ($2 == a || index($2, a "/") == 1 || $2 == b || index($2, b "/") == 1) { print $1; exit }')
   if [ -n "$user" ]; then emit store keep "$s" "" "" "used by $user"; continue; fi
@@ -223,18 +439,31 @@ for s in $STORES; do
   if [ "$MODE" = plan ]; then
     emit store remove "$s" "$(kb "$s")" "$(nfiles "$s")" "$why"
   elif allowed "$s"; then
-    k=$(kb "$s"); n=$(nfiles "$s")
-    if e=$(rm -rf -- "$s" 2>&1); then emit store removed "$s" "$k" "$n" "$why"
-    else emit store failed "$s" "" "" "$(oneline "$e")"; fi
+    a=$(avail "$s")
+    if del_paced "$s"; then k=$(freed "$s" "$a"); emit store removed "$s" "$k" "" "$why"; logrm store "$s" - - "$k" "$why"
+    else emit store failed "$s" "" "" "could not remove all of it"; fi
   fi
 done
 
-# Download caches (npm, yarn, bun, uv, pip, Go's build cache) and the pnpm store's unreferenced
-# packages: when the disk is filling (CACHES=1), on this box's own disk, at
-# least CACHE_MIN_KB, and never while a package manager runs. Each is asked
-# where its cache is; the next install fetches what it needs again.
+# Download and build caches: each tool is asked where its cache is, plus
+# every folder in $WORK/.cache (when it is a real folder) and the scratch
+# disk's caches. Under pressure (CACHES=<percent>): least recently used first.
 cache_dirs() {
-  if [ -n "${PTXP_CLEAN_CACHE_DIRS+x}" ]; then printf '%s\n' "$PTXP_CLEAN_CACHE_DIRS"; return; fi
+  tool_caches
+  [ -n "$CONF" ] && printf 'pnpm\t%s\n' "$CONF"
+  # Every cache in the work disk's and the scratch disk's cache folders
+  # (huggingface, Playwright's browsers, chrome-for-testing, …): re-fetched on use.
+  for root in "$WORK/.cache" "$SCR/cache"; do
+    [ -d "$root" ] && [ ! -L "$root" ] && [ ! -e "$root/.pt-keep" ] || continue
+    for c in "$root"/* "$root"/.[!.]*; do
+      [ -d "$c" ] && [ ! -L "$c" ] || continue
+      case "${c##*/}" in pnpm-store|.pnpm-store) continue ;; esac
+      printf '%s\t%s\n' "${c##*/}" "$c"
+    done
+  done
+}
+tool_caches() {
+  if [ -n "${PTXP_CLEAN_CACHE_DIRS+x}" ]; then [ -n "$PTXP_CLEAN_CACHE_DIRS" ] && printf '%s\n' "$PTXP_CLEAN_CACHE_DIRS"; return; fi
   c=${npm_config_cache:-}
   [ -z "$c" ] && command -v npm >/dev/null 2>&1 && c=$(cd / && timeout 20 npm config get cache 2>/dev/null)
   [ -n "$c" ] && printf 'npm\t%s\n' "$c/_cacache"
@@ -248,13 +477,13 @@ cache_dirs() {
   [ -z "$c" ] && command -v bun >/dev/null 2>&1 && c=$(cd / && timeout 20 bun pm cache 2>/dev/null | tail -n 1)
   [ -z "$c" ] && c=${BUN_INSTALL:-$HOME/.bun}/install/cache
   printf 'bun\t%s\n' "$c"
-  [ -n "$CONF" ] && printf 'pnpm\t%s\n' "$CONF"
-  # Other toolchains' download and build caches, the same way.
   c=${UV_CACHE_DIR:-}; [ -z "$c" ] && command -v uv >/dev/null 2>&1 && c=$(cd / && timeout 20 uv cache dir 2>/dev/null)
   [ -n "$c" ] && printf 'uv\t%s\n' "$c"
   c=${PIP_CACHE_DIR:-}; [ -z "$c" ] && command -v pip3 >/dev/null 2>&1 && c=$(cd / && timeout 20 pip3 cache dir 2>/dev/null)
   [ -n "$c" ] && printf 'pip\t%s\n' "$c"
   c=${GOCACHE:-}; [ -z "$c" ] && command -v go >/dev/null 2>&1 && c=$(cd / && timeout 20 go env GOCACHE 2>/dev/null)
+  [ -n "$c" ] && printf 'go\t%s\n' "$c"
+  c=${GOMODCACHE:-}; [ -z "$c" ] && command -v go >/dev/null 2>&1 && c=$(cd / && timeout 20 go env GOMODCACHE 2>/dev/null)
   [ -n "$c" ] && printf 'go\t%s\n' "$c"
 }
 # An install (or a fetch) running now, by any of them: its cache stays.
@@ -274,27 +503,69 @@ pm_busy() {
   [ -n "${PTXP_CLEAN_PM_BUSY+x}" ] && { [ "$PTXP_CLEAN_PM_BUSY" = 1 ]; return; }
   for p in /proc/[0-9]*; do tr '\0' ' ' < "$p/cmdline" 2>/dev/null; echo; done | pm_install
 }
-if [ "${CACHES:-0}" = 1 ]; then
-  MIN=${PTXP_CLEAN_CACHE_MIN_KB:-524288}
+# lru <fs-percent-now> <dir…>: files nobody used for the longest deleted
+# first, until the filesystem frees what CACHE_TARGET needs; never one used
+# in the last hour or linked from elsewhere. Prints the KB it freed.
+lru() {
+  first=$2
+  need=$(df -Pk "$first" 2>/dev/null | awk -v t="$CACHE_TARGET" 'NR == 2 { n = $3 - ($3 + $4) * t / 100; printf "%d\n", (n > 0 ? n : 0) }')
+  [ -n "${PTXP_CLEAN_LRU_NEED_KB:-}" ] && need=$PTXP_CLEAN_LRU_NEED_KB
+  shift
+  [ "${need:-0}" -gt 0 ] || { echo 0; return; }
+  find "$@" -xdev -type f -links 1 -amin +60 -printf '%A@\t%k\t%p\n' 2>/dev/null | sort -n -t "$T" -k1,1 |
+    awk -F '\t' -v need="$need" '!seen[$3]++ { s += $2; print $3; if (s >= need) exit }' > "$CWDS.lru"
+  [ -s "$CWDS.lru" ] || { echo 0; return; }
+  a=$(avail "$first")
+  if [ "$MODE" = apply ]; then
+    tr '\n' '\0' < "$CWDS.lru" | xargs -0 -r -n "$PACE_BATCH" bash -c 'pace; rm -f -- "$@" 2>/dev/null; true' _
+    freed "$first" "$a"
+  else
+    xargs -d '\n' -r du -ck < "$CWDS.lru" 2>/dev/null | awk '$2 == "total" { s += $1 } END { print s + 0 }'
+  fi
+}
+if [ "${CACHES:-0}" -gt 0 ]; then
   busy=; pm_busy && busy=1
   seen=
-  cache_dirs | while IFS="$(printf '\t')" read -r kind dir; do
+  # Grouped by the filesystem each is on: one least-recently-used order per disk.
+  cache_dirs | while IFS="$T" read -r kind dir; do
     [ -n "$dir" ] && [ -d "$dir" ] || continue
     r=$(real "$dir"); case " $seen " in *" $r "*) continue ;; esac; seen="$seen $r"
     local_fs "$dir" || { emit cache keep "$dir" "" "" "on a shared filesystem"; continue; }
-    k=$(kb "$dir")
-    [ "${k:-0}" -ge "$MIN" ] || { emit cache keep "$dir" "$k" "" "small"; continue; }
-    [ -n "$busy" ] && { emit cache keep "$dir" "$k" "" "a package manager is running"; continue; }
-    case "$kind" in pnpm) why="pnpm store: packages no project uses" ;; go) why="go build cache" ;; *) why="$kind download cache" ;; esac
-    if [ "$MODE" = plan ]; then emit cache remove "$dir" "$k" "" "$why"; continue; fi
-    allowed "$dir" || continue
-    if [ "$kind" = pnpm ]; then
-      e=$(cd / && timeout 1800 pnpm store prune 2>&1 </dev/null) || { emit cache failed "$dir" "" "" "$(oneline "$e")"; continue; }
-    else
-      e=$(find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>&1) || { emit cache failed "$dir" "" "" "$(oneline "$e")"; continue; }
+    kept "$dir" && { emit cache keep "$dir" "" "" "a keep rule"; continue; }
+    printf '%s\t%s\t%s\n' "$(df -P "$dir" 2>/dev/null | awk 'NR == 2 { print $6 }')" "$kind" "$dir"
+  done > "$CWDS.caches"
+  cut -f1 "$CWDS.caches" | sort -u | while IFS= read -r fs; do
+    [ -n "$fs" ] || continue
+    p=$(pct "$fs")
+    if [ "$p" -lt "$CACHES" ]; then
+      awk -F '\t' -v f="$fs" '$1 == f { print $3 }' "$CWDS.caches" | while IFS= read -r d; do emit cache keep "$d" "" "" "$fs is $p% used"; done
+      continue
     fi
-    a=$(kb "$dir"); f=$((k - ${a:-0})); [ "$f" -gt 0 ] || f=0
-    emit cache removed "$dir" "$f" "" "$why"
+    if [ -n "$busy" ]; then
+      awk -F '\t' -v f="$fs" '$1 == f { print $3 }' "$CWDS.caches" | while IFS= read -r d; do emit cache keep "$d" "" "" "a package manager is running"; done
+      continue
+    fi
+    # The pnpm store: pnpm prunes what no project uses (it keeps what
+    # node_modules link to); the rest least recently used first.
+    awk -F '\t' -v f="$fs" '$1 == f && $2 == "pnpm" { print $3 }' "$CWDS.caches" | while IFS= read -r d; do
+      command -v pnpm >/dev/null 2>&1 || { emit cache keep "$d" "" "" "pnpm is not installed here"; continue; }
+      if [ "$MODE" = plan ]; then emit cache remove "$d" "" "" "pnpm store: packages no project uses (pnpm store prune)"; continue; fi
+      allowed "$d" || continue
+      a=$(avail "$d")
+      if e=$(cd / && timeout 1800 pnpm store prune 2>&1 </dev/null); then k=$(freed "$d" "$a"); emit cache removed "$d" "$k" "" "pnpm store: packages no project uses"; logrm cache "$d" - - "$k" "pnpm store prune"
+      else emit cache failed "$d" "" "" "$(oneline "$e")"; fi
+    done
+    set --
+    while IFS="$T" read -r f kind d; do [ "$f" = "$fs" ] && [ "$kind" != pnpm ] && allowed "$d" && set -- "$@" "$d"; done < "$CWDS.caches"
+    [ "$#" -gt 0 ] || continue
+    k=$(lru "$p" "$@")
+    names=$(for d in "$@"; do printf '%s, ' "${d##*/}"; done); names=${names%, }
+    why="least recently used files of $names, $fs $p% used, to $CACHE_TARGET%"
+    if [ "$MODE" = plan ]; then
+      emit cache remove "$fs" "$k" "$#" "$why"
+    elif [ "${k:-0}" -gt 0 ]; then
+      emit cache removed "$fs" "$k" "$#" "$why"; logrm cache "$fs" - - "$k" "$why"
+    fi
   done
 fi
 
@@ -328,5 +599,5 @@ else
     esac
   fi
 fi
-[ "$MODE" = apply ] && sync
+[ "$MODE" = apply ] && sync -f "$WORK" 2>/dev/null
 dfline after

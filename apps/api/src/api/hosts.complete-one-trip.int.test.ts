@@ -1,5 +1,6 @@
 // hosts.complete_pipelined (api/hosts.ts completeRunningInOneTrip): a host's running report of a
-// sandbox.create, sandbox.restore_clone or sandbox.start commits in ONE database round trip, and ends in
+// sandbox.create, sandbox.restore_clone or sandbox.start (and, with hosts.complete_pipelined_clone, of the
+// sandbox.clone of a clone or a create from a snapshot) commits in ONE database round trip, and ends in
 // exactly the state the ordinary completion leaves. Only the completion of a boot this control plane
 // noted (bootOrgHint.ts) tries it, once; every guard that does not hold hands it to the ordinary path.
 //
@@ -63,7 +64,10 @@ beforeAll(async () => {
   }) as any);
 });
 
-afterEach(() => { setFlag(undefined); __setConfigValueForTest(K.ORG_OVERRIDES, undefined); __resetBootOrgHints(); });
+afterEach(() => {
+  setFlag(undefined); __setConfigValueForTest(K.COMPLETE_PIPELINED_CLONE, undefined);
+  __setConfigValueForTest(K.ORG_OVERRIDES, undefined); __resetBootOrgHints();
+});
 
 afterAll(async () => {
   hook?.mockRestore();
@@ -226,6 +230,16 @@ dbTest('restore_clone reported running: one trip, identical outcome', async () =
   expect(r.on.sbx.state).toBe('running');
 }, 30_000);
 
+dbTest('clone (a clone or a create from a snapshot, born resuming) reported running: one trip, identical outcome', async () => {
+  const r = await twin('clone', boot('sandbox.clone', 'resuming'));
+  expect(r.path).toBe('one-trip');
+  expect(r.on.sbx).toMatchObject({ state: 'running', internal_ip: '10.9.0.7', error_message: null, stop_cpu_features: null,
+    stop_kernel_release: null, started: true, metadata: { keep: 1 } });
+  expect(r.on.audits).toEqual([expect.objectContaining({ action: 'host.sandbox.clone.done', status: 'ok', actor_type: 'system' })]);
+  expect(r.on.webhooks).toEqual([expect.objectContaining({ event: 'sandbox.state_updated' })]);
+  expect(r.on.events.command).toMatchObject({ woken: true, payload: { id: '<2>', status: 'done', op: 'sandbox.clone', attempts: 1 } });
+}, 30_000);
+
 dbTest('a create and a restore whose row carries a stop record: dropped, as the ordinary path drops it', async () => {
   for (const op of ['sandbox.create', 'sandbox.restore_clone']) {
     const r = await twin(`laststop_${op.split('.')[1]}`, boot(op, 'provisioning', { sbx: { metadata: { keep: 1, last_stop: { memory_saved: true } } } }));
@@ -302,7 +316,7 @@ dbTest('a sandbox with live mounts still gets its drive sync after a one-trip co
 
 // ── round trips ───────────────────────────────────────────────────────────────
 
-dbTest('round trips before the answer: 4 (create, restore_clone) or 5 (start: its newest-start read) with the flag off, 1 with it on', async () => {
+dbTest('round trips before the answer: 4 (create, restore_clone, clone) or 5 (start: its newest-start read) with the flag off, 1 with it on', async () => {
   // Warm the modules both paths load lazily after their COMMIT (a first import outlasts a held reply).
   for (const on of [false, true]) {
     setFlag(on);
@@ -310,11 +324,12 @@ dbTest('round trips before the answer: 4 (create, restore_clone) or 5 (start: it
     if (on) noted(w);
     expect((await complete(w.hostId, w.body)).status).toBe(200);
   }
-  for (const op of ['sandbox.create', 'sandbox.restore_clone', 'sandbox.start']) {
+  for (const op of ['sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.clone']) {
     const counts: Record<string, number> = {};
     for (const on of [false, true]) {
       setFlag(on);
-      const f = await boot(op, op === 'sandbox.start' ? 'starting' : 'provisioning')(`rt_${op.split('.')[1]}_${on}`);
+      const born = op === 'sandbox.start' ? 'starting' : op === 'sandbox.clone' ? 'resuming' : 'provisioning';
+      const f = await boot(op, born)(`rt_${op.split('.')[1]}_${on}`);
       if (on) noted(f);
       const { rt, result } = await roundTrips(async () => complete(f.hostId, f.body));
       expect(result.status).toBe(200);
@@ -478,7 +493,7 @@ dbTest('fell back: a noted command that belongs to another host', async () => {
 }, 30_000);
 
 dbTest('fell back, if ever noted: an op not in the list, and a mounted create (the statement refuses both)', async () => {
-  for (const op of ['sandbox.clone', 'sandbox.resume']) {
+  for (const op of ['sandbox.resize_boot', 'sandbox.resume']) {
     const r = await twin(`notedop_${op.split('.')[1]}`, boot(op, 'provisioning'));
     expect({ op, path: r.path }).toEqual({ op, path: 'fell-back' });
   }
@@ -655,4 +670,98 @@ dbTest('round trips from the host\'s completion to the waited create\'s answer: 
     await pg!`UPDATE hosts SET state = 'offline' WHERE id = ${h}`;
   }
   expect(counts).toEqual({ 'plain:off': 5, 'plain:on': 2, 'fewerRT:off': 4, 'fewerRT:on': 1 });
+}, 60_000);
+
+dbTest('round trips from the host\'s completion to the waited from-snapshot\'s answer: 4 -> 1, only with the clone report on for the org', async () => {
+  await hookDriver();
+  const h = await host('fromsnap');
+  const pinned = await makeTemplate(pg!, { hostId: h });
+  TPLS.push(pinned);
+  // Its own org: the fixtures above leave the shared one at its in-flight cap.
+  const snapOrg = await makeOrg(pg!);
+  ORGS.push(snapOrg);
+  await makeCreditAccount(pg!, snapOrg, 1_000_000_000);
+  // The snapshot's sandbox, running on the host that holds the snapshot.
+  const source = `sbx_c1t_${RUN}_fromsnap_src`;
+  await pg!`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at, runtime, internal_ip, vsock_cid)
+            VALUES (${source}, ${snapOrg}, ${pinned}, ${h}, 'running', 1, 512, 2, now(), 'microvm', '10.9.0.3', 777001)`;
+  SBX.push(source);
+  const api = new Hono<{ Variables: { auth: any } }>();
+  api.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: snapOrg, apiKeyId: 'key_c1t', scopes: undefined }); await next(); });
+  api.route('/v1/sandboxes', sandboxesRoute);
+  api.onError((e, c) => c.json({ error: String(e) }, 500));
+  const counts: Record<string, number> = {};
+  const logs: string[] = [];
+  const log = spyOn(console, 'log').mockImplementation(((...a: unknown[]) => { logs.push(a.map(String).join(' ')); }) as any);
+  try {
+    // off: neither setting. pipelined: hosts.complete_pipelined alone (prod today), which a clone does not take.
+    // clone: the org's completePipelinedClone as well. clone_fewer: and spawnFewerRoundTrips (the two-flight insert,
+    // copyInsertPipelined). switched_off: the clone setting switched off after the boot was noted: not tried.
+    const cloneOn = (v: string) => v === 'clone' || v === 'clone_fewer' || v === 'switched_off';
+    for (const variant of ['off', 'pipelined', 'clone', 'clone_fewer', 'switched_off'] as const) {
+      setFlag(variant !== 'off');
+      __setConfigValueForTest(K.ORG_OVERRIDES, cloneOn(variant)
+        ? { [snapOrg]: { completePipelinedClone: true, ...(variant === 'clone_fewer' ? { spawnFewerRoundTrips: true } : {}) } } : undefined);
+      const snapId = `snap_c1t_${RUN}_${variant}`;
+      await pg!`INSERT INTO snapshots (id, sandbox_id, manifest_key, manifest_signature, size_bytes, unique_bytes, kind, host_id, created_at)
+                VALUES (${snapId}, ${source}, ${`snapshots/${source}/${snapId}`}, 'c1t', 4096, 4096, 'user', ${h}, now())`;
+      await pg!`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0 WHERE id = ${h}`;
+      const t: Trace = { clock: 0, sqls: [] };
+      let c0 = -1, c1 = -1;
+      const before = { ...oneTripCompletionCounts };
+      const restored = await trace.run(t, async () => {
+        const restore = Promise.resolve(api.request('/v1/sandboxes/from-snapshot?wait_for_state=running&wait_timeout_ms=10000', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ snapshot_id: snapId }),
+        }));
+        let early: Response | null = null;
+        void restore.then((r) => { early = r; });
+        // The host, outside the trace: its clone command once visible, claimed, then reported running at once.
+        const cmd = await trace.exit(async () => {
+          for (let i = 0; i < 2000 && !early; i++) {
+            const [row] = await pg!`SELECT id, sandbox_id, payload FROM host_commands WHERE host_id = ${h} AND op = 'sandbox.clone' AND status = 'pending' LIMIT 1`;
+            if (row) { await pg!`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${row.id}`; return row; }
+            await Bun.sleep(2);
+          }
+          return null;
+        });
+        if (!cmd) throw new Error(`no command: the from-snapshot answered ${early ? `${(early as Response).status} ${await (early as Response).text()}` : 'nothing'}`);
+        SBX.push(cmd.sandbox_id);
+        expect(cmd.payload).toMatchObject({ sourceSandboxId: source, sandboxId: cmd.sandbox_id, snapshotId: snapId });
+        // The route noted its boot (its clone command's id) only for an org with the clone report on.
+        const hint = __peekBoot(cmd.sandbox_id);
+        expect({ variant, hint: hint ? { orgId: hint.orgId, commandId: hint.commandId, op: hint.op } : null })
+          .toEqual({ variant, hint: cloneOn(variant) ? { orgId: snapOrg, commandId: cmd.id, op: 'sandbox.clone' } : null });
+        if (variant === 'switched_off') __setConfigValueForTest(K.ORG_OVERRIDES, { [snapOrg]: { completePipelinedClone: false } });
+        // A real host reports a cold boot hundreds of ms later: the route's own work after its insert (its audit
+        // row, the wait's first read) has long finished by then. Let it finish here too (no statement sent for
+        // 4 reply delays), so only the report's round trips are counted. Every statement sent from here on is at
+        // least one deeper than c0.
+        for (let seen = -1, i = 0; seen !== t.sqls.length && i < 100; i++) { seen = t.sqls.length; await Bun.sleep(LAT * 4); }
+        c0 = t.clock;
+        const done = complete(h, running(cmd.id, cmd.sandbox_id));
+        const res = await restore;
+        c1 = t.clock;
+        expect((await done).status).toBe(200);
+        return { status: res.status, body: await res.json() as any, id: cmd.sandbox_id as string };
+      });
+      expect(restored.status, JSON.stringify(restored.body)).toBe(201);
+      expect(restored.body).toMatchObject({ id: restored.id, state: 'running', snapshot_id: snapId, snapshot_of: source });
+      const [row] = await pg!`SELECT state, host_id, internal_ip FROM sandboxes WHERE id = ${restored.id}`;
+      expect(row).toMatchObject({ state: 'running', host_id: h, internal_ip: '10.9.0.7' });
+      const oneTrip = variant === 'clone' || variant === 'clone_fewer';
+      expect({ variant, committed: oneTripCompletionCounts.committed - before.committed, fellBack: oneTripCompletionCounts.fellBack - before.fellBack })
+        .toEqual({ variant, committed: oneTrip ? 1 : 0, fellBack: 0 });
+      // The completion took the entry: a duplicate of it is never tried.
+      expect(__peekBoot(restored.id)).toBeUndefined();
+      // The route's [restore-timing] line: one per waited create from a snapshot, its phases in order.
+      const line = logs.find((l) => l.startsWith(`[restore-timing] ${restored.id} `));
+      expect(line).toMatch(new RegExp(`host=${h} snapshot=${snapId} state=running mw=\\d+ total=\\d+ snap=\\d+ reads=\\d+ throttle=\\d+ reserve=\\d+ insert=\\d+ audit=\\d+ wait=\\d+$`));
+      counts[variant] = c1 - c0;
+    }
+  } finally {
+    log.mockRestore();
+    await pg!`UPDATE hosts SET state = 'offline' WHERE id = ${h}`;
+    await pg!`DELETE FROM snapshots WHERE sandbox_id = ${source}`.catch(() => {});
+  }
+  expect(counts).toEqual({ off: 4, pipelined: 4, clone: 1, clone_fewer: 1, switched_off: 4 });
 }, 60_000);
