@@ -214,3 +214,24 @@ func TestForkRootfsCloneFallsBackToCPWhenTheIoctlFails(t *testing.T) {
 		t.Fatal("the failed ioctl's partial output was left for the restore")
 	}
 }
+
+// A failed in-process clone removes the file it created and reports false, so
+// the cp fallback never starts from a partial destination. (cp alone would hide
+// a leftover: it truncates the destination before its own clone.)
+func TestCloneSpawnFileRemovesWhatAFailedIoctlWrote(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "rootfs-template.ext4"), filepath.Join(dir, "rootfs.ext4")
+	if err := os.WriteFile(src, []byte("template disk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok := cloneSpawnFile(src, dst, func(d, s *os.File) error {
+		_, _ = d.Write([]byte("partial"))
+		return unix.EOPNOTSUPP
+	})
+	if ok {
+		t.Fatal("a failed ioctl reported success")
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("the failed ioctl's destination was left behind (lstat: %v)", err)
+	}
+}

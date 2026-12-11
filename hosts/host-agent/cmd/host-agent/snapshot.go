@@ -1000,8 +1000,9 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, refuseIP6 bool, deadline t
 		// Accept ANY resolved lladdr — NOT a specific MAC. A memory-restored guest
 		// keeps the MAC its kernel cached at original boot (the snapshot's MAC),
 		// not the freshly-allocated newMac CH presents on the device, so matching
-		// newMac false-negatives EVERY clone. newIP is freshly allocated (no prior
-		// tenant), so any responder at newIP IS this guest = reachable.
+		// newMac false-negatives EVERY clone. allocIP reuses addresses round-robin
+		// and nothing deletes a bridge neighbour entry, so a prior tenant's stale
+		// entry can also pass here; an answered dial above is the stronger proof.
 		if strings.Contains(last, "lladdr ") && !strings.Contains(last, "failed") && !strings.Contains(last, "incomplete") {
 			return nil
 		}
@@ -1034,8 +1035,11 @@ var (
 // verifyDialReachedGuest reports whether the dial's outcome came from the
 // guest at the dialled address: it accepted, or it answered with a reset
 // (ECONNREFUSED). Either needs the address resolved on the bridge and a
-// responder that holds it, and allocIP never hands out an address another VM
-// on this host holds. A timeout or an unreachable error proves nothing.
+// responder that holds it: the premise the lladdr check below rests on, with
+// its known gap. allocIP does not reserve a local template's baked IP, so a
+// sibling fork still holding that IP between its bridge attach and its own
+// move can answer for an address allocIP has since handed to this one. A
+// timeout or an unreachable error proves nothing.
 func verifyDialReachedGuest(err error) bool {
 	return err == nil || errors.Is(err, syscall.ECONNREFUSED)
 }

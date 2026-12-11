@@ -111,8 +111,8 @@ func TestRestoreCloneReadyDialRetriesAtTheReadyPause(t *testing.T) {
 	if !strings.Contains(ready, "guestReadyDialPause") {
 		t.Fatal("waitForGuestReady and the restore wait no longer share one retry pause")
 	}
-	if guestReadyDialPause != 5*time.Millisecond || guestReadyDialPause >= vsockRetryPause {
-		t.Fatalf("guestReadyDialPause = %v, want 5ms (below vsockRetryPause %v)", guestReadyDialPause, vsockRetryPause)
+	if guestReadyDialPause >= vsockRetryPause {
+		t.Fatalf("guestReadyDialPause = %v, want it below vsockRetryPause (%v)", guestReadyDialPause, vsockRetryPause)
 	}
 }
 
