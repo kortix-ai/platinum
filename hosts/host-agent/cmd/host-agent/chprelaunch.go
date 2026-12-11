@@ -27,6 +27,7 @@ package main
 // is handed to CH's user at release, after the resume's own writes to it.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -42,8 +43,33 @@ const chGateScript = `IFS= read -r line <&3 || exit 75; exec 3<&-; eval "$line"`
 // chPrelaunchEnabled: PT_CH_PRELAUNCH=0 restores the launch after the network.
 func chPrelaunchEnabled() bool { return os.Getenv("PT_CH_PRELAUNCH") != "0" }
 
+// restorePrelaunchEnabled: PT_RESTORE_PRELAUNCH=1 gives a template restore
+// (restoreCloneFrom) the gated launch too. Off by default, and PT_CH_PRELAUNCH=0
+// still turns every prelaunch off.
+//
+// A burst of restores is where the classic launch costs most. Dev host
+// 62.210.94.136 (8 cores, 2026-12-11), 50 VM-shaped scopes requested at once:
+// each `systemd-run --scope` took 582 ms p50 / 628 ms p99 from its start to its
+// exec, of which its own runqueue wait was 14 / 32 ms. The time goes to PID 1,
+// which answers 50 concurrent systemd-run connections (each gets every unit's
+// signals), not to CPU. The same 50 scopes admitted through ONE connection
+// (nativeCreateScope, one job at a time) were parked in their scopes after
+// 74-83 ms p50 / 128-132 ms p95 (two runs), and 50 parked gates released at once
+// exec'd 3.5 ms p50 / 7.8 ms p99 after their go-ahead. So the restore's gate is
+// admitted natively while its rootfs is cloned; systemd-run stays the fallback.
+func restorePrelaunchEnabled() bool { return os.Getenv("PT_RESTORE_PRELAUNCH") == "1" }
+
+// prelaunchVia is how a gate gets its scope: admitted through the agent's own
+// PID 1 connection (chscope_native.go), or behind systemd-run (scopedCmd). A var
+// so tests drive both without systemd.
+var prelaunchVia = struct {
+	admit  func(ctx context.Context, unit string, pid, cpu, ramMb int) error
+	scoped func(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd
+}{nativeCreateScope, scopedCmd}
+
 type chPrelaunch struct {
 	sandboxID string
+	kind      string        // CREATE, RESUME or RESTORE: for the log
 	id        *chVMIdentity // the per-VM uid, allocated now and granted at release
 	bin       string        // the CH binary the gate execs
 	ready     chan struct{} // closed once the launch settled: cmd and w, or err
@@ -51,6 +77,7 @@ type chPrelaunch struct {
 	w         *os.File
 	err       error
 	done      bool
+	via       string // "native" or "systemd-run": how the gate got its scope, once ready
 }
 
 // prelaunchCH starts the gated launcher for a VM whose CH arguments are args
@@ -60,6 +87,29 @@ type chPrelaunch struct {
 // no systemd scope to hide, the launch keeps capabilities (VFIO), or an
 // argument cannot travel on one line.
 func prelaunchCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) *chPrelaunch {
+	// nil arguments identifies CREATE; resume has a populated --restore argv
+	// and retains its measured, already-overlapped classic prelaunch.
+	kind := "RESUME"
+	if args == nil {
+		kind = "CREATE"
+	}
+	return prelaunchCHVia(sandboxID, cpu, ramMb, args, chLog, kind, args == nil)
+}
+
+// prelaunchRestoreCH is a template restore's prelaunch (restoreCloneFrom), or
+// nil (the classic launch) unless PT_RESTORE_PRELAUNCH=1. A restore's arguments
+// are built later, at the release; they name no devices, so the privilege drop
+// is the one a create without GPUs gets. The gate is admitted natively.
+func prelaunchRestoreCH(sandboxID string, cpu, ramMb int, chLog *os.File) *chPrelaunch {
+	if !restorePrelaunchEnabled() {
+		return nil
+	}
+	return prelaunchCHVia(sandboxID, cpu, ramMb, nil, chLog, "RESTORE", true)
+}
+
+// prelaunchCHVia is prelaunchCH with the scope's admission chosen: native first
+// tries the agent's own PID 1 connection, then systemd-run.
+func prelaunchCHVia(sandboxID string, cpu, ramMb int, args []string, chLog *os.File, kind string, native bool) *chPrelaunch {
 	if !chPrelaunchEnabled() || !useSystemdRun() || len(chKeepCaps(args)) > 0 {
 		return nil
 	}
@@ -68,7 +118,7 @@ func prelaunchCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File
 			return nil
 		}
 	}
-	p := &chPrelaunch{sandboxID: sandboxID, ready: make(chan struct{})}
+	p := &chPrelaunch{sandboxID: sandboxID, kind: kind, ready: make(chan struct{})}
 	if chPerVMEnabled() {
 		id, err := chUIDs.allocate(sandboxID)
 		if err != nil {
@@ -80,34 +130,30 @@ func prelaunchCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File
 	p.bin = exe[len(exe)-1]
 	gate := chGateArgv(exe)
 	go func() {
-		// nil arguments identifies CREATE; resume has a populated --restore argv
-		// and retains its measured, already-overlapped classic prelaunch.
-		if args == nil {
-			if p.startNativeCreate(gate, cpu, ramMb, chLog) {
-				return
-			}
+		if native && p.startNative(gate, cpu, ramMb, chLog) {
+			return
 		}
-		p.start(func() *exec.Cmd { return scopedCmd(sandboxID, cpu, ramMb, gate) }, chLog)
+		p.start(func() *exec.Cmd { return prelaunchVia.scoped(sandboxID, cpu, ramMb, gate) }, chLog)
 	}()
 	return p
 }
 
-// startNativeCreate settles only on success. A failed attempt has no surviving
+// startNative settles only on success. A failed attempt has no surviving
 // child or pipe; the unchanged scoped launcher owns retries and final errors.
-func (p *chPrelaunch) startNativeCreate(gate []string, cpu, ramMb int, chLog *os.File) bool {
+func (p *chPrelaunch) startNative(gate []string, cpu, ramMb int, chLog *os.File) bool {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return false
 	}
-	cmd, err := startNativeCreateGate(gate, r, chLog, p.sandboxID, cpu, ramMb, nativeCreateScope)
+	cmd, err := startNativeCreateGate(gate, r, chLog, p.sandboxID, cpu, ramMb, prelaunchVia.admit)
 	r.Close()
 	if err != nil {
 		w.Close()
-		log.Printf("[host-agent] %s native CREATE scope unavailable, using systemd-run: %v", p.sandboxID, err)
+		log.Printf("[host-agent] %s native %s scope unavailable, using systemd-run: %v", p.sandboxID, p.kind, err)
 		return false
 	}
-	p.cmd, p.w = cmd, w
-	log.Printf("[host-agent] %s native CREATE scope admitted pid %d", p.sandboxID, cmd.Process.Pid)
+	p.cmd, p.w, p.via = cmd, w, "native"
+	log.Printf("[host-agent] %s native %s scope admitted pid %d", p.sandboxID, p.kind, cmd.Process.Pid)
 	close(p.ready)
 	return true
 }
@@ -116,6 +162,7 @@ func (p *chPrelaunch) startNativeCreate(gate []string, cpu, ramMb int, chLog *os
 // included) and settles p.
 func (p *chPrelaunch) start(build func() *exec.Cmd, chLog *os.File) {
 	defer close(p.ready)
+	p.via = "systemd-run"
 	r, w, err := os.Pipe()
 	if err != nil {
 		p.err = err

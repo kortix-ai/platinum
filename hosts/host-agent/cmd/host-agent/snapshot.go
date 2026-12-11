@@ -1228,6 +1228,20 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 			_ = os.RemoveAll(jailDir)
 		}
 	}
+	// Under PT_RESTORE_PRELAUNCH=1, CH's launcher starts now, behind a gate
+	// (chprelaunch.go): PID 1 puts it in its pt-vm-* scope while the rootfs is
+	// cloned and the TAP and config are made, and the spawn below only releases
+	// it. Every exit before the release ends the gate (the deferred abort), and
+	// its empty scope is collected. Off: the classic launch at the spawn, as before.
+	var chLog *os.File
+	var pre *chPrelaunch
+	if restorePrelaunchEnabled() {
+		chLog = rotateCHLog(jailDir)
+		pre = prelaunchRestoreCH(sandboxID, cpu, ramMb, chLog)
+	}
+	if pre != nil {
+		defer pre.abort() // a no-op after the release
+	}
 	// A warm restore cannot modify the mounted rootfs offline, but it can mint
 	// the host-only key before CH starts and overlap the public trust import
 	// with network reconfiguration/IP verification once the guest answers.
@@ -1349,8 +1363,11 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// so the extra log stays this session's.
 	// A jail that already existed (a retry) may hold an earlier session's ch.log, whose
 	// "prefault done" would confirm this session's prefault to pauseAndSave's gate. One session
-	// per ch.log, as loadAndResume rotates it.
-	_ = os.Rename(filepath.Join(jailDir, "ch.log"), filepath.Join(jailDir, "ch.log.prev"))
+	// per ch.log, as loadAndResume rotates it. Under PT_RESTORE_PRELAUNCH=1 it was rotated
+	// before the gate started.
+	if chLog == nil {
+		chLog = rotateCHLog(jailDir)
+	}
 	args := []string{
 		"-v",
 		"--api-socket", apiSock,
@@ -1365,7 +1382,18 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
 	}
 	tLaunch := time.Now()
-	cmd, err := startCH(sandboxID, cpu, ramMb, args, openLogShared(jailDir, "ch.log"))
+	// The release hands the jail to CH's user (its files all exist now) and the
+	// gate CH's command line: from the write on, the gate is CH, same pid, same scope.
+	var cmd *exec.Cmd
+	launchedVia := "classic"
+	if pre != nil {
+		cmd, err = pre.release(args)
+		launchedVia = pre.via
+	}
+	if pre == nil || errors.Is(err, errPrelaunchArgs) {
+		launchedVia = "classic"
+		cmd, err = startCH(sandboxID, cpu, ramMb, args, chLog)
+	}
 	if err != nil {
 		clearUFFDSessionMarker(jailDir)
 		teardownTAP(tapName)
@@ -1604,7 +1632,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tapup=%dms cfg=%dms hot=%dms launch=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tapup=%dms cfg=%dms hot=%dms launch=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms scope=%s (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
@@ -1634,9 +1662,19 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		tSettled.Sub(tAttached).Milliseconds(),
 		tEnv.Sub(tSettled).Milliseconds(),
 		tCA.Sub(tEnv).Milliseconds(),
+		// How CH got its scope: classic (systemd-run at the spawn, launch= holds
+		// the whole scope job), or a prelaunched gate admitted native or by
+		// systemd-run (launch= is what the release still waited for).
+		launchedVia,
 		img.bakedIP, newIP, tapName,
 	)
 	return newIP, nil
+}
+
+// rotateCHLog starts this session's ch.log, keeping the previous one as ch.log.prev.
+func rotateCHLog(jailDir string) *os.File {
+	_ = os.Rename(filepath.Join(jailDir, "ch.log"), filepath.Join(jailDir, "ch.log.prev"))
+	return openLogShared(jailDir, "ch.log")
 }
 
 // patchSnapshotConfig rewrites the net device's tap+mac and the disk path in a CH config.json.
