@@ -115,7 +115,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -225,7 +225,7 @@ import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
-import { createPhaseClock } from '../createPhaseClock';
+import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
 import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
@@ -2918,7 +2918,10 @@ async function restoreSnapshotAsNewSandbox(
   // snapshot inside its transaction, and may place on the snapshot's host).
   // ahead.pipelined: the same two-flight insert for a create from a durable snapshot (its org's
   // spawnFewerRoundTrips), onto the snapshot's host, with the snapshot held in the second flight.
-  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null; pipelined?: boolean } | false | null } = {},
+  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null; pipelined?: boolean } | false | null;
+    // The caller's [restore-timing] clock (POST /from-snapshot): marks `reserve`, `insert` (the template read and
+    // the insert transaction) and `audit` (the clone's audit row, written while the host boots).
+    timing?: PhaseClock } = {},
 ): Promise<{ ok: true; id: string } | { ok: false; res: Response }> {
   const newId = `sbx_${ulid()}`;
   // A `sandbox:<id>` key's clone is born a child of its scope root, as its
@@ -2933,6 +2936,7 @@ async function restoreSnapshotAsNewSandbox(
     diskGb: sbx.diskGb,
     newPlacement: true,
   });
+  opts.timing?.mark('reserve');
   if (!ok) return { ok: false, res: c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503) };
   const ahead = opts.ahead || null;
   const [tpl2] = await (ahead ? ahead.template! : copySourceTemplateRow(sbx.templateId));
@@ -2968,6 +2972,10 @@ async function restoreSnapshotAsNewSandbox(
   });
   const clonePayload = (cid: number) => ({ sourceSandboxId: sbx.id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
     kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath });
+  // The clone's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined_clone):
+  // the host's running report of this cold boot may then commit in one round trip instead of four, as a create's
+  // does. Only for an org with the setting; a refusal below leaves an entry no completion ever takes (it ages out).
+  if (completePipelinedCloneEnabled(sbx.orgId)) noteBoot(newId, sbx.orgId);
   try {
     // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined), for a clone
     // onto the source's own host only.
@@ -3004,8 +3012,10 @@ async function restoreSnapshotAsNewSandbox(
     if (error instanceof SnapshotGoneError) return { ok: false, res: err(c, 404, 'snapshot_not_found', 'snapshot not found') };
     return { ok: false, res: c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500) };
   }
+  opts.timing?.mark('insert');
   wakeHost(hostId);
   await audit(auth, 'sandbox.clone', newId, c);
+  opts.timing?.mark('audit');
   // Clone and fork used to write NO billing anchor: no sandbox.create row and
   // no watermark, so the sampler fell back to created_at for them and the
   // "emitCreate always writes a row" comment in billing.ts was false for two
@@ -12612,10 +12622,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // budget, the org's pool. ?wait_for_state=running waits like a create.
   .post('/from-snapshot', async (c) => {
     const auth = c.get('auth');
+    // One [restore-timing] line per create from a snapshot that reaches its host; see createPhaseClock.ts. The
+    // host's own part (its clone, the cold boot of the snapshot's disk, the guest's answer) is `audit` + `wait`,
+    // less the completion's commit (the audit row is written while the host boots); the rest is this control
+    // plane's.
+    const timing = createPhaseClock();
+    const middlewareMs = Math.round(performance.now() - ((c as any).get('reqStart') ?? performance.now()));
     const parsed = z.object({ snapshot_id: z.string().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return err(c, 400, 'bad_request', 'snapshot_id is required');
     const snapId = parsed.data.snapshot_id;
     const found = await loadOrgSnapshot(auth, snapId);
+    timing.mark('snap');
     if (!found || found.snap.kind !== 'user') return err(c, 404, 'snapshot_not_found', 'snapshot not found');
     const { snap, sbx } = found;
     // The checks below read independent rows: sent together, one round trip instead of five before the restore
@@ -12634,6 +12651,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       import('../vol/rootVolume').then((m) => m.isRootSandbox(sbx.id)),
       hostId ? db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : Promise.resolve([]),
     ]);
+    timing.mark('reads');
     // A snapshot of a browser's sandbox that holds a sealed profile's state copies that state
     // (browsers/sealedSandbox.ts): refused for every key, as a template from it is (api/templates.ts).
     // Its sandbox's row, read above: a sandbox that is no browser's costs nothing here.
@@ -12652,6 +12670,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // After the credit gate, as before: a refused create spends no spawn token.
     const throttled = await spawnThrottled(c, auth);
+    timing.mark('throttle');
     if (throttled) return throttled;
     if (pv) return c.json(poolExceededBody(pv), 429);
     if (rootVol) {
@@ -12667,9 +12686,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // Unlike clone, no volume_busy refusal: a user snapshot is a disk image only,
     // and a sandbox booted from it carries none of the source's mounts.
-    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true, ahead: { template: tplAhead, pipelined: auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId) } });
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true, ahead: { template: tplAhead, pipelined: auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId) }, timing });
     if (!made.ok) return made.res;
     const state = await maybeWait(c, made.id, 'resuming');
+    timing.mark('wait');
+    console.log(`[restore-timing] ${made.id} org=${sbx.orgId} host=${hostId} snapshot=${snapId} state=${state} mw=${middlewareMs} ${timing.line()}`);
     return c.json({ id: made.id, snapshot_id: snapId, snapshot_of: sbx.id, state }, 201);
   })
 
