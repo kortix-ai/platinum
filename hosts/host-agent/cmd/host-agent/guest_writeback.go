@@ -135,8 +135,10 @@ func (w guestWriteback) cmdline() string {
 // defaults. Each key is only ever lowered (an image that sets a tighter one
 // keeps it), a ratio-based limit (its *_bytes key 0) counts as unbounded, and
 // it prints one line per change, nothing in the steady state. The two dirty
-// limits are held to their share of the guest's RAM (guestDirtyRAMCap); a
-// guest resized up keeps the lower value until its next boot. Paths are under
+// limits are held to their share of the guest's RAM (guestDirtyRAMCap), as it
+// is when the script runs: a guest whose RAM grows later (a live resize, or a
+// boot whose hotplugged memory is not online yet) keeps the lower value until
+// its next boot, which only throttles its writers sooner. Paths are under
 // $R so a test can run it on a fake root.
 func (w guestWriteback) script() string {
 	return guestDirtyRAMCap + fmt.Sprintf(`for kv in dirty_bytes=%d dirty_background_bytes=%d dirty_expire_centisecs=%d dirty_writeback_centisecs=%d; do

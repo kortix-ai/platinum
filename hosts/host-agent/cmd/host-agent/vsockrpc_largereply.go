@@ -141,7 +141,7 @@ var errStreamCut = errors.New("large frame cut off")
 func relayFramedReply(w http.ResponseWriter, conn net.Conn, sandboxID string, maxReply int, named bool, streams *streamBound) error {
 	hdr := make([]byte, 4)
 	if _, err := io.ReadFull(conn, hdr); err != nil {
-		http.Error(w, headerReadFailure(sandboxID, err), http.StatusBadGateway)
+		http.Error(w, headerReadFailure(sandboxID, fmt.Sprintf("vsock read header: %v", err), err), http.StatusBadGateway)
 		return nil
 	}
 	n := binary.BigEndian.Uint32(hdr)
@@ -176,16 +176,15 @@ func relayFramedReply(w http.ResponseWriter, conn net.Conn, sandboxID string, ma
 	return nil
 }
 
-// headerReadFailure is the 502 text, and a log line, for a request the guest
-// took (its write succeeded) and never began to answer. The control plane
-// keys off the "vsock read header: " prefix (invmAgent.ts
+// headerReadFailure is the 502 text msg, and a log line, for a request the
+// guest took (its write succeeded) and never began to answer. The control
+// plane keys off msg's "vsock read header: " prefix (invmAgent.ts
 // HOST_READ_HEADER_FAILED: exec_transport, never re-sent) and logs the rest.
 // An end of file says the in-VM agent itself closed the connection, which it
 // does only by exiting: on a 512 MB Dev guest the kernel's OOM killer took it
 // mid-exec (2026-12-11), pt-init started it again within ~2 s, and all the
 // caller saw was "vsock read header: EOF".
-func headerReadFailure(sandboxID string, err error) string {
-	msg := fmt.Sprintf("vsock read header: %v", err)
+func headerReadFailure(sandboxID, msg string, err error) string {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		msg += ": the in-VM agent closed the connection without answering: it exited or was killed (an out-of-memory kill in the guest does this)"
 	}

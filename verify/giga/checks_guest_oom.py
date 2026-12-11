@@ -1,15 +1,19 @@
 """A large file written in parts and joined in the guest never costs a default (512 MB) sandbox its agent.
 
-Dev 2026-12-11: files.write of a 170 MB body (16 MiB parts, then the SDK's in-guest `cat` join) ran a 512 MB
-guest out of memory in about 1 of 6 tries. The kernel's OOM killer took the in-VM agent (oom_score_adj 0,
+Dev 2026-12-11: files.write of a 170 MB body (parts of up to 16 MiB, then the SDK's in-guest `cat` join) ran a
+512 MB guest out of memory in 7 of 60 tries. The kernel's OOM killer took the in-VM agent (oom_score_adj 0,
 ~80 MB locked, ranked first), the exec answering the join lost its reply (500 exec_transport, "vsock read
 header: EOF") and pt-init started a new agent. The page cache of the parts (written by the agent) and of the
 join (its `cat`, still in the agent's cgroup) sat under pt-control's 256 MiB memory.min, and the dirty limit
 (1 GiB, sized to the disk) was larger than the guest's RAM.
 
-The check does what the SDK does, JOINS times: four 16 MiB parts in flight to PUT /files, then one exec of the
+The check does what the SDK does, JOINS times: four parts in flight to PUT /files, then one exec of the
 SDK's atomic join (cat the parts into a temp file, sync, rename). Every join answers exit 0 with the whole
-file, no exec ever answers exec_transport, and the agent's pid is the same at the end as at the start.
+file, no exec ever answers exec_transport, the guest records no OOM kill, and the agent's pid is the same at
+the end as at the start. What the host agent sets in every guest is asserted too, since a join fails only
+about 1 time in 9 without it: pt-control's memory.min at most 1/8 of RAM and vm.dirty_bytes at most 15 %.
+What the in-VM agent sets (its oom_score_adj -999, an exec's child in pt-work) is recorded, not asserted:
+a sandbox restored from a template captured before it runs the older agent until the template is recaptured.
 """
 from __future__ import annotations
 
@@ -21,15 +25,21 @@ import time
 import gutil as g
 from core import Fail, check, clock
 
-JOINS = int(os.environ.get("GIGA_OOM_JOINS", "8"))
-PART = 16 << 20
-TOTAL = 128 << 20
+JOINS = int(os.environ.get("GIGA_OOM_JOINS", "10"))
+# The body that failed: a 128 MiB file as base64 text, in the parts the SDK sends it in, the host proxy's
+# single-write limit (16 MiB less 4 KiB; its 413 payload_too_large names max_bytes and the SDK adopts it): 11.
+TOTAL = 178956972
+PART = 16773120
+# The host installs the guard (pt-control's memory.min) after the create answers: wait for it.
+GUARD_UP = ("for i in $(seq 1 60); do [ -e /sys/fs/cgroup/pt-control/memory.min ] && [ -s /run/pt/guard.pid ] && exit 0; "
+            "sleep 1; done; exit 1")
 # packages/sdk-ts/src/index.ts JOIN_PARTS_ATOMIC_SH, as the SDK sends it.
 JOIN_PARTS_ATOMIC_SH = ('d=$1; t=$2; shift 2; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; '
                         '[ $rc = 0 ] && { cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; }; rm -f -- "$@" "$t"; exit $rc')
 STATE = ("a=$(pgrep -x invm-agent | head -1); echo \"$a $(cat /proc/$a/oom_score_adj) "
          "$(grep oom_kill /proc/vmstat | cut -d' ' -f2) $(cat /sys/fs/cgroup/pt-control/memory.min 2>/dev/null || echo -) "
-         "$(cat /proc/sys/vm/dirty_bytes) $(cut -d: -f3 /proc/self/cgroup)\"")
+         "$(cat /proc/sys/vm/dirty_bytes) $(cut -d: -f3 /proc/self/cgroup) "
+         "$(grep MemTotal /proc/meminfo | tr -s ' ' | cut -d' ' -f2)\"")
 
 
 def _exec(ctx, sid, cmd):
@@ -46,38 +56,41 @@ def _exec(ctx, sid, cmd):
 
 def _state(ctx, sid):
     out = _exec(ctx, sid, STATE)[0].split()
-    if len(out) < 6:
+    if len(out) < 7:
         raise Fail(f"cannot read the guest's agent and memory state: {out!r}")
     return {"pid": out[0], "adj": out[1], "oom_kill": int(out[2]), "control_min": out[3], "dirty_bytes": out[4],
-            "grandchild_cgroup": out[5]}
+            "grandchild_cgroup": out[5], "mem_total_kib": int(out[6])}
 
 
 @check("guest.large_join_keeps_the_agent", "guest", kind="correctness", cost="heavy")
 def large_join_keeps_the_agent(ctx):
-    """On a 1 vCPU / 512 MB sandbox, JOINS (8) times: 128 MiB in eight 16 MiB parts, four in flight, through
-    PUT /files, then the SDK's atomic join in one exec. Every join answers HTTP 200, exit 0, and leaves a file of
-    exactly 128 MiB; no exec answers exec_transport; the agent's pid is unchanged at the end. Metrics: the guest's
-    oom_kill events, the agent's oom_score_adj, pt-control's memory.min, vm.dirty_bytes and the cgroup an exec's
-    child runs in, before and after."""
+    """On a 1 vCPU / 512 MB sandbox with its guard up, JOINS (10) times: 178,956,972 bytes in 11 parts of up to
+    16,773,120, four in flight, through PUT /files, then the SDK's atomic join in one exec. Every join answers
+    HTTP 200, exit 0, and leaves the whole file; no exec answers exec_transport; the agent's pid is unchanged.
+    Metrics: the guest's oom_kill events, the agent's oom_score_adj, pt-control's memory.min, vm.dirty_bytes and
+    the cgroup an exec's child runs in, before and after."""
     sid, _ = ctx.create(shape=(1, 512, 2))
+    if ctx.exec(sid, GUARD_UP, timeout_ms=90000, check_rc=False)[1] != 0:
+        raise Fail("the guest guard was not up 60 s after the create (no pt-control memory.min or guard pid)")
     before = _state(ctx, sid)
     for k, v in before.items():
         ctx.metric(f"before_{k}", v)
     chunk = random.Random(ctx.run_id).randbytes(PART)
-    n_parts = TOTAL // PART
+    sizes = [PART] * (TOTAL // PART) + ([TOTAL % PART] if TOTAL % PART else [])
     failures = []
 
-    def put(path):
-        code, body = g.raw(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path={g.q(path)}", data=chunk,
+    def put(job):
+        path, n = job
+        code, body = g.raw(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path={g.q(path)}", data=chunk[:n],
                            headers={"Content-Type": "application/octet-stream"}, timeout=300)
         if code not in (200, 201, 204):
             raise Fail(f"PUT {path} -> {code}: {body[:200]!r}")
 
     for i in range(JOINS):
         dest = f"/root/giga-join-{i}.bin"
-        parts = [f"/root/.giga-part-{i}-{k}" for k in range(n_parts)]
+        parts = [f"/root/.giga-part-{i}-{k}" for k in range(len(sizes))]
         with cf.ThreadPoolExecutor(4) as pool:
-            list(pool.map(put, parts))
+            list(pool.map(put, zip(parts, sizes)))
         t0 = clock()
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec",
                              {"cmd": ["sh", "-c", JOIN_PARTS_ATOMIC_SH, "sh", dest, f"/root/.giga-part-{i}-all", *parts],
@@ -99,6 +112,14 @@ def large_join_keeps_the_agent(ctx):
     ctx.metric("joins", JOINS)
     ctx.metric("oom_kills", after["oom_kill"] - before["oom_kill"])
     ctx.metric("failed_joins", len(failures))
-    if failures or after["pid"] != before["pid"]:
-        raise Fail(f"{len(failures)} of {JOINS} joins failed {failures[:3]}; agent pid {before['pid']} -> {after['pid']}, "
-                   f"{after['oom_kill'] - before['oom_kill']} OOM kills in the guest")
+    ram = after["mem_total_kib"] * 1024
+    problems = []
+    if failures or after["pid"] != before["pid"] or after["oom_kill"] != before["oom_kill"]:
+        problems.append(f"{len(failures)} of {JOINS} joins failed {failures[:3]}; agent pid {before['pid']} -> "
+                        f"{after['pid']}, {after['oom_kill'] - before['oom_kill']} OOM kills in the guest")
+    if not after["control_min"].isdigit() or int(after["control_min"]) > ram // 8:
+        problems.append(f"pt-control memory.min {after['control_min']}, want at most 1/8 of RAM ({ram // 8})")
+    if not after["dirty_bytes"].isdigit() or int(after["dirty_bytes"]) > ram * 15 // 100:
+        problems.append(f"vm.dirty_bytes {after['dirty_bytes']}, want at most 15 % of RAM ({ram * 15 // 100})")
+    if problems:
+        raise Fail("; ".join(problems))

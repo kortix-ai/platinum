@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -104,6 +105,9 @@ func startWork(cmd *exec.Cmd, start func(*exec.Cmd) error) (*exec.Cmd, error) {
 				return cmd, nil
 			}
 			cmd = again
+			if workStartFallbacks.Add(1) == 1 {
+				log.Printf("[invm-agent] a start in %s was refused (%v); starting it, and any refused later, the old way (moved after the start)", ptWorkDir, err)
+			}
 		}
 	}
 	if err := start(cmd); err != nil {
@@ -112,6 +116,9 @@ func startWork(cmd *exec.Cmd, start func(*exec.Cmd) error) (*exec.Cmd, error) {
 	toWorkCgroup(cmd.Process.Pid)
 	return cmd, nil
 }
+
+// workStartFallbacks counts the starts made again without the cgroup.
+var workStartFallbacks atomic.Int64
 
 // agentOOMScoreAdj is the agent's oom_score_adj. A guest out of memory kills
 // the process the kernel ranks highest, and the agent, its ~80 MB mlocked,
@@ -129,6 +136,13 @@ func startWork(cmd *exec.Cmd, start func(*exec.Cmd) error) (*exec.Cmd, error) {
 // starts at 0. Setting the child's own value after the start would come too
 // late for what it forks at once (see startWork). The agent's own helpers
 // (sync, ip, ssh-keygen) keep its protection.
+//
+// So the agent is unprotected, as every agent before this one always was, for
+// the length of each start: the fork and the child's execve, about a
+// millisecond, longer when the execve waits (a binary on a stalled disk or
+// FUSE mount), and for as long as starts overlap. A trampoline that raised
+// its own value before exec'ing the command would close that window, at the
+// cost of a second execve, ~2.4 ms of a Go binary's start, on every exec.
 const agentOOMScoreAdj = -999
 
 // oomScoreAdjPath is the agent's own oom_score_adj (a variable for tests).

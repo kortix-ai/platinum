@@ -10,8 +10,8 @@
 #              (everything else). Every second, anything else found in
 #              pt-control or the root group moves to pt-work: an older agent's
 #              exec children start in its group (a current one starts them in
-#              pt-work). Every 10 s a control process found in pt-work (one an
-#              exec started, as the host starts pt-ka) moves to pt-control.
+#              pt-work). Every 10 s pt-ka found in pt-work (the host starts
+#              it through an exec) moves to pt-control.
 #              pt-control gets cpu.weight 1000 (pt-work 100) and memory.min
 #              (see follow_min), so its pages and CPU survive.
 #   oom        pt-ka runs at oom_score_adj -900 (it never forks): the kernel's
@@ -273,25 +273,26 @@ setup() {
 	return 0
 }
 
-# follow_min: pt-control's memory.min follows what its processes hold
-# resident themselves (statm: their binaries, libraries and heaps), plus
-# 64 MiB, between CONTROL_MIN and CONTROL_MAX. A fixed floor left the agent's
-# and ptxp's file pages (their binaries) past it reclaimable under memory
-# pressure (main2 2026-11-05: 458 MB used against 256 MB protected), and a
-# page read back from a stalled disk stalls the exec it serves. Not the
-# group's memory.current: that also counts the page cache charged there, what
-# the agent's write_file wrote and what an older agent's exec children wrote.
-# Protected, a 170 MB upload and its join on a 512 MB guest could not be
-# reclaimed, ~90 MB of it dirty, and the kernel killed the agent mid-exec
-# (Dev 2026-12-11).
+# follow_min: pt-control's memory.min follows what its processes themselves
+# use there (memory.stat: anon, file_mapped and kernel, i.e. their heaps, the
+# binaries and libraries they map, and their kernel memory), plus 64 MiB,
+# between CONTROL_MIN and CONTROL_MAX. A fixed floor left the agent's and
+# ptxp's file pages (their binaries) past it reclaimable under memory pressure
+# (main2 2026-11-05: 458 MB used against 256 MB protected), and a page read
+# back from a stalled disk stalls the exec it serves. Not the group's
+# memory.current: that also counts the page cache charged there and mapped by
+# no one, what the agent's write_file wrote and what an older agent's exec
+# children wrote. Protected, a 170 MB upload and its join on a 512 MB guest
+# could not be reclaimed, ~90 MB of it dirty, and the kernel killed the agent
+# mid-exec (Dev 2026-12-11). On such a guest CONTROL_MAX is the floor (57 MiB),
+# under the ~122 MiB the agents lock: their pages are kept by the lock there,
+# and memory.min holds nothing else.
 follow_min() {
-	[ -r "$CG/pt-control/cgroup.procs" ] || return 0
+	[ -r "$CG/pt-control/memory.stat" ] || return 0
 	own=0
-	while read -r p; do
-		r=0
-		read -r _ r _ 2>/dev/null < "$R/proc/$p/statm" || r=0
-		own=$((own + ${r:-0} * 4096))
-	done < "$CG/pt-control/cgroup.procs"
+	while read -r k v; do
+		case "$k" in anon|file_mapped|kernel) own=$((own + v)) ;; esac
+	done < "$CG/pt-control/memory.stat"
 	want=$((own + 67108864))
 	[ "$want" -lt "$CONTROL_MIN" ] && want=$CONTROL_MIN
 	[ "$want" -gt "$CONTROL_MAX" ] && want=$CONTROL_MAX
@@ -304,16 +305,18 @@ follow_min() {
 	return 0
 }
 
-# control_from_work: a control process in pt-work moves to pt-control. A
-# current agent starts every exec there from its first instruction, so what an
-# exec starts for the control path (the host starts pt-ka through one) stays
-# there unless moved. Then pt-ka goes to oom_score_adj -900 (see oom): it
-# never forks, so nothing inherits it.
+# control_from_work: pt-ka in pt-work moves to pt-control. A current agent
+# starts every exec there from its first instruction, and the host starts
+# pt-ka through one, so it stays there unless moved. Only pt-ka: ptxp, sshd
+# and dropbear are also commands a user runs, and moving one of those would
+# put its work, and what it forks, under the control path's protection. Then
+# pt-ka goes to oom_score_adj -900 (see oom): it never forks, so nothing
+# inherits it.
 control_from_work() {
 	[ -r "$CG/pt-work/cgroup.procs" ] && while read -r p; do
 		c=
 		read -r c 2>/dev/null < "$R/proc/$p/comm" || [ -n "$c" ] || continue
-		control_comm "$c" && echo "$p" > "$CG/pt-control/cgroup.procs" 2>/dev/null
+		[ "$c" = pt-ka ] && echo "$p" > "$CG/pt-control/cgroup.procs" 2>/dev/null
 	done < "$CG/pt-work/cgroup.procs"
 	[ -r "$CG/pt-control/cgroup.procs" ] && while read -r p; do
 		c=

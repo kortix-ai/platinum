@@ -76,9 +76,15 @@ func TestExecGrandchildrenRunInTheWorkCgroup(t *testing.T) {
 	want := testWorkCgroup(t)
 	onOneCPU(t, func() {
 		for i := 0; i < 20; i++ {
+			fell := workStartFallbacks.Load()
 			r := doExec([]string{"sh", "-c", "cat /proc/self/cgroup"}, 10000)
 			if !r.OK || r.ExitCode != 0 {
 				t.Fatalf("exec: %+v", r)
+			}
+			if workStartFallbacks.Load() != fell {
+				// A cgroup root with controllers on and processes in it (a
+				// privileged container) refuses the start with EBUSY.
+				t.Skip("this host's kernel refused a start into the test cgroup")
 			}
 			if got := strings.TrimSpace(r.Stdout); got != want {
 				t.Fatalf("run %d: the command's child ran in %q, want %q", i, got, want)
@@ -95,6 +101,19 @@ func TestStartWorkFallsBackWhenTheCgroupIsRefused(t *testing.T) {
 	ptWorkDir = t.TempDir()
 	t.Cleanup(func() { ptWorkDir = prev })
 
+	// The first try names the cgroup; the kernel refuses it (not a cgroup);
+	// the second, a fresh command, does not.
+	var tries []bool
+	c, err := startWork(exec.Command("true"), func(c *exec.Cmd) error {
+		tries = append(tries, c.SysProcAttr != nil && c.SysProcAttr.UseCgroupFD)
+		return c.Start()
+	})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := c.Wait(); err != nil || fmt.Sprint(tries) != "[true false]" {
+		t.Fatalf("tries with the cgroup %v (want [true false]), wait %v", tries, err)
+	}
 	if r := doExec([]string{"sh", "-c", "echo hi"}, 10000); !r.OK || r.ExitCode != 0 || r.Stdout != "hi\n" {
 		t.Fatalf("exec: %+v", r)
 	}
@@ -182,11 +201,15 @@ func TestCommandsOfAProtectedAgentStartAtZero(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root: lowering oom_score_adj takes CAP_SYS_RESOURCE")
 	}
+	was, err := os.ReadFile("/proc/self/oom_score_adj")
+	if err != nil {
+		t.Skip(err)
+	}
 	t.Cleanup(func() {
 		agentOOM.mu.Lock()
 		agentOOM.on, agentOOM.starting = false, 0
 		agentOOM.mu.Unlock()
-		_ = os.WriteFile("/proc/self/oom_score_adj", []byte("0"), 0)
+		_ = os.WriteFile("/proc/self/oom_score_adj", was, 0)
 	})
 	protectAgentFromOOM()
 	self, _ := os.ReadFile("/proc/self/oom_score_adj")

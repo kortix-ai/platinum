@@ -389,20 +389,20 @@ func quietRoot(t *testing.T, memK int64) string {
 	return root
 }
 
-// pt-control's memory.min follows what its processes hold resident
-// themselves (plus 64 MiB), never the page cache charged to the group (its
-// memory.current), between the floor (the smaller of 256 MiB and 1/8 of
-// RAM) and the smaller of 1 GiB and 1/16 of RAM; and its swap is off. On a
-// 512 MB Dev guest a fixed 256 MiB floor, and following memory.current, held
-// a 170 MB upload's page cache out of reclaim until the kernel killed the
-// agent mid-exec (2026-12-11).
+// pt-control's memory.min follows what its processes themselves use there
+// (memory.stat anon + file_mapped + kernel, plus 64 MiB), never the page cache
+// charged to the group and mapped by no one (in its memory.current), between
+// the floor (the smaller of 256 MiB and 1/8 of RAM) and the smaller of 1 GiB
+// and 1/16 of RAM; and its swap is off. On a 512 MB Dev guest a fixed 256 MiB
+// floor, and following memory.current, held a 170 MB upload's page cache out
+// of reclaim until the kernel killed the agent mid-exec (2026-12-11).
 func TestPtGuardControlMemoryFollowsItsProcesses(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
 	for _, c := range []struct {
 		name         string
-		own, current int64 // resident bytes of pt-control's processes; its memory.current
+		own, current int64 // what pt-control's processes use (anon+file_mapped+kernel); its memory.current
 		memK         int64
 		want         string
 	}{
@@ -416,16 +416,11 @@ func TestPtGuardControlMemoryFollowsItsProcesses(t *testing.T) {
 			root := quietRoot(t, c.memK)
 			cg := "sys/fs/cgroup/"
 			writeFile(t, root, cg+"pt-control/memory.current", fmt.Sprintf("%d\n", c.current))
-			// The guard puts itself in pt-control, and a fake cgroup.procs
-			// keeps the last pid written: the guard's own process stands for
-			// the control path, its statm faked before it starts (exec keeps
-			// the pid).
-			cmd := exec.Command("sh", "-c", `mkdir -p "$PT_GUARD_ROOT/proc/$$" && echo pt-guard > "$PT_GUARD_ROOT/proc/$$/comm" &&
-echo "300000 $PAGES 100 1 0 1000 0" > "$PT_GUARD_ROOT/proc/$$/statm" && exec sh pt-guard.sh`)
-			cmd.Env = append(os.Environ(), "PT_GUARD_ROOT="+root, "PT_GUARD_ONCE=1", fmt.Sprintf("PAGES=%d", c.own/4096))
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("guard: %v\n%s", err, out)
-			}
+			// own split three ways; the rest of memory.current is page cache no one maps.
+			anon, mapped := c.own/2, c.own/4
+			writeFile(t, root, cg+"pt-control/memory.stat", fmt.Sprintf("anon %d\nfile %d\nkernel %d\nshmem 0\nfile_mapped %d\nfile_dirty 0\n",
+				anon, c.current-c.own+mapped, c.own-anon-mapped, mapped))
+			runGuard(t, root, "PT_GUARD_ONCE=1")
 			if got := readFile(t, root, cg+"pt-control/memory.min"); got != c.want {
 				t.Errorf("memory.min %s, want %s", got, c.want)
 			}
@@ -436,18 +431,19 @@ echo "300000 $PAGES 100 1 0 1000 0" > "$PT_GUARD_ROOT/proc/$$/statm" && exec sh 
 	}
 }
 
-// A control process an exec started is in pt-work, where a current agent
-// starts every exec: the guard moves it to pt-control, and pt-ka (the host
-// starts it through an exec; it never forks) to oom_score_adj -900, below
-// every command and above the agent (-999, set by the agent itself). The
-// work stays, and nothing else's oom_score_adj is touched.
+// pt-ka in pt-work, where a current agent starts every exec (the host starts
+// pt-ka through one), moves to pt-control and to oom_score_adj -900: below
+// every command, above the agent (-999, set by the agent itself). A user's
+// ptxp there stays (it is also a command a user runs), as does the work, and
+// nothing else's oom_score_adj is touched.
 func TestPtGuardTakesItsControlProcessesOutOfTheWork(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
 	root := quietRoot(t, 470180)
 	cg := "sys/fs/cgroup/"
-	writeFile(t, root, cg+"pt-work/cgroup.procs", "77\n78\n")
+	writeFile(t, root, cg+"pt-work/cgroup.procs", "77\n78\n79\n")
+	writeFile(t, root, "proc/79/comm", "ptxp\n")
 	writeFile(t, root, "proc/77/comm", "pt-ka\n")
 	writeFile(t, root, "proc/77/oom_score_adj", "0\n")
 	writeFile(t, root, "proc/78/comm", "node\n")
@@ -462,7 +458,7 @@ func TestPtGuardTakesItsControlProcessesOutOfTheWork(t *testing.T) {
 	if got := readFile(t, root, "proc/78/oom_score_adj"); got != "0" {
 		t.Errorf("the work's oom_score_adj %q, want 0", got)
 	}
-	if got := readFile(t, root, cg+"pt-work/cgroup.procs"); got != "77\n78" {
+	if got := readFile(t, root, cg+"pt-work/cgroup.procs"); got != "77\n78\n79" {
 		t.Errorf("pt-work was rewritten: %q", got)
 	}
 }
