@@ -52,12 +52,12 @@ func densifyAllocated(t *testing.T, path string) (apparent, allocated int64) {
 // Plain cp for the tests: no nice/ionice/systemd-run around it.
 func useTestDensifySeams(t *testing.T, free uint64) {
 	t.Helper()
-	oc, os_, ob := densifyCopy, densifyStatfs, densifyBeforeSwap
+	oc, os_, ob, osn := densifyCopy, densifyStatfs, densifyBeforeSwap, densifySnapshot
 	densifyCopy = func(src, dst string) ([]byte, error) {
 		return exec.Command("cp", "--sparse=never", "--reflink=never", "--", src, dst).CombinedOutput()
 	}
 	densifyStatfs = func(string) (uint64, uint64, error) { return free, 100 << 30, nil }
-	t.Cleanup(func() { densifyCopy, densifyStatfs, densifyBeforeSwap = oc, os_, ob })
+	t.Cleanup(func() { densifyCopy, densifyStatfs, densifyBeforeSwap, densifySnapshot = oc, os_, ob, osn })
 }
 
 func TestDensifyFillsTheHolesKeepsTheBytesModeAndTimes(t *testing.T) {
@@ -339,5 +339,38 @@ func TestDensifyFloorCountsTheWholeCopy(t *testing.T) {
 	densifyCopy = func(src, dst string) ([]byte, error) { copied = true; return nil, errors.New("stub copy") }
 	if swapped, err := densifyTemplateRootfs("stateful-tpl_test", path); swapped || err != nil || copied {
 		t.Fatalf("a copy that would leave the data root under the floor went ahead (copied=%v swapped=%v err=%v)", copied, swapped, err)
+	}
+}
+
+// The dense copy reads a private reflink of the rootfs, never the live file: a
+// fork's reflink of the rootfs waits out every in-flight read of its inode.
+func TestDensifyCopiesFromAPrivateReflink(t *testing.T) {
+	useTestDensifySeams(t, 50<<30)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs-template.ext4")
+	want := writeSparseRootfs(t, path, 32<<20)
+	if _, allocated := densifyAllocated(t, path); allocated >= 32<<20 {
+		t.Skip("this filesystem does not keep holes")
+	}
+	snapped := ""
+	densifySnapshot = func(src, dst string) ([]byte, error) {
+		snapped = src
+		return exec.Command("cp", "--reflink=auto", "--", src, dst).CombinedOutput()
+	}
+	plainCopy := densifyCopy
+	readFrom := ""
+	densifyCopy = func(src, dst string) ([]byte, error) { readFrom = src; return plainCopy(src, dst) }
+	swapped, err := densifyTemplateRootfs("stateful-tpl_test", path)
+	if err != nil || !swapped {
+		t.Fatalf("densify: swapped=%v err=%v", swapped, err)
+	}
+	if snapped != path || readFrom == path || filepath.Base(readFrom) != densifySrcName {
+		t.Fatalf("the dense copy read %q (snapshot of %q): it must read a private reflink, not the live rootfs", readFrom, snapped)
+	}
+	if _, err := os.Stat(filepath.Join(dir, densifySrcName)); !os.IsNotExist(err) {
+		t.Fatalf("the private reflink was left behind (stat: %v)", err)
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, want) {
+		t.Fatal("the densified rootfs's bytes differ")
 	}
 }
