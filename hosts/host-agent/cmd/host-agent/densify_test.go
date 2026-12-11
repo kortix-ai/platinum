@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // A sparse "rootfs": data at three places, holes between. Returns its bytes.
@@ -227,5 +231,113 @@ func TestDensifyBootSweepTouchesOnlyCapturesThatAskedForIt(t *testing.T) {
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("%s: bytes changed (err %v)", path, err)
 		}
+	}
+}
+
+// residentPages counts the pages of path that sit in the page cache (mincore on
+// a read-only mapping, which faults nothing in).
+func residentPages(t *testing.T, path string) (resident, total int) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := unix.Mmap(int(f.Fd()), 0, int(fi.Size()), unix.PROT_READ, unix.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Munmap(m)
+	page := os.Getpagesize()
+	vec := make([]byte, (len(m)+page-1)/page)
+	if _, _, errno := unix.Syscall(unix.SYS_MINCORE, uintptr(unsafe.Pointer(&m[0])), uintptr(len(m)), uintptr(unsafe.Pointer(&vec[0]))); errno != 0 {
+		t.Fatal(errno)
+	}
+	for _, v := range vec {
+		if v&1 != 0 {
+			resident++
+		}
+	}
+	return resident, len(vec)
+}
+
+// The dense copy bypasses the page cache: ionice -c 3 does not reach writeback,
+// so a buffered copy of a 10 GiB template would evict the warmed memory images
+// the next forks fault from. The copy is still dense and byte-identical.
+func TestDensifyCopyLeavesThePageCacheAlone(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "rootfs-template.ext4"), filepath.Join(dir, densifyTmpName)
+	const size = 64 << 20
+	want := writeSparseRootfs(t, src, size)
+	if out, err := densifyCopy(src, dst); err != nil {
+		if bytes.Contains(out, []byte("Invalid argument")) {
+			t.Skipf("this filesystem refuses O_DIRECT: %s", out)
+		}
+		t.Fatalf("densifyCopy: %v: %s", err, out)
+	}
+	if res, total := residentPages(t, dst); res > total/8 {
+		t.Fatalf("the copy left %d of its %d pages in the page cache: it did not bypass it", res, total)
+	}
+	if apparent, allocated := densifyAllocated(t, dst); allocated < apparent {
+		t.Fatalf("the copy is not dense: %d of %d bytes allocated", allocated, apparent)
+	}
+	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("the copy's bytes differ (err %v)", err)
+	}
+}
+
+// A browser template's disk (10 GiB apparent, about 2 GiB written) is within the
+// caps: under 8 GiB of holes it was skipped every time with only a log line.
+func TestDensifyTakesABrowserSizedRootfs(t *testing.T) {
+	useTestDensifySeams(t, 500<<30)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs-template.ext4")
+	// 10 GiB apparent, 1 MiB written (not writeSparseRootfs: it reads the file back).
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(10 << 30); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{7}, 1<<20), 0); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, allocated := densifyAllocated(t, path); allocated >= 10<<30 {
+		t.Skip("this filesystem does not keep holes")
+	}
+	copied := false
+	densifyCopy = func(src, dst string) ([]byte, error) {
+		copied = true
+		return []byte("stub"), errors.New("stub copy")
+	}
+	swapped, err := densifyTemplateRootfs("stateful-tpl_browser", path)
+	if !copied || swapped || err == nil {
+		t.Fatalf("a 10 GiB browser rootfs was skipped before the copy (copied=%v swapped=%v err=%v)", copied, swapped, err)
+	}
+}
+
+// The free-space floor counts the whole dense copy: right after the swap the
+// clones still share the old extents, so the holes alone understate the cost.
+func TestDensifyFloorCountsTheWholeCopy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs-template.ext4")
+	const size = 256 << 20 // 256 MiB apparent, 384 KiB written: holes 255.6 MiB
+	writeSparseRootfs(t, path, size)
+	if _, allocated := densifyAllocated(t, path); allocated >= size {
+		t.Skip("this filesystem does not keep holes")
+	}
+	// 100 GiB total, floor 20 GiB, free 200 KiB short of floor + 256 MiB: taking
+	// only the holes off would stay above the floor, taking the copy falls under.
+	useTestDensifySeams(t, (20<<30)+(256<<20)-(200<<10))
+	copied := false
+	densifyCopy = func(src, dst string) ([]byte, error) { copied = true; return nil, errors.New("stub copy") }
+	if swapped, err := densifyTemplateRootfs("stateful-tpl_test", path); swapped || err != nil || copied {
+		t.Fatalf("a copy that would leave the data root under the floor went ahead (copied=%v swapped=%v err=%v)", copied, swapped, err)
 	}
 }
