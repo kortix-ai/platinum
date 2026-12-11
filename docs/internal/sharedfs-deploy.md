@@ -133,8 +133,16 @@ does not complete a pinned handshake gets no byte of the hello, and the control 
 control plane's per-volume credential, now inside TLS.
 
 Every reader re-reads its pins file when it changes (within 2 s, at the next connection): adding or
-removing a pin needs no restart. A file that turns unreadable or invalid keeps the last good set
-(logged). A change applies to new connections; to cut a metad off at once, stop it.
+removing a pin needs no restart. Replace the file atomically (write a temporary file, then `mv`); a
+file that is unreadable, half written, writable by others or not owned by root (or the reader's user)
+keeps the last good set (logged). A change applies to new connections only. After a metad key is
+**stolen**, removing its pin is not enough, because an impersonator keeps the connections it already
+holds: remove the pin, then make every reader reconnect. On hosts, write the new pins file to a new
+path and point `PT_SHAREDFS_TLS_PINS` at it, then restart the agent; that hands every client over to a
+new one. Restart the control plane's API and the metads.
+
+Addresses carry explicit ports (`:7600`, `:7601`, `:7602`): the control plane upgrades `http://` to
+`https://` without adding one.
 
 **The switch.**
 

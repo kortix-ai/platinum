@@ -27,15 +27,17 @@ type Pins struct {
 
 	mu      sync.Mutex
 	cfg     *tls.Config
-	n       int      // certificates in cfg
-	stat    [3]int64 // ino, size, mtime of the file the set came from
+	n       int     // certificates in cfg
+	stat    fileKey // the file the set came from
 	checked time.Time
 	bad     string // the last problem logged
 }
 
 // OpenPins reads a pins file: PEM certificates only, each for ServerName
-// and CA:TRUE, in a file nobody but its owner may write (a writable pins
-// file is a man in the middle).
+// and CA:TRUE, in a file owned by root or this user that nobody else may
+// write (a writable pins file is a man in the middle). Replace it
+// atomically (write a temporary file, then mv): a reader that catches a
+// half-written file refuses it and keeps the last good set.
 func OpenPins(file string) (*Pins, error) {
 	p := &Pins{file: file}
 	cfg, st, err := loadPinsFile(file)
@@ -77,16 +79,24 @@ func (p *Pins) Config() *tls.Config {
 	return p.cfg
 }
 
-func statKey(file string) ([3]int64, error) {
-	st, err := os.Stat(file)
+// fileKey: what tells a pins file changed: its inode, size, mtime, and
+// mode and ctime (a chmod that makes a refused file acceptable again).
+type fileKey [5]int64
+
+func keyOf(fi os.FileInfo) fileKey {
+	k := fileKey{0, fi.Size(), fi.ModTime().UnixNano(), int64(fi.Mode()), 0}
+	if s, ok := fi.Sys().(*syscall.Stat_t); ok {
+		k[0], k[4] = int64(s.Ino), s.Ctim.Nano()
+	}
+	return k
+}
+
+func statKey(file string) (fileKey, error) {
+	fi, err := os.Stat(file)
 	if err != nil {
-		return [3]int64{}, err
+		return fileKey{}, err
 	}
-	var ino int64
-	if s, ok := st.Sys().(*syscall.Stat_t); ok {
-		ino = int64(s.Ino)
-	}
-	return [3]int64{ino, st.Size(), st.ModTime().UnixNano()}, nil
+	return keyOf(fi), nil
 }
 
 type loaded struct {
@@ -94,18 +104,24 @@ type loaded struct {
 	n   int
 }
 
-func loadPinsFile(file string) (loaded, [3]int64, error) {
+func loadPinsFile(file string) (loaded, fileKey, error) {
 	f, err := os.Open(file)
 	if err != nil {
-		return loaded{}, [3]int64{}, err
+		return loaded{}, fileKey{}, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return loaded{}, [3]int64{}, err
+		return loaded{}, fileKey{}, err
 	}
+	// the key of the bytes read here (the fd's), not of a later stat: a
+	// file replaced meanwhile is seen as changed at the next check
+	key := keyOf(fi)
 	if fi.Mode().Perm()&0o022 != 0 {
-		return loaded{}, [3]int64{}, fmt.Errorf("writable by group or others (%v): chmod go-w", fi.Mode().Perm())
+		return loaded{}, key, fmt.Errorf("writable by group or others (%v): chmod go-w", fi.Mode().Perm())
+	}
+	if s, ok := fi.Sys().(*syscall.Stat_t); ok && s.Uid != 0 && int(s.Uid) != os.Geteuid() {
+		return loaded{}, key, fmt.Errorf("owned by uid %d, not root or this user", s.Uid)
 	}
 	b := make([]byte, 0, fi.Size())
 	buf := make([]byte, 64<<10)
@@ -118,10 +134,9 @@ func loadPinsFile(file string) (loaded, [3]int64, error) {
 	}
 	certs, err := ParsePins(b)
 	if err != nil {
-		return loaded{}, [3]int64{}, err
+		return loaded{}, key, err
 	}
-	st, _ := statKey(file)
-	return loaded{PinConfig(certs...), len(certs)}, st, nil
+	return loaded{PinConfig(certs...), len(certs)}, key, nil
 }
 
 // Client runs a pinned TLS handshake over nc (Client with the pins as of
@@ -148,8 +163,16 @@ func (p *Pins) DialTLS(dial func(ctx context.Context, network, addr string) (net
 		if dl, ok := ctx.Deadline(); ok {
 			timeout = min(timeout, time.Until(dl))
 		}
+		if timeout <= 0 {
+			nc.Close()
+			return nil, context.DeadlineExceeded
+		}
 		stop := context.AfterFunc(ctx, func() { nc.SetDeadline(time.Now()) })
-		defer stop()
-		return p.Client(nc, timeout)
+		c, err := p.Client(nc, timeout)
+		if !stop() && err == nil { // the context ended during the handshake
+			c.Close()
+			return nil, ctx.Err()
+		}
+		return c, err
 	}
 }

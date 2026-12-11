@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,6 +98,7 @@ func TestTLSCostBench(t *testing.T) {
 		data[i] = make([]byte, fileMiB<<20)
 		crand.Read(data[i])
 	}
+	cpu0 := benchCPU()
 	t0 := time.Now()
 	for i, d := range data {
 		ino, e := c.LibCreateFile(wire2.RootIno, "big"+strconv.Itoa(i), d)
@@ -108,9 +110,11 @@ func TestTLSCostBench(t *testing.T) {
 		}
 	}
 	out["write_mib_s"] = float64(files*fileMiB) / time.Since(t0).Seconds()
+	out["write_client_cpu_ms_per_mib"] = float64((benchCPU() - cpu0).Milliseconds()) / float64(files*fileMiB)
 
 	r, _ := open("bench/r")
 	defer r.Close()
+	cpu0 = benchCPU()
 	t0 = time.Now()
 	for i, d := range data {
 		f, e := r.OpenName(wire2.RootIno, "big"+strconv.Itoa(i), false)
@@ -124,8 +128,16 @@ func TestTLSCostBench(t *testing.T) {
 		}
 	}
 	out["read_mib_s"] = float64(files*fileMiB) / time.Since(t0).Seconds()
+	out["read_client_cpu_ms_per_mib"] = float64((benchCPU() - cpu0).Milliseconds()) / float64(files*fileMiB)
 	b, _ := json.Marshal(out)
 	fmt.Printf("TLSBENCH %s\n", b)
+}
+
+// benchCPU: this process's user + system CPU time so far.
+func benchCPU() time.Duration {
+	var ru syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
 }
 
 func benchEnvInt(k string, def int) int {

@@ -209,9 +209,11 @@ test('a pins file is read again when it changes; a broken or writable one keeps 
   expect(fps()).toEqual([fpA, fpB]);
   put(b.cert);
   expect(fps()).toEqual([fpB]);
-  __resetSfsTlsForTests();
+  __resetSfsTlsForTests(0);
   put(b.cert, 0o666);
   expect(String(fps())).toContain('writable');
+  chmodSync(file, 0o644); // fixing the mode is enough: no rewrite, no restart
+  expect(fps()).toEqual([fpB]);
 });
 
 test('the pinned path runs only on a Bun that refuses before sending (1.4 or later)', () => {

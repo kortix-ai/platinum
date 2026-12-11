@@ -26,6 +26,7 @@ package sfstls
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -232,6 +233,9 @@ func ParsePins(b []byte) ([]*x509.Certificate, error) {
 	}
 	if len(out) == 0 {
 		return nil, errors.New("no certificate")
+	}
+	if len(bytes.TrimSpace(b)) > 0 { // a half-written file (a torn last block) is not a smaller set
+		return nil, errors.New("text after the last certificate (a partly written file?)")
 	}
 	return out, nil
 }

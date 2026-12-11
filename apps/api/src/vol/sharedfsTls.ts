@@ -62,8 +62,9 @@ let recheckMs = SFS_PINS_RECHECK_MS;
 let loaded: { raw: string; pins: SfsPins | null; error: string | null; stat: string; checkedAt: number } | null = null;
 const warned = new Set<string>();
 
+/** What tells a pins file changed: inode, size, mtime, and mode and ctime (a chmod that fixes a refused file). */
 function fileKey(path: string): string {
-  try { const s = statSync(path); return `${s.ino}:${s.size}:${s.mtimeMs}`; } catch (e) { return `error:${(e as Error)?.message}`; }
+  try { const s = statSync(path); return `${s.ino}:${s.size}:${s.mtimeMs}:${s.mode}:${s.ctimeMs}`; } catch (e) { return `error:${(e as Error)?.message}`; }
 }
 
 function warnOnce(msg: string): void {
@@ -100,7 +101,12 @@ export function sfsPins(env: Record<string, string | undefined> = process.env): 
   if (!raw) error = 'PT_SHAREDFS_TLS_PINS is unset';
   else {
     try {
-      if (!inline && (statSync(raw).mode & 0o022) !== 0) throw new Error(`${raw} is writable by group or others: chmod go-w`);
+      if (!inline) {
+        const st = statSync(raw);
+        if ((st.mode & 0o022) !== 0) throw new Error(`${raw} is writable by group or others: chmod go-w`);
+        const me = process.geteuid?.();
+        if (me !== undefined && st.uid !== 0 && st.uid !== me) throw new Error(`${raw} is owned by uid ${st.uid}, not root or this user`);
+      }
       pins = parseSfsPins(inline ? raw : readFileSync(raw, 'utf8'));
     } catch (e) {
       error = `PT_SHAREDFS_TLS_PINS: ${(e as Error)?.message ?? e}`;

@@ -393,6 +393,11 @@ func TestPinsReload(t *testing.T) {
 	if !ok(srvA) || !ok(srvB) {
 		t.Fatal("a broken file dropped the last good set")
 	}
+	// a file caught half written (A whole, B torn) is not "A only": refused
+	write(append(append([]byte{}, certA...), certB[:len(certB)/2]...), 0o644)
+	if !ok(srvB) {
+		t.Fatal("a torn file narrowed the set")
+	}
 	write(certA, 0o666)
 	if !ok(srvB) {
 		t.Fatal("a group-writable file was read")
