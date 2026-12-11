@@ -1049,6 +1049,27 @@ describe('run', () => {
     expect(broken).toHaveLength(0);
   });
 
+  // 2026-12-10: the home database lost us-east's slot and nothing paged for 12 h.
+  test('global replication down pages through run(); never on a tick the database is down', async () => {
+    const down = { key: 'global_replication_down', severity: 'critical' as const, count: 1,
+      message: 'global-table replication into this region is down for 5 runs in a row (about 10 min): slot pt_us_east does not exist on the home database.' };
+    let calls = 0;
+    const replication = async () => { calls += 1; return [down]; };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, replication });
+    expect(alerts.map((a) => a.key)).toEqual(['global_replication_down']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(calls).toBe(1);
+
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, replication });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, replication: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
   test('the inference checks run in production only, every 10 minutes of traffic, paging from 3 unserved requests', () => {
     expect(readConfig({ PT_ENV: 'production' }).inferenceCheckEnabled).toBe(true);
     expect(readConfig({ PT_SENTRY_ENV: 'production' }).inferenceCheckEnabled).toBe(true);

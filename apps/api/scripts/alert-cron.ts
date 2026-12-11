@@ -30,6 +30,7 @@ import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 import { sharedfsHealthCheck } from '../src/sharedfsHealth';
+import { globalReplicationCheck } from '../src/replicationAlert';
 
 export type Severity = 'critical' | 'warning';
 
@@ -3290,6 +3291,8 @@ export interface RunDeps {
   inference?: (sql: postgres.Sql, cfg: { windowMin: number; unservedMin: number }) => Promise<Alert[]>;
   /** The shared-volume checks (main() passes sharedfsHealthCheck); unset = not checked. */
   sharedfs?: (sql: postgres.Sql) => Promise<Alert[]>;
+  /** Global-table replication into this region (main() passes globalReplicationCheck); unset = not checked. */
+  replication?: (sql: postgres.Sql) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -3640,6 +3643,16 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       console.error('[alert-cron] sharedfs check failed:', (e as Error)?.message ?? e);
     }
   }
+  // Global-table replication into a regional database (src/replicationAlert.ts):
+  // 2026-12-10 the home database lost us-east's slot and nothing paged for 12 h.
+  // Its streak lives in region_state, so only on a tick where the database answered.
+  if (deps.replication && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.replication(sql));
+    } catch (e) {
+      console.error('[alert-cron] replication check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   enterPhase('deliver');
@@ -3791,7 +3804,7 @@ async function main() {
     process.exit(2);
   }
   try {
-    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s) });
+    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s), replication: (s) => globalReplicationCheck(s) });
     enterPhase('heartbeat');
     await recordRunHeartbeat(sql, { ms: Date.now() - startedAt, alerts: raised.length,
       release: alertCronRelease(process.env.PT_SOURCE_VERSION), host: os.hostname() });
