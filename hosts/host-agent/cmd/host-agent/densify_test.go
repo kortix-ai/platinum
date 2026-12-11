@@ -55,6 +55,10 @@ func useTestDensifySeams(t *testing.T, free uint64) {
 	t.Helper()
 	oc, os_, ob, osn := densifyCopy, densifyStatfs, densifyBeforeSwap, densifySnapshot
 	densifyCopy = func(src, dst string) ([]byte, error) {
+		// As production: the destination is preallocated (0600) before the copy writes it.
+		if err := densifyPreallocate(src, dst); err != nil {
+			return nil, err
+		}
 		return exec.Command("cp", "--sparse=never", "--reflink=never", "--", src, dst).CombinedOutput()
 	}
 	densifyStatfs = func(string) (uint64, uint64, error) { return free, 100 << 30, nil }
@@ -404,17 +408,34 @@ func TestDensifyPreallocatesTheWholeCopy(t *testing.T) {
 	if got := st.Blocks * 512; got < size {
 		t.Skipf("this filesystem allocated %d of %d bytes (no fallocate here)", got, size)
 	}
-	// dd must not truncate what was allocated.
-	if !strings.Contains(densifyCopySource(t), "conv=notrunc,fsync") {
-		t.Fatal("the dense copy's dd truncates its preallocated destination (conv without notrunc)")
+	// dd must write into that allocation, not truncate it.
+	args := strings.Join(densifyDDArgs(src, dst), " ")
+	if !strings.Contains(args, "conv=notrunc,fsync") || !strings.Contains(args, "of="+dst) {
+		t.Fatalf("the dense copy's dd would truncate its preallocated destination: dd %s", args)
 	}
 }
 
-func densifyCopySource(t *testing.T) string {
-	t.Helper()
-	b, err := os.ReadFile("densify.go")
-	if err != nil {
+// A copy a crash left behind holds the rootfs's whole size once preallocated: it is removed before the free-space floor
+// is read, so it can never make every later densify skip for lack of space.
+func TestDensifyRemovesALeftoverCopyBeforeTheFloor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs-template.ext4")
+	writeSparseRootfs(t, path, 64<<20)
+	left := filepath.Join(dir, densifyTmpName)
+	if err := os.WriteFile(left, []byte("crashed"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return string(b)
+	useTestDensifySeams(t, 100<<30)
+	seen := false
+	densifyStatfs = func(string) (uint64, uint64, error) {
+		_, err := os.Stat(left)
+		seen = os.IsNotExist(err)
+		return 100 << 30, 100 << 30, nil
+	}
+	if _, err := densifyTemplateRootfs("t", path); err != nil {
+		t.Fatal(err)
+	}
+	if !seen {
+		t.Fatal("the leftover copy was still there when the free-space floor was read")
+	}
 }
