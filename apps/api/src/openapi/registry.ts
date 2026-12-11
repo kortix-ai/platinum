@@ -3974,6 +3974,15 @@ const putFileMode = q('mode', 'string', false, {
     + 'and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode.',
 });
 
+const putFileStream = q('stream', 'string', false, {
+  enum: ['true'],
+  description: 'For a scratch file you remove if the write fails: the guest writes the bytes as they arrive instead of after the '
+    + 'whole body, so a large write takes about the upload\'s time rather than the upload plus the copy into the sandbox. Needs '
+    + 'Content-Length. A failed upload can leave the file partly written (a plain write never touches the file before the body '
+    + 'is whole). The response carries `streamed: true` when it streamed; a control plane without it ignores the parameter. '
+    + 'The SDKs send it for the parts of a write over one request\'s limit.',
+});
+
 
 // PUT files/content and DELETE files carry on_behalf_of and message in the
 // query: the PUT's body is the file, a DELETE has none.
@@ -4034,7 +4043,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
-  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode],
+  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode, putFileStream],
   // Atomic whole-file replace: the guest writes a temp file and renames it over
   // the destination instead of truncating it in place — the difference a second
   // reader of a shared volume can see. Its OWN route, not a flag on the write

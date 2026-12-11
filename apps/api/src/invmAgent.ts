@@ -1558,17 +1558,22 @@ async function sendWriteFileSession(sess: Session, header: Uint8Array, body: Rea
   }
 }
 
-// The host proxy's single-reply request cap. Until host-agent commit
-// "vsock-rpc: request body exceeds …" is rolled, the fleet's proxy silently
-// TRUNCATES a body over 16 MiB (prod 2026-09-16: a 24 MiB PUT hung 97 s, 500,
-// and left 16,777,141 bytes on the guest). Refuse here, whole and at once,
-// with a 413 the client can act on. Raise via PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES
-// once every host runs the higher limit (128 MiB + header room).
+// The host proxy's single-request cap. Before host-agent #1062 (2026-09-16)
+// the proxy silently TRUNCATED a body over 16 MiB (prod 2026-09-16: a 24 MiB
+// PUT hung 97 s, 500, and left 16,777,141 bytes on the guest), so this cap
+// defaulted to 16 MiB and Production raised it with
+// PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES=128 MiB once its hosts ran #1062. Every
+// host has run it since (vsockrpc.go vsockRPCMaxRequestBytes = 128 MiB +
+// 64 KiB, maxWriteFileBytes = 128 MiB), so the default is Production's value:
+// Development and Staging, which never set it, refused every write over
+// 16 MiB - 4 KiB, and the SDKs' 64 MiB parts there went up whole, were thrown
+// away and went up again in 16 MiB parts (Dev 2026-12-11: a 128 MiB write
+// 7.9 s). A body over it is still refused here, whole, with a 413.
 function parseBytesEnv(raw: string | undefined, dflt: number): number {
   const v = Number(raw);
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
 }
-export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 * 1024 * 1024);
+export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 128 * 1024 * 1024);
 /** Header room reserved inside VSOCK_RPC_PROXY_MAX_REQUEST_BYTES for the JSON write_file frame. */
 export const WRITE_FILE_HEADER_ROOM_BYTES = 4096;
 export class WriteTooLargeForTransport extends Error {

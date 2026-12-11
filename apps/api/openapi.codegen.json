@@ -4089,7 +4089,7 @@
               "string",
               "null"
             ],
-            "description": "Host pool the create asked for (`pool`); null = none, the general fleet only."
+            "description": "Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only."
           },
           "poolFallback": {
             "type": [
@@ -8671,6 +8671,18 @@
               "type": "string",
               "description": "Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode."
             }
+          },
+          {
+            "name": "stream",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true"
+              ],
+              "description": "For a scratch file you remove if the write fails: the guest writes the bytes as they arrive instead of after the whole body, so a large write takes about the upload's time rather than the upload plus the copy into the sandbox. Needs Content-Length. A failed upload can leave the file partly written (a plain write never touches the file before the body is whole). The response carries `streamed: true` when it streamed; a control plane without it ignores the parameter. The SDKs send it for the parts of a write over one request's limit."
+            }
           }
         ],
         "security": [
@@ -12991,7 +13003,7 @@
                   "pool": {
                     "type": "string",
                     "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-                    "description": "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool."
+                    "description": "Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool."
                   },
                   "pool_fallback": {
                     "type": "string",

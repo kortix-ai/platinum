@@ -79,6 +79,7 @@ import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
 import { DRAIN_IDLE_TIMEOUT_S, releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
+import { spoolWhileWriting, wantsStreamedPut } from '../filePutStream';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
 function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
@@ -4755,31 +4756,53 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   }
   const mode = requestedMode ?? 0o644;
   const signal = c.req.raw.signal;
+  const writeOpts = { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) };
   let spool: FileUploadSpool | undefined;
   let upload: ReadableStream<Uint8Array> | undefined;
-  try {
-    // Receive the whole body into a bounded disk spool first. Only a complete,
-    // length-checked spool reaches write_file: the guest truncates its
-    // destination before copying, so replaying an interrupted client body
-    // would corrupt an existing file.
-    spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
-    const whole = spool;
+  // A host-agent restart (every host roll) refuses new connections and cuts
+  // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
+  // uploads in the second the fast host's agent restarted; lane: 25 of 853).
+  // The write is sent again from the complete spool, so the guest's file
+  // ends whole either way: a cut write is replaced by the full one. Only
+  // while the host heartbeats, within the restart budget.
+  const writeWhole = async (whole: FileUploadSpool): Promise<WriteFileAck | undefined> => {
     let ack: WriteFileAck | undefined;
-    // A host-agent restart (every host roll) refuses new connections and cuts
-    // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
-    // uploads in the second the fast host's agent restarted; lane: 25 of 853).
-    // The write is sent again from the complete spool, so the guest's file
-    // ends whole either way: a cut write is replaced by the full one. Only
-    // while the host heartbeats, within the restart budget.
     await retryWhileHostAgentRestarts(async () => {
       upload = await whole.openReadable();
-      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) });
+      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, writeOpts);
     }, {
       what: `write_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
       budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS, alsoRetry: isConnectionReset,
     });
+    return ack;
+  };
+  try {
+    let ack: WriteFileAck | undefined;
+    let streamed = false;
+    if (wantsStreamedPut(c.req.query('stream'), atomic, declaredLen)) {
+      // A scratch file the caller removes on failure (filePutStream.ts): the
+      // guest writes from the spool as it grows, alongside the upload.
+      const out = await spoolWhileWriting({
+        body: c.req.raw.body, size: declaredLen, signal, orgId: c.get('auth')?.orgId,
+        write: (source, sig) => writeFileStream(sbx.id, path, source, declaredLen, mode, 120000, sig, {}, writeOpts),
+        rewrite: writeWhole,
+      });
+      spool = out.spool;
+      ack = out.ack;
+      streamed = !out.rewritten;
+    } else {
+      // Receive the whole body into a bounded disk spool first. Only a complete,
+      // length-checked spool reaches write_file: the guest truncates its
+      // destination before copying, so replaying an interrupted client body
+      // would corrupt an existing file.
+      spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
+      ack = await writeWhole(spool);
+    }
     const fileMode = await writtenFileMode(sbx.id, path, ack);
-    return c.json({ ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }), ...(atomic ? { atomic: true } : {}) });
+    return c.json({
+      ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }),
+      ...(atomic ? { atomic: true } : {}), ...(streamed ? { streamed: true } : {}),
+    });
   } catch (e: any) {
     // A guest that predates replace_file answers `unknown op: replace_file`.
     // Nothing is broken — the request reached a healthy agent that does not
@@ -9789,6 +9812,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // ── file ops (streaming via invm-agent) ──
   // GET   /v1/sandboxes/:id/files?path=/etc/hostname        → download file
   // PUT   /v1/sandboxes/:id/files?path=/tmp/x.txt           → upload file (raw body)
+  //       ...&stream=true: the guest writes while the body arrives (scratch files; filePutStream.ts)
   // GET   /v1/sandboxes/:id/files/stat?path=/etc/hostname   → JSON stat
   // GET   /v1/sandboxes/:id/files/list?path=/tmp            → JSON dir listing
   // DELETE /v1/sandboxes/:id/files?path=/tmp/x&recurse=true → delete
